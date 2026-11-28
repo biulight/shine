@@ -950,20 +950,4 @@ mod tests {
         std::env::set_current_dir(home.parent().unwrap()).unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
-
-    #[test]
-    fn completion_command_accepts_dynamic_registration_shells() {
-        let _guard = env_lock();
-        for shell in ["bash", "powershell", "zsh"] {
-            unsafe { std::env::set_var("COMPLETE", shell) };
-            let completed = clap_complete::CompleteEnv::with_factory(command)
-                .bin("shine")
-                .completer("shine")
-                .try_complete(["shine"], None);
-            assert!(
-                completed.is_ok_and(|completed| completed),
-                "completion setup should be callable for {shell}"
-            );
-        }
-    }
 }

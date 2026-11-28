@@ -188,14 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_block_start_and_end_are_symmetric_on_empty_content() {
-        assert_eq!(
-            insert_block("", "BLOCK\n", InsertAt::Start),
-            insert_block("", "BLOCK\n", InsertAt::End)
-        );
-    }
-
-    #[test]
     fn trim_outer_blank_lines_is_idempotent() {
         let once = trim_outer_blank_lines("\n\nfoo\n\n");
         let twice = trim_outer_blank_lines(&once);

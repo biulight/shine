@@ -1938,51 +1938,6 @@ content_hash = 1
         assert!(host.metadata(&cmd).await.is_err());
     }
 
-    #[test]
-    fn shell_permission_defaults_apply_and_entries_can_override_them() {
-        let parsed: ShellCategoryToml = toml::from_str(
-            r#"
-[permission_defaults]
-schema_version = 2
-opaque_code = "unrestricted"
-
-[[files]]
-source = "one.sh"
-
-[[files]]
-source = "two.sh"
-[files.permissions]
-schema_version = 1
-commands = ["git"]
-"#,
-        )
-        .unwrap();
-        let files = parsed.files.as_ref().unwrap();
-        let inherited = files[0]
-            .permissions
-            .as_ref()
-            .or(parsed.permission_defaults.as_ref())
-            .unwrap()
-            .permission_set()
-            .unwrap();
-        let overridden = files[1]
-            .permissions
-            .as_ref()
-            .or(parsed.permission_defaults.as_ref())
-            .unwrap()
-            .permission_set()
-            .unwrap();
-
-        let unrestricted = PermissionV1::OpaqueCode {
-            scope: OpaqueCodeScopeV1::Unrestricted,
-        };
-        assert!(inherited.contains(&unrestricted));
-        assert!(!overridden.contains(&unrestricted));
-        assert!(overridden.contains(&PermissionV1::Command {
-            program: "git".into()
-        }));
-    }
-
     #[tokio::test]
     async fn shell_permission_defaults_apply_to_compatible_auto_discovery() {
         let mut context = shell_context("shine-shell-permission-defaults", RuntimePlatform::Linux);

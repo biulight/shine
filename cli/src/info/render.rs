@@ -599,15 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_output_contains_headers_and_changed_lines() {
-        let diff = render_diff_or_note(b"old\n", b"new\n", "current", "expected");
-        assert!(diff.contains("current"));
-        assert!(diff.contains("expected"));
-        assert!(diff.contains("-old"));
-        assert!(diff.contains("+new"));
-    }
-
-    #[test]
     fn diff_escapes_controls_in_headers_and_all_line_kinds() {
         let diff = render_diff_or_note(
             "context\u{7}\nold\u{1b}[2J\t\n尾行\n".as_bytes(),

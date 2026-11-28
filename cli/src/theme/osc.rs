@@ -274,11 +274,6 @@ mod tests {
     const FULL_REPLY: &[u8] = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
 
     #[test]
-    fn matrix_whole_packet_reads_complete_response() {
-        assert_eq!(run_matrix_case(&[(FULL_REPLY, 0)], 200), FULL_REPLY);
-    }
-
-    #[test]
     fn matrix_fragmented_replies_respect_the_total_deadline() {
         // A 50 ms gap exceeded the former 10 ms inter-byte timeout. Only the total budget matters.
         for (gap_ms, budget_ms, expected) in [

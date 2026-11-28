@@ -284,18 +284,6 @@ content_hash = 7
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn future_manifest_version_fails_before_use() {
-        let dir = make_temp_dir().await;
-        fs::write(dir.join(MANIFEST_FILE), "schema_version = 3\n")
-            .await
-            .unwrap();
-
-        let error = AppManifest::load(&RealHost, &dir).await.unwrap_err();
-        assert!(error.to_string().contains("newer than this Shine supports"));
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
     #[test]
     fn upsert_updates_existing_entry_by_destination() {
         let original = sample_entry("/tmp/foo.toml");

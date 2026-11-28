@@ -705,32 +705,13 @@ fn installed_managed_file_without_preset() -> (CoreRuntime<InMemoryHost>, PathBu
     (runtime, destination, previous_entry)
 }
 
-#[tokio::test]
-async fn managed_sys_uninstall_can_use_receipt_without_original_preset() {
-    let (runtime, _, _) = installed_managed_file_without_preset();
-    let plan = runtime
-        .plan_managed_sys(managed_request(
-            LifecycleOperation::Uninstall,
-            "test",
-            Some("managed"),
-        ))
-        .await
-        .unwrap();
-    assert!(plan.is_ready());
-    assert!(
-        plan.steps
-            .iter()
-            .any(|step| step.action == PlanActionV1::Remove)
-    );
-}
-
 async fn interrupt_sys_manifest_write(
     runtime: &CoreRuntime<InMemoryHost>,
     request: SysManagedPlanRequest,
+    plan: &PlanV1,
 ) {
-    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
     assert!(plan.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
     runtime
         .host()
         .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0);
@@ -759,7 +740,13 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
     let (runtime, destination, previous_entry) = installed_managed_file_without_preset();
     let rollback = crate::action::managed_file_rollback_path(&destination);
     let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
-    interrupt_sys_manifest_write(&runtime, request).await;
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| step.action == PlanActionV1::Remove)
+    );
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
     assert!(runtime.host().read(&destination).await.is_err());
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
     let journal = runtime
@@ -780,7 +767,8 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
 pub(super) async fn interrupted_split_dns_install() -> (CoreRuntime<InMemoryHost>, PathBuf) {
     let runtime = split_dns_runtime("macos");
     let request = managed_request(LifecycleOperation::Install, "macos", Some("split-dns"));
-    interrupt_sys_manifest_write(&runtime, request).await;
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
     let receipt = split_dns_receipt(&crate::runtime::SplitDnsDomainRequest {
         os_id: "macos".to_string(),
         item_id: "split-dns".to_string(),

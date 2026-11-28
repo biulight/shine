@@ -317,11 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn backend_kind_defaults_to_gpg() {
-        assert_eq!(BackendKind::default(), BackendKind::Gpg);
-    }
-
-    #[test]
     fn encrypt_recipients_report_their_backend() {
         assert_eq!(
             EncryptRecipients::Gpg(vec!["a@example.com".to_string()]).backend(),

@@ -1627,6 +1627,29 @@ fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing
 }
 
 #[test]
+fn completions_generate_registration_for_each_shell() {
+    let fixture = Fixture::new();
+    for (shell, registration) in [
+        ("bash", "-F _clap_complete_shine shine"),
+        (
+            "powershell",
+            "Register-ArgumentCompleter -Native -CommandName shine",
+        ),
+        ("zsh", "compdef _clap_dynamic_completer_shine shine"),
+    ] {
+        let output = fixture
+            .command()
+            .env_remove("COMPLETE")
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        let script = String::from_utf8(output.stdout).unwrap();
+        assert!(script.contains(registration), "{shell}: {script}");
+    }
+}
+
+#[test]
 fn completion_install_encodes_paths_preserving_profile_identity_and_idempotence() {
     for f in [Fixture::new(), display_path_fixture()] {
         let shell = if cfg!(windows) { "pwsh" } else { "/bin/bash" };
@@ -2061,6 +2084,11 @@ fn preset_new_encodes_paths_preserving_template_and_force_policy() {
             .unwrap();
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(refused.stdout.is_empty(), "{refused:?}");
+        let error = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            error.contains("use --force to overwrite"),
+            "{kind}: {error}"
+        );
         assert_eq!(fs::read(&path).unwrap(), b"unrelated user content\n");
         let forced = fixture
             .command()

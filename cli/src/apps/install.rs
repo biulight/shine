@@ -413,6 +413,11 @@ mod tests {
             .await
             .unwrap();
         assert!(no_op_result.summary().unchanged > 0);
+        assert_eq!(
+            load_manifest(&config).await.entries.len(),
+            manifest.entries.len(),
+            "reinstall must not duplicate manifest entries"
+        );
 
         let uninstall_result = handle_uninstall_with_result(&config, Some("git"), false, false)
             .await
@@ -629,32 +634,6 @@ mod tests {
 
         assert!(error.to_string().contains("newer than this Shine supports"));
         assert!(!config.presets_dir().join("app/git").exists());
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn install_is_idempotent() {
-        let _admin_guard = crate::test_support::admin_category_test_lock().await;
-        let (_guard, dir, config) = temp_home_config().await;
-
-        handle_install_approved(&config, Some("git"), false, false, true)
-            .await
-            .unwrap();
-        let manifest_first = load_manifest(&config).await;
-        let count_first = manifest_first.entries.len();
-
-        handle_install_approved(&config, Some("git"), false, false, true)
-            .await
-            .unwrap();
-        let manifest_second = load_manifest(&config).await;
-
-        assert_eq!(
-            manifest_second.entries.len(),
-            count_first,
-            "re-install must not duplicate manifest entries"
-        );
-
         fs::remove_dir_all(&dir).await.unwrap();
     }
 

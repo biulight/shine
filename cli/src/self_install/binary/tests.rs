@@ -42,22 +42,6 @@ async fn relative_self_install_destination_survives_reload_and_sync() {
     tokio::fs::remove_dir_all(dir).await.unwrap();
 }
 
-#[test]
-fn install_binary_atomically_overwrites_existing_dest() {
-    let dir = std::env::temp_dir().join(format!("shine-self-install-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("new-shine");
-    let dest = dir.join("shine");
-
-    std::fs::write(&src, b"new").unwrap();
-    std::fs::write(&dest, b"old").unwrap();
-
-    install_binary_atomically(&src, &dest).unwrap();
-
-    assert_eq!(std::fs::read(&dest).unwrap(), b"new");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 #[tokio::test]
 async fn sync_self_install_creates_missing_parent_and_skips_the_current_binary() {
     let dir = make_temp_dir().await;

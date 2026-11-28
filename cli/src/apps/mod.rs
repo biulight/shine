@@ -275,6 +275,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(path, cat_dir.join("shine.toml"));
+        let content = fs::read_to_string(&path).await.unwrap();
+        assert!(content.contains("dest = \"~/.config/my-app\""));
         assert!(!overwritten);
         assert_eq!(categories.len(), 1);
         assert_eq!(
@@ -294,28 +296,6 @@ mod tests {
             categories[0].files[0].target_rel,
             PathBuf::from("config.toml")
         );
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn init_template_refuses_existing_file_unless_forced() {
-        let dir = make_temp_dir().await;
-        fs::write(dir.join("shine.toml"), b"old").await.unwrap();
-
-        let err = shine_core::init_template::write_shine_toml_template(&dir, false, APP_TEMPLATE)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("use --force to overwrite"),
-            "unexpected error: {err:#}"
-        );
-        assert_eq!(fs::read(dir.join("shine.toml")).await.unwrap(), b"old");
-
-        let (_path, overwritten) =
-            shine_core::init_template::write_shine_toml_template(&dir, true, APP_TEMPLATE).unwrap();
-        assert!(overwritten);
-        let content = fs::read_to_string(dir.join("shine.toml")).await.unwrap();
-        assert!(content.contains("dest = \"~/.config/my-app\""));
 
         fs::remove_dir_all(&dir).await.unwrap();
     }

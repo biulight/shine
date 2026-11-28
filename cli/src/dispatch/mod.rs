@@ -9,8 +9,6 @@ mod system;
 use anyhow::{Result, bail};
 #[cfg(test)]
 use clap::Parser;
-#[cfg(test)]
-use cli::{commands::CompletionShell, completion};
 
 use crate as cli;
 use crate::{

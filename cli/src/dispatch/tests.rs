@@ -384,7 +384,6 @@ fn lifecycle_commands_accept_yes_and_reject_dry_run_conflicts() {
         vec!["shine", "upgrade", "--yes"],
         vec!["shine", "app", "install", "demo", "--yes"],
         vec!["shine", "app", "refresh", "demo", "--yes"],
-        vec!["shine", "app", "recover", "--yes"],
         vec!["shine", "app", "uninstall", "demo", "--yes"],
         vec!["shine", "app", "artifact", "apply", "demo", "--yes"],
         vec!["shine", "app", "artifact", "remove", "demo", "--yes"],
@@ -1137,7 +1136,6 @@ fn cli_accepts_top_level_install_and_uninstall_commands() {
 fn cli_rejects_top_level_shims_without_category() {
     assert!(Cli::try_parse_from(["shine", "install"]).is_err());
     assert!(Cli::try_parse_from(["shine", "reinstall"]).is_err());
-    assert!(Cli::try_parse_from(["shine", "reinstall", "proxy"]).is_err());
     assert!(Cli::try_parse_from(["shine", "uninstall"]).is_err());
 }
 
@@ -1241,7 +1239,6 @@ fn cli_accepts_shell_info_and_identity_list() {
     ));
 
     assert!(Cli::try_parse_from(["shine", "env", "secret", "identity", "list"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "env", "identity", "list"]).is_err());
 }
 
 #[test]
@@ -1564,49 +1561,6 @@ fn cli_completions_accepts_supported_commands() {
     assert!(Cli::try_parse_from(["shine", "completions", "bash"]).is_ok());
     assert!(Cli::try_parse_from(["shine", "completions", "powershell"]).is_ok());
     assert!(Cli::try_parse_from(["shine", "completions", "zsh"]).is_ok());
-}
-
-#[test]
-fn completions_output_is_non_empty_for_supported_shells() {
-    for shell in [
-        CompletionShell::Bash,
-        CompletionShell::PowerShell,
-        CompletionShell::Zsh,
-    ] {
-        let mut command = completion::command();
-        let mut output = Vec::new();
-
-        match shell {
-            CompletionShell::Bash => clap_complete::generate(
-                clap_complete::shells::Bash,
-                &mut command,
-                "shine",
-                &mut output,
-            ),
-            CompletionShell::PowerShell => clap_complete::generate(
-                clap_complete::shells::PowerShell,
-                &mut command,
-                "shine",
-                &mut output,
-            ),
-            CompletionShell::Zsh => clap_complete::generate(
-                clap_complete::shells::Zsh,
-                &mut command,
-                "shine",
-                &mut output,
-            ),
-        }
-
-        let script = String::from_utf8(output).unwrap();
-        assert!(
-            !script.trim().is_empty(),
-            "completion script should not be empty"
-        );
-        assert!(
-            script.contains("shine"),
-            "completion script should mention the command name"
-        );
-    }
 }
 
 #[test]

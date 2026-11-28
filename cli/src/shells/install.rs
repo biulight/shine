@@ -1318,16 +1318,6 @@ mod tests {
                 .exists(),
             "preset should exist after install"
         );
-        let first_bin_entry = fs::read_dir(config.bin_dir())
-            .await
-            .unwrap()
-            .next_entry()
-            .await
-            .unwrap();
-        assert!(
-            first_bin_entry.is_some(),
-            "bin dir should have symlinks after install"
-        );
         // symlinks use stem names (no .sh suffix)
         assert!(
             config.bin_dir().join("setproxy").exists(),
@@ -1370,28 +1360,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completion_install_writes_snippet_to_shell_config() {
-        let dir = make_temp_dir().await;
-        let config = Config::new_for_test(&dir);
-
-        handle_completion_install(&config).await.unwrap();
-
-        let config_path = get_shell_config_path(&config.shell_type, &config.home_dir).unwrap();
-        let content = fs::read_to_string(&config_path).await.unwrap();
-        assert!(
-            content.contains(super::super::SENTINEL_START),
-            "sentinel should be present"
-        );
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn completion_install_updates_profile_without_installing_presets() {
         let dir = make_temp_dir().await;
         let config = Config::new_for_test(&dir);
 
         handle_completion_install(&config).await.unwrap();
 
+        let startup_path = get_shell_config_path(&config.shell_type, &config.home_dir).unwrap();
+        let startup = fs::read_to_string(startup_path).await.unwrap();
+        assert!(startup.contains(super::super::SENTINEL_START));
         let profile = fs::read_to_string(managed_shell_profile_path(&config))
             .await
             .unwrap();
@@ -1411,6 +1388,7 @@ mod tests {
             !config.presets_dir().join("shell/proxy").exists(),
             "completion install must not extract or install shell presets"
         );
+        fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -1765,6 +1743,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(path, cat_dir.join("shine.toml"));
+        let content = fs::read_to_string(&path).await.unwrap();
+        assert!(content.contains("target = \"mytool\""));
         assert!(!overwritten);
         assert_eq!(categories.len(), 1);
         assert_eq!(
@@ -1778,29 +1758,6 @@ mod tests {
         assert_eq!(categories[0].files[0].command_name, "mytool");
         assert!(!categories[0].files[0].needs_source);
         assert!(categories[0].files[0].permissions.is_none());
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn init_template_refuses_existing_file_unless_forced() {
-        let dir = make_temp_dir().await;
-        fs::write(dir.join("shine.toml"), b"old").await.unwrap();
-
-        let err = shine_core::init_template::write_shine_toml_template(&dir, false, SHELL_TEMPLATE)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("use --force to overwrite"),
-            "unexpected error: {err:#}"
-        );
-        assert_eq!(fs::read(dir.join("shine.toml")).await.unwrap(), b"old");
-
-        let (_path, overwritten) =
-            shine_core::init_template::write_shine_toml_template(&dir, true, SHELL_TEMPLATE)
-                .unwrap();
-        assert!(overwritten);
-        let content = fs::read_to_string(dir.join("shine.toml")).await.unwrap();
-        assert!(content.contains("target = \"mytool\""));
 
         fs::remove_dir_all(&dir).await.unwrap();
     }

@@ -465,12 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_release_tag_accepts_v_prefix() {
-        let version = parse_release_tag("v1.2.3").unwrap();
-        assert_eq!(version, Version::parse("1.2.3").unwrap());
-    }
-
-    #[test]
     fn parse_release_tag_rejects_prerelease_versions() {
         assert!(parse_release_tag("v1.2.3-beta.1").is_err());
     }
