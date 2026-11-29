@@ -56,11 +56,24 @@ Notes:
   `chore(release)` preparation commits are excluded from generated notes.
 - The `Preview` release is overwritten daily and marked prerelease with `make_latest: legacy`,
   so it never becomes the "latest" release that `shine update` resolves.
-- The Ubuntu quality job in `test.yml` installs `cargo-llvm-cov`/llvm-tools; coverage tooling is
-  available there. Unit and integration tests run separately on all three supported OS families with `fail-fast`
-  disabled so one platform failure does not hide the others. Each matrix job installs the pinned
-  Rust and Bun versions and invokes nextest through `mise exec`, so subprocesses launched from
-  temporary directories inherit concrete runtime paths instead of context-dependent mise shims.
+- Each Rust matrix job installs the pinned Rust and Bun versions and invokes nextest through
+  `mise exec` so subprocesses launched from temporary directories inherit concrete runtime paths.
+
+## Reading coverage reports
+
+Open the Actions run summary for Linux line coverage. It reports `shine-cli`, `shine-core`
+and TypeScript presets separately. Coverage percentages are informational.
+
+- Download `coverage-rust-linux` and open `html/index.html` to inspect missed lines, or use
+  `lcov.info` in an LCOV viewer. The Linux workspace nextest run collects hits from unit tests,
+  integration tests and instrumented CLI subprocesses. The denominator uses lines mapped by
+  the non-test `shine` executable under `cli/src` and `core/src`, excluding the exported
+  `cli/src/test_support.rs` helper. This filters inline test modules even in mixed source files.
+  Doctests and native macOS/Windows runs have separate test results.
+- Download `coverage-presets-linux` for Bun's LCOV. The percentage weights the reported
+  executable lines across tracked preset scripts. Compare it with the file count and missing
+  script list in the summary. Scripts exercised only in a child process can be absent from
+  the Bun test runner's trace.
 
 ## Documentation server deployment
 

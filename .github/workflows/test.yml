@@ -40,10 +40,17 @@ jobs:
           version: 2026.11.8
       - name: Install TypeScript dependencies
         run: bun install --frozen-lockfile
-      - name: Check Bun TypeScript sources
-        run: bun run --bun check:ts
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Check TypeScript and collect preset coverage
+        run: |
+          mise exec -- bun run --bun typecheck
+          mise exec -- bun run --bun test:ts --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir="$RUNNER_TEMP/coverage-presets"
+          python3 scripts/coverage-report.py presets "$RUNNER_TEMP/coverage-presets" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload preset coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-presets-linux
+          path: ${{ runner.temp }}/coverage-presets/lcov.info
+          if-no-files-found: error
       - uses: Swatinem/rust-cache@v2
       - name: Check code format
         run: cargo fmt -- --check
@@ -95,6 +102,45 @@ jobs:
         run: mise exec -- rustup target add ${{ matrix.target }}
       - name: Install nextest
         uses: taiki-e/install-action@nextest
+      - name: Install cargo-llvm-cov
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
       - name: Execute rust tests
+        if: runner.os != 'Linux'
         run: mise exec -- cargo nextest run --workspace --all-features --target ${{ matrix.target }} --no-fail-fast
+      - name: Execute Rust tests with coverage
+        if: runner.os == 'Linux'
+        env:
+          # Share profiles per binary across nextest processes to bound disk usage.
+          LLVM_PROFILE_FILE_NAME: shine-%4m.profraw
+          CARGO_LLVM_COV_TARGET_DIR: target
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage-rust"
+          mise exec -- cargo llvm-cov nextest --workspace --all-features --target ${{ matrix.target }} --no-fail-fast --lcov --skip-functions --output-path "$RUNNER_TEMP/coverage-rust/tests.info"
+      - name: Report Rust production line coverage
+        if: runner.os == 'Linux'
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          llvm_bin="$(mise exec -- rustc --print target-libdir)/../bin"
+          report="$RUNNER_TEMP/coverage-rust"
+          "$llvm_bin/llvm-cov" export --empty-profile --format=lcov --skip-functions \
+            "target/$RUST_TARGET/debug/shine" > "$report/baseline.info"
+          python3 scripts/coverage-report.py rust "$report" >> "$GITHUB_STEP_SUMMARY"
+          if ! command -v genhtml >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y lcov
+          fi
+          genhtml "$report/lcov.info" --output-directory "$report/html" --quiet
+      - name: Upload Rust coverage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-rust-linux
+          path: |
+            ${{ runner.temp }}/coverage-rust/lcov.info
+            ${{ runner.temp }}/coverage-rust/html
+          if-no-files-found: error
