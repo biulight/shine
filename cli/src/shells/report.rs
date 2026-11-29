@@ -130,21 +130,21 @@ pub async fn handle_list_with_presets_note(
     config: &crate::config::Config,
     print_presets_note: bool,
 ) -> anyhow::Result<()> {
+    let overlay = config.active_presets_overlay_dir();
     if print_presets_note {
-        crate::config::print_presets_note(config);
+        crate::config::print_presets_note_with_overlay(config, overlay);
     }
-    // A pristine embedded catalog needs no runtime state, including external-code trust.
-    let mut categories =
-        if !config.is_external_presets && config.active_presets_overlay_dir().is_none() {
-            metadata::load_embedded_categories(None)?
-        } else {
-            metadata::load_active_categories(config, None).await?
-        };
+    let catalog = crate::core_runtime::for_shell_catalog(config, overlay).await?;
+    print_categories(catalog.shell_categories(None)?);
+    Ok(())
+}
+
+pub(crate) fn print_categories(mut categories: Vec<metadata::ShellCategory>) {
     categories.retain(|category| !category.files.is_empty());
 
     if categories.is_empty() {
         println!("{}", colors::dim("No shell preset categories found."));
-        return Ok(());
+        return;
     }
 
     println!("{}\n", colors::bold("Shell Preset Categories"));
@@ -216,16 +216,22 @@ pub async fn handle_list_with_presets_note(
             "After installation, commands are available directly by name (e.g. `setproxy`)."
         )
     );
-
-    Ok(())
 }
 
 pub async fn handle_info(config: &crate::config::Config, target: &str) -> anyhow::Result<()> {
+    let overlay = crate::config::print_presets_note_and_get_overlay(config);
+    let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
+    print_info(&service, target).await
+}
+
+pub(crate) async fn print_info(
+    service: &crate::core_runtime::ConfiguredFrontend,
+    target: &str,
+) -> anyhow::Result<()> {
     use crate::status::{ShellRow, ShellRowStatus};
     use anyhow::bail;
 
-    crate::config::print_presets_note(config);
-    let categories = metadata::load_active_categories(config, None).await?;
+    let categories = service.runtime().shell_categories(None)?;
     if target.trim().is_empty() {
         bail!("shell info target must not be empty");
     }
@@ -285,7 +291,7 @@ pub async fn handle_info(config: &crate::config::Config, target: &str) -> anyhow
         }
     };
 
-    let rows = crate::status::build_shell_rows(config).await?;
+    let rows = crate::status::inspect_shell_rows(service).await?;
     let category_name = escape_controls(&category.name);
     if let Some(description) = &category.description {
         println!(
@@ -405,25 +411,15 @@ mod info_tests {
     use super::*;
 
     #[tokio::test]
-    async fn embedded_shell_info_accepts_category_command_and_canonical_target() {
+    async fn embedded_shell_info_resolves_valid_targets_and_rejects_invalid_ones() {
         let dir = crate::test_support::make_temp_dir("shine-shell-info").await;
         let config = crate::test_support::test_config(&dir);
-
-        handle_info(&config, "proxy").await.unwrap();
-        handle_info(&config, "setproxy").await.unwrap();
-        handle_info(&config, "proxy/setproxy").await.unwrap();
-
-        tokio::fs::remove_dir_all(dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn shell_info_rejects_unknown_and_empty_targets() {
-        let dir = crate::test_support::make_temp_dir("shine-shell-info-errors").await;
-        let config = crate::test_support::test_config(&dir);
-
-        assert!(handle_info(&config, "").await.is_err());
-        assert!(handle_info(&config, "not-a-preset").await.is_err());
-
+        for target in ["proxy", "setproxy", "proxy/setproxy"] {
+            handle_info(&config, target).await.unwrap();
+        }
+        for target in ["", "not-a-preset"] {
+            assert!(handle_info(&config, target).await.is_err(), "{target:?}");
+        }
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 }

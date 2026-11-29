@@ -9,8 +9,6 @@ mod system;
 use anyhow::{Result, bail};
 #[cfg(test)]
 use clap::Parser;
-#[cfg(test)]
-use cli::{commands::CompletionShell, completion};
 
 use crate as cli;
 use crate::{
@@ -41,7 +39,7 @@ use cli::preset_commands::{
 use cli::self_install::{
     handle_config_upgrade, handle_self_install, handle_self_upgrade, handle_update,
 };
-use cli::shim::{handle_install_shim_approved, handle_uninstall_shim_approved};
+use cli::shim::{handle_install_shim, handle_uninstall_shim_approved};
 
 pub async fn run(cli: Cli) -> Result<()> {
     cli::with_full_upgrade_plan(
@@ -107,10 +105,11 @@ async fn run_command(cli: Cli) -> Result<()> {
         },
         Commands::Install {
             target,
+            dry_run,
             replace_managed,
             yes,
             ..
-        } => handle_install_shim_approved(&config, &target, replace_managed, yes).await,
+        } => handle_install_shim(&config, &target, dry_run, replace_managed, yes).await,
         Commands::Uninstall {
             target,
             force,
@@ -155,7 +154,7 @@ async fn run_command(cli: Cli) -> Result<()> {
         Commands::Preset { command } => preset::dispatch(&config, command).await,
         Commands::List { available, kind } => {
             if available {
-                handle_available_list(&config, kind).await
+                Box::pin(handle_available_list(&config, kind)).await
             } else {
                 Box::pin(list::handle_list(&config)).await
             }
@@ -269,12 +268,15 @@ async fn handle_available_list(config: &Config, kind: Option<ResourceKind>) -> R
         Some(ResourceKind::Shell) => Box::pin(shells::handle_list(config)).await,
         Some(ResourceKind::Sys) => Box::pin(sys::handle_list(config, false)).await,
         None => {
-            config::print_presets_note(config);
-            Box::pin(shells::handle_list_with_presets_note(config, false)).await?;
+            let overlay = config::print_presets_note_and_get_overlay(config);
+            let runtime = cli::core_runtime::for_shell_catalog(config, overlay).await?;
+            shells::print_categories(runtime.shell_categories(None)?);
             println!();
-            Box::pin(apps::handle_list_with_presets_note(config, false)).await?;
+            let runtime = cli::core_runtime::into_configured_catalog(config, runtime).await?;
+            apps::print_categories(&runtime.app_categories(None)?);
             println!();
-            Box::pin(sys::print_list(config, false)).await
+            let os = sys::detect_os_id().await?;
+            sys::print_list(config, false, Some(&os), runtime.available_sys_manifests()?)
         }
     }
 }

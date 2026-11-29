@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, mock, onTestFinished, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -14,15 +14,17 @@ import {
   type BoundFiles,
 } from "./build";
 
-const tempDirs: string[] = [];
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "shine-clash-verge-"));
-  tempDirs.push(dir);
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
-afterEach(() => {
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+
+function writeYamlFixture(name: string, contents: string, dir = tempDir()): string {
+  const file = join(dir, name);
+  writeFileSync(file, contents);
+  return file;
+}
 
 function profilesFixture(file = "merge.yaml"): string {
   return `current: remote-id
@@ -45,8 +47,7 @@ items:
 describe("resolveBoundFiles", () => {
   test("resolves every enhancement bound to the active subscription", () => {
     const dir = tempDir();
-    const profiles = join(dir, "profiles.yaml");
-    writeFileSync(profiles, profilesFixture());
+    const profiles = writeYamlFixture("profiles.yaml", profilesFixture(), dir);
 
     expect(resolveBoundFiles(profiles)).toEqual({
       merge: join(dir, "profiles", "merge.yaml"),
@@ -57,25 +58,19 @@ describe("resolveBoundFiles", () => {
   });
 
   test("does not fall back to global enhancements when a binding is absent", () => {
-    const dir = tempDir();
-    const profiles = join(dir, "profiles.yaml");
-    writeFileSync(profiles, profilesFixture().replace("      rules: rules-id\n", ""));
+    const profiles = writeYamlFixture("profiles.yaml", profilesFixture().replace("      rules: rules-id\n", ""));
     expect(resolveBoundFiles(profiles)).toBeNull();
   });
 
   test("rejects a bound filename outside the profiles directory", () => {
-    const dir = tempDir();
-    const profiles = join(dir, "profiles.yaml");
-    writeFileSync(profiles, profilesFixture("../profiles.yaml"));
+    const profiles = writeYamlFixture("profiles.yaml", profilesFixture("../profiles.yaml"));
     expect(resolveBoundFiles(profiles)).toBeNull();
   });
 });
 
 test("renderPayload splits the composite source into CVR 2.x editor documents", () => {
-  const dir = tempDir();
-  const source = join(dir, "merge.yaml");
-  writeFileSync(
-    source,
+  const source = writeYamlFixture(
+    "merge.yaml",
     `proxies:
   - { name: LAN-SOCKS, type: socks5, server: 127.0.0.1, port: 1080 }
 proxy-groups:
@@ -102,10 +97,8 @@ prepend-rules:
 });
 
 test("renderPayload derives arbitrary provider names from the composite source", () => {
-  const dir = tempDir();
-  const source = join(dir, "merge.yaml");
-  writeFileSync(
-    source,
+  const source = writeYamlFixture(
+    "merge.yaml",
     `rule-providers:
   renamed-provider: { type: file, path: ./renamed.list }
   office / lab: { type: http, url: https://example.test/office.list }
@@ -116,10 +109,8 @@ test("renderPayload derives arbitrary provider names from the composite source",
 });
 
 test("HTTP mode remains remote and does not reference built-in local files", () => {
-  const dir = tempDir();
-  const source = join(dir, "merge.yaml");
-  writeFileSync(
-    source,
+  const source = writeYamlFixture(
+    "merge.yaml",
     `rule-providers:
   lan:
     type: http
@@ -148,22 +139,17 @@ test("HTTP mode remains remote and does not reference built-in local files", () 
 
 test("renderPayload treats missing, null, or empty rule-providers as empty", () => {
   const dir = tempDir();
-  const missing = join(dir, "missing.yaml");
-  const nullMapping = join(dir, "null.yaml");
-  const emptyMapping = join(dir, "empty.yaml");
-  writeFileSync(missing, "dns: {}\n");
-  writeFileSync(nullMapping, "rule-providers: null\n");
-  writeFileSync(emptyMapping, "rule-providers: {}\n");
-
-  expect(renderPayload(missing).providers).toEqual([]);
-  expect(renderPayload(nullMapping).providers).toEqual([]);
-  expect(renderPayload(emptyMapping).providers).toEqual([]);
+  for (const [file, contents] of [
+    ["missing.yaml", "dns: {}\n"],
+    ["null.yaml", "rule-providers: null\n"],
+    ["empty.yaml", "rule-providers: {}\n"],
+  ] as const) {
+    expect(renderPayload(writeYamlFixture(file, contents, dir)).providers).toEqual([]);
+  }
 });
 
 test.each(["[]", "provider-name"])("renderPayload rejects non-mapping rule-providers: %s", (value) => {
-  const dir = tempDir();
-  const source = join(dir, "merge.yaml");
-  writeFileSync(source, `rule-providers: ${value}\n`);
+  const source = writeYamlFixture("merge.yaml", `rule-providers: ${value}\n`);
 
   expect(() => renderPayload(source)).toThrow("'rule-providers' must be a YAML mapping");
 });
@@ -178,55 +164,33 @@ test("refreshProviders skips an empty provider set", async () => {
   expect(await refreshProviders([])).toBe("skipped");
 });
 
+const controller = "http://127.0.0.1:9097";
+const authorization = { Authorization: "Bearer controller-secret" };
+
 test("refreshProviders authenticates and reports partial controller failure", async () => {
-  const requests: Array<{ input: string; init: RequestInit }> = [];
-  const result = await refreshProviders(
-    ["lan", "office"],
-    async (input, init) => {
-      requests.push({ input, init });
-      return new Response(null, { status: input.endsWith("/lan") ? 204 : 401 });
-    },
-    "http://127.0.0.1:9097/",
-    "controller-secret",
+  const fetcher = mock(async (input: string, _init: RequestInit) =>
+    new Response(null, { status: input.endsWith("/lan") ? 204 : 401 })
   );
+  const result = await refreshProviders(["lan", "office"], fetcher, controller + "/", "controller-secret");
 
   expect(result).toBe("failed");
-  expect(requests).toEqual([
-    {
-      input: "http://127.0.0.1:9097/providers/rules/lan",
-      init: { method: "PUT", headers: { Authorization: "Bearer controller-secret" } },
-    },
-    {
-      input: "http://127.0.0.1:9097/providers/rules/office",
-      init: { method: "PUT", headers: { Authorization: "Bearer controller-secret" } },
-    },
+  const put = { method: "PUT", headers: authorization };
+  expect(fetcher.mock.calls).toEqual([
+    [controller + "/providers/rules/lan", put],
+    [controller + "/providers/rules/office", put],
   ]);
 });
 
-test("closeConnections drops existing traffic through the authenticated controller", async () => {
-  const requests: Array<{ input: string; init: RequestInit }> = [];
-  const result = await closeConnections("http://127.0.0.1:9097", "controller-secret", async (input, init) => {
-    requests.push({ input, init });
-    return new Response(null, { status: 204 });
-  });
-
-  expect(result).toBe("closed");
-  expect(requests).toEqual([
-    {
-      input: "http://127.0.0.1:9097/connections",
-      init: { method: "DELETE", headers: { Authorization: "Bearer controller-secret" } },
-    },
-  ]);
+test.each([
+  [204, "controller-secret", authorization, "closed"],
+  [401, "", {}, "failed"],
+] as const)("closeConnections sends DELETE and handles HTTP %i", async (status, token, headers, expected) => {
+  const fetcher = mock(async (_input: string, _init: RequestInit) => new Response(null, { status }));
+  expect(await closeConnections(controller, token, fetcher)).toBe(expected);
+  expect(fetcher.mock.calls).toEqual([[controller + "/connections", { method: "DELETE", headers }]]);
 });
 
-test("closeConnections reports a controller rejection", async () => {
-  const result = await closeConnections("http://127.0.0.1:9097", "", async () =>
-    new Response(null, { status: 401 }),
-  );
-  expect(result).toBe("failed");
-});
-
-test("installPayload is idempotent and marks every managed copy", () => {
+function bindingFixture(merge: string) {
   const dir = tempDir();
   const targetDir = join(dir, "profiles");
   mkdirSync(targetDir);
@@ -234,7 +198,11 @@ test("installPayload is idempotent and marks every managed copy", () => {
     ["merge", "rules", "proxies", "groups"].map((kind) => [kind, join(targetDir, `${kind}.yaml`)]),
   ) as BoundFiles;
   const editor = "prepend: []\nappend: []\ndelete: []\n";
-  const payload = { merge: "{}\n", rules: editor, proxies: editor, groups: editor };
+  return { targets, payload: { merge, rules: editor, proxies: editor, groups: editor } };
+}
+
+test("installPayload is idempotent and marks every managed copy", () => {
+  const { targets, payload } = bindingFixture("{}\n");
 
   expect(installPayload(payload, targets)).toBe("changed");
   for (const [kind, target] of Object.entries(targets)) {
@@ -247,61 +215,16 @@ test("installPayload is idempotent and marks every managed copy", () => {
   expect(installPayload(payload, targets)).toBe("current");
 });
 
-test("syncPayload refreshes current providers and closes existing connections", async () => {
-  const dir = tempDir();
-  const targetDir = join(dir, "profiles");
-  mkdirSync(targetDir);
-  const targets = Object.fromEntries(
-    ["merge", "rules", "proxies", "groups"].map((kind) => [kind, join(targetDir, `${kind}.yaml`)]),
-  ) as BoundFiles;
-  const editor = "prepend: []\nappend: []\ndelete: []\n";
-  const payload = { merge: "rule-providers: {}\n", rules: editor, proxies: editor, groups: editor };
-  expect(installPayload(payload, targets)).toBe("changed");
-  const requests: string[] = [];
+test.each([
+  { current: true, provider: "lan", result: "refreshed", paths: ["/providers/rules/lan", "/connections"] },
+  { current: false, provider: "new-provider", result: "bindings-updated", paths: [] },
+])("syncPayload returns $result for $provider", async ({ current, provider, result, paths }) => {
+  const { targets, payload } = bindingFixture("rule-providers: {}\n");
+  if (current) expect(installPayload(payload, targets)).toBe("changed");
+  const fetcher = mock(async (_input: string) => new Response(null, { status: 204 }));
 
-  expect(
-    await syncPayload(
-      payload,
-      ["lan"],
-      targets,
-      async (input) => {
-        requests.push(input);
-        return new Response(null, { status: 204 });
-      },
-      "http://127.0.0.1:9097",
-      "",
-    ),
-  ).toBe("refreshed");
-  expect(requests).toEqual([
-    "http://127.0.0.1:9097/providers/rules/lan",
-    "http://127.0.0.1:9097/connections",
-  ]);
-});
-
-test("syncPayload writes changed bindings without contacting unloaded providers", async () => {
-  const dir = tempDir();
-  const targetDir = join(dir, "profiles");
-  mkdirSync(targetDir);
-  const targets = Object.fromEntries(
-    ["merge", "rules", "proxies", "groups"].map((kind) => [kind, join(targetDir, `${kind}.yaml`)]),
-  ) as BoundFiles;
-  const editor = "prepend: []\nappend: []\ndelete: []\n";
-  let requests = 0;
-
-  expect(
-    await syncPayload(
-      { merge: "rule-providers: {}\n", rules: editor, proxies: editor, groups: editor },
-      ["new-provider"],
-      targets,
-      async () => {
-        requests += 1;
-        return new Response(null, { status: 204 });
-      },
-      "http://127.0.0.1:9097",
-      "",
-    ),
-  ).toBe("bindings-updated");
-  expect(requests).toBe(0);
+  expect(await syncPayload(payload, [provider], targets, fetcher, controller, "")).toBe(result);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(paths.map((path) => controller + path));
 });
 
 test("the example exposes the composite source keys", () => {

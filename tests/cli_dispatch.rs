@@ -2,7 +2,7 @@
 use std::{
     fs,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 struct Fixture(PathBuf);
@@ -17,6 +17,38 @@ impl Fixture {
     fn command(&self) -> Command {
         self.configure(Command::new(env!("CARGO_BIN_EXE_shine")))
     }
+    fn run_with_presets(&self, presets: &std::path::Path, args: &[&str]) -> Output {
+        self.command()
+            .env("SHINE_PRESETS", presets)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn run_no_color(&self, args: &[&str]) -> Output {
+        self.command()
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn run_without_sudo_user(&self, args: &[&str]) -> Output {
+        self.command()
+            .env_remove("SUDO_USER")
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn run_expect_code(&self, args: &[&str], code: i32) -> Output {
+        let output = self.run_no_color(args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+        output
+    }
+
     fn configure(&self, mut command: Command) -> Command {
         command
             .current_dir(&self.0)
@@ -33,6 +65,25 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn configure_color(command: &mut Command, no_color: bool, force_color: Option<&str>) {
+    command.env("TERM", "xterm-256color");
+    for key in [
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+        "CLICOLOR",
+        "IGNORE_IS_TERMINAL",
+    ] {
+        command.env_remove(key);
+    }
+    if no_color {
+        command.env("NO_COLOR", "1");
+    }
+    if let Some(key) = force_color {
+        command.env(key, "1");
     }
 }
 
@@ -85,12 +136,7 @@ fn converged_upgrade_does_not_initialize_an_empty_configuration() {
         vec!["upgrade", "--yes"],
         vec!["upgrade", "--verbose", "--full-plan"],
     ] {
-        let output = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(&args)
-            .output()
-            .unwrap();
+        let output = fixture.run_no_color(&args);
         assert!(output.status.success(), "{args:?}: {output:?}");
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("Nothing to upgrade."),
@@ -122,21 +168,13 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     )
     .unwrap();
     fs::write(shell.join(script), "# Never executed\n").unwrap();
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
-    };
     for args in [
         vec!["app", "install", "demo", "--yes"],
         vec!["trust", "grant", "shell/demo/tool", "--yes"],
         vec!["shell", "install", "demo", "--yes"],
         vec!["sys", "apply", "--yes", "--", "plain"],
     ] {
-        let output = run(&args);
+        let output = fixture.run_no_color(&args);
         assert!(output.status.success(), "{args:?}: {output:?}");
     }
     // No-op planning must not depend on the advisory version gate or recreate
@@ -172,7 +210,7 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
                 args.push(target);
             }
             args.extend(options);
-            let output = run(&args);
+            let output = fixture.run_no_color(&args);
             assert!(output.status.success(), "{args:?}: {output:?}");
             let text = String::from_utf8_lossy(&output.stdout);
             assert!(text.contains("Nothing to upgrade."), "{args:?}: {output:?}");
@@ -188,7 +226,7 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     }
     fs::remove_file(state.join("config.toml")).unwrap();
     let before = upgrade_tree_state(&fixture.0);
-    let output = run(&["upgrade", "--yes"]);
+    let output = fixture.run_no_color(&["upgrade", "--yes"]);
     assert!(output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("Nothing to upgrade."),
@@ -214,19 +252,11 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
         "latest_version": env!("CARGO_PKG_VERSION"),
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
-    };
     for args in [
         vec!["trust", "grant", "shell/demo/tool", "--yes"],
         vec!["shell", "install", "demo", "--yes"],
     ] {
-        let output = run(&args);
+        let output = fixture.run_no_color(&args);
         assert!(output.status.success(), "{output:?}");
     }
     let trust = fs::read(state.join("trust.toml")).unwrap();
@@ -236,7 +266,7 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
         metadata.replace("'old'", "'new'"),
     )
     .unwrap();
-    let denied = run(&["upgrade", "demo"]);
+    let denied = fixture.run_no_color(&["upgrade", "demo"]);
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
     assert!(
         String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
@@ -250,11 +280,11 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
         fs::read(state.join("shell-manifest.toml")).unwrap(),
         receipt
     );
-    let applied = run(&["upgrade", "demo", "--yes"]);
+    let applied = fixture.run_no_color(&["upgrade", "demo", "--yes"]);
     assert!(applied.status.success(), "{applied:?}");
     assert_eq!(fs::read(state.join("trust.toml")).unwrap(), trust);
     let before = upgrade_tree_state(&fixture.0);
-    let noop = run(&["upgrade", "demo", "--verbose", "--full-plan"]);
+    let noop = fixture.run_no_color(&["upgrade", "demo", "--verbose", "--full-plan"]);
     assert!(noop.status.success(), "{noop:?}");
     assert!(String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."));
     assert_eq!(upgrade_tree_state(&fixture.0), before);
@@ -264,7 +294,7 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
         .permissions();
     fs::remove_file(state.join("trust.toml")).unwrap();
     let before = upgrade_tree_state(&fixture.0);
-    let noop = run(&["upgrade", "demo"]);
+    let noop = fixture.run_no_color(&["upgrade", "demo"]);
     assert!(noop.status.success(), "{noop:?}");
     assert!(String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."));
     assert_eq!(upgrade_tree_state(&fixture.0), before);
@@ -279,7 +309,7 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     let current_profile = fs::read(&profile).unwrap();
     fs::write(&profile, "outdated profile\n").unwrap();
     let receipt = fs::read(state.join("shell-manifest.toml")).unwrap();
-    let denied = run(&["upgrade", "demo"]);
+    let denied = fixture.run_no_color(&["upgrade", "demo"]);
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
     assert!(
         String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
@@ -291,14 +321,14 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
         fs::read(state.join("shell-manifest.toml")).unwrap(),
         receipt
     );
-    let repaired = run(&["upgrade", "demo", "--yes"]);
+    let repaired = fixture.run_no_color(&["upgrade", "demo", "--yes"]);
     assert!(repaired.status.success(), "{repaired:?}");
     assert_eq!(fs::read(&profile).unwrap(), current_profile);
     assert_eq!(fs::read(state.join("trust.toml")).unwrap(), trust);
     // Changed code still needs a matching grant with --yes; snapshot-only
     // convergence cannot be used to bypass the external-code boundary.
     fs::write(preset.join(script), "# Changed code\n").unwrap();
-    let blocked = run(&["upgrade", "demo", "--yes"]);
+    let blocked = fixture.run_no_color(&["upgrade", "demo", "--yes"]);
     assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
     assert!(
         String::from_utf8_lossy(&blocked.stdout).contains("shell_external_code_not_allowed"),
@@ -392,6 +422,73 @@ fn display_path_fixture() -> Fixture {
     fs::rename(&fixture.0, &root).unwrap();
     fixture.0 = root;
     fixture
+}
+
+#[test]
+fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
+    let f = Fixture::new();
+    let app = f.0.join("overlay/app/demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("shine.toml"),
+        "dest='~/.demo'\n[[files]]\nsource='config'\n",
+    )
+    .unwrap();
+    fs::write(app.join("config"), "demo").unwrap();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let global = state.join("config.toml");
+    fs::write(&global, "presets_overlay_dir='../overlay'\n").unwrap();
+    let child = f.0.join("project/child");
+    fs::create_dir_all(&child).unwrap();
+    let project = f.0.join("project/shine.config.toml");
+
+    fs::write(
+        &project,
+        "presets_dir='../overlay'\npresets_overlay_git=false\nschema_version='unused'\n",
+    )
+    .unwrap();
+    let preview = f
+        .command()
+        .current_dir(&child)
+        .args(["preset", "migrate", "--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+
+    for path in [&project, &global] {
+        fs::write(path, "presets_dir = [ 'PRIVATE_CONFIG_MARKER'\n").unwrap();
+        let before = upgrade_tree_state(&f.0);
+        for mode in ["--dry-run", "--yes"] {
+            let output = f
+                .command()
+                .current_dir(&child)
+                .args(["preset", "migrate", mode, "--format", "json"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains(path.file_name().unwrap().to_str().unwrap()),
+                "{error}"
+            );
+            assert!(
+                error.contains("contents omitted") && !error.contains("PRIVATE_CONFIG_MARKER"),
+                "{error}"
+            );
+            assert_eq!(upgrade_tree_state(&f.0), before);
+        }
+        fs::remove_file(path).unwrap();
+    }
+    fs::create_dir(&project).unwrap();
+    let output = f
+        .command()
+        .current_dir(&child)
+        .args(["preset", "migrate", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
 }
 
 #[test]
@@ -556,19 +653,8 @@ fn migration_diff_colors_follow_stdout_and_leave_json_and_sources_unchanged() {
         command
             .args(["preset", "migrate"])
             .arg(&root)
-            .arg("--dry-run")
-            .env("TERM", "xterm-256color")
-            .env_remove("NO_COLOR")
-            .env_remove("FORCE_COLOR")
-            .env_remove("CLICOLOR")
-            .env_remove("CLICOLOR_FORCE")
-            .env_remove("IGNORE_IS_TERMINAL");
-        if no_color {
-            command.env("NO_COLOR", "1");
-        }
-        if let Some(key) = force_color {
-            command.env(key, "1");
-        }
+            .arg("--dry-run");
+        configure_color(&mut command, no_color, force_color);
         if json {
             command.args(["--format", "json"]);
         }
@@ -614,6 +700,56 @@ fn migration_diff_colors_follow_stdout_and_leave_json_and_sources_unchanged() {
         );
         assert!(!fixture.0.join("state").exists());
     }
+}
+
+#[test]
+fn project_migration_keeps_the_global_mirror_read_only() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let app = state.join("overlay/app/demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "presets_overlay_git='https://example.invalid/presets.git'\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("shine.toml"),
+        "dest='~/.demo'\n[[files]]\nsource='config'\n",
+    )
+    .unwrap();
+    fs::write(app.join("config"), "demo").unwrap();
+    fs::write(
+        fixture.0.join("shine.config.toml"),
+        "presets_dir='state/overlay'\npresets_overlay_dir='team'\n",
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&fixture.0);
+    for target in [None, Some(&app)] {
+        let mut cmd = fixture.command();
+        cmd.env("SHINE_CONFIG_DIR", "state")
+            .args(["preset", "migrate"]);
+        if let Some(path) = target {
+            cmd.arg(path);
+        }
+        let preview = cmd
+            .args(["--dry-run", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(preview.status.code(), Some(1), "{preview:?}");
+        let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(report["summary"]["changes"], 0);
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |d| d["code"] == "managed_overlay_read_only" && d["source_layer"] == "external"
+                )
+        );
+    }
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
 }
 
 #[test]
@@ -741,12 +877,7 @@ fn broker_lookup_errors_encode_names_without_repairing_or_creating_policies() {
             "not-executed",
         ],
     ] {
-        let out = f
-            .command()
-            .env("NO_COLOR", "1")
-            .args(&args)
-            .output()
-            .unwrap();
+        let out = f.run_no_color(&args);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(out.stdout.is_empty());
         let text = String::from_utf8(out.stderr).unwrap();
@@ -838,12 +969,7 @@ fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() 
         );
         let original = toml::to_string(&manifest).unwrap();
         fs::write(state.join("tasks.toml"), &original).unwrap();
-        let out = f
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["task", "run", "demo"])
-            .output()
-            .unwrap();
+        let out = f.run_no_color(&["task", "run", "demo"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(out.stdout.is_empty());
         let stderr = String::from_utf8(out.stderr).unwrap();
@@ -891,12 +1017,7 @@ fn verbose_pull_non_repository_notice_encodes_selected_path() {
         "latest_version": env!("CARGO_PKG_VERSION"),
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
-    let out = f
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["update", "--pull", "--verbose"])
-        .output()
-        .unwrap();
+    let out = f.run_no_color(&["update", "--pull", "--verbose"]);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("not a Git repository:") && text.contains("Nothing to pull."));
@@ -1003,19 +1124,8 @@ fn sys_bootstrap_numbered_review_keeps_color_modes_and_requires_approval() {
             let mut command = fixture.command();
             command
                 .args(["sys", "bootstrap", "--", "--help"])
-                .env("SHELL", "/bin/bash")
-                .env("TERM", "xterm-256color")
-                .env_remove("NO_COLOR")
-                .env_remove("FORCE_COLOR")
-                .env_remove("CLICOLOR_FORCE")
-                .env_remove("CLICOLOR")
-                .env_remove("IGNORE_IS_TERMINAL");
-            if no_color {
-                command.env("NO_COLOR", "1");
-            }
-            if force_color {
-                command.env("FORCE_COLOR", "1");
-            }
+                .env("SHELL", "/bin/bash");
+            configure_color(&mut command, no_color, force_color.then_some("FORCE_COLOR"));
             // stdin stays closed: the real handler must render review and refuse
             // execution, even when stdout is a terminal or color is forced.
             let (output, terminal) = output_with_terminal(command, terminal_stdout);
@@ -1127,13 +1237,7 @@ fn app_lifecycle_display_preserves_raw_destinations_backups_and_exit_policy() {
     let receipt = state.join("app-manifest.toml");
     fs::write(&target, b"original\n").unwrap();
     let run = |args: &[&str], status| {
-        let output = f
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+        let output = f.run_expect_code(args, status);
         for bytes in [&output.stdout, &output.stderr] {
             let text = String::from_utf8_lossy(bytes);
             assert!(!text.contains(['\r', '\t', '\u{1b}']), "{args:?}: {text:?}");
@@ -1145,6 +1249,9 @@ fn app_lifecycle_display_preserves_raw_destinations_backups_and_exit_policy() {
         String::from_utf8(output.stdout).unwrap()
     };
     let preview = run(&["app", "install", "demo", "--dry-run"], 0);
+    for target in ["app/demo", "demo"] {
+        assert_eq!(run(&["install", target, "--dry-run"], 0), preview);
+    }
     assert!(preview.contains("1 would install"), "{preview}");
     assert_eq!(fs::read(&target).unwrap(), b"original\n");
     assert!(!receipt.exists() && !backup.exists());
@@ -1217,24 +1324,14 @@ fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() 
     }
     let original = toml::to_string(&manifest).unwrap();
     fs::write(state.join("tasks.toml"), &original).unwrap();
-    let list = f
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["task", "list"])
-        .output()
-        .unwrap();
+    let list = f.run_no_color(&["task", "list"]);
     assert!(list.status.success(), "{list:?}");
     let text = String::from_utf8(list.stdout).unwrap();
     assert_eq!(text.lines().count(), names.len() + 1, "{text:?}");
     assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
     let mut columns = Vec::new();
     for name in names {
-        let info = f
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["task", "info", name])
-            .output()
-            .unwrap();
+        let info = f.run_no_color(&["task", "info", name]);
         assert!(info.status.success(), "{info:?}");
         let info = String::from_utf8(info.stdout).unwrap();
         assert_eq!(info.lines().count(), 2, "{info:?}");
@@ -1263,12 +1360,7 @@ fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() 
         columns.push(console::measure_text_width(
             row.strip_suffix(command).unwrap(),
         ));
-        let run = f
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["task", "run", name])
-            .output()
-            .unwrap();
+        let run = f.run_no_color(&["task", "run", name]);
         assert!(run.status.success(), "{run:?}");
         assert!(run.stdout.starts_with(b"shine "), "{run:?}");
         let error = String::from_utf8(run.stderr).unwrap();
@@ -1367,6 +1459,57 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
     assert_eq!(copied.stdout, direct.stdout, "{display}");
     assert!(copied.stderr.is_empty(), "{copied:?}");
     assert_eq!(fs::read(state.join("tasks.toml")).unwrap(), before);
+}
+
+#[test]
+fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
+    for schema in [0, 2] {
+        for (project, workspace, expected) in [
+            (
+                "gpg_key_id='project'",
+                "recipient='old',gpg_recipients=['new']",
+                "resolve the conflict",
+            ),
+            ("gpg_key_id='project'", "recipient=7", "must be a string"),
+            (
+                "gpg_key_id='project'\ngpg_recipients=['new']",
+                "recipient='old'",
+                "resolve the conflict",
+            ),
+            ("gpg_key_id=[]", "recipient='old'", "must be a string"),
+        ] {
+            let fixture = Fixture::new();
+            let state = fixture.0.join("state");
+            fs::create_dir_all(&state).unwrap();
+            fs::write(
+                state.join("config.toml"),
+                format!("schema_version={schema}\ngpg_key_id='global'\n"),
+            )
+            .unwrap();
+            fs::write(state.join("update-check.json"), "cached").unwrap();
+            fs::write(fixture.0.join("shine.config.toml"), project).unwrap();
+            fs::write(
+                fixture.0.join("shine.workspace.toml"),
+                format!("version=2\n[env]\nencryption={{{workspace}}}\n"),
+            )
+            .unwrap();
+            let before = upgrade_tree_state(&fixture.0);
+            for preview in [true, false] {
+                let mut command = fixture.command();
+                command.args(["state", "migrate"]);
+                if preview {
+                    command.arg("--dry-run");
+                }
+                let output = command.output().unwrap();
+                assert!(!output.status.success(), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains(expected),
+                    "{output:?}"
+                );
+                assert_eq!(upgrade_tree_state(&fixture.0), before);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1480,6 +1623,29 @@ fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing
                 contents
             );
         }
+    }
+}
+
+#[test]
+fn completions_generate_registration_for_each_shell() {
+    let fixture = Fixture::new();
+    for (shell, registration) in [
+        ("bash", "-F _clap_complete_shine shine"),
+        (
+            "powershell",
+            "Register-ArgumentCompleter -Native -CommandName shine",
+        ),
+        ("zsh", "compdef _clap_dynamic_completer_shine shine"),
+    ] {
+        let output = fixture
+            .command()
+            .env_remove("COMPLETE")
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        let script = String::from_utf8(output.stdout).unwrap();
+        assert!(script.contains(registration), "{shell}: {script}");
     }
 }
 
@@ -1918,6 +2084,11 @@ fn preset_new_encodes_paths_preserving_template_and_force_policy() {
             .unwrap();
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(refused.stdout.is_empty(), "{refused:?}");
+        let error = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            error.contains("use --force to overwrite"),
+            "{kind}: {error}"
+        );
         assert_eq!(fs::read(&path).unwrap(), b"unrelated user content\n");
         let forced = fixture
             .command()
@@ -1985,12 +2156,7 @@ fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
     let original = toml::to_string(&manifest).unwrap();
     fs::write(state.join("tasks.toml"), &original).unwrap();
     let encoded = "work\\nFORGED=cwd\\r\\t\\u{1b}";
-    let info = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["task", "info", "probe"])
-        .output()
-        .unwrap();
+    let info = fixture.run_no_color(&["task", "info", "probe"]);
     assert_eq!(info.status.code(), Some(0), "{info:?}");
     assert!(info.stderr.is_empty(), "{info:?}");
     let text = String::from_utf8(info.stdout).unwrap();
@@ -2021,12 +2187,7 @@ fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
         let manifest: cli::task::manifest::TaskManifest =
             toml::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
         assert_eq!(manifest.get("probe").unwrap().cwd.as_ref(), Some(&cwd));
-        let run = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["task", "run", "probe"])
-            .output()
-            .unwrap();
+        let run = fixture.run_no_color(&["task", "run", "probe"]);
         assert_eq!(run.status.code(), Some(7), "{run:?}");
         let expected = format!("{}\n", cwd.display()).into_bytes();
         assert_eq!(run.stdout, expected);
@@ -2479,13 +2640,7 @@ fn app_catalog_queries_escape_metadata_without_changing_source_or_install_state(
         fs::write(sibling.join("other.txt"), "sibling").unwrap();
         fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
         let query = |args: &[&str]| {
-            let result = fixture
-                .command()
-                .env_remove("SUDO_USER")
-                .env("NO_COLOR", "1")
-                .args(args)
-                .output()
-                .unwrap();
+            let result = fixture.run_without_sudo_user(args);
             assert_eq!(result.status.code(), Some(0), "{args:?}: {result:?}");
             assert!(result.stderr.is_empty(), "{result:?}");
             let text = String::from_utf8(result.stdout).unwrap();
@@ -2631,13 +2786,7 @@ fn shell_catalog_queries_encode_fields_and_keep_comment_paragraphs_and_target_po
         fs::write(category.join(comment), comments).unwrap();
         fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
         let run = |args: &[&str], code| {
-            let result = fixture
-                .command()
-                .env_remove("SUDO_USER")
-                .env("NO_COLOR", "1")
-                .args(args)
-                .output()
-                .unwrap();
+            let result = fixture.run_without_sudo_user(args);
             assert_eq!(result.status.code(), Some(code), "{args:?}: {result:?}");
             if code == 0 {
                 assert!(result.stderr.is_empty(), "{result:?}");
@@ -2810,13 +2959,7 @@ fn installed_info_encodes_metadata_but_preserves_explicit_content_and_receipts()
         fs::write(category.join(source), content).unwrap();
         fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
         let run = |args: &[&str]| {
-            let result = fixture
-                .command()
-                .env_remove("SUDO_USER")
-                .env("NO_COLOR", "1")
-                .args(args)
-                .output()
-                .unwrap();
+            let result = fixture.run_without_sudo_user(args);
             assert_eq!(result.status.code(), Some(0), "{args:?}: {result:?}");
             assert!(result.stderr.is_empty(), "{result:?}");
             String::from_utf8(result.stdout).unwrap()
@@ -2918,21 +3061,11 @@ fn app_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
         fs::write(blank.join("shine.toml"), "metadata_schema_version = 2\ndest = '~/.config/blank'\n[[files]]\nsource = 'config.txt'\n").unwrap();
         fs::write(blank.join("config.txt"), "blank").unwrap();
         fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
-        let run = |args: &[&str], code| {
-            let result = fixture
-                .command()
-                .env("NO_COLOR", "1")
-                .args(args)
-                .output()
-                .unwrap();
-            assert_eq!(result.status.code(), Some(code), "{args:?}: {result:?}");
-            result
-        };
         let canonical = format!("app/{selected}");
         let check_info = || {
-            run(&["info", "\u{a0}"], 1);
+            fixture.run_expect_code(&["info", "\u{a0}"], 1);
             for target in [selected, canonical.as_str()] {
-                let result = run(&["info", target], 0);
+                let result = fixture.run_expect_code(&["info", target], 0);
                 let text = String::from_utf8(result.stdout).unwrap();
                 assert!(text.contains("selected description"), "{text}");
                 assert!(!text.contains("base description"), "{text}");
@@ -2940,7 +3073,7 @@ fn app_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
         };
         check_info(); // Available fallback, before any receipts exist.
         for category in ["demo", selected] {
-            run(&["app", "install", category, "--yes"], 0);
+            fixture.run_expect_code(&["app", "install", category, "--yes"], 0);
         }
         check_info(); // Installed target and alias lookup.
         let base = fixture.0.join("home/.config/base/config.txt");
@@ -2956,16 +3089,16 @@ fn app_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
             .unwrap()
             .clone();
         fs::write(&source, "v2").unwrap();
-        run(&["install", selected, "--yes"], 0);
+        fixture.run_expect_code(&["install", selected, "--yes"], 0);
         assert_eq!(fs::read(&destination).unwrap(), b"v2");
         assert_eq!(fs::read(&base).unwrap(), b"v1");
         fs::write(&source, "v3").unwrap();
         let before = fs::read(&receipt).unwrap();
-        let denied = run(&["upgrade", &canonical], 1);
+        let denied = fixture.run_expect_code(&["upgrade", &canonical], 1);
         assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
         assert_eq!(fs::read(&receipt).unwrap(), before);
         assert_eq!(fs::read(&destination).unwrap(), b"v2");
-        run(&["upgrade", &canonical, "--yes"], 0);
+        fixture.run_expect_code(&["upgrade", &canonical, "--yes"], 0);
         assert_eq!(fs::read(&destination).unwrap(), b"v3");
         fs::write(&source, "v4").unwrap();
         let before = fs::read(&receipt).unwrap();
@@ -2973,7 +3106,7 @@ fn app_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
             vec!["update", canonical.as_str()],
             vec!["uninstall", canonical.as_str(), "--dry-run"],
         ] {
-            let result = run(&args, 0);
+            let result = fixture.run_expect_code(&args, 0);
             let text = String::from_utf8(result.stdout).unwrap().replace('\\', "/");
             if args[0] == "update" {
                 assert!(text.contains("update available"), "{text}");
@@ -2985,7 +3118,7 @@ fn app_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
             assert_eq!(fs::read(&destination).unwrap(), b"v3");
             assert_eq!(fs::read(&base).unwrap(), b"v1");
         }
-        run(&["uninstall", selected, "--yes"], 0);
+        fixture.run_expect_code(&["uninstall", selected, "--yes"], 0);
         assert!(!destination.exists());
         assert_eq!(fs::read(&base).unwrap(), b"v1");
         let manifest: shine_core::install::AppManifest =
@@ -3013,28 +3146,18 @@ fn shell_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
             fs::write(preset.join(script), "# fixture; never executed\n").unwrap();
         }
         fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
-        let run = |args: &[&str], code| {
-            let result = fixture
-                .command()
-                .env("NO_COLOR", "1")
-                .args(args)
-                .output()
-                .unwrap();
-            assert_eq!(result.status.code(), Some(code), "{args:?}: {result:?}");
-            result
-        };
         let canonical = format!("shell/{selected}");
         for args in [
             vec!["shell", "info", selected],
             vec!["info", canonical.as_str()],
         ] {
-            let result = run(&args, 0);
+            let result = fixture.run_expect_code(&args, 0);
             let text = String::from_utf8(result.stdout).unwrap();
             assert!(text.contains("selected-tool"), "{text}");
             assert!(!text.contains("base-tool"), "{text}");
         }
         for (category, command) in [("demo", "base-tool"), (selected, "selected-tool")] {
-            run(
+            fixture.run_expect_code(
                 &[
                     "trust",
                     "grant",
@@ -3043,7 +3166,7 @@ fn shell_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
                 ],
                 0,
             );
-            run(&["shell", "install", category, "--yes"], 0);
+            fixture.run_expect_code(&["shell", "install", category, "--yes"], 0);
         }
         let receipt = state.join("shell-manifest.toml");
         let manifest: shine_core::runtime::ShellManifest =
@@ -3071,18 +3194,18 @@ fn shell_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
         let base_bytes = fs::read(&base_launcher).unwrap();
         let selected_bytes = fs::read(&selected_launcher).unwrap();
         let before = fs::read(&receipt).unwrap();
-        let preview = run(&["shell", "uninstall", selected, "--dry-run"], 0);
+        let preview = fixture.run_expect_code(&["shell", "uninstall", selected, "--dry-run"], 0);
         let text = String::from_utf8(preview.stdout).unwrap();
         // Shell preview is an aggregate; target isolation is checked on the
         // launchers and receipts below, rather than assuming per-command rows.
         let removals = if cfg!(windows) { 2 } else { 1 };
         assert!(text.contains(&format!("{removals} would remove")), "{text}");
-        let denied = run(&["shell", "uninstall", selected], 1);
+        let denied = fixture.run_expect_code(&["shell", "uninstall", selected], 1);
         assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
         assert_eq!(fs::read(&receipt).unwrap(), before);
         assert_eq!(fs::read(&selected_launcher).unwrap(), selected_bytes);
         assert_eq!(fs::read(&base_launcher).unwrap(), base_bytes);
-        run(&["shell", "uninstall", selected, "--yes"], 0);
+        fixture.run_expect_code(&["shell", "uninstall", selected, "--yes"], 0);
         assert!(!selected_launcher.exists());
         assert_eq!(fs::read(&base_launcher).unwrap(), base_bytes);
         let manifest: shine_core::runtime::ShellManifest =
@@ -3131,13 +3254,7 @@ fn trust_list_and_revoke_escape_display_without_changing_stored_target_identity(
     }
     let before = fs::read(&path).unwrap();
     let run = |args: &[&str], code| {
-        let result = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let result = fixture.run_expect_code(args, code);
         if code == 0 {
             assert!(result.stderr.is_empty(), "{result:?}");
         } else {
@@ -3217,13 +3334,7 @@ fn trust_enrollment_escapes_review_and_preserves_consent_and_modes() {
     fs::write(category.join("config.txt"), "preserve").unwrap();
     let path = state.join("trust.toml");
     let run = |args: &[&str], code| {
-        let result = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let result = fixture.run_expect_code(args, code);
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(!text.contains('\x1b'), "{text:?}");
         assert!(
@@ -3600,14 +3711,7 @@ fn preset_pull_preserves_selected_path_and_exit_contract() {
         "latest_version": env!("CARGO_PKG_VERSION"),
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
-        let pull = || {
-            fixture
-                .command()
-                .env("NO_COLOR", "1")
-                .args(["preset", "pull"])
-                .output()
-                .unwrap()
-        };
+        let pull = || fixture.run_no_color(&["preset", "pull"]);
         fs::write(selected.join("preset.txt"), "user changes\n").unwrap();
 
         let refused = pull();
@@ -3634,12 +3738,7 @@ fn preset_pull_preserves_selected_path_and_exit_contract() {
         assert_eq!(fs::read(selected.join("preset.txt")).unwrap(), b"two\n");
         assert_eq!(fs::read(neighbor.join("preset.txt")).unwrap(), b"one\n");
         assert!(!neighbor.join(".git/FETCH_HEAD").exists());
-        let verbose = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["update", "--pull", "--verbose"])
-            .output()
-            .unwrap();
+        let verbose = fixture.run_no_color(&["update", "--pull", "--verbose"]);
         assert!(verbose.status.success(), "{verbose:?}");
         let text = String::from_utf8(verbose.stdout).unwrap();
         assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
@@ -3683,12 +3782,7 @@ fn external_overlay_completion_matches_catalog_without_loading_trust_or_writing_
         "latest_version": env!("CARGO_PKG_VERSION"),
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
-    let catalog = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["shell", "list"])
-        .output()
-        .unwrap();
+    let catalog = fixture.run_no_color(&["shell", "list"]);
     assert_eq!(catalog.status.code(), Some(0), "{catalog:?}");
     assert!(catalog.stderr.is_empty(), "{catalog:?}");
     let text = String::from_utf8(catalog.stdout).unwrap();
@@ -3752,17 +3846,9 @@ fn app_generator_notes_keep_stderr_and_hook_notes_keep_stdout() {
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
-    };
     let config = state.join("config.toml");
     fs::write(&config, "schema_version = 2\n[env]\nENABLE = '1'\n").unwrap();
-    let trusted = run(&["trust", "grant", "app/demo", "--yes"]);
+    let trusted = fixture.run_no_color(&["trust", "grant", "app/demo", "--yes"]);
     assert!(trusted.status.success(), "{trusted:?}");
     let trust = fs::read(state.join("trust.toml")).unwrap();
     for (value, args) in [
@@ -3772,7 +3858,7 @@ fn app_generator_notes_keep_stderr_and_hook_notes_keep_stdout() {
     ] {
         let contents = format!("schema_version = 2\n[env]\nENABLE = '{value}'\n");
         fs::write(&config, &contents).unwrap();
-        let output = run(&args);
+        let output = fixture.run_no_color(&args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
@@ -3791,7 +3877,7 @@ fn app_generator_notes_keep_stderr_and_hook_notes_keep_stdout() {
     }
     // A no-op refresh still renders the note without changing content or receipts.
     let manifest = fs::read(state.join("app-manifest.toml")).unwrap();
-    let noop = run(&["app", "refresh", "demo", "--yes"]);
+    let noop = fixture.run_no_color(&["app", "refresh", "demo", "--yes"]);
     assert_eq!(noop.status.code(), Some(0), "{noop:?}");
     assert!(String::from_utf8_lossy(&noop.stdout).contains("Already up to date"));
     assert_eq!(
@@ -3824,21 +3910,13 @@ fn shell_install_preview_labels_candidates_without_changing_conflict_policy() {
         "demo-run"
     });
     fs::write(&launcher, "foreign launcher\n").unwrap();
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let trusted = run(&["trust", "grant", "shell/demo/demo-run", "--yes"]);
+    let trusted = fixture.run_no_color(&["trust", "grant", "shell/demo/demo-run", "--yes"]);
     assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
     let trust = fs::read(state.join("trust.toml")).unwrap();
     for flags in [vec![], vec!["--replace-managed"], vec!["--verbose"]] {
         let mut args = vec!["shell", "install", "demo", "--dry-run"];
         args.extend(flags);
-        let output = run(&args);
+        let output = fixture.run_no_color(&args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
@@ -3854,7 +3932,21 @@ fn shell_install_preview_labels_candidates_without_changing_conflict_policy() {
         );
         assert!(!text.contains("Would link"), "{text}");
     }
-    let blocked = run(&["shell", "install", "demo", "--yes"]);
+    for (target, scoped) in [
+        ("shell/demo", "demo"),
+        ("demo", "demo"),
+        ("shell/demo/demo-run", "demo/demo-run"),
+    ] {
+        let direct = fixture.run_no_color(&["shell", "install", scoped, "--dry-run"]);
+        let top = fixture.run_no_color(&["install", target, "--dry-run"]);
+        assert!(
+            direct.status.success() && top.status.success(),
+            "{direct:?} {top:?}"
+        );
+        assert_eq!(top.stdout, direct.stdout, "{target}");
+        assert_eq!(top.stderr, direct.stderr, "{target}");
+    }
+    let blocked = fixture.run_no_color(&["shell", "install", "demo", "--yes"]);
     assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
     assert!(
         String::from_utf8_lossy(&blocked.stderr).contains("ownership conflict"),
@@ -4406,12 +4498,7 @@ async fn sys_info_encodes_recorded_detail_preserving_failed_status_and_bytes() {
     });
     let original = toml::to_string(&manifest).unwrap();
     fs::write(state.join("sys-manifest.toml"), &original).unwrap();
-    let output = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["sys", "info", "--", "--help"])
-        .output()
-        .unwrap();
+    let output = fixture.run_no_color(&["sys", "info", "--", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
@@ -4503,12 +4590,7 @@ fn sys_output_hints_preserve_leading_hyphen_ids_through_shell_and_clap() {
         ("--version", "apply"),
         ("plain", "apply"),
     ] {
-        let info = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["sys", "info", "--", id])
-            .output()
-            .unwrap();
+        let info = fixture.run_no_color(&["sys", "info", "--", id]);
         assert_eq!(info.status.code(), Some(0), "{info:?}");
         let text = String::from_utf8(info.stdout).unwrap();
         let hint = text
@@ -4559,12 +4641,7 @@ fn sys_output_hints_preserve_leading_hyphen_ids_through_shell_and_clap() {
             .env("NO_COLOR", "1")
             .output()
             .unwrap();
-        let direct = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["sys", action, "--dry-run", "--", id])
-            .output()
-            .unwrap();
+        let direct = fixture.run_no_color(&["sys", action, "--dry-run", "--", id]);
         assert_eq!(direct.status.code(), Some(0), "{direct:?}");
         assert_eq!(copied.status.code(), direct.status.code(), "{copied:?}");
         assert_eq!(
@@ -4588,14 +4665,6 @@ fn sys_output_hints_preserve_leading_hyphen_ids_through_shell_and_clap() {
 #[test]
 fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
     let fixture = sys_output_fixture();
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
-    };
     let raw = "Managed\n\r\t\u{1b}[2J中文é";
     let displayed = r"Managed\n\r\t\u{1b}[2J中文é";
     for args in [
@@ -4603,7 +4672,7 @@ fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
         vec!["sys", "info", "--", "--version"],
         vec!["sys", "apply", "--dry-run", "--", "--version"],
     ] {
-        let output = run(&args);
+        let output = fixture.run_no_color(&args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(displayed), "{text}");
@@ -4612,14 +4681,14 @@ fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
             "{text:?}"
         );
     }
-    let denied = run(&["sys", "apply", "--", "--version"]);
+    let denied = fixture.run_no_color(&["sys", "apply", "--", "--version"]);
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
     assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
     let receipt = fixture.0.join("state/sys-manifest.toml");
     assert!(!receipt.exists());
     let destination = fixture.0.join("home/.config/managed.txt");
     assert!(!destination.exists());
-    let applied = run(&["sys", "apply", "--yes", "--", "--version"]);
+    let applied = fixture.run_no_color(&["sys", "apply", "--yes", "--", "--version"]);
     assert_eq!(applied.status.code(), Some(0), "{applied:?}");
     let text = String::from_utf8(applied.stdout).unwrap();
     assert!(text.contains(displayed) && !text.contains(raw), "{text}");
@@ -4635,7 +4704,7 @@ fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
         vec!["sys", "info", "--", "--version"],
         vec!["sys", "uninstall", "--dry-run", "--", "--version"],
     ] {
-        let output = run(&args);
+        let output = fixture.run_no_color(&args);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(displayed) && !text.contains(raw), "{text}");
@@ -4655,12 +4724,7 @@ fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
 #[test]
 fn sys_output_detection_preserves_literal_argv_in_the_native_shell() {
     let fixture = sys_output_fixture();
-    let output = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["sys", "info", "--", "--help"])
-        .output()
-        .unwrap();
+    let output = fixture.run_no_color(&["sys", "info", "--", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let detection = text
@@ -5337,14 +5401,7 @@ fn targeted_upgrade_keeps_category_scope_consent_and_summary_contracts() {
             fs::write(preset.join(file), "v1").unwrap();
         }
     }
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("SHINE_PRESETS", &presets)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| fixture.run_with_presets(&presets, args);
     for category in ["demo", "other"] {
         let installed = run(&["app", "install", category, "--yes"]);
         assert!(installed.status.success(), "{installed:?}");
@@ -5487,14 +5544,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
         fs::write(&script, body).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     };
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("SHINE_PRESETS", &presets)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| fixture.run_with_presets(&presets, args);
     write_script("#!/bin/sh\nprintf v1\n");
     let trusted = run(&["trust", "grant", "app/demo", "--yes"]);
     assert!(trusted.status.success(), "{trusted:?}");
@@ -5711,12 +5761,7 @@ fn app_install_reports_file_failures_without_hiding_partial_success() {
         } else {
             vec!["app", "install", "demo", "--yes"]
         };
-        let output = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap();
+        let output = fixture.run_no_color(&args);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -5910,12 +5955,7 @@ fn task_info_aligns_values_with_and_without_working_directory() {
             format!("[tasks.build]\ncommand = ['cargo', 'build']\n{cwd_line}"),
         )
         .unwrap();
-        let output = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["task", "info", "build"])
-            .output()
-            .unwrap();
+        let output = fixture.run_no_color(&["task", "info", "build"]);
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
@@ -6503,6 +6543,11 @@ fn preset_export_reports_overlay_sources_and_preserves_export_semantics() {
     fs::create_dir_all(&overlay).unwrap();
     fs::write(overlay.join("overlay-only.txt"), "overlay").unwrap();
     fs::write(state.join("presets/external-only.txt"), "external").unwrap();
+    fs::create_dir_all(overlay.join(".Git")).unwrap();
+    fs::write(overlay.join(".Git/HEAD"), "overlay ref").unwrap();
+    fs::create_dir_all(overlay.join("nested")).unwrap();
+    fs::write(overlay.join("nested/.git"), "gitdir: elsewhere").unwrap();
+    fs::write(overlay.join(".gitignore"), "artifacts/").unwrap();
     for with_overlay in [false, true] {
         let mut config = "schema_version = 2\n".to_string();
         if with_overlay {
@@ -6520,9 +6565,11 @@ fn preset_export_reports_overlay_sources_and_preserves_export_semantics() {
                 "export"
             })
             .join(if with_overlay { "merged" } else { "builtin" });
+        fs::create_dir_all(out.join(".Git")).unwrap();
+        fs::write(out.join(".Git/HEAD"), "destination ref").unwrap();
         let output = fixture
             .command()
-            .args(["preset", "export"])
+            .args(["preset", "export", "--force"])
             .arg(&out)
             .output()
             .unwrap();
@@ -6546,6 +6593,9 @@ fn preset_export_reports_overlay_sources_and_preserves_export_semantics() {
             with_overlay,
             "{output:?}"
         );
+        assert_eq!(fs::read(out.join(".Git/HEAD")).unwrap(), b"destination ref");
+        assert!(!out.join("nested/.git").exists());
+        assert_eq!(out.join(".gitignore").exists(), with_overlay);
         assert_eq!(out.join("overlay-only.txt").exists(), with_overlay);
         assert!(out.join("shell/proxy/shine.toml").is_file());
         assert!(!out.join("external-only.txt").exists());
@@ -6767,20 +6817,15 @@ fn creation_preflight_errors_encode_paths_without_replacing_files_or_configurati
             }
         }
     }
-    let output = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args([
-            "env",
-            "secret",
-            "identity",
-            "init",
-            "--touch-id",
-            "--access-control",
-            "bad\nFORGED\r\t\u{1b}",
-        ])
-        .output()
-        .unwrap();
+    let output = fixture.run_no_color(&[
+        "env",
+        "secret",
+        "identity",
+        "init",
+        "--touch-id",
+        "--access-control",
+        "bad\nFORGED\r\t\u{1b}",
+    ]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
     let text = String::from_utf8(output.stderr).unwrap();
@@ -6918,12 +6963,7 @@ fn preset_failures_escape_operands_and_preserve_source_configuration() {
             assert!(!missing.exists());
         }
     }
-    let output = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["preset", "copy", "app/missing\nFORGED\r\t\u{1b}"])
-        .output()
-        .unwrap();
+    let output = fixture.run_no_color(&["preset", "copy", "app/missing\nFORGED\r\t\u{1b}"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
@@ -7115,12 +7155,7 @@ async fn sys_status_reports_per_item_records_without_mutating_them() {
         let bytes = toml::to_string(&manifest).unwrap();
         let path = state.join("sys-manifest.toml");
         fs::write(&path, &bytes).unwrap();
-        let output = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["sys", "status"])
-            .output()
-            .unwrap();
+        let output = fixture.run_no_color(&["sys", "status"]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -7327,12 +7362,7 @@ fn blocked_plan_and_development_notice_encode_targets_without_executing() {
                 .unwrap();
             assert!(grant.status.success(), "{grant:?}");
         }
-        let output = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .args(["app", "install", category, "--yes"])
-            .output()
-            .unwrap();
+        let output = fixture.run_no_color(&["app", "install", category, "--yes"]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -7575,19 +7605,7 @@ fn broker_policy_diffs_encode_controls_and_preserve_update_approval() {
     for operation in ["diff", "update"] {
         for &(terminal_stdout, no_color, force_color) in &modes {
             let mut command = input(operation, "changed\targument");
-            command
-                .env("TERM", "xterm-256color")
-                .env_remove("NO_COLOR")
-                .env_remove("FORCE_COLOR")
-                .env_remove("CLICOLOR_FORCE")
-                .env_remove("CLICOLOR")
-                .env_remove("IGNORE_IS_TERMINAL");
-            if no_color {
-                command.env("NO_COLOR", "1");
-            }
-            if let Some(key) = force_color {
-                command.env(key, "1");
-            }
+            configure_color(&mut command, no_color, force_color);
             #[cfg(unix)]
             let (output, terminal) = if terminal_stdout {
                 output_with_terminal(command, true)
@@ -7920,12 +7938,7 @@ fn identity_list_encodes_display_fields_preserving_source_and_config() {
         toml::Value::String(identity.to_str().unwrap().into())
     );
     fs::write(state.join("config.toml"), &config).unwrap();
-    let output = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["env", "secret", "identity", "list"])
-        .output()
-        .unwrap();
+    let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
@@ -7955,12 +7968,7 @@ fn proxy_list_encodes_stored_fields_without_revalidating_or_mutating_rules() {
     fs::create_dir(&state).unwrap();
     let original = "schema_version = 2\n[[env_proxy]]\ncommand = \"probe\\nFORGED=command\\r\\t\\u001b\\\\literal中文\"\nwith = [\"TOKEN\\nFORGED=with\\u001b\", \"ALIAS=OTHER\"]\nenabled = false\n[[env_proxy]]\ncommand = \"normal\"\nwith = [\"TOKEN\"]\nenabled = true\n";
     fs::write(state.join("config.toml"), original).unwrap();
-    let output = fixture
-        .command()
-        .env("NO_COLOR", "1")
-        .args(["env", "proxy", "list"])
-        .output()
-        .unwrap();
+    let output = fixture.run_no_color(&["env", "proxy", "list"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
@@ -8384,14 +8392,7 @@ fn app_uninstall_review_uses_the_installed_strategy_after_a_preset_edit() {
             fs::write(app.join("shine.toml"), format!("{base}{mode}")).unwrap();
             fs::write(&source, if merge { json } else { "text" }).unwrap();
         };
-        let run = |args: &[&str]| {
-            fixture
-                .command()
-                .env("SHINE_PRESETS", &presets)
-                .args(args)
-                .output()
-                .unwrap()
-        };
+        let run = |args: &[&str]| fixture.run_with_presets(&presets, args);
         configure(installed_json);
         let installed = run(&["app", "install", "demo", "--yes"]);
         assert!(installed.status.success(), "{installed:?}");
@@ -9134,17 +9135,9 @@ fn top_level_error_colors_follow_stderr_and_preserve_diagnostics() {
                 command.args(["--config-dir", "", "list"]);
             }
             command
-                .env("TERM", "xterm-256color")
                 .env("RUST_BACKTRACE", "0")
-                .env("RUST_LIB_BACKTRACE", "0")
-                .env_remove("NO_COLOR")
-                .env_remove("FORCE_COLOR")
-                .env_remove("CLICOLOR_FORCE")
-                .env_remove("CLICOLOR")
-                .env_remove("IGNORE_IS_TERMINAL");
-            if no_color {
-                command.env("NO_COLOR", "1");
-            }
+                .env("RUST_LIB_BACKTRACE", "0");
+            configure_color(&mut command, no_color, None);
             let (output, terminal) = output_with_terminal(command, !terminal_stderr);
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());

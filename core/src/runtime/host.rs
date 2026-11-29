@@ -652,6 +652,20 @@ impl ProcessHost for RealHost {
 }
 
 impl RealHost {
+    /// Unix drivers use sudo when the process lacks effective root privileges.
+    /// Windows drivers handle elevation separately.
+    pub fn needs_unix_elevation() -> bool {
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid takes no arguments and returns the process's effective UID.
+            unsafe { libc::geteuid() != 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     fn run_process<'a>(
         &'a self,
         request: ProcessRequest,
@@ -901,7 +915,7 @@ impl PrivilegedFileSystemHost for RealHost {
         to: &'a Path,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            if !cfg!(unix) || std::env::var("USER").is_ok_and(|user| user == "root") {
+            if !RealHost::needs_unix_elevation() {
                 tokio::fs::rename(from, to).await?;
                 return Ok(());
             }
@@ -1106,7 +1120,7 @@ async fn elevated_powershell(script: &str) -> anyhow::Result<()> {
 }
 
 async fn privileged_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    if !cfg!(unix) || std::env::var("USER").is_ok_and(|user| user == "root") {
+    if !RealHost::needs_unix_elevation() {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1148,7 +1162,7 @@ async fn privileged_set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
     }
     #[cfg(unix)]
     {
-        if std::env::var("USER").is_ok_and(|user| user == "root") {
+        if !RealHost::needs_unix_elevation() {
             use std::os::unix::fs::PermissionsExt;
             tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
             return Ok(());
@@ -1167,7 +1181,7 @@ async fn privileged_set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
 }
 
 async fn privileged_remove(path: &Path) -> anyhow::Result<()> {
-    if !cfg!(unix) || std::env::var("USER").is_ok_and(|user| user == "root") {
+    if !RealHost::needs_unix_elevation() {
         match tokio::fs::remove_file(path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1187,7 +1201,7 @@ async fn privileged_remove(path: &Path) -> anyhow::Result<()> {
 }
 
 async fn restart_systemd_resolved() -> anyhow::Result<()> {
-    let status = if std::env::var("USER").is_ok_and(|user| user == "root") {
+    let status = if !RealHost::needs_unix_elevation() {
         tokio::process::Command::new("systemctl")
             .args(["restart", "systemd-resolved"])
             .status()
@@ -1270,21 +1284,34 @@ mod tests {
 
     use super::*;
 
+    fn shell_probe(script: &str, paths: &[&Path]) -> ProcessRequest {
+        let mut args = vec!["-c".into(), script.into(), "probe".into()];
+        args.extend(paths.iter().map(|path| path.display().to_string()));
+        ProcessRequest {
+            program: "sh".into(),
+            args,
+            ..Default::default()
+        }
+    }
+
+    fn tail_timeout_probe(script: &str, marker: &Path) -> ProcessRequest {
+        ProcessRequest {
+            io: ProcessIo::CapturedTail,
+            stdout_limit: Some(4),
+            stderr_limit: Some(4),
+            timeout: Some(Duration::from_millis(50)),
+            ..shell_probe(script, &[marker])
+        }
+    }
+
     #[tokio::test]
     async fn failed_parent_stops_descendants_before_draining_their_pipes() {
         let marker =
             std::env::temp_dir().join(format!("shine-failed-child-{}", uuid::Uuid::new_v4()));
         let output = RealHost
             .run(ProcessRequest {
-                program: "sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "(sleep 0.3; printf leaked > \"$1\") & exit 2".into(),
-                    "probe".into(),
-                    marker.display().to_string(),
-                ],
                 timeout: Some(Duration::from_secs(5)),
-                ..Default::default()
+                ..shell_probe("(sleep 0.3; printf leaked > \"$1\") & exit 2", &[&marker])
             })
             .await
             .unwrap();
@@ -1309,17 +1336,9 @@ mod tests {
             let script =
                 format!("(printf ready > \"$1\"; sleep 0.5; printf continued > \"$2\") & {tail}");
             let task = tokio::spawn(RealHost.run(ProcessRequest {
-                program: "sh".into(),
-                args: vec![
-                    "-c".into(),
-                    script,
-                    "probe".into(),
-                    ready.display().to_string(),
-                    marker.display().to_string(),
-                ],
                 detach_terminal,
                 timeout: Some(Duration::from_secs(5)),
-                ..Default::default()
+                ..shell_probe(&script, &[&ready, &marker])
             }));
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !ready.exists() {
@@ -1448,14 +1467,11 @@ sys.exit(os.waitstatus_to_exitcode(status))
                 "shine-timeout-process-group-{}",
                 uuid::Uuid::new_v4()
             ));
-            let script = format!("(sleep 0.3; printf leaked > '{}') & wait", marker.display());
             let error = RealHost
                 .run(ProcessRequest {
-                    program: "sh".to_string(),
-                    args: vec!["-c".to_string(), script],
                     detach_terminal,
                     timeout: Some(Duration::from_millis(50)),
-                    ..ProcessRequest::default()
+                    ..shell_probe("(sleep 0.3; printf leaked > \"$1\") & wait", &[&marker])
                 })
                 .await
                 .unwrap_err();
@@ -1476,16 +1492,9 @@ sys.exit(os.waitstatus_to_exitcode(status))
             );
             let error = RealHost
                 .run(ProcessRequest {
-                    program: "sh".into(),
-                    args: vec![
-                        "-c".into(),
-                        script,
-                        "probe".into(),
-                        marker.display().to_string(),
-                    ],
                     stdout_limit: (stream == "stdout").then_some(4),
                     stderr_limit: (stream == "stderr").then_some(4),
-                    ..Default::default()
+                    ..shell_probe(&script, &[&marker])
                 })
                 .await
                 .unwrap_err();
@@ -1506,17 +1515,11 @@ sys.exit(os.waitstatus_to_exitcode(status))
     async fn tail_capture_still_times_out_and_terminates_descendants() {
         let marker =
             std::env::temp_dir().join(format!("shine-tail-timeout-{}", uuid::Uuid::new_v4()));
-        let error = RealHost.run(ProcessRequest {
-            program: "sh".into(),
-            args: vec!["-c".into(),
-                "(sleep 0.3; printf leaked > \"$1\") & while :; do printf 123456789; printf 123456789 >&2; done".into(),
-                "probe".into(), marker.display().to_string()],
-            io: ProcessIo::CapturedTail,
-            stdout_limit: Some(4),
-            stderr_limit: Some(4),
-            timeout: Some(Duration::from_millis(50)),
-            ..Default::default()
-        }).await.unwrap_err();
+        let request = tail_timeout_probe(
+            "(sleep 0.3; printf leaked > \"$1\") & while :; do printf 123456789; printf 123456789 >&2; done",
+            &marker,
+        );
+        let error = RealHost.run(request).await.unwrap_err();
         assert!(error.to_string().contains("process timed out"));
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!marker.exists());
@@ -1551,24 +1554,11 @@ sys.exit(os.waitstatus_to_exitcode(status))
         let marker =
             std::env::temp_dir().join(format!("shine-live-timeout-{}", uuid::Uuid::new_v4()));
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
-        let error =
-            RealHost
-                .run_with_output(
-                    ProcessRequest {
-                        program: "sh".into(),
-                        args: vec!["-c".into(),
-                "(sleep 0.3; printf leaked > \"$1\") & while :; do printf 123456789; done".into(),
-                "probe".into(), marker.display().to_string()],
-                        io: ProcessIo::CapturedTail,
-                        stdout_limit: Some(4),
-                        stderr_limit: Some(4),
-                        timeout: Some(Duration::from_millis(50)),
-                        ..Default::default()
-                    },
-                    sender,
-                )
-                .await
-                .unwrap_err();
+        let request = tail_timeout_probe(
+            "(sleep 0.3; printf leaked > \"$1\") & while :; do printf 123456789; done",
+            &marker,
+        );
+        let error = RealHost.run_with_output(request, sender).await.unwrap_err();
         assert!(
             error
                 .downcast_ref::<std::io::Error>()
@@ -1604,33 +1594,23 @@ sys.exit(os.waitstatus_to_exitcode(status))
 
     #[tokio::test]
     async fn bounded_reader_accepts_exact_limit_without_retaining_overflow() {
-        let mut exact = Some(&b"1234"[..]);
-        let mut output = Vec::new();
-        read_process_stream(
-            &mut exact,
-            &mut output,
-            Some(4),
-            ProcessIo::Captured,
-            "stdout",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(output, b"1234");
-        let mut overflow = Some(&b"123456789"[..]);
-        output.clear();
-        assert!(
+        async fn read(input: &[u8], output: &mut Vec<u8>) -> std::io::Result<bool> {
             read_process_stream(
-                &mut overflow,
-                &mut output,
+                &mut Some(input),
+                output,
                 Some(4),
                 ProcessIo::Captured,
                 "stdout",
                 None,
             )
             .await
-            .is_err()
-        );
+        }
+
+        let mut output = Vec::new();
+        read(b"1234", &mut output).await.unwrap();
+        assert_eq!(output, b"1234");
+        output.clear();
+        assert!(read(b"123456789", &mut output).await.is_err());
         assert!(output.len() <= 4);
     }
 

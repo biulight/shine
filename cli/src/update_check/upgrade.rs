@@ -1,4 +1,4 @@
-use super::github::{GithubRelease, download_asset_bytes, fetch_release};
+use super::github::{GithubRelease, fetch_release};
 use super::{ReleaseChannel, UpgradeResult, parse_release_tag, unix_timestamp_now};
 use crate::config::Config;
 use crate::{output::escape_controls, platform, version};
@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use semver::Version;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::Path;
 use tar::Archive;
 use tokio::fs;
@@ -59,8 +60,10 @@ pub async fn upgrade_to_release(
         std::env::consts::OS,
         std::env::consts::ARCH,
     )?;
-    let archive_bytes = download_asset_bytes(&asset.download_url).await?;
+    let archive_bytes =
+        super::download::release_archive(&asset.download_url, &asset.release_tag).await?;
     let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+    let _ = writeln!(std::io::stderr(), "Installing...");
     install_downloaded_archive(
         &archive_bytes,
         &current_exe,
@@ -407,121 +410,77 @@ mod tests {
         assert!(err.to_string().contains("shine binary"));
     }
 
-    #[test]
-    fn platform_target_maps_supported_targets() {
-        assert_eq!(
-            platform_target("macos", "aarch64").unwrap(),
-            "darwin-aarch64"
-        );
-        assert_eq!(platform_target("linux", "x86_64").unwrap(), "linux-x86_64");
-        assert_eq!(
-            platform_target("windows", "x86_64").unwrap(),
-            "windows-x86_64"
-        );
-        assert_eq!(
-            platform_target("windows", "aarch64").unwrap(),
-            "windows-aarch64"
-        );
+    fn release_with_assets(tag: &str, assets: &[(&str, &str)]) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.into(),
+            body: String::new(),
+            assets: assets
+                .iter()
+                .map(|&(name, path)| GithubReleaseAsset {
+                    name: name.into(),
+                    browser_download_url: format!("https://example.test/{path}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn assert_selected_assets(
+        release: &GithubRelease,
+        channel: ReleaseChannel,
+        cases: &[(&str, &str, &str, &str)],
+    ) {
+        for &(os, arch, target, path) in cases {
+            let asset = find_release_asset(release, channel, os, arch).unwrap();
+            assert_eq!(asset.release_tag, release.tag_name);
+            assert_eq!(asset.target, target);
+            assert_eq!(asset.download_url, format!("https://example.test/{path}"));
+        }
     }
 
     #[test]
-    fn asset_file_name_uses_versioned_target_name_for_stable() {
-        let release = GithubRelease {
-            tag_name: "v1.2.3".to_string(),
-            body: String::new(),
-            assets: vec![],
-        };
-        assert_eq!(
-            asset_file_name(&release, ReleaseChannel::Stable, "darwin-aarch64").unwrap(),
-            "shine-v1.2.3-darwin-aarch64.tar.gz"
-        );
-    }
-
-    #[test]
-    fn asset_file_name_uses_fixed_target_name_for_preview() {
-        let release = GithubRelease {
-            tag_name: "preview".to_string(),
-            body: String::new(),
-            assets: vec![],
-        };
-        assert_eq!(
-            asset_file_name(&release, ReleaseChannel::Preview, "linux-x86_64").unwrap(),
-            "shine-preview-linux-x86_64.tar.gz"
-        );
-        assert_eq!(
-            asset_file_name(&release, ReleaseChannel::Preview, "windows-x86_64").unwrap(),
-            "shine-preview-windows-x86_64.tar.gz"
-        );
-    }
-
-    #[test]
-    fn find_release_asset_selects_matching_stable_asset() {
-        let release = GithubRelease {
-            tag_name: "v1.2.3".to_string(),
-            body: String::new(),
-            assets: vec![
-                GithubReleaseAsset {
-                    name: "shine-v1.2.3-linux-x86_64.tar.gz".to_string(),
-                    browser_download_url: "https://example.test/linux".to_string(),
-                },
-                GithubReleaseAsset {
-                    name: "shine-v1.2.3-darwin-aarch64.tar.gz".to_string(),
-                    browser_download_url: "https://example.test/macos".to_string(),
-                },
+    fn stable_assets_match_platform_and_architecture() {
+        let release = release_with_assets(
+            "v1.2.3",
+            &[
+                ("shine-v1.2.3-linux-x86_64.tar.gz", "linux"),
+                ("shine-v1.2.3-darwin-aarch64.tar.gz", "macos"),
+                ("shine-v1.2.3-windows-x86_64.tar.gz", "windows"),
+                ("shine-v1.2.3-windows-aarch64.tar.gz", "windows-arm64"),
             ],
-        };
-
-        let asset =
-            find_release_asset(&release, ReleaseChannel::Stable, "macos", "aarch64").unwrap();
-        assert_eq!(asset.release_tag, "v1.2.3");
-        assert_eq!(asset.target, "darwin-aarch64");
-        assert_eq!(asset.download_url, "https://example.test/macos");
+        );
+        assert_selected_assets(
+            &release,
+            ReleaseChannel::Stable,
+            &[
+                ("macos", "aarch64", "darwin-aarch64", "macos"),
+                ("windows", "x86_64", "windows-x86_64", "windows"),
+                ("windows", "aarch64", "windows-aarch64", "windows-arm64"),
+            ],
+        );
     }
 
     #[test]
-    fn find_release_asset_selects_matching_preview_asset_without_semver_tag() {
-        let release = GithubRelease {
-            tag_name: "preview".to_string(),
-            body: String::new(),
-            assets: vec![GithubReleaseAsset {
-                name: "shine-preview-linux-x86_64.tar.gz".to_string(),
-                browser_download_url: "https://example.test/preview".to_string(),
-            }],
-        };
-
-        let asset =
-            find_release_asset(&release, ReleaseChannel::Preview, "linux", "x86_64").unwrap();
-        assert_eq!(asset.release_tag, "preview");
-        assert_eq!(asset.target, "linux-x86_64");
-        assert_eq!(asset.download_url, "https://example.test/preview");
-    }
-
-    #[test]
-    fn find_release_asset_selects_matching_windows_asset() {
-        let release = GithubRelease {
-            tag_name: "v1.2.3".to_string(),
-            body: String::new(),
-            assets: vec![GithubReleaseAsset {
-                name: "shine-v1.2.3-windows-x86_64.tar.gz".to_string(),
-                browser_download_url: "https://example.test/windows".to_string(),
-            }],
-        };
-
-        let asset =
-            find_release_asset(&release, ReleaseChannel::Stable, "windows", "x86_64").unwrap();
-        assert_eq!(asset.release_tag, "v1.2.3");
-        assert_eq!(asset.target, "windows-x86_64");
-        assert_eq!(asset.download_url, "https://example.test/windows");
+    fn preview_assets_match_without_semver_tag() {
+        let release = release_with_assets(
+            "preview",
+            &[
+                ("shine-preview-linux-x86_64.tar.gz", "preview"),
+                ("shine-preview-windows-x86_64.tar.gz", "preview-windows"),
+            ],
+        );
+        assert_selected_assets(
+            &release,
+            ReleaseChannel::Preview,
+            &[
+                ("linux", "x86_64", "linux-x86_64", "preview"),
+                ("windows", "x86_64", "windows-x86_64", "preview-windows"),
+            ],
+        );
     }
 
     #[test]
     fn find_release_asset_errors_when_target_missing() {
-        let release = GithubRelease {
-            tag_name: "v1.2.3".to_string(),
-            body: String::new(),
-            assets: vec![],
-        };
-
+        let release = release_with_assets("v1.2.3", &[]);
         let error =
             find_release_asset(&release, ReleaseChannel::Stable, "linux", "x86_64").unwrap_err();
         assert!(

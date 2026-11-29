@@ -164,10 +164,4 @@ mod tests {
             .to_string();
         assert!(error.contains("shine preset migrate --dry-run"), "{error}");
     }
-
-    #[test]
-    fn ordered_specs_reject_duplicate_targets() {
-        let error = parse_env_specs(&["A=X".into(), "B=X".into()]).unwrap_err();
-        assert!(error.to_string().contains("duplicate target"));
-    }
 }

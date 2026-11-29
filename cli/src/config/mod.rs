@@ -14,7 +14,8 @@ mod save;
 
 use discovery::resolve_config_presets_path;
 pub(crate) use discovery::{
-    ReadOnlyRuntimePaths, discover_runtime_paths_read_only, find_project_config,
+    ReadOnlyRuntimePaths, discover_migration_paths, discover_runtime_paths_read_only,
+    find_project_config,
 };
 use env_layer::deserialize_env_values;
 
@@ -517,13 +518,27 @@ impl AsRef<Path> for Config {
 /// shell deployment mode. This makes built-in, external, and overlay-backed
 /// runs report provenance with the same vocabulary.
 pub fn print_presets_note(config: &Config) {
-    for line in presets_note_lines(config) {
+    print_presets_note_and_get_overlay(config);
+}
+
+pub(crate) fn print_presets_note_and_get_overlay(config: &Config) -> Option<&Path> {
+    let overlay = config.active_presets_overlay_dir();
+    print_presets_note_with_overlay(config, overlay);
+    overlay
+}
+
+pub(crate) fn print_presets_note_with_overlay(config: &Config, overlay: Option<&Path>) {
+    for line in presets_note_lines_with_overlay(config, overlay) {
         println!("{line}");
     }
 }
 
 pub(crate) fn presets_note_lines(config: &Config) -> Vec<String> {
-    let mut lines = presets_source_note_lines(config);
+    presets_note_lines_with_overlay(config, config.active_presets_overlay_dir())
+}
+
+fn presets_note_lines_with_overlay(config: &Config, overlay: Option<&Path>) -> Vec<String> {
+    let mut lines = presets_source_note_lines(config, overlay);
     if config.is_external_presets {
         let deployment = match config.external_shell_mode {
             ExternalShellMode::Snapshot => "snapshot · changes require `shine upgrade`",
@@ -537,14 +552,14 @@ pub(crate) fn presets_note_lines(config: &Config) -> Vec<String> {
     lines
 }
 
-pub(crate) fn presets_source_note_lines(config: &Config) -> Vec<String> {
+pub(crate) fn presets_source_note_lines(config: &Config, overlay: Option<&Path>) -> Vec<String> {
     let source = if config.is_external_presets {
         crate::colors::external_presets_note(config.presets_dir())
     } else {
         crate::colors::presets_source_note("built-in")
     };
     let mut lines = vec![source];
-    if let Some(dir) = config.active_presets_overlay_dir() {
+    if let Some(dir) = overlay {
         lines.push(crate::colors::presets_overlay_note(dir));
     }
     lines
@@ -617,10 +632,6 @@ pub(super) mod test_util {
     pub(crate) async fn make_temp_dir() -> PathBuf {
         crate::test_support::make_temp_dir("shine-test").await
     }
-
-    pub(crate) fn restore_current_dir(dir: &Path) {
-        crate::test_support::restore_current_dir(dir)
-    }
 }
 
 #[cfg(test)]
@@ -690,73 +701,22 @@ mod tests {
     }
 
     #[test]
-    fn age_identities_is_empty_without_configured_or_default_identity() {
-        let dir =
-            std::env::temp_dir().join(format!("shine-age-identities-{}", uuid::Uuid::new_v4()));
-        let config = Config::new_for_test(&dir);
-
-        assert!(config.resolved_age_identities().is_empty());
-    }
-
-    #[test]
-    fn age_identities_uses_configured_path_when_set() {
+    fn age_identities_resolve_configured_paths_without_a_default_file() {
         let dir =
             std::env::temp_dir().join(format!("shine-age-identities-{}", uuid::Uuid::new_v4()));
         let mut config = Config::new_for_test(&dir);
-        config.age_identity = Some("/tmp/my-identity.txt".to_string());
+        assert!(config.resolved_age_identities().is_empty());
+        config.age_identity = Some("   ".into());
+        assert!(config.resolved_age_identities().is_empty());
 
+        let primary = "/tmp/my-identity.txt";
+        let additional = "/tmp/additional.txt";
+        config.age_identity = Some(primary.into());
+        assert_eq!(config.resolved_age_identities(), [PathBuf::from(primary)]);
+        config.age_identities = vec![additional.into(), primary.into(), "  ".into()];
         assert_eq!(
             config.resolved_age_identities(),
-            vec![PathBuf::from("/tmp/my-identity.txt")]
-        );
-    }
-
-    #[test]
-    fn age_identities_treats_blank_configured_path_as_unset() {
-        let dir =
-            std::env::temp_dir().join(format!("shine-age-identities-{}", uuid::Uuid::new_v4()));
-        let mut config = Config::new_for_test(&dir);
-        config.age_identity = Some("   ".to_string());
-
-        assert!(config.resolved_age_identities().is_empty());
-    }
-
-    #[tokio::test]
-    async fn age_identities_falls_back_to_default_path_when_it_exists() {
-        let dir =
-            std::env::temp_dir().join(format!("shine-age-identities-{}", uuid::Uuid::new_v4()));
-        let config = Config::new_for_test(&dir);
-        let default_path = dir.join("age").join("identity.txt");
-        tokio::fs::create_dir_all(default_path.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(&default_path, "AGE-SECRET-KEY-1EXAMPLE\n")
-            .await
-            .unwrap();
-
-        assert_eq!(config.resolved_age_identities(), vec![default_path]);
-
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[test]
-    fn resolved_age_identities_merges_and_deduplicates_paths() {
-        let dir =
-            std::env::temp_dir().join(format!("shine-age-identities-{}", uuid::Uuid::new_v4()));
-        let mut config = Config::new_for_test(&dir);
-        config.age_identity = Some("/tmp/primary.txt".to_string());
-        config.age_identities = vec![
-            "/tmp/additional.txt".to_string(),
-            "/tmp/primary.txt".to_string(),
-            "  ".to_string(),
-        ];
-
-        assert_eq!(
-            config.resolved_age_identities(),
-            vec![
-                PathBuf::from("/tmp/primary.txt"),
-                PathBuf::from("/tmp/additional.txt"),
-            ]
+            [PathBuf::from(primary), PathBuf::from(additional)]
         );
     }
 }

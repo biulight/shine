@@ -12,6 +12,7 @@ pub use build::{handle_build_approved, handle_unbuild_approved};
 #[doc(hidden)]
 pub use info::handle_list_with_presets_note;
 pub use info::{handle_info, handle_list};
+pub(crate) use info::{print_categories, print_info, print_info_note};
 pub use install::handle_install_approved;
 pub use metadata::{
     AppCategory, AppDestinationRoot, AppFile, AppGenerator, AppHook, AppListMode,
@@ -111,14 +112,26 @@ mod tests {
     #![allow(clippy::await_holding_lock)]
     use super::*;
     use crate::config::Config;
-    #[cfg(unix)]
     use crate::install_core::manifest::AppManifest;
     #[cfg(unix)]
-    use crate::test_support::env_lock;
+    use crate::test_support::{TestEnvironmentGuard, env_lock};
     use tokio::fs;
 
-    async fn make_temp_dir() -> std::path::PathBuf {
+    pub(super) async fn make_temp_dir() -> std::path::PathBuf {
         crate::test_support::make_temp_dir("shine-apps").await
+    }
+
+    pub(super) async fn external_app_config(dir: &std::path::Path) -> Config {
+        let mut config = Config::new_for_test(dir);
+        config.is_external_presets = true;
+        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        config
+    }
+
+    pub(super) async fn load_manifest(config: &Config) -> AppManifest {
+        AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
+            .await
+            .unwrap()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -159,7 +172,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn write_external_sample_app(dir: &std::path::Path, body: &[u8]) {
+    pub(super) async fn write_external_sample_app(dir: &std::path::Path, body: &[u8]) {
         write_external_sample_app_with_extra(dir, body, None).await;
     }
 
@@ -213,23 +226,19 @@ mod tests {
             .unwrap();
 
         assert!(!destination.exists());
-        assert!(
-            AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
-        );
+        assert!(load_manifest(&config).await.entries.is_empty());
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[cfg(unix)]
-    async fn write_external_sample_app_with_post_upgrade(
+    async fn create_sample_app_with_upgrade_hook(
         dir: &std::path::Path,
-        body: &[u8],
-        script_path: &std::path::Path,
-        marker_path: &std::path::Path,
-    ) {
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let script_path = dir.join("hook.sh");
+        let marker_path = dir.join("hook-ran");
+        fs::write(&script_path, "#!/bin/sh\nprintf x >> \"$1\"\n")
+            .await
+            .unwrap();
         let cat_dir = dir.join("presets/app/sample");
         fs::create_dir_all(&cat_dir).await.unwrap();
         let manifest = format!(
@@ -240,14 +249,11 @@ mod tests {
         fs::write(cat_dir.join("shine.toml"), manifest)
             .await
             .unwrap();
-        fs::write(cat_dir.join("daemon.jsonc"), body).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    async fn write_hook_script(path: &std::path::Path) {
-        fs::write(path, "#!/bin/sh\nprintf x >> \"$1\"\n")
+        let source = cat_dir.join("daemon.jsonc");
+        fs::write(&source, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n")
             .await
             .unwrap();
+        (marker_path, source)
     }
 
     #[tokio::test]
@@ -269,6 +275,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(path, cat_dir.join("shine.toml"));
+        let content = fs::read_to_string(&path).await.unwrap();
+        assert!(content.contains("dest = \"~/.config/my-app\""));
         assert!(!overwritten);
         assert_eq!(categories.len(), 1);
         assert_eq!(
@@ -292,44 +300,56 @@ mod tests {
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn init_template_refuses_existing_file_unless_forced() {
+    #[cfg(unix)]
+    pub(super) async fn temp_home() -> (TestEnvironmentGuard, PathBuf) {
+        let guard = env_lock();
         let dir = make_temp_dir().await;
-        fs::write(dir.join("shine.toml"), b"old").await.unwrap();
+        // SAFETY: the caller keeps the environment guard until the test finishes.
+        unsafe { std::env::set_var("HOME", &dir) };
+        (guard, dir)
+    }
 
-        let err = shine_core::init_template::write_shine_toml_template(&dir, false, APP_TEMPLATE)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("use --force to overwrite"),
-            "unexpected error: {err:#}"
-        );
-        assert_eq!(fs::read(dir.join("shine.toml")).await.unwrap(), b"old");
+    #[cfg(unix)]
+    async fn install_sample_app(dir: &std::path::Path) -> (Config, std::path::PathBuf) {
+        write_external_sample_app(dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
+        let config = external_app_config(dir).await;
 
-        let (_path, overwritten) =
-            shine_core::init_template::write_shine_toml_template(&dir, true, APP_TEMPLATE).unwrap();
-        assert!(overwritten);
-        let content = fs::read_to_string(dir.join("shine.toml")).await.unwrap();
-        assert!(content.contains("dest = \"~/.config/my-app\""));
+        handle_install_approved(&config, Some("sample"), false, false, true)
+            .await
+            .unwrap();
+        let dest = dir.join(".config/sample/daemon.json");
+        (config, dest)
+    }
 
-        fs::remove_dir_all(&dir).await.unwrap();
+    #[cfg(unix)]
+    async fn upgrade_installed_apps(
+        config: &Config,
+        prune_stale: bool,
+    ) -> Result<AppUpgradeReport> {
+        let mut sep = crate::output::SectionSeparator::new();
+        let (report, _) = handle_upgrade_installed_target_with_result_approved(
+            config,
+            None,
+            prune_stale,
+            false,
+            true,
+            &mut sep,
+        )
+        .await?;
+        Ok(report)
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_skips_up_to_date_app_config() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
         write_external_sample_app(
             &dir,
             b"{\n  // proxy\n  \"proxy\": \"@@PROXY_HOST@@:@@HTTP_PROXY_PORT@@\"\n}\n",
         )
         .await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        let config = external_app_config(&dir).await;
 
         handle_install_approved(&config, Some("sample"), false, false, true)
             .await
@@ -337,12 +357,7 @@ mod tests {
         let dest = dir.join(".config/sample/daemon.json");
         let before = fs::read(&dest).await.unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, false).await.unwrap();
 
         assert_eq!(report.updated, 0, "up-to-date app config must not update");
         assert_eq!(report.skipped, 1, "up-to-date app config should be skipped");
@@ -354,24 +369,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_updates_app_config_when_source_changes() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        let dest = dir.join(".config/sample/daemon.json");
+        let (config, dest) = install_sample_app(&dir).await;
         let before = fs::read(&dest).await.unwrap();
-        let manifest_before = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest_before = load_manifest(&config).await;
         let hash_before = manifest_before.entries[0].content_hash;
 
         write_external_sample_app(
@@ -379,33 +381,19 @@ mod tests {
             b"{\n  \"proxy\": \"@@PROXY_HOST@@\",\n  \"updated\": true\n}\n",
         )
         .await;
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, false).await.unwrap();
 
         assert_eq!(report.updated, 1, "changed source should update");
         assert_eq!(report.skipped, 0);
         assert_ne!(fs::read(&dest).await.unwrap(), before);
-        let manifest_after = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest_after = load_manifest(&config).await;
         assert_ne!(manifest_after.entries[0].content_hash, hash_before);
 
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn targeted_upgrade_does_not_mutate_other_app_categories() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
-
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"one\"\n}\n").await;
+    async fn write_other_app(dir: &std::path::Path) -> PathBuf {
         let other_dir = dir.join("presets/app/other");
         fs::create_dir_all(&other_dir).await.unwrap();
         fs::write(
@@ -417,66 +405,16 @@ mod tests {
         fs::write(other_dir.join("config.json"), b"{\"value\":1}\n")
             .await
             .unwrap();
-
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        handle_install_approved(&config, Some("other"), false, false, true)
-            .await
-            .unwrap();
-
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"two\"\n}\n").await;
-        fs::write(other_dir.join("config.json"), b"{\"value\":2}\n")
-            .await
-            .unwrap();
-        let other_dest = dir.join(".config/other/config.json");
-        let other_before = fs::read(&other_dest).await.unwrap();
-
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, lifecycle) = handle_upgrade_installed_target_with_result(
-            &config,
-            Some("sample"),
-            false,
-            false,
-            &mut sep,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(report.updated, 1);
-        assert!(lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "app/sample"
-                && outcome.status == shine_core::lifecycle::LifecycleStatus::Changed
-                && outcome.resource.as_deref() == Some("daemon.jsonc")
-        }));
-        assert_eq!(fs::read(&other_dest).await.unwrap(), other_before);
-
-        fs::remove_dir_all(&dir).await.unwrap();
+        other_dir
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn structured_app_lifecycle_covers_update_upgrade_and_target_isolation() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
         write_external_sample_app(&dir, b"{\"value\":\"initial\"}\n").await;
-        let other_dir = dir.join("presets/app/other");
-        fs::create_dir_all(&other_dir).await.unwrap();
-        fs::write(
-            other_dir.join("shine.toml"),
-            "description = \"Other app\"\ndest = \"~/.config/other\"\n\n[permissions]\nschema_version = 1\n\n[[files]]\nsource = \"config.json\"\ntarget = \"config.json\"\n",
-        )
-        .await
-        .unwrap();
-        fs::write(other_dir.join("config.json"), b"{\"value\":1}\n")
-            .await
-            .unwrap();
+        let other_dir = write_other_app(&dir).await;
 
         let sample_destination = dir.join(".config/sample/daemon.json");
         fs::create_dir_all(sample_destination.parent().unwrap())
@@ -486,9 +424,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        let config = external_app_config(&dir).await;
         let install = install::handle_install_with_result(&config, Some("sample"), false, false)
             .await
             .unwrap();
@@ -510,20 +446,19 @@ mod tests {
             .unwrap();
         let other_destination = dir.join(".config/other/config.json");
         let other_before = fs::read(&other_destination).await.unwrap();
-        let other_manifest_before =
-            AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-                .await
-                .unwrap()
-                .entries
-                .into_iter()
-                .find(|entry| entry.source == "app/other/config.json")
-                .unwrap();
+        let other_manifest_before = load_manifest(&config)
+            .await
+            .entries
+            .into_iter()
+            .find(|entry| entry.source == "app/other/config.json")
+            .unwrap();
 
-        let categories = metadata::load_active_categories(&config, None)
+        let mut service = crate::core_runtime::frontend_from_config(&config)
             .await
             .unwrap();
+        let categories = service.runtime().app_categories(None).unwrap();
         let (_rows, update, _) =
-            crate::status::build_app_rows_with_lifecycle_options(&config, &categories, false)
+            crate::status::build_app_rows_with_lifecycle_options(&mut service, &categories, false)
                 .await
                 .unwrap();
         let pending = update
@@ -566,24 +501,23 @@ mod tests {
                 && outcome.status == shine_core::lifecycle::LifecycleStatus::Changed
         }));
         assert_eq!(fs::read(&other_destination).await.unwrap(), other_before);
-        let other_manifest_after =
-            AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-                .await
-                .unwrap()
-                .entries
-                .into_iter()
-                .find(|entry| entry.source == "app/other/config.json")
-                .unwrap();
+        let other_manifest_after = load_manifest(&config)
+            .await
+            .entries
+            .into_iter()
+            .find(|entry| entry.source == "app/other/config.json")
+            .unwrap();
         assert_eq!(
             toml::to_string(&other_manifest_after).unwrap(),
             toml::to_string(&other_manifest_before).unwrap()
         );
 
-        let categories = metadata::load_active_categories(&config, None)
+        let mut service = crate::core_runtime::frontend_from_config(&config)
             .await
             .unwrap();
+        let categories = service.runtime().app_categories(None).unwrap();
         let (_rows, after_upgrade, _) =
-            crate::status::build_app_rows_with_lifecycle_options(&config, &categories, false)
+            crate::status::build_app_rows_with_lifecycle_options(&mut service, &categories, false)
                 .await
                 .unwrap();
         assert!(after_upgrade.outcomes.iter().any(|outcome| {
@@ -614,9 +548,8 @@ mod tests {
         );
         assert!(other_destination.exists());
         assert!(
-            AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
+            load_manifest(&config)
                 .await
-                .unwrap()
                 .entries
                 .iter()
                 .any(|entry| entry.source == "app/other/config.json")
@@ -628,24 +561,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_runs_post_upgrade_hook_after_file_update_when_allowed() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        let script = dir.join("hook.sh");
-        let marker = dir.join("hook-ran");
-        write_hook_script(&script).await;
-        write_external_sample_app_with_post_upgrade(
-            &dir,
-            b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n",
-            &script,
-            &marker,
-        )
-        .await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        let (marker, source) = create_sample_app_with_upgrade_hook(&dir).await;
+        let config = external_app_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "app/sample").await;
 
         handle_install_approved(&config, Some("sample"), false, false, true)
@@ -655,13 +574,12 @@ mod tests {
             !marker.exists(),
             "post-upgrade hook must not run during install"
         );
-        write_external_sample_app_with_post_upgrade(
-            &dir,
+        fs::write(
+            &source,
             b"{\n  \"proxy\": \"@@PROXY_HOST@@\",\n  \"updated\": true\n}\n",
-            &script,
-            &marker,
         )
-        .await;
+        .await
+        .unwrap();
         crate::trust::grant_current_for_test(&config, "app/sample").await;
 
         let mut sep = crate::output::SectionSeparator::new();
@@ -686,35 +604,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_does_not_run_post_upgrade_hook_when_unchanged() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        let script = dir.join("hook.sh");
-        let marker = dir.join("hook-ran");
-        write_hook_script(&script).await;
-        write_external_sample_app_with_post_upgrade(
-            &dir,
-            b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n",
-            &script,
-            &marker,
-        )
-        .await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        let (marker, _) = create_sample_app_with_upgrade_hook(&dir).await;
+        let config = external_app_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "app/sample").await;
 
         handle_install_approved(&config, Some("sample"), false, false, true)
             .await
             .unwrap();
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, false).await.unwrap();
 
         assert_eq!(report.updated, 0);
         assert!(!marker.exists(), "unchanged config must not run hook");
@@ -725,35 +624,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn external_post_upgrade_hook_is_skipped_without_opt_in() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        let script = dir.join("hook.sh");
-        let marker = dir.join("hook-ran");
-        write_hook_script(&script).await;
-        write_external_sample_app_with_post_upgrade(
-            &dir,
-            b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n",
-            &script,
-            &marker,
-        )
-        .await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        let (marker, source) = create_sample_app_with_upgrade_hook(&dir).await;
+        let config = external_app_config(&dir).await;
 
         handle_install_approved(&config, Some("sample"), false, false, true)
             .await
             .unwrap();
-        write_external_sample_app_with_post_upgrade(
-            &dir,
+        fs::write(
+            &source,
             b"{\n  \"proxy\": \"@@PROXY_HOST@@\",\n  \"updated\": true\n}\n",
-            &script,
-            &marker,
         )
-        .await;
+        .await
+        .unwrap();
 
         let mut sep = crate::output::SectionSeparator::new();
         let error =
@@ -773,19 +657,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_installs_new_app_file_from_installed_category() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
+        let (config, _) = install_sample_app(&dir).await;
         write_external_sample_app_with_extra(
             &dir,
             b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n",
@@ -793,12 +667,7 @@ mod tests {
         )
         .await;
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, false).await.unwrap();
 
         let new_dest = dir.join(".config/sample/themes/theme.conf");
         assert_eq!(report.updated, 1, "new app file should be installed");
@@ -812,9 +681,7 @@ mod tests {
             b"background = \n",
             "new file should be transformed before install"
         );
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         assert!(
             manifest.find_by_dest(&new_dest).is_some(),
             "new app file should be tracked in manifest"
@@ -826,19 +693,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_skips_new_app_file_when_destination_is_unmanaged() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
+        let (config, _) = install_sample_app(&dir).await;
         write_external_sample_app_with_extra(
             &dir,
             b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n",
@@ -851,18 +708,11 @@ mod tests {
             .unwrap();
         fs::write(&new_dest, b"user-owned\n").await.unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let error = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap_err();
+        let error = upgrade_installed_apps(&config, false).await.unwrap_err();
 
         assert!(error.to_string().contains("Plan is blocked"));
         assert_eq!(fs::read(&new_dest).await.unwrap(), b"user-owned\n");
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         assert!(
             manifest.find_by_dest(&new_dest).is_none(),
             "unmanaged destination should not be added to manifest"
@@ -874,37 +724,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_prune_stale_removes_unmodified_file_and_manifest_entry() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        let dest = dir.join(".config/sample/daemon.json");
+        let (config, dest) = install_sample_app(&dir).await;
         fs::remove_dir_all(dir.join("presets/app/sample"))
             .await
             .unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, true, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, true).await.unwrap();
 
         assert_eq!(report.updated, 1, "stale cleanup should count as a change");
         assert_eq!(report.skipped, 0);
         assert!(!dest.exists(), "unmodified stale file should be removed");
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         assert!(
             manifest.find_by_dest(&dest).is_none(),
             "stale manifest entry should be removed"
@@ -916,37 +748,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_prune_stale_removes_manifest_entry_when_destination_is_missing() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        let dest = dir.join(".config/sample/daemon.json");
+        let (config, dest) = install_sample_app(&dir).await;
         fs::remove_file(&dest).await.unwrap();
         fs::remove_dir_all(dir.join("presets/app/sample"))
             .await
             .unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, true, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, true).await.unwrap();
 
         assert_eq!(report.updated, 1, "manifest cleanup should count as change");
         assert_eq!(report.skipped, 0);
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         assert!(
             manifest.find_by_dest(&dest).is_none(),
             "missing stale destination should be removed from manifest"
@@ -958,37 +772,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_without_prune_keeps_stale_file_and_manifest_entry() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        let dest = dir.join(".config/sample/daemon.json");
+        let (config, dest) = install_sample_app(&dir).await;
         fs::remove_dir_all(dir.join("presets/app/sample"))
             .await
             .unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, false).await.unwrap();
 
         assert_eq!(report.updated, 0);
         assert_eq!(report.skipped, 1);
         assert!(dest.exists(), "stale file should be left in place");
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         assert!(
             manifest.find_by_dest(&dest).is_some(),
             "stale manifest entry should remain without prune"
@@ -1000,39 +796,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_prune_stale_keeps_user_modified_file() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        let dest = dir.join(".config/sample/daemon.json");
+        let (config, dest) = install_sample_app(&dir).await;
         fs::write(&dest, b"{\"user\":true}\n").await.unwrap();
         fs::remove_dir_all(dir.join("presets/app/sample"))
             .await
             .unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, true, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, true).await.unwrap();
 
         assert_eq!(report.updated, 0);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.user_modified, 1);
         assert_eq!(fs::read(&dest).await.unwrap(), b"{\"user\":true}\n");
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         assert!(
             manifest.find_by_dest(&dest).is_some(),
             "user-modified stale entry should remain tracked"
@@ -1044,15 +822,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_prune_stale_allows_renamed_source_to_reinstall_same_destination() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
         write_external_sample_app(&dir, b"{\n  \"proxy\": \"old\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
+        let config = external_app_config(&dir).await;
 
         handle_install_approved(&config, Some("sample"), false, false, true)
             .await
@@ -1071,12 +844,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, true, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, true).await.unwrap();
 
         let dest = dir.join(".config/sample/daemon.json");
         assert_eq!(
@@ -1089,9 +857,7 @@ mod tests {
             fs::read(&dest).await.unwrap(),
             b"{\n  \"proxy\": \"new\"\n}\n"
         );
-        let manifest = AppManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap();
+        let manifest = load_manifest(&config).await;
         let entry = manifest.find_by_dest(&dest).unwrap();
         assert_eq!(entry.source, "app/sample/daemon-renamed.jsonc");
 
@@ -1101,28 +867,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upgrade_skips_user_modified_app_config() {
-        let _guard = env_lock();
-        let dir = make_temp_dir().await;
-        // SAFETY: `_guard` holds `env_lock()`, serialising HOME mutations across test threads.
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
+        let (_guard, dir) = temp_home().await;
 
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"@@PROXY_HOST@@\"\n}\n").await;
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.shine_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        let dest = dir.join(".config/sample/daemon.json");
+        let (config, dest) = install_sample_app(&dir).await;
         fs::write(&dest, b"{\"user\":true}\n").await.unwrap();
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed_apps(&config, false).await.unwrap();
 
         assert_eq!(
             report.updated, 0,

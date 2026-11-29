@@ -3,6 +3,8 @@ use base64::Engine as _;
 use shine_core::lifecycle::LifecycleOperation;
 use shine_core::plan::PlanApprovalV1;
 use shine_core::runtime::*;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Fake {
@@ -11,20 +13,34 @@ struct Fake {
     fail_decrypt: AtomicBool,
     fail_receipt: AtomicBool,
     fail_create: AtomicBool,
+    fail_rollback_access: AtomicBool,
     fail_applied_journal: AtomicBool,
+    edit_during_decrypt: Option<PathBuf>,
+}
+impl Fake {
+    fn journal(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.state("app-secret-operation.json").unwrap()
+    }
+
+    fn receipt(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.state("app-secret-manifest.json").unwrap()
+    }
+}
+
+impl SecretFileObservation for Fake {
+    fn observe(&self, p: &Path) -> Result<Option<SecretObservation>> {
+        self.io.observe(p)
+    }
+    fn state(&self, n: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.io.state(n)
+    }
 }
 impl SecretFileIo for Fake {
     fn resolve_permissions(&self, p: &SecretFilePermissions) -> SecretFilePermissions {
         self.io.resolve_permissions(p)
     }
-    fn observe(&self, p: &Path) -> Result<Option<SecretObservation>> {
-        self.io.observe(p)
-    }
     fn fingerprint(&self, b: &[u8]) -> Result<String> {
         self.io.fingerprint(b)
-    }
-    fn state(&self, n: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.io.state(n)
     }
     fn save_state(&self, n: &str, b: Option<&[u8]>) -> Result<()> {
         if n == "app-secret-operation.json"
@@ -53,6 +69,13 @@ impl SecretFileIo for Fake {
         );
         self.io.create(p, b, m)
     }
+    fn check_rollback_access(&self, p: &Path) -> Result<()> {
+        ensure!(
+            !self.fail_rollback_access.load(Ordering::SeqCst),
+            "rollback access denied"
+        );
+        self.io.check_rollback_access(p)
+    }
     fn set_permissions(&self, p: &Path, m: &SecretFilePermissions) -> Result<()> {
         self.io.set_permissions(p, m)
     }
@@ -70,6 +93,9 @@ impl SecretFileProvider for Fake {
     fn decrypt<'a>(&'a self, r: &'a FileReleaseRequest) -> SecretFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(path) = &self.edit_during_decrypt {
+                fs::write(path, b"concurrent edit")?;
+            }
             ensure!(
                 !self.fail_decrypt.load(Ordering::SeqCst),
                 "injected decryption failure"
@@ -108,8 +134,8 @@ impl RuntimeInteraction for Interaction {
     }
 }
 
-fn runtime(root: &Path, provider: Arc<Fake>, value: &str, auto: bool) -> CoreRuntime<RealHost> {
-    let metadata = format!(
+fn secret_metadata(auto: bool) -> String {
+    format!(
         r#"metadata_schema_version=3
 dest='~/service'
 [[files]]
@@ -119,9 +145,21 @@ workspace='shine.workspace.toml'
 file_group='credentials'
 mode='production'
 auto_decrypt={auto}
-unix_mode='0400'
-"#
-    );
+{unix_mode}"#,
+        unix_mode = if cfg!(unix) { "unix_mode='0400'\n" } else { "" }
+    )
+}
+
+fn runtime(root: &Path, provider: Arc<Fake>, value: &str, auto: bool) -> CoreRuntime<RealHost> {
+    runtime_with_metadata(root, provider, value, &secret_metadata(auto))
+}
+
+fn runtime_with_metadata(
+    root: &Path,
+    provider: Arc<Fake>,
+    value: &str,
+    metadata: &str,
+) -> CoreRuntime<RealHost> {
     let workspace = r#"version=3
 [env]
 default_mode='production'
@@ -130,7 +168,7 @@ source='encrypted/password.enc'
 target='secrets/password'
 "#;
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file("app/demo/shine.toml", metadata.into_bytes())
+        .file("app/demo/shine.toml", metadata.as_bytes().to_vec())
         .file("app/demo/compose.yml", b"services: {}".to_vec())
         .file(
             "app/demo/shine.workspace.toml",
@@ -152,6 +190,20 @@ target='secrets/password'
     );
     CoreRuntime::new(RealHost, context, snapshot).with_secret_file_provider(provider)
 }
+fn private_replacement(path: &Path, bytes: impl AsRef<[u8]>) {
+    let mut file = platform::create_private(path).unwrap();
+    file.write_all(bytes.as_ref()).unwrap();
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o400))
+        .unwrap();
+}
+
+fn replace_private_file(target: &Path, bytes: &[u8]) {
+    let replacement = target.with_file_name("replacement");
+    private_replacement(&replacement, bytes);
+    fs::rename(replacement, target).unwrap();
+}
+
 fn request(operation: LifecycleOperation) -> AppPlanRequest {
     AppPlanRequest {
         operation,
@@ -183,14 +235,88 @@ async fn setup() -> (PathBuf, Arc<Fake>) {
             fail_decrypt: AtomicBool::new(false),
             fail_receipt: AtomicBool::new(false),
             fail_create: AtomicBool::new(false),
+            fail_rollback_access: AtomicBool::new(false),
             fail_applied_journal: AtomicBool::new(false),
+            edit_during_decrypt: None,
         }),
     )
 }
 
 #[tokio::test]
+async fn secret_status_requires_observation_and_never_needs_decryption() {
+    let (root, provider) = setup().await;
+    let configured = runtime(&root, provider.clone(), "first", true);
+    let bare = || {
+        CoreRuntime::new(
+            RealHost,
+            configured.context().clone(),
+            configured.presets().clone(),
+        )
+    };
+    let service = shine_core::frontend::FrontendService::new(bare());
+    assert_eq!(
+        service
+            .read_only()
+            .inspect_apps(vec!["demo".into()])
+            .await
+            .unwrap_err()
+            .code,
+        "frontend_app_secret_observation_unavailable"
+    );
+
+    let observed = bare().with_secret_file_observer(provider.clone());
+    let service = shine_core::frontend::FrontendService::new(observed);
+    for expected in [
+        InspectionFileStatus::NotInstalled,
+        InspectionFileStatus::UpToDate,
+    ] {
+        let inspections = service.inspect_apps(vec!["demo".into()]).await.unwrap();
+        let secret = inspections
+            .files
+            .iter()
+            .find(|file| file.assessment_diagnostic == Some("app_secret_content_redacted"))
+            .unwrap();
+        assert_eq!(secret.status, expected);
+        assert_eq!(
+            secret.source_path,
+            root.join("presets/app/demo/encrypted/password.enc")
+        );
+        assert!(secret.current_content.is_none() && secret.desired_content.is_none());
+        if expected == InspectionFileStatus::NotInstalled {
+            let error = install(service.runtime(), false).await.unwrap_err();
+            assert!(
+                error.to_string().contains("provider is unavailable"),
+                "{error:#}"
+            );
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            install(&configured, false).await.unwrap();
+        }
+    }
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        bare()
+            .plan_apps(request(LifecycleOperation::Install))
+            .await
+            .is_err()
+    );
+    let inventory = shine_core::frontend::InventoryRequest::for_kind(
+        shine_core::frontend::CapabilityKindV1::App,
+    );
+    let bare_service = shine_core::frontend::FrontendService::new(bare());
+    assert_eq!(
+        bare_service
+            .read_only()
+            .inventory(inventory)
+            .await
+            .unwrap_err()
+            .code,
+        "frontend_app_secret_observation_unavailable"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn missing_applied_identity_blocks_creation_and_update_recovery() {
-    use std::os::unix::fs::PermissionsExt;
     for update in [false, true] {
         for replaced in [false, true] {
             let (root, provider) = setup().await;
@@ -210,22 +336,16 @@ async fn missing_applied_identity_blocks_creation_and_update_recovery() {
             );
             let target = root.join("service/secrets/password");
             if replaced {
-                let replacement = root.join("service/secrets/replacement");
-                fs::write(&replacement, "new").unwrap();
-                fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
-                fs::rename(replacement, &target).unwrap();
+                replace_private_file(&target, b"new");
             }
             let before = provider.observe(&target).unwrap();
-            let journal = provider.state("app-secret-operation.json").unwrap();
-            let receipt = provider.state("app-secret-manifest.json").unwrap();
+            let journal = provider.journal();
+            let receipt = provider.receipt();
             let plan = runtime.plan_app_operation_recovery().await.unwrap();
             assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
             assert_eq!(provider.observe(&target).unwrap(), before);
-            assert_eq!(
-                provider.state("app-secret-operation.json").unwrap(),
-                journal
-            );
-            assert_eq!(provider.state("app-secret-manifest.json").unwrap(), receipt);
+            assert_eq!(provider.journal(), journal);
+            assert_eq!(provider.receipt(), receipt);
             let rollback = root.join("service/secrets/password.shine.secret.rollback");
             if update {
                 assert_eq!(fs::read(rollback).unwrap(), b"old");
@@ -237,53 +357,36 @@ async fn missing_applied_identity_blocks_creation_and_update_recovery() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn service_owner_missing_parents_fail_before_decryption_or_writes() {
     let (root, provider) = setup().await;
-    let original = runtime(&root, provider.clone(), "password", true);
     let uid = unsafe { libc::geteuid() }.saturating_add(1);
-    let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
-    for (path, bytes) in original.presets().files() {
-        let bytes = if path == "app/demo/shine.toml" {
-            format!("{}\nunix_uid={uid}\n", String::from_utf8_lossy(bytes)).into_bytes()
-        } else {
-            bytes.to_vec()
-        };
-        builder = builder.file(path, bytes);
+    let metadata = format!("{}\nunix_uid={uid}\n", secret_metadata(true));
+    let original = runtime_with_metadata(&root, provider.clone(), "password", &metadata);
+    for (running_as_admin, expected_error) in [
+        (false, "administrator permission was not granted"),
+        (true, "pre-create secret parent directories"),
+    ] {
+        let mut context = original.context().clone();
+        context.running_as_admin = running_as_admin;
+        let runtime = CoreRuntime::new(RealHost, context, original.presets().clone())
+            .with_secret_file_provider(provider.clone());
+        let error = install(&runtime, false).await.unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error:#}");
     }
-    let mut context = original.context().clone();
-    // The filesystem check must still run when administrator authorization succeeds.
-    context.running_as_admin = true;
-    let runtime = CoreRuntime::new(RealHost, context, builder.build())
-        .with_secret_file_provider(provider.clone());
-    assert!(
-        install(&runtime, false)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("pre-create secret parent directories")
-    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert!(!root.join("service").exists());
-    assert!(
-        provider
-            .state("app-secret-operation.json")
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        provider
-            .state("app-secret-manifest.json")
-            .unwrap()
-            .is_none()
-    );
+    assert!(provider.journal().is_none());
+    assert!(provider.receipt().is_none());
     assert!(!root.join(".shine/app-secret-fingerprint.key").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn service_owner_requires_traversable_existing_parents() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     // Use the shared temporary root, rather than a per-user 0700 temp directory.
     let root = fs::canonicalize("/tmp")
         .unwrap()
@@ -343,11 +446,13 @@ async fn secret_install_update_preserve_uninstall_and_redaction() {
     );
     let target = root.join("service/secrets/password");
     assert_eq!(fs::read(&target).unwrap(), b"initial-password");
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&target).unwrap().permissions().mode() & 0o777,
         0o400
     );
+    #[cfg(windows)]
+    platform::verify_acl(&target).unwrap();
     install(&first, false).await.unwrap();
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     let second = runtime(&root, provider.clone(), "rotated-password", true);
@@ -381,6 +486,7 @@ async fn secret_install_update_preserve_uninstall_and_redaction() {
         .await
         .unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"rotated-password");
+    #[cfg(unix)]
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&target, b"local-change").unwrap();
     install(&second, false).await.unwrap();
@@ -407,14 +513,14 @@ async fn secret_install_update_preserve_uninstall_and_redaction() {
 
 #[tokio::test]
 async fn full_app_cleanup_keeps_schema_guard_for_modified_secret() {
-    use std::os::unix::fs::PermissionsExt;
     let (root, provider) = setup().await;
     let runtime = runtime(&root, provider.clone(), "original", true);
     install(&runtime, false).await.unwrap();
     let target = root.join("service/secrets/password");
+    #[cfg(unix)]
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&target, b"user edit").unwrap();
-    let receipt = provider.state("app-secret-manifest.json").unwrap();
+    let receipt = provider.receipt();
     let mut req = request(LifecycleOperation::Uninstall);
     req.target = None;
     req.purge = true;
@@ -455,7 +561,7 @@ async fn full_app_cleanup_keeps_schema_guard_for_modified_secret() {
         let guard = root.join(".shine/app-manifest.toml");
         if !force {
             assert_eq!(fs::read(&target).unwrap(), b"user edit");
-            assert_eq!(provider.state("app-secret-manifest.json").unwrap(), receipt);
+            assert_eq!(provider.receipt(), receipt);
             assert!(
                 guard.exists(),
                 "missing v2 guard for retained secret receipt"
@@ -516,14 +622,7 @@ async fn category_uninstall_rechecks_approval_and_keeps_guard_for_sibling_secret
         fs::read(root.join("service/secrets/password")).unwrap(),
         b"original"
     );
-    assert_eq!(
-        provider
-            .state("app-secret-manifest.json")
-            .unwrap()
-            .unwrap()
-            .as_slice(),
-        private
-    );
+    assert_eq!(provider.receipt().unwrap().as_slice(), private);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -537,13 +636,140 @@ async fn secret_adoption_conflict_and_decrypt_failure_do_not_write_configs() {
     provider.fail_decrypt.store(false, Ordering::SeqCst);
     fs::create_dir_all(root.join("service/secrets")).unwrap();
     let target = root.join("service/secrets/password");
-    fs::write(&target, b"different").unwrap();
+    private_replacement(&target, b"different");
     assert!(install(&runtime, true).await.is_err());
     assert!(!root.join("service/compose.yml").exists());
-    fs::write(&target, b"password").unwrap();
+    fs::remove_file(&target).unwrap();
+    private_replacement(&target, b"password");
+    #[cfg(unix)]
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let calls = provider.calls.load(Ordering::SeqCst);
+    provider.fail_rollback_access.store(true, Ordering::SeqCst);
+    assert!(
+        install(&runtime, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("rollback access denied")
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    assert!(provider.journal().is_none());
+    assert!(!root.join("service/compose.yml").exists());
+    provider.fail_rollback_access.store(false, Ordering::SeqCst);
     install(&runtime, false).await.unwrap();
     assert!(!target.with_extension("shine.bak").exists());
     assert_eq!(runtime.secret_store().unwrap().entries.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn removal_preflight_failure_preserves_the_secret_and_its_receipt() {
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "password", true);
+    install(&runtime, false).await.unwrap();
+    let target = root.join("service/secrets/password");
+    let store = runtime.secret_store().unwrap();
+    let request = request(LifecycleOperation::Uninstall);
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+
+    provider.fail_rollback_access.store(true, Ordering::SeqCst);
+    let error = runtime
+        .uninstall_apps_approved(
+            request.clone(),
+            &approval,
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("rollback access denied"));
+    assert!(provider.journal().is_none());
+    assert_eq!(runtime.secret_store().unwrap(), store);
+    assert_eq!(fs::read(&target).unwrap(), b"password");
+
+    provider.fail_rollback_access.store(false, Ordering::SeqCst);
+    runtime
+        .uninstall_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
+        .await
+        .unwrap();
+    assert!(!target.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn secret_adoption_rejects_inherited_acl_even_when_content_matches() {
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "password", true);
+    let target = root.join("service/secrets/password");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"password").unwrap();
+    assert!(platform::verify_acl(&target).is_err());
+    let error = install(&runtime, false).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("private path ACL"),
+        "{error:#}"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&target).unwrap(), b"password");
+    assert!(runtime.secret_store().unwrap().entries.is_empty());
+    assert!(provider.journal().is_none());
+    assert!(!root.join("service/compose.yml").exists());
+
+    fs::remove_file(&target).unwrap();
+    private_replacement(&target, b"password");
+    install(&runtime, false).await.unwrap();
+    assert_eq!(runtime.secret_store().unwrap().entries.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn edit_during_secret_preparation_invalidates_approval_before_writes() {
+    let (root, mut provider) = setup().await;
+    let ordinary = root.join("service/compose.yml");
+    fs::create_dir(root.join("service")).unwrap();
+    Arc::get_mut(&mut provider).unwrap().edit_during_decrypt = Some(ordinary.clone());
+    let runtime = runtime(&root, provider.clone(), "password", true);
+    let error = install(&runtime, false).await.unwrap_err();
+    assert!(
+        error.is::<shine_core::plan::PlanApprovalError>(),
+        "{error:#}"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(ordinary).unwrap(), b"concurrent edit");
+    assert!(!root.join("service/secrets/password").exists());
+    assert!(!root.join(".shine/app-manifest.toml").exists());
+    assert!(runtime.secret_store().unwrap().entries.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_install_failure_preserves_committed_secret_on_retry() {
+    let (root, provider) = setup().await;
+    let retry = runtime(&root, provider.clone(), "password", true);
+    let secret = root.join("service/secrets/password");
+    // Once the secret is committed, this cache path has a regular file as its parent.
+    let mut context = retry.context().clone();
+    context.presets_dir = secret.join("cache");
+    let blocked = CoreRuntime::new(RealHost, context, retry.presets().clone())
+        .with_secret_file_provider(provider.clone());
+    let error = install(&blocked, false).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("app preset cache"),
+        "{error:#}"
+    );
+    let receipt = provider.receipt().unwrap();
+    let target = root.join("service/compose.yml");
+    assert_eq!(fs::read(&secret).unwrap(), b"password");
+    assert!(!target.exists());
+    assert!(provider.journal().is_none());
+
+    install(&retry, false).await.unwrap();
+    assert_eq!(fs::read(target).unwrap(), b"services: {}");
+    assert_eq!(fs::read(secret).unwrap(), b"password");
+    assert_eq!(provider.receipt(), Some(receipt));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -652,11 +878,7 @@ async fn recovery_preserves_replaced_destination() {
     provider.fail_receipt.store(true, Ordering::SeqCst);
     assert!(install(&updated, false).await.is_err());
     let target = root.join("service/secrets/password");
-    let replacement = root.join("service/secrets/replacement");
-    fs::write(&replacement, "new").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
-    fs::rename(replacement, &target).unwrap();
+    replace_private_file(&target, b"new");
     let plan = updated.plan_app_operation_recovery().await.unwrap();
     assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
     assert!(root.join(".shine/app-secret-operation.json").exists());
@@ -669,23 +891,9 @@ async fn removed_secret_declaration_requires_explicit_prune() {
     let (root, provider) = setup().await;
     let original = runtime(&root, provider.clone(), "password", true);
     install(&original, false).await.unwrap();
-    let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
-    for (path, bytes) in original.presets().files() {
-        let bytes = if path == "app/demo/shine.toml" {
-            String::from_utf8(bytes.to_vec())
-                .unwrap()
-                .split("[[secret_files]]")
-                .next()
-                .unwrap()
-                .as_bytes()
-                .to_vec()
-        } else {
-            bytes.to_vec()
-        };
-        builder = builder.file(path, bytes);
-    }
-    let changed = CoreRuntime::new(RealHost, original.context().clone(), builder.build())
-        .with_secret_file_provider(provider.clone());
+    let metadata = secret_metadata(true);
+    let (ordinary, _) = metadata.split_once("[[secret_files]]").unwrap();
+    let changed = runtime_with_metadata(&root, provider.clone(), "password", ordinary);
     for prune in [false, true] {
         let mut request = request(LifecycleOperation::Upgrade);
         request.prune_stale = prune;
@@ -711,9 +919,9 @@ async fn removed_secret_declaration_requires_explicit_prune() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn interrupted_permission_repair_protects_rollback_and_restores_original() {
-    use std::os::unix::fs::PermissionsExt;
     let (root, provider) = setup().await;
     let runtime = runtime(&root, provider.clone(), "password", true);
     install(&runtime, false).await.unwrap();
@@ -745,7 +953,6 @@ async fn interrupted_permission_repair_protects_rollback_and_restores_original()
 
 #[tokio::test]
 async fn initial_secret_receipt_failure_recovers_only_the_created_file() {
-    use std::os::unix::fs::PermissionsExt;
     for replaced in [false, true] {
         let (root, provider) = setup().await;
         let runtime = runtime(&root, provider.clone(), "new", true);
@@ -753,10 +960,7 @@ async fn initial_secret_receipt_failure_recovers_only_the_created_file() {
         assert!(install(&runtime, false).await.is_err());
         let target = root.join("service/secrets/password");
         if replaced {
-            let replacement = root.join("service/secrets/replacement");
-            fs::write(&replacement, "new").unwrap();
-            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
-            fs::rename(replacement, &target).unwrap();
+            replace_private_file(&target, b"new");
         }
         let plan = runtime.plan_app_operation_recovery().await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&plan);
@@ -781,17 +985,12 @@ async fn secret_and_ordinary_ownership_reject_case_alias_takeover() {
     for secret_first in [false, true] {
         let (root, provider) = setup().await;
         let secret = runtime(&root, provider.clone(), "password", true);
-        let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
-        for (path, bytes) in secret.presets().files() {
-            let bytes = if path == "app/demo/shine.toml" {
-                b"metadata_schema_version=2\ndest='~/service'\n[[files]]\nsource='compose.yml'\ntarget='SECRETS/password'\n".to_vec()
-            } else {
-                bytes.to_vec()
-            };
-            builder = builder.file(path, bytes);
-        }
-        let ordinary = CoreRuntime::new(RealHost, secret.context().clone(), builder.build())
-            .with_secret_file_provider(provider.clone());
+        let ordinary = runtime_with_metadata(
+            &root,
+            provider.clone(),
+            "password",
+            "metadata_schema_version=2\ndest='~/service'\n[[files]]\nsource='compose.yml'\ntarget='SECRETS/password'\n",
+        );
         let (first, next) = if secret_first {
             (&secret, &ordinary)
         } else {

@@ -5,11 +5,11 @@ sidebar_position: 1
 
 # Upgrade from Shine 1.x
 
-This guide covers upgrading an existing 1.x installation to Shine 2.10. Review the approval
+This guide covers upgrading an existing 1.x installation to the latest stable release. Review the approval
 and recovery changes below, plus the applicable configuration and script changes in
 [Upgrades and migration](./upgrading.md).
 
-## Install Shine 2.10
+## Install the stable release
 
 Back up your configuration and presets, then use the existing installation to install the latest
 stable release:

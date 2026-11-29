@@ -6,10 +6,10 @@
 
 mod shell;
 pub(crate) use shell::ShellRowStatus;
+pub(crate) use shell::inspect_shell_rows;
 pub use shell::{ShellRow, build_shell_rows};
 
 use crate::apps::{AppCategory, AppListMode};
-use crate::config::Config;
 use crate::path_display;
 use anyhow::Result;
 use shine_core::lifecycle::LifecycleResultV1;
@@ -43,7 +43,7 @@ pub struct AppRow {
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn build_app_rows_with_lifecycle_options(
-    config: &Config,
+    service: &mut crate::core_runtime::ConfiguredFrontend,
     categories: &[AppCategory],
     run_generators: bool,
 ) -> Result<(
@@ -51,28 +51,23 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
     LifecycleResultV1,
     Vec<shine_core::runtime::AppFileInspection>,
 )> {
-    let runtime = crate::core_runtime::from_config(config).await?;
     let selected = categories
         .iter()
         .map(|category| category.name.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let inspections = shine_core::frontend::FrontendService::new(runtime)
-        .inspect_apps_with_options(
-            shine_core::runtime::AppInspectionOptions {
-                run_generators,
-                categories: categories
-                    .iter()
-                    .map(|category| category.name.clone())
-                    .collect(),
-            },
-            &mut shine_core::runtime::NullObserver,
-        )
-        .await
-        .map_err(shine_core::frontend::FrontendServiceError::into_source)?
-        .files
-        .into_iter()
-        .filter(|file| selected.contains(file.category.name.as_str()))
-        .collect::<Vec<_>>();
+    let inspections = crate::core_runtime::inspect_app_files(
+        service,
+        categories
+            .iter()
+            .map(|category| category.name.clone())
+            .collect(),
+        run_generators,
+    )
+    .await?
+    .into_iter()
+    .filter(|file| selected.contains(file.category.name.as_str()))
+    .collect::<Vec<_>>();
+    let home_dir = &service.runtime().context().home_dir;
     let mut rows = Vec::new();
     let lifecycle = shine_core::frontend::app_inspection_lifecycle(&inspections);
 
@@ -103,7 +98,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                     dest: inspection
                         .destination
                         .as_ref()
-                        .map(|path| path_display::format_home(path, &config.home_dir)),
+                        .map(|path| path_display::format_home(path, home_dir)),
                     status_text: app_action_status_text(
                         status_text,
                         upgrade_available,
@@ -118,12 +113,12 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
             let statuses = files.iter().map(|file| file.status).collect::<Vec<_>>();
             let status = shine_core::frontend::app_category_status(&statuses);
             let destination = if let Some(root) = &category.destination_root {
-                Some(path_display::format_tilde_path(root, &config.home_dir))
+                Some(path_display::format_tilde_path(root, home_dir))
             } else if files.len() == 1 {
                 files[0]
                     .destination
                     .as_ref()
-                    .map(|path| path_display::format_home(path, &config.home_dir))
+                    .map(|path| path_display::format_home(path, home_dir))
             } else {
                 None
             };
@@ -214,6 +209,45 @@ mod tests {
         crate::test_support::make_temp_dir("shine-check").await
     }
 
+    async fn shell_row(config: &Config, label: &str) -> ShellRow {
+        build_shell_rows(config)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.label == label)
+            .unwrap_or_else(|| panic!("missing Shell status row {label}"))
+    }
+
+    async fn install_trusted_shell(config: &Config, category: &str) {
+        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        crate::trust::grant_current_for_test(config, "preset").await;
+        crate::shells::handle_install_approved(config, Some(category), false, true)
+            .await
+            .unwrap();
+    }
+
+    async fn install_old_ccenv(dir: &std::path::Path) -> Config {
+        let cat_dir = dir.join("presets/shell/agent");
+        fs::create_dir_all(&cat_dir).await.unwrap();
+        let old_source = if cfg!(windows) { "cc.ps1" } else { "cc.sh" };
+        fs::write(
+            cat_dir.join("shine.toml"),
+            format!(
+                "[[files]]\nsource = \"{old_source}\"\ntarget = \"ccenv\"\nneeds_source = true\npermissions = {{ schema_version = 1 }}\n"
+            ),
+        )
+        .await
+        .unwrap();
+        fs::write(cat_dir.join(old_source), b"# old sourced ccenv\n")
+            .await
+            .unwrap();
+
+        let mut config = Config::new_for_test(dir);
+        config.is_external_presets = true;
+        install_trusted_shell(&config, "agent").await;
+        config
+    }
+
     #[cfg(not(unix))]
     #[tokio::test]
     async fn installed_shell_rows_use_windows_shim_path() {
@@ -237,11 +271,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "proxy/setproxy")
-            .expect("proxy/setproxy row should exist");
+        let row = shell_row(&config, "proxy/setproxy").await;
 
         assert_ne!(row.status_text, "not installed");
         assert!(row.is_installed);
@@ -275,18 +305,9 @@ mod tests {
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
+        install_trusted_shell(&config, "proxy").await;
 
-        crate::shells::handle_install_approved(&config, Some("proxy"), false, true)
-            .await
-            .unwrap();
-
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "proxy/setproxy")
-            .expect("proxy/setproxy row should exist");
+        let row = shell_row(&config, "proxy/setproxy").await;
 
         assert_eq!(row.status_sym, "✓");
         assert_eq!(row.status_text, "up-to-date");
@@ -295,37 +316,34 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn missing_shell_command_entry_is_an_update_reason() {
-        let dir = make_temp_dir().await;
-        let category = dir.join("presets/shell/custom");
-        fs::create_dir_all(&category).await.unwrap();
+    async fn write_custom_shell(category: &std::path::Path, contents: &[u8]) -> PathBuf {
+        fs::create_dir_all(category).await.unwrap();
         fs::write(
             category.join("shine.toml"),
             b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\npermissions = { schema_version = 1 }\n",
         )
         .await
         .unwrap();
-        fs::write(category.join("tool.sh"), b"#!/bin/sh\necho same\n")
-            .await
-            .unwrap();
+        let source = category.join("tool.sh");
+        fs::write(&source, contents).await.unwrap();
+        source
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_shell_command_entry_is_an_update_reason() {
+        let dir = make_temp_dir().await;
+        let category = dir.join("presets/shell/custom");
+        write_custom_shell(&category, b"#!/bin/sh\necho same\n").await;
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
-        crate::shells::handle_install_approved(&config, Some("custom"), false, true)
-            .await
-            .unwrap();
+        install_trusted_shell(&config, "custom").await;
         fs::remove_file(config.bin_dir().join("mytool"))
             .await
             .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&config, "custom/mytool").await;
         assert_eq!(row.status_text, "update available");
         assert_eq!(
             row.changes,
@@ -337,11 +355,7 @@ mod tests {
         fs::remove_file(config.shine_dir().join("shell-manifest.toml"))
             .await
             .unwrap();
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&config, "custom/mytool").await;
         assert!(!row.is_installed);
         assert_eq!(row.status_text, "not installed");
         assert!(row.changes.is_empty());
@@ -371,12 +385,7 @@ mod tests {
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
-
-        crate::shells::handle_install_approved(&config, Some("proxy"), false, true)
-            .await
-            .unwrap();
+        install_trusted_shell(&config, "proxy").await;
 
         fs::write(
             &script,
@@ -385,11 +394,7 @@ mod tests {
         .await
         .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "proxy/setproxy")
-            .expect("proxy/setproxy row should exist");
+        let row = shell_row(&config, "proxy/setproxy").await;
 
         assert_eq!(row.status_sym, "↑");
         assert_eq!(row.status_text, "update available");
@@ -402,17 +407,7 @@ mod tests {
     async fn live_raw_shell_change_stays_live_and_current() {
         let dir = make_temp_dir().await;
         let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\npermissions = { schema_version = 1 }\n",
-        )
-        .await
-        .unwrap();
-        let source = cat_dir.join("tool.sh");
-        fs::write(&source, b"#!/bin/sh\necho first\n")
-            .await
-            .unwrap();
+        let source = write_custom_shell(&cat_dir, b"#!/bin/sh\necho first\n").await;
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
@@ -426,20 +421,12 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&config, "custom/mytool").await;
         assert_eq!(row.status_sym, "✓");
         assert_eq!(row.status_text, "live source");
 
         crate::trust::grant_current_for_test(&config, "preset").await;
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&config, "custom/mytool").await;
         assert_eq!(row.status_sym, "↑");
         assert_eq!(row.status_text, "development trust required");
         assert!(row.changes.iter().any(|change| matches!(
@@ -459,16 +446,7 @@ mod tests {
         let old_overlay = dir.join("shineOverlay");
         let new_overlay = dir.join("shineOverlayTest");
         let old_category = old_overlay.join("shell/custom");
-        fs::create_dir_all(&old_category).await.unwrap();
-        fs::write(
-            old_category.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\npermissions = { schema_version = 1 }\n",
-        )
-        .await
-        .unwrap();
-        fs::write(old_category.join("tool.sh"), b"#!/bin/sh\necho same\n")
-            .await
-            .unwrap();
+        write_custom_shell(&old_category, b"#!/bin/sh\necho same\n").await;
 
         let mut old_config =
             Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(old_overlay.clone()));
@@ -481,31 +459,20 @@ mod tests {
             .unwrap();
 
         fs::rename(&old_overlay, &new_overlay).await.unwrap();
-        let mut new_config =
-            Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(new_overlay.clone()));
-        new_config.is_external_presets = true;
-        new_config.external_shell_mode = crate::config::ExternalShellMode::Live;
+        let new_config = old_config.with_presets_overlay_dir_override(Some(new_overlay.clone()));
 
-        let rows = build_shell_rows(&new_config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let relocated = UpdateChange::SourceRelocated {
+            from: old_overlay.join("shell/custom/tool.sh"),
+            to: new_overlay.join("shell/custom/tool.sh"),
+        };
+        let trust_changed = UpdateChange::DeploymentChanged {
+            field: "trust",
+            from: "legacy or snapshot trust".to_string(),
+            to: "development trust".to_string(),
+        };
+        let row = shell_row(&new_config, "custom/mytool").await;
         assert_eq!(row.status_text, "development trust required");
-        assert_eq!(
-            row.changes,
-            vec![
-                UpdateChange::SourceRelocated {
-                    from: old_overlay.join("shell/custom/tool.sh"),
-                    to: new_overlay.join("shell/custom/tool.sh"),
-                },
-                UpdateChange::DeploymentChanged {
-                    field: "trust",
-                    from: "legacy or snapshot trust".to_string(),
-                    to: "development trust".to_string(),
-                },
-            ]
-        );
+        assert_eq!(row.changes, [relocated.clone(), trust_changed.clone()]);
 
         fs::write(
             new_overlay.join("shell/custom/tool.sh"),
@@ -513,25 +480,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = build_shell_rows(&new_config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&new_config, "custom/mytool").await;
         assert_eq!(
             row.changes,
-            vec![
-                UpdateChange::SourceRelocated {
-                    from: old_overlay.join("shell/custom/tool.sh"),
-                    to: new_overlay.join("shell/custom/tool.sh"),
-                },
-                UpdateChange::ContentChanged,
-                UpdateChange::DeploymentChanged {
-                    field: "trust",
-                    from: "legacy or snapshot trust".to_string(),
-                    to: "development trust".to_string(),
-                },
-            ]
+            [relocated, UpdateChange::ContentChanged, trust_changed]
         );
 
         fs::remove_dir_all(&dir).await.unwrap();
@@ -544,36 +496,17 @@ mod tests {
         let old_overlay = dir.join("shineOverlay");
         let new_overlay = dir.join("shineOverlayTest");
         let old_category = old_overlay.join("shell/custom");
-        fs::create_dir_all(&old_category).await.unwrap();
-        fs::write(
-            old_category.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\npermissions = { schema_version = 1 }\n",
-        )
-        .await
-        .unwrap();
-        fs::write(old_category.join("tool.sh"), b"#!/bin/sh\necho same\n")
-            .await
-            .unwrap();
+        write_custom_shell(&old_category, b"#!/bin/sh\necho same\n").await;
 
         let mut old_config =
             Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(old_overlay.clone()));
         old_config.is_external_presets = true;
-        fs::create_dir_all(old_config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&old_config, "preset").await;
-        crate::shells::handle_install_approved(&old_config, Some("custom"), false, true)
-            .await
-            .unwrap();
+        install_trusted_shell(&old_config, "custom").await;
 
         fs::rename(&old_overlay, &new_overlay).await.unwrap();
-        let mut new_config =
-            Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(new_overlay));
-        new_config.is_external_presets = true;
+        let new_config = old_config.with_presets_overlay_dir_override(Some(new_overlay));
 
-        let rows = build_shell_rows(&new_config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&new_config, "custom/mytool").await;
         assert_eq!(row.status_text, "up-to-date");
         assert!(row.changes.is_empty());
 
@@ -629,11 +562,7 @@ mod tests {
         .await
         .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&config, "custom/mytool").await;
         assert_eq!(row.status_text, "update available");
         assert_eq!(
             row.changes,
@@ -695,11 +624,7 @@ mod tests {
             .unwrap();
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
-        crate::shells::handle_install_approved(&config, Some("custom"), false, true)
-            .await
-            .unwrap();
+        install_trusted_shell(&config, "custom").await;
 
         fs::write(
             category.join("bun.lock"),
@@ -707,11 +632,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "custom/mytool")
-            .unwrap();
+        let row = shell_row(&config, "custom/mytool").await;
         assert_eq!(row.status_text, "update available");
         assert!(row.changes.iter().any(|change| matches!(
             change,
@@ -740,11 +661,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "agent/ccenv")
-            .expect("agent/ccenv row should exist");
+        let row = shell_row(&config, "agent/ccenv").await;
 
         assert_eq!(row.status_sym, "↑");
         assert_eq!(row.status_text, "update available");
@@ -755,35 +672,10 @@ mod tests {
     #[tokio::test]
     async fn embedded_shell_source_rename_reports_update_available() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/agent");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        let old_source = if cfg!(windows) { "cc.ps1" } else { "cc.sh" };
-        fs::write(
-            cat_dir.join("shine.toml"),
-            format!(
-                "[[files]]\nsource = \"{old_source}\"\ntarget = \"ccenv\"\nneeds_source = true\npermissions = {{ schema_version = 1 }}\n"
-            ),
-        )
-        .await
-        .unwrap();
-        fs::write(cat_dir.join(old_source), b"# old sourced ccenv\n")
-            .await
-            .unwrap();
-
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
-        crate::shells::handle_install_approved(&config, Some("agent"), false, true)
-            .await
-            .unwrap();
+        let mut config = install_old_ccenv(&dir).await;
 
         config.is_external_presets = false;
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "agent/ccenv")
-            .expect("embedded agent/ccenv row should exist");
+        let row = shell_row(&config, "agent/ccenv").await;
 
         assert_eq!(row.status_sym, "↑");
         assert_eq!(row.status_text, "update available");
@@ -794,28 +686,8 @@ mod tests {
     #[tokio::test]
     async fn external_shell_runtime_and_source_change_reports_update_available() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/agent");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        let old_source = if cfg!(windows) { "cc.ps1" } else { "cc.sh" };
-        fs::write(
-            cat_dir.join("shine.toml"),
-            format!(
-                "[[files]]\nsource = \"{old_source}\"\ntarget = \"ccenv\"\nneeds_source = true\npermissions = {{ schema_version = 1 }}\n"
-            ),
-        )
-        .await
-        .unwrap();
-        fs::write(cat_dir.join(old_source), b"# old sourced ccenv\n")
-            .await
-            .unwrap();
-
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
-        crate::shells::handle_install_approved(&config, Some("agent"), false, true)
-            .await
-            .unwrap();
+        let config = install_old_ccenv(&dir).await;
+        let cat_dir = config.presets_dir().join("shell/agent");
 
         fs::write(
             cat_dir.join("shine.toml"),
@@ -827,11 +699,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "agent/ccenv")
-            .expect("external agent/ccenv row should exist");
+        let row = shell_row(&config, "agent/ccenv").await;
 
         assert_eq!(row.status_sym, "↑");
         assert_eq!(row.status_text, "update available");
@@ -860,23 +728,14 @@ mod tests {
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-        crate::trust::grant_current_for_test(&config, "preset").await;
-
-        crate::shells::handle_install_approved(&config, Some("proxy"), false, true)
-            .await
-            .unwrap();
+        install_trusted_shell(&config, "proxy").await;
 
         config.env.insert(
             "PROXY_NO_PROXY".to_string(),
             "localhost,127.0.0.1,::1,.local".to_string(),
         );
 
-        let rows = build_shell_rows(&config).await.unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.label == "proxy/setproxy")
-            .expect("proxy/setproxy row should exist");
+        let row = shell_row(&config, "proxy/setproxy").await;
 
         assert_eq!(row.status_sym, "↑");
         assert_eq!(row.status_text, "update available");
@@ -934,7 +793,10 @@ mod tests {
             metadata_is_overlay: false,
         };
 
-        let (rows, _, _) = build_app_rows_with_lifecycle_options(&config, &[category], false)
+        let mut service = crate::core_runtime::frontend_from_config(&config)
+            .await
+            .unwrap();
+        let (rows, _, _) = build_app_rows_with_lifecycle_options(&mut service, &[category], false)
             .await
             .unwrap();
 
@@ -958,7 +820,7 @@ mod tests {
         fs::write(
             preset.join("shine.toml"),
             format!(
-                "dest = {:?}\n[[files]]\nsource = \"config.toml\"\n[[files]]\nsource = \"theme.toml\"\n",
+                "metadata_schema_version = 2\nlist_mode = 'files'\ndest = {:?}\n[[files]]\nsource = \"config.toml\"\n[[files]]\nsource = \"theme.toml\"\n",
                 dir.join(".config/sample").display().to_string()
             ),
         )
@@ -971,51 +833,11 @@ mod tests {
             .await
             .unwrap();
 
-        let category = AppCategory {
-            secret_files: Vec::new(),
-            name: "sample".to_string(),
-            description: None,
-            destination_root: Some(dir.join(".config/sample").display().to_string()),
-            files: vec![
-                AppFile {
-                    source_rel: PathBuf::from("config.toml"),
-                    target_rel: PathBuf::from("config.toml"),
-                    destination_root: None,
-                    description: None,
-                    display_name: None,
-                    legacy_dest_annotation: None,
-                    transforms: vec![],
-                    install_strategy: AppInstallStrategy::Copy,
-                    requires_admin: false,
-                    restart_hint: None,
-                    generator: None,
-                },
-                AppFile {
-                    source_rel: PathBuf::from("theme.toml"),
-                    target_rel: PathBuf::from("theme.toml"),
-                    destination_root: None,
-                    description: None,
-                    display_name: None,
-                    legacy_dest_annotation: None,
-                    transforms: vec![],
-                    install_strategy: AppInstallStrategy::Copy,
-                    requires_admin: false,
-                    restart_hint: None,
-                    generator: None,
-                },
-            ],
-            list_mode: AppListMode::Files,
-            post_upgrade: Vec::new(),
-            post_install: Vec::new(),
-            uses_metadata: true,
-            has_explicit_files: true,
-            artifact: None,
-            permissions: None,
-            metadata_schema_version: 2,
-            metadata_is_overlay: false,
-        };
-
-        let (rows, _, _) = build_app_rows_with_lifecycle_options(&config, &[category], false)
+        let mut service = crate::core_runtime::frontend_from_config(&config)
+            .await
+            .unwrap();
+        let categories = service.runtime().app_categories(Some("sample")).unwrap();
+        let (rows, _, _) = build_app_rows_with_lifecycle_options(&mut service, &categories, false)
             .await
             .unwrap();
 
@@ -1040,7 +862,10 @@ mod tests {
         fs::create_dir_all(config.shine_dir()).await.unwrap();
 
         let categories = crate::apps::load_embedded_categories(Some("docker-engine")).unwrap();
-        let (rows, _, _) = build_app_rows_with_lifecycle_options(&config, &categories, false)
+        let mut service = crate::core_runtime::frontend_from_config(&config)
+            .await
+            .unwrap();
+        let (rows, _, _) = build_app_rows_with_lifecycle_options(&mut service, &categories, false)
             .await
             .unwrap();
 
@@ -1067,7 +892,10 @@ mod tests {
         fs::create_dir_all(config.shine_dir()).await.unwrap();
 
         let categories = crate::apps::load_embedded_categories(Some("docker-desktop")).unwrap();
-        let (rows, _, _) = build_app_rows_with_lifecycle_options(&config, &categories, false)
+        let mut service = crate::core_runtime::frontend_from_config(&config)
+            .await
+            .unwrap();
+        let (rows, _, _) = build_app_rows_with_lifecycle_options(&mut service, &categories, false)
             .await
             .unwrap();
 

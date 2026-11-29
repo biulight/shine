@@ -132,8 +132,7 @@ handoff construction nor prevalidation replaces Core's fresh apply-time Plan/per
 The `self_install.rs` facade delegates configuration orchestration to `self_install/config_upgrade.rs`;
 Update checks (including explicit generator evaluation), release installation and local binary
 publication have separate owners.
-Compatibility checks, env upgrade and Shell/App/Sys review/prevalidation/execution retain their
-existing order. Target routes normalize App/Shell file/command suffixes to categories, reject malformed
+Compatibility checks precede Shell/App/Sys review, prevalidation and execution. Target routes normalize App/Shell file/command suffixes to categories, reject malformed
 Sys targets and limit stale pruning to App. Selector parsing preserves literal category whitespace
 before matching; blank-operand rejection does not trim nonblank identities. The private
 `TargetUpgradeSummary` preserves each domain's
@@ -336,17 +335,24 @@ regressions use `read_minimal_config_file`; global-only initialization uses the 
 The CLI list facade delegates ordered observations to `list/query.rs`, pure grouping and action
 selection to `list/projection.rs`, and output to `list/render.rs`. Global and targeted update share
 `generator_review.rs` to present the captured App generator assessments. Local query results retain App
-inspections for diff collection without re-evaluation. Simple Shell inventory projects only
-available/installed targets; a receipt can establish installation even when its launcher is missing.
+inspections for diff collection without re-evaluation. The command captures the effective
+Preset once, including its overlay. Update compatibility reads that snapshot before trust
+loading and compares it to the embedded migration baseline. Catalog selection, explicit
+generator evaluation, App source labels and detailed Shell diffs consume the same snapshot.
+The source note uses the overlay selected for capture, even if the checkout appears or disappears later. Before generator
+evaluation the CLI reloads the trust store for the captured Shine directory. Filesystem
+observations still run at their respective query and display phases. Mutation preparation takes
+a fresh snapshot after review. Simple Shell inventory projects only available/installed targets;
+a receipt can establish installation even when its launcher is missing.
 Managed Sys inventory uses the frontend's OS/managed receipt filter; its former test-only runtime
-query has been removed (ADR 0134). Update retains two Shell captures followed
-by App, Sys and missing-source queries before output; status prints its initial note and Shell
+query has been removed (ADR 0134). Update derives Shell display rows and lifecycle outcomes from one inspection, then queries
+App, Sys and missing sources before output; status prints its initial note and Shell
 attention before loading App/Sys, then queries missing App sources through the existing read-only
 frontend. Receipt-only App resources prevent an empty-status result and reuse the retained-content
 notice/uninstall preview; they do not enter active App rows or summary counts. Detailed diff
 collection remains after the original empty-result checks (and after initial update attention
 output). Renderers still perform the existing per-row
-diff display reads. No shared snapshot optimization, new evaluation, approval or mutation is added.
+diff display reads. Generator evaluation remains opt-in.
 
 `frontend/review.rs` dispatches typed workspace-local `ReviewRequest` values to existing pure
 planners and wraps the unchanged `PlanV1`. CLI review and preparation use this service. Neither
@@ -411,11 +417,13 @@ item succeeded. Validation rejection produces no execution events or effects. Se
 ## Preset source compatibility and migration
 
 `shine preset migrate` is routed before mutable config initialization. Default scope uses read-only
-discovery for the active external source and overlay; an explicit repository, category, or manifest
-path bypasses active-source selection. Core plans only `shine.toml` changes from one effective
-snapshot and returns a content-free report plus process-local candidate bytes. The CLI facade
-retains approval and execution order; `preset_migration/discovery.rs` returns named immutable
-inputs, `assessment.rs` validates candidates, `render.rs` formats reports/diffs, and `apply.rs`
+discovery for the active external source and overlay. It skips absent configuration files.
+Unreadable files and invalid source settings stop migration before planning. An explicit repository,
+category, or manifest path still requires discovery to identify the global managed checkout.
+Migration compares resolved source paths even when a project selects a different overlay. Core
+plans only `shine.toml` changes from one effective snapshot and returns a content-free report plus
+process-local candidate bytes. The CLI facade retains approval and execution order;
+`preset_migration/discovery.rs` returns named immutable inputs, `assessment.rs` validates candidates, `render.rs` formats reports/diffs, and `apply.rs`
 owns source checks, backup and edits. Source checks run before backup and again before applying
 any edit; each file is also checked immediately before its replacement/removal (ADR 0124).
 
@@ -959,9 +967,8 @@ same per-file boundary. Receipt-save failure leaves the journal for explicit rec
 The operation visits every manifest-tracked install and cleans up stale entries
 whose preset no longer exists. `shine upgrade app/<category>` selects manifest entries before the
 stale/update loop, so no other app category can be mutated. Shell and managed-sys targeted upgrades
-apply the same pre-mutation filtering at their own category/item boundaries. `env/upgrade.rs` does
-the same for env-templated content. This is why changing an env var requires `shine upgrade` to
-take effect in installed files.
+apply the same pre-mutation filtering at their own category/item boundaries. The owning subsystems reapply templates during `shine upgrade` so installed files
+pick up changed environment values.
 
 Manifest identity for app files is the preset `source`, while ownership checks remain destination-
 based. If metadata changes a source's effective destination, upgrade journals one receipt

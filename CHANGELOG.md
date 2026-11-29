@@ -7,6 +7,31 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+## [2.13.0] — 2026-11-29
+
+### Features
+
+- Preview which App files or Shell command links Shine would install with
+  `shine install <TARGET> --dry-run`.
+- `shine self upgrade` shows download progress in the terminal, including transfer speed and
+  estimated time remaining when the archive size is known. Redirected output stays concise.
+
+### Bug Fixes
+
+- Catalogs, status and update checks now use a consistent view of the selected preset sources
+  when an overlay changes during inspection. Explicit generator checks honor the latest trust grants.
+- Shine checks that an existing App secret file can be secured for rollback before replacing or
+  removing it. On Windows, adopting an existing file requires ownership and a private access list.
+- `shine state migrate` validates configuration and workspace files before writing changes.
+  Preset discovery and validation skip Git metadata, including worktree `.git` files.
+- Unix privilege checks use the effective user ID even when the `USER` environment variable is
+  missing or misleading. Self-upgrades reject release archives larger than 32 MiB.
+
+### Internal
+
+- CI reports Rust and preset line coverage. GitHub Release notes omit test and merge commits
+  and group duplicate entries while retaining their commit links.
+
 ## [2.12.0] — 2026-11-23
 
 ### Features

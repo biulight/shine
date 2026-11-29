@@ -31,6 +31,15 @@ fn runtime() -> CoreRuntime<InMemoryHost> {
     )
 }
 
+async fn read_journal(
+    runtime: &CoreRuntime<InMemoryHost>,
+) -> Result<Vec<u8>, crate::runtime::HostError> {
+    runtime
+        .host()
+        .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
+        .await
+}
+
 fn action_ir(runtime: &CoreRuntime<InMemoryHost>, content: &[u8]) -> ActionIrV1 {
     ActionIrV1::new(
         "operation-1",
@@ -41,29 +50,6 @@ fn action_ir(runtime: &CoreRuntime<InMemoryHost>, content: &[u8]) -> ActionIrV1 
             runtime.context().home_dir.join(".config/demo/config"),
             hash_content(content),
             false,
-        )],
-    )
-}
-
-fn backup_action_ir(
-    runtime: &CoreRuntime<InMemoryHost>,
-    original: &[u8],
-    content: &[u8],
-) -> ActionIrV1 {
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    ActionIrV1::new(
-        "operation-backup",
-        vec![DeclarativeActionV1::create_managed_file_with_backup(
-            "action-backup",
-            "app/demo",
-            "config",
-            ManagedFileCreationWithBackupSpecV1 {
-                destination: destination.clone(),
-                backup: crate::install::backup_path(&destination),
-                original_hash: hash_content(original),
-                desired_hash: hash_content(content),
-                requires_admin: false,
-            },
         )],
     )
 }
@@ -248,108 +234,149 @@ fn privileged_managed_file_ir(mut ir: ActionIrV1) -> ActionIrV1 {
     ir
 }
 
-fn approved_install_plan(
+fn approved_plan(
     runtime: &CoreRuntime<InMemoryHost>,
     ir: &ActionIrV1,
+    operation: PlanOperationV1,
+    state_label: &str,
+    step: PlanStepV1,
 ) -> (PlanV1, PlanApprovalV1) {
     let required = ir
         .permission_requirements(|path| review_path(runtime.context(), path))
         .required;
     let plan = PlanV1::new(
-        PlanOperationV1::Install,
+        operation,
         PlanInputsV1 {
             preset: runtime.presets().digest_v1().unwrap(),
-            state: SnapshotDigestV1::builder("test-state").finish(),
+            state: SnapshotDigestV1::builder(state_label).finish(),
         },
-        vec![PlanStepV1::new(
-            "app/demo",
-            Some("config"),
-            PlanActionV1::Create,
-        )],
+        vec![step],
         required.clone(),
         &required,
         std::iter::empty::<String>(),
     );
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     (plan, approval)
+}
+
+fn approved_install_plan(
+    runtime: &CoreRuntime<InMemoryHost>,
+    ir: &ActionIrV1,
+) -> (PlanV1, PlanApprovalV1) {
+    approved_plan(
+        runtime,
+        ir,
+        PlanOperationV1::Install,
+        "test-state",
+        PlanStepV1::new("app/demo", Some("config"), PlanActionV1::Create),
+    )
 }
 
 fn approved_update_plan(
     runtime: &CoreRuntime<InMemoryHost>,
     ir: &ActionIrV1,
 ) -> (PlanV1, PlanApprovalV1) {
-    let required = ir
-        .permission_requirements(|path| review_path(runtime.context(), path))
-        .required;
-    let plan = PlanV1::new(
+    approved_plan(
+        runtime,
+        ir,
         PlanOperationV1::Upgrade,
-        PlanInputsV1 {
-            preset: runtime.presets().digest_v1().unwrap(),
-            state: SnapshotDigestV1::builder("test-update-state").finish(),
-        },
-        vec![PlanStepV1::new(
-            "app/demo",
-            Some("config"),
-            PlanActionV1::Update,
-        )],
-        required.clone(),
-        &required,
-        std::iter::empty::<String>(),
-    );
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    (plan, approval)
+        "test-update-state",
+        PlanStepV1::new("app/demo", Some("config"), PlanActionV1::Update),
+    )
 }
 
 fn approved_remove_plan(
     runtime: &CoreRuntime<InMemoryHost>,
     ir: &ActionIrV1,
 ) -> (PlanV1, PlanApprovalV1) {
-    let required = ir
-        .permission_requirements(|path| review_path(runtime.context(), path))
-        .required;
-    let plan = PlanV1::new(
+    approved_plan(
+        runtime,
+        ir,
         PlanOperationV1::Uninstall,
-        PlanInputsV1 {
-            preset: runtime.presets().digest_v1().unwrap(),
-            state: SnapshotDigestV1::builder("test-remove-state").finish(),
-        },
-        vec![PlanStepV1::new(
-            "app/demo",
-            Some("config"),
-            PlanActionV1::Remove,
-        )],
-        required.clone(),
-        &required,
-        std::iter::empty::<String>(),
-    );
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    (plan, approval)
+        "test-remove-state",
+        PlanStepV1::new("app/demo", Some("config"), PlanActionV1::Remove),
+    )
 }
 
 fn approved_forced_remove_plan(
     runtime: &CoreRuntime<InMemoryHost>,
     ir: &ActionIrV1,
 ) -> (PlanV1, PlanApprovalV1) {
-    let required = ir
-        .permission_requirements(|path| review_path(runtime.context(), path))
-        .required;
-    let plan = PlanV1::new(
+    approved_plan(
+        runtime,
+        ir,
         PlanOperationV1::Uninstall,
-        PlanInputsV1 {
-            preset: runtime.presets().digest_v1().unwrap(),
-            state: SnapshotDigestV1::builder("test-forced-remove-state").finish(),
-        },
-        vec![
-            PlanStepV1::new("app/demo", Some("config"), PlanActionV1::Remove)
-                .with_kind(PlanStepKindV1::AppForcedRemoval)
-                .with_diagnostic_code("app_user_modification_override"),
-        ],
-        required.clone(),
-        &required,
-        std::iter::empty::<String>(),
+        "test-forced-remove-state",
+        PlanStepV1::new("app/demo", Some("config"), PlanActionV1::Remove)
+            .with_kind(PlanStepKindV1::AppForcedRemoval)
+            .with_diagnostic_code("app_user_modification_override"),
+    )
+}
+
+#[track_caller]
+fn assert_recovery_step(plan: &PlanV1, action: PlanActionV1, code: &str) {
+    assert!(
+        plan.steps.iter().any(|step| step.action == action
+            && step.diagnostic_codes.iter().any(|actual| actual == code)),
+        "missing {action:?} step with diagnostic {code}"
     );
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    (plan, approval)
+}
+
+async fn approve_and_recover(
+    runtime: &CoreRuntime<InMemoryHost>,
+    plan: &PlanV1,
+) -> AppRecoveryReportV1 {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap()
+}
+
+fn fail_journal_write_after(runtime: &CoreRuntime<InMemoryHost>, successful_writes: usize) {
+    runtime.host().fail_write_after(
+        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
+        successful_writes,
+    );
+}
+
+async fn mark_receipt_committed(runtime: &CoreRuntime<InMemoryHost>, action_id: &str) {
+    let state_dir = &runtime.context().shine_dir;
+    let (mut journal, _) = load_app_operation_journal(runtime.host(), state_dir)
+        .await
+        .unwrap()
+        .unwrap();
+    journal.mark_receipt_committed(action_id).unwrap();
+    save_app_operation_journal(runtime.host(), state_dir, &journal)
+        .await
+        .unwrap();
+}
+
+async fn seed_receipted_file(
+    runtime: &CoreRuntime<InMemoryHost>,
+    on_disk: &[u8],
+    receipted: &[u8],
+) -> (PathBuf, PathBuf) {
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let rollback = managed_file_rollback_path(&destination);
+    runtime.host().put_file(&destination, on_disk.to_vec());
+    save_matching_receipt(runtime, receipted).await;
+    (destination, rollback)
+}
+
+async fn seed_receipted_file_with_backup(
+    runtime: &CoreRuntime<InMemoryHost>,
+    on_disk: &[u8],
+    receipted: &[u8],
+    original: &[u8],
+) -> (PathBuf, PathBuf, PathBuf) {
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let backup = crate::install::backup_path(&destination);
+    let rollback = managed_file_rollback_path(&destination);
+    runtime.host().put_file(&destination, on_disk.to_vec());
+    runtime.host().put_file(&backup, original.to_vec());
+    save_matching_receipt_with_backup(runtime, receipted, Some(backup.clone())).await;
+    (destination, backup, rollback)
 }
 
 async fn save_matching_receipt(runtime: &CoreRuntime<InMemoryHost>, content: &[u8]) {
@@ -463,11 +490,7 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
         .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
         .await
         .unwrap();
-    let journal_bytes = runtime
-        .host()
-        .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-        .await
-        .unwrap();
+    let journal_bytes = read_journal(&runtime).await.unwrap();
     assert!(
         !String::from_utf8(journal_bytes)
             .unwrap()
@@ -478,25 +501,13 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("matching manifest receipt"));
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .is_ok()
-    );
+    assert!(read_journal(&runtime).await.is_ok());
     save_matching_receipt(&runtime, content).await;
     runtime
         .commit_app_managed_file_operation(&execution)
         .await
         .unwrap();
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .is_err()
-    );
+    assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
     assert_eq!(
         runtime
             .host()
@@ -568,10 +579,7 @@ async fn interrupted_creation_rolls_back_only_after_a_fresh_recovery_plan() {
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     assert!(
         runtime
             .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
@@ -580,11 +588,7 @@ async fn interrupted_creation_rolls_back_only_after_a_fresh_recovery_plan() {
     );
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert_eq!(recovery_plan.operation, PlanOperationV1::AppRecovery);
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(recovered.rolled_back_actions, vec!["action-1"]);
     assert!(
         runtime
@@ -621,11 +625,7 @@ async fn recovery_preserves_a_created_file_after_its_receipt_is_durable() {
                 .diagnostic_codes
                 .contains(&"app_recovery_clear_journal".to_string())
     }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert!(recovered.rolled_back_actions.is_empty());
     assert_eq!(
         runtime
@@ -643,10 +643,7 @@ async fn recovery_plan_blocks_after_the_created_file_is_modified() {
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
         .await;
@@ -680,10 +677,7 @@ async fn creation_recovery_blocks_a_symlink_even_when_target_bytes_match() {
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
         .await;
@@ -699,33 +693,63 @@ async fn creation_recovery_blocks_a_symlink_even_when_target_bytes_match() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_user_modified".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_user_modified",
+    );
     assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
+}
+
+const ORIGINAL_BYTES: &[u8] = b"user-original";
+const MANAGED_BYTES: &[u8] = b"managed-content";
+
+fn seed_backup_creation(runtime: &CoreRuntime<InMemoryHost>) -> (PathBuf, PathBuf, ActionIrV1) {
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let backup = crate::install::backup_path(&destination);
+    runtime
+        .host()
+        .put_file(&destination, ORIGINAL_BYTES.to_vec());
+    let ir = ActionIrV1::new(
+        "operation-backup",
+        vec![DeclarativeActionV1::create_managed_file_with_backup(
+            "action-backup",
+            "app/demo",
+            "config",
+            ManagedFileCreationWithBackupSpecV1 {
+                destination: destination.clone(),
+                backup: backup.clone(),
+                original_hash: hash_content(ORIGINAL_BYTES),
+                desired_hash: hash_content(MANAGED_BYTES),
+                requires_admin: false,
+            },
+        )],
+    );
+    (destination, backup, ir)
+}
+
+async fn execute_backup_creation(
+    runtime: &CoreRuntime<InMemoryHost>,
+    ir: ActionIrV1,
+) -> Result<AppOperationExecutionV1> {
+    let (plan, approval) = approved_install_plan(runtime, &ir);
+    runtime
+        .execute_app_managed_file_creation_approved(&plan, &approval, ir, MANAGED_BYTES)
+        .await
 }
 
 #[tokio::test]
 async fn backup_creation_commits_only_after_receipt_owns_both_paths() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
 
-    let execution = runtime
-        .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-        .await
-        .unwrap();
+    let execution = execute_backup_creation(&runtime, ir).await.unwrap();
     assert_eq!(execution.backup.as_ref(), Some(&backup));
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        MANAGED_BYTES
+    );
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
     assert!(
         runtime
             .commit_app_managed_file_operation(&execution)
@@ -733,145 +757,91 @@ async fn backup_creation_commits_only_after_receipt_owns_both_paths() {
             .is_err()
     );
 
-    save_matching_receipt_with_backup(&runtime, content, Some(backup.clone())).await;
+    save_matching_receipt_with_backup(&runtime, MANAGED_BYTES, Some(backup.clone())).await;
     runtime
         .commit_app_managed_file_operation(&execution)
         .await
         .unwrap();
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .is_err()
+    assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        MANAGED_BYTES
     );
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
 }
 
 #[tokio::test]
 async fn failed_backup_rename_leaves_original_and_recovery_clears_journal() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
     runtime.host().fail_rename_after(&destination, &backup, 0);
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    assert!(
-        runtime
-            .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-            .await
-            .is_err()
-    );
+    assert!(execute_backup_creation(&runtime, ir).await.is_err());
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::None
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_backup_creation_not_started".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::None,
+        "app_recovery_backup_creation_not_started",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        ORIGINAL_BYTES
+    );
     assert!(runtime.host().read(&backup).await.is_err());
 }
 
 #[tokio::test]
 async fn interruption_after_backup_rename_restores_original() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
     runtime.host().fail_write_after(&destination, 0);
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    assert!(
-        runtime
-            .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-            .await
-            .is_err()
-    );
+    assert!(execute_backup_creation(&runtime, ir).await.is_err());
     assert!(runtime.host().read(&destination).await.is_err());
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_backup".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_backup",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        ORIGINAL_BYTES
+    );
     assert!(runtime.host().read(&backup).await.is_err());
 }
 
 #[tokio::test]
 async fn interruption_after_managed_write_removes_it_before_restoring_backup() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
+    fail_journal_write_after(&runtime, 1);
+    assert!(execute_backup_creation(&runtime, ir).await.is_err());
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        MANAGED_BYTES
     );
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    assert!(
-        runtime
-            .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-            .await
-            .is_err()
-    );
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
+    approve_and_recover(&runtime, &recovery_plan).await;
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        ORIGINAL_BYTES
+    );
     assert!(runtime.host().read(&backup).await.is_err());
 }
 
 #[tokio::test]
 async fn privileged_backup_creation_recovery_uses_privileged_paths() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
-    let ir = privileged_managed_file_ir(backup_action_ir(&runtime, original, content));
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    assert!(
-        runtime
-            .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-            .await
-            .is_err()
-    );
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
+    fail_journal_write_after(&runtime, 1);
+    let ir = privileged_managed_file_ir(ir);
+    assert!(execute_backup_creation(&runtime, ir).await.is_err());
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(
@@ -880,12 +850,11 @@ async fn privileged_backup_creation_recovery_uses_privileged_paths() {
             .required
             .contains(&PermissionV1::Administrator)
     );
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
+    approve_and_recover(&runtime, &recovery_plan).await;
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        ORIGINAL_BYTES
+    );
     assert!(runtime.host().read(&backup).await.is_err());
     let operations = runtime.host().operations();
     assert!(operations.contains(&HostOperation::RemovePrivileged(destination.clone())));
@@ -899,20 +868,9 @@ async fn privileged_backup_creation_recovery_uses_privileged_paths() {
 async fn backup_recovery_blocks_when_either_path_changed() {
     for change_backup in [false, true] {
         let runtime = runtime();
-        let original = b"user-original";
-        let content = b"managed-content";
-        let destination = runtime.context().home_dir.join(".config/demo/config");
-        let backup = crate::install::backup_path(&destination);
-        runtime.host().put_file(&destination, original.to_vec());
-        runtime.host().fail_write_after(
-            runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-            1,
-        );
-        let ir = backup_action_ir(&runtime, original, content);
-        let (plan, approval) = approved_install_plan(&runtime, &ir);
-        let _ = runtime
-            .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-            .await;
+        let (destination, backup, ir) = seed_backup_creation(&runtime);
+        fail_journal_write_after(&runtime, 1);
+        assert!(execute_backup_creation(&runtime, ir).await.is_err());
         runtime.host().put_file(
             if change_backup { &backup } else { &destination },
             b"user-change".to_vec(),
@@ -920,12 +878,11 @@ async fn backup_recovery_blocks_when_either_path_changed() {
 
         let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
         assert!(!recovery_plan.is_ready());
-        assert!(recovery_plan.steps.iter().any(|step| {
-            step.action == PlanActionV1::Blocked
-                && step
-                    .diagnostic_codes
-                    .contains(&"app_recovery_backup_state_changed".to_string())
-        }));
+        assert_recovery_step(
+            &recovery_plan,
+            PlanActionV1::Blocked,
+            "app_recovery_backup_state_changed",
+        );
         assert_eq!(
             runtime
                 .host()
@@ -940,23 +897,14 @@ async fn backup_recovery_blocks_when_either_path_changed() {
 #[tokio::test]
 async fn backup_recovery_blocks_a_symlink_even_when_target_bytes_match() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
     let symlink_target = runtime.context().home_dir.join("same-content");
-    runtime.host().put_file(&destination, original.to_vec());
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    let _ = runtime
-        .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-        .await;
+    fail_journal_write_after(&runtime, 1);
+    assert!(execute_backup_creation(&runtime, ir).await.is_err());
     runtime.host().remove_file(&backup).await.unwrap();
-    runtime.host().put_file(&symlink_target, original.to_vec());
+    runtime
+        .host()
+        .put_file(&symlink_target, ORIGINAL_BYTES.to_vec());
     runtime
         .host()
         .symlink(&symlink_target, &backup)
@@ -965,69 +913,54 @@ async fn backup_recovery_blocks_a_symlink_even_when_target_bytes_match() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_backup_state_changed".to_string())
-    }));
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_backup_state_changed",
+    );
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        MANAGED_BYTES
+    );
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
 }
 
 #[tokio::test]
 async fn recovery_preserves_backup_creation_after_receipt_is_durable() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime
-        .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-        .await
-        .unwrap();
-    save_matching_receipt_with_backup(&runtime, content, Some(backup.clone())).await;
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
+    execute_backup_creation(&runtime, ir).await.unwrap();
+    save_matching_receipt_with_backup(&runtime, MANAGED_BYTES, Some(backup.clone())).await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert!(recovered.rolled_back_actions.is_empty());
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        MANAGED_BYTES
+    );
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
 }
 
 #[tokio::test]
 async fn backup_recovery_blocks_on_a_mismatched_ownership_receipt() {
     let runtime = runtime();
-    let original = b"user-original";
-    let content = b"managed-content";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    let ir = backup_action_ir(&runtime, original, content);
-    let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime
-        .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
-        .await
-        .unwrap();
-    save_matching_receipt_with_backup(&runtime, content, None).await;
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
+    execute_backup_creation(&runtime, ir).await.unwrap();
+    save_matching_receipt_with_backup(&runtime, MANAGED_BYTES, None).await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_receipt_conflict".to_string())
-    }));
-    assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
-    assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_receipt_conflict",
+    );
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        MANAGED_BYTES
+    );
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
 }
 
 #[tokio::test]
@@ -1036,10 +969,7 @@ async fn future_journal_schema_fails_before_recovery_mutation() {
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
         .await;
@@ -1067,10 +997,7 @@ async fn managed_update_retains_previous_bytes_until_receipt_commit() {
     let runtime = runtime();
     let original = b"previous-managed";
     let content = b"next-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = update_action_ir(&runtime, original, content);
     let (plan, approval) = approved_update_plan(&runtime, &ir);
 
@@ -1080,14 +1007,7 @@ async fn managed_update_retains_previous_bytes_until_receipt_commit() {
         .unwrap();
     assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), original);
-    let journal = String::from_utf8(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let journal = String::from_utf8(read_journal(&runtime).await.unwrap()).unwrap();
     assert!(!journal.contains("previous-managed"));
     assert!(!journal.contains("next-managed"));
 
@@ -1097,13 +1017,7 @@ async fn managed_update_retains_previous_bytes_until_receipt_commit() {
         .await
         .unwrap();
     assert!(runtime.host().read(&rollback).await.is_err());
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .is_err()
-    );
+    assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
 }
 
 #[tokio::test]
@@ -1155,16 +1069,10 @@ async fn interrupted_managed_update_restores_previous_receipt_bytes() {
     let runtime = runtime();
     let original = b"previous-managed";
     let content = b"next-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = update_action_ir(&runtime, original, content);
     let (plan, approval) = approved_update_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     assert!(
         runtime
             .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
@@ -1173,17 +1081,12 @@ async fn interrupted_managed_update_restores_previous_receipt_bytes() {
     );
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_previous_managed_file".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_previous_managed_file",
+    );
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(recovered.rolled_back_actions, vec!["action-update"]);
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1194,16 +1097,10 @@ async fn managed_update_recovery_blocks_changed_rollback_material() {
     let runtime = runtime();
     let original = b"previous-managed";
     let content = b"next-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = update_action_ir(&runtime, original, content);
     let (plan, approval) = approved_update_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
         .await;
@@ -1211,12 +1108,11 @@ async fn managed_update_recovery_blocks_changed_rollback_material() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_rollback_state_changed".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_rollback_state_changed",
+    );
     assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
     assert_eq!(
         runtime.host().read(&rollback).await.unwrap(),
@@ -1229,16 +1125,10 @@ async fn managed_update_recovery_blocks_a_rollback_mode_change() {
     let runtime = runtime();
     let original = b"previous-managed";
     let content = b"next-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = update_action_ir(&runtime, original, content);
     let (plan, approval) = approved_update_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
         .await;
@@ -1246,12 +1136,11 @@ async fn managed_update_recovery_blocks_a_rollback_mode_change() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_rollback_state_changed".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_rollback_state_changed",
+    );
     assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), original);
 }
@@ -1261,10 +1150,7 @@ async fn recovery_after_update_receipt_commit_cleans_only_rollback_material() {
     let runtime = runtime();
     let original = b"previous-managed";
     let content = b"next-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = update_action_ir(&runtime, original, content);
     let (plan, approval) = approved_update_plan(&runtime, &ir);
     runtime
@@ -1274,17 +1160,12 @@ async fn recovery_after_update_receipt_commit_cleans_only_rollback_material() {
     save_matching_receipt(&runtime, content).await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Remove
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_remove_committed_rollback".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Remove,
+        "app_recovery_remove_committed_rollback",
+    );
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert!(recovered.rolled_back_actions.is_empty());
     assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1307,10 +1188,7 @@ async fn interrupted_json_update_restores_only_managed_keys() {
         next_source,
     );
     let (plan, approval) = approved_update_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     assert!(
         runtime
             .execute_app_managed_json_merge_approved(&plan, &approval, ir, next_source)
@@ -1328,11 +1206,7 @@ async fn interrupted_json_update_restores_only_managed_keys() {
         step.diagnostic_codes
             .contains(&"app_recovery_restore_json_managed_keys".to_string())
     }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
 
     let restored = runtime.host().read(&destination).await.unwrap();
     let restored = parse_json_object(&restored, "test JSON").unwrap();
@@ -1350,10 +1224,7 @@ async fn interrupted_json_creation_removes_only_created_keys() {
     let destination = runtime.context().home_dir.join(".config/demo/config");
     let ir = json_merge_action_ir(&runtime, None, None, source);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_json_merge_approved(&plan, &approval, ir, source)
         .await;
@@ -1363,11 +1234,7 @@ async fn interrupted_json_creation_removes_only_created_keys() {
     );
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
     let restored = runtime.host().read(&destination).await.unwrap();
     let restored = parse_json_object(&restored, "test JSON").unwrap();
     assert_eq!(restored["theme"], "dark");
@@ -1386,10 +1253,7 @@ async fn interrupted_json_removal_restores_receipt_and_only_managed_keys() {
     save_json_receipt(&runtime, source).await;
     let ir = json_remove_action_ir(&runtime, source, current);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_json_removal_approved(&plan, &approval, ir)
         .await;
@@ -1399,11 +1263,7 @@ async fn interrupted_json_removal_restores_receipt_and_only_managed_keys() {
         .put_file(&destination, br#"{"theme":"dark","zoom":3}"#.to_vec());
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
     let restored = runtime.host().read(&destination).await.unwrap();
     let restored = parse_json_object(&restored, "test JSON").unwrap();
     assert_eq!(restored["proxy"]["mode"], "managed");
@@ -1461,27 +1321,14 @@ async fn committed_json_removal_cleanup_preserves_new_user_owned_keys() {
         .await
         .unwrap();
     remove_matching_receipt(&runtime).await;
-    let (mut journal, _) = load_app_operation_journal(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap()
-        .unwrap();
-    journal
-        .mark_receipt_committed("action-json-remove")
-        .unwrap();
-    save_app_operation_journal(runtime.host(), &runtime.context().shine_dir, &journal)
-        .await
-        .unwrap();
+    mark_receipt_committed(&runtime, "action-json-remove").await;
     runtime.host().put_file(
         &destination,
         br#"{"proxy":"user-owned","theme":"dark"}"#.to_vec(),
     );
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(
         runtime.host().read(&destination).await.unwrap(),
         br#"{"proxy":"user-owned","theme":"dark"}"#
@@ -1494,10 +1341,7 @@ async fn forced_removal_retains_modified_bytes_until_receipt_removal_commit() {
     let runtime = runtime();
     let managed = b"managed";
     let current = b"user-modified";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    save_matching_receipt(&runtime, managed).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, current, managed).await;
     let ir = forced_remove_action_ir(&runtime, managed, current, None);
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
 
@@ -1530,14 +1374,8 @@ async fn interrupted_forced_removal_restores_modified_file_and_receipt() {
     let runtime = runtime();
     let managed = b"managed";
     let current = b"user-modified";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    save_matching_receipt(&runtime, managed).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    let (destination, rollback) = seed_receipted_file(&runtime, current, managed).await;
+    fail_journal_write_after(&runtime, 1);
     let ir = forced_remove_action_ir(&runtime, managed, current, None);
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
     assert!(
@@ -1548,17 +1386,12 @@ async fn interrupted_forced_removal_restores_modified_file_and_receipt() {
     );
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_forced_managed_file".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_forced_managed_file",
+    );
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(recovered.rolled_back_actions, vec!["action-forced-remove"]);
     assert_eq!(runtime.host().read(&destination).await.unwrap(), current);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1576,10 +1409,7 @@ async fn forced_removal_receipt_gap_restores_modified_file_and_receipt() {
     let runtime = runtime();
     let managed = b"managed";
     let current = b"user-modified";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    save_matching_receipt(&runtime, managed).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, current, managed).await;
     let ir = forced_remove_action_ir(&runtime, managed, current, None);
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
     runtime
@@ -1589,17 +1419,12 @@ async fn forced_removal_receipt_gap_restores_modified_file_and_receipt() {
     remove_matching_receipt(&runtime).await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_forced_managed_file".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_forced_managed_file",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), current);
     assert!(runtime.host().read(&rollback).await.is_err());
     let (manifest, _) = load_app_manifest_receipts(runtime.host(), &runtime.context().shine_dir)
@@ -1616,10 +1441,7 @@ async fn committed_forced_removal_recovery_cleans_only_exact_rollback() {
     let runtime = runtime();
     let managed = b"managed";
     let current = b"user-modified";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    save_matching_receipt(&runtime, managed).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, current, managed).await;
     let ir = forced_remove_action_ir(&runtime, managed, current, None);
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
     runtime
@@ -1627,29 +1449,15 @@ async fn committed_forced_removal_recovery_cleans_only_exact_rollback() {
         .await
         .unwrap();
     remove_matching_receipt(&runtime).await;
-    let (mut journal, _) = load_app_operation_journal(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap()
-        .unwrap();
-    journal
-        .mark_receipt_committed("action-forced-remove")
-        .unwrap();
-    save_app_operation_journal(runtime.host(), &runtime.context().shine_dir, &journal)
-        .await
-        .unwrap();
+    mark_receipt_committed(&runtime, "action-forced-remove").await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Remove
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_remove_committed_forced_rollback".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Remove,
+        "app_recovery_remove_committed_forced_rollback",
+    );
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert!(recovered.rolled_back_actions.is_empty());
     assert!(runtime.host().read(&destination).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1660,14 +1468,8 @@ async fn forced_removal_recovery_blocks_changed_modified_rollback() {
     let runtime = runtime();
     let managed = b"managed";
     let current = b"user-modified";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    save_matching_receipt(&runtime, managed).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    let (destination, rollback) = seed_receipted_file(&runtime, current, managed).await;
+    fail_journal_write_after(&runtime, 1);
     let ir = forced_remove_action_ir(&runtime, managed, current, None);
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
     let _ = runtime
@@ -1679,12 +1481,11 @@ async fn forced_removal_recovery_blocks_changed_modified_rollback() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_forced_removal_state_changed".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_forced_removal_state_changed",
+    );
     assert!(runtime.host().read(&destination).await.is_err());
     assert_eq!(
         runtime.host().read(&rollback).await.unwrap(),
@@ -1698,12 +1499,8 @@ async fn forced_backup_removal_commits_restored_user_file() {
     let managed = b"managed";
     let current = b"user-modified";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(&runtime, current, managed, original).await;
     let ir = forced_remove_action_ir(&runtime, managed, current, Some(original));
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
 
@@ -1733,16 +1530,9 @@ async fn interrupted_forced_backup_removal_restores_modified_file_and_backup() {
     let managed = b"managed";
     let current = b"user-modified";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, current.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(&runtime, current, managed, original).await;
+    fail_journal_write_after(&runtime, 1);
     let ir = forced_remove_action_ir(&runtime, managed, current, Some(original));
     let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
     assert!(
@@ -1753,17 +1543,12 @@ async fn interrupted_forced_backup_removal_restores_modified_file_and_backup() {
     );
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_forced_file_and_backup".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_forced_file_and_backup",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), current);
     assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1777,10 +1562,7 @@ async fn interrupted_privileged_removal_requires_admin_and_uses_privileged_recov
     let rollback = managed_file_rollback_path(&destination);
     runtime.host().put_file(&destination, managed.to_vec());
     save_matching_privileged_receipt(&runtime, managed, None).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let ir = privileged_removal_ir(remove_action_ir(&runtime, managed));
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
     assert!(
@@ -1811,11 +1593,7 @@ async fn interrupted_privileged_removal_requires_admin_and_uses_privileged_recov
             .required
             .contains(&PermissionV1::Administrator)
     );
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), managed);
     assert!(runtime.host().read(&rollback).await.is_err());
     assert!(
@@ -1877,23 +1655,18 @@ async fn privileged_removal_receipt_only_recovery_does_not_request_admin() {
     remove_matching_receipt(&runtime).await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_removed_receipt".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_removed_receipt",
+    );
     assert!(
         !recovery_plan
             .permissions
             .required
             .contains(&PermissionV1::Administrator)
     );
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), managed);
     let (manifest, _) = load_app_manifest_receipts(runtime.host(), &runtime.context().shine_dir)
         .await
@@ -1911,10 +1684,7 @@ async fn privileged_removal_receipt_only_recovery_does_not_request_admin() {
 async fn managed_removal_retains_previous_bytes_until_receipt_removal_commit() {
     let runtime = runtime();
     let original = b"previous-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = remove_action_ir(&runtime, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
 
@@ -1924,14 +1694,7 @@ async fn managed_removal_retains_previous_bytes_until_receipt_removal_commit() {
         .unwrap();
     assert!(runtime.host().read(&destination).await.is_err());
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), original);
-    let journal = String::from_utf8(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let journal = String::from_utf8(read_journal(&runtime).await.unwrap()).unwrap();
     assert!(!journal.contains("previous-managed"));
 
     remove_matching_receipt(&runtime).await;
@@ -1940,29 +1703,17 @@ async fn managed_removal_retains_previous_bytes_until_receipt_removal_commit() {
         .await
         .unwrap();
     assert!(runtime.host().read(&rollback).await.is_err());
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .is_err()
-    );
+    assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
 }
 
 #[tokio::test]
 async fn interrupted_managed_removal_restores_file_while_receipt_remains() {
     let runtime = runtime();
     let original = b"previous-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = remove_action_ir(&runtime, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     assert!(
         runtime
             .execute_app_managed_file_removal_approved(&plan, &approval, ir)
@@ -1973,17 +1724,12 @@ async fn interrupted_managed_removal_restores_file_while_receipt_remains() {
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), original);
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_removed_managed_file".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_removed_managed_file",
+    );
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(recovered.rolled_back_actions, vec!["action-remove"]);
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1993,10 +1739,7 @@ async fn interrupted_managed_removal_restores_file_while_receipt_remains() {
 async fn removal_receipt_absence_without_marker_rolls_back_file_and_receipt() {
     let runtime = runtime();
     let original = b"previous-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = remove_action_ir(&runtime, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
     runtime
@@ -2007,17 +1750,12 @@ async fn removal_receipt_absence_without_marker_rolls_back_file_and_receipt() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_removed_file_and_receipt".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_removed_file_and_receipt",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
     let (manifest, _) = load_app_manifest_receipts(runtime.host(), &runtime.context().shine_dir)
@@ -2033,10 +1771,7 @@ async fn removal_receipt_absence_without_marker_rolls_back_file_and_receipt() {
 async fn removal_receipt_commit_marker_allows_rollback_cleanup() {
     let runtime = runtime();
     let original = b"previous-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = remove_action_ir(&runtime, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
     runtime
@@ -2045,27 +1780,15 @@ async fn removal_receipt_commit_marker_allows_rollback_cleanup() {
         .unwrap();
     remove_matching_receipt(&runtime).await;
 
-    let (mut journal, _) = load_app_operation_journal(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap()
-        .unwrap();
-    journal.mark_receipt_committed("action-remove").unwrap();
-    save_app_operation_journal(runtime.host(), &runtime.context().shine_dir, &journal)
-        .await
-        .unwrap();
+    mark_receipt_committed(&runtime, "action-remove").await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Remove
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_remove_committed_removal_rollback".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let recovered = runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Remove,
+        "app_recovery_remove_committed_removal_rollback",
+    );
+    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
     assert!(recovered.rolled_back_actions.is_empty());
     assert!(runtime.host().read(&destination).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -2076,12 +1799,8 @@ async fn backup_restoring_removal_commits_only_after_receipt_removal() {
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(&runtime, managed, managed, original).await;
     let ir = backup_remove_action_ir(&runtime, managed, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
 
@@ -2108,13 +1827,7 @@ async fn backup_restoring_removal_commits_only_after_receipt_removal() {
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE))
-            .await
-            .is_err()
-    );
+    assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
 }
 
 #[tokio::test]
@@ -2122,12 +1835,8 @@ async fn interruption_between_removal_renames_restores_managed_file() {
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(&runtime, managed, managed, original).await;
     runtime.host().fail_rename_after(&backup, &destination, 0);
     let ir = backup_remove_action_ir(&runtime, managed, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
@@ -2142,20 +1851,34 @@ async fn interruption_between_removal_renames_restores_managed_file() {
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), managed);
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_backup_removal_managed_file".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_backup_removal_managed_file",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), managed);
     assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
+}
+
+async fn interrupt_backup_removal(
+    runtime: &CoreRuntime<InMemoryHost>,
+    managed: &[u8],
+    original: &[u8],
+) -> (PathBuf, PathBuf, PathBuf) {
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(runtime, managed, managed, original).await;
+    fail_journal_write_after(runtime, 1);
+    let ir = backup_remove_action_ir(runtime, managed, original);
+    let (plan, approval) = approved_remove_plan(runtime, &ir);
+    assert!(
+        runtime
+            .execute_app_managed_file_removal_approved(&plan, &approval, ir)
+            .await
+            .is_err()
+    );
+    (destination, backup, rollback)
 }
 
 #[tokio::test]
@@ -2163,34 +1886,14 @@ async fn interruption_after_backup_restoration_recreates_pre_uninstall_state() {
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
-    let ir = backup_remove_action_ir(&runtime, managed, original);
-    let (plan, approval) = approved_remove_plan(&runtime, &ir);
-    assert!(
-        runtime
-            .execute_app_managed_file_removal_approved(&plan, &approval, ir)
-            .await
-            .is_err()
-    );
+    let (destination, backup, rollback) =
+        interrupt_backup_removal(&runtime, managed, original).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
     assert!(runtime.host().read(&backup).await.is_err());
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), managed);
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), managed);
     assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -2201,12 +1904,8 @@ async fn backup_removal_receipt_gap_restores_file_backup_and_receipt() {
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(&runtime, managed, managed, original).await;
     let ir = backup_remove_action_ir(&runtime, managed, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
     runtime
@@ -2216,17 +1915,12 @@ async fn backup_removal_receipt_gap_restores_file_backup_and_receipt() {
     remove_matching_receipt(&runtime).await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Update
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_restore_backup_removal_file_and_backup".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Update,
+        "app_recovery_restore_backup_removal_file_and_backup",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), managed);
     assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -2244,12 +1938,8 @@ async fn committed_backup_removal_recovery_keeps_user_file_and_cleans_rollback()
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup.clone())).await;
+    let (destination, backup, rollback) =
+        seed_receipted_file_with_backup(&runtime, managed, managed, original).await;
     let ir = backup_remove_action_ir(&runtime, managed, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
     runtime
@@ -2257,29 +1947,15 @@ async fn committed_backup_removal_recovery_keeps_user_file_and_cleans_rollback()
         .await
         .unwrap();
     remove_matching_receipt(&runtime).await;
-    let (mut journal, _) = load_app_operation_journal(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap()
-        .unwrap();
-    journal
-        .mark_receipt_committed("action-remove-with-backup")
-        .unwrap();
-    save_app_operation_journal(runtime.host(), &runtime.context().shine_dir, &journal)
-        .await
-        .unwrap();
+    mark_receipt_committed(&runtime, "action-remove-with-backup").await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Remove
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_remove_committed_backup_removal_rollback".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Remove,
+        "app_recovery_remove_committed_backup_removal_rollback",
+    );
+    approve_and_recover(&runtime, &recovery_plan).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -2290,32 +1966,18 @@ async fn backup_removal_recovery_blocks_changed_restored_user_file() {
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup)).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
-    let ir = backup_remove_action_ir(&runtime, managed, original);
-    let (plan, approval) = approved_remove_plan(&runtime, &ir);
-    let _ = runtime
-        .execute_app_managed_file_removal_approved(&plan, &approval, ir)
-        .await;
+    let (destination, _, _) = interrupt_backup_removal(&runtime, managed, original).await;
     runtime
         .host()
         .put_file(&destination, b"user-changed-after-restore".to_vec());
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_backup_removal_state_changed".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_backup_removal_state_changed",
+    );
     assert_eq!(
         runtime.host().read(&destination).await.unwrap(),
         b"user-changed-after-restore"
@@ -2327,20 +1989,7 @@ async fn backup_removal_recovery_blocks_a_restored_user_file_mode_change() {
     let runtime = runtime();
     let managed = b"managed";
     let original = b"user-original";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let backup = crate::install::backup_path(&destination);
-    runtime.host().put_file(&destination, managed.to_vec());
-    runtime.host().put_file(&backup, original.to_vec());
-    save_matching_receipt_with_backup(&runtime, managed, Some(backup)).await;
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
-    let ir = backup_remove_action_ir(&runtime, managed, original);
-    let (plan, approval) = approved_remove_plan(&runtime, &ir);
-    let _ = runtime
-        .execute_app_managed_file_removal_approved(&plan, &approval, ir)
-        .await;
+    let (destination, _, _) = interrupt_backup_removal(&runtime, managed, original).await;
     runtime
         .host()
         .set_mode(&destination, 0o100600)
@@ -2349,12 +1998,11 @@ async fn backup_removal_recovery_blocks_a_restored_user_file_mode_change() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_backup_removal_state_changed".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_backup_removal_state_changed",
+    );
     assert_eq!(runtime.host().read(&destination).await.unwrap(), original);
 }
 
@@ -2362,16 +2010,10 @@ async fn backup_removal_recovery_blocks_a_restored_user_file_mode_change() {
 async fn managed_removal_recovery_blocks_changed_rollback_material() {
     let runtime = runtime();
     let original = b"previous-managed";
-    let destination = runtime.context().home_dir.join(".config/demo/config");
-    let rollback = managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, original.to_vec());
-    save_matching_receipt(&runtime, original).await;
+    let (destination, rollback) = seed_receipted_file(&runtime, original, original).await;
     let ir = remove_action_ir(&runtime, original);
     let (plan, approval) = approved_remove_plan(&runtime, &ir);
-    runtime.host().fail_write_after(
-        runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
-        1,
-    );
+    fail_journal_write_after(&runtime, 1);
     let _ = runtime
         .execute_app_managed_file_removal_approved(&plan, &approval, ir)
         .await;
@@ -2379,12 +2021,11 @@ async fn managed_removal_recovery_blocks_changed_rollback_material() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(!recovery_plan.is_ready());
-    assert!(recovery_plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_recovery_removal_state_changed".to_string())
-    }));
+    assert_recovery_step(
+        &recovery_plan,
+        PlanActionV1::Blocked,
+        "app_recovery_removal_state_changed",
+    );
     assert!(runtime.host().read(&destination).await.is_err());
     assert_eq!(
         runtime.host().read(&rollback).await.unwrap(),

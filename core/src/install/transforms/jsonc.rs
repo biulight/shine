@@ -40,71 +40,52 @@ mod tests {
     }
 
     #[test]
-    fn strips_line_comments() {
-        let input = b"{\n  \"key\": \"value\" // comment\n}";
-        let out = apply(input).unwrap();
-        assert!(!std::str::from_utf8(&out).unwrap().contains("//"));
-        let _: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    fn strips_line_and_block_comments() {
+        for input in [
+            "{\n  \"key\": \"value\" // comment\n}",
+            "{ /* block */ \"key\": \"value\" }",
+        ] {
+            assert_eq!(
+                round_trip(input.as_bytes()),
+                serde_json::json!({"key": "value"}),
+                "{input}"
+            );
+        }
     }
 
     #[test]
-    fn strips_block_comments() {
-        let input = b"{ /* block */ \"key\": \"value\" }";
-        let out = apply(input).unwrap();
-        assert!(!std::str::from_utf8(&out).unwrap().contains("/*"));
-        let _: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    fn preserves_nested_mirror_urls_with_and_without_comments() {
+        for (input, key, url) in [
+            (
+                r#"{ "mirrors": ["https://example.com"] }"#,
+                "mirrors",
+                "https://example.com",
+            ),
+            (
+                r#"{ "registry-mirrors": [
+                // tencent mirror
+                "https://mirror.ccs.tencentyun.com"
+            ] }"#,
+                "registry-mirrors",
+                "https://mirror.ccs.tencentyun.com",
+            ),
+        ] {
+            assert_eq!(round_trip(input.as_bytes())[key][0], url);
+        }
     }
 
     #[test]
-    fn strips_trailing_commas() {
-        let input = b"{ \"a\": 1, }";
-        let out = apply(input).unwrap();
-        let _: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    }
-
-    #[test]
-    fn preserves_nested_content() {
-        let input = b"{ \"mirrors\": [\"https://example.com\"] }";
-        let v = round_trip(input);
-        assert_eq!(v["mirrors"][0], "https://example.com");
-    }
-
-    #[test]
-    fn docker_daemon_example() {
-        let input = br#"{
-  "registry-mirrors": [
-    // tencent mirror
-    "https://mirror.ccs.tencentyun.com"
-  ]
-}"#;
-        let v = round_trip(input);
-        assert_eq!(
-            v["registry-mirrors"][0],
-            "https://mirror.ccs.tencentyun.com"
-        );
-    }
-
-    #[test]
-    fn output_ends_with_newline() {
-        let out = apply(b"{\"x\": 1}").unwrap();
-        assert_eq!(out.last(), Some(&b'\n'));
-    }
-
-    #[test]
-    fn deterministic_output() {
-        let input = b"{ \"b\": 2, \"a\": 1 }";
-        let out1 = apply(input).unwrap();
-        let out2 = apply(input).unwrap();
-        assert_eq!(out1, out2);
-    }
-
-    #[test]
-    fn invalid_json_after_strip_errors() {
-        assert!(apply(b"{ invalid }").is_err());
+    fn output_bytes_are_deterministic_and_end_with_a_newline() {
+        for input in [r#"{"x": 1}"#, r#"{ "b": 2, "a": 1 }"#] {
+            let bytes = apply(input.as_bytes()).unwrap();
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            assert_eq!(apply(input.as_bytes()).unwrap(), bytes);
+        }
     }
 
     #[test]
     fn retains_existing_permissive_syntax() {
+        assert_eq!(round_trip(br#"{ "a": 1, }"#), serde_json::json!({"a": 1}));
         assert_eq!(
             round_trip(b"{unquoted: 'value', hex: 0x10, plus: +2, items: [1 2],}"),
             serde_json::json!({"unquoted": "value", "hex": 16, "plus": 2, "items": [1, 2]})
@@ -156,8 +137,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_json5_escapes_and_numbers() {
+    fn rejects_malformed_objects_escapes_and_numbers() {
         for input in [
+            "{ invalid }",
             r#""\x4""#,
             r#""\xGG""#,
             r#""\01""#,

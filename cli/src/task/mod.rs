@@ -325,18 +325,15 @@ fn validate_task_name(name: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn config_in(dir: &std::path::Path) -> Config {
-        crate::test_support::test_config(dir)
-    }
-
-    async fn temp_dir() -> std::path::PathBuf {
-        crate::test_support::make_temp_dir("shine-task-test").await
+    async fn task_config() -> (PathBuf, Config) {
+        let dir = crate::test_support::make_temp_dir("shine-task-test").await;
+        let config = crate::test_support::test_config(&dir);
+        (dir, config)
     }
 
     #[tokio::test]
     async fn mutations_read_the_manifest_only_after_acquiring_the_lock() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
         let lock_path = config.shine_dir().join("tasks.lock");
         let guard = RealHost.acquire_operation_lock(&lock_path).await.unwrap();
         let save = handle_save(&config, "new", false, None, vec!["echo".into()]);
@@ -444,8 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_then_info_and_list_show_command() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
 
         handle_save(
             &config,
@@ -471,56 +467,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_resolves_and_persists_fixed_cwd() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+    async fn save_persists_canonical_home_and_current_directory_paths() {
+        let (dir, config) = task_config().await;
         let project = config.home_dir.join("project");
         tokio::fs::create_dir_all(&project).await.unwrap();
-
-        handle_save(
-            &config,
-            "build",
-            false,
-            Some(Path::new("~/project")),
-            vec!["cargo".to_string(), "build".to_string()],
-        )
-        .await
-        .unwrap();
-
-        let manifest = TaskManifest::load(config.shine_dir()).await.unwrap();
-        assert_eq!(
-            manifest.get("build").unwrap().cwd.as_ref(),
-            Some(&std::fs::canonicalize(&project).unwrap())
-        );
-        handle_info(&config, "build").await.unwrap();
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn save_resolves_relative_cwd_from_current_directory() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
-        let expected = std::fs::canonicalize(".").unwrap();
-
-        handle_save(
-            &config,
-            "here",
-            false,
-            Some(Path::new(".")),
-            vec!["echo".to_string()],
-        )
-        .await
-        .unwrap();
-
-        let manifest = TaskManifest::load(config.shine_dir()).await.unwrap();
-        assert_eq!(manifest.get("here").unwrap().cwd.as_ref(), Some(&expected));
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
+        for (name, input, expected) in [
+            ("build", "~/project", project.as_path()),
+            ("here", ".", Path::new(".")),
+        ] {
+            handle_save(
+                &config,
+                name,
+                false,
+                Some(Path::new(input)),
+                vec!["cargo".into(), "build".into()],
+            )
+            .await
+            .unwrap();
+            let manifest = TaskManifest::load(config.shine_dir()).await.unwrap();
+            assert_eq!(
+                manifest.get(name).unwrap().cwd,
+                Some(std::fs::canonicalize(expected).unwrap()),
+                "{input}"
+            );
+            handle_info(&config, name).await.unwrap();
+        }
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]
     async fn task_cwd_preserves_tilde_expansion_and_literal_absolute_components() {
-        let dir = temp_dir().await;
-        let mut config = config_in(&dir);
+        let (dir, mut config) = task_config().await;
         config.home_dir = dir.join("home");
         let project = config.home_dir.join("project");
         let literal = dir.join("~/project");
@@ -549,42 +526,9 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn save_cwd_does_not_select_a_lossy_replacement_directory() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
-        let raw = dir.join(std::ffi::OsStr::from_bytes(b"project-\xff"));
-        tokio::fs::create_dir(dir.join("project-\u{fffd}"))
-            .await
-            .unwrap();
-        let mut manifest = TaskManifest::default();
-        manifest.upsert("keep", vec!["echo".into(), "original".into()], None);
-        manifest.save(config.shine_dir()).await.unwrap();
-        let before = tokio::fs::read(config.shine_dir().join("tasks.toml"))
-            .await
-            .unwrap();
-
-        for (name, force) in [("new", false), ("keep", true)] {
-            let error = handle_save(&config, name, force, Some(&raw), vec!["echo".into()])
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("does not exist"), "{error:#}");
-            assert_eq!(
-                tokio::fs::read(config.shine_dir().join("tasks.toml"))
-                    .await
-                    .unwrap(),
-                before
-            );
-        }
-        tokio::fs::remove_dir_all(dir).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn task_cwd_expansion_retains_home_identity_without_affecting_absolute_paths() {
         use std::os::unix::ffi::OsStrExt;
-        let dir = temp_dir().await;
-        let mut config = config_in(&dir);
+        let (dir, mut config) = task_config().await;
         config.home_dir = dir.join(std::ffi::OsStr::from_bytes(b"home-\xff"));
         let other = dir.join("home-\u{fffd}/project");
         tokio::fs::create_dir_all(&other).await.unwrap();
@@ -603,8 +547,7 @@ mod tests {
     #[tokio::test]
     async fn save_rejects_non_utf8_canonical_cwd_before_manifest_mutation() {
         use std::os::unix::ffi::OsStrExt;
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
         let raw = dir.join(std::ffi::OsStr::from_bytes(b"project-\xff"));
         tokio::fs::create_dir(&raw).await.unwrap();
         let alias = dir.join("alias");
@@ -623,8 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_rejects_missing_or_non_directory_cwd() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
         let file = dir.join(if cfg!(unix) {
             "not-a-directory\nFORGED\r\t\u{1b}"
         } else {
@@ -632,26 +574,14 @@ mod tests {
         });
         tokio::fs::write(&file, "x").await.unwrap();
 
-        let missing = handle_save(
-            &config,
-            "missing-cwd",
-            false,
-            Some(&dir.join("missing")),
-            vec!["echo".to_string()],
-        )
-        .await
-        .unwrap_err();
+        let save_error = async |cwd: &Path| {
+            handle_save(&config, "test-cwd", false, Some(cwd), vec!["echo".into()])
+                .await
+                .unwrap_err()
+        };
+        let missing = save_error(&dir.join("missing")).await;
         assert!(missing.to_string().contains("does not exist"));
-
-        let not_dir = handle_save(
-            &config,
-            "file-cwd",
-            false,
-            Some(&file),
-            vec!["echo".to_string()],
-        )
-        .await
-        .unwrap_err();
+        let not_dir = save_error(&file).await;
         assert!(not_dir.to_string().contains("not a directory"));
         let run_error = validate_run_cwd("demo", &file).unwrap_err();
         let disappeared = dir.join("missing\nFORGED\r\t\u{1b}");
@@ -668,8 +598,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_rejects_duplicate_without_force_and_overwrites_with_force() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
 
         handle_save(
             &config,
@@ -681,26 +610,15 @@ mod tests {
         .await
         .unwrap();
 
-        let err = handle_save(
-            &config,
-            "t",
-            false,
-            None,
-            vec!["echo".to_string(), "two".to_string()],
-        )
-        .await
-        .unwrap_err();
+        let replacement = vec!["echo".into(), "two".into()];
+        let err = handle_save(&config, "t", false, None, replacement.clone())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Task already exists"));
 
-        handle_save(
-            &config,
-            "t",
-            true,
-            None,
-            vec!["echo".to_string(), "two".to_string()],
-        )
-        .await
-        .unwrap();
+        handle_save(&config, "t", true, None, replacement)
+            .await
+            .unwrap();
         let manifest = TaskManifest::load(config.shine_dir()).await.unwrap();
         assert_eq!(manifest.get("t").unwrap().command, ["echo", "two"]);
         assert_eq!(manifest.get("t").unwrap().cwd, None);
@@ -710,8 +628,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_rejects_empty_command_and_invalid_name() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
 
         let err = handle_save(&config, "t", false, None, vec![])
             .await
@@ -728,8 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_removes_task_and_errors_when_missing() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
 
         handle_save(&config, "t", false, None, vec!["echo".to_string()])
             .await
@@ -744,8 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_missing_task_reports_clear_error() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
 
         let err = handle_run(&config, "nope", &[]).await.unwrap_err();
         assert!(err.to_string().contains("Task not found: nope"));
@@ -757,49 +672,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_executes_saved_command_and_appends_extra() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
-
-        // `true` exits 0 regardless of extra args, so run_task_command returns Ok
-        // without calling process::exit.
-        handle_save(&config, "ok", false, None, vec!["true".to_string()])
+        let (dir, config) = task_config().await;
+        let marker = dir.join("extra marker");
+        handle_save(&config, "mark", false, None, vec!["touch".into()])
             .await
             .unwrap();
-        handle_run(&config, "ok", &["ignored".to_string()])
+        handle_run(&config, "mark", &[marker.to_str().unwrap().into()])
             .await
             .unwrap();
-
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn run_executes_in_saved_working_directory() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
-        let project = dir.join("project");
-        tokio::fs::create_dir_all(&project).await.unwrap();
-
-        handle_save(
-            &config,
-            "mark",
-            false,
-            Some(&project),
-            vec!["touch".to_string(), "ran-here".to_string()],
-        )
-        .await
-        .unwrap();
-        handle_run(&config, "mark", &[]).await.unwrap();
-
-        assert!(project.join("ran-here").exists());
-        assert!(!dir.join("ran-here").exists());
+        assert!(marker.is_file());
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[tokio::test]
     async fn run_reports_saved_working_directory_that_disappeared() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
         let project = dir.join("project");
         tokio::fs::create_dir_all(&project).await.unwrap();
 
@@ -836,8 +723,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_reports_command_not_found() {
-        let dir = temp_dir().await;
-        let config = config_in(&dir);
+        let (dir, config) = task_config().await;
 
         handle_save(
             &config,

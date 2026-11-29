@@ -523,17 +523,11 @@ fn should_print_link_summary(verbose: bool, changed_count: usize, conflict_count
     verbose || changed_count > 0 || conflict_count > 0
 }
 
-pub(crate) async fn collect_update_lifecycle_result(config: &Config) -> Result<LifecycleResultV1> {
-    Ok(shell_update_lifecycle_from_rows(
-        crate::status::build_shell_rows(config).await?,
-    ))
-}
-
-fn shell_update_lifecycle_from_rows(
-    rows: impl IntoIterator<Item = crate::status::ShellRow>,
+pub(crate) fn shell_update_lifecycle_from_rows(
+    rows: &[crate::status::ShellRow],
 ) -> LifecycleResultV1 {
     let mut result = LifecycleResultV1::new(LifecycleOperation::Update, false);
-    for row in rows.into_iter().filter(|row| row.is_installed) {
+    for row in rows.iter().filter(|row| row.is_installed) {
         let mut effects = Vec::new();
         if row.changes.iter().any(|change| {
             matches!(
@@ -656,6 +650,8 @@ mod tests {
     use super::super::uninstall::handle_uninstall_approved;
     use super::*;
     use crate::config::Config;
+    #[cfg(unix)]
+    use crate::test_support::RecordingReporter;
     use std::path::PathBuf;
     use tokio::fs;
 
@@ -670,19 +666,13 @@ mod tests {
             let mut config = Config::new_for_test(&root.join(".shine"));
             config.home_dir = root.clone();
             config.shell_type = ShellType::Bash;
-            struct Reporter(Vec<PresentationEvent>);
-            impl LifecycleReporter for Reporter {
-                fn emit(&mut self, event: PresentationEvent) {
-                    self.0.push(event);
-                }
-            }
-            let mut reporter = Reporter(Vec::new());
+            let mut reporter = RecordingReporter::default();
             println!("BEGIN REVIEW");
             handle_install_with_reporter(&config, Some(&target), false, true, &mut reporter)
                 .await
                 .unwrap();
             println!("END REVIEW");
-            assert!(!format!("{:?}", reporter.0).contains("Preset Source"));
+            assert!(!format!("{:?}", reporter.events()).contains("Preset Source"));
             let commands = if target == "utils" {
                 ["copyfile", "shine-env-export", "shine-theme-sync"]
             } else {
@@ -812,8 +802,9 @@ mod tests {
                     row.label = "friendly label/other".into();
                     row.status_sym = "✗";
                     row
-                });
-            let result = shell_update_lifecycle_from_rows(rows);
+                })
+                .collect::<Vec<_>>();
+            let result = shell_update_lifecycle_from_rows(&rows);
             assert_eq!(result.outcomes.len(), 1, "{state}: {result:?}");
             let outcome = &result.outcomes[0];
             assert_eq!(outcome.target, "shell/demo/run");
@@ -1034,7 +1025,9 @@ mod tests {
         .await
         .unwrap();
 
-        let pending = collect_update_lifecycle_result(&config).await.unwrap();
+        let pending = shell_update_lifecycle_from_rows(
+            &crate::status::build_shell_rows(&config).await.unwrap(),
+        );
         let selected_pending = pending
             .outcomes
             .iter()
@@ -1152,9 +1145,7 @@ mod tests {
         fs::write(category.join("two.sh"), b"#!/bin/sh\necho two\n")
             .await
             .unwrap();
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "shell/custom/one").await;
 
         let install = handle_install_with_result(&config, Some("custom/one"), false)
@@ -1172,7 +1163,9 @@ mod tests {
             .await
             .unwrap();
         crate::trust::grant_current_for_test(&config, "shell/custom/one").await;
-        let update = collect_update_lifecycle_result(&config).await.unwrap();
+        let update = shell_update_lifecycle_from_rows(
+            &crate::status::build_shell_rows(&config).await.unwrap(),
+        );
         let pending = update
             .outcomes
             .iter()
@@ -1204,7 +1197,9 @@ mod tests {
             b"#!/bin/sh\necho updated\n"
         );
 
-        let current = collect_update_lifecycle_result(&config).await.unwrap();
+        let current = shell_update_lifecycle_from_rows(
+            &crate::status::build_shell_rows(&config).await.unwrap(),
+        );
         assert!(current.outcomes.iter().any(|outcome| {
             outcome.target == "shell/custom/one" && outcome.status == LifecycleStatus::Unchanged
         }));
@@ -1225,6 +1220,48 @@ mod tests {
         assert!(!sibling.exists());
 
         fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    const BUN_TOOL_METADATA: &[u8] = b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\n[files.permissions]\nschema_version = 1\n";
+
+    #[cfg(unix)]
+    const TEMPLATE_BUN_TOOL_METADATA: &[u8] = b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\ntransforms = [\"template\"]\n[files.permissions]\nschema_version = 1\n";
+
+    #[cfg(unix)]
+    const SHELL_TOOL_METADATA: &[u8] = b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\n[files.permissions]\nschema_version = 1\n";
+
+    #[cfg(unix)]
+    async fn write_custom_preset(
+        dir: &Path,
+        metadata: &[u8],
+        script: &str,
+        contents: &[u8],
+    ) -> PathBuf {
+        let category = dir.join("presets/shell/custom");
+        fs::create_dir_all(&category).await.unwrap();
+        fs::write(category.join("shine.toml"), metadata)
+            .await
+            .unwrap();
+        fs::write(category.join(script), contents).await.unwrap();
+        category
+    }
+
+    #[cfg(unix)]
+    async fn external_config(dir: &Path) -> Config {
+        let mut config = Config::new_for_test(dir);
+        config.is_external_presets = true;
+        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        config
+    }
+
+    #[cfg(unix)]
+    async fn upgrade_installed(config: &Config) -> ShellUpgradeReport {
+        let mut separator = crate::output::SectionSeparator::new();
+        handle_upgrade_installed_target_with_result(config, None, false, &mut separator)
+            .await
+            .unwrap()
+            .0
     }
 
     #[cfg(unix)]
@@ -1281,16 +1318,6 @@ mod tests {
                 .exists(),
             "preset should exist after install"
         );
-        let first_bin_entry = fs::read_dir(config.bin_dir())
-            .await
-            .unwrap()
-            .next_entry()
-            .await
-            .unwrap();
-        assert!(
-            first_bin_entry.is_some(),
-            "bin dir should have symlinks after install"
-        );
         // symlinks use stem names (no .sh suffix)
         assert!(
             config.bin_dir().join("setproxy").exists(),
@@ -1333,28 +1360,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completion_install_writes_snippet_to_shell_config() {
-        let dir = make_temp_dir().await;
-        let config = Config::new_for_test(&dir);
-
-        handle_completion_install(&config).await.unwrap();
-
-        let config_path = get_shell_config_path(&config.shell_type, &config.home_dir).unwrap();
-        let content = fs::read_to_string(&config_path).await.unwrap();
-        assert!(
-            content.contains(super::super::SENTINEL_START),
-            "sentinel should be present"
-        );
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn completion_install_updates_profile_without_installing_presets() {
         let dir = make_temp_dir().await;
         let config = Config::new_for_test(&dir);
 
         handle_completion_install(&config).await.unwrap();
 
+        let startup_path = get_shell_config_path(&config.shell_type, &config.home_dir).unwrap();
+        let startup = fs::read_to_string(startup_path).await.unwrap();
+        assert!(startup.contains(super::super::SENTINEL_START));
         let profile = fs::read_to_string(managed_shell_profile_path(&config))
             .await
             .unwrap();
@@ -1374,6 +1388,7 @@ mod tests {
             !config.presets_dir().join("shell/proxy").exists(),
             "completion install must not extract or install shell presets"
         );
+        fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -1589,36 +1604,6 @@ mod tests {
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn installed_source_commands_for_categories_are_scoped() {
-        let dir = make_temp_dir().await;
-        let config = Config::new_for_test(&dir);
-        fs::create_dir_all(config.presets_dir()).await.unwrap();
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
-
-        handle_install_approved(&config, Some("agent"), false, true)
-            .await
-            .unwrap();
-        handle_install_approved(&config, Some("proxy"), false, true)
-            .await
-            .unwrap();
-
-        let commands = crate::core_runtime::from_config(&config)
-            .await
-            .unwrap()
-            .installed_shell_source_commands(Some("proxy"))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            commands,
-            vec!["setproxy".to_string(), "usetproxy".to_string()]
-        );
-        assert!(!commands.contains(&"ccenv".to_string()));
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn external_presets_install_links_disk_scripts_without_extraction() {
@@ -1637,14 +1622,9 @@ mod tests {
         )
         .await
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).await.unwrap().permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        fs::set_permissions(&script, perms).await.unwrap();
+        make_executable(&script).await;
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "shell/custom/my_tool").await;
 
         handle_install_approved(&config, Some("custom"), false, true)
@@ -1686,14 +1666,9 @@ mod tests {
         fs::write(&script, b"#!/bin/bash\n# Set proxy.\necho hi\n")
             .await
             .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).await.unwrap().permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        fs::set_permissions(&script, perms).await.unwrap();
+        make_executable(&script).await;
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "shell/custom/setproxy").await;
 
         handle_install_approved(&config, Some("custom"), false, true)
@@ -1731,9 +1706,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "shell/proxy/setproxy").await;
         crate::trust::grant_current_for_test(&config, "shell/proxy/usetproxy").await;
 
@@ -1770,6 +1743,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(path, cat_dir.join("shine.toml"));
+        let content = fs::read_to_string(&path).await.unwrap();
+        assert!(content.contains("target = \"mytool\""));
         assert!(!overwritten);
         assert_eq!(categories.len(), 1);
         assert_eq!(
@@ -1783,29 +1758,6 @@ mod tests {
         assert_eq!(categories[0].files[0].command_name, "mytool");
         assert!(!categories[0].files[0].needs_source);
         assert!(categories[0].files[0].permissions.is_none());
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn init_template_refuses_existing_file_unless_forced() {
-        let dir = make_temp_dir().await;
-        fs::write(dir.join("shine.toml"), b"old").await.unwrap();
-
-        let err = shine_core::init_template::write_shine_toml_template(&dir, false, SHELL_TEMPLATE)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("use --force to overwrite"),
-            "unexpected error: {err:#}"
-        );
-        assert_eq!(fs::read(dir.join("shine.toml")).await.unwrap(), b"old");
-
-        let (_path, overwritten) =
-            shine_core::init_template::write_shine_toml_template(&dir, true, SHELL_TEMPLATE)
-                .unwrap();
-        assert!(overwritten);
-        let content = fs::read_to_string(dir.join("shine.toml")).await.unwrap();
-        assert!(content.contains("target = \"mytool\""));
 
         fs::remove_dir_all(&dir).await.unwrap();
     }
@@ -1831,9 +1783,7 @@ mod tests {
         .unwrap();
         make_executable(&script).await;
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         fs::write(config.rendered_dir(), b"not a directory")
             .await
             .unwrap();
@@ -1856,7 +1806,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedded_agent_installs_bun_launcher_without_rendering_credentials() {
+    async fn embedded_agent_uses_a_bun_launcher_and_proxy_source_commands_stay_scoped() {
         let dir = make_temp_dir().await;
         let config = Config::new_for_test(&dir);
         fs::create_dir_all(config.presets_dir()).await.unwrap();
@@ -1892,6 +1842,23 @@ mod tests {
             .await
             .unwrap();
         assert!(!source_commands.contains(&"ccenv".to_string()));
+
+        handle_install_approved(&config, Some("proxy"), false, true)
+            .await
+            .unwrap();
+
+        let commands = crate::core_runtime::from_config(&config)
+            .await
+            .unwrap()
+            .installed_shell_source_commands(Some("proxy"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            commands,
+            vec!["setproxy".to_string(), "usetproxy".to_string()]
+        );
+        assert!(!commands.contains(&"ccenv".to_string()));
 
         fs::remove_dir_all(&dir).await.unwrap();
     }
@@ -1970,13 +1937,6 @@ ANTHROPIC_MODEL = "first-model"
     #[cfg(unix)]
     #[tokio::test]
     async fn upgrade_link_summary_uses_production_reporter() {
-        #[derive(Default)]
-        struct Reporter(Vec<PresentationEvent>);
-        impl LifecycleReporter for Reporter {
-            fn emit(&mut self, event: PresentationEvent) {
-                self.0.push(event);
-            }
-        }
         for verbose in [false, true] {
             let dir = make_temp_dir().await;
             let config = Config::new_for_test(&dir);
@@ -1992,7 +1952,7 @@ ANTHROPIC_MODEL = "first-model"
             fs::remove_file(config.bin_dir().join("shine-env-export"))
                 .await
                 .unwrap();
-            let mut reporter = Reporter::default();
+            let mut reporter = RecordingReporter::default();
             let (report, _) = handle_upgrade_installed_target_with_reporter(
                 &config,
                 Some("utils"),
@@ -2005,7 +1965,7 @@ ANTHROPIC_MODEL = "first-model"
             assert_eq!(report.links_created, 1);
             assert_eq!(report.links_updated, 1);
             let lines = reporter
-                .0
+                .events()
                 .iter()
                 .filter_map(|event| match event {
                     PresentationEvent::Line { text, .. } if text.contains("Bin Links") => {
@@ -2026,7 +1986,7 @@ ANTHROPIC_MODEL = "first-model"
             let manifest = fs::read(config.shine_dir().join("shell-manifest.toml"))
                 .await
                 .unwrap();
-            let mut unchanged = Reporter::default();
+            let mut unchanged = RecordingReporter::default();
             crate::presentation::with_full_upgrade_plan(true, async {
                 handle_upgrade_installed_target_with_reporter(
                     &config,
@@ -2039,7 +1999,7 @@ ANTHROPIC_MODEL = "first-model"
                 .unwrap();
             })
             .await;
-            assert!(!unchanged.0.iter().any(|event| matches!(event,
+            assert!(!unchanged.events().iter().any(|event| matches!(event,
                 PresentationEvent::Line { text, .. } if text.contains("Bin Links")
             )));
             assert_eq!(
@@ -2078,16 +2038,7 @@ ANTHROPIC_MODEL = "first-model"
         fs::remove_file(&link).await.unwrap();
         fs::symlink(&stale_source, &link).await.unwrap();
 
-        let mut separator = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config,
-            None,
-            false,
-            true,
-            &mut separator,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed(&config).await;
 
         assert_eq!(report.updated_targets, vec!["utils/copyfile"]);
         assert_eq!(report.updated_categories, vec!["utils"]);
@@ -2126,9 +2077,7 @@ ANTHROPIC_MODEL = "first-model"
             .unwrap();
         make_executable(&extra_tool).await;
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "shell/proxy/setproxy").await;
 
         handle_install_approved(&config, Some("proxy"), false, true)
@@ -2149,12 +2098,7 @@ ANTHROPIC_MODEL = "first-model"
         make_executable(&setproxy).await;
         crate::trust::grant_current_for_test(&config, "shell/proxy/setproxy").await;
 
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config, None, false, true, &mut sep,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed(&config).await;
 
         assert_eq!(
             report.templates_updated, 1,
@@ -2175,22 +2119,11 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn external_bun_preset_installs_launcher_and_uninstall_removes_it() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\n[files.permissions]\nschema_version = 1\n",
-        )
-        .await
-        .unwrap();
         // A non-executable .ts source: bun launchers do not require the exec bit.
-        fs::write(cat_dir.join("tool.ts"), b"console.log('hi')\n")
-            .await
-            .unwrap();
+        let cat_dir =
+            write_custom_preset(&dir, BUN_TOOL_METADATA, "tool.ts", b"console.log('hi')\n").await;
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "custom").await;
 
         handle_install_approved(&config, Some("custom"), false, true)
@@ -2235,21 +2168,18 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn external_bun_preset_with_env_wraps_launcher_in_shine_env_run() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\nenv = [{ source = 'API_URL', sensitivity = 'plain' }, { source = 'SERVICE_TOKEN', target = 'API_TOKEN', sensitivity = 'plain' }]\n[files.permissions]\nschema_version = 1\nenvironment = [{ name = \"API_URL\", sensitivity = \"plain\" }, { name = \"SERVICE_TOKEN\", sensitivity = \"plain\" }]\n",
-        )
-        .await
-        .unwrap();
-        fs::write(cat_dir.join("tool.ts"), b"console.log(Bun.env.API_URL)\n")
-            .await
-            .unwrap();
+        let metadata = br#"[[files]]
+source = "tool.ts"
+target = "mytool"
+runtime = "bun"
+env = [{ source = 'API_URL', sensitivity = 'plain' }, { source = 'SERVICE_TOKEN', target = 'API_TOKEN', sensitivity = 'plain' }]
+[files.permissions]
+schema_version = 1
+environment = [{ name = "API_URL", sensitivity = "plain" }, { name = "SERVICE_TOKEN", sensitivity = "plain" }]
+"#;
+        write_custom_preset(&dir, metadata, "tool.ts", b"console.log(Bun.env.API_URL)\n").await;
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "custom").await;
 
         handle_install_approved(&config, Some("custom"), false, true)
@@ -2271,17 +2201,8 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn external_bun_preset_with_locked_package_uses_fallback_and_records_hash() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\n[files.permissions]\nschema_version = 1\n",
-        )
-        .await
-        .unwrap();
-        fs::write(cat_dir.join("tool.ts"), b"import 'zod'\n")
-            .await
-            .unwrap();
+        let cat_dir =
+            write_custom_preset(&dir, BUN_TOOL_METADATA, "tool.ts", b"import 'zod'\n").await;
         fs::write(
             cat_dir.join("package.json"),
             b"{\"dependencies\":{\"zod\":\"4.0.0\"}}",
@@ -2298,9 +2219,7 @@ ANTHROPIC_MODEL = "first-model"
             .await
             .unwrap();
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "custom").await;
         handle_install_approved(&config, Some("custom"), false, true)
             .await
@@ -2331,17 +2250,13 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn external_bun_preset_with_template_transform_targets_rendered_copy() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\ntransforms = [\"template\"]\n[files.permissions]\nschema_version = 1\n",
+        write_custom_preset(
+            &dir,
+            TEMPLATE_BUN_TOOL_METADATA,
+            "tool.ts",
+            b"const host = '@@PROXY_HOST@@'\n",
         )
-        .await
-        .unwrap();
-        fs::write(cat_dir.join("tool.ts"), b"const host = '@@PROXY_HOST@@'\n")
-            .await
-            .unwrap();
+        .await;
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
@@ -2382,18 +2297,14 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn live_transformed_bun_renders_again_on_demand() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.ts\"\ntarget = \"mytool\"\nruntime = \"bun\"\ntransforms = [\"template\"]\n[files.permissions]\nschema_version = 1\n",
+        let cat_dir = write_custom_preset(
+            &dir,
+            TEMPLATE_BUN_TOOL_METADATA,
+            "tool.ts",
+            b"console.log('@@PROXY_HOST@@')\n",
         )
-        .await
-        .unwrap();
+        .await;
         let source = cat_dir.join("tool.ts");
-        fs::write(&source, b"console.log('@@PROXY_HOST@@')\n")
-            .await
-            .unwrap();
 
         let mut config = Config::new_for_test(&dir);
         config.is_external_presets = true;
@@ -2453,22 +2364,16 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn snapshot_upgrade_applies_external_raw_source_change() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\n[files.permissions]\nschema_version = 1\n",
+        let cat_dir = write_custom_preset(
+            &dir,
+            SHELL_TOOL_METADATA,
+            "tool.sh",
+            b"#!/bin/sh\necho first\n",
         )
-        .await
-        .unwrap();
+        .await;
         let source = cat_dir.join("tool.sh");
-        fs::write(&source, b"#!/bin/sh\necho first\n")
-            .await
-            .unwrap();
 
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "custom").await;
         handle_install_approved(&config, Some("custom"), false, true)
             .await
@@ -2485,16 +2390,7 @@ ANTHROPIC_MODEL = "first-model"
             .await
             .unwrap();
         crate::trust::grant_current_for_test(&config, "custom").await;
-        let mut separator = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config,
-            None,
-            false,
-            true,
-            &mut separator,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed(&config).await;
         assert_eq!(report.snapshots_updated, 1);
         assert_eq!(report.updated_targets, vec!["custom/mytool"]);
         assert_eq!(report.updated_categories, vec!["custom"]);
@@ -2517,36 +2413,21 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn upgrade_migrates_legacy_external_link_to_snapshot() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\n[files.permissions]\nschema_version = 1\n",
+        let cat_dir = write_custom_preset(
+            &dir,
+            SHELL_TOOL_METADATA,
+            "tool.sh",
+            b"#!/bin/sh\necho legacy\n",
         )
-        .await
-        .unwrap();
+        .await;
         let source = cat_dir.join("tool.sh");
-        fs::write(&source, b"#!/bin/sh\necho legacy\n")
-            .await
-            .unwrap();
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "custom").await;
         fs::symlink(&source, config.bin_dir().join("mytool"))
             .await
             .unwrap();
 
-        let mut separator = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            &config,
-            None,
-            false,
-            true,
-            &mut separator,
-        )
-        .await
-        .unwrap();
+        let report = upgrade_installed(&config).await;
         assert_eq!(report.snapshots_updated, 1);
         assert_eq!(
             fs::read_link(config.bin_dir().join("mytool"))
@@ -2568,19 +2449,15 @@ ANTHROPIC_MODEL = "first-model"
     #[tokio::test]
     async fn upgrade_switches_snapshot_raw_link_to_explicit_live_source() {
         let dir = make_temp_dir().await;
-        let cat_dir = dir.join("presets/shell/custom");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(
-            cat_dir.join("shine.toml"),
-            b"[[files]]\nsource = \"tool.sh\"\ntarget = \"mytool\"\n[files.permissions]\nschema_version = 1\n",
+        let cat_dir = write_custom_preset(
+            &dir,
+            SHELL_TOOL_METADATA,
+            "tool.sh",
+            b"#!/bin/sh\necho live\n",
         )
-        .await
-        .unwrap();
+        .await;
         let source = cat_dir.join("tool.sh");
-        fs::write(&source, b"#!/bin/sh\necho live\n").await.unwrap();
-        let mut config = Config::new_for_test(&dir);
-        config.is_external_presets = true;
-        fs::create_dir_all(config.bin_dir()).await.unwrap();
+        let mut config = external_config(&dir).await;
         crate::trust::grant_current_for_test(&config, "custom").await;
         handle_install_approved(&config, Some("custom"), false, true)
             .await
@@ -2588,17 +2465,7 @@ ANTHROPIC_MODEL = "first-model"
 
         config.external_shell_mode = crate::config::ExternalShellMode::Live;
         crate::trust::grant_development_for_test(&config, "custom").await;
-        let mut separator = crate::output::SectionSeparator::new();
-        handle_upgrade_installed_target_with_result_approved(
-            &config,
-            None,
-            false,
-            true,
-            &mut separator,
-        )
-        .await
-        .map(|(report, _)| report)
-        .unwrap();
+        upgrade_installed(&config).await;
         assert_eq!(
             fs::read_link(config.bin_dir().join("mytool"))
                 .await

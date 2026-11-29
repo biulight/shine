@@ -14,7 +14,7 @@ use super::{
 #[command(name = "shine")]
 #[command(version = version::display(), about, long_about = None)]
 #[command(
-    after_help = "QUICK START:\n  shine list --available\n  shine info app/starship\n  shine install app/starship\n  shine update && shine upgrade\n\nTARGETS:\n  Use app/<category>, shell/<category>[/<command>], or sys/<item>. A bare app/shell category is accepted when unique.\n\nNAMESPACES:\n  app, shell, and sys expose resource-specific operations; preset, trust, state, clear, self, completions, theme, and local are advanced tools."
+    after_help = "QUICK START:\n  shine list --available\n  shine info app/starship\n  shine install app/starship --dry-run\n  shine install app/starship\n  shine update && shine upgrade\n\nTARGETS:\n  Use app/<category>, shell/<category>[/<command>], or sys/<item>. A bare app/shell category is accepted when unique.\n\nNAMESPACES:\n  app, shell, and sys expose resource-specific operations; preset, trust, state, clear, self, completions, theme, and local are advanced tools."
 )]
 pub struct Cli {
     #[arg(long, global = true)]
@@ -65,11 +65,14 @@ pub enum Commands {
         /// Preset target: app/<category>, shell/<category>[/<command>], or a unique category name
         #[arg(value_name = "TARGET")]
         target: String,
+        /// Preview the selected app files or shell links without installing them
+        #[arg(long)]
+        dry_run: bool,
         /// Replace user-modified files that are already managed by shine
         #[arg(long)]
         replace_managed: bool,
         /// Approve the displayed lifecycle Plan without prompting
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dry_run")]
         yes: bool,
     },
     /// Uninstall one shell or app preset
@@ -109,7 +112,7 @@ pub enum Commands {
     },
     /// Show details for an available or installed app/shell target, or `sys/<ITEM>`
     Info {
-        /// Installed item to inspect (e.g. git, starship, proxy, setproxy)
+        /// Available or installed target to inspect (e.g. app/starship or shell/proxy)
         #[arg(value_name = "TARGET")]
         target: String,
         /// Also print a unified diff against the expected content
@@ -413,43 +416,33 @@ mod security_review_tests {
 
     #[test]
     fn every_security_review_entry_accepts_verbose() {
-        for args in [
-            vec!["install", "app/demo"],
-            vec!["uninstall", "shell/demo"],
-            vec!["upgrade"],
-            vec!["app", "install"],
-            vec!["app", "uninstall"],
-            vec!["app", "recover"],
-            vec!["app", "refresh", "demo"],
-            vec!["app", "artifact", "apply", "demo"],
-            vec!["app", "artifact", "remove", "demo"],
-            vec!["shell", "install"],
-            vec!["shell", "uninstall"],
-            vec!["shell", "recover"],
-            vec!["sys", "apply"],
-            vec!["sys", "uninstall", "demo"],
-            vec!["sys", "recover"],
-            vec!["sys", "bootstrap"],
-            vec!["sys", "profile", "enable", "demo"],
-            vec!["sys", "profile", "disable", "demo"],
+        for command in [
+            "install app/demo",
+            "uninstall shell/demo",
+            "upgrade",
+            "app install",
+            "app uninstall",
+            "app recover",
+            "app refresh demo",
+            "app artifact apply demo",
+            "app artifact remove demo",
+            "shell install",
+            "shell uninstall",
+            "shell recover",
+            "sys apply",
+            "sys uninstall demo",
+            "sys recover",
+            "sys bootstrap",
+            "sys profile enable demo",
+            "sys profile disable demo",
         ] {
-            let mut command = vec!["shine"];
-            command.extend(args);
-            assert!(
-                !Cli::try_parse_from(&command)
-                    .unwrap()
-                    .command
-                    .security_plan_verbose(),
-                "{command:?}"
-            );
-            command.push("--verbose");
-            assert!(
-                Cli::try_parse_from(&command)
-                    .unwrap()
-                    .command
-                    .security_plan_verbose(),
-                "{command:?}"
-            );
+            for verbose in [false, true] {
+                let args = std::iter::once("shine")
+                    .chain(command.split_ascii_whitespace())
+                    .chain(verbose.then_some("--verbose"));
+                let parsed = Cli::try_parse_from(args).unwrap();
+                assert_eq!(parsed.command.security_plan_verbose(), verbose, "{command}");
+            }
         }
     }
 }

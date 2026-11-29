@@ -3,6 +3,104 @@ use super::*;
 use crate::action::ActionKindV1;
 use crate::runtime::SHELL_OPERATION_JOURNAL_FILE;
 
+async fn shell_manifest(runtime: &CoreRuntime<InMemoryHost>) -> ShellManifest {
+    ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap()
+}
+
+fn fail_next_shell_manifest_write(runtime: &CoreRuntime<InMemoryHost>) {
+    runtime
+        .host()
+        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
+}
+
+async fn install_with_failing_receipt(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: ShellPlanRequest,
+    approval: &PlanApprovalV1,
+) {
+    fail_next_shell_manifest_write(runtime);
+    let error = runtime
+        .install_shells_approved(request, approval)
+        .await
+        .err()
+        .expect("injected shell manifest write failure");
+    assert!(
+        format!("{error:#}").contains("failed to write shell manifest"),
+        "{error:#}"
+    );
+}
+
+async fn uninstall_with_failing_receipt(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: ShellPlanRequest,
+    approval: &PlanApprovalV1,
+) {
+    fail_next_shell_manifest_write(runtime);
+    let error = runtime
+        .uninstall_shells_approved(request, approval)
+        .await
+        .err()
+        .expect("injected shell manifest write failure");
+    assert!(
+        format!("{error:#}").contains("failed to write shell manifest"),
+        "{error:#}"
+    );
+}
+
+async fn approve_and_recover_shell(
+    runtime: &CoreRuntime<InMemoryHost>,
+    plan: &PlanV1,
+) -> crate::runtime::ShellRecoveryReportV1 {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .recover_shell_operation_approved(&approval)
+        .await
+        .unwrap()
+}
+
+async fn install_demo_with_receipt(runtime: &CoreRuntime<InMemoryHost>) -> ShellManifestEntry {
+    let install = shell_install_request();
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
+            .unwrap();
+    runtime
+        .install_shells_approved(install, &approval)
+        .await
+        .unwrap();
+    shell_manifest(runtime)
+        .await
+        .find("shell/demo/demo")
+        .unwrap()
+        .clone()
+}
+
+fn external_demo_snapshot(script: &[u8]) -> PresetSnapshot {
+    const DEMO_METADATA: &[u8] = b"[[files]]\nsource = 'demo.sh'\ntarget = 'demo'\n[files.permissions]\nschema_version = 1\n";
+    PresetSnapshot::builder(PresetSourceKind::External)
+        .file("shell/demo/shine.toml", DEMO_METADATA.to_vec())
+        .file("shell/demo/demo.sh", script.to_vec())
+        .build()
+}
+
+fn external_demo_runtime(script: &[u8]) -> CoreRuntime<InMemoryHost> {
+    let runtime = external_shell_runtime(external_demo_snapshot(script));
+    for (path, bytes) in runtime.presets().files() {
+        runtime
+            .host()
+            .put_file(runtime.context().presets_dir.join(path), bytes.clone());
+    }
+    runtime
+}
+
+fn shell_journal_path(runtime: &CoreRuntime<InMemoryHost>) -> PathBuf {
+    runtime
+        .context()
+        .shine_dir
+        .join(SHELL_OPERATION_JOURNAL_FILE)
+}
+
 #[tokio::test]
 async fn mixed_shell_actions_keep_journal_order_and_recover_each_interrupted_prefix() {
     #[derive(serde::Deserialize)]
@@ -26,10 +124,7 @@ async fn mixed_shell_actions_keep_journal_order_and_recover_each_interrupted_pre
         let request = shell_install_request();
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        let journal_path = runtime
-            .context()
-            .shine_dir
-            .join(SHELL_OPERATION_JOURNAL_FILE);
+        let journal_path = shell_journal_path(&runtime);
         runtime
             .host()
             .fail_write_after(&journal_path, recorded_actions + 1);
@@ -121,11 +216,7 @@ async fn mixed_shell_actions_keep_journal_order_and_recover_each_interrupted_pre
 
         let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
         assert!(recovery.is_ready(), "{recovery:?}");
-        let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-        runtime
-            .recover_shell_operation_approved(&recovery_approval)
-            .await
-            .unwrap();
+        approve_and_recover_shell(&runtime, &recovery).await;
         for path in [&source, &rendered, &journal_path] {
             assert!(runtime.host().metadata(path).await.is_err());
         }
@@ -159,13 +250,7 @@ async fn mixed_shell_actions_keep_journal_order_and_recover_each_interrupted_pre
                 assert!(runtime.host().metadata(&file.destination).await.is_err());
             }
         }
-        assert!(
-            ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
-        );
+        assert!(shell_manifest(&runtime).await.entries.is_empty());
 
         let retry = runtime.plan_shells(request.clone()).await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&retry).unwrap();
@@ -179,9 +264,8 @@ async fn mixed_shell_actions_keep_journal_order_and_recover_each_interrupted_pre
         );
         assert!(runtime.host().metadata(&journal_path).await.is_err());
         assert!(
-            ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+            shell_manifest(&runtime)
                 .await
-                .unwrap()
                 .find("shell/demo/demo")
                 .is_some()
         );
@@ -217,10 +301,7 @@ async fn cache_replacement_recovers_partial_writes_with_mixed_previous_files() {
             .err()
             .expect("cache replacement must stop at the injected write failure");
         assert!(format!("{error:#}").contains("injected in-memory write failure"));
-        let journal_path = runtime
-            .context()
-            .shine_dir
-            .join(SHELL_OPERATION_JOURNAL_FILE);
+        let journal_path = shell_journal_path(&runtime);
         let journal_bytes = host.read(&journal_path).await.unwrap();
         let journal: Journal = toml::from_slice(&journal_bytes).unwrap();
         let ActionKindV1::ReplaceShellCache { files, .. } = &journal.action_ir.actions[0].kind
@@ -267,11 +348,7 @@ async fn cache_replacement_recovers_partial_writes_with_mixed_previous_files() {
         assert_eq!(host.read(&journal_path).await.unwrap(), journal_bytes);
         host.remove_file(&paths[failed_index]).await.unwrap();
         let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-        runtime
-            .recover_shell_operation_approved(&approval)
-            .await
-            .unwrap();
+        approve_and_recover_shell(&runtime, &recovery).await;
         assert_eq!(host.read(&paths[0]).await.unwrap(), old_bytes);
         assert_eq!(
             host.metadata(&paths[0]).await.unwrap().unix_mode,
@@ -344,10 +421,7 @@ async fn cache_removal_recovers_partial_rename_and_preserves_changed_files() {
             .err()
             .expect("cache removal must stop at the injected failure");
         assert!(format!("{error:#}").contains("injected in-memory rename failure"));
-        let journal_path = runtime
-            .context()
-            .shine_dir
-            .join(SHELL_OPERATION_JOURNAL_FILE);
+        let journal_path = shell_journal_path(&runtime);
         let journal_bytes = host.read(&journal_path).await.unwrap();
         let journal: Journal = toml::from_slice(&journal_bytes).unwrap();
         let files = journal
@@ -415,11 +489,7 @@ async fn cache_removal_recovers_partial_rename_and_preserves_changed_files() {
         );
 
         let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-        runtime
-            .recover_shell_operation_approved(&approval)
-            .await
-            .unwrap();
+        approve_and_recover_shell(&runtime, &recovery).await;
         for (index, file) in files.iter().enumerate() {
             assert_eq!(
                 host.read(&file.destination).await.unwrap(),
@@ -454,14 +524,7 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .install_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt write should fail");
+    install_with_failing_receipt(&runtime, request, &approval).await;
     let source = runtime.context().presets_dir.join("shell/demo/demo.sh");
     assert_eq!(
         runtime.host().read(&source).await.unwrap(),
@@ -481,10 +544,7 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(previous_approval.validate(&recovery).is_err());
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_previous_cache".to_string())
-    }));
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_cache");
     frontend_recover(
         &runtime,
         crate::frontend::ReviewRequest::ShellRecovery,
@@ -493,9 +553,8 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
     .await;
     assert!(runtime.host().metadata(&source).await.is_err());
     assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .is_none()
     );
@@ -504,20 +563,7 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
 #[tokio::test]
 async fn embedded_shell_cache_marker_failure_restores_previous_files_and_receipt() {
     let original = runtime(shell_launcher_snapshot());
-    let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
-    let previous_receipt = ShellManifest::load(original.host(), &original.context().shine_dir)
-        .await
-        .unwrap()
-        .find("shell/demo/demo")
-        .unwrap()
-        .clone();
+    let previous_receipt = install_demo_with_receipt(&original).await;
     let desired = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(
                 "shell/demo/shine.toml",
@@ -539,15 +585,9 @@ async fn embedded_shell_cache_marker_failure_restores_previous_files_and_receipt
     };
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     assert!(plan.is_ready());
-    assert!(plan.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_cache_replace_transaction".to_string())
-    }));
+    assert_plan_diagnostic(&plan, "shell_cache_replace_transaction");
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     runtime.host().fail_write_after(&journal, 2);
     runtime
         .install_shells_approved(request, &approval)
@@ -566,20 +606,15 @@ async fn embedded_shell_cache_marker_failure_restores_previous_files_and_receipt
     );
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(
         runtime.host().read(&source).await.unwrap(),
         b"#!/bin/sh\necho demo\n"
     );
     assert!(runtime.host().metadata(&rollback).await.is_err());
     assert_eq!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .unwrap(),
         &previous_receipt
@@ -592,14 +627,7 @@ async fn rendered_shell_receipt_failure_removes_created_output_on_recovery() {
     let request = shell_install_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .install_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt write should fail");
+    install_with_failing_receipt(&runtime, request, &approval).await;
     let rendered = runtime
         .context()
         .shine_dir
@@ -607,20 +635,12 @@ async fn rendered_shell_receipt_failure_removes_created_output_on_recovery() {
     assert!(runtime.host().metadata(&rendered).await.is_ok());
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_previous_rendered_file".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_rendered_file");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&rendered).await.is_err());
     assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .is_none()
     );
@@ -629,20 +649,7 @@ async fn rendered_shell_receipt_failure_removes_created_output_on_recovery() {
 #[tokio::test]
 async fn rendered_shell_marker_failure_restores_previous_output_and_receipt() {
     let original = runtime(transformed_shell_snapshot(b"#!/bin/sh\necho previous\n"));
-    let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
-    let previous_receipt = ShellManifest::load(original.host(), &original.context().shine_dir)
-        .await
-        .unwrap()
-        .find("shell/demo/demo")
-        .unwrap()
-        .clone();
+    let previous_receipt = install_demo_with_receipt(&original).await;
     let runtime = CoreRuntime::new(
         original.host().clone(),
         original.context().clone(),
@@ -662,10 +669,7 @@ async fn rendered_shell_marker_failure_restores_previous_output_and_receipt() {
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     runtime.host().fail_write_after(&journal, 2);
     runtime
         .upgrade_shells_approved(request, &approval)
@@ -687,20 +691,15 @@ async fn rendered_shell_marker_failure_restores_previous_output_and_receipt() {
     );
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(
         runtime.host().read(&rendered).await.unwrap(),
         b"#!/bin/sh\necho previous\n"
     );
     assert!(runtime.host().metadata(&rollback).await.is_err());
     assert_eq!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .unwrap(),
         &previous_receipt
@@ -720,9 +719,7 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
         .install_shells_approved(install, &approval)
         .await
         .unwrap();
-    let original_manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let original_manifest = shell_manifest(&runtime).await;
     let targeted = shell_uninstall_request();
     let approval =
         PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(targeted.clone()).await.unwrap())
@@ -733,13 +730,7 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
         .unwrap();
     let manifest_path = runtime.context().shine_dir.join("shell-manifest.toml");
     let empty_manifest = runtime.host().read(&manifest_path).await.unwrap();
-    assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    assert!(shell_manifest(&runtime).await.entries.is_empty());
     let profile = crate::runtime::managed_shell_profile_path(
         &runtime.context().shine_dir,
         runtime.context().shell,
@@ -821,11 +812,7 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     );
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(
         runtime.host().read(&profile).await.unwrap(),
         previous_profile
@@ -876,26 +863,14 @@ async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
                 .contains(&"shell_profile_reconcile_transaction".to_string())
     }));
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .uninstall_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt removal should fail");
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
     runtime
         .host()
         .put_file(&config, b"before\nuser-after-interruption\n".to_vec());
     let journal_text = String::from_utf8(
         runtime
             .host()
-            .read(
-                &runtime
-                    .context()
-                    .shine_dir
-                    .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE),
-            )
+            .read(&shell_journal_path(&runtime))
             .await
             .unwrap(),
     )
@@ -919,11 +894,7 @@ async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
             .flat_map(|step| step.diagnostic_codes.iter())
             .collect::<Vec<_>>()
     );
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     let restored = String::from_utf8(runtime.host().read(&config).await.unwrap()).unwrap();
     assert!(restored.contains("before"));
     assert!(restored.contains("user-after-interruption"));
@@ -937,14 +908,7 @@ async fn live_render_refuses_to_run_while_shell_recovery_is_pending() {
     let install = shell_install_request();
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .err()
-        .expect("Shell receipt write should fail");
+    install_with_failing_receipt(&runtime, install, &approval).await;
 
     let error = runtime
         .render_live_shell("shell/demo/demo")
@@ -955,28 +919,12 @@ async fn live_render_refuses_to_run_while_shell_recovery_is_pending() {
 
 #[tokio::test]
 async fn external_shell_snapshot_marker_failure_restores_receipts_tree_and_launcher() {
-    let metadata = b"[[files]]\nsource = 'demo.sh'\ntarget = 'demo'\n[files.permissions]\nschema_version = 1\n";
     let script = b"#!/bin/sh\necho external\n";
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
-        .file("shell/demo/shine.toml", metadata.to_vec())
-        .file("shell/demo/demo.sh", script.to_vec())
-        .build();
-    let runtime = external_shell_runtime(snapshot);
-    runtime.host().put_file(
-        runtime.context().presets_dir.join("shell/demo/shine.toml"),
-        metadata.to_vec(),
-    );
-    runtime.host().put_file(
-        runtime.context().presets_dir.join("shell/demo/demo.sh"),
-        script.to_vec(),
-    );
+    let runtime = external_demo_runtime(script);
     let request = shell_install_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     runtime.host().fail_write_after(&journal, 4);
     assert!(
         runtime
@@ -998,35 +946,23 @@ async fn external_shell_snapshot_marker_failure_restores_receipts_tree_and_launc
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().metadata(&journal).await.is_ok());
     assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .is_some()
     );
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_previous_snapshot".to_string())
-    }));
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_remove_created_launcher".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_snapshot");
+    assert_plan_diagnostic(&recovery, "shell_recovery_remove_created_launcher");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&destination).await.is_err());
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&journal).await.is_err());
     assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .is_none()
     );
@@ -1034,21 +970,8 @@ async fn external_shell_snapshot_marker_failure_restores_receipts_tree_and_launc
 
 #[tokio::test]
 async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_receipt() {
-    let metadata = b"[[files]]\nsource = 'demo.sh'\ntarget = 'demo'\n[files.permissions]\nschema_version = 1\n";
     let script = b"#!/bin/sh\necho external\n";
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
-        .file("shell/demo/shine.toml", metadata.to_vec())
-        .file("shell/demo/demo.sh", script.to_vec())
-        .build();
-    let runtime = external_shell_runtime(snapshot);
-    runtime.host().put_file(
-        runtime.context().presets_dir.join("shell/demo/shine.toml"),
-        metadata.to_vec(),
-    );
-    runtime.host().put_file(
-        runtime.context().presets_dir.join("shell/demo/demo.sh"),
-        script.to_vec(),
-    );
+    let runtime = external_demo_runtime(script);
     let install = shell_install_request();
     let approval =
         PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
@@ -1070,29 +993,17 @@ async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_rec
     }));
     let destination = runtime.context().shine_dir.join("installed/shell/demo");
     let rollback = shell_snapshot_rollback_path(&destination);
-    for (access, path) in [
-        (FilesystemAccessV1::Remove, &destination),
-        (FilesystemAccessV1::Write, &rollback),
-        (FilesystemAccessV1::Remove, &rollback),
-    ] {
-        assert!(
-            plan.permissions
-                .required
-                .contains(&PermissionV1::Filesystem {
-                    access,
-                    path: review_path(runtime.context(), path),
-                })
-        );
-    }
+    assert_file_permissions(
+        &runtime,
+        &plan,
+        &[
+            (FilesystemAccessV1::Remove, &destination),
+            (FilesystemAccessV1::Write, &rollback),
+            (FilesystemAccessV1::Remove, &rollback),
+        ],
+    );
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .uninstall_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt removal should fail");
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
     assert!(runtime.host().metadata(&destination).await.is_err());
     assert_eq!(
         runtime
@@ -1105,15 +1016,8 @@ async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_rec
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_removed_snapshot".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_removed_snapshot");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(
         runtime
             .host()
@@ -1124,9 +1028,8 @@ async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_rec
     );
     assert!(runtime.host().metadata(&rollback).await.is_err());
     assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .is_some()
     );
@@ -1134,41 +1037,12 @@ async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_rec
 
 #[tokio::test]
 async fn external_shell_snapshot_upgrade_marker_failure_restores_previous_tree_and_receipt() {
-    let metadata = b"[[files]]\nsource = 'demo.sh'\ntarget = 'demo'\n[files.permissions]\nschema_version = 1\n";
     let previous_script = b"#!/bin/sh\necho previous\n";
     let desired_script = b"#!/bin/sh\necho desired\n";
-    let previous_snapshot = PresetSnapshot::builder(PresetSourceKind::External)
-        .file("shell/demo/shine.toml", metadata.to_vec())
-        .file("shell/demo/demo.sh", previous_script.to_vec())
-        .build();
-    let original = external_shell_runtime(previous_snapshot);
-    original.host().put_file(
-        original.context().presets_dir.join("shell/demo/shine.toml"),
-        metadata.to_vec(),
-    );
-    original.host().put_file(
-        original.context().presets_dir.join("shell/demo/demo.sh"),
-        previous_script.to_vec(),
-    );
-    let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
-    let previous_receipt = ShellManifest::load(original.host(), &original.context().shine_dir)
-        .await
-        .unwrap()
-        .find("shell/demo/demo")
-        .unwrap()
-        .clone();
+    let original = external_demo_runtime(previous_script);
+    let previous_receipt = install_demo_with_receipt(&original).await;
 
-    let desired_snapshot = PresetSnapshot::builder(PresetSourceKind::External)
-        .file("shell/demo/shine.toml", metadata.to_vec())
-        .file("shell/demo/demo.sh", desired_script.to_vec())
-        .build();
+    let desired_snapshot = external_demo_snapshot(desired_script);
     let mut runtime = CoreRuntime::new(
         original.host().clone(),
         original.context().clone(),
@@ -1189,10 +1063,7 @@ async fn external_shell_snapshot_upgrade_marker_failure_restores_previous_tree_a
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     runtime.host().fail_write_after(&journal, 2);
     assert!(
         runtime
@@ -1221,11 +1092,7 @@ async fn external_shell_snapshot_upgrade_marker_failure_restores_previous_tree_a
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(
         runtime
             .host()
@@ -1235,9 +1102,8 @@ async fn external_shell_snapshot_upgrade_marker_failure_restores_previous_tree_a
         previous_script
     );
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    let restored_receipt = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+    let restored_receipt = shell_manifest(&runtime)
         .await
-        .unwrap()
         .find("shell/demo/demo")
         .unwrap()
         .clone();
@@ -1260,10 +1126,7 @@ async fn shell_receipt_failure_leaves_explicit_recovery_that_removes_unchanged_l
         .expect("Shell receipt write should fail");
     assert!(error.to_string().contains("failed to write shell manifest"));
     let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().read(&journal).await.is_ok());
 
@@ -1277,11 +1140,7 @@ async fn shell_receipt_failure_leaves_explicit_recovery_that_removes_unchanged_l
     }));
     let recovery_plan = runtime.plan_shell_operation_recovery().await.unwrap();
     assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Shell, true).await;
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    let report = runtime
-        .recover_shell_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    let report = approve_and_recover_shell(&runtime, &recovery_plan).await;
     assert_eq!(report.rolled_back_actions.len(), 3);
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().read(&journal).await.is_err());
@@ -1293,14 +1152,7 @@ async fn shell_recovery_preserves_a_launcher_changed_after_interruption() {
     let request = shell_install_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .install_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt write should fail");
+    install_with_failing_receipt(&runtime, request, &approval).await;
     let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
     runtime
         .host()
@@ -1327,10 +1179,7 @@ async fn shell_recovery_preserves_a_launcher_after_receipt_commit() {
     let request = shell_install_request();
     let plan = runtime.plan_shells(request).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     runtime.host().fail_remove_after(&journal, 0);
     let error = runtime
         .install_shells_approved(shell_install_request(), &approval)
@@ -1344,104 +1193,67 @@ async fn shell_recovery_preserves_a_launcher_after_receipt_commit() {
     );
 
     let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert!(manifest.find("shell/demo/demo").is_some());
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Shell, true).await;
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_receipt_already_committed".to_string())
-    }));
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    let report = runtime
-        .recover_shell_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_receipt_already_committed");
+    let report = approve_and_recover_shell(&runtime, &recovery).await;
     assert!(report.rolled_back_actions.is_empty());
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().read(&journal).await.is_err());
 }
 
-#[tokio::test]
-async fn shell_launcher_update_receipt_failure_recovers_previous_resource() {
-    let original = runtime(shell_launcher_snapshot());
-    let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install.clone(), &approval)
-        .await
-        .unwrap();
+async fn launcher_update_fixture() -> (CoreRuntime<InMemoryHost>, PathBuf) {
+    let original = installed_shell_runtime().await;
     let launcher = command_path_for_name(&original.context().bin_dir, "demo".as_ref());
-    let old_kind = original.host().metadata(&launcher).await.unwrap().kind;
-    let old_target = original.host().read_link(&launcher).await.ok();
-    let old_bytes = original.host().read(&launcher).await.ok();
     let runtime = CoreRuntime::new(
         original.host().clone(),
         original.context().clone(),
         shell_bun_launcher_snapshot(),
     );
+    (runtime, launcher)
+}
+
+async fn launcher_state(
+    runtime: &CoreRuntime<InMemoryHost>,
+    path: &std::path::Path,
+) -> (crate::runtime::FileKind, Option<PathBuf>, Option<Vec<u8>>) {
+    let host = runtime.host();
+    (
+        host.metadata(path).await.unwrap().kind,
+        host.read_link(path).await.ok(),
+        host.read(path).await.ok(),
+    )
+}
+
+#[tokio::test]
+async fn shell_launcher_update_receipt_failure_recovers_previous_resource() {
+    let (runtime, launcher) = launcher_update_fixture().await;
+    let install = shell_install_request();
+    let previous = launcher_state(&runtime, &launcher).await;
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .err()
-        .expect("replacement receipt write should fail");
+    install_with_failing_receipt(&runtime, install, &approval).await;
     let rollback = managed_file_rollback_path(&launcher);
     assert!(runtime.host().metadata(&rollback).await.is_ok());
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_previous_launcher".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
-    assert_eq!(
-        runtime.host().metadata(&launcher).await.unwrap().kind,
-        old_kind
-    );
-    assert_eq!(runtime.host().read_link(&launcher).await.ok(), old_target);
-    assert_eq!(runtime.host().read(&launcher).await.ok(), old_bytes);
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_launcher");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(launcher_state(&runtime, &launcher).await, previous);
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert_eq!(manifest.find("shell/demo/demo").unwrap().runtime, "native");
 }
 
 #[tokio::test]
 async fn shell_launcher_update_write_failure_restores_moved_previous_resource() {
-    let original = runtime(shell_launcher_snapshot());
+    let (runtime, launcher) = launcher_update_fixture().await;
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install.clone(), &approval)
-        .await
-        .unwrap();
-    let launcher = command_path_for_name(&original.context().bin_dir, "demo".as_ref());
-    let old_kind = original.host().metadata(&launcher).await.unwrap().kind;
-    let old_target = original.host().read_link(&launcher).await.ok();
-    let old_bytes = original.host().read(&launcher).await.ok();
-    let runtime = CoreRuntime::new(
-        original.host().clone(),
-        original.context().clone(),
-        shell_bun_launcher_snapshot(),
-    );
+    let previous = launcher_state(&runtime, &launcher).await;
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     runtime.host().fail_write_after(&launcher, 0);
@@ -1456,39 +1268,16 @@ async fn shell_launcher_update_write_failure_restores_moved_previous_resource() 
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
-    assert_eq!(
-        runtime.host().metadata(&launcher).await.unwrap().kind,
-        old_kind
-    );
-    assert_eq!(runtime.host().read_link(&launcher).await.ok(), old_target);
-    assert_eq!(runtime.host().read(&launcher).await.ok(), old_bytes);
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(launcher_state(&runtime, &launcher).await, previous);
     assert!(runtime.host().metadata(&rollback).await.is_err());
 }
 
 #[tokio::test]
 async fn shell_launcher_update_rename_failure_recovers_not_started_state() {
-    let original = runtime(shell_launcher_snapshot());
+    let (runtime, launcher) = launcher_update_fixture().await;
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install.clone(), &approval)
-        .await
-        .unwrap();
-    let launcher = command_path_for_name(&original.context().bin_dir, "demo".as_ref());
-    let old_target = original.host().read_link(&launcher).await.ok();
-    let old_bytes = original.host().read(&launcher).await.ok();
-    let runtime = CoreRuntime::new(
-        original.host().clone(),
-        original.context().clone(),
-        shell_bun_launcher_snapshot(),
-    );
+    let previous = launcher_state(&runtime, &launcher).await;
     let rollback = managed_file_rollback_path(&launcher);
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
@@ -1503,36 +1292,15 @@ async fn shell_launcher_update_rename_failure_recovers_not_started_state() {
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_launcher_update_not_started".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
-    assert_eq!(runtime.host().read_link(&launcher).await.ok(), old_target);
-    assert_eq!(runtime.host().read(&launcher).await.ok(), old_bytes);
+    assert_plan_diagnostic(&recovery, "shell_recovery_launcher_update_not_started");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(launcher_state(&runtime, &launcher).await, previous);
 }
 
 #[tokio::test]
 async fn shell_launcher_update_commit_failure_cleans_only_exact_rollback() {
-    let original = runtime(shell_launcher_snapshot());
+    let (runtime, launcher) = launcher_update_fixture().await;
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install.clone(), &approval)
-        .await
-        .unwrap();
-    let runtime = CoreRuntime::new(
-        original.host().clone(),
-        original.context().clone(),
-        shell_bun_launcher_snapshot(),
-    );
-    let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
     let rollback = managed_file_rollback_path(&launcher);
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
@@ -1545,50 +1313,21 @@ async fn shell_launcher_update_commit_failure_cleans_only_exact_rollback() {
     let replacement = runtime.host().read(&launcher).await.unwrap();
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_cleanup_launcher_rollback".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_cleanup_launcher_rollback");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(runtime.host().read(&launcher).await.unwrap(), replacement);
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert_eq!(manifest.find("shell/demo/demo").unwrap().runtime, "bun");
 }
 
 #[tokio::test]
 async fn shell_launcher_update_recovery_blocks_modified_replacement() {
-    let original = runtime(shell_launcher_snapshot());
+    let (runtime, launcher) = launcher_update_fixture().await;
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install.clone(), &approval)
-        .await
-        .unwrap();
-    let runtime = CoreRuntime::new(
-        original.host().clone(),
-        original.context().clone(),
-        shell_bun_launcher_snapshot(),
-    );
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .err()
-        .expect("replacement receipt write should fail");
-    let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
+    install_with_failing_receipt(&runtime, install, &approval).await;
     let rollback = managed_file_rollback_path(&launcher);
     runtime
         .host()
@@ -1596,10 +1335,7 @@ async fn shell_launcher_update_recovery_blocks_modified_replacement() {
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(!recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_launcher_update_changed".to_string())
-    }));
+    assert_plan_diagnostic(&recovery, "shell_recovery_launcher_update_changed");
     assert_eq!(
         runtime.host().read(&launcher).await.unwrap(),
         b"#!/bin/sh\necho user change\n"
@@ -1615,33 +1351,17 @@ async fn shell_launcher_removal_receipt_failure_restores_moved_launcher() {
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
     let rollback = managed_file_rollback_path(&launcher);
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .uninstall_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt removal should fail");
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&rollback).await.is_ok());
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_removed_launcher".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_removed_launcher");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert!(manifest.find("shell/demo/demo").is_some());
 }
 
@@ -1655,40 +1375,22 @@ async fn legacy_shell_launcher_manifest_failure_restores_without_creating_a_rece
     let request = shell_uninstall_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
     assert!(plan.is_ready());
-    assert!(plan.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_legacy_launcher_remove_transaction".to_string())
-    }));
+    assert_plan_diagnostic(&plan, "shell_legacy_launcher_remove_transaction");
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let rollback = managed_file_rollback_path(&launcher);
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .uninstall_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell manifest write should fail");
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&rollback).await.is_ok());
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_removed_legacy_launcher".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_removed_legacy_launcher");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().metadata(&rollback).await.is_err());
     assert!(
-        ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        shell_manifest(&runtime)
             .await
-            .unwrap()
             .find("shell/demo/demo")
             .is_none()
     );
@@ -1702,37 +1404,23 @@ async fn shell_launcher_removal_marker_failure_reconstructs_receipt_before_resto
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
     let rollback = managed_file_rollback_path(&launcher);
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE);
+    let journal = shell_journal_path(&runtime);
     runtime.host().fail_write_after(&journal, 3);
     runtime
         .uninstall_shells_approved(request, &approval)
         .await
         .err()
         .expect("Shell receipt commit marker should fail");
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert!(manifest.find("shell/demo/demo").is_none());
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&rollback).await.is_ok());
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_restore_removed_launcher_receipt".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_removed_launcher_receipt");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    let manifest = shell_manifest(&runtime).await;
     assert!(manifest.find("shell/demo/demo").is_some());
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().metadata(&rollback).await.is_err());
@@ -1752,29 +1440,18 @@ async fn shell_launcher_removal_commit_failure_cleans_only_exact_rollback() {
         .await
         .err()
         .expect("Shell launcher rollback cleanup should fail");
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert!(manifest.find("shell/demo/demo").is_none());
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&rollback).await.is_ok());
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_cleanup_removed_launcher".to_string())
-    }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    assert_plan_diagnostic(&recovery, "shell_recovery_cleanup_removed_launcher");
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    let manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = shell_manifest(&runtime).await;
     assert!(manifest.find("shell/demo/demo").is_none());
 }
 
@@ -1786,24 +1463,14 @@ async fn shell_launcher_removal_recovery_blocks_modified_rollback_material() {
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let launcher = command_path_for_name(&runtime.context().bin_dir, "demo".as_ref());
     let rollback = managed_file_rollback_path(&launcher);
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
-    runtime
-        .uninstall_shells_approved(request, &approval)
-        .await
-        .err()
-        .expect("Shell receipt removal should fail");
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
     runtime
         .host()
         .put_file(&rollback, b"user-changed rollback".to_vec());
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(!recovery.is_ready());
-    assert!(recovery.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .contains(&"shell_recovery_launcher_removal_changed".to_string())
-    }));
+    assert_plan_diagnostic(&recovery, "shell_recovery_launcher_removal_changed");
     assert_eq!(
         runtime.host().read(&rollback).await.unwrap(),
         b"user-changed rollback"
@@ -1829,11 +1496,7 @@ async fn shell_recovery_removes_a_partial_windows_shim_pair() {
     assert!(runtime.host().metadata(&cmd).await.is_err());
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&cmd).await.is_err());
 }
@@ -1841,15 +1504,8 @@ async fn shell_recovery_removes_a_partial_windows_shim_pair() {
 #[cfg(not(unix))]
 #[tokio::test]
 async fn shell_recovery_restores_a_partial_windows_launcher_update() {
-    let original = runtime(shell_launcher_snapshot());
+    let original = installed_shell_runtime().await;
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&original.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    original
-        .install_shells_approved(install.clone(), &approval)
-        .await
-        .unwrap();
     let launcher = command_path_for_name(&original.context().bin_dir, "demo".as_ref());
     let cmd = launcher.with_extension("cmd");
     let old_ps1 = original.host().read(&launcher).await.unwrap();
@@ -1869,11 +1525,7 @@ async fn shell_recovery_restores_a_partial_windows_launcher_update() {
         .expect("second replacement shim write should fail");
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(runtime.host().read(&launcher).await.unwrap(), old_ps1);
     assert_eq!(runtime.host().read(&cmd).await.unwrap(), old_cmd);
 }
@@ -1899,11 +1551,7 @@ async fn shell_recovery_restores_a_partial_windows_launcher_removal() {
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert_eq!(
         runtime.host().read(&launcher).await.unwrap(),
         launcher_bytes
@@ -1969,11 +1617,7 @@ async fn partial_shell_removal_recovery_retains_sibling_receipt_cache_and_profil
     assert!(!interrupted_profile.contains("one()"));
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
-    runtime
-        .recover_shell_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&one).await.is_ok());
     assert_eq!(runtime.host().read(&manifest_path).await.unwrap(), before);
     assert_eq!(runtime.host().read(&profile).await.unwrap(), profile_before);

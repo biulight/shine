@@ -48,15 +48,15 @@ const config = {
           path: '../docs/manual',
           routeBasePath: '/',
           sidebarPath: require.resolve('./sidebars.js'),
-          lastVersion: '2.12',
+          lastVersion: '2.13',
           versions: {
             current: {
               label: 'Next',
               path: 'next',
               banner: 'unreleased',
             },
-            '2.12': {
-              label: '2.12',
+            '2.13': {
+              label: '2.13',
               path: '',
               banner: 'none',
             },

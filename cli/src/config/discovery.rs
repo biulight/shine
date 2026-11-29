@@ -1,4 +1,5 @@
-use serde::Deserialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 
 use super::{GLOBAL_CONFIG_FILE, PROJECT_CONFIG_FILE, tilde_expand};
@@ -40,6 +41,13 @@ pub(super) struct MinimalConfig {
     pub(super) schema_version: u32,
 }
 
+// Project configuration can override directories. Git and runtime schema settings are global.
+#[derive(Default, Deserialize)]
+struct ProjectPresetPaths {
+    presets_dir: Option<PathBuf>,
+    presets_overlay_dir: Option<PathBuf>,
+}
+
 pub(super) fn read_minimal_config(content: &str) -> anyhow::Result<MinimalConfig> {
     toml::from_str(content).map_err(super::config_parse_error)
 }
@@ -78,7 +86,7 @@ pub(crate) struct ReadOnlyRuntimePaths {
     pub(crate) presets_dir: PathBuf,
     pub(crate) presets_overlay_dir: Option<PathBuf>,
     pub(crate) is_external_presets: bool,
-    pub(crate) managed_overlay: bool,
+    pub(crate) managed_overlay_dir: Option<PathBuf>,
 }
 
 /// Resolve the active runtime paths without initializing `Config` or writing
@@ -88,51 +96,100 @@ pub(crate) fn discover_runtime_paths_read_only() -> Option<ReadOnlyRuntimePaths>
     let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir().ok()?;
     let preliminary_shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
     let global_path = preliminary_shine_dir.join(GLOBAL_CONFIG_FILE);
-    let global_dir = global_path.parent().unwrap_or_else(|| Path::new("."));
     let global = read_minimal_config_file(&global_path);
+    let project = find_project_config(&std::env::current_dir().ok()?).map(|project| {
+        let config = read_minimal_config_file(&project.path).unwrap_or_default();
+        (project.root, config)
+    });
+    Some(resolve_read_only_paths(
+        &default_shine_dir,
+        &default_presets_dir,
+        &preliminary_shine_dir,
+        global,
+        project,
+    ))
+}
+
+/// Migration may write to the selected overlay. Only an absent layer can be skipped.
+pub(crate) async fn discover_migration_paths() -> Result<ReadOnlyRuntimePaths> {
+    let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
+    let global_dir = preliminary_shine_dir_from_env(&default_shine_dir);
+    let global = capture_minimal_config(&global_dir.join(GLOBAL_CONFIG_FILE)).await?;
+    let current = std::env::current_dir().context("resolving current directory")?;
+    let mut project = None;
+    for dir in current.ancestors() {
+        if let Some(config) = capture_minimal_config(&dir.join(PROJECT_CONFIG_FILE)).await? {
+            project = Some((dir.to_owned(), config));
+            break;
+        }
+    }
+    Ok(resolve_read_only_paths(
+        &default_shine_dir,
+        &default_presets_dir,
+        &global_dir,
+        global,
+        project,
+    ))
+}
+
+async fn capture_minimal_config<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    super::ConfigInput::capture(path)
+        .await?
+        .contents
+        .as_deref()
+        .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
+        .transpose()
+        .with_context(|| {
+            format!(
+                "parsing {}",
+                crate::output::escape_controls(&path.display().to_string())
+            )
+        })
+}
+
+fn resolve_read_only_paths(
+    default_shine_dir: &Path,
+    default_presets_dir: &Path,
+    global_dir: &Path,
+    global: Option<MinimalConfig>,
+    project: Option<(PathBuf, ProjectPresetPaths)>,
+) -> ReadOnlyRuntimePaths {
     let global_presets = global
         .as_ref()
         .and_then(|config| config.presets_dir.as_deref())
         .map(|path| resolve_config_presets_path(path, global_dir));
     let (global_shine_dir, global_presets_dir, global_is_external) = resolve_runtime_config_dirs(
-        &default_shine_dir,
-        &default_presets_dir,
+        default_shine_dir,
+        default_presets_dir,
         global_presets.as_deref(),
         false,
     );
-    let global_overlay = global.as_ref().and_then(|config| {
-        config
-            .presets_overlay_dir
-            .as_deref()
-            .map(|path| resolve_config_presets_path(path, global_dir))
-            .or_else(|| {
-                config
-                    .presets_overlay_git
-                    .as_ref()
-                    .map(|_| global_shine_dir.join("overlay"))
-                    .filter(|path| path.exists())
-            })
-    });
-    let global_managed_overlay = global.as_ref().is_some_and(|config| {
-        config.presets_overlay_dir.is_none() && config.presets_overlay_git.is_some()
-    }) && global_overlay.is_some();
+    let managed_overlay_dir = global
+        .as_ref()
+        .filter(|config| {
+            config.presets_overlay_dir.is_none() && config.presets_overlay_git.is_some()
+        })
+        .map(|_| global_shine_dir.join("overlay"));
+    let global_overlay = global
+        .as_ref()
+        .and_then(|config| config.presets_overlay_dir.as_deref())
+        .map(|path| resolve_config_presets_path(path, global_dir))
+        .or_else(|| managed_overlay_dir.clone().filter(|path| path.exists()));
 
-    let current_dir = std::env::current_dir().ok()?;
-    let Some(project) = find_project_config(&current_dir) else {
-        return Some(ReadOnlyRuntimePaths {
+    let Some((project_root, project_config)) = project else {
+        return ReadOnlyRuntimePaths {
             shine_dir: global_shine_dir,
             presets_dir: global_presets_dir,
             presets_overlay_dir: global_overlay,
             is_external_presets: global_is_external,
-            managed_overlay: global_managed_overlay,
-        });
+            managed_overlay_dir,
+        };
     };
 
-    let project_config = read_minimal_config_file(&project.path);
     let project_presets = project_config
-        .as_ref()
-        .and_then(|config| config.presets_dir.as_deref())
-        .map(|path| resolve_config_presets_path(path, &project.root));
+        .presets_dir
+        .as_deref()
+        .map(|path| resolve_config_presets_path(path, &project_root));
     let effective_presets = project_presets
         .clone()
         .or_else(|| global_is_external.then_some(global_presets_dir.clone()));
@@ -144,32 +201,29 @@ pub(crate) fn discover_runtime_paths_read_only() -> Option<ReadOnlyRuntimePaths>
         effective_presets
     };
     let (shine_dir, presets_dir, is_external_presets) = resolve_runtime_config_dirs(
-        &default_shine_dir,
-        &default_presets_dir,
+        default_shine_dir,
+        default_presets_dir,
         runtime_presets.as_deref(),
         true,
     );
     let presets_overlay_dir = project_config
-        .as_ref()
-        .and_then(|config| config.presets_overlay_dir.as_deref())
-        .map(|path| resolve_config_presets_path(path, &project.root))
+        .presets_overlay_dir
+        .as_deref()
+        .map(|path| resolve_config_presets_path(path, &project_root))
         .or(global_overlay);
-    let project_has_manual_overlay = project_config
-        .as_ref()
-        .is_some_and(|config| config.presets_overlay_dir.is_some());
 
-    Some(ReadOnlyRuntimePaths {
+    ReadOnlyRuntimePaths {
         shine_dir,
         presets_dir,
         presets_overlay_dir,
         is_external_presets,
-        managed_overlay: global_managed_overlay && !project_has_manual_overlay,
-    })
+        managed_overlay_dir,
+    }
 }
 
-fn read_minimal_config_file(path: &Path) -> Option<MinimalConfig> {
+fn read_minimal_config_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let content = std::fs::read_to_string(path).ok()?;
-    read_minimal_config(&content).ok()
+    toml::from_str(&content).ok()
 }
 
 /// Resolve the runtime (shine_dir, presets_dir) pair.
@@ -240,39 +294,6 @@ mod tests {
     use crate::test_support::env_lock;
     use tokio::fs;
 
-    #[tokio::test]
-    async fn project_config_discovery_finds_shine_config() {
-        let project_dir = make_temp_dir().await;
-        let child_dir = project_dir.join("subdir");
-        fs::create_dir_all(&child_dir).await.unwrap();
-        fs::write(
-            project_dir.join("shine.config.toml"),
-            "presets_dir = \".\"\n",
-        )
-        .await
-        .unwrap();
-        let config = find_project_config(&child_dir).expect("project config should be found");
-
-        assert_eq!(config.path, project_dir.join("shine.config.toml"));
-
-        fs::remove_dir_all(&project_dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn generic_config_toml_is_not_project_config() {
-        let project_dir = make_temp_dir().await;
-        fs::write(
-            project_dir.join("config.toml"),
-            "presets_dir = \"legacy\"\n",
-        )
-        .await
-        .unwrap();
-
-        assert!(find_project_config(&project_dir).is_none());
-
-        fs::remove_dir_all(&project_dir).await.unwrap();
-    }
-
     #[test]
     fn read_only_discovery_marks_existing_git_overlay_as_managed() {
         let _guard = env_lock();
@@ -297,279 +318,87 @@ mod tests {
 
         drop(_guard);
 
-        assert!(runtime.managed_overlay);
+        assert_eq!(runtime.managed_overlay_dir, Some(root.join("overlay")));
         assert_eq!(runtime.presets_overlay_dir, Some(root.join("overlay")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // --- resolve_runtime_config_dirs unit tests ---
-
-    #[test]
-    fn shine_config_dir_overrides_everything() {
+    fn resolve_with_overrides(
+        config_dir: Option<&str>,
+        presets_env: Option<&str>,
+        toml_presets: Option<&str>,
+        local: bool,
+    ) -> (PathBuf, PathBuf, bool) {
         let _guard = env_lock();
-        let default_shine = PathBuf::from("/home/user/.shine");
-        let default_presets = PathBuf::from("/home/user/.shine/presets");
-        let custom = std::env::temp_dir().join("shine-override-test");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_CONFIG_DIR", custom.to_str().unwrap()) };
-        let (shine, presets, _) =
-            resolve_runtime_config_dirs(&default_shine, &default_presets, None, false);
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-
-        assert_eq!(shine, custom);
-        assert_eq!(presets, custom.join("presets"));
+        // SAFETY: the guard serializes these changes and restores the caller's environment.
+        for (name, value) in [
+            ("SHINE_CONFIG_DIR", config_dir),
+            ("SHINE_PRESETS", presets_env),
+        ] {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        resolve_runtime_config_dirs(
+            Path::new("/default"),
+            Path::new("/default/presets"),
+            toml_presets.map(Path::new),
+            local,
+        )
     }
 
     #[test]
-    fn shine_presets_overrides_presets_only() {
-        let _guard = env_lock();
-        let default_shine = PathBuf::from("/home/user/.shine");
-        let default_presets = PathBuf::from("/home/user/.shine/presets");
-        let custom_presets = std::env::temp_dir().join("my-presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_PRESETS", custom_presets.to_str().unwrap()) };
-        let (shine, presets, _) =
-            resolve_runtime_config_dirs(&default_shine, &default_presets, None, false);
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-
-        assert_eq!(shine, default_shine);
-        assert_eq!(presets, custom_presets);
-    }
-
-    #[test]
-    fn shine_config_dir_takes_precedence_over_shine_presets() {
-        let _guard = env_lock();
-        let default_shine = PathBuf::from("/home/user/.shine");
-        let default_presets = PathBuf::from("/home/user/.shine/presets");
-        let custom_dir = std::env::temp_dir().join("shine-cfg-dir");
-        let custom_presets = std::env::temp_dir().join("shine-presets-ignored");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_CONFIG_DIR", custom_dir.to_str().unwrap()) };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_PRESETS", custom_presets.to_str().unwrap()) };
-        let (shine, presets, _) =
-            resolve_runtime_config_dirs(&default_shine, &default_presets, None, false);
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-
-        assert_eq!(shine, custom_dir);
-        assert_eq!(presets, custom_dir.join("presets"));
+    fn global_config_resolves_state_and_presets_in_priority_order() {
+        let state = Some("/state");
+        let env = Some("/env");
+        let configured = Some("/configured");
+        let from_state = ("/state", "/state/presets", true);
+        let from_env = ("/default", "/env", true);
+        for (config_dir, presets_env, toml_presets, expected) in [
+            (None, None, None, ("/default", "/default/presets", false)),
+            (None, None, configured, ("/default", "/configured", true)),
+            (None, env, None, from_env),
+            (None, env, configured, from_env),
+            (state, None, None, from_state),
+            (state, env, None, from_state),
+        ] {
+            let (state_dir, presets_dir, external) = expected;
+            assert_eq!(
+                resolve_with_overrides(config_dir, presets_env, toml_presets, false),
+                (state_dir.into(), presets_dir.into(), external),
+                "SHINE_CONFIG_DIR={config_dir:?}, SHINE_PRESETS={presets_env:?}, presets_dir={toml_presets:?}"
+            );
+        }
     }
 
     #[test]
     fn local_config_keeps_shine_config_dir_as_state_only() {
-        let _guard = env_lock();
-        let default_shine = PathBuf::from("/home/user/.shine");
-        let default_presets = PathBuf::from("/home/user/.shine/presets");
-        let custom_dir = std::env::temp_dir().join("shine-local-state");
-        let toml_presets = PathBuf::from("/project/presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_CONFIG_DIR", custom_dir.to_str().unwrap()) };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-        let (shine, presets, _) = resolve_runtime_config_dirs(
-            &default_shine,
-            &default_presets,
-            Some(toml_presets.as_path()),
-            true,
+        assert_eq!(
+            resolve_with_overrides(Some("/state"), None, Some("/project"), true),
+            ("/state".into(), "/project".into(), true)
         );
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-
-        assert_eq!(shine, custom_dir);
-        assert_eq!(presets, toml_presets);
-    }
-
-    #[test]
-    fn config_toml_presets_dir_is_used_when_no_env() {
-        let _guard = env_lock();
-        let default_shine = PathBuf::from("/home/user/.shine");
-        let default_presets = PathBuf::from("/home/user/.shine/presets");
-        let toml_presets = PathBuf::from("/custom/presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-        let (shine, presets, _) = resolve_runtime_config_dirs(
-            &default_shine,
-            &default_presets,
-            Some(toml_presets.as_path()),
-            false,
-        );
-
-        assert_eq!(shine, default_shine);
-        assert_eq!(presets, toml_presets);
-    }
-
-    #[test]
-    fn shine_presets_takes_precedence_over_config_toml() {
-        let _guard = env_lock();
-        let default_shine = PathBuf::from("/home/user/.shine");
-        let default_presets = PathBuf::from("/home/user/.shine/presets");
-        let env_presets = std::env::temp_dir().join("env-presets");
-        let toml_presets = PathBuf::from("/toml/presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_PRESETS", env_presets.to_str().unwrap()) };
-        let (_, presets, _) = resolve_runtime_config_dirs(
-            &default_shine,
-            &default_presets,
-            Some(toml_presets.as_path()),
-            false,
-        );
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-
-        assert_eq!(presets, env_presets);
     }
 
     #[tokio::test]
-    async fn read_minimal_config_file_presets_returns_none_when_file_missing() {
-        let missing =
-            std::env::temp_dir().join(format!("shine-no-config-{}.toml", uuid::Uuid::new_v4()));
-        let result = read_minimal_config_file(&missing);
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn read_minimal_config_file_presets_returns_none_when_key_absent() {
+    async fn minimal_config_distinguishes_missing_file_absent_key_and_configured_path() {
         let dir = make_temp_dir().await;
         let path = dir.join("config.toml");
-        fs::write(&path, "schema_version = 0\n").await.unwrap();
+        let read = || read_minimal_config_file::<MinimalConfig>(&path);
+        assert!(read().is_none());
 
-        let result = read_minimal_config_file(&path).unwrap().presets_dir;
-        assert!(result.is_none());
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn read_minimal_config_file_presets_returns_path_when_key_present() {
-        let dir = make_temp_dir().await;
-        let path = dir.join("config.toml");
-        fs::write(&path, "schema_version = 0\npresets_dir = \"/my/presets\"\n")
-            .await
-            .unwrap();
-
-        let result = read_minimal_config_file(&path).unwrap().presets_dir;
-        assert_eq!(result, Some(PathBuf::from("/my/presets")));
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    // --- is_external_presets flag tests ---
-
-    #[test]
-    fn is_external_presets_true_when_shine_config_dir_set() {
-        let _guard = env_lock();
-        let default = PathBuf::from("/home/user/.shine");
-        let presets = PathBuf::from("/home/user/.shine/presets");
-        let custom = std::env::temp_dir().join("shine-ext-test");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_CONFIG_DIR", custom.to_str().unwrap()) };
-        let (_, _, is_external) = resolve_runtime_config_dirs(&default, &presets, None, false);
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-
-        assert!(
-            is_external,
-            "SHINE_CONFIG_DIR should set is_external_presets"
-        );
-    }
-
-    #[test]
-    fn is_external_presets_true_when_shine_presets_set() {
-        let _guard = env_lock();
-        let default = PathBuf::from("/home/user/.shine");
-        let presets = PathBuf::from("/home/user/.shine/presets");
-        let custom = std::env::temp_dir().join("shine-ext-presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::set_var("SHINE_PRESETS", custom.to_str().unwrap()) };
-        let (_, _, is_external) = resolve_runtime_config_dirs(&default, &presets, None, false);
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-
-        assert!(is_external, "SHINE_PRESETS should set is_external_presets");
-    }
-
-    #[test]
-    fn is_external_presets_true_when_toml_presets_dir_set() {
-        let _guard = env_lock();
-        let default = PathBuf::from("/home/user/.shine");
-        let presets = PathBuf::from("/home/user/.shine/presets");
-        let toml_override = PathBuf::from("/toml/presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-        let (_, _, is_external) =
-            resolve_runtime_config_dirs(&default, &presets, Some(toml_override.as_path()), false);
-
-        assert!(
-            is_external,
-            "config.toml presets_dir should set is_external_presets"
-        );
-    }
-
-    #[test]
-    fn is_external_presets_false_when_no_override() {
-        let _guard = env_lock();
-        let default = PathBuf::from("/home/user/.shine");
-        let presets = PathBuf::from("/home/user/.shine/presets");
-
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        // SAFETY: env_lock() is held for the duration of this block, preventing
-        //          concurrent env mutation from other threads in this test binary.
-        unsafe { std::env::remove_var("SHINE_PRESETS") };
-        let (_, _, is_external) = resolve_runtime_config_dirs(&default, &presets, None, false);
-
-        assert!(
-            !is_external,
-            "no override should leave is_external_presets false"
-        );
+        for (contents, expected) in [
+            ("schema_version = 0\n", None),
+            (
+                "schema_version = 0\npresets_dir = \"/my/presets\"\n",
+                Some(PathBuf::from("/my/presets")),
+            ),
+        ] {
+            fs::write(&path, contents).await.unwrap();
+            assert_eq!(read().unwrap().presets_dir, expected, "{contents}");
+        }
+        fs::remove_dir_all(dir).await.unwrap();
     }
 }

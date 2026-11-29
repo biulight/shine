@@ -10,7 +10,7 @@ use super::execution::{
     bootstrap_outcome_lines, item_install_start_line, print_item_outcome, print_run_header,
     print_sys_summary, status_text, sys_item_label_width,
 };
-use super::managed::managed_updates;
+use super::managed::managed_inspection_for_os;
 use super::render::{
     driver_name, item_mode_name, print_available_item, print_dry_run, print_shell_mismatch,
     shell_scope,
@@ -22,27 +22,36 @@ use super::{
 };
 
 pub async fn handle_list(config: &Config, all: bool) -> Result<()> {
-    crate::config::print_presets_note(config);
-    print_list(config, all).await
-}
-
-pub(crate) async fn print_list(config: &Config, all: bool) -> Result<()> {
+    let overlay = crate::config::print_presets_note_and_get_overlay(config);
     let current_os = if all {
         detect_os_id().await.ok()
     } else {
         Some(detect_os_id().await?)
     };
-    let runtime = crate::core_runtime::from_config(config).await?;
-    let mut presets = runtime.available_sys_manifests()?;
+    let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
+    print_list(
+        config,
+        all,
+        current_os.as_deref(),
+        service.runtime().available_sys_manifests()?,
+    )
+}
+
+pub(crate) fn print_list(
+    config: &Config,
+    all: bool,
+    current_os: Option<&str>,
+    mut presets: Vec<(String, shine_core::runtime::SysManifest)>,
+) -> Result<()> {
     if !all {
-        presets.retain(|(os_id, _)| Some(os_id.as_str()) == current_os.as_deref());
+        presets.retain(|(os_id, _)| Some(os_id.as_str()) == current_os);
     }
     if presets.is_empty() {
         if all {
             println!("{}", colors::dim("No system presets found."));
             return Ok(());
         }
-        let current_os = current_os.as_deref().unwrap_or("unknown");
+        let current_os = current_os.unwrap_or("unknown");
         bail!("No system preset found for `{current_os}`");
     }
 
@@ -52,7 +61,7 @@ pub(crate) async fn print_list(config: &Config, all: bool) -> Result<()> {
         if index > 0 {
             println!();
         }
-        let is_current = Some(os_id.as_str()) == current_os.as_deref();
+        let is_current = Some(os_id.as_str()) == current_os;
         if all {
             let scope = if is_current {
                 " (current)"
@@ -118,9 +127,10 @@ pub(crate) async fn print_list(config: &Config, all: bool) -> Result<()> {
 }
 
 pub async fn handle_info(config: &Config, item_id: &str) -> Result<()> {
-    crate::config::print_presets_note(config);
+    let overlay = crate::config::print_presets_note_and_get_overlay(config);
     let os_id = detect_os_id().await?;
-    let runtime = crate::core_runtime::from_config(config).await?;
+    let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
+    let runtime = service.runtime();
     let presets = runtime.available_sys_manifests()?;
     let manifest = presets
         .iter()
@@ -235,8 +245,9 @@ pub async fn handle_info(config: &Config, item_id: &str) -> Result<()> {
     );
     if item.mode == SysItemMode::Managed
         && entry.is_some()
-        && let Some(update) = managed_updates(config)
+        && let Some(update) = managed_inspection_for_os(&service, &os_id)
             .await?
+            .updates
             .into_iter()
             .find(|update| update.item_id == item.id)
     {

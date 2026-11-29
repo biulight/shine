@@ -627,20 +627,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn clone_whitespace_neighbors(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let source = root.join("source");
+        let selected = root.join("selected ");
+        let neighbor = root.join("selected");
+        init_repo(&source);
+        for dir in [&selected, &neighbor] {
+            git(
+                root,
+                &["clone", source.to_str().unwrap(), dir.to_str().unwrap()],
+            );
+        }
+        (source, selected, neighbor)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn pull_updates_whitespace_path_without_touching_neighbor() {
         for verbose in [false, true] {
             let root = temp_dir("pull-whitespace");
-            let source = root.join("source");
-            let selected = root.join("selected ");
-            let neighbor = root.join("selected");
-            init_repo(&source);
-            for dir in [&selected, &neighbor] {
-                git(
-                    &root,
-                    &["clone", source.to_str().unwrap(), dir.to_str().unwrap()],
-                );
-            }
+            let (source, selected, neighbor) = clone_whitespace_neighbors(&root);
             let neighbor_head = head_short(&neighbor).await.unwrap();
             std::fs::write(source.join("preset.txt"), "two\n").unwrap();
             git(&source, &["commit", "-am", "update"]);
@@ -667,16 +673,7 @@ mod tests {
     #[tokio::test]
     async fn pull_checks_selected_whitespace_path_before_fetch() {
         let root = temp_dir("dirty-whitespace");
-        let source = root.join("source");
-        let selected = root.join("selected ");
-        let neighbor = root.join("selected");
-        init_repo(&source);
-        for dir in [&selected, &neighbor] {
-            git(
-                &root,
-                &["clone", source.to_str().unwrap(), dir.to_str().unwrap()],
-            );
-        }
+        let (_, selected, neighbor) = clone_whitespace_neighbors(&root);
         std::fs::write(selected.join("preset.txt"), "user changes\n").unwrap();
         let state = root.join("state");
         std::fs::create_dir_all(state.join("presets")).unwrap();
@@ -757,110 +754,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_pull_encodes_checkout_paths_without_fetching_or_changing_identity() {
-        let root = temp_dir(if cfg!(unix) {
-            "review\nFORGED\r\t\u{1b}中文"
+    async fn rejected_pull_preserves_checkout_and_reports_its_path() {
+        let special = if cfg!(unix) {
+            (
+                "review\nFORGED\r\t\u{1b}中文",
+                r"review\nFORGED\r\t\u{1b}中文",
+            )
         } else {
-            "review中文"
-        });
-        let presets = root.join("presets");
-        init_repo(&presets);
-        let config = Config::new_for_test(&root);
-        for reason in ["uncommitted changes", "has no upstream", "detached HEAD"] {
-            if reason == "uncommitted changes" {
-                std::fs::write(presets.join("local.txt"), "keep\n").unwrap();
-            } else if reason == "has no upstream" {
-                std::fs::remove_file(presets.join("local.txt")).unwrap();
-            } else {
-                git(&presets, &["checkout", "--detach"]);
-            }
-            let head = std::fs::read(presets.join(".git/HEAD")).unwrap();
-            let error = handle_pull(&config, false).await.unwrap_err().to_string();
-            assert!(error.contains(reason), "{error}");
-            assert!(!error.contains(['\r', '\t', '\u{1b}']), "{error:?}");
-            assert!(!error.contains("\nFORGED"), "{error:?}");
-            if cfg!(unix) {
-                assert!(error.contains(r"review\nFORGED\r\t\u{1b}中文"));
-            }
-            assert_eq!(std::fs::read(presets.join(".git/HEAD")).unwrap(), head);
-            assert_eq!(read_text(presets.join("preset.txt")), "one\n");
-            assert!(!presets.join(".git/FETCH_HEAD").exists());
+            ("review中文", "review中文")
+        };
+        for (label, displayed) in [("plain-checkout", "plain-checkout"), special] {
+            let root = temp_dir(label);
+            let presets = root.join("presets");
+            init_repo(&presets);
+            let config = Config::new_for_test(&root);
+
+            let assert_rejected = async |reason: &str| {
+                let head = std::fs::read(presets.join(".git/HEAD")).unwrap();
+                let error = handle_pull(&config, false).await.unwrap_err().to_string();
+                assert!(
+                    error.contains(reason) && error.contains(displayed),
+                    "{error:?}"
+                );
+                assert!(!error.contains(['\r', '\t', '\u{1b}']), "{error:?}");
+                assert!(!error.contains("\nFORGED"), "{error:?}");
+                assert_eq!(std::fs::read(presets.join(".git/HEAD")).unwrap(), head);
+                assert_eq!(read_text(presets.join("preset.txt")), "one\n");
+                assert!(!presets.join(".git/FETCH_HEAD").exists());
+            };
+
+            assert_rejected("has no upstream").await;
+            let local = presets.join("local.txt");
+            std::fs::write(&local, "keep\n").unwrap();
+            assert_rejected("uncommitted changes").await;
+            assert_eq!(read_text(&local), "keep\n");
+            std::fs::remove_file(local).unwrap();
+            git(&presets, &["checkout", "--detach"]);
+            assert_rejected("detached HEAD").await;
+            std::fs::remove_dir_all(root).unwrap();
         }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn dirty_worktree_is_rejected_before_pull() {
-        let root = temp_dir("dirty");
-        let presets = root.join("presets");
-        init_repo(&presets);
-        std::fs::write(presets.join("local.txt"), "dirty\n").unwrap();
-        let config = Config::new_for_test(&root);
-
-        let error = handle_pull(&config, false).await.unwrap_err();
-
-        assert!(error.to_string().contains("uncommitted changes"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn branch_without_upstream_is_rejected() {
-        let root = temp_dir("no-upstream");
-        let presets = root.join("presets");
-        init_repo(&presets);
-        let config = Config::new_for_test(&root);
-
-        let error = handle_pull(&config, false).await.unwrap_err();
-
-        assert!(error.to_string().contains("has no upstream"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
     async fn pulls_fast_forward_from_local_remote() {
         let root = temp_dir("fast-forward");
-        let remote = root.join("remote.git");
-        let seed = root.join("seed");
+        let (_, seed, url) = seed_remote(&root);
         let presets = root.join("presets");
-        std::fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "--bare", remote.to_str().unwrap()]);
-        git(
-            &root,
-            &["clone", remote.to_str().unwrap(), seed.to_str().unwrap()],
-        );
-        git(&seed, &["config", "user.name", "Shine Tests"]);
-        git(&seed, &["config", "user.email", "shine@example.invalid"]);
-        std::fs::write(seed.join("preset.txt"), "one\n").unwrap();
-        git(&seed, &["add", "preset.txt"]);
-        git(&seed, &["commit", "-m", "initial"]);
-        git(&seed, &["push", "-u", "origin", "HEAD"]);
-        git(
-            &root,
-            &["clone", remote.to_str().unwrap(), presets.to_str().unwrap()],
-        );
-        std::fs::write(seed.join("preset.txt"), "two\n").unwrap();
-        git(&seed, &["add", "preset.txt"]);
+        git(&root, &["clone", &url, presets.to_str().unwrap()]);
+        std::fs::write(seed.join("overlay.txt"), "two\n").unwrap();
+        git(&seed, &["add", "overlay.txt"]);
         git(&seed, &["commit", "-m", "update"]);
         git(&seed, &["push"]);
         let config = Config::new_for_test(&root);
 
         handle_pull(&config, false).await.unwrap();
 
-        assert_eq!(read_text(presets.join("preset.txt")), "two\n");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn detached_head_is_rejected() {
-        let root = temp_dir("detached");
-        let presets = root.join("presets");
-        init_repo(&presets);
-        git(&presets, &["checkout", "--detach"]);
-        let config = Config::new_for_test(&root);
-
-        let error = handle_pull(&config, false).await.unwrap_err();
-
-        assert!(error.to_string().contains("detached HEAD"));
+        assert_eq!(read_text(presets.join("overlay.txt")), "two\n");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1106,6 +1055,17 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    async fn assert_origin(dir: &Path, expected: &Path) {
+        let output = git_output(dir, &["remote", "get-url", "origin"])
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("{}\n", expected.display()).as_bytes()
+        );
+    }
+
     #[tokio::test]
     async fn managed_overlay_relink_uses_new_source_and_remote_default() {
         let root = temp_dir("relink");
@@ -1125,14 +1085,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_text(dir.join("preset.txt")), "second source\n");
-        let origin = git_output(&dir, &["remote", "get-url", "origin"])
-            .await
-            .unwrap();
-        assert!(origin.status.success());
-        assert_eq!(
-            String::from_utf8(origin.stdout).unwrap().trim(),
-            second.to_str().unwrap()
-        );
+        assert_origin(&dir, &second).await;
 
         // A failed relink must retain both the last working content and origin.
         assert!(
@@ -1141,13 +1094,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(read_text(dir.join("preset.txt")), "second source\n");
-        assert_eq!(
-            git_output(&dir, &["remote", "get-url", "origin"])
-                .await
-                .unwrap()
-                .stdout,
-            format!("{}\n", second.display()).as_bytes()
-        );
+        assert_origin(&dir, &second).await;
 
         // Explicit branch selection still overrides the remote's default.
         git(&second, &["checkout", "-b", "selected"]);

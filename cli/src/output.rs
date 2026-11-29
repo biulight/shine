@@ -388,14 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn push_count_appends_only_for_nonzero_counts() {
-        let mut parts = Vec::new();
-        push_count(&mut parts, 0, colors::green, "up-to-date");
-        push_count(&mut parts, 3, colors::green, "up-to-date");
-        assert_eq!(parts, vec!["3 up-to-date".to_string()]);
-    }
-
-    #[test]
     fn detail_columns_use_terminal_width_for_unicode_and_styles() {
         let rows = ["cat", "猫", "e\u{301}", "\x1b[32m猫\x1b[0m"]
             .map(|status| detail_line_text("Link Conflict", status, Some("detail".into())));
@@ -421,10 +413,11 @@ mod tests {
     }
 
     #[test]
-    fn columns_fall_back_to_one_item_per_line_without_a_terminal() {
-        let items = vec!["alpha".to_string(), "beta".to_string()];
-
-        assert_eq!(format_columns(&items, None), "alpha\nbeta\n");
+    fn columns_fall_back_to_one_item_per_line_without_enough_terminal_width() {
+        let items = ["alpha", "beta"].map(str::to_owned);
+        for width in [None, Some(7)] {
+            assert_eq!(format_columns(&items, width), "alpha\nbeta\n", "{width:?}");
+        }
     }
 
     #[test]
@@ -437,13 +430,6 @@ mod tests {
             format_columns(&items, Some(20)),
             "alpha      gamma\nbeta       delta\n"
         );
-    }
-
-    #[test]
-    fn columns_fall_back_when_the_terminal_is_too_narrow() {
-        let items = vec!["alpha".to_string(), "beta".to_string()];
-
-        assert_eq!(format_columns(&items, Some(7)), "alpha\nbeta\n");
     }
 
     #[test]

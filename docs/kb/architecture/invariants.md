@@ -57,15 +57,24 @@ bugs. Check this list before changing the modules named in each entry.
   become a live provider or split-DNS probe. Explicit App generator evaluation retains its separate
   trusted entry point and execution bounds. Shared report projection preserves safe errors,
   category selection, status priority and observation order; it grants no approval (ADR 0129).
+- **App secret observation is explicit.** Status for a declared secret file requires a
+  fingerprint and private-state reader. Inventory and recovery may establish absent state
+  through Host metadata. Existing private state requires its reader. A frontend with only
+  secret observation cannot decrypt or commit secret resources
+  ([ADR 0174](../decisions/0174-app-secret-observation.md)).
 - **Incomplete observations and profile attention keep their CLI meaning.** A failed release
   check cannot produce an unqualified `Nothing to update` footer. Explicit Sys profile commands
   render `NeedsAction` as attention rather than enabled/disabled success, and distinguish no-op
   outcomes. Both policies retain their existing non-fatal exit behavior; rendering never changes
   approval, profile merge publication, receipt order or recovery.
 - **CLI list presentation preserves query and output timing.** List/update/status query results
-  and borrowed view projections are local presentation data. Update retains its separate Shell
-  row/lifecycle captures and queries all domains before printing attention. Status prints the
-  Preset note and Shell attention before App/Sys queries; later errors cannot erase that output.
+  and borrowed view projections are local presentation data. Each command uses one effective
+  Preset snapshot for update compatibility, category selection, inspections and detailed diffs.
+  The released embedded migration baseline is independent. Explicit generator evaluation reloads
+  persistent trust before executing against those same captured bytes. Update derives Shell
+  lifecycle outcomes from the inspected rows and queries all domains before printing attention.
+  Status prints the Preset note and Shell attention before App/Sys queries; later errors cannot
+  erase that output.
   Diff reads stay at their original presentation boundary. Manual refresh and upgrade hints remain
   distinct, generator evaluation stays opt-in, and evaluation failures render before nonzero exit.
   Detailed Shell update diffs compare the entire category snapshot against the captured effective
@@ -80,8 +89,10 @@ bugs. Check this list before changing the modules named in each entry.
   Global failure labels, detailed status columns and recorded Sys change fields encode controls at
   rendering; widths use the escaped strings. Manual-refresh hints omit copyable commands when
   category/source operands contain controls, without changing the original selected refresh set.
-  The available overview prints its Preset notes once, then reuses the Shell command list, App
-  category summaries, and Sys items. The App-only filter matches `app list`, including its notes.
+  The available overview captures the base and active overlay once per invocation. It prints
+  its Preset notes once and reads Shell, App and Sys metadata from that same snapshot in order.
+  A later section's error preserves earlier output. The App-only filter matches `app list`,
+  including its notes.
   Available Shell catalogs use the active snapshot, including built-in-plus-overlay sources.
   Without an external source or active overlay, the embedded catalog retains its state-independent
   metadata path; an invalid trust store must not block listing or change its successful exit.
@@ -354,7 +365,9 @@ bugs. Check this list before changing the modules named in each entry.
   Text target rows escape controls at rendering; JSON targets and archive bytes retain their identity.
 - **Preset snapshot identity excludes checkout location but includes the trust layer.** The v1
   digest binds sorted effective logical paths, exact bytes, captured executable intent, and each
-  file's embedded, external, or overlay origin. It must not include physical source roots: relocating unchanged source is not a
+  file's embedded, external, or overlay origin. Runtime, authoring and export walks reserve every ASCII case spelling of the `.git`
+  component, including worktree pointer files. This keeps bundles portable across filesystems. Other dotfiles remain eligible preset resources.
+  It must not include physical source roots: relocating unchanged source is not a
   semantic change, while changing an effective layer is. State observations use the same framed
   SHA-256 contract. Labels use canonical targets and logical resources; request flags, relevant
   manifests/receipts, live fingerprints, platform/mode, and outcome-affecting input identities are
@@ -561,6 +574,9 @@ bugs. Check this list before changing the modules named in each entry.
   receipt `version` is independent of `sys-manifest.toml`'s schema version.
   App and Sys readers share only their domain-owned in-memory schema normalization; each reader
   retains its original bytes, parsing diagnostics and IO behavior (ADR 0145).
+- **Unix privilege routing uses effective UID.** Runtime assembly, administrator confirmation,
+  privileged Host operations and self-install fallback share the native UID check. Windows
+  drivers own their elevation prompts.
 - **Bootstrap preparation precedes every installer and administrator prompt.** Validate persistent
   state, preflight all selected items and compose selected profile inputs first. Keep fixed provider
   invocation/preview policy separate from Host execution; optional version probes belong only to
@@ -998,12 +1014,13 @@ bugs. Check this list before changing the modules named in each entry.
 - **Runtime migration syntax errors do not retain source values.** The recipient inspection,
   rewrite and final schema-state patch in `state migrate` share a file-only TOML parse diagnostic.
   Drop the original parser error, including its source excerpt, duplicate-key text and Debug chain.
-  Project/workspace validation still precedes cleanup and writes in both preview and apply modes.
+  Preview and apply run the same in-memory recipient conversion for every target before cleanup or
+  writes. A GPG key conflict, invalid recipient, or unsupported workspace version stops both modes.
   Migration action descriptions and current-schema recipient notices encode controls only at
   print sites, keeping the original paths in their apply closures.
   Workspace `env` and `env.encryption` must be table-like when present: scalar, array and
   array-of-tables inputs return ordinary redacted errors, never panics. Use optional lookups for
-  absent settings; do not create encryption tables or expand inline-table recipient conversion.
+  absent settings. Migrate recipients in regular and inline tables alike, preserving the table form.
 
 - **Self-install persists the path it actually writes.** Resolve `--dest` relative to the invocation
   cwd before installation and save the absolute path. Config-relative interpretation on reload must

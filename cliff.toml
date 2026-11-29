@@ -20,23 +20,35 @@ body = """
 {% else %}\
     ## [unreleased]
 {% endif %}\
-{% for group, commits in commits | group_by(attribute="group") %}
-    ### {{ group | striptags | trim | upper_first }}
-    {% for commit in commits
-    | filter(attribute="scope")
-    | sort(attribute="scope") %}
-        - **({{commit.scope}})**{% if commit.breaking %} [**breaking**]{% endif %} \
-            {{ commit.message|trim }} - ([{{ commit.id | truncate(length=7, end="") }}]($REPO/commit/{{ commit.id }})) - {{ commit.author.name }}
-    {%- endfor -%}
-    {% raw %}\n{% endraw %}\
-    {%- for commit in commits %}
-        {%- if commit.scope -%}
-        {% else -%}
-            - {% if commit.breaking %} [**breaking**]{% endif %}\
-                {{ commit.message|trim }} - ([{{ commit.id | truncate(length=7, end="") }}]($REPO/commit/{{ commit.id }})) - {{ commit.author.name }}
+{% for group, commits in commits | group_by(attribute="group") -%}
+    ### {{ group | striptags | trim | upper_first }}{% raw %}\n\n{% endraw -%}
+    {% set scoped = commits | filter(attribute="scope") | sort(attribute="scope") -%}
+    {% set_global unscoped = [] -%}
+    {% for commit in commits -%}
+        {% if not commit.scope -%}
+            {% set_global unscoped = unscoped | concat(with=commit) -%}
         {% endif -%}
     {% endfor -%}
-{% endfor %}\n
+    {% for commit in scoped | concat(with=unscoped) -%}
+        {% if commit.scope -%}
+            {% set scope_commits = commits | filter(attribute="scope", value=commit.scope) -%}
+        {% else -%}
+            {% set scope_commits = unscoped -%}
+        {% endif -%}
+        {% set matches = scope_commits
+            | filter(attribute="message", value=commit.message)
+            | filter(attribute="breaking", value=commit.breaking) -%}
+        {% set first_match = matches | first -%}
+        {% if commit.id == first_match.id -%}
+            - {% if commit.scope %}**({{ commit.scope }})** {% endif %}{% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message | trim }} - (\
+                {% for match in matches -%}
+                    [{{ match.id | truncate(length=7, end="") }}]($REPO/commit/{{ match.id }}){% if not loop.last %}, {% endif %}\
+                {% endfor -%}
+                ) - {{ matches | map(attribute="author.name") | unique(case_sensitive=true) | join(sep=", ") }}{% raw %}\n{% endraw -%}
+        {% endif -%}
+    {% endfor -%}
+    {% raw %}\n{% endraw -%}
+{% endfor -%}
 """
 # presets for the changelog footer
 footer = """
@@ -67,6 +79,8 @@ commit_parsers = [
     { message = "^(docs(\\([^)]*\\))?|fix\\(docs\\))!?:", skip = true },
     { message = "^fix\\((lint|clippy|fmt|typo|build|ci)\\)", skip = true },
     { message = "^(fix|chore|refactor)\\(internal\\)", skip = true },
+    { message = "^test(\\([^)]*\\))?!?:", skip = true },
+    { field = "merge_commit", pattern = "^true$", skip = true },
     { message = "^feat", group = "Features" },
     { message = "^fix", group = "Bug Fixes" },
     { message = "^doc", group = "Documentation" },
@@ -74,7 +88,6 @@ commit_parsers = [
     { message = "^refactor", group = "Refactoring" },
     { message = "^style", group = "Style" },
     { message = "^revert", group = "Revert" },
-    { message = "^test", group = "Tests" },
     { message = "^chore\\((release|version)\\):", skip = true },
     { message = "^chore", group = "Miscellaneous Chores" },
     { message = ".*", group = "Other" },

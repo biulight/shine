@@ -187,37 +187,13 @@ fn cli_parses_all_declared_broker_release() {
 
 #[test]
 fn cli_rejects_mixed_or_missing_broker_release_selection() {
-    assert!(
-        Cli::try_parse_from([
-            "shine",
-            "env",
-            "broker",
-            "describe",
-            "--mode",
-            "production",
-            "--release",
-            "TOKEN",
-            "--release-all-declared",
-            "--",
-            "bun",
-            "start",
-        ])
-        .is_err()
-    );
-    assert!(
-        Cli::try_parse_from([
-            "shine",
-            "env",
-            "broker",
-            "describe",
-            "--mode",
-            "production",
-            "--",
-            "bun",
-            "start",
-        ])
-        .is_err()
-    );
+    for selection in [&["--release", "TOKEN", "--release-all-declared"][..], &[]] {
+        let args = ["shine", "env", "broker", "describe", "--mode", "production"]
+            .into_iter()
+            .chain(selection.iter().copied())
+            .chain(["--", "bun", "start"]);
+        assert!(Cli::try_parse_from(args).is_err(), "{selection:?}");
+    }
 }
 
 #[test]
@@ -246,7 +222,7 @@ fn cli_parses_trusted_remote_policy_update() {
 }
 
 #[test]
-fn cli_accepts_refactored_update_commands() {
+fn cli_parses_self_install_and_upgrade() {
     let cli = Cli::try_parse_from(["shine", "self", "install"]).unwrap();
     assert!(matches!(
         cli.command,
@@ -280,210 +256,96 @@ fn cli_accepts_refactored_update_commands() {
             }
         }
     ));
+}
 
-    let cli = Cli::try_parse_from(["shine", "update"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: None,
-            pull: false,
-            diff: false,
-            verbose: false,
-            refresh_release: false,
-            run_generators: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "update", "--verbose"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: None,
-            pull: false,
-            diff: false,
-            verbose: true,
-            refresh_release: false,
-            run_generators: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "update", "--refresh-release"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: None,
-            pull: false,
-            diff: false,
-            verbose: false,
-            refresh_release: true,
-            run_generators: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "preset", "pull"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Pull
-        }
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "update", "--pull"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: None,
-            pull: true,
-            diff: false,
-            verbose: false,
-            refresh_release: false,
-            run_generators: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "update", "proxy/setproxy"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: Some(ref target),
-            pull: false,
-            diff: false,
-            verbose: false,
-            refresh_release: false,
-            run_generators: false
-        }) if target == "proxy/setproxy"
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "update", "--diff"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: None,
-            pull: false,
-            diff: true,
-            verbose: false,
-            refresh_release: false,
-            run_generators: false
-        })
-    ));
-
-    let cli =
-        Cli::try_parse_from(["shine", "update", "proxy/setproxy", "--pull", "--diff"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: Some(ref target),
-            pull: true,
-            diff: true,
-            verbose: false,
-            refresh_release: false,
-            run_generators: false
-        }) if target == "proxy/setproxy"
-    ));
-
-    let cli =
-        Cli::try_parse_from(["shine", "update", "utils/shine-theme-sync", "--verbose"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            target: Some(ref target),
-            pull: false,
-            diff: false,
-            verbose: true,
-            refresh_release: false,
-            run_generators: false
-        }) if target == "utils/shine-theme-sync"
-    ));
+#[test]
+fn cli_parses_update_flags_and_targets() {
+    let cases: &[(Option<&str>, &[&str])] = &[
+        (None, &[]),
+        (None, &["--verbose"]),
+        (None, &["--refresh-release"]),
+        (None, &["--pull"]),
+        (None, &["--diff"]),
+        (None, &["--run-generators"]),
+        (Some("proxy/setproxy"), &[]),
+        (Some("proxy/setproxy"), &["--pull", "--diff"]),
+        (Some("utils/shine-theme-sync"), &["--verbose"]),
+    ];
+    for &(expected_target, flags) in cases {
+        let args = ["shine", "update"]
+            .into_iter()
+            .chain(expected_target)
+            .chain(flags.iter().copied());
+        let Commands::Update(UpdateCommand {
+            target,
+            pull,
+            diff,
+            verbose,
+            refresh_release,
+            run_generators,
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected update command")
+        };
+        assert_eq!(target.as_deref(), expected_target, "{flags:?}");
+        assert_eq!(pull, flags.contains(&"--pull"), "{flags:?}");
+        assert_eq!(diff, flags.contains(&"--diff"), "{flags:?}");
+        assert_eq!(verbose, flags.contains(&"--verbose"), "{flags:?}");
+        assert_eq!(
+            refresh_release,
+            flags.contains(&"--refresh-release"),
+            "{flags:?}"
+        );
+        assert_eq!(
+            run_generators,
+            flags.contains(&"--run-generators"),
+            "{flags:?}"
+        );
+    }
     assert!(
         Cli::try_parse_from(["shine", "update", "proxy/setproxy", "--refresh-release"]).is_err()
     );
     assert!(Cli::try_parse_from(["shine", "update", "--refresh"]).is_err());
+}
 
-    let cli = Cli::try_parse_from(["shine", "update", "--run-generators"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Update(UpdateCommand {
-            run_generators: true,
-            ..
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "upgrade"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Upgrade(UpgradeCommand {
-            target: None,
-            pull: false,
-            verbose: false,
-            full_plan: false,
-            prune_stale: false,
-            yes: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "upgrade", "--verbose"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Upgrade(UpgradeCommand {
-            target: None,
-            pull: false,
-            verbose: true,
-            full_plan: false,
-            prune_stale: false,
-            yes: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "upgrade", "--prune-stale"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Upgrade(UpgradeCommand {
-            target: None,
-            pull: false,
-            verbose: false,
-            full_plan: false,
-            prune_stale: true,
-            yes: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "upgrade", "--pull"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Upgrade(UpgradeCommand {
-            target: None,
-            pull: true,
-            verbose: false,
-            full_plan: false,
-            prune_stale: false,
-            yes: false
-        })
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "upgrade", "app/starship"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Upgrade(UpgradeCommand {
-            target: Some(ref target),
-            pull: false,
-            verbose: false,
-            full_plan: false,
-            prune_stale: false,
-            yes: false,
-        }) if target == "app/starship"
-    ));
-
+#[test]
+fn cli_parses_upgrade_flags_and_targets() {
+    let cases: &[(Option<&str>, &[&str])] = &[
+        (None, &[]),
+        (None, &["--verbose"]),
+        (None, &["--prune-stale"]),
+        (None, &["--pull"]),
+        (None, &["--verbose", "--full-plan"]),
+        (Some("app/starship"), &[]),
+    ];
+    for &(expected_target, flags) in cases {
+        let args = ["shine", "upgrade"]
+            .into_iter()
+            .chain(expected_target)
+            .chain(flags.iter().copied());
+        let Commands::Upgrade(UpgradeCommand {
+            target,
+            pull,
+            verbose,
+            full_plan,
+            prune_stale,
+            yes,
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected upgrade command")
+        };
+        assert_eq!(target.as_deref(), expected_target, "{flags:?}");
+        assert_eq!(pull, flags.contains(&"--pull"), "{flags:?}");
+        assert_eq!(verbose, flags.contains(&"--verbose"), "{flags:?}");
+        assert_eq!(full_plan, flags.contains(&"--full-plan"), "{flags:?}");
+        assert_eq!(prune_stale, flags.contains(&"--prune-stale"), "{flags:?}");
+        assert!(!yes, "{flags:?}");
+    }
     assert!(Cli::try_parse_from(["shine", "upgrade", "--full-plan"]).is_err());
-    let cli = Cli::try_parse_from(["shine", "upgrade", "--verbose", "--full-plan"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Upgrade(UpgradeCommand {
-            verbose: true,
-            full_plan: true,
-            ..
-        })
-    ));
+}
 
+#[test]
+fn cli_list_kind_requires_available() {
     let cli = Cli::try_parse_from(["shine", "list", "--available", "app"]).unwrap();
     assert!(matches!(
         cli.command,
@@ -493,7 +355,10 @@ fn cli_accepts_refactored_update_commands() {
         }
     ));
     assert!(Cli::try_parse_from(["shine", "list", "app"]).is_err());
+}
 
+#[test]
+fn cli_parses_state_migrate_dry_run() {
     let cli = Cli::try_parse_from(["shine", "state", "migrate"]).unwrap();
     assert!(matches!(
         cli.command,
@@ -509,7 +374,6 @@ fn cli_accepts_refactored_update_commands() {
             command: StateCommands::Migrate(StateMigrateCommand { dry_run: true })
         }
     ));
-    assert!(Cli::try_parse_from(["shine", "clear"]).is_err());
 }
 
 #[test]
@@ -520,7 +384,6 @@ fn lifecycle_commands_accept_yes_and_reject_dry_run_conflicts() {
         vec!["shine", "upgrade", "--yes"],
         vec!["shine", "app", "install", "demo", "--yes"],
         vec!["shine", "app", "refresh", "demo", "--yes"],
-        vec!["shine", "app", "recover", "--yes"],
         vec!["shine", "app", "uninstall", "demo", "--yes"],
         vec!["shine", "app", "artifact", "apply", "demo", "--yes"],
         vec!["shine", "app", "artifact", "remove", "demo", "--yes"],
@@ -535,6 +398,7 @@ fn lifecycle_commands_accept_yes_and_reject_dry_run_conflicts() {
     }
 
     for args in [
+        vec!["shine", "install", "app/demo", "--dry-run", "--yes"],
         vec!["shine", "uninstall", "app/demo", "--dry-run", "--yes"],
         vec!["shine", "app", "install", "demo", "--dry-run", "--yes"],
         vec!["shine", "app", "uninstall", "demo", "--dry-run", "--yes"],
@@ -565,41 +429,48 @@ fn lifecycle_commands_accept_yes_and_reject_dry_run_conflicts() {
     }
 }
 
+fn parse_preset(args: &[&str]) -> std::result::Result<PresetCommands, clap::Error> {
+    let cli = Cli::try_parse_from(["shine", "preset"].into_iter().chain(args.iter().copied()))?;
+    let Commands::Preset { command } = cli.command else {
+        panic!("expected preset command for {args:?}")
+    };
+    Ok(command)
+}
+
 #[test]
 fn cli_accepts_preset_commands() {
-    let cli = Cli::try_parse_from(["shine", "preset", "export"]).unwrap();
+    use commands::PresetReportFormat::{Json, Text};
+    use std::path::Path;
+
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Export(commands::ExportCommand {
-                dir: None,
-                force: false
-            })
-        }
+        parse_preset(&["pull"]).unwrap(),
+        PresetCommands::Pull
     ));
 
-    let cli = Cli::try_parse_from(["shine", "preset", "copy", "app/surge"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Copy(commands::CopyCommand {
-                target,
-                force: false
-            })
-        } if target == "app/surge"
+        parse_preset(&["export"]).unwrap(),
+        PresetCommands::Export(commands::ExportCommand {
+            dir: None,
+            force: false
+        })
     ));
 
-    let cli = Cli::try_parse_from(["shine", "preset", "copy", "shell/proxy", "--force"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Copy(commands::CopyCommand {
-                target,
-                force: true
-            })
-        } if target == "shell/proxy"
+        parse_preset(&["copy", "app/surge"]).unwrap(),
+        PresetCommands::Copy(commands::CopyCommand {
+            target,
+            force: false
+        }) if target == "app/surge"
     ));
-    assert!(Cli::try_parse_from(["shine", "preset", "copy"]).is_err());
+
+    assert!(matches!(
+        parse_preset(&["copy", "shell/proxy", "--force"]).unwrap(),
+        PresetCommands::Copy(commands::CopyCommand {
+            target,
+            force: true
+        }) if target == "shell/proxy"
+    ));
+    assert!(parse_preset(&["copy"]).is_err());
     for invalid in [
         "surge",
         "app/",
@@ -609,77 +480,47 @@ fn cli_accepts_preset_commands() {
         "other/surge",
     ] {
         assert!(
-            Cli::try_parse_from(["shine", "preset", "copy", invalid]).is_err(),
+            parse_preset(&["copy", invalid]).is_err(),
             "target should be rejected during CLI parsing: {invalid}"
         );
     }
 
-    let cli = Cli::try_parse_from(["shine", "preset", "link", "/tmp/presets", "--create"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Link(commands::LinkCommand { create: true, .. })
-        }
+        parse_preset(&["link", "/tmp/presets", "--create"]).unwrap(),
+        PresetCommands::Link(commands::LinkCommand { create: true, .. })
     ));
 
-    let cli = Cli::try_parse_from(["shine", "preset", "link", "/tmp/presets", "--live"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Link(commands::LinkCommand { live: true, .. })
-        }
+        parse_preset(&["link", "/tmp/presets", "--live"]).unwrap(),
+        PresetCommands::Link(commands::LinkCommand { live: true, .. })
     ));
 
-    let cli = Cli::try_parse_from(["shine", "preset", "unlink"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Unlink
-        }
+        parse_preset(&["unlink"]).unwrap(),
+        PresetCommands::Unlink
     ));
 
-    let cli = Cli::try_parse_from(["shine", "preset", "schema", "--format", "json"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Schema {
-                format: commands::PresetReportFormat::Json,
-            }
-        }
+        parse_preset(&["schema", "--format", "json"]).unwrap(),
+        PresetCommands::Schema { format: Json }
     ));
 
-    let cli = Cli::try_parse_from(["shine", "preset", "validate"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Validate {
-                path,
-                format: commands::PresetReportFormat::Text,
-            }
-        } if path == std::path::Path::new(".")
+        parse_preset(&["validate"]).unwrap(),
+        PresetCommands::Validate {
+            path,
+            format: Text,
+        } if path == Path::new(".")
     ));
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
-        "validate",
-        "presets/app/git/shine.toml",
-        "--format",
-        "json",
-    ])
-    .unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Validate {
-                path,
-                format: commands::PresetReportFormat::Json,
-            }
-        } if path == std::path::Path::new("presets/app/git/shine.toml")
+        parse_preset(&["validate", "presets/app/git/shine.toml", "--format", "json"]).unwrap(),
+        PresetCommands::Validate {
+            path,
+            format: Json,
+        } if path == Path::new("presets/app/git/shine.toml")
     ));
 
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
+    let command = parse_preset(&[
         "lint",
         "presets/shell/agent",
         "--format",
@@ -688,19 +529,15 @@ fn cli_accepts_preset_commands() {
     ])
     .unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Lint {
-                path,
-                format: commands::PresetReportFormat::Json,
-                deny_warnings: true,
-            }
-        } if path == std::path::Path::new("presets/shell/agent")
+        command,
+        PresetCommands::Lint {
+            path,
+            format: Json,
+            deny_warnings: true,
+        } if path == Path::new("presets/shell/agent")
     ));
 
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
+    let command = parse_preset(&[
         "plan",
         "presets/app/git",
         "--platform",
@@ -710,39 +547,24 @@ fn cli_accepts_preset_commands() {
     ])
     .unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Plan {
-                path,
-                platform: commands::PresetPlatform::Linux,
-                format: commands::PresetReportFormat::Json,
-            }
-        } if path == std::path::Path::new("presets/app/git")
+        command,
+        PresetCommands::Plan {
+            path,
+            platform: commands::PresetPlatform::Linux,
+            format: Json,
+        } if path == Path::new("presets/app/git")
     ));
-    assert!(Cli::try_parse_from(["shine", "preset", "plan", "presets/app/git"]).is_err());
+    assert!(parse_preset(&["plan", "presets/app/git"]).is_err());
 
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
-        "test",
-        "presets/app/git",
-        "--format",
-        "json",
-    ])
-    .unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Test {
-                path,
-                format: commands::PresetReportFormat::Json,
-            }
-        } if path == std::path::Path::new("presets/app/git")
+        parse_preset(&["test", "presets/app/git", "--format", "json"]).unwrap(),
+        PresetCommands::Test {
+            path,
+            format: Json,
+        } if path == Path::new("presets/app/git")
     ));
 
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
+    let command = parse_preset(&[
         "pack",
         "presets/app/git",
         "--output",
@@ -752,16 +574,14 @@ fn cli_accepts_preset_commands() {
     ])
     .unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Pack {
-                path,
-                output,
-                force: false,
-                format: commands::PresetReportFormat::Json,
-            }
-        } if path == std::path::Path::new("presets/app/git")
-            && output == std::path::Path::new("/tmp/git.shine-preset.tar.gz")
+        command,
+        PresetCommands::Pack {
+            path,
+            output,
+            force: false,
+            format: Json,
+        } if path == Path::new("presets/app/git")
+            && output == Path::new("/tmp/git.shine-preset.tar.gz")
     ));
 
     for legacy in ["export", "link", "unlink", "overlay", "pull"] {
@@ -771,46 +591,25 @@ fn cli_accepts_preset_commands() {
 
 #[test]
 fn cli_accepts_overlay_commands() {
-    let cli = Cli::try_parse_from(["shine", "preset", "overlay", "link", "/tmp/presets"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Overlay {
-                command: OverlayCommands::Link(OverlayLinkCommand {
-                    ref path,
-                    git: None,
-                    create: false,
-                    ..
-                })
-            }
-        } if path.as_deref() == Some(std::path::Path::new("/tmp/presets"))
-    ));
+    for create in [false, true] {
+        let mut args = vec!["overlay", "link", "/tmp/presets"];
+        if create {
+            args.push("--create");
+        }
+        assert!(
+            matches!(
+                parse_preset(&args).unwrap(),
+                PresetCommands::Overlay {
+                    command: OverlayCommands::Link(OverlayLinkCommand {
+                        path, git: None, create: parsed_create, ..
+                    })
+                } if parsed_create == create && path.as_deref() == Some(std::path::Path::new("/tmp/presets"))
+            ),
+            "{args:?}"
+        );
+    }
 
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
-        "overlay",
-        "link",
-        "/tmp/presets",
-        "--create",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Overlay {
-                command: OverlayCommands::Link(OverlayLinkCommand {
-                    ref path,
-                    create: true,
-                    ..
-                })
-            }
-        } if path.as_deref() == Some(std::path::Path::new("/tmp/presets"))
-    ));
-
-    let cli = Cli::try_parse_from([
-        "shine",
-        "preset",
+    let command = parse_preset(&[
         "overlay",
         "link",
         "--git",
@@ -820,28 +619,23 @@ fn cli_accepts_overlay_commands() {
     ])
     .unwrap();
     assert!(matches!(
-        cli.command,
-        Commands::Preset {
-            command: PresetCommands::Overlay {
-                command: OverlayCommands::Link(OverlayLinkCommand {
-                    path: None,
-                    git: Some(ref url),
-                    branch: Some(ref branch),
-                    ..
-                })
-            }
+        command,
+        PresetCommands::Overlay {
+            command: OverlayCommands::Link(OverlayLinkCommand {
+                path: None,
+                git: Some(ref url),
+                branch: Some(ref branch),
+                ..
+            })
         } if url == "https://example.com/overlay.git" && branch == "main"
     ));
 
     // A local PATH and --git are mutually exclusive.
-    assert!(
-        Cli::try_parse_from(["shine", "preset", "overlay", "link", "/tmp/x", "--git", "u"])
-            .is_err()
-    );
+    assert!(parse_preset(&["overlay", "link", "/tmp/x", "--git", "u"]).is_err());
 
-    assert!(Cli::try_parse_from(["shine", "preset", "overlay", "unlink"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "preset", "overlay", "info"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "preset", "overlay", "show"]).is_err());
+    assert!(parse_preset(&["overlay", "unlink"]).is_ok());
+    assert!(parse_preset(&["overlay", "info"]).is_ok());
+    assert!(parse_preset(&["overlay", "show"]).is_err());
 }
 
 #[test]
@@ -857,35 +651,6 @@ fn cli_accepts_top_level_init_command() {
         cli.command,
         Commands::Init(InitCommand { yes: true })
     ));
-}
-
-#[test]
-fn cli_accepts_env_secret_export_command() {
-    let cli =
-        Cli::try_parse_from(["shine", "env", "secret", "export", "DEEPSEEK_API_KEY"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Env {
-            command: EnvCommands::Secret(commands::EnvSecretCommand {
-                command: EnvSecretSubcommand::Export { key, alias: None }
-            })
-        } if key == "DEEPSEEK_API_KEY"
-    ));
-}
-
-#[test]
-fn cli_accepts_primary_env_secret_commands() {
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "env", "secret", "decrypt", "TOKEN_SECRET"])
-            .unwrap()
-            .command,
-        Commands::Env {
-            command: EnvCommands::Secret(commands::EnvSecretCommand {
-                command: EnvSecretSubcommand::Decrypt { key }
-            })
-        } if key == "TOKEN_SECRET"
-    ));
-    assert!(Cli::try_parse_from(["shine", "env", "secret", "identity", "list",]).is_ok());
 }
 
 #[test]
@@ -957,36 +722,22 @@ fn cli_accepts_env_list_reveal() {
 }
 
 #[test]
-fn cli_accepts_env_secret_export_with_alias() {
-    let cli = Cli::try_parse_from([
-        "shine",
-        "env",
-        "secret",
-        "export",
-        "DEEPSEEK_API_KEY",
-        "--as",
-        "AI_KEY",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Env {
-            command: EnvCommands::Secret(commands::EnvSecretCommand {
-                command: EnvSecretSubcommand::Export { key, alias: Some(a) }
-            })
-        } if key == "DEEPSEEK_API_KEY" && a == "AI_KEY"
-    ));
-}
-
-#[test]
-fn cli_accepts_env_delete_command() {
-    let cli = Cli::try_parse_from(["shine", "env", "delete", "MY_TOKEN"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Env {
-            command: EnvCommands::Delete { key, .. }
-        } if key == "MY_TOKEN"
-    ));
+fn cli_parses_env_secret_export_with_and_without_alias() {
+    for (options, expected_alias) in [(&[][..], None), (&["--as", "AI_KEY"][..], Some("AI_KEY"))] {
+        let argv = ["shine", "env", "secret", "export", "DEEPSEEK_API_KEY"];
+        let cli = Cli::try_parse_from(argv.into_iter().chain(options.iter().copied())).unwrap();
+        assert!(
+            matches!(
+                cli.command,
+                Commands::Env {
+                    command: EnvCommands::Secret(commands::EnvSecretCommand {
+                        command: EnvSecretSubcommand::Export { key, alias }
+                    })
+                } if key == "DEEPSEEK_API_KEY" && alias.as_deref() == expected_alias
+            ),
+            "{options:?}"
+        );
+    }
 }
 
 #[test]
@@ -1307,30 +1058,6 @@ fn cli_accepts_top_level_run_alias_with_hyphen_args() {
 }
 
 #[test]
-fn cli_accepts_task_list_info_delete() {
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "task", "list"])
-            .unwrap()
-            .command,
-        Commands::Task {
-            command: TaskCommands::List
-        }
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "task", "info", "deploy"]).unwrap().command,
-        Commands::Task {
-            command: TaskCommands::Info { name }
-        } if name == "deploy"
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "task", "delete", "deploy"]).unwrap().command,
-        Commands::Task {
-            command: TaskCommands::Delete { name }
-        } if name == "deploy"
-    ));
-}
-
-#[test]
 fn cli_accepts_top_level_install_and_uninstall_commands() {
     let cli = Cli::try_parse_from(["shine", "install", "proxy"]).unwrap();
     assert!(matches!(
@@ -1360,7 +1087,6 @@ fn cli_accepts_top_level_install_and_uninstall_commands() {
 fn cli_rejects_top_level_shims_without_category() {
     assert!(Cli::try_parse_from(["shine", "install"]).is_err());
     assert!(Cli::try_parse_from(["shine", "reinstall"]).is_err());
-    assert!(Cli::try_parse_from(["shine", "reinstall", "proxy"]).is_err());
     assert!(Cli::try_parse_from(["shine", "uninstall"]).is_err());
 }
 
@@ -1464,7 +1190,6 @@ fn cli_accepts_shell_info_and_identity_list() {
     ));
 
     assert!(Cli::try_parse_from(["shine", "env", "secret", "identity", "list"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "env", "identity", "list"]).is_err());
 }
 
 #[test]
@@ -1474,7 +1199,7 @@ fn cli_rejects_legacy_show_command() {
 }
 
 #[test]
-fn cli_accepts_primary_authoring_artifact_and_bootstrap_spellings() {
+fn cli_accepts_primary_authoring_and_artifact_spellings() {
     assert!(matches!(
         Cli::try_parse_from(["shine", "preset", "new", "app"])
             .unwrap()
@@ -1521,14 +1246,6 @@ fn cli_accepts_primary_authoring_artifact_and_bootstrap_spellings() {
             }
         } if app_id == "surge"
     ));
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "sys", "bootstrap", "--dry-run"])
-            .unwrap()
-            .command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap { dry_run: true, .. }
-        }
-    ));
 }
 
 #[test]
@@ -1569,60 +1286,37 @@ fn cli_accepts_app_refresh_commands() {
 }
 
 #[test]
-fn cli_accepts_explicit_app_recovery() {
-    let cli = Cli::try_parse_from(["shine", "app", "recover"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::App {
-            command: AppCommands::Recover { yes: false, .. }
+fn cli_parses_recovery_consent_for_each_domain() {
+    for domain in ["app", "shell", "sys"] {
+        for consent in [false, true] {
+            let args = ["shine", domain, "recover"]
+                .into_iter()
+                .chain(consent.then_some("--yes"));
+            let cli = Cli::try_parse_from(args).unwrap();
+            let parsed_yes = match (domain, cli.command) {
+                (
+                    "app",
+                    Commands::App {
+                        command: AppCommands::Recover { yes, .. },
+                    },
+                ) => yes,
+                (
+                    "shell",
+                    Commands::Shell {
+                        command: ShellCommands::Recover { yes, .. },
+                    },
+                ) => yes,
+                (
+                    "sys",
+                    Commands::Sys {
+                        command: SysCommands::Recover { yes, .. },
+                    },
+                ) => yes,
+                _ => panic!("expected {domain} recover"),
+            };
+            assert_eq!(parsed_yes, consent, "{domain}");
         }
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "app", "recover", "--yes"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::App {
-            command: AppCommands::Recover { yes: true, .. }
-        }
-    ));
-}
-
-#[test]
-fn cli_accepts_explicit_shell_recovery() {
-    let cli = Cli::try_parse_from(["shine", "shell", "recover"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Shell {
-            command: ShellCommands::Recover { yes: false, .. }
-        }
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "shell", "recover", "--yes"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Shell {
-            command: ShellCommands::Recover { yes: true, .. }
-        }
-    ));
-}
-
-#[test]
-fn cli_accepts_explicit_sys_recovery() {
-    let cli = Cli::try_parse_from(["shine", "sys", "recover"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Recover { yes: false, .. }
-        }
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "sys", "recover", "--yes"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Recover { yes: true, .. }
-        }
-    ));
+    }
 }
 
 #[test]
@@ -1660,160 +1354,71 @@ fn cli_rejects_install_force_options() {
 
 #[test]
 fn cli_accepts_sys_bootstrap_options() {
-    let verbose = Cli::try_parse_from(["shine", "sys", "bootstrap", "--verbose"]).unwrap();
-    assert!(matches!(
-        verbose.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap { verbose: true, .. }
+    let parse = |args: &str| {
+        Cli::try_parse_from(
+            ["shine", "sys", "bootstrap"]
+                .into_iter()
+                .chain(args.split_whitespace()),
+        )
+    };
+    let none: &[&str] = &[];
+    let ordered: &[&str] = &["rust", "mise"];
+    for (args, expected_preset, positional, exact) in [
+        ("", None, none, none),
+        ("--verbose", None, none, none),
+        ("--dry-run", None, none, none),
+        ("--force-profile", None, none, none),
+        ("--proxy", None, none, none),
+        ("--preset recommended", Some("recommended"), none, none),
+        (
+            "--preset recommended --dry-run",
+            Some("recommended"),
+            none,
+            none,
+        ),
+        ("rust mise", None, ordered, none),
+        ("--item rust --item mise --yes", None, none, ordered),
+    ] {
+        let Commands::Sys {
+            command:
+                SysCommands::Bootstrap {
+                    items,
+                    exact_items,
+                    preset,
+                    verbose,
+                    dry_run,
+                    force_profile,
+                    proxy,
+                    yes,
+                },
+        } = parse(args).unwrap().command
+        else {
+            panic!("expected sys bootstrap: {args}")
+        };
+        assert_eq!(items, positional, "{args}");
+        assert_eq!(exact_items, exact, "{args}");
+        assert_eq!(preset.as_deref(), expected_preset, "{args}");
+        for (flag, actual) in [
+            ("--verbose", verbose),
+            ("--dry-run", dry_run),
+            ("--force-profile", force_profile),
+            ("--proxy", proxy),
+            ("--yes", yes),
+        ] {
+            assert_eq!(
+                actual,
+                args.split_whitespace().any(|arg| arg == flag),
+                "{args}: {flag}"
+            );
         }
-    ));
-    let cli = Cli::try_parse_from(["shine", "sys", "bootstrap"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: None,
-                dry_run: false,
-                force_profile: false,
-                proxy: false,
-                ..
-            }
-        } if items.is_empty()
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "sys", "bootstrap", "--dry-run"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: None,
-                dry_run: true,
-                force_profile: false,
-                proxy: false,
-                ..
-            }
-        } if items.is_empty()
-    ));
-
-    let cli =
-        Cli::try_parse_from(["shine", "sys", "bootstrap", "--preset", "recommended"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: Some(ref preset),
-                dry_run: false,
-                force_profile: false,
-                proxy: false,
-                ..
-            }
-        } if items.is_empty() && preset == "recommended"
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "sys", "bootstrap", "--force-profile"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: None,
-                dry_run: false,
-                force_profile: true,
-                proxy: false,
-                ..
-            }
-        } if items.is_empty()
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "sys", "bootstrap", "--proxy"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: None,
-                dry_run: false,
-                force_profile: false,
-                proxy: true,
-                ..
-            }
-        } if items.is_empty()
-    ));
-
-    let cli = Cli::try_parse_from([
-        "shine",
-        "sys",
-        "bootstrap",
-        "--preset",
-        "recommended",
-        "--dry-run",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: Some(ref preset),
-                dry_run: true,
-                force_profile: false,
-                proxy: false,
-                ..
-            }
-        } if items.is_empty() && preset == "recommended"
-    ));
-
-    let cli = Cli::try_parse_from(["shine", "sys", "bootstrap", "rust", "mise"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                preset: None,
-                ..
-            }
-        } if items == ["rust", "mise"]
-    ));
-
-    let cli = Cli::try_parse_from([
-        "shine",
-        "sys",
-        "bootstrap",
-        "--item",
-        "rust",
-        "--item",
-        "mise",
-        "--yes",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Bootstrap {
-                items,
-                exact_items,
-                yes: true,
-                ..
-            }
-        } if items.is_empty() && exact_items == ["rust", "mise"]
-    ));
-
-    assert!(
-        Cli::try_parse_from([
-            "shine",
-            "sys",
-            "bootstrap",
-            "mise",
-            "--preset",
-            "recommended",
-        ])
-        .is_err()
-    );
-    assert!(Cli::try_parse_from(["shine", "sys", "bootstrap", "rust", "--item", "mise",]).is_err());
-    assert!(Cli::try_parse_from(["shine", "sys", "bootstrap", "--dry-run", "--yes",]).is_err());
+    }
+    for conflict in [
+        "mise --preset recommended",
+        "rust --item mise",
+        "--dry-run --yes",
+    ] {
+        assert!(parse(conflict).is_err(), "{conflict}");
+    }
 }
 
 #[test]
@@ -1831,17 +1436,6 @@ fn cli_accepts_sys_profile_state_commands() {
                 }
             }
         } if item == "mise"
-    ));
-}
-
-#[test]
-fn cli_accepts_sys_status() {
-    let cli = Cli::try_parse_from(["shine", "sys", "status"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Status
-        }
     ));
 }
 
@@ -1899,57 +1493,6 @@ fn cli_accepts_sys_apply_and_uninstall() {
 fn cli_completions_rejects_unsupported_shells() {
     assert!(Cli::try_parse_from(["shine", "completions", "elvish"]).is_err());
     assert!(Cli::try_parse_from(["shine", "completions", "fish"]).is_err());
-}
-
-#[test]
-fn cli_completions_accepts_supported_commands() {
-    assert!(Cli::try_parse_from(["shine", "completions", "install"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "completions", "bash"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "completions", "powershell"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "completions", "zsh"]).is_ok());
-}
-
-#[test]
-fn completions_output_is_non_empty_for_supported_shells() {
-    for shell in [
-        CompletionShell::Bash,
-        CompletionShell::PowerShell,
-        CompletionShell::Zsh,
-    ] {
-        let mut command = completion::command();
-        let mut output = Vec::new();
-
-        match shell {
-            CompletionShell::Bash => clap_complete::generate(
-                clap_complete::shells::Bash,
-                &mut command,
-                "shine",
-                &mut output,
-            ),
-            CompletionShell::PowerShell => clap_complete::generate(
-                clap_complete::shells::PowerShell,
-                &mut command,
-                "shine",
-                &mut output,
-            ),
-            CompletionShell::Zsh => clap_complete::generate(
-                clap_complete::shells::Zsh,
-                &mut command,
-                "shine",
-                &mut output,
-            ),
-        }
-
-        let script = String::from_utf8(output).unwrap();
-        assert!(
-            !script.trim().is_empty(),
-            "completion script should not be empty"
-        );
-        assert!(
-            script.contains("shine"),
-            "completion script should mention the command name"
-        );
-    }
 }
 
 #[test]

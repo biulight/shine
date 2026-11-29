@@ -1,7 +1,7 @@
 """Offline end-to-end installer checks; run with python3 on Unix or Windows."""
 
-import errno
 import io
+from itertools import product
 import os
 import shutil
 from pathlib import Path
@@ -9,11 +9,26 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import unittest
+
+if __package__:
+    from .installer_test_support import captured_terminal
+else:
+    from installer_test_support import captured_terminal
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
+
+
+def prepare_preview_installer(output):
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/prepare-preview-installer.py"),
+            str(output),
+        ],
+        check=True,
+    )
 
 
 class ReleaseInstallers(unittest.TestCase):
@@ -79,14 +94,7 @@ class ReleaseInstallers(unittest.TestCase):
                 env["NO_COLOR"] = "1"
             if preview_asset:
                 installer = root / ("install.ps1" if WINDOWS else "install.sh")
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(ROOT / "scripts/prepare-preview-installer.py"),
-                        str(installer),
-                    ],
-                    check=True,
-                )
+                prepare_preview_installer(installer)
                 env["TEST_INSTALLER"] = str(installer)
             if version is not None:
                 env["SHINE_VERSION"] = version
@@ -204,50 +212,18 @@ cp "$TEST_ARCHIVE" "$2"
                 if term is None:
                     # Some /bin/sh implementations initialize absent TERM to dumb.
                     installer_input = "unset TERM\n" + installer_input
-            master = slave = None
-            chunks = []
-            read_errors = []
+            with captured_terminal(terminal) as (slave, output):
+                result = subprocess.run(
+                    argv,
+                    env=env,
+                    input=installer_input,
+                    stdout=slave if terminal == "stdout" else subprocess.PIPE,
+                    stderr=slave if terminal == "stderr" else subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                )
             if terminal:
-                import pty
-
-                master, slave = pty.openpty()
-
-                def drain():
-                    while True:
-                        try:
-                            chunk = os.read(master, 4096)
-                        except OSError as error:
-                            if error.errno != errno.EIO:
-                                read_errors.append(error)
-                            return
-                        if not chunk:
-                            return
-                        chunks.append(chunk)
-
-                reader = threading.Thread(target=drain, daemon=True)
-                reader.start()
-            try:
-                try:
-                    result = subprocess.run(
-                        argv,
-                        env=env,
-                        input=installer_input,
-                        stdout=slave if terminal == "stdout" else subprocess.PIPE,
-                        stderr=slave if terminal == "stderr" else subprocess.PIPE,
-                        text=True,
-                        timeout=30,
-                    )
-                finally:
-                    if terminal:
-                        os.close(slave)
-                        reader.join(timeout=5)
-                if terminal:
-                    self.assertFalse(reader.is_alive(), "PTY reader did not finish")
-                    self.assertEqual(read_errors, [])
-                    setattr(result, terminal, b"".join(chunks).decode())
-            finally:
-                if terminal:
-                    os.close(master)
+                setattr(result, terminal, output.decode())
             self.assertEqual(list(scratch.iterdir()), [], result.stdout + result.stderr)
             urls = requests.read_text(encoding="utf-8-sig").splitlines()
             repo = "example/shine" if custom else "biulight/shine"
@@ -312,10 +288,15 @@ cp "$TEST_ARCHIVE" "$2"
                 )
 
     def test_versions_and_overrides(self):
-        for version in (None, "latest", "2.7.0", "preview"):
-            for custom in (False, True):
-                with self.subTest(version=version, custom=custom):
-                    self.run_installer(version, custom=custom)
+        for version, custom in product(
+            (None, "latest", "2.7.0", "preview"), (False, True)
+        ):
+            with self.subTest(installer="stable", version=version, custom=custom):
+                self.run_installer(version, custom=custom)
+            with self.subTest(installer="preview", version=version, custom=custom):
+                self.run_installer(
+                    version, preview_asset=True, existing=False, custom=custom
+                )
 
     def test_preview_asset_generation(self):
         for name, default, preview in (
@@ -325,29 +306,11 @@ cp "$TEST_ARCHIVE" "$2"
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
                 source = (ROOT / name).read_text(encoding="utf-8")
                 output = Path(temp) / name
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(ROOT / "scripts/prepare-preview-installer.py"),
-                        str(output),
-                    ],
-                    check=True,
-                )
+                prepare_preview_installer(output)
                 generated = output.read_text(encoding="utf-8")
                 self.assertNotEqual(generated, source)
                 self.assertEqual(generated.replace(preview, default), source)
                 self.assertEqual((ROOT / name).read_text(encoding="utf-8"), source)
-
-    def test_preview_asset_defaults_and_overrides(self):
-        for version in (None, "latest", "2.7.0", "preview"):
-            for custom in (False, True):
-                with self.subTest(version=version, custom=custom):
-                    self.run_installer(
-                        version, preview_asset=True, existing=False, custom=custom
-                    )
-        for failure in ("download", "missing"):
-            with self.subTest(failure=failure):
-                self.run_installer(preview_asset=True, failure=failure)
 
     def test_preview_fresh_install(self):
         self.run_installer("preview", existing=False)
@@ -369,8 +332,10 @@ cp "$TEST_ARCHIVE" "$2"
 
     def test_preview_failure_preserves_install(self):
         for failure in ("download", "missing"):
-            with self.subTest(failure=failure):
+            with self.subTest(installer="stable", failure=failure):
                 self.run_installer("preview", failure=failure)
+            with self.subTest(installer="preview", failure=failure):
+                self.run_installer(preview_asset=True, failure=failure)
 
 
 if __name__ == "__main__":

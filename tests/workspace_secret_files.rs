@@ -170,7 +170,17 @@ impl Fixture {
         .arg(mode);
         cmd
     }
-    fn export(&self) -> Command {
+    #[track_caller]
+    fn run_with_exit_code(&self, mode: &str, code: i32) -> Output {
+        let output = self
+            .run(mode)
+            .env("PROBE_EXIT", code.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{mode}: {output:?}");
+        output
+    }
+    fn export_groups(&self, mode: &str, groups: &[&str]) -> Command {
         let mut cmd = self.command();
         cmd.args([
             "env",
@@ -179,13 +189,15 @@ impl Fixture {
             "--format",
             "files",
             "--mode",
-            "test",
-            "--file-group",
-            "signing",
-            "--file-group",
-            "account",
+            mode,
         ]);
+        for group in groups {
+            cmd.args(["--file-group", group]);
+        }
         cmd
+    }
+    fn export(&self) -> Command {
+        self.export_groups("test", &["signing", "account"])
     }
     fn blocked_export(&self) -> Child {
         self.export()
@@ -213,6 +225,60 @@ impl Fixture {
     fn release_export(&self) {
         fs::write(self.root.join("export-release"), "go").unwrap();
     }
+    fn sealed() -> Self {
+        let fixture = Self::new();
+        fixture.prepare();
+        fixture
+    }
+
+    #[track_caller]
+    fn assert_exported_files(&self) {
+        assert_eq!(
+            fs::read(self.root.join(".signing/key")).unwrap(),
+            [0, 255, 10, 13, 128]
+        );
+        assert!(
+            fs::read(self.root.join("other/password"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[track_caller]
+    fn assert_plaintext_dirs_absent(&self) {
+        for name in [".signing", "other"] {
+            assert!(!self.root.join(name).exists(), "{name} should be absent");
+        }
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_mode(&self, relative: &str, expected: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let actual = fs::metadata(self.root.join(relative))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(actual, expected, "{relative}");
+    }
+
+    fn configure_phone_identity(&self) -> PathBuf {
+        let identity = self.root.join("identity.txt");
+        fs::write(&identity, "AGE-PLUGIN-PHONE-1EXAMPLE\n").unwrap();
+        let mut config: toml::Table = toml::from_str("schema_version=2").unwrap();
+        config.insert(
+            "age_identity".into(),
+            identity.to_string_lossy().as_ref().into(),
+        );
+        fs::write(
+            self.root.join("state/config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        identity
+    }
+
     fn prepare(&self) {
         good(self.seal(&["--remove-plaintext"]));
         fs::remove_dir(self.root.join(".signing")).unwrap();
@@ -240,27 +306,14 @@ fn error(output: Output, expected: &str) {
 #[test]
 fn file_groups_clean_unreadable_owned_plaintext_before_propagating_child_status() {
     for code in [0, 42] {
-        let f = Fixture::new();
-        f.prepare();
-        let output = f
-            .run("unreadable")
-            .env("PROBE_EXIT", code.to_string())
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let f = Fixture::sealed();
+        f.run_with_exit_code("unreadable", code);
         assert!(!f.root.join(".signing/key").exists());
-        assert!(!f.root.join(".signing").exists());
-        assert!(!f.root.join("other").exists());
+        f.assert_plaintext_dirs_absent();
     }
     // Permission-independent inspection must still preserve a substituted file.
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     error(
         f.run("replace-unreadable").output().unwrap(),
         "plaintext target was replaced",
@@ -273,20 +326,8 @@ fn file_groups_clean_unreadable_owned_plaintext_before_propagating_child_status(
 #[test]
 fn file_groups_age_keeps_phone_authorization_interactive_and_stdout_binary() {
     use base64::Engine;
-    let f = Fixture::new();
-    f.prepare();
-    let identity = f.root.join("identity.txt");
-    fs::write(&identity, "AGE-PLUGIN-PHONE-1EXAMPLE\n").unwrap();
-    let mut config: toml::Table = toml::from_str("schema_version=2").unwrap();
-    config.insert(
-        "age_identity".into(),
-        identity.to_string_lossy().as_ref().into(),
-    );
-    fs::write(
-        f.root.join("state/config.toml"),
-        toml::to_string(&config).unwrap(),
-    )
-    .unwrap();
+    let f = Fixture::sealed();
+    let identity = f.configure_phone_identity();
     let cipher = format!(
         "age:{}",
         base64::engine::general_purpose::STANDARD.encode(b"age-encryption.org/v1\nfixture")
@@ -340,10 +381,8 @@ fn file_groups_seal_and_run_binary_empty_multiple_modes_and_exit_codes() {
     assert!(f.root.join(".secrets/prod/key.enc").exists());
     f.prepare();
     good(f.run("check").output().unwrap());
-    assert!(!f.root.join(".signing").exists());
-    assert!(!f.root.join("other").exists());
-    let out = f.run("check").env("PROBE_EXIT", "23").output().unwrap();
-    assert_eq!(out.status.code(), Some(23));
+    f.assert_plaintext_dirs_absent();
+    f.run_with_exit_code("check", 23);
     assert!(!f.root.join(".signing/key").exists());
     let out = f
         .command()
@@ -560,21 +599,7 @@ fn file_group_previews_escape_paths_without_changing_io_or_streams() {
                 .any(|line| line == format!("Would decrypt temporarily {from} -> {to}"))
         );
         assert!(!f.root.join(target).exists());
-        let exported = f
-            .command()
-            .args([
-                "env",
-                "workspace",
-                "export",
-                "--format",
-                "files",
-                "--mode",
-                "test",
-                "--file-group",
-                "signing",
-            ])
-            .output()
-            .unwrap();
+        let exported = f.export_groups("test", &["signing"]).output().unwrap();
         assert!(exported.status.success(), "{exported:?}");
         let text = String::from_utf8(exported.stdout).unwrap();
         assert_eq!(text.lines().count(), 2, "{text:?}");
@@ -629,19 +654,8 @@ fn file_groups_verification_and_decryption_failures_preserve_plaintext() {
 fn file_groups_accept_targets_removed_by_child_and_keep_exit_status() {
     for mode in ["remove", "remove-parent"] {
         for code in [0, 42] {
-            let f = Fixture::new();
-            f.prepare();
-            let output = f
-                .run(mode)
-                .env("PROBE_EXIT", code.to_string())
-                .output()
-                .unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(code),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let f = Fixture::sealed();
+            let output = f.run_with_exit_code(mode, code);
             assert!(!String::from_utf8_lossy(&output.stderr).contains("cleanup failed"));
             assert!(!f.root.join(".signing").exists());
             // A child-removed target must not prevent cleanup of another mapping.
@@ -652,8 +666,7 @@ fn file_groups_accept_targets_removed_by_child_and_keep_exit_status() {
 
 #[test]
 fn file_groups_preserve_replacement_directories_during_cleanup() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     error(f.run("replace-directory").output().unwrap(), "cleanup");
     assert!(f.root.join(".signing/key").is_dir());
     assert!(!f.root.join("other").exists());
@@ -662,8 +675,7 @@ fn file_groups_preserve_replacement_directories_during_cleanup() {
 #[cfg(unix)]
 #[test]
 fn file_groups_preserve_dangling_replacement_links_during_cleanup() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     error(f.run("replace-dangling-link").output().unwrap(), "cleanup");
     assert!(
         fs::symlink_metadata(f.root.join(".signing/key"))
@@ -677,8 +689,7 @@ fn file_groups_preserve_dangling_replacement_links_during_cleanup() {
 
 #[test]
 fn file_groups_refuse_existing_targets_and_preserve_replacements() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     fs::create_dir(f.root.join(".signing")).unwrap();
     fs::write(f.root.join(".signing/key"), "existing").unwrap();
     error(f.run("check").output().unwrap(), "already exists");
@@ -692,40 +703,52 @@ fn file_groups_refuse_existing_targets_and_preserve_replacements() {
     assert!(!f.root.join("other").exists());
 }
 
-#[test]
-fn file_groups_reject_workspace_case_aliases_before_backend_or_deletion() {
-    for (from, to) in [
-        ("target='.signing/key'", "target='SHINE.WORKSPACE.TOML'"),
-        (
-            "source='.secrets/{mode}/key.enc'",
-            "source='SHINE.WORKSPACE.TOML'",
-        ),
+fn assert_workspace_alias_rejected(workspace: Option<&str>, alias: &str) {
+    for (field, mapped_path) in [
+        ("source", ".secrets/{mode}/key.enc"),
+        ("target", ".signing/key"),
     ] {
         let f = Fixture::new();
-        let path = f.root.join("shine.workspace.toml");
-        let contents = fs::read_to_string(&path).unwrap().replace(from, to);
+        let default_path = f.root.join("shine.workspace.toml");
+        let path = f.root.join(workspace.unwrap_or("shine.workspace.toml"));
+        let contents = fs::read_to_string(&default_path).unwrap().replace(
+            &format!("{field}='{mapped_path}'"),
+            &format!("{field}='{alias}'"),
+        );
         fs::write(&path, &contents).unwrap();
         let log = f.root.join("backend-called");
         for dry_run in [false, true] {
-            let mut cmd = f.command();
-            cmd.args([
+            let mut seal = f.command();
+            seal.args([
                 "env",
                 "secret",
                 "seal",
                 "--file-group",
                 "signing",
                 "--remove-plaintext",
-            ])
-            .env("PROBE_BACKEND_LOG", &log);
-            if dry_run {
-                cmd.arg("--dry-run");
+            ]);
+            for mut command in [seal, f.export()] {
+                if workspace.is_some() {
+                    command.arg("--workspace").arg(&path);
+                }
+                if dry_run {
+                    command.arg("--dry-run");
+                }
+                error(
+                    command.env("PROBE_BACKEND_LOG", &log).output().unwrap(),
+                    "mapping overlaps workspace file",
+                );
+                assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+                assert!(!log.exists());
+                assert!(!f.root.join(".secrets").exists());
             }
-            error(cmd.output().unwrap(), "mapping overlaps workspace file");
-            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
-            assert!(!log.exists());
-            assert!(!f.root.join(".secrets").exists());
         }
     }
+}
+
+#[test]
+fn file_groups_reject_workspace_case_aliases_before_backend_or_deletion() {
+    assert_workspace_alias_rejected(None, "SHINE.WORKSPACE.TOML");
 }
 
 #[test]
@@ -734,49 +757,7 @@ fn file_groups_reject_unicode_workspace_aliases_before_backend_or_deletion() {
         ("unicode-\u{e9}.toml", "unicode-e\u{301}.toml"),
         ("unicode-e\u{301}.toml", "unicode-\u{e9}.toml"),
     ] {
-        for field in ["source", "target"] {
-            let f = Fixture::new();
-            let path = f.root.join(name);
-            let original = fs::read_to_string(f.root.join("shine.workspace.toml")).unwrap();
-            let from = if field == "source" {
-                "source='.secrets/{mode}/key.enc'"
-            } else {
-                "target='.signing/key'"
-            };
-            let contents = original.replace(from, &format!("{field}='{alias}'"));
-            fs::write(&path, &contents).unwrap();
-            let log = f.root.join("backend-called");
-            for dry_run in [false, true] {
-                let mut cmd = f.command();
-                cmd.args([
-                    "env",
-                    "secret",
-                    "seal",
-                    "--file-group",
-                    "signing",
-                    "--remove-plaintext",
-                    "--workspace",
-                ])
-                .arg(&path)
-                .env("PROBE_BACKEND_LOG", &log);
-                if dry_run {
-                    cmd.arg("--dry-run");
-                }
-                error(cmd.output().unwrap(), "mapping overlaps workspace file");
-                let mut export = f.export();
-                export
-                    .arg("--workspace")
-                    .arg(&path)
-                    .env("PROBE_BACKEND_LOG", &log);
-                if dry_run {
-                    export.arg("--dry-run");
-                }
-                error(export.output().unwrap(), "mapping overlaps workspace file");
-                assert_eq!(fs::read_to_string(&path).unwrap(), contents);
-                assert!(!log.exists());
-                assert!(!f.root.join(".secrets").exists());
-            }
-        }
+        assert_workspace_alias_rejected(Some(name), alias);
     }
 }
 
@@ -822,23 +803,11 @@ fn file_groups_reject_unsafe_paths_modes_versions_and_missing_groups() {
 #[test]
 fn file_groups_require_git_ignored_untracked_plaintext() {
     let f = Fixture::new();
-    good(
-        Command::new("git")
-            .current_dir(&f.root)
-            .arg("init")
-            .output()
-            .unwrap(),
-    );
+    fixture_git(&f.root, &["init"]);
     error(f.seal(&[]), "must be ignored");
     fs::write(f.root.join(".gitignore"), ".signing/\nother/\n").unwrap();
     good(f.seal(&[]));
-    good(
-        Command::new("git")
-            .current_dir(&f.root)
-            .args(["add", "--force", ".signing/key"])
-            .output()
-            .unwrap(),
-    );
+    fixture_git(&f.root, &["add", "--force", ".signing/key"]);
     error(f.seal(&[]), "is tracked");
 }
 
@@ -860,8 +829,7 @@ fn file_groups_reject_tracked_case_and_unicode_aliases_before_decryption() {
         (".signing/k\u{e9}y", ".signing/ke\u{301}y"),
         (".signing/ke\u{301}y", ".signing/k\u{e9}y"),
     ] {
-        let f = Fixture::new();
-        f.prepare();
+        let f = Fixture::sealed();
         fixture_git(&f.root, &["init"]);
         // Keep the exact Unicode spelling in the index on macOS too.
         fixture_git(&f.root, &["config", "core.precomposeunicode", "false"]);
@@ -914,8 +882,7 @@ fn file_groups_reject_tracked_case_and_unicode_aliases_before_decryption() {
 
 #[test]
 fn file_groups_check_nested_git_targets_even_outside_a_parent_repository() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     // The signing target's parent is absent: discover from its closest existing ancestor.
     fs::create_dir(f.root.join("other")).unwrap();
     fixture_git(&f.root.join("other"), &["init"]);
@@ -950,8 +917,7 @@ fn file_groups_check_nested_git_targets_even_outside_a_parent_repository() {
 
 #[test]
 fn file_groups_stop_on_git_discovery_errors_before_decrypting() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     fixture_git(&f.root, &["init"]);
     fs::write(f.root.join(".git/config"), "[broken\n").unwrap();
     let log = f.root.join("backend-log");
@@ -1008,8 +974,7 @@ fn file_groups_accept_only_confirmed_git_absence_at_mount_boundaries() {
         ),
         ("fatal: bad config\n".into(), "", "128", false, false),
     ] {
-        let f = Fixture::new();
-        f.prepare();
+        let f = Fixture::sealed();
         if marker {
             fs::write(f.root.join(".git"), "gitdir: missing\n").unwrap();
         }
@@ -1044,8 +1009,7 @@ fn file_groups_accept_only_confirmed_git_absence_at_mount_boundaries() {
 
 #[test]
 fn file_groups_preserve_exact_child_stdout_and_keep_preview_on_stderr() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let output = f.run("output").output().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, [0, 255, 10, 13, 128]);
@@ -1072,7 +1036,7 @@ fn file_groups_preserve_exact_child_stdout_and_keep_preview_on_stderr() {
 #[cfg(unix)]
 #[test]
 fn file_groups_reject_links_and_create_private_files() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     let f = Fixture::new();
     fs::hard_link(f.root.join(".signing/key"), f.root.join("alias")).unwrap();
     error(f.seal(&[]), "hard link");
@@ -1090,22 +1054,8 @@ fn file_groups_reject_links_and_create_private_files() {
         .spawn()
         .unwrap();
     wait_for(&f.root.join("ready"));
-    assert_eq!(
-        fs::metadata(f.root.join(".signing/key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(f.root.join(".signing"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    f.assert_mode(".signing/key", 0o600);
+    f.assert_mode(".signing", 0o700);
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
@@ -1116,8 +1066,7 @@ fn file_groups_reject_links_and_create_private_files() {
 #[cfg(unix)]
 #[test]
 fn file_groups_serialize_conflicting_runs_and_clean_on_interrupt() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let child = f
         .run("wait")
         .stdout(Stdio::null())
@@ -1133,8 +1082,7 @@ fn file_groups_serialize_conflicting_runs_and_clean_on_interrupt() {
     }
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130));
-    assert!(!f.root.join(".signing").exists());
-    assert!(!f.root.join("other").exists());
+    f.assert_plaintext_dirs_absent();
     good(f.run("check").output().unwrap());
 }
 
@@ -1223,8 +1171,7 @@ fn file_groups_cli_rejects_conflicting_or_unscoped_flags() {
 #[test]
 fn file_groups_roll_back_partial_materialization_and_keep_failed_child_status() {
     use std::os::unix::fs::PermissionsExt;
-    let mut f = Fixture::new();
-    f.prepare();
+    let mut f = Fixture::sealed();
     fs::create_dir(f.root.join("other")).unwrap();
     fs::set_permissions(f.root.join("other"), fs::Permissions::from_mode(0o500)).unwrap();
     let output = f.run("check").output().unwrap();
@@ -1235,8 +1182,7 @@ fn file_groups_roll_back_partial_materialization_and_keep_failed_child_status() 
     let root = f.root.with_extension("display\nFORGED=path\r\t\u{1b}中文");
     fs::rename(&f.root, &root).unwrap();
     f.root = root;
-    let output = f.run("replace").env("PROBE_EXIT", "42").output().unwrap();
-    assert_eq!(output.status.code(), Some(42));
+    let output = f.run_with_exit_code("replace", 42);
     assert!(output.stdout.is_empty(), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("cleanup failed"));
@@ -1284,32 +1230,13 @@ fn file_export_persists_binary_and_empty_files_without_changing_inputs() {
         let source = f.root.join(format!(".secrets/{mode}/key.enc"));
         let cipher = fs::read(&source).unwrap();
         let output = f
-            .command()
-            .args([
-                "env",
-                "workspace",
-                "export",
-                "--format",
-                "files",
-                "--mode",
-                mode,
-                "--file-group",
-                "signing",
-                "--file-group",
-                "account",
-                "--file-group",
-                "signing",
-            ])
+            .export_groups(mode, &["signing", "account", "signing"])
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&output.stdout).contains("Exported 2 files"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("remain on disk"));
         good(output);
-        assert_eq!(
-            fs::read(f.root.join(".signing/key")).unwrap(),
-            [0, 255, 10, 13, 128]
-        );
-        assert!(fs::read(f.root.join("other/password")).unwrap().is_empty());
+        f.assert_exported_files();
         assert_eq!(fs::read(source).unwrap(), cipher);
         assert_eq!(
             fs::read(f.root.join("shine.workspace.toml")).unwrap(),
@@ -1332,20 +1259,7 @@ fn file_export_persists_binary_and_empty_files_without_changing_inputs() {
             "plaintext target already exists",
         );
         error(
-            f.command()
-                .args([
-                    "env",
-                    "workspace",
-                    "export",
-                    "--format",
-                    "files",
-                    "--mode",
-                    mode,
-                    "--file-group",
-                    "signing",
-                ])
-                .output()
-                .unwrap(),
+            f.export_groups(mode, &["signing"]).output().unwrap(),
             "plaintext target already exists",
         );
     }
@@ -1353,8 +1267,7 @@ fn file_export_persists_binary_and_empty_files_without_changing_inputs() {
 
 #[test]
 fn file_export_preview_and_preflight_never_decrypt_or_compile_env_sources() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let workspace = f.root.join("shine.workspace.toml");
     let text = fs::read_to_string(&workspace)
         .unwrap()
@@ -1377,8 +1290,7 @@ fn file_export_preview_and_preflight_never_decrypt_or_compile_env_sources() {
 
 #[test]
 fn file_export_invalid_selection_and_existing_targets_fail_before_backend() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let log = f.root.join("backend-log");
     error(
         f.export()
@@ -1389,18 +1301,7 @@ fn file_export_invalid_selection_and_existing_targets_fail_before_backend() {
         "unknown file group",
     );
     let output = f
-        .command()
-        .args([
-            "env",
-            "workspace",
-            "export",
-            "--format",
-            "files",
-            "--mode",
-            "missing",
-            "--file-group",
-            "signing",
-        ])
+        .export_groups("missing", &["signing"])
         .env("PROBE_BACKEND_LOG", &log)
         .output()
         .unwrap();
@@ -1422,8 +1323,7 @@ fn file_export_invalid_selection_and_existing_targets_fail_before_backend() {
 #[test]
 fn file_export_decrypt_failure_and_snapshot_changes_leave_no_plaintext() {
     for mutation in ["decrypt", "second-decrypt", "workspace", "ciphertext"] {
-        let f = Fixture::new();
-        f.prepare();
+        let f = Fixture::sealed();
         let mut cmd = f.export();
         let expected = match mutation {
             "decrypt" => {
@@ -1446,15 +1346,13 @@ fn file_export_decrypt_failure_and_snapshot_changes_leave_no_plaintext() {
         let output = cmd.output().unwrap();
         assert!(!String::from_utf8_lossy(&output.stderr).contains("must-not-leak-plaintext"));
         error(output, expected);
-        assert!(!f.root.join(".signing").exists());
-        assert!(!f.root.join("other").exists());
+        f.assert_plaintext_dirs_absent();
     }
 }
 
 #[test]
 fn file_export_rechecks_late_targets_and_shares_locks_across_config_scopes() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let mut first = f.blocked_export();
     f.await_export(&mut first);
     let second_state = f.root.join("second-state");
@@ -1488,8 +1386,7 @@ fn file_export_rechecks_late_targets_and_shares_locks_across_config_scopes() {
 #[test]
 fn file_export_git_policy_follows_nested_targets_and_fails_closed() {
     for policy in ["ignored", "unignored", "tracked", "broken"] {
-        let f = Fixture::new();
-        f.prepare();
+        let f = Fixture::sealed();
         fixture_git(&f.root, &["init"]);
         fs::write(f.root.join(".gitignore"), ".signing/\nother/\n").unwrap();
         fs::create_dir(f.root.join("other")).unwrap();
@@ -1529,40 +1426,24 @@ fn file_export_git_policy_follows_nested_targets_and_fails_closed() {
 #[cfg(unix)]
 #[test]
 fn file_export_uses_private_permissions_and_rejects_links() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let f = Fixture::new();
-    f.prepare();
+    use std::os::unix::fs::symlink;
+    let f = Fixture::sealed();
     symlink("missing", f.root.join("other")).unwrap();
     error(f.export().output().unwrap(), "linked file-group path");
     fs::remove_file(f.root.join("other")).unwrap();
     good(f.export().output().unwrap());
     for target in [".signing/key", "other/password"] {
-        assert_eq!(
-            fs::metadata(f.root.join(target))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        f.assert_mode(target, 0o600);
     }
     for directory in [".signing", "other"] {
-        assert_eq!(
-            fs::metadata(f.root.join(directory))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        f.assert_mode(directory, 0o700);
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn file_export_interrupt_during_authorization_releases_locks() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let mut child = f.blocked_export();
     f.await_export(&mut child);
     unsafe {
@@ -1572,28 +1453,15 @@ fn file_export_interrupt_during_authorization_releases_locks() {
         child.wait_with_output().unwrap(),
         "file-group preparation interrupted",
     );
-    assert!(!f.root.join(".signing").exists());
-    assert!(!f.root.join("other").exists());
+    f.assert_plaintext_dirs_absent();
     good(f.export().output().unwrap());
 }
 
 #[test]
 fn file_export_age_preserves_binary_files_and_phone_authorization() {
     use base64::{Engine, engine::general_purpose::STANDARD as B64};
-    let f = Fixture::new();
-    f.prepare();
-    let identity = f.root.join("identity.txt");
-    fs::write(&identity, "AGE-PLUGIN-PHONE-1EXAMPLE\n").unwrap();
-    let mut config: toml::Table = toml::from_str("schema_version=2").unwrap();
-    config.insert(
-        "age_identity".into(),
-        identity.to_string_lossy().as_ref().into(),
-    );
-    fs::write(
-        f.root.join("state/config.toml"),
-        toml::to_string(&config).unwrap(),
-    )
-    .unwrap();
+    let f = Fixture::sealed();
+    f.configure_phone_identity();
     for (name, payload) in [("key", &b"fixture"[..]), ("password", &b"empty"[..])] {
         let bytes = [b"age-encryption.org/v1\n".as_slice(), payload].concat();
         let cipher = format!("age:{}", B64.encode(bytes));
@@ -1607,11 +1475,7 @@ fn file_export_age_preserves_binary_files_and_phone_authorization() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("phone-authorization-prompt"));
     assert!(!output.stdout.contains(&255));
     good(output);
-    assert_eq!(
-        fs::read(f.root.join(".signing/key")).unwrap(),
-        [0, 255, 10, 13, 128]
-    );
-    assert!(fs::read(f.root.join("other/password")).unwrap().is_empty());
+    f.assert_exported_files();
 }
 
 // Frozen hybrid wire fixture: the stand-in GPG wrapper transports the data key;
@@ -1655,8 +1519,7 @@ fn hybrid_file_fixture(plaintext: &[u8]) -> String {
 #[test]
 fn file_export_hybrid_honors_local_preference_and_never_falls_back_on_failure() {
     for fail in [false, true] {
-        let f = Fixture::new();
-        f.prepare();
+        let f = Fixture::sealed();
         fs::write(
             f.root.join("state/config.toml"),
             "schema_version=2\nhybrid_decrypt_backend='age'\n",
@@ -1682,23 +1545,17 @@ fn file_export_hybrid_honors_local_preference_and_never_falls_back_on_failure() 
         assert!(!String::from_utf8_lossy(&output.stderr).contains("must-not-leak-plaintext"));
         if fail {
             error(output, "file decryption failed");
-            assert!(!f.root.join(".signing").exists());
-            assert!(!f.root.join("other").exists());
+            f.assert_plaintext_dirs_absent();
         } else {
             good(output);
-            assert_eq!(
-                fs::read(f.root.join(".signing/key")).unwrap(),
-                [0, 255, 10, 13, 128]
-            );
-            assert!(fs::read(f.root.join("other/password")).unwrap().is_empty());
+            f.assert_exported_files();
         }
     }
 }
 
 #[test]
 fn file_export_concurrent_invocations_have_one_successful_owner() {
-    let f = Fixture::new();
-    f.prepare();
+    let f = Fixture::sealed();
     let mut first = f.blocked_export();
     f.await_export(&mut first);
     error(
@@ -1711,9 +1568,5 @@ fn file_export_concurrent_invocations_have_one_successful_owner() {
         f.export().output().unwrap(),
         "plaintext target already exists",
     );
-    assert_eq!(
-        fs::read(f.root.join(".signing/key")).unwrap(),
-        [0, 255, 10, 13, 128]
-    );
-    assert!(fs::read(f.root.join("other/password")).unwrap().is_empty());
+    f.assert_exported_files();
 }

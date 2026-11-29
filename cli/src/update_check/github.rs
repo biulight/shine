@@ -8,9 +8,8 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-/// Defense-in-depth cap on downloaded release archives; the real binaries
-/// are a few MB, so anything past this points at a corrupted or malicious asset.
-const MAX_RELEASE_ASSET_BYTES: u64 = 200 * 1024 * 1024;
+/// Maximum size of a compressed release archive downloaded by self-upgrade.
+pub(super) const MAX_RELEASE_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct GithubRelease {
@@ -116,9 +115,13 @@ pub(super) async fn fetch_release(channel: ReleaseChannel) -> Result<GithubRelea
     })
 }
 
-pub(super) async fn download_asset_bytes(download_url: &str) -> Result<Vec<u8>> {
-    let client = github_client()?;
-    let response = client
+pub(super) async fn download_asset_bytes(
+    client: &reqwest::Client,
+    download_url: &str,
+    limit: u64,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>> {
+    let mut response = client
         .get(download_url)
         .send()
         .await
@@ -133,30 +136,35 @@ pub(super) async fn download_asset_bytes(download_url: &str) -> Result<Vec<u8>> 
         );
     }
 
-    if let Some(len) = response.content_length()
-        && len > MAX_RELEASE_ASSET_BYTES
+    let total = response.content_length();
+    if let Some(len) = total
+        && len > limit
     {
         bail!(
-            "release asset at {download_url} reports {len} bytes, exceeding the {MAX_RELEASE_ASSET_BYTES}-byte limit"
+            "release asset at {download_url} reports {len} bytes, exceeding the {limit}-byte limit"
         );
     }
 
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    progress(0, total);
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .context("failed to read release asset bytes")?;
-
-    if bytes.len() as u64 > MAX_RELEASE_ASSET_BYTES {
-        bail!(
-            "release asset at {download_url} is {} bytes, exceeding the {MAX_RELEASE_ASSET_BYTES}-byte limit",
-            bytes.len()
-        );
+        .context("failed to read release asset bytes")?
+    {
+        let received = bytes.len() as u64 + chunk.len() as u64;
+        if received > limit {
+            bail!(
+                "release asset at {download_url} is {received} bytes, exceeding the {limit}-byte limit"
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+        progress(received, total);
     }
-
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
-fn github_client() -> Result<reqwest::Client> {
+pub(super) fn github_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .default_headers(default_headers()?)
         .timeout(Duration::from_secs(30))
@@ -331,52 +339,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn github_auth_token_uses_github_token_first() {
-        let token = github_auth_token_from_vars(|name| match name {
-            "GITHUB_TOKEN" => Some(" github-value ".to_string()),
-            "GH_TOKEN" => Some("gh-value".to_string()),
-            _ => None,
-        });
-
-        assert_eq!(token.as_deref(), Some("github-value"));
-    }
-
-    #[test]
-    fn github_auth_token_uses_gh_token_when_github_token_is_absent() {
-        let token = github_auth_token_from_vars(|name| match name {
-            "GH_TOKEN" => Some("gh-value".to_string()),
-            _ => None,
-        });
-
-        assert_eq!(token.as_deref(), Some("gh-value"));
-    }
-
-    #[test]
-    fn github_auth_token_ignores_empty_values() {
-        let token = github_auth_token_from_vars(|name| match name {
-            "GITHUB_TOKEN" => Some("  ".to_string()),
-            "GH_TOKEN" => Some("gh-value".to_string()),
-            _ => None,
-        });
-
-        assert_eq!(token.as_deref(), Some("gh-value"));
-    }
-
-    #[test]
-    fn github_auth_token_returns_none_without_token() {
-        assert_eq!(github_auth_token_from_vars(|_| None), None);
-    }
-
-    #[test]
-    fn auth_mode_tracks_token_presence_without_storing_token_value() {
-        assert_eq!(auth_mode_from_vars(|_| None), AuthMode::Anonymous);
-        assert_eq!(
-            auth_mode_from_vars(|name| match name {
-                "GH_TOKEN" => Some(" token ".to_string()),
+    fn github_auth_token_and_mode_follow_the_first_nonblank_token() {
+        for (github, gh, expected) in [
+            (
+                Some(" github-value "),
+                Some("gh-value"),
+                Some("github-value"),
+            ),
+            (None, Some("gh-value"), Some("gh-value")),
+            (None, Some(" token "), Some("token")),
+            (Some("  "), Some("gh-value"), Some("gh-value")),
+            (None, None, None),
+        ] {
+            let lookup = |name: &str| match name {
+                "GITHUB_TOKEN" => github.map(str::to_owned),
+                "GH_TOKEN" => gh.map(str::to_owned),
                 _ => None,
-            }),
-            AuthMode::Token
-        );
+            };
+            assert_eq!(
+                github_auth_token_from_vars(lookup).as_deref(),
+                expected,
+                "GITHUB_TOKEN={github:?}, GH_TOKEN={gh:?}"
+            );
+            let mode = if expected.is_some() {
+                AuthMode::Token
+            } else {
+                AuthMode::Anonymous
+            };
+            assert_eq!(auth_mode_from_vars(lookup), mode);
+        }
     }
 
     #[test]
@@ -410,49 +401,45 @@ mod tests {
     }
 
     #[test]
-    fn github_api_error_extracts_rate_limit_reset_for_primary_limit() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-        headers.insert("x-ratelimit-reset", HeaderValue::from_static("1780937643"));
-        let err = anyhow!(GithubApiError::from_response(
-            ReleaseChannel::Stable,
-            reqwest::StatusCode::FORBIDDEN,
-            &headers,
-            r#"{"message":"API rate limit exceeded"}"#,
-        ));
+    fn rate_limit_status_and_reset_depend_on_http_status_and_remaining_quota() {
+        use reqwest::StatusCode;
+        let response = |status, remaining, body| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-ratelimit-remaining", HeaderValue::from_static(remaining));
+            headers.insert("x-ratelimit-reset", HeaderValue::from_static("1780937643"));
+            anyhow!(GithubApiError::from_response(
+                ReleaseChannel::Stable,
+                status,
+                &headers,
+                body
+            ))
+        };
 
-        assert_eq!(
-            rate_limit_http_status(&err),
-            Some(reqwest::StatusCode::FORBIDDEN)
+        let limited = response(
+            StatusCode::FORBIDDEN,
+            "0",
+            r#"{"message":"API rate limit exceeded"}"#,
         );
         assert_eq!(
-            rate_limit_reset_from_error(&err, 1_780_000_000),
+            rate_limit_http_status(&limited),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            rate_limit_reset_from_error(&limited, 1_780_000_000),
             Some(1_780_937_643)
         );
-    }
 
-    #[test]
-    fn github_api_error_ignores_non_rate_limit_responses() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("12"));
-        headers.insert("x-ratelimit-reset", HeaderValue::from_static("1780937643"));
-        let err = anyhow!(GithubApiError::from_response(
-            ReleaseChannel::Stable,
-            reqwest::StatusCode::FORBIDDEN,
-            &headers,
-            r#"{"message":"forbidden"}"#,
-        ));
-        assert_eq!(rate_limit_http_status(&err), None);
-        assert_eq!(rate_limit_reset_from_error(&err, 1_780_000_000), None);
-
-        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-        let err = anyhow!(GithubApiError::from_response(
-            ReleaseChannel::Stable,
-            reqwest::StatusCode::BAD_GATEWAY,
-            &headers,
-            "gateway failure",
-        ));
-        assert_eq!(rate_limit_reset_from_error(&err, 1_780_000_000), None);
+        for error in [
+            response(StatusCode::FORBIDDEN, "12", r#"{"message":"forbidden"}"#),
+            response(StatusCode::BAD_GATEWAY, "0", "gateway failure"),
+        ] {
+            assert_eq!(rate_limit_http_status(&error), None, "{error}");
+            assert_eq!(
+                rate_limit_reset_from_error(&error, 1_780_000_000),
+                None,
+                "{error}"
+            );
+        }
     }
 
     #[test]

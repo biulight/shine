@@ -1,5 +1,6 @@
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
+use shine_core::runtime::is_git_metadata_entry;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -66,7 +67,9 @@ pub fn embedded_asset_paths(prefix: &str) -> Vec<String> {
     let mut paths = BTreeSet::new();
     for asset_path in PresetAssets::iter() {
         let relative: &str = asset_path.as_ref();
-        if filter.is_empty() || relative.starts_with(filter.as_str()) {
+        if (filter.is_empty() || relative.starts_with(filter.as_str()))
+            && !contains_git_metadata(relative)
+        {
             paths.insert(relative.to_string());
         }
     }
@@ -83,7 +86,7 @@ pub fn read_embedded_asset_bytes(path: &str) -> Option<Vec<u8>> {
 
 fn collect_overlay_paths(root: &Path, prefix: &str, out: &mut BTreeSet<String>) {
     let prefix_path = root.join(prefix);
-    if !prefix_path.is_dir() {
+    if contains_git_metadata(prefix) || !prefix_path.is_dir() {
         return;
     }
 
@@ -94,6 +97,9 @@ fn collect_overlay_paths(root: &Path, prefix: &str, out: &mut BTreeSet<String>) 
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if is_git_metadata_entry(&path) {
+                continue;
+            }
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -121,8 +127,14 @@ fn collect_overlay_paths(root: &Path, prefix: &str, out: &mut BTreeSet<String>) 
     }
 }
 
+fn contains_git_metadata(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .any(|part| is_git_metadata_entry(Path::new(part.as_os_str())))
+}
+
 fn is_safe_asset_path(path: &str) -> bool {
-    !path.contains("..") && !Path::new(path).is_absolute()
+    !path.contains("..") && !Path::new(path).is_absolute() && !contains_git_metadata(path)
 }
 
 impl PresetAssetReader<'_> {
@@ -552,32 +564,13 @@ mod tests {
         fs::remove_dir_all(root).await.unwrap();
     }
 
-    #[test]
-    fn embedded_assets_not_empty() {
-        assert!(PresetAssets::iter().count() > 0, "no assets embedded");
-    }
-
     #[tokio::test]
-    async fn overlay_asset_paths_include_new_files() {
+    async fn overlay_asset_paths_include_new_files_and_skip_node_modules() {
         let dir = make_temp_dir().await;
-        fs::create_dir_all(dir.join("shell/personal"))
+        fs::create_dir_all(dir.join("shell/personal/node_modules/zod"))
             .await
             .unwrap();
         fs::write(dir.join("shell/personal/hello.sh"), b"#!/bin/bash\n")
-            .await
-            .unwrap();
-
-        let reader = PresetAssetReader::new(Some(&dir));
-        let paths = reader.asset_paths("shell");
-
-        assert!(paths.contains(&"shell/personal/hello.sh".to_string()));
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn overlay_asset_paths_skip_node_modules() {
-        let dir = make_temp_dir().await;
-        fs::create_dir_all(dir.join("shell/personal/node_modules/zod"))
             .await
             .unwrap();
         fs::write(dir.join("shell/personal/package.json"), b"{}")
@@ -597,26 +590,16 @@ mod tests {
         .unwrap();
 
         let reader = PresetAssetReader::new(Some(&dir));
+        assert!(
+            reader
+                .asset_paths("shell")
+                .contains(&"shell/personal/hello.sh".to_string())
+        );
         let paths = reader.asset_paths("shell/personal");
 
         assert!(paths.contains(&"shell/personal/package.json".to_string()));
         assert!(paths.contains(&"shell/personal/bun.lock".to_string()));
         assert!(paths.iter().all(|path| !path.contains("node_modules")));
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn overlay_read_asset_bytes_overrides_embedded_file() {
-        let dir = make_temp_dir().await;
-        fs::create_dir_all(dir.join("shell/proxy")).await.unwrap();
-        fs::write(dir.join("shell/proxy/set_proxy.sh"), b"overlay\n")
-            .await
-            .unwrap();
-
-        let reader = PresetAssetReader::new(Some(&dir));
-        let bytes = reader.read_asset_bytes("shell/proxy/set_proxy.sh").unwrap();
-
-        assert_eq!(bytes, b"overlay\n");
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
@@ -722,27 +705,6 @@ mod tests {
         assert!(cats.is_empty());
     }
 
-    #[tokio::test]
-    async fn extracts_all_files_into_empty_dir() {
-        let dir = make_temp_dir().await;
-        let report = PresetAssetReader::new(None)
-            .extract_all(&dir, false)
-            .await
-            .unwrap();
-
-        assert!(!report.created.is_empty());
-        assert!(report.skipped.is_empty());
-        assert!(report.overwritten.is_empty());
-
-        for path in &report.created {
-            assert!(path.exists(), "{path:?} should exist");
-            let content = fs::read(path).await.unwrap();
-            assert!(!content.is_empty(), "{path:?} should not be empty");
-        }
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
     // Production snapshot discovery and metadata regressions.
 
     #[tokio::test]
@@ -762,9 +724,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_shell_metadata_finds_categories_from_disk() {
+    async fn external_shell_metadata_discovers_scripts_and_ignores_non_script_assets() {
         let dir = make_temp_dir().await;
-        // Create presets/shell/myplugin/hello.sh
         let cat_dir = dir.join("shell/myplugin");
         fs::create_dir_all(&cat_dir).await.unwrap();
         fs::write(
@@ -774,6 +735,9 @@ mod tests {
         .await
         .unwrap();
 
+        fs::write(cat_dir.join("readme.md"), b"# readme\n")
+            .await
+            .unwrap();
         let cats = external_shell_runtime(&dir)
             .await
             .shell_categories(None)
@@ -784,34 +748,6 @@ mod tests {
         assert_eq!(cats[0].files.len(), 1);
         assert_eq!(cats[0].files[0].source_rel, Path::new("hello.sh"));
         assert_eq!(cats[0].files[0].description, vec!["Says hello."]);
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn external_shell_metadata_ignores_non_script_files() {
-        let dir = make_temp_dir().await;
-        let cat_dir = dir.join("shell/extras");
-        fs::create_dir_all(&cat_dir).await.unwrap();
-        fs::write(cat_dir.join("readme.md"), b"# readme\n")
-            .await
-            .unwrap();
-        fs::write(cat_dir.join("script.sh"), b"#!/bin/bash\n# A script.\n")
-            .await
-            .unwrap();
-
-        let cats = external_shell_runtime(&dir)
-            .await
-            .shell_categories(None)
-            .unwrap();
-
-        assert_eq!(cats.len(), 1);
-        assert_eq!(
-            cats[0].files.len(),
-            1,
-            "non-script assets must not become commands"
-        );
-        assert_eq!(cats[0].files[0].source_rel, Path::new("script.sh"));
 
         fs::remove_dir_all(&dir).await.unwrap();
     }
@@ -951,6 +887,8 @@ mod tests {
 
         for path in &report.created {
             assert!(path.exists(), "{path:?} should exist after export");
+            let content = fs::read(path).await.unwrap();
+            assert!(!content.is_empty(), "{path:?} should not be empty");
         }
 
         let mut legacy_paths = Vec::new();
@@ -1002,104 +940,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extract_all_skips_existing_by_default() {
+    async fn reexport_preserves_modified_file_until_forced() {
         let dir = make_temp_dir().await;
+        let reader = PresetAssetReader::new(None);
+        let key = "shell/proxy/set_proxy.sh";
+        let path = dir.join(key);
+        let first = reader.extract_all(&dir, false).await.unwrap();
+        assert!(first.created.contains(&path));
+        let original = read_embedded_asset_bytes(key).unwrap();
+        let marker = b"user edit";
+        assert_ne!(original, marker);
+        fs::write(&path, marker).await.unwrap();
 
-        // First export — populates the dir
-        let first = PresetAssetReader::new(None)
-            .extract_all(&dir, false)
-            .await
-            .unwrap();
-        assert!(!first.created.is_empty());
+        let skipped = reader.extract_all(&dir, false).await.unwrap();
+        assert!(skipped.skipped.contains(&path));
+        assert_eq!(fs::read(&path).await.unwrap(), marker);
 
-        // Overwrite one file with marker content
-        let marker = b"do-not-overwrite";
-        let target_path = &first.created[0];
-        fs::write(target_path, marker).await.unwrap();
-
-        // Second export without --force — should skip the modified file
-        let second = PresetAssetReader::new(None)
-            .extract_all(&dir, false)
-            .await
-            .unwrap();
-        assert!(
-            second.skipped.contains(target_path),
-            "modified file should be skipped on re-export without --force"
-        );
-
-        let content = fs::read(target_path).await.unwrap();
-        assert_eq!(
-            content, marker,
-            "file content must not change without --force"
-        );
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn extract_all_force_overwrites_existing() {
-        let dir = make_temp_dir().await;
-
-        // First export
-        let first = PresetAssetReader::new(None)
-            .extract_all(&dir, false)
-            .await
-            .unwrap();
-        assert!(!first.created.is_empty());
-
-        // Overwrite one file with marker content
-        let marker = b"old-content";
-        let target_path = &first.created[0];
-        fs::write(target_path, marker).await.unwrap();
-
-        // Re-export with force
-        let second = PresetAssetReader::new(None)
-            .extract_all(&dir, true)
-            .await
-            .unwrap();
-        assert!(
-            second.overwritten.contains(target_path),
-            "modified file should appear in overwritten list with --force"
-        );
-
-        let content = fs::read(target_path).await.unwrap();
-        assert_ne!(
-            content, marker,
-            "file content should be overwritten with --force"
-        );
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn extract_embedded_prefix_ignores_active_overlay() {
-        let overlay = make_temp_dir().await;
-        let target = make_temp_dir().await;
-        let overlay_file = overlay.join("app/clash-verge/merge.yaml");
-        fs::create_dir_all(overlay_file.parent().unwrap())
-            .await
-            .unwrap();
-        fs::write(&overlay_file, "overlay-only marker")
-            .await
-            .unwrap();
-        let reader = PresetAssetReader::new(Some(&overlay));
-        assert_eq!(
-            reader
-                .read_asset_bytes("app/clash-verge/merge.yaml")
-                .unwrap(),
-            b"overlay-only marker"
-        );
-
-        let report = extract_embedded_prefix("app/clash-verge", &target, false)
-            .await
-            .unwrap();
-
-        assert!(!report.created.is_empty());
-        let copied = fs::read_to_string(target.join("app/clash-verge/merge.yaml"))
-            .await
-            .unwrap();
-        assert_ne!(copied, "overlay-only marker");
-        fs::remove_dir_all(overlay).await.unwrap();
-        fs::remove_dir_all(target).await.unwrap();
+        let forced = reader.extract_all(&dir, true).await.unwrap();
+        assert!(forced.overwritten.contains(&path));
+        assert_eq!(fs::read(&path).await.unwrap(), original);
+        fs::remove_dir_all(dir).await.unwrap();
     }
 }

@@ -11,7 +11,7 @@ mod uninstall;
 
 #[doc(hidden)]
 pub use deployment::{handle_launch_live, handle_render_live};
-pub(crate) use install::collect_update_lifecycle_result;
+pub(crate) use install::shell_update_lifecycle_from_rows;
 pub use install::{
     handle_completion_install, handle_init_template, handle_install_approved,
     handle_install_dry_run,
@@ -24,6 +24,7 @@ pub use recovery::handle_recover_approved;
 #[doc(hidden)]
 pub use report::handle_list_with_presets_note;
 pub use report::{ShellUpgradeReport, handle_info, handle_list};
+pub(crate) use report::{print_categories, print_info};
 pub use uninstall::handle_uninstall_approved;
 
 use anyhow::{Result, bail};

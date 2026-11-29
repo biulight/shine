@@ -37,12 +37,55 @@ impl Fixture {
         .unwrap();
         Self(root)
     }
+    const TOOL_SCRIPT: &str = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+
+    fn write_shell_tool(&self, category: &str, contents: &str) -> PathBuf {
+        let preset = self.0.join("state/presets/shell").join(category);
+        fs::create_dir_all(&preset).unwrap();
+        let script = Self::TOOL_SCRIPT;
+        fs::write(
+            preset.join("shine.toml"),
+            format!("[[files]]\nsource = '{script}'\ntarget = 'tool'\n"),
+        )
+        .unwrap();
+        fs::write(preset.join(script), contents).unwrap();
+        preset
+    }
+
+    fn installed_app_with_generator() -> Self {
+        let fixture = Self::new();
+        fixture.app(false);
+        success(&fixture.run(&["app", "install", "demo", "--yes"]));
+        fixture.app(true);
+        fixture
+    }
+
+    fn app_manifest_bytes(&self) -> Vec<u8> {
+        fs::read(self.0.join("state/app-manifest.toml")).unwrap()
+    }
+
+    #[track_caller]
+    fn assert_manual_app_unchanged(&self, manifest: &[u8], metadata: &str) {
+        assert_eq!(self.app_manifest_bytes(), manifest);
+        assert_eq!(
+            fs::read_to_string(self.0.join("destination/manual.txt")).unwrap(),
+            "manual-v1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(self.0.join("state/presets/app/demo/shine.toml")).unwrap(),
+            metadata
+        );
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
         command.args(args);
         self.run_command(command)
     }
     fn run_command(&self, mut command: Command) -> Output {
+        self.configure_command(&mut command).output().unwrap()
+    }
+    fn configure_command<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         command
             .current_dir(&self.0)
             .env("HOME", self.0.join("home"))
@@ -53,8 +96,6 @@ impl Fixture {
             .env_remove("SHINE_PRESETS")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            .output()
-            .unwrap()
     }
     fn app(&self, generated: bool) {
         let preset = self.0.join("state/presets/app/demo");
@@ -160,26 +201,28 @@ fn assert_hint_argv(command: &str, expected: &[&str]) {
     cli::commands::Cli::try_parse_from(expected).unwrap();
 }
 
+const LINE_ENDING_DIFFS: &[(&str, &str, &str)] = &[
+    (
+        "head\r\nold\r\nend\r\n",
+        "head\nnew\nend\n",
+        "@@ -1,3 +1,3 @@\n head\n-old\n+new\n end\n",
+    ),
+    ("same\r\n", "same\n", "Only line endings differ.\n"),
+    (
+        "head\nold\rtail\r",
+        "head\nnew\rtail\r",
+        "@@ -1,2 +1,2 @@\n head\n-old\\rtail\\r\n\\ No newline at end of file\n+new\\rtail\\r\n\\ No newline at end of file\n",
+    ),
+    (
+        "head\r\nend\n",
+        "head\nend\r\n",
+        "@@ -1,2 +1,2 @@\n-head\\r\n-end\n+head\n+end\\r\n",
+    ),
+];
+
 #[test]
 fn app_diff_previews_preserve_byte_status_and_files_across_line_endings() {
-    for (current, expected, fragment) in [
-        (
-            "head\r\nold\r\nend\r\n",
-            "head\nnew\nend\n",
-            "@@ -1,3 +1,3 @@\n head\n-old\n+new\n end\n",
-        ),
-        ("same\r\n", "same\n", "Only line endings differ.\n"),
-        (
-            "head\nold\rtail\r",
-            "head\nnew\rtail\r",
-            "@@ -1,2 +1,2 @@\n head\n-old\\rtail\\r\n\\ No newline at end of file\n+new\\rtail\\r\n\\ No newline at end of file\n",
-        ),
-        (
-            "head\r\nend\n",
-            "head\nend\r\n",
-            "@@ -1,2 +1,2 @@\n-head\\r\n-end\n+head\n+end\\r\n",
-        ),
-    ] {
+    for &(current, expected, fragment) in LINE_ENDING_DIFFS {
         let fixture = Fixture::new();
         let preset = fixture.0.join("state/presets/app/demo");
         let destination_dir = fixture.0.join("destination");
@@ -628,19 +671,7 @@ fn shell_snapshot_diffs_deduplicate_aliases_and_preserve_rendered_changes() {
 
 #[test]
 fn shell_diff_previews_keep_snapshot_bytes_and_lf_line_structure() {
-    for (current, expected, fragment) in [
-        (
-            "head\r\nold\r\nend\r\n",
-            "head\nnew\nend\n",
-            "@@ -1,3 +1,3 @@\n head\n-old\n+new\n end\n",
-        ),
-        ("same\r\n", "same\n", "Only line endings differ.\n"),
-        (
-            "head\nold\rtail\r",
-            "head\nnew\rtail\r",
-            "@@ -1,2 +1,2 @@\n head\n-old\\rtail\\r\n\\ No newline at end of file\n+new\\rtail\\r\n\\ No newline at end of file\n",
-        ),
-    ] {
+    for &(current, expected, fragment) in LINE_ENDING_DIFFS {
         let fixture = Fixture::new();
         let state = fixture.0.join("state");
         let preset = state.join("presets/shell/demo");
@@ -943,15 +974,8 @@ fn shell_info_shows_command_status_and_only_relevant_details() {
 fn shell_info_hints_preserve_category_arguments_before_and_after_install() {
     for category in ["team tools", "it's", "-demo"] {
         let fixture = Fixture::new();
-        let preset = fixture.0.join("state/presets/shell").join(category);
-        fs::create_dir_all(&preset).unwrap();
-        let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
-        fs::write(
-            preset.join("shine.toml"),
-            format!("[[files]]\nsource = '{script}'\ntarget = 'tool'\n"),
-        )
-        .unwrap();
-        fs::write(preset.join(script), "# never executed\n").unwrap();
+        let preset = fixture.write_shell_tool(category, "# never executed\n");
+        let script = Fixture::TOOL_SCRIPT;
         let selector = format!("{category}/tool");
         let target = format!("shell/{selector}");
         let info = fixture.run(&["shell", "info", "--", category]);
@@ -1242,7 +1266,7 @@ fn missing_app_source_hints_preserve_arguments_and_installed_state() {
     let preset = fixture.0.join("state/presets/app").join(category);
     fs::rename(fixture.0.join("state/presets/app/demo"), &preset).unwrap();
     success(&fixture.run(&["app", "install", category, "--yes"]));
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let metadata = fs::read_to_string(preset.join("shine.toml")).unwrap();
     fs::write(
         preset.join("shine.toml"),
@@ -1265,10 +1289,7 @@ fn missing_app_source_hints_preserve_arguments_and_installed_state() {
             hint(&text, "Preview uninstall: ", ""),
             &["shine", "app", "uninstall", "--dry-run", category],
         );
-        assert_eq!(
-            fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-            receipt
-        );
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
         assert_eq!(
             fs::read(fixture.0.join("destination/config.txt")).unwrap(),
             b"static-v1\n"
@@ -1291,7 +1312,7 @@ fn leading_hyphen_uninstall_hints_reach_the_cli_parser_without_changing_state() 
         metadata.replace("[[files]]\nsource = 'config.txt'\n", ""),
     )
     .unwrap();
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     for args in [
         vec!["list"],
         vec!["update"],
@@ -1304,10 +1325,7 @@ fn leading_hyphen_uninstall_hints_reach_the_cli_parser_without_changing_state() 
         let argv: Vec<_> = command.split_whitespace().collect();
         cli::commands::Cli::try_parse_from(&argv).unwrap();
         success(&fixture.run(&argv[1..]));
-        assert_eq!(
-            fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-            receipt
-        );
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
         assert_eq!(
             fs::read(fixture.0.join("destination/config.txt")).unwrap(),
             b"static-v1\n"
@@ -1336,15 +1354,8 @@ fn missing_shell_hints_preserve_special_names_and_dry_run_state() {
             "schema_version = 2\nexternal_shell_mode = 'snapshot'\n",
         )
         .unwrap();
-        let preset = fixture.0.join("state/presets/shell").join(category);
-        fs::create_dir_all(&preset).unwrap();
-        let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
-        fs::write(
-            preset.join("shine.toml"),
-            format!("[[files]]\nsource = '{script}'\ntarget = 'tool'\n"),
-        )
-        .unwrap();
-        fs::write(preset.join(script), "# never executed\n").unwrap();
+        let preset = fixture.write_shell_tool(category, "# never executed\n");
+        let script = Fixture::TOOL_SCRIPT;
         let selector = format!("{category}/tool");
         let target = format!("shell/{selector}");
         success(&fixture.run(&["trust", "grant", &target, "--yes"]));
@@ -1449,15 +1460,7 @@ fn shell_trust_remediation_preserves_target_and_required_mode_without_enrolling(
         );
         fs::write(fixture.0.join("state/config.toml"), &config).unwrap();
         let category = "demo space's";
-        let preset = fixture.0.join("state/presets/shell").join(category);
-        fs::create_dir_all(&preset).unwrap();
-        let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
-        fs::write(
-            preset.join("shine.toml"),
-            format!("[[files]]\nsource = '{script}'\ntarget = 'tool'\n"),
-        )
-        .unwrap();
-        fs::write(preset.join(script), "# not executed\n").unwrap();
+        fixture.write_shell_tool(category, "# not executed\n");
         let selector = format!("{category}/tool");
         let target = format!("shell/{selector}");
         let output = fixture.run(&["shell", "install", &selector, "--yes"]);
@@ -1528,7 +1531,7 @@ fn status_keeps_receipt_only_apps_visible_and_preserves_the_true_empty_state() {
     let preset = fixture.0.join("state/presets/app").join(category);
     fs::rename(fixture.0.join("state/presets/app/demo"), &preset).unwrap();
     success(&fixture.run(&["app", "install", category, "--yes"]));
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let config = fs::read(fixture.0.join("state/config.toml")).unwrap();
     fs::write(fixture.0.join("destination/config.txt"), "user edit\n").unwrap();
     fs::remove_dir_all(&preset).unwrap();
@@ -1558,10 +1561,7 @@ fn status_keeps_receipt_only_apps_visible_and_preserves_the_true_empty_state() {
         );
         assert!(!text.contains("Run `shine upgrade"), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
-        assert_eq!(
-            fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-            receipt
-        );
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
         assert_eq!(
             fs::read(fixture.0.join("state/config.toml")).unwrap(),
             config
@@ -1670,7 +1670,7 @@ fn refresh_summary_distinguishes_preservation_failure_and_partial_progress() {
         fs::write(preset.join("shine.toml"), metadata).unwrap();
         success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
         success(&fixture.run(&["app", "install", "demo", "--yes"]));
-        let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+        let receipt = fixture.app_manifest_bytes();
         fs::write(fixture.0.join("destination/0.txt"), "user edit\n").unwrap();
         if mixed {
             fs::write(preset.join("1.ts"), "throw new Error('fixture failure');\n").unwrap();
@@ -1680,10 +1680,7 @@ fn refresh_summary_distinguishes_preservation_failure_and_partial_progress() {
         let denied = fixture.run(&["app", "refresh", "demo"]);
         assert_eq!(denied.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
-        assert_eq!(
-            fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-            receipt
-        );
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
         let output = fixture.run(&["app", "refresh", "demo", "--yes"]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let text = stdout(&output);
@@ -1712,8 +1709,7 @@ fn refresh_summary_distinguishes_preservation_failure_and_partial_progress() {
             let before: shine_core::install::manifest::AppManifest =
                 toml::from_slice(&receipt).unwrap();
             let after: shine_core::install::manifest::AppManifest =
-                toml::from_slice(&fs::read(fixture.0.join("state/app-manifest.toml")).unwrap())
-                    .unwrap();
+                toml::from_slice(&fixture.app_manifest_bytes()).unwrap();
             for file in ["0.txt", "1.txt"] {
                 let destination = fixture.0.join("destination").join(file);
                 assert_eq!(
@@ -1730,10 +1726,7 @@ fn refresh_summary_distinguishes_preservation_failure_and_partial_progress() {
         } else {
             assert!(!summary.contains("failed"), "{output:?}");
             assert!(!String::from_utf8_lossy(&output.stderr).contains("failed to refresh"));
-            assert_eq!(
-                fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-                receipt
-            );
+            assert_eq!(fixture.app_manifest_bytes(), receipt);
             success(&fixture.run(&["app", "refresh", "demo", "--force", "--yes"]));
             assert_eq!(
                 fs::read(fixture.0.join("destination/0.txt")).unwrap(),
@@ -1745,16 +1738,13 @@ fn refresh_summary_distinguishes_preservation_failure_and_partial_progress() {
 
 #[test]
 fn list_views_keep_deferred_generators_separate_from_upgrade_and_preserve_receipts() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     fs::write(
         fixture.0.join("state/presets/app/demo/config.txt"),
         "static-v2\n",
     )
     .unwrap();
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     for args in [
         vec!["list"],
         vec!["update"],
@@ -1778,10 +1768,7 @@ fn list_views_keep_deferred_generators_separate_from_upgrade_and_preserve_receip
             assert!(!text.contains("shine app refresh"), "{output:?}");
         }
         assert!(!fixture.0.join("generator-ran").exists());
-        assert_eq!(
-            fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-            receipt
-        );
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
         assert_eq!(
             fs::read(fixture.0.join("destination/config.txt")).unwrap(),
             b"static-v1\n"
@@ -1825,10 +1812,7 @@ fn list_views_keep_deferred_generators_separate_from_upgrade_and_preserve_receip
         );
         assert!(text.contains("shine upgrade app/demo"), "{output:?}");
         assert!(fixture.0.join("generator-ran").exists());
-        assert_eq!(
-            fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-            receipt
-        );
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
         assert_eq!(
             fs::read(fixture.0.join("destination/manual.txt")).unwrap(),
             b"manual-v1\n"
@@ -1901,7 +1885,7 @@ fn simple_list_collapses_installed_app_files_to_their_category() {
     fs::write(uninstalled.join("config.txt"), "not installed").unwrap();
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
     fs::remove_file(fixture.0.join("destination/manual.txt")).unwrap();
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let output = fixture.run(&["list"]);
     success(&output);
     let text = stdout(&output);
@@ -1916,10 +1900,7 @@ fn simple_list_collapses_installed_app_files_to_their_category() {
         !text.contains("config.txt") && !text.contains("manual.txt"),
         "{output:?}"
     );
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        receipt
-    );
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
     assert_eq!(
         fs::read(fixture.0.join("destination/config.txt")).unwrap(),
         b"static-v1\n"
@@ -1941,7 +1922,7 @@ fn simple_list_shows_partially_installed_app_categories() {
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
     fs::write(&metadata, initial).unwrap();
     fs::write(fixture.0.join("destination/config.txt"), "user modified").unwrap();
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let output = fixture.run(&["list"]);
     success(&output);
     let text = stdout(&output);
@@ -1951,10 +1932,7 @@ fn simple_list_shows_partially_installed_app_categories() {
         1,
         "{output:?}"
     );
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        receipt
-    );
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
     assert_eq!(
         fs::read(fixture.0.join("destination/config.txt")).unwrap(),
         b"user modified"
@@ -2200,6 +2178,12 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
         }
         assert_eq!(fs::read_to_string(&project).unwrap(), project_text);
 
+        let overview = fixture.run(&["list", "--available"]);
+        assert_eq!(overview.status.code(), Some(1));
+        assert!(stdout(&overview).contains("Shell Preset Categories"));
+        assert!(!stdout(&overview).contains("App Preset Categories"));
+        assert!(String::from_utf8_lossy(&overview.stderr).contains(error));
+
         // The exception is only for the pristine embedded catalog, never runtime-backed sources.
         let overlay = fixture.0.join("overlay");
         fs::create_dir(&overlay).unwrap();
@@ -2248,10 +2232,7 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
 
 #[test]
 fn global_generator_notices_escape_labels_and_keep_failure_exit_and_column_alignment() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let preset = fixture.0.join("state/presets/app/demo");
     let label = "manual\nFORGED\r\t\u{1b}中文";
     let metadata = fs::read_to_string(preset.join("shine.toml"))
@@ -2267,7 +2248,7 @@ fn global_generator_notices_escape_labels_and_keep_failure_exit_and_column_align
     fs::write(preset.join("generate.ts"), format!(
         "await Bun.write({:?}, 'ran'); process.stderr.write('PRIVATE_DETAIL'); process.exit(9);\n",
         fixture.0.join("generator-ran").to_str().unwrap())).unwrap();
-    let manifest = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let manifest = fixture.app_manifest_bytes();
     for trusted in [false, true] {
         if trusted {
             success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
@@ -2308,26 +2289,12 @@ fn global_generator_notices_escape_labels_and_keep_failure_exit_and_column_align
         }
         assert_eq!(fixture.0.join("generator-ran").exists(), trusted);
     }
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        manifest
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("destination/manual.txt")).unwrap(),
-        "manual-v1\n"
-    );
-    assert_eq!(
-        fs::read_to_string(preset.join("shine.toml")).unwrap(),
-        metadata
-    );
+    fixture.assert_manual_app_unchanged(&manifest, &metadata);
 }
 
 #[test]
 fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let preset = fixture.0.join("state/presets/app/demo");
     let source = if cfg!(unix) {
         "manual\nFORGED\r\t\u{1b}.txt"
@@ -2346,7 +2313,7 @@ fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls
     fs::write(preset.join("shine.toml"), &metadata).unwrap();
     fs::rename(preset.join("manual.txt"), preset.join(source)).unwrap();
     success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
-    let manifest = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let manifest = fixture.app_manifest_bytes();
     let deferred = fixture.run(&["update"]);
     success(&deferred);
     assert!(!fixture.0.join("generator-ran").exists());
@@ -2372,18 +2339,7 @@ fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls
         assert!(!text.contains("shine upgrade app/demo"));
     }
     assert!(fixture.0.join("generator-ran").exists());
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        manifest
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("destination/manual.txt")).unwrap(),
-        "manual-v1\n"
-    );
-    assert_eq!(
-        fs::read_to_string(preset.join("shine.toml")).unwrap(),
-        metadata
-    );
+    fixture.assert_manual_app_unchanged(&manifest, &metadata);
     assert!(preset.join(source).exists());
 }
 
@@ -2428,7 +2384,7 @@ fn targeted_update_encodes_relocation_rows_and_preserves_installed_files() {
     let fixture = Fixture::new();
     fixture.app(false);
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    let manifest = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let manifest = fixture.app_manifest_bytes();
     let metadata = fixture.0.join("state/presets/app/demo/shine.toml");
     let original = fs::read_to_string(&metadata).unwrap();
     let name = if cfg!(unix) {
@@ -2462,10 +2418,7 @@ fn targeted_update_encodes_relocation_rows_and_preserves_installed_files() {
             assert!(text.contains(r"new\nFORGED\r\t\u{1b}中文"));
         }
     }
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        manifest
-    );
+    assert_eq!(fixture.app_manifest_bytes(), manifest);
     assert_eq!(
         fs::read_to_string(fixture.0.join("destination/config.txt")).unwrap(),
         "static-v1\n"
@@ -2480,10 +2433,7 @@ fn targeted_update_encodes_relocation_rows_and_preserves_installed_files() {
 
 #[test]
 fn generator_failure_notices_encode_renamed_source_and_remain_read_only() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let preset = fixture.0.join("state/presets/app/demo");
     let name = if cfg!(unix) {
         "manual\nFORGED\r\t\u{1b}.txt"
@@ -2504,7 +2454,7 @@ fn generator_failure_notices_encode_renamed_source_and_remain_read_only() {
     fs::write(preset.join("generate.ts"), format!(
         "await Bun.write({:?}, 'ran'); process.stderr.write('PRIVATE_GENERATOR_DETAIL'); process.exit(9);\n",
         fixture.0.join("generator-ran").to_str().unwrap())).unwrap();
-    let manifest = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let manifest = fixture.app_manifest_bytes();
     for trusted in [false, true] {
         if trusted {
             success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
@@ -2549,26 +2499,12 @@ fn generator_failure_notices_encode_renamed_source_and_remain_read_only() {
         }
         assert_eq!(fixture.0.join("generator-ran").exists(), trusted);
     }
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        manifest
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("destination/manual.txt")).unwrap(),
-        "manual-v1\n"
-    );
-    assert_eq!(
-        fs::read_to_string(preset.join("shine.toml")).unwrap(),
-        metadata
-    );
+    fixture.assert_manual_app_unchanged(&manifest, &metadata);
 }
 
 #[test]
 fn targeted_generator_notices_follow_selected_resources() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let shell = fixture.0.join("state/presets/shell/tools");
     fs::create_dir_all(&shell).unwrap();
     let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
@@ -2640,10 +2576,7 @@ fn targeted_generator_notices_follow_selected_resources() {
 
 #[test]
 fn targeted_update_keeps_generator_failures_out_of_no_update_footer() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let preset = fixture.0.join("state/presets/app/demo");
     fs::write(
         preset.join("generate.ts"),
@@ -2826,11 +2759,8 @@ fn update_version_check_failure_never_claims_everything_is_current() {
 
 #[test]
 fn generator_summary_preserves_unknown_trust_and_failure_states() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let fixture = Fixture::installed_app_with_generator();
+    let receipt = fixture.app_manifest_bytes();
     for (options, expected, code) in [
         (vec![], "generator not evaluated", 0),
         (vec!["--run-generators"], "generator trust required", 1),
@@ -2904,10 +2834,7 @@ fn generator_summary_preserves_unknown_trust_and_failure_states() {
         fs::read(fixture.0.join("destination/config.txt")).unwrap(),
         b"user edit\n"
     );
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        receipt
-    );
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
     assert_eq!(
         fs::read(fixture.0.join("destination/manual.txt")).unwrap(),
         b"manual-v1\n"
@@ -2916,10 +2843,7 @@ fn generator_summary_preserves_unknown_trust_and_failure_states() {
 
 #[test]
 fn update_names_only_layers_contributing_to_the_blocked_app() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let overlay = fixture.0.join("overlay");
     let unrelated = overlay.join("shell/unrelated");
     fs::create_dir_all(&unrelated).unwrap();
@@ -2958,10 +2882,7 @@ fn update_names_only_layers_contributing_to_the_blocked_app() {
 
 #[test]
 fn verbose_generator_lint_hint_requires_a_complete_source_tree() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let base = fixture
         .0
         .join("state")
@@ -3047,7 +2968,7 @@ fn verbose_update_reports_the_shared_surge_generator_once_before_inventory() {
     }
     fs::write(preset.join("shine.toml"), &metadata).unwrap();
     success(&fixture.run(&["app", "install", "surge", "--yes"]));
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let script = "generate-subscription.ts";
     fs::write(
         preset.join(script),
@@ -3187,10 +3108,7 @@ fn verbose_update_reports_the_shared_surge_generator_once_before_inventory() {
             assert!(!text.contains(unwanted), "{text}");
         }
     }
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        receipt
-    );
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
     for name in files {
         assert_eq!(fs::read(dest.join(name)).unwrap(), b"installed");
     }
@@ -3199,10 +3117,7 @@ fn verbose_update_reports_the_shared_surge_generator_once_before_inventory() {
 
 #[test]
 fn compact_and_verbose_update_group_shared_generator_reports() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     let metadata = fixture.0.join("state/presets/app/demo/shine.toml");
     let contents = fs::read_to_string(&metadata).unwrap()
         .replace("list_mode = 'files'", "list_mode = 'category'")
@@ -3445,7 +3360,7 @@ fn app_info_summarizes_observed_states_and_only_suggests_applicable_actions() {
     );
 
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let output = fixture.run(&["app", "info", "demo"]);
     success(&output);
     let text = stdout(&output);
@@ -3486,10 +3401,7 @@ fn app_info_summarizes_observed_states_and_only_suggests_applicable_actions() {
         "{text}"
     );
     assert!(!fixture.0.join("generator-ran").exists());
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        receipt
-    );
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
 }
 
 #[test]
@@ -3608,8 +3520,9 @@ async fn available_overview_prints_one_source_header_and_reuses_scoped_catalogs(
     let os = cli::sys::detect_os_id().await.unwrap();
     let sys = state.join("presets/sys").join(os);
     fs::create_dir_all(&sys).unwrap();
+    let sys_manifest = sys.join("shine.toml");
     fs::write(
-        sys.join("shine.toml"),
+        &sys_manifest,
         "version = 2\n[[items]]\nid = 'example'\nlabel = 'Example system item'\nmode = 'managed'\n\
          driver = 'managed-file'\n[items.config]\nsource = 'example.txt'\ntarget = '~/.example'\n",
     )
@@ -3637,6 +3550,91 @@ async fn available_overview_prints_one_source_header_and_reuses_scoped_catalogs(
         assert_eq!(overview.matches(note).count(), 1, "{overview}");
     }
     assert_eq!(overview, format!("{shell}\n{app_body}\n{sys_body}"));
+
+    fs::write(sys_manifest, "[invalid").unwrap();
+    let failed = fixture.run(&["list", "--available"]);
+    assert!(!failed.status.success());
+    assert_eq!(stdout(&failed), format!("{shell}\n{app_body}\n"));
+}
+
+#[tokio::test]
+async fn available_overview_keeps_its_snapshot_when_sources_change_between_sections() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::write(
+        state.join("config.toml"),
+        "schema_version = 2\npresets_overlay_dir = 'overlay'\n",
+    )
+    .unwrap();
+    let shell = state.join("presets/shell/demo");
+    fs::create_dir_all(&shell).unwrap();
+    let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+    // Keep Shell writing to the pipe until the parent has changed both later sections.
+    fs::write(
+        shell.join(script),
+        format!("# {}\n", "x".repeat(2 * 1024 * 1024)),
+    )
+    .unwrap();
+    let app = state.join("presets/app/before");
+    let sys = state
+        .join("overlay/sys")
+        .join(cli::sys::detect_os_id().await.unwrap());
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("file.txt"), "config").unwrap();
+    fs::create_dir_all(&sys).unwrap();
+    let manifest = sys.join("shine.toml");
+    let before = "version = 2\ndescription = 'sys-before'\n[[items]]\nid = 'example'\nlabel = 'Example'\nmode = 'managed'\ndriver = 'managed-file'\n[items.config]\nsource = 'file.txt'\ntarget = '~/.example'\n";
+    fs::write(&manifest, before).unwrap();
+    fs::write(sys.join("file.txt"), "sys").unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
+    let mut child = fixture
+        .configure_command(&mut command)
+        .args(["list", "--available"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while line.trim_end() != "Shell Preset Categories" {
+        line.clear();
+        assert_ne!(
+            output.read_line(&mut line).unwrap(),
+            0,
+            "missing Shell section"
+        );
+    }
+    fs::rename(&app, app.with_file_name("after")).unwrap();
+    fs::write(&manifest, before.replace("sys-before", "sys-after")).unwrap();
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(rest.contains("  before\n") && rest.contains("sys-before"));
+    let next = fixture.run(&["list", "--available"]);
+    success(&next);
+    let text = stdout(&next);
+    assert!(text.contains("  after\n") && text.contains("sys-after"));
+}
+
+fn assert_update_columns(fixture: &Fixture, verbose_diff_marker: &str) {
+    for (args, marker) in [
+        (&["update", "--diff"][..], "update available"),
+        (&["update", "--verbose"][..], "update available"),
+        (&["update", "--verbose", "--diff"][..], verbose_diff_marker),
+    ] {
+        let output = fixture.run(args);
+        success(&output);
+        let text = stdout(&output);
+        let widths: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("  ↑  "))
+            .map(|line| console::measure_text_width(line.split_once(marker).unwrap().0))
+            .collect();
+        assert_eq!(widths.len(), 3, "{text}");
+        assert!(widths.iter().all(|width| *width == widths[0]), "{text}");
+    }
 }
 
 #[test]
@@ -3682,7 +3680,7 @@ fn app_catalog_and_update_columns_use_unicode_display_width() {
     }
 
     success(&fixture.run(&["app", "install", "--yes"]));
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     for category in ["abc", "猫", "e\u{301}"] {
         fs::write(
             fixture
@@ -3694,33 +3692,8 @@ fn app_catalog_and_update_columns_use_unicode_display_width() {
         )
         .unwrap();
     }
-    for args in [
-        vec!["update", "--diff"],
-        vec!["update", "--verbose"],
-        vec!["update", "--verbose", "--diff"],
-    ] {
-        let output = fixture.run(&args);
-        success(&output);
-        let text = stdout(&output);
-        let widths: Vec<_> = text
-            .lines()
-            .filter(|line| line.starts_with("  ↑  "))
-            .map(|line| {
-                let marker = if args.contains(&"--verbose") && args.contains(&"--diff") {
-                    "→"
-                } else {
-                    "update available"
-                };
-                console::measure_text_width(line.split_once(marker).unwrap().0)
-            })
-            .collect();
-        assert_eq!(widths.len(), 3, "{text}");
-        assert!(widths.iter().all(|width| *width == widths[0]), "{text}");
-    }
-    assert_eq!(
-        fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-        receipt
-    );
+    assert_update_columns(&fixture, "→");
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
 }
 
 #[test]
@@ -3739,22 +3712,7 @@ fn shell_update_columns_use_unicode_display_width_without_changing_receipts() {
         fs::write(preset.join("run.ts"), "console.log('changed');\n").unwrap();
     }
     let receipt = fs::read(fixture.0.join("state/shell-manifest.toml")).unwrap();
-    for args in [
-        vec!["update", "--diff"],
-        vec!["update", "--verbose"],
-        vec!["update", "--verbose", "--diff"],
-    ] {
-        let output = fixture.run(&args);
-        success(&output);
-        let text = stdout(&output);
-        let widths = text
-            .lines()
-            .filter(|line| line.starts_with("  ↑  "))
-            .map(|line| console::measure_text_width(line.split_once("update available").unwrap().0))
-            .collect::<Vec<_>>();
-        assert_eq!(widths.len(), 3, "{text}");
-        assert!(widths.iter().all(|width| *width == widths[0]), "{text}");
-    }
+    assert_update_columns(&fixture, "update available");
     assert_eq!(
         fs::read(fixture.0.join("state/shell-manifest.toml")).unwrap(),
         receipt
@@ -3768,14 +3726,11 @@ fn code_analysis_blocks_supported_scripts_before_execution_in_every_cli_evaluati
         "const broken = ;",
         "localCall(); localCall(); localCall(); localCall(); fetch('https://private.example/SECRET_LITERAL'); fetch('https://private.example/SECRET_LITERAL');",
     ] {
-        let fixture = Fixture::new();
-        fixture.app(false);
-        success(&fixture.run(&["app", "install", "demo", "--yes"]));
-        fixture.app(true);
+        let fixture = Fixture::installed_app_with_generator();
         let preset = fixture.0.join("state/presets/app/demo");
         fs::write(preset.join("generate.ts"), code).unwrap();
         success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
-        let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+        let receipt = fixture.app_manifest_bytes();
         let content = fs::read(fixture.0.join("destination/manual.txt")).unwrap();
         let ordinary = fixture.run(&["app", "info", "demo"]);
         success(&ordinary);
@@ -3834,10 +3789,7 @@ fn code_analysis_blocks_supported_scripts_before_execution_in_every_cli_evaluati
             assert!(!text.contains("SECRET_LITERAL"));
             assert!(!text.contains("private.example"));
             assert!(!fixture.0.join("state/runtime/app").exists());
-            assert_eq!(
-                fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-                receipt
-            );
+            assert_eq!(fixture.app_manifest_bytes(), receipt);
             assert_eq!(
                 fs::read(fixture.0.join("destination/manual.txt")).unwrap(),
                 content
@@ -3848,16 +3800,13 @@ fn code_analysis_blocks_supported_scripts_before_execution_in_every_cli_evaluati
 
 #[test]
 fn code_analysis_details_do_not_grant_trust_for_advisory_only_code() {
-    let fixture = Fixture::new();
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fixture.app(true);
+    let fixture = Fixture::installed_app_with_generator();
     fs::write(
         fixture.0.join("state/presets/app/demo/generate.ts"),
         "function localCall() {} localCall(); localCall(); localCall(); localCall();",
     )
     .unwrap();
-    let receipt = fs::read(fixture.0.join("state/app-manifest.toml")).unwrap();
+    let receipt = fixture.app_manifest_bytes();
     let content = fs::read(fixture.0.join("destination/manual.txt")).unwrap();
     for base in [
         vec!["info", "app/demo", "--run-generators"],
@@ -3898,10 +3847,7 @@ fn code_analysis_details_do_not_grant_trust_for_advisory_only_code() {
             assert!(!text.contains("error[code_analysis_"), "{args:?}: {text}");
             assert!(text.contains("trust"), "{args:?}: {text}");
             assert!(!fixture.0.join("state/runtime/app").exists());
-            assert_eq!(
-                fs::read(fixture.0.join("state/app-manifest.toml")).unwrap(),
-                receipt
-            );
+            assert_eq!(fixture.app_manifest_bytes(), receipt);
             assert_eq!(
                 fs::read(fixture.0.join("destination/manual.txt")).unwrap(),
                 content

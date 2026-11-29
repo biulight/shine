@@ -1,5 +1,10 @@
 use super::*;
 
+fn isolated_config() -> Config {
+    let root = std::env::temp_dir().join(format!("shine-workspace-{}", uuid::Uuid::new_v4()));
+    Config::new_for_test(&root)
+}
+
 #[test]
 fn snapshot_v2_protocol_vector() {
     let sources = vec![
@@ -412,9 +417,7 @@ fn rendered_source_includes_an_empty_secret_template() {
 
 #[tokio::test]
 async fn dotenv_init_creates_vite_ordered_workspace_without_touching_sources() {
-    let directory =
-        std::env::temp_dir().join(format!("shine-dotenv-init-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let directory = crate::test_support::make_temp_dir("shine-dotenv-init").await;
     tokio::fs::write(
         directory.join(".env"),
         "VITE_API=https://api.example.test\nTOKEN=unsealed\n",
@@ -614,41 +617,34 @@ fn source_rejects_duplicate_plain_and_secret_keys() {
 
 #[test]
 fn seal_encryption_gpg_recipients_priority_is_cli_workspace_config() {
-    let dir = std::env::temp_dir().join(format!("shine-seal-enc-{}", uuid::Uuid::new_v4()));
-    let mut config = Config::new_for_test(&dir);
+    let mut config = isolated_config();
     config.gpg_recipients = vec!["global-one".to_string(), "global-two".to_string()];
     let workspace_encryption = Encryption {
-        legacy_recipient: None,
         gpg_recipients: vec!["workspace-one".to_string(), "workspace-two".to_string()],
-        backend: None,
-        age_recipients: Vec::new(),
+        ..Default::default()
     };
 
-    let cli = resolve_seal_encryption(
-        None,
-        &["cli".to_string()],
-        Some(&workspace_encryption),
-        &config,
-    )
-    .unwrap();
-    assert!(matches!(cli, Some(EncryptRecipients::Gpg(values)) if values == ["cli"]));
-
-    let workspace =
-        resolve_seal_encryption(None, &[], Some(&workspace_encryption), &config).unwrap();
-    assert!(
-        matches!(workspace, Some(EncryptRecipients::Gpg(values)) if values == ["workspace-one", "workspace-two"])
-    );
-
-    let global = resolve_seal_encryption(None, &[], None, &config).unwrap();
-    assert!(
-        matches!(global, Some(EncryptRecipients::Gpg(values)) if values == ["global-one", "global-two"])
-    );
+    let cli = ["cli".to_string()];
+    for (overrides, workspace, expected) in [
+        (cli.as_slice(), Some(&workspace_encryption), &["cli"][..]),
+        (
+            &[],
+            Some(&workspace_encryption),
+            &["workspace-one", "workspace-two"],
+        ),
+        (&[], None, &["global-one", "global-two"]),
+    ] {
+        let resolved = resolve_seal_encryption(None, overrides, workspace, &config).unwrap();
+        let Some(EncryptRecipients::Gpg(values)) = resolved else {
+            panic!("expected GPG recipients {expected:?}, got {resolved:?}");
+        };
+        assert_eq!(values, expected);
+    }
 }
 
 #[test]
 fn seal_encryption_returns_none_when_nothing_configured() {
-    let dir = std::env::temp_dir().join(format!("shine-seal-enc-{}", uuid::Uuid::new_v4()));
-    let config = Config::new_for_test(&dir);
+    let config = isolated_config();
 
     assert!(
         resolve_seal_encryption(None, &[], None, &config)
@@ -659,15 +655,12 @@ fn seal_encryption_returns_none_when_nothing_configured() {
 
 #[test]
 fn seal_encryption_age_recipients_prefer_workspace_over_config() {
-    let dir = std::env::temp_dir().join(format!("shine-seal-enc-{}", uuid::Uuid::new_v4()));
-    let mut config = Config::new_for_test(&dir);
+    let mut config = isolated_config();
     config.secret_backend = Some("age".to_string());
     config.age_recipients = vec!["age1config".to_string()];
     let workspace_encryption = Encryption {
-        legacy_recipient: None,
-        gpg_recipients: Vec::new(),
-        backend: None,
         age_recipients: vec!["age1workspace".to_string()],
+        ..Default::default()
     };
 
     let resolved =
@@ -676,32 +669,20 @@ fn seal_encryption_age_recipients_prefer_workspace_over_config() {
         matches!(resolved, Some(EncryptRecipients::Age(values)) if values == ["age1workspace"])
     );
 
-    let fallback = resolve_seal_encryption(
-        None,
-        &[],
-        Some(&Encryption {
-            legacy_recipient: None,
-            gpg_recipients: Vec::new(),
-            backend: None,
-            age_recipients: Vec::new(),
-        }),
-        &config,
-    )
-    .unwrap();
+    let fallback =
+        resolve_seal_encryption(None, &[], Some(&Encryption::default()), &config).unwrap();
     assert!(matches!(fallback, Some(EncryptRecipients::Age(values)) if values == ["age1config"]));
 }
 
 #[test]
 fn seal_encryption_backend_priority_is_cli_workspace_config() {
-    let dir = std::env::temp_dir().join(format!("shine-seal-enc-{}", uuid::Uuid::new_v4()));
-    let mut config = Config::new_for_test(&dir);
+    let mut config = isolated_config();
     config.secret_backend = Some("age".to_string());
     config.gpg_recipients = vec!["global".to_string()];
     let workspace_encryption = Encryption {
-        legacy_recipient: None,
         gpg_recipients: vec!["workspace".to_string()],
         backend: Some("gpg".to_string()),
-        age_recipients: Vec::new(),
+        ..Default::default()
     };
 
     let resolved =
@@ -717,8 +698,7 @@ fn seal_encryption_backend_priority_is_cli_workspace_config() {
 
 #[tokio::test]
 async fn plain_sources_merge_in_declared_order() {
-    let directory = std::env::temp_dir().join(format!("shine-workspace-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let directory = crate::test_support::make_temp_dir("shine-workspace").await;
     let base = directory.join("base.toml");
     let local = directory.join("local.toml");
     tokio::fs::write(&base, "version = 1\n[plain]\nA = \"base\"\nB = \"base\"\n")
@@ -734,6 +714,20 @@ async fn plain_sources_merge_in_declared_order() {
     assert_eq!(values.get("A").map(String::as_str), Some("base"));
     assert_eq!(values.get("B").map(String::as_str), Some("local"));
     tokio::fs::remove_dir_all(directory).await.unwrap();
+}
+
+#[cfg(unix)]
+fn captured_sources(snapshot: &WorkspaceSnapshot) -> CapturedSources {
+    snapshot
+        .sources
+        .iter()
+        .map(|source| {
+            (
+                PathBuf::from(&source.path),
+                Some(Zeroizing::new(source.contents.clone())),
+            )
+        })
+        .collect()
 }
 
 #[cfg(unix)]
@@ -841,16 +835,7 @@ fn broker_preserves_source_precedence_and_releases_only_winning_secrets() {
                 .await
                 .is_err()
         );
-        let captured = snapshot
-            .sources
-            .iter()
-            .map(|source| {
-                (
-                    PathBuf::from(&source.path),
-                    Some(Zeroizing::new(source.contents.clone())),
-                )
-            })
-            .collect();
+        let captured = captured_sources(&snapshot);
         let local = compile_captured_sources(&captured, &config).await.unwrap();
         for (key, value) in &merged {
             assert_eq!(local.get(key), Some(value));
@@ -863,9 +848,7 @@ fn broker_preserves_source_precedence_and_releases_only_winning_secrets() {
 
 #[tokio::test]
 async fn workspace_export_plain_is_standalone_and_respects_secret_shadowing() {
-    let directory =
-        std::env::temp_dir().join(format!("shine-workspace-export-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let directory = crate::test_support::make_temp_dir("shine-workspace-export").await;
     let workspace_path = directory.join(WORKSPACE_FILE);
     tokio::fs::write(
         &workspace_path,
@@ -888,38 +871,7 @@ async fn workspace_export_plain_is_standalone_and_respects_secret_shadowing() {
     let output = directory.join(".env.production.local");
     let config = Config::new_for_test(&directory);
 
-    handle_export(
-        &config,
-        EnvWorkspaceExportFormat::Dotenv,
-        Some(&workspace_path),
-        "production",
-        &output,
-        false,
-        false,
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(!output.exists());
-
-    handle_export(
-        &config,
-        EnvWorkspaceExportFormat::Dotenv,
-        Some(&workspace_path),
-        "production",
-        &output,
-        false,
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(
-        tokio::fs::read_to_string(&output).await.unwrap(),
-        "PUBLIC=\"production\"\n"
-    );
-    assert!(
+    let export = |dry_run| {
         handle_export(
             &config,
             EnvWorkspaceExportFormat::Dotenv,
@@ -928,21 +880,31 @@ async fn workspace_export_plain_is_standalone_and_respects_secret_shadowing() {
             &output,
             false,
             false,
-            false,
+            dry_run,
         )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("--force")
+    };
+    export(true).await.unwrap();
+    assert!(!output.exists());
+
+    export(false).await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read_to_string(&output).await.unwrap(),
+        "PUBLIC=\"production\"\n"
+    );
+    assert!(
+        export(false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("--force")
     );
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
 #[tokio::test]
 async fn workspace_export_requires_explicit_secret_inclusion() {
-    let directory =
-        std::env::temp_dir().join(format!("shine-workspace-export-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let directory = crate::test_support::make_temp_dir("shine-workspace-export").await;
     let source = directory.join("source.toml");
     tokio::fs::write(
         &source,
@@ -966,8 +928,7 @@ async fn workspace_export_requires_explicit_secret_inclusion() {
 
 #[tokio::test]
 async fn plain_only_source_can_be_sealed_without_recipient() {
-    let directory = std::env::temp_dir().join(format!("shine-seal-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let directory = crate::test_support::make_temp_dir("shine-seal").await;
     let path = directory.join("env.toml");
     tokio::fs::write(&path, "version = 1\n[plain]\nNAME = \"shine\"\n")
         .await
@@ -991,27 +952,13 @@ async fn plain_only_source_can_be_sealed_without_recipient() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn run_command_injects_workspace_values() {
-    let values = BTreeMap::from([("SHINE_RUN_TEST".to_string(), "injected".to_string())]);
-    run_command(
-        &[
-            OsString::from("sh"),
-            OsString::from("-c"),
-            OsString::from("test \"$SHINE_RUN_TEST\" = injected"),
-        ],
-        values.into(),
-        true,
-        SensitiveValues::default(),
-    )
-    .await
-    .unwrap();
+fn shell_command(script: &str) -> [OsString; 3] {
+    ["sh", "-c", script].map(OsString::from)
 }
 
 #[tokio::test]
 async fn explicit_values_support_aliases_and_multiple_keys() {
-    let directory = std::env::temp_dir().join(format!("shine-with-{}", uuid::Uuid::new_v4()));
-    let mut config = Config::new_for_test(&directory);
+    let mut config = isolated_config();
     config.env.insert("TOKEN_A".into(), "alpha".into());
     config.env.insert("TOKEN_B".into(), "beta".into());
 
@@ -1024,23 +971,10 @@ async fn explicit_values_support_aliases_and_multiple_keys() {
     assert_eq!(values.get("OTHER_TOKEN").map(String::as_str), Some("beta"));
 }
 
-#[tokio::test]
-async fn explicit_values_reject_duplicate_targets_before_resolution() {
-    let directory = std::env::temp_dir().join(format!("shine-with-{}", uuid::Uuid::new_v4()));
-    let config = Config::new_for_test(&directory);
-
-    let error = resolve_explicit_values(&config, &["TOKEN_A=TOKEN".into(), "TOKEN_B=TOKEN".into()])
-        .await
-        .unwrap_err();
-
-    assert!(error.to_string().contains("duplicate target variable"));
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn no_workspace_injects_explicit_without_discovery() {
-    let directory = std::env::temp_dir().join(format!("shine-nows-{}", uuid::Uuid::new_v4()));
-    let mut config = Config::new_for_test(&directory);
+    let mut config = isolated_config();
     config.env.insert("SHINE_NOWS_TOKEN".into(), "alpha".into());
 
     // no_workspace = true must skip discovery entirely and inject only --with.
@@ -1052,11 +986,7 @@ async fn no_workspace_injects_explicit_without_discovery() {
         &["SHINE_NOWS_TOKEN".into()],
         false,
         &[],
-        &[
-            OsString::from("sh"),
-            OsString::from("-c"),
-            OsString::from("test \"$SHINE_NOWS_TOKEN\" = alpha"),
-        ],
+        &shell_command("test \"$SHINE_NOWS_TOKEN\" = alpha"),
     )
     .await
     .unwrap();
@@ -1065,8 +995,7 @@ async fn no_workspace_injects_explicit_without_discovery() {
 #[cfg(unix)]
 #[tokio::test]
 async fn no_workspace_allows_empty_with() {
-    let directory = std::env::temp_dir().join(format!("shine-nows-empty-{}", uuid::Uuid::new_v4()));
-    let config = Config::new_for_test(&directory);
+    let config = isolated_config();
 
     handle_run(
         &config,
@@ -1076,38 +1005,32 @@ async fn no_workspace_allows_empty_with() {
         &[],
         false,
         &[],
-        &[
-            OsString::from("sh"),
-            OsString::from("-c"),
-            OsString::from("true"),
-        ],
+        &shell_command("true"),
     )
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn explicit_values_reject_invalid_or_missing_keys() {
-    let directory = std::env::temp_dir().join(format!("shine-with-{}", uuid::Uuid::new_v4()));
-    let config = Config::new_for_test(&directory);
-
-    let invalid = resolve_explicit_values(&config, &["BAD-KEY".into()])
-        .await
-        .unwrap_err();
-    assert!(
-        invalid
-            .to_string()
-            .contains("invalid environment variable name")
-    );
-
-    let missing = resolve_explicit_values(&config, &["MISSING".into()])
-        .await
-        .unwrap_err();
-    assert!(
-        missing
-            .to_string()
-            .contains("MISSING_SECRET or MISSING is not set")
-    );
+async fn explicit_values_reject_invalid_missing_or_duplicate_keys() {
+    let config = isolated_config();
+    for (keys, diagnostic) in [
+        (vec!["BAD-KEY".into()], "invalid environment variable name"),
+        (
+            vec!["MISSING".into()],
+            "MISSING_SECRET or MISSING is not set",
+        ),
+        (
+            vec!["TOKEN_A=TOKEN".into(), "TOKEN_B=TOKEN".into()],
+            "duplicate target variable",
+        ),
+    ] {
+        let error = resolve_explicit_values(&config, &keys).await.unwrap_err();
+        assert!(
+            error.to_string().contains(diagnostic),
+            "{keys:?}: {error:#}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1127,11 +1050,7 @@ async fn explicit_values_override_workspace_and_process_values() {
     )]);
 
     run_command(
-        &[
-            OsString::from("sh"),
-            OsString::from("-c"),
-            OsString::from("test \"$SHINE_RUN_OVERRIDE_TEST\" = explicit"),
-        ],
+        &shell_command("test \"$SHINE_RUN_OVERRIDE_TEST\" = explicit"),
         workspace.into(),
         false,
         explicit.into(),
@@ -1235,16 +1154,7 @@ fn local_and_broker_validate_every_secret_source_and_redact_failures() {
                     },
                 ],
             };
-            let captured = snapshot
-                .sources
-                .iter()
-                .map(|source| {
-                    (
-                        PathBuf::from(&source.path),
-                        Some(Zeroizing::new(source.contents.clone())),
-                    )
-                })
-                .collect();
+            let captured = captured_sources(&snapshot);
             for broker in [false, true] {
                 let _ = std::fs::remove_file(root.join("gpg.calls"));
                 values::take_wipe_events();

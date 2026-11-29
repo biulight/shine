@@ -1,6 +1,19 @@
 //! Sys regressions.
 use super::*;
 
+fn managed_request(
+    operation: LifecycleOperation,
+    os_id: &str,
+    target: Option<&str>,
+) -> SysManagedPlanRequest {
+    SysManagedPlanRequest {
+        operation,
+        os_id: os_id.into(),
+        target: target.map(str::to_owned),
+        input_versions: PlanningInputVersions::default(),
+    }
+}
+
 #[tokio::test]
 async fn sys_bootstrap_plan_is_observation_only_and_snapshot_bound() {
     let (runtime, host) = observation_runtime(bootstrap_snapshot(PresetSourceKind::Embedded, true));
@@ -280,12 +293,11 @@ async fn sys_unrestricted_code_is_triggered_for_scripts_not_managed_resources() 
             .file("sys/test/managed.txt", b"managed".to_vec())
             .build();
     let managed_plan = runtime(managed_snapshot)
-        .plan_managed_sys(SysManagedPlanRequest {
-            operation: LifecycleOperation::Install,
-            os_id: "test".to_string(),
-            target: Some("managed".to_string()),
-            input_versions: PlanningInputVersions::default(),
-        })
+        .plan_managed_sys(managed_request(
+            LifecycleOperation::Install,
+            "test",
+            Some("managed"),
+        ))
         .await
         .unwrap();
     assert!(managed_plan.is_ready(), "{managed_plan:?}");
@@ -617,12 +629,7 @@ target = '$HOME/.config/available.txt'
     );
 
     let plan = runtime
-        .plan_managed_sys(SysManagedPlanRequest {
-            operation: LifecycleOperation::Upgrade,
-            os_id: "test".to_string(),
-            target: None,
-            input_versions: PlanningInputVersions::default(),
-        })
+        .plan_managed_sys(managed_request(LifecycleOperation::Upgrade, "test", None))
         .await
         .unwrap();
     assert!(plan.steps.iter().any(|step| step.target == "sys/enabled"));
@@ -631,66 +638,40 @@ target = '$HOME/.config/available.txt'
     assert!(!plan.is_converged_upgrade());
 }
 
-#[tokio::test]
-async fn managed_sys_uninstall_can_use_receipt_without_original_preset() {
+fn split_dns_runtime(os_id: &str) -> CoreRuntime<InMemoryHost> {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file("app/placeholder/file", b"placeholder".to_vec())
-        .build();
-    let runtime = runtime(snapshot);
-    let destination = runtime.context().home_dir.join(".config/managed.txt");
-    runtime.host().put_file(&destination, b"managed".to_vec());
-    let manifest = SysRunManifest {
-        schema_version: crate::runtime::SYS_MANIFEST_SCHEMA_VERSION,
-        entries: vec![SysRunEntry {
-            os_id: "test".to_string(),
-            item_id: "managed".to_string(),
-            label: "Managed".to_string(),
-            status: crate::runtime::SysItemStatus::Installed,
-            detail: String::new(),
-            updated_at: "1".to_string(),
-            managed: true,
-            profile_enabled: false,
-            receipt: Some(SystemReceipt::ManagedFile(
-                crate::runtime::ManagedFileReceipt {
-                    version: crate::runtime::RECEIPT_VERSION,
-                    destination: destination.clone(),
-                    backup: None,
-                    content_hash: crate::install::hash_content(b"managed"),
-                    privileged: false,
-                    restart_hint: None,
-                },
-            )),
-        }],
-    };
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("sys-manifest.toml"),
-        toml::to_string(&manifest).unwrap().into_bytes(),
-    );
-    let plan = runtime
-        .plan_managed_sys(SysManagedPlanRequest {
-            operation: LifecycleOperation::Uninstall,
-            os_id: "test".to_string(),
-            target: Some("managed".to_string()),
-            input_versions: PlanningInputVersions::default(),
-        })
-        .await
-        .unwrap();
-    assert!(plan.is_ready());
-    assert!(
-        plan.steps
-            .iter()
-            .any(|step| step.action == PlanActionV1::Remove)
-    );
+            .file(
+                format!("sys/{os_id}/shine.toml"),
+                br#"version = 2
+[[items]]
+id = 'split-dns'
+label = 'Split DNS'
+mode = 'managed'
+driver = 'split-dns'
+requires_admin = true
+required_env = ['PRIVATE_DNS_DOMAIN', 'PRIVATE_DNS_SERVERS']
+permissions = { schema_version = 1, administrator = true, environment = [{ name = 'PRIVATE_DNS_DOMAIN', sensitivity = 'plain' }, { name = 'PRIVATE_DNS_SERVERS', sensitivity = 'plain' }], system = [{ capability = 'split-dns', resource = 'private-domain' }] }
+[items.config]
+domain_env = 'PRIVATE_DNS_DOMAIN'
+servers_env = 'PRIVATE_DNS_SERVERS'
+"#
+                .to_vec(),
+            )
+            .build();
+    let mut runtime = runtime(snapshot);
+    runtime.context_mut_for_test().env.extend([
+        ("PRIVATE_DNS_DOMAIN".into(), "corp.test".into()),
+        ("PRIVATE_DNS_SERVERS".into(), "10.0.0.53".into()),
+    ]);
+    runtime
 }
 
-#[tokio::test]
-async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_recovery() {
+fn installed_managed_file_without_preset() -> (CoreRuntime<InMemoryHost>, PathBuf, SysRunEntry) {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file("app/placeholder/file", b"placeholder".to_vec())
         .build();
     let runtime = runtime(snapshot);
     let destination = runtime.context().home_dir.join(".config/managed.txt");
-    let rollback = crate::action::managed_file_rollback_path(&destination);
     runtime.host().put_file(&destination, b"managed".to_vec());
     let previous_entry = SysRunEntry {
         os_id: "test".to_string(),
@@ -721,48 +702,60 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
         .unwrap()
         .into_bytes(),
     );
-    let request = SysManagedPlanRequest {
-        operation: LifecycleOperation::Uninstall,
-        os_id: "test".to_string(),
-        target: Some("managed".to_string()),
-        input_versions: PlanningInputVersions::default(),
-    };
-    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    (runtime, destination, previous_entry)
+}
+
+async fn interrupt_sys_manifest_write(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: SysManagedPlanRequest,
+    plan: &PlanV1,
+) {
     assert!(plan.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
     runtime
         .host()
         .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0);
     let mut observer = crate::runtime::NullObserver;
     assert!(
         runtime
-            .run_managed_sys_approved(request, &approval, &mut Interaction, &mut observer,)
+            .run_managed_sys_approved(request, &approval, &mut Interaction, &mut observer)
             .await
             .is_err()
     );
-    assert!(runtime.host().read(&destination).await.is_err());
-    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
-    assert!(
-        runtime
-            .host()
-            .read(
-                &runtime
-                    .context()
-                    .shine_dir
-                    .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE)
-            )
-            .await
-            .is_ok()
-    );
+}
 
+async fn recover_pending_sys_operation(runtime: &CoreRuntime<InMemoryHost>) {
     let recovery_plan = runtime.plan_sys_operation_recovery().await.unwrap();
-    assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Sys, true).await;
+    assert_frontend_journal(runtime, crate::frontend::CapabilityKindV1::Sys, true).await;
     assert!(recovery_plan.is_ready());
     let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
     runtime
         .recover_sys_operation_approved(&recovery_approval)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_recovery() {
+    let (runtime, destination, previous_entry) = installed_managed_file_without_preset();
+    let rollback = crate::action::managed_file_rollback_path(&destination);
+    let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| step.action == PlanActionV1::Remove)
+    );
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
+    assert!(runtime.host().read(&destination).await.is_err());
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
+    let journal = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    assert!(runtime.host().read(&journal).await.is_ok());
+
+    recover_pending_sys_operation(&runtime).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
     assert!(runtime.host().read(&rollback).await.is_err());
     let manifest = SysRunManifest::load(runtime.host(), &runtime.context().shine_dir)
@@ -772,53 +765,10 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
 }
 
 pub(super) async fn interrupted_split_dns_install() -> (CoreRuntime<InMemoryHost>, PathBuf) {
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-            .file(
-                "sys/macos/shine.toml",
-                br#"version = 2
-[[items]]
-id = 'split-dns'
-label = 'Split DNS'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['PRIVATE_DNS_DOMAIN', 'PRIVATE_DNS_SERVERS']
-permissions = { schema_version = 1, administrator = true, environment = [{ name = 'PRIVATE_DNS_DOMAIN', sensitivity = 'plain' }, { name = 'PRIVATE_DNS_SERVERS', sensitivity = 'plain' }], system = [{ capability = 'split-dns', resource = 'private-domain' }] }
-[items.config]
-domain_env = 'PRIVATE_DNS_DOMAIN'
-servers_env = 'PRIVATE_DNS_SERVERS'
-"#
-                .to_vec(),
-            )
-            .build();
-    let mut runtime = runtime(snapshot);
-    runtime
-        .context_mut_for_test()
-        .env
-        .insert("PRIVATE_DNS_DOMAIN".to_string(), "corp.test".to_string());
-    runtime
-        .context_mut_for_test()
-        .env
-        .insert("PRIVATE_DNS_SERVERS".to_string(), "10.0.0.53".to_string());
-    let request = SysManagedPlanRequest {
-        operation: LifecycleOperation::Install,
-        os_id: "macos".to_string(),
-        target: Some("split-dns".to_string()),
-        input_versions: PlanningInputVersions::default(),
-    };
+    let runtime = split_dns_runtime("macos");
+    let request = managed_request(LifecycleOperation::Install, "macos", Some("split-dns"));
     let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
-    assert!(plan.is_ready());
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0);
-    let mut observer = crate::runtime::NullObserver;
-    assert!(
-        runtime
-            .run_managed_sys_approved(request, &approval, &mut Interaction, &mut observer,)
-            .await
-            .is_err()
-    );
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
     let receipt = split_dns_receipt(&crate::runtime::SplitDnsDomainRequest {
         os_id: "macos".to_string(),
         item_id: "split-dns".to_string(),
@@ -835,14 +785,7 @@ servers_env = 'PRIVATE_DNS_SERVERS'
 #[tokio::test]
 async fn split_dns_manifest_failure_removes_created_resource_on_explicit_recovery() {
     let (runtime, resource) = interrupted_split_dns_install().await;
-    let recovery_plan = runtime.plan_sys_operation_recovery().await.unwrap();
-    assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Sys, true).await;
-    assert!(recovery_plan.is_ready());
-    let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
-    runtime
-        .recover_sys_operation_approved(&recovery_approval)
-        .await
-        .unwrap();
+    recover_pending_sys_operation(&runtime).await;
     assert!(runtime.host().read(&resource).await.is_err());
     assert!(
         SysRunManifest::load(runtime.host(), &runtime.context().shine_dir)
@@ -975,12 +918,7 @@ target = '$HOME/.config/managed.txt'
             .file("sys/test/managed.txt", b"managed".to_vec())
             .build();
     let mut runtime = runtime(snapshot);
-    let request = SysManagedPlanRequest {
-        operation: LifecycleOperation::Install,
-        os_id: "test".to_string(),
-        target: Some("managed".to_string()),
-        input_versions: PlanningInputVersions::default(),
-    };
+    let request = managed_request(LifecycleOperation::Install, "test", Some("managed"));
 
     let missing = runtime.plan_managed_sys(request.clone()).await.unwrap();
     assert!(!missing.is_ready());
@@ -1014,40 +952,13 @@ target = '$HOME/.config/managed.txt'
 #[tokio::test]
 async fn split_dns_plan_binds_receipt_and_live_ownership() {
     for os_id in ["macos", "windows"] {
-        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-            .file(
-                format!("sys/{os_id}/shine.toml"),
-                br#"version = 2
-[[items]]
-id = 'split-dns'
-label = 'Split DNS'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['PRIVATE_DNS_DOMAIN', 'PRIVATE_DNS_SERVERS']
-permissions = { schema_version = 1, administrator = true, environment = [{ name = 'PRIVATE_DNS_DOMAIN', sensitivity = 'plain' }, { name = 'PRIVATE_DNS_SERVERS', sensitivity = 'plain' }], system = [{ capability = 'split-dns', resource = 'private-domain' }] }
-[items.config]
-domain_env = 'PRIVATE_DNS_DOMAIN'
-servers_env = 'PRIVATE_DNS_SERVERS'
-"#
-                .to_vec(),
-            )
-            .build();
-        let base = runtime(snapshot);
+        let base = split_dns_runtime(os_id);
         let memory = base.host().clone();
         let mut runtime = CoreRuntime::new(
             ObservationOnlyHost(memory.clone()),
             base.context().clone(),
             base.presets().clone(),
         );
-        runtime
-            .context_mut_for_test()
-            .env
-            .insert("PRIVATE_DNS_DOMAIN".to_string(), "corp.test".to_string());
-        runtime
-            .context_mut_for_test()
-            .env
-            .insert("PRIVATE_DNS_SERVERS".to_string(), "10.0.0.53".to_string());
         let receipt = split_dns_receipt(&crate::runtime::SplitDnsDomainRequest {
             os_id: os_id.to_string(),
             item_id: "split-dns".to_string(),
@@ -1091,12 +1002,7 @@ servers_env = 'PRIVATE_DNS_SERVERS'
             .unwrap()
             .into_bytes(),
         );
-        let request = SysManagedPlanRequest {
-            operation: LifecycleOperation::Install,
-            os_id: os_id.to_string(),
-            target: Some("split-dns".to_string()),
-            input_versions: PlanningInputVersions::default(),
-        };
+        let request = managed_request(LifecycleOperation::Install, os_id, Some("split-dns"));
         let current = runtime.plan_managed_sys(request.clone()).await.unwrap();
         assert!(current.is_ready());
         assert!(
@@ -1234,12 +1140,7 @@ target = '~/.config/b.txt'
     };
     let original = runtime(snapshot(b"old"));
     for target in ["a", "b"] {
-        let request = SysManagedPlanRequest {
-            operation: LifecycleOperation::Install,
-            os_id: "test".into(),
-            target: Some(target.into()),
-            input_versions: PlanningInputVersions::default(),
-        };
+        let request = managed_request(LifecycleOperation::Install, "test", Some(target));
         let approval = PlanApprovalV1::for_reviewed_plan(
             &original.plan_managed_sys(request.clone()).await.unwrap(),
         )
@@ -1269,12 +1170,7 @@ target = '~/.config/b.txt'
         original.context().clone(),
         snapshot(b"new"),
     );
-    let request = SysManagedPlanRequest {
-        operation: LifecycleOperation::Upgrade,
-        os_id: "test".into(),
-        target: None,
-        input_versions: PlanningInputVersions::default(),
-    };
+    let request = managed_request(LifecycleOperation::Upgrade, "test", None);
     let approval = PlanApprovalV1::for_reviewed_plan(
         &runtime.plan_managed_sys(request.clone()).await.unwrap(),
     )
@@ -1441,12 +1337,7 @@ target = '~/.config/managed.txt'
             preview.lifecycle.outcomes[0].status,
             crate::lifecycle::LifecycleStatus::Previewed
         );
-        let request = SysManagedPlanRequest {
-            os_id: "test".into(),
-            target: Some("managed".into()),
-            operation: LifecycleOperation::Uninstall,
-            input_versions: PlanningInputVersions::default(),
-        };
+        let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
         let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         let report = runtime
@@ -1511,12 +1402,7 @@ target = '$HOME/.config/managed.txt'
             runtime.host().put_file(&destination, bytes.to_vec());
         }
         let mut observer = crate::runtime::NullObserver;
-        let request = |operation| SysManagedPlanRequest {
-            operation,
-            os_id: "test".into(),
-            target: Some("managed".into()),
-            input_versions: PlanningInputVersions::default(),
-        };
+        let request = |operation| managed_request(operation, "test", Some("managed"));
         let install = request(LifecycleOperation::Install);
         let plan = runtime.plan_managed_sys(install.clone()).await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
