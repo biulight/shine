@@ -5,7 +5,7 @@ sidebar_position: 1
 
 # 命令参考
 
-本页对应 Shine 2.12。使用 `shine <COMMAND> --help` 查看已安装版本支持的选项。完整操作流程
+本页对应Shine 2.13。使用 `shine <COMMAND> --help` 查看已安装版本支持的选项。完整操作流程
 请阅读对应指南；本页只提供便于查找的命令索引。
 
 命令失败信息写入 stderr。设置 `NO_COLOR=1` 可禁用彩色输出。
@@ -26,6 +26,7 @@ sidebar_position: 1
 ```bash
 shine list --available
 shine info app/starship
+shine install app/starship --dry-run
 shine install app/starship
 shine update
 shine upgrade app/starship
@@ -38,7 +39,7 @@ shine upgrade app/starship
 | `shine init [--yes]` | 为当前项目创建 `shine.config.toml` |
 | `shine list [--available [KIND]]` | 查看已安装资源或浏览 `app`、`shell`、`sys` 目录 |
 | `shine info <TARGET> [--diff] [--verbose]` | 查看可用或已安装目标的详情 |
-| `shine install <TARGET> [--verbose]` | 安装或修复 App/Shell 目标 |
+| `shine install <TARGET> [--verbose] [--dry-run]` | 安装或修复 App 或 Shell 目标。使用 `--dry-run` 预览所选文件或链接。 |
 | `shine uninstall <TARGET> [--verbose]` | 卸载 App/Shell 目标 |
 | `shine update [TARGET]` | 检查受管内容与 Shine 版本，不应用改动 |
 | `shine upgrade [TARGET]` | 应用全部或指定的受管更新 |
