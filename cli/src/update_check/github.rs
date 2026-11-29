@@ -1,7 +1,9 @@
+use super::parse_release_tag;
 use super::{AuthMode, GITHUB_LATEST_RELEASE_URL, GITHUB_PREVIEW_RELEASE_URL, ReleaseChannel};
 use crate::version;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+use semver::Version;
 use serde::Deserialize;
 use std::error::Error;
 use std::fmt;
@@ -71,7 +73,7 @@ pub(super) async fn fetch_latest_release_for_version_check(
     now_secs: u64,
 ) -> Result<GithubRelease> {
     let auth_mode = current_auth_mode();
-    match fetch_latest_release().await {
+    match fetch_release(ReleaseChannel::Stable).await {
         Ok(release) => Ok(release),
         Err(err) => {
             if let Some(reset) = rate_limit_reset_from_error(&err, now_secs) {
@@ -82,16 +84,12 @@ pub(super) async fn fetch_latest_release_for_version_check(
     }
 }
 
-async fn fetch_latest_release() -> Result<GithubRelease> {
-    fetch_release(ReleaseChannel::Stable).await
-}
-
 pub(super) async fn fetch_release(channel: ReleaseChannel) -> Result<GithubRelease> {
-    let client = github_client()?;
     let url = match channel {
         ReleaseChannel::Stable => GITHUB_LATEST_RELEASE_URL,
         ReleaseChannel::Preview => GITHUB_PREVIEW_RELEASE_URL,
     };
+    let client = github_client()?;
     let response = client
         .get(url)
         .send()
@@ -113,6 +111,68 @@ pub(super) async fn fetch_release(channel: ReleaseChannel) -> Result<GithubRelea
             channel.as_str()
         )
     })
+}
+
+const GITHUB_RELEASES: &str = "https://github.com/biulight/shine/releases";
+
+pub(super) fn tagged_asset_url(tag: &str, filename: &str) -> String {
+    format!("{GITHUB_RELEASES}/download/{tag}/{filename}")
+}
+
+pub(super) async fn stable_upgrade_release() -> Result<(Version, Option<GithubRelease>)> {
+    resolve_stable_upgrade(
+        &format!("{GITHUB_RELEASES}/latest"),
+        fetch_release(ReleaseChannel::Stable),
+    )
+    .await
+}
+
+async fn resolve_stable_upgrade(
+    latest_url: &str,
+    api: impl Future<Output = Result<GithubRelease>>,
+) -> Result<(Version, Option<GithubRelease>)> {
+    match stable_redirect_version(latest_url).await {
+        Ok(version) => Ok((version, None)),
+        Err(error) => {
+            let release = api.await.with_context(|| {
+                format!("stable release redirect lookup failed ({error:#}); tried GitHub API")
+            })?;
+            Ok((parse_release_tag(&release.tag_name)?, Some(release)))
+        }
+    }
+}
+
+async fn stable_redirect_version(latest_url: &str) -> Result<Version> {
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("shine/{}", version::package()))
+        .build()?
+        .head(latest_url)
+        .send()
+        .await?;
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        bail!(
+            "expected a release redirect, received HTTP {}",
+            response.status()
+        );
+    }
+    let location = header_to_str(response.headers(), "location")
+        .context("missing release redirect location")?;
+    parse_stable_redirect(location)
+}
+
+fn parse_stable_redirect(location: &str) -> Result<Version> {
+    let version = location
+        .strip_prefix(GITHUB_RELEASES)
+        .and_then(|path| path.strip_prefix("/tag/v"))
+        .or_else(|| location.strip_prefix("/biulight/shine/releases/tag/v"))
+        .context("expected a Shine release tag URL")?;
+    let version = Version::parse(version).context("invalid version in release redirect")?;
+    if !version.pre.is_empty() {
+        bail!("expected a stable release tag");
+    }
+    Ok(version)
 }
 
 pub(super) async fn download_asset_bytes(
@@ -337,6 +397,90 @@ fn default_headers() -> Result<HeaderMap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_requires_the_official_repository_and_a_stable_tag() {
+        for location in [
+            "https://github.com/biulight/shine/releases/tag/v2.13.0",
+            "/biulight/shine/releases/tag/v2.13.0",
+        ] {
+            assert_eq!(
+                parse_stable_redirect(location).unwrap(),
+                Version::new(2, 13, 0)
+            );
+        }
+        for location in [
+            "https://example.com/biulight/shine/releases/tag/v2.13.0",
+            "http://github.com/biulight/shine/releases/tag/v2.13.0",
+            "/biulight/other/releases/tag/v2.13.0",
+            "/biulight/shine/releases/tag/preview",
+            "/biulight/shine/releases/tag/v2.13.0-rc.1",
+            "/biulight/shine/releases/tag/vv2.13.0",
+            "/biulight/shine/releases/tag/v2.13.0/extra",
+        ] {
+            assert!(parse_stable_redirect(location).is_err(), "{location}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stable_upgrade_uses_head_then_queries_api_only_if_needed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for (head_response, fallback) in [
+            (
+                "302 Found\r\nLocation: /biulight/shine/releases/tag/v1.2.3",
+                false,
+            ),
+            ("302 Found\r\nLocation: /login", true),
+            ("302 Found", true),
+            ("200 OK", true),
+            ("405 Method Not Allowed", true),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().as_deref(),
+                    Some("HEAD /latest HTTP/1.1")
+                );
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                }
+                let response = format!("HTTP/1.1 {head_response}\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let api = async {
+                assert!(fallback, "unnecessary Releases API request");
+                Ok(GithubRelease {
+                    tag_name: "v2.0.0".into(),
+                    body: String::new(),
+                    assets: vec![],
+                })
+            };
+            let result = resolve_stable_upgrade(&format!("{origin}/latest"), api)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.0,
+                if fallback {
+                    Version::new(2, 0, 0)
+                } else {
+                    Version::new(1, 2, 3)
+                }
+            );
+            assert_eq!(result.1.is_some(), fallback);
+        }
+    }
 
     #[test]
     fn github_auth_token_and_mode_follow_the_first_nonblank_token() {

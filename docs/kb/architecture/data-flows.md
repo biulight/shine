@@ -1413,8 +1413,11 @@ No advisory worker applies changes, executes Presets, or decides trust/approval/
 4. Version-check failures are tolerated in `update_check::maybe_notify` (called from `cli/src/dispatch/mod.rs`) —
    a failed check must never break the primary command the user actually ran.
 
-`shine self upgrade --channel preview` targets the moving `preview` tag instead of the latest
-stable `v*` release.
+Stable `shine self upgrade` sends an anonymous HEAD to the official repository’s
+`releases/latest` page. A first-hop redirect to its stable version tag pins the archive
+URL to that release. If tag discovery fails, the existing Releases API supplies the tag
+and asset list. Preview uses the API directly for its moving tag and release-body commit.
+See [ADR 0175](../decisions/0175-stable-self-upgrade-discovery.md).
 
 ## Git-managed preset pull
 

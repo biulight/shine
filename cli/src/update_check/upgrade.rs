@@ -1,4 +1,4 @@
-use super::github::{GithubRelease, fetch_release};
+use super::github::{GithubRelease, fetch_release, stable_upgrade_release, tagged_asset_url};
 use super::{ReleaseChannel, UpgradeResult, parse_release_tag, unix_timestamp_now};
 use crate::config::Config;
 use crate::{output::escape_controls, platform, version};
@@ -27,10 +27,11 @@ pub async fn upgrade_to_release(
         .context("current package version must be valid semver")?;
     let current_display = version::semver();
 
-    let release = fetch_release(channel).await?;
-    let latest = match channel {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let (asset, latest) = match channel {
         ReleaseChannel::Stable => {
-            let latest = parse_release_tag(&release.tag_name)?;
+            let (latest, release) = stable_upgrade_release().await?;
             let now_secs = unix_timestamp_now()?;
             let cache_path = config.shine_dir().join(super::UPDATE_CACHE_FILE);
             super::store_cache_if_possible(&cache_path, &latest, now_secs).await;
@@ -41,25 +42,24 @@ pub async fn upgrade_to_release(
                     latest: latest.to_string(),
                 });
             }
-            Some(latest)
+            let asset = match release {
+                Some(release) => find_release_asset(&release, channel, os, arch)?,
+                None => tagged_stable_asset(&latest, os, arch)?,
+            };
+            (asset, Some(latest))
         }
         ReleaseChannel::Preview => {
+            let release = fetch_release(channel).await?;
             if preview_release_matches_commit(&release, version::preview_commit()) {
                 return Ok(UpgradeResult::AlreadyUpToDate {
                     channel,
                     latest: current_display.to_string(),
                 });
             }
-            None
+            (find_release_asset(&release, channel, os, arch)?, None)
         }
     };
 
-    let asset = find_release_asset(
-        &release,
-        channel,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )?;
     let archive_bytes =
         super::download::release_archive(&asset.download_url, &asset.release_tag).await?;
     let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
@@ -201,7 +201,7 @@ fn find_release_asset(
     os: &str,
     arch: &str,
 ) -> Result<ReleaseAsset> {
-    let target = platform_target(os, arch)?;
+    let target = platform::release_target(os, arch)?;
     let expected_name = asset_file_name(release, channel, &target)?;
 
     let asset = release
@@ -221,8 +221,19 @@ fn find_release_asset(
     })
 }
 
-fn platform_target(os: &str, arch: &str) -> Result<String> {
-    platform::release_target(os, arch)
+fn tagged_stable_asset(version: &Version, os: &str, arch: &str) -> Result<ReleaseAsset> {
+    let target = platform::release_target(os, arch)?;
+    let release_tag = format!("v{version}");
+    let download_url = tagged_asset_url(&release_tag, &stable_asset_name(version, &target));
+    Ok(ReleaseAsset {
+        release_tag,
+        target,
+        download_url,
+    })
+}
+
+fn stable_asset_name(version: &Version, target: &str) -> String {
+    format!("shine-v{version}-{target}.tar.gz")
 }
 
 fn asset_file_name(
@@ -233,7 +244,7 @@ fn asset_file_name(
     match channel {
         ReleaseChannel::Stable => {
             let version = parse_release_tag(&release.tag_name)?;
-            Ok(format!("shine-v{version}-{target}.tar.gz"))
+            Ok(stable_asset_name(&version, target))
         }
         ReleaseChannel::Preview => Ok(format!("shine-preview-{target}.tar.gz")),
     }
@@ -456,6 +467,16 @@ mod tests {
                 ("windows", "x86_64", "windows-x86_64", "windows"),
                 ("windows", "aarch64", "windows-aarch64", "windows-arm64"),
             ],
+        );
+    }
+
+    #[test]
+    fn redirected_tag_pins_the_download_to_the_selected_platform_archive() {
+        let asset = tagged_stable_asset(&Version::new(2, 13, 0), "macos", "aarch64").unwrap();
+        assert_eq!(asset.release_tag, "v2.13.0");
+        assert_eq!(
+            asset.download_url,
+            "https://github.com/biulight/shine/releases/download/v2.13.0/shine-v2.13.0-darwin-aarch64.tar.gz"
         );
     }
 

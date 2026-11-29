@@ -6203,10 +6203,10 @@ fn self_upgrade_preserves_error_chain_without_printing_credentials() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.0.join("state")).unwrap();
     fs::write(fixture.0.join("state/config.toml"), "schema_version = 2\n").unwrap();
-    // Invalid header bytes fail before any HTTP request or binary installation.
+    // Preview goes directly to the API, so invalid header bytes fail before a request.
     let output = fixture
         .command()
-        .args(["self", "upgrade"])
+        .args(["self", "upgrade", "--channel", "preview"])
         .env("GITHUB_TOKEN", "fixture-secret\ninvalid")
         .env_remove("GH_TOKEN")
         .output()
@@ -6223,7 +6223,7 @@ fn self_upgrade_preserves_error_chain_without_printing_credentials() {
     assert!(!stderr.contains("fixture-secret"), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("Checking for stable upgrades"),
+        stdout.contains("Checking for preview upgrades"),
         "{output:?}"
     );
     assert!(!stdout.contains("Upgraded shine"), "{output:?}");
