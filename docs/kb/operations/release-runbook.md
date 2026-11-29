@@ -66,8 +66,12 @@ through GitHub or `POST /repos/biulight/shine/actions/runs/{run_id}/approve`, th
 required checks on the PR head. Approval recovery is distinct from rerunning failed tests.
 
 Before an authorized merge, re-read the PR head and required checks; use an expected-head SHA guard
-to avoid merging a changed head. After merging, compare the resulting `main` tree with the release
-tag's tree. Merge and tag commit SHAs can differ while their file contents are identical. Later
+to avoid merging a changed head. For every `release` → `main` sync PR, select **Create a merge commit**
+on GitHub. This preserves the original commit SHAs on `main` so previously shipped commits stay
+outside future release-note ranges.
+
+After merging, compare the resulting `main` tree with the release tag's tree. Merge and tag
+commit SHAs can differ while their file contents are identical. Later
 KB-only commits are outside the tagged release and do not establish new release validation.
 A post-merge MSRV check establishes compilation at that commit, not another native test run.
 
