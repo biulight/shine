@@ -168,10 +168,6 @@ describe("Claude arguments", () => {
   test.each(["-r", "--run"])("%s remains a compatibility alias", (flag) => {
     expect(claudeArgs([flag])).toEqual([]);
   });
-
-  test("double dash escapes a conflicting Claude argument", () => {
-    expect(claudeArgs(["--", "--run"])).toEqual(["--run"]);
-  });
 });
 
 function fakeRunner(

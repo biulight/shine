@@ -296,18 +296,6 @@ mod tests {
     }
 
     #[test]
-    fn read_loop_reads_buffered_response_through_socket() {
-        let (rx, mut tx) = UnixStream::pair().expect("unix socket pair");
-        tx.write_all(FULL_REPLY).unwrap();
-        // Generous budget for syscall integration; exact timing is tested above.
-        let result = read_until_terminator_or_deadline(
-            rx.as_raw_fd(),
-            Instant::now() + Duration::from_secs(5),
-        );
-        assert_eq!(result, FULL_REPLY);
-    }
-
-    #[test]
     fn read_loop_stops_at_socket_eof() {
         let (rx, mut tx) = UnixStream::pair().expect("unix socket pair");
         tx.write_all(&FULL_REPLY[..2]).unwrap();

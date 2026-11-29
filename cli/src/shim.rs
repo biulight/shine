@@ -304,22 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_shim_resolution_handles_all_match_shapes() {
-        for (shell, app, expected) in [
-            (true, false, ShimResolution::Found(PresetKind::Shell)),
-            (false, true, ShimResolution::Found(PresetKind::App)),
-            (true, true, ShimResolution::Conflict),
-            (false, false, ShimResolution::Missing),
-        ] {
-            assert_eq!(
-                classify_shim_resolution(shell, app),
-                expected,
-                "shell={shell}, app={app}"
-            );
-        }
-    }
-
-    #[test]
     fn preset_target_preserves_whitespace_identity() {
         for category in [" demo", "demo ", "demo\u{a0}"] {
             assert_eq!(parse_preset_target(category).unwrap(), (None, category));

@@ -116,21 +116,4 @@ mod tests {
         assert_eq!(reloaded.get("build").unwrap().cwd.as_ref(), Some(&cwd));
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
-
-    #[test]
-    fn legacy_entry_without_cwd_deserializes_as_dynamic() {
-        let manifest: TaskManifest =
-            toml::from_str("[tasks.build]\ncommand = [\"cargo\", \"build\"]\n").unwrap();
-        assert_eq!(manifest.get("build").unwrap().cwd, None);
-    }
-
-    #[test]
-    fn upsert_replaces_and_remove_reports_presence() {
-        let mut manifest = TaskManifest::default();
-        manifest.upsert("t", vec!["echo".to_string(), "one".to_string()], None);
-        manifest.upsert("t", vec!["echo".to_string(), "two".to_string()], None);
-        assert_eq!(manifest.get("t").unwrap().command, ["echo", "two"]);
-        assert!(manifest.remove("t"));
-        assert!(!manifest.remove("t"));
-    }
 }

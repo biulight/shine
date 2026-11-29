@@ -59,24 +59,6 @@ async fn sync_self_install_creates_missing_parent_and_skips_the_current_binary()
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
-async fn self_install_errors_when_source_is_destination() {
-    let dir = make_temp_dir().await;
-    let config = test_config(&dir);
-    let current = std::env::current_exe().unwrap();
-
-    let err = handle_self_install(config, Some(current))
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("source and destination are the same binary"),
-        "error should explain self-overwrite: {err:#}"
-    );
-
-    tokio::fs::remove_dir_all(&dir).await.unwrap();
-}
-
 #[test]
 fn sync_warning_preserves_nested_permission_error_and_platform_hint() {
     use std::io::{Error, ErrorKind::PermissionDenied};

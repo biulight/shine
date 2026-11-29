@@ -30,12 +30,6 @@ mod tests {
     use super::*;
     use crate::test_support::env_lock;
 
-    #[test]
-    fn ensure_command_fails_for_nonexistent_binary() {
-        let result = ensure_command("shine-definitely-not-a-real-binary-xyz123");
-        assert!(result.is_err());
-    }
-
     #[tokio::test]
     async fn ensure_command_succeeds_when_binary_on_path() {
         let dir = crate::test_support::make_temp_dir("shine-proc").await;

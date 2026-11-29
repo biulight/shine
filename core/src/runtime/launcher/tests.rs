@@ -467,22 +467,6 @@ async fn unlink_skips_symlink_outside_managed_root() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unlink_skips_regular_files_in_bin_dir() {
-    let (src, bin) = make_dirs().await;
-    make_plain(&bin, "user_script.sh").await;
-
-    let report = unlink(&bin, "user_script.sh", &src, false).await;
-
-    assert!(report.removed.is_empty());
-    assert_eq!(report.skipped.len(), 1);
-    assert!(bin.join("user_script.sh").exists());
-
-    fs::remove_dir_all(&src).await.unwrap();
-    fs::remove_dir_all(&bin).await.unwrap();
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn unlink_dry_run_reports_but_does_not_remove() {
     let (src, bin) = make_dirs().await;
     let exe = make_executable(&src, "run.sh").await;

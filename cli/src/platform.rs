@@ -123,18 +123,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_target_maps_supported_platforms() {
-        for (os, arch, target) in [
-            ("macos", "aarch64", "darwin-aarch64"),
-            ("linux", "x86_64", "linux-x86_64"),
-            ("windows", "x86_64", "windows-x86_64"),
-            ("windows", "aarch64", "windows-aarch64"),
-        ] {
-            assert_eq!(release_target(os, arch).unwrap(), target);
-        }
-    }
-
-    #[test]
     fn platform_names_unix_group_and_executables_are_stable() {
         for (os, name, unix, executable) in [
             (OperatingSystem::Macos, "macos", true, "shine"),

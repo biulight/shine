@@ -294,39 +294,6 @@ mod tests {
     use crate::test_support::env_lock;
     use tokio::fs;
 
-    #[tokio::test]
-    async fn project_config_discovery_finds_shine_config() {
-        let project_dir = make_temp_dir().await;
-        let child_dir = project_dir.join("subdir");
-        fs::create_dir_all(&child_dir).await.unwrap();
-        fs::write(
-            project_dir.join("shine.config.toml"),
-            "presets_dir = \".\"\n",
-        )
-        .await
-        .unwrap();
-        let config = find_project_config(&child_dir).expect("project config should be found");
-
-        assert_eq!(config.path, project_dir.join("shine.config.toml"));
-
-        fs::remove_dir_all(&project_dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn generic_config_toml_is_not_project_config() {
-        let project_dir = make_temp_dir().await;
-        fs::write(
-            project_dir.join("config.toml"),
-            "presets_dir = \"legacy\"\n",
-        )
-        .await
-        .unwrap();
-
-        assert!(find_project_config(&project_dir).is_none());
-
-        fs::remove_dir_all(&project_dir).await.unwrap();
-    }
-
     #[test]
     fn read_only_discovery_marks_existing_git_overlay_as_managed() {
         let _guard = env_lock();

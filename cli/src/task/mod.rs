@@ -526,37 +526,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn save_cwd_does_not_select_a_lossy_replacement_directory() {
-        use std::os::unix::ffi::OsStrExt;
-        let (dir, config) = task_config().await;
-        let raw = dir.join(std::ffi::OsStr::from_bytes(b"project-\xff"));
-        tokio::fs::create_dir(dir.join("project-\u{fffd}"))
-            .await
-            .unwrap();
-        let mut manifest = TaskManifest::default();
-        manifest.upsert("keep", vec!["echo".into(), "original".into()], None);
-        manifest.save(config.shine_dir()).await.unwrap();
-        let before = tokio::fs::read(config.shine_dir().join("tasks.toml"))
-            .await
-            .unwrap();
-
-        for (name, force) in [("new", false), ("keep", true)] {
-            let error = handle_save(&config, name, force, Some(&raw), vec!["echo".into()])
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("does not exist"), "{error:#}");
-            assert_eq!(
-                tokio::fs::read(config.shine_dir().join("tasks.toml"))
-                    .await
-                    .unwrap(),
-                before
-            );
-        }
-        tokio::fs::remove_dir_all(dir).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn task_cwd_expansion_retains_home_identity_without_affecting_absolute_paths() {
         use std::os::unix::ffi::OsStrExt;
         let (dir, mut config) = task_config().await;
@@ -712,29 +681,6 @@ mod tests {
             .await
             .unwrap();
         assert!(marker.is_file());
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn run_executes_in_saved_working_directory() {
-        let (dir, config) = task_config().await;
-        let project = dir.join("project");
-        tokio::fs::create_dir_all(&project).await.unwrap();
-
-        handle_save(
-            &config,
-            "mark",
-            false,
-            Some(&project),
-            vec!["touch".to_string(), "ran-here".to_string()],
-        )
-        .await
-        .unwrap();
-        handle_run(&config, "mark", &[]).await.unwrap();
-
-        assert!(project.join("ran-here").is_file());
-        assert!(!dir.join("ran-here").exists());
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 

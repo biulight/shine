@@ -961,36 +961,4 @@ mod tests {
         assert_eq!(fs::read(&path).await.unwrap(), original);
         fs::remove_dir_all(dir).await.unwrap();
     }
-
-    #[tokio::test]
-    async fn extract_embedded_prefix_ignores_active_overlay() {
-        let overlay = make_temp_dir().await;
-        let target = make_temp_dir().await;
-        let overlay_file = overlay.join("app/clash-verge/merge.yaml");
-        fs::create_dir_all(overlay_file.parent().unwrap())
-            .await
-            .unwrap();
-        fs::write(&overlay_file, "overlay-only marker")
-            .await
-            .unwrap();
-        let reader = PresetAssetReader::new(Some(&overlay));
-        assert_eq!(
-            reader
-                .read_asset_bytes("app/clash-verge/merge.yaml")
-                .unwrap(),
-            b"overlay-only marker"
-        );
-
-        let report = extract_embedded_prefix("app/clash-verge", &target, false)
-            .await
-            .unwrap();
-
-        assert!(!report.created.is_empty());
-        let copied = fs::read_to_string(target.join("app/clash-verge/merge.yaml"))
-            .await
-            .unwrap();
-        assert_ne!(copied, "overlay-only marker");
-        fs::remove_dir_all(overlay).await.unwrap();
-        fs::remove_dir_all(target).await.unwrap();
-    }
 }

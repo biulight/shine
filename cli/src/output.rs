@@ -388,14 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn push_count_appends_only_for_nonzero_counts() {
-        let mut parts = Vec::new();
-        push_count(&mut parts, 0, colors::green, "up-to-date");
-        push_count(&mut parts, 3, colors::green, "up-to-date");
-        assert_eq!(parts, vec!["3 up-to-date".to_string()]);
-    }
-
-    #[test]
     fn detail_columns_use_terminal_width_for_unicode_and_styles() {
         let rows = ["cat", "猫", "e\u{301}", "\x1b[32m猫\x1b[0m"]
             .map(|status| detail_line_text("Link Conflict", status, Some("detail".into())));

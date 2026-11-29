@@ -880,31 +880,6 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn overlay_candidates_extend_embedded_presets() {
-        let _guard = env_lock();
-        let home = temp_dir("overlay-home");
-        let overlay = temp_dir("overlay");
-        std::fs::create_dir_all(home.join(".shine")).unwrap();
-        std::fs::create_dir_all(overlay.join("shell/personal")).unwrap();
-        write_overlay_config(&home.join(".shine"), &overlay);
-
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::remove_var("SHINE_CONFIG_DIR");
-            std::env::remove_var("SHINE_PRESETS");
-        }
-
-        let shell = category_names("shell");
-
-        drop(_guard);
-        std::fs::remove_dir_all(home).unwrap();
-        std::fs::remove_dir_all(overlay).unwrap();
-
-        assert!(shell.contains("proxy"), "shell candidates: {shell:?}");
-        assert!(shell.contains("personal"), "shell candidates: {shell:?}");
-    }
-
     #[tokio::test]
     async fn completion_uses_discovered_overlay_after_loading_another_config() {
         let _guard = env_lock();

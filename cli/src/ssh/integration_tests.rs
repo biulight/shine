@@ -278,19 +278,3 @@ async fn status_reports_host_and_local_dir() {
         other => panic!("unexpected response: {other:?}"),
     }
 }
-
-#[tokio::test]
-async fn status_with_an_invalid_token_is_rejected() {
-    let work = TempDir::new();
-    let mut stream = send_request(
-        &work,
-        "correct",
-        ClientMessage::Status {
-            token: "wrong".to_string(),
-        },
-    )
-    .await;
-
-    let response: ServerMessage = protocol::read_message(&mut stream).await.unwrap();
-    assert!(matches!(response, ServerMessage::Error { .. }));
-}

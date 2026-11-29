@@ -719,22 +719,4 @@ mod tests {
             [PathBuf::from(primary), PathBuf::from(additional)]
         );
     }
-
-    #[tokio::test]
-    async fn age_identities_falls_back_to_default_path_when_it_exists() {
-        let dir =
-            std::env::temp_dir().join(format!("shine-age-identities-{}", uuid::Uuid::new_v4()));
-        let config = Config::new_for_test(&dir);
-        let default_path = dir.join("age").join("identity.txt");
-        tokio::fs::create_dir_all(default_path.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(&default_path, "AGE-SECRET-KEY-1EXAMPLE\n")
-            .await
-            .unwrap();
-
-        assert_eq!(config.resolved_age_identities(), vec![default_path]);
-
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
 }

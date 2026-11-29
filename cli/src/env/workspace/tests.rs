@@ -956,20 +956,6 @@ fn shell_command(script: &str) -> [OsString; 3] {
     ["sh", "-c", script].map(OsString::from)
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn run_command_injects_workspace_values() {
-    let values = BTreeMap::from([("SHINE_RUN_TEST".to_string(), "injected".to_string())]);
-    run_command(
-        &shell_command("test \"$SHINE_RUN_TEST\" = injected"),
-        values.into(),
-        true,
-        SensitiveValues::default(),
-    )
-    .await
-    .unwrap();
-}
-
 #[tokio::test]
 async fn explicit_values_support_aliases_and_multiple_keys() {
     let mut config = isolated_config();

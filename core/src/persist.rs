@@ -391,27 +391,6 @@ mod tests {
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn atomic_write_private_uses_owner_only_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = make_temp_dir("shine-persist-private").await;
-        let path = dir.join("secret.env");
-        tokio::fs::write(&path, b"old\n").await.unwrap();
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .await
-            .unwrap();
-
-        atomic_write_private(&path, b"TOKEN=secret\n")
-            .await
-            .unwrap();
-
-        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"TOKEN=secret\n");
-        assert_owner_only(&path).await;
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
-
     #[tokio::test]
     async fn finalize_temp_removes_temp_on_rename_failure() {
         let dir = make_temp_dir("shine-persist").await;

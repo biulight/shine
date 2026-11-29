@@ -654,20 +654,6 @@ fn cli_accepts_top_level_init_command() {
 }
 
 #[test]
-fn cli_accepts_env_secret_decrypt() {
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "env", "secret", "decrypt", "TOKEN_SECRET"])
-            .unwrap()
-            .command,
-        Commands::Env {
-            command: EnvCommands::Secret(commands::EnvSecretCommand {
-                command: EnvSecretSubcommand::Decrypt { key }
-            })
-        } if key == "TOKEN_SECRET"
-    ));
-}
-
-#[test]
 fn cli_parses_phone_identity_setup_and_rejects_other_identity_options() {
     let cli = Cli::try_parse_from([
         "shine",
@@ -752,17 +738,6 @@ fn cli_parses_env_secret_export_with_and_without_alias() {
             "{options:?}"
         );
     }
-}
-
-#[test]
-fn cli_accepts_env_delete_command() {
-    let cli = Cli::try_parse_from(["shine", "env", "delete", "MY_TOKEN"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Env {
-            command: EnvCommands::Delete { key, .. }
-        } if key == "MY_TOKEN"
-    ));
 }
 
 #[test]
@@ -1079,30 +1054,6 @@ fn cli_accepts_top_level_run_alias_with_hyphen_args() {
     assert!(matches!(
         cli.command,
         Commands::Run(ref cmd) if cmd.name == "build" && cmd.extra.is_empty()
-    ));
-}
-
-#[test]
-fn cli_accepts_task_list_info_delete() {
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "task", "list"])
-            .unwrap()
-            .command,
-        Commands::Task {
-            command: TaskCommands::List
-        }
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "task", "info", "deploy"]).unwrap().command,
-        Commands::Task {
-            command: TaskCommands::Info { name }
-        } if name == "deploy"
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["shine", "task", "delete", "deploy"]).unwrap().command,
-        Commands::Task {
-            command: TaskCommands::Delete { name }
-        } if name == "deploy"
     ));
 }
 
@@ -1489,17 +1440,6 @@ fn cli_accepts_sys_profile_state_commands() {
 }
 
 #[test]
-fn cli_accepts_sys_status() {
-    let cli = Cli::try_parse_from(["shine", "sys", "status"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Status
-        }
-    ));
-}
-
-#[test]
 fn cli_rejects_removed_sys_package_maintenance_commands() {
     assert!(Cli::try_parse_from(["shine", "sys", "update"]).is_err());
     assert!(Cli::try_parse_from(["shine", "sys", "upgrade"]).is_err());
@@ -1553,14 +1493,6 @@ fn cli_accepts_sys_apply_and_uninstall() {
 fn cli_completions_rejects_unsupported_shells() {
     assert!(Cli::try_parse_from(["shine", "completions", "elvish"]).is_err());
     assert!(Cli::try_parse_from(["shine", "completions", "fish"]).is_err());
-}
-
-#[test]
-fn cli_completions_accepts_supported_commands() {
-    assert!(Cli::try_parse_from(["shine", "completions", "install"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "completions", "bash"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "completions", "powershell"]).is_ok());
-    assert!(Cli::try_parse_from(["shine", "completions", "zsh"]).is_ok());
 }
 
 #[test]

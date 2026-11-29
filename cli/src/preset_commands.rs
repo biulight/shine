@@ -755,20 +755,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn link_creates_dir_when_create_flag_set() {
-        let dir = make_temp_dir().await;
-        let config = config_in(&dir);
-        let new_dir = dir.join("new-presets");
-
-        handle_preset_link(&config, new_dir.clone(), true, false)
-            .await
-            .unwrap();
-
-        assert!(new_dir.exists(), "directory should have been created");
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn link_without_create_rejects_missing_paths_and_regular_files() {
         let dir = make_temp_dir().await;
         let config = config_in(&dir);

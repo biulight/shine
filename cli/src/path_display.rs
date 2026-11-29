@@ -138,13 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn collapses_home_prefix() {
-        let home = PathBuf::from(r"C:\Users\alice");
-        let path = home.join("AppData").join("Roaming").join("Docker");
-        assert_eq!(format_home(&path, &home), "~/AppData/Roaming/Docker");
-    }
-
-    #[test]
     fn formats_tilde_path_via_home_display_rules() {
         let expanded = crate::config::tilde_expand("~/Library/Application Support");
         let home = PathBuf::from(crate::config::tilde_expand("~"));

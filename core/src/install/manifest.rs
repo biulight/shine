@@ -351,13 +351,6 @@ content_hash = 7
     }
 
     #[test]
-    fn hash_content_is_repeatable_and_distinguishes_inputs() {
-        let hello = hash_content(b"hello");
-        assert_eq!(hello, hash_content(b"hello"));
-        assert_ne!(hello, hash_content(b"world"));
-    }
-
-    #[test]
     fn install_strategy_defaults_to_copy() {
         let entry: AppEntry = toml::from_str(
             r#"

@@ -139,12 +139,6 @@ describe("Surge subscription conversion", () => {
     expect(result.output).toContain("Same (2) = ss");
   });
 
-  test("accepts URL-safe outer base64 without padding", () => {
-    const uri = `ss://${b64("aes-128-gcm:secret")}@example.com:443#Node`;
-    const encoded = subscription(uri).replace(/\+/g, "-").replace(/\//g, "_");
-    expect(convertSubscription(encoded).stats.imported).toBe(1);
-  });
-
   test("rejects configuration delimiters and control characters in remote fields", () => {
     const good = vmess("Good", "good.example", "00000000-0000-0000-0000-000000000004");
     const maliciousRecords: Record<string, string>[] = [

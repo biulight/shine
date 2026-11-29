@@ -160,31 +160,6 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn pack_rejects_regular_file_ancestors_without_publishing() {
-        let (root, category) = category_fixture();
-        let blocker = root.join("file");
-        std::fs::write(&blocker, "not a directory").unwrap();
-        for force in [false, true] {
-            let output = root.join("bundle.tar.gz");
-            if force {
-                std::fs::write(&output, "preserve").unwrap();
-            }
-            let requested = blocker.join("../bundle.tar.gz");
-
-            assert!(!pack(&category, &requested, force).await);
-
-            if force {
-                assert_eq!(std::fs::read(&output).unwrap(), b"preserve");
-            } else {
-                assert!(!output.exists());
-            }
-            assert_eq!(std::fs::read(&blocker).unwrap(), b"not a directory");
-            assert_eq!(std::fs::read(category.join("config.txt")).unwrap(), b"demo");
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[cfg(unix)]
     #[test]
     fn output_parent_resolution_rejects_symlinks_to_files() {

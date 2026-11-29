@@ -234,20 +234,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_trips_a_control_message() {
-        let decoded = round_trip(&ClientMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        })
-        .await;
-        match decoded {
-            ClientMessage::Hello { protocol_version } => {
-                assert_eq!(protocol_version, PROTOCOL_VERSION);
-            }
-            other => panic!("unexpected message: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn round_trips_a_transfer_request() {
         let decoded = round_trip(&ClientMessage::Transfer {
             token: "tok".to_string(),

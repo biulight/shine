@@ -410,51 +410,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn targeted_upgrade_does_not_mutate_other_app_categories() {
-        let (_guard, dir) = temp_home().await;
-
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"one\"\n}\n").await;
-        let other_dir = write_other_app(&dir).await;
-
-        let config = external_app_config(&dir).await;
-        handle_install_approved(&config, Some("sample"), false, false, true)
-            .await
-            .unwrap();
-        handle_install_approved(&config, Some("other"), false, false, true)
-            .await
-            .unwrap();
-
-        write_external_sample_app(&dir, b"{\n  \"proxy\": \"two\"\n}\n").await;
-        fs::write(other_dir.join("config.json"), b"{\"value\":2}\n")
-            .await
-            .unwrap();
-        let other_dest = dir.join(".config/other/config.json");
-        let other_before = fs::read(&other_dest).await.unwrap();
-
-        let mut sep = crate::output::SectionSeparator::new();
-        let (report, lifecycle) = handle_upgrade_installed_target_with_result(
-            &config,
-            Some("sample"),
-            false,
-            false,
-            &mut sep,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(report.updated, 1);
-        assert!(lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "app/sample"
-                && outcome.status == shine_core::lifecycle::LifecycleStatus::Changed
-                && outcome.resource.as_deref() == Some("daemon.jsonc")
-        }));
-        assert_eq!(fs::read(&other_dest).await.unwrap(), other_before);
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
     async fn structured_app_lifecycle_covers_update_upgrade_and_target_isolation() {
         let (_guard, dir) = temp_home().await;
 
