@@ -31,7 +31,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .app_categories(Some(category))?
                 .into_iter()
                 .flat_map(|category| category.files)
-                .find(|file| logical_app_source_for(category, file) == entry.source);
+                .find(|file| file.logical_source(category) == entry.source);
             if !active_file.as_ref().is_some_and(|file| {
                 file.generator.is_none() && file.install_strategy == entry.install_strategy
             }) || !plan.steps.iter().any(|step| {
@@ -75,7 +75,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 category
                     .files
                     .iter()
-                    .map(|file| logical_app_source(category, file))
+                    .map(|file| file.logical_source(&category.name))
             })
             .collect::<BTreeSet<_>>();
         let mut actions = Vec::new();

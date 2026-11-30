@@ -741,6 +741,7 @@ pub(super) fn inventory(inputs: InventoryInputs) -> Result<()> {
     let any = !installed_shell.is_empty() || !installed_app.is_empty() || !installed_sys.is_empty();
 
     if !any {
+        missing_sources?;
         println!(
             "{}",
             colors::dim(
@@ -754,6 +755,7 @@ pub(super) fn inventory(inputs: InventoryInputs) -> Result<()> {
     print_name_section(&mut separator, "Shell Presets", &installed_shell);
     print_name_section(&mut separator, "App Configs", &installed_app);
     print_name_section(&mut separator, "System Configs", &installed_sys);
+    let missing_sources = missing_sources.context("checking installed App preset sources")?;
     if !missing_sources.is_empty() {
         separator.begin();
         print_missing_app_sources(&missing_sources);

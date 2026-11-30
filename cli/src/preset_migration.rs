@@ -134,6 +134,14 @@ pub async fn active_compatibility_plan(target: Option<&str>) -> Result<PresetMig
     compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_slice(), target).await
 }
 
+pub(crate) fn qualified_app_shell_category(target: &str) -> Option<String> {
+    let (kind @ ("app" | "shell"), rest) = target.split_once('/')? else {
+        return None;
+    };
+    let category = rest.split('/').next()?;
+    Some(format!("{kind}/{category}"))
+}
+
 pub(crate) async fn compatibility_from_snapshot(
     snapshot: &PresetSnapshot,
     managed_roots: &[PathBuf],
@@ -150,8 +158,8 @@ pub(crate) async fn compatibility_from_snapshot(
                 }
             }
             categories
-        } else if target.starts_with("app/") || target.starts_with("shell/") {
-            BTreeSet::from([target.split('/').take(2).collect::<Vec<_>>().join("/")])
+        } else if let Some(category) = qualified_app_shell_category(target) {
+            BTreeSet::from([category])
         } else {
             let categories = snapshot
                 .paths()
@@ -177,12 +185,20 @@ pub(crate) async fn compatibility_from_snapshot(
     } else {
         None
     };
+    compatibility_for_categories(snapshot, managed_roots, selected.as_ref()).await
+}
+
+pub(crate) async fn compatibility_for_categories(
+    snapshot: &PresetSnapshot,
+    managed_roots: &[PathBuf],
+    selected: Option<&BTreeSet<String>>,
+) -> Result<PresetMigrationPlan> {
     let current = capture_embedded_preset_snapshot(core_runtime::embedded_preset_files());
     let legacy = legacy_metadata_hashes();
     let mut plan = plan_preset_migration(
         snapshot,
         "active",
-        selected.as_ref(),
+        selected,
         Some(PresetMigrationBaseline {
             current: &current,
             legacy_metadata_sha256: &legacy,

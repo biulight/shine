@@ -100,11 +100,6 @@ pub async fn capture_preset_migration_path(
         .await
         .map_err(|e| anyhow::anyhow!(e.message))?;
     let (capture_root, repository_root) = if let Some(category) = &category {
-        // Direct capture must honor the same exclusions as a walk from the repository.
-        anyhow::ensure!(
-            !is_git_metadata_entry(&category.root) && category.name != "node_modules",
-            "the selected category is excluded from the preset source"
-        );
         let repository = category
             .root
             .parent()
@@ -196,7 +191,7 @@ async fn discover_categories(
             )
         })?;
         for entry in entries {
-            if is_git_metadata_entry(&entry) {
+            if excluded_category(&entry) {
                 continue;
             }
             let entry_metadata = host.metadata(&entry).await.map_err(|error_value| {
@@ -238,7 +233,18 @@ async fn discover_categories(
     Ok(categories)
 }
 
+fn excluded_category(path: &Path) -> bool {
+    is_git_metadata_entry(path) || path.file_name().is_some_and(|name| name == "node_modules")
+}
+
 pub(super) fn category_from_root(root: &Path) -> Result<CategoryPath, PresetDiagnostic> {
+    if excluded_category(root) {
+        return Err(error(
+            "invalid_input",
+            "the selected category is excluded from the preset source",
+            root,
+        ));
+    }
     let kind = root
         .parent()
         .and_then(Path::file_name)

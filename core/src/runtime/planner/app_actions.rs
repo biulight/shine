@@ -50,7 +50,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 if file.generator.is_some() {
                     continue;
                 }
-                let source = logical_app_source(&category, file);
+                let source = file.logical_source(&category.name);
                 let destination = self.app_destination(&category, file)?;
                 let resource = file.source_rel.display().to_string();
                 let target = format!("app/{}", category.name);

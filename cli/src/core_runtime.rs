@@ -222,13 +222,13 @@ impl UpdatePresets {
         })
     }
 
-    pub(crate) async fn into_frontend(self, config: &Config) -> Result<ConfiguredFrontend> {
+    pub(crate) async fn frontend(&self, config: &Config) -> Result<ConfiguredFrontend> {
         let context =
             context_from_config(config, config.is_external_presets, self.overlay.as_deref())
                 .await?;
         Ok(observing_frontend(
             config,
-            CoreRuntime::new(RealHost, context, self.snapshot),
+            CoreRuntime::new(RealHost, context, self.snapshot.clone()),
         ))
     }
 }

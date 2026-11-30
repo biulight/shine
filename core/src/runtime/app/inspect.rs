@@ -24,27 +24,29 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
     /// Receipt-owned resources absent from the effective App metadata. No code is evaluated.
     pub(crate) async fn missing_app_sources(&self) -> Result<Vec<(String, String)>> {
-        let active =
-            self.app_categories(None)?
-                .into_iter()
-                .flat_map(|category| {
-                    category.files.into_iter().map(move |file| {
-                        format!("app/{}/{}", category.name, file.source_rel.display())
-                    })
-                })
-                .collect::<BTreeSet<_>>();
         let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
-        Ok(manifest
-            .entries
-            .iter()
-            .filter(|entry| !active.contains(&entry.source))
-            .filter_map(|entry| {
-                app_source_parts(&entry.source)
-                    .map(|(category, resource)| (category.to_string(), resource.to_string()))
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect())
+        let mut receipts = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for entry in &manifest.entries {
+            if let Some((category, resource)) = app_source_parts(&entry.source) {
+                receipts.entry(category).or_default().insert(resource);
+            }
+        }
+        let mut missing = Vec::new();
+        for (name, resources) in receipts {
+            let active: BTreeSet<_> = self
+                .parse_app_category(name)
+                .with_context(|| format!("checking preset sources for installed App {name:?}"))?
+                .into_iter()
+                .flat_map(|category| category.files)
+                .map(|file| file.logical_source(name))
+                .collect();
+            for resource in resources {
+                if !active.contains(&logical_app_source_key(name, Path::new(resource))) {
+                    missing.push((name.to_owned(), resource.to_owned()));
+                }
+            }
+        }
+        Ok(missing)
     }
 
     async fn app_inspection_inputs(

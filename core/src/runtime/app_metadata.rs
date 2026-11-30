@@ -183,7 +183,7 @@ impl<H> CoreRuntime<H> {
             .collect()
     }
 
-    fn parse_app_category(&self, name: &str) -> Result<Option<AppCategory>> {
+    pub(super) fn parse_app_category(&self, name: &str) -> Result<Option<AppCategory>> {
         let prefix = format!("app/{name}/");
         let metadata_path = format!("{prefix}shine.toml");
         let Some(metadata) = self.presets().get(&metadata_path) else {
@@ -518,6 +518,19 @@ fn install_strategy(file: &FileToml, context: &str) -> Result<AppInstallStrategy
     }
 }
 
+pub(super) fn check_command_hook_fields(
+    has_script: bool,
+    has_runtime: bool,
+) -> Result<(), &'static str> {
+    if has_script {
+        return Err("must declare only one of command or script");
+    }
+    if has_runtime {
+        return Err("runtime is only valid with script");
+    }
+    Ok(())
+}
+
 fn hooks(
     value: Option<HookSpecToml>,
     field: &str,
@@ -538,12 +551,11 @@ fn hooks(
         .into_iter()
         .map(|hook| {
             let action = match (hook.command, hook.script) {
-                (Some(command), None) => {
+                (Some(command), script) => {
+                    check_command_hook_fields(script.is_some(), hook.runtime.is_some())
+                        .map_err(|message| anyhow::anyhow!("{context}: {field} {message}"))?;
                     if command.trim().is_empty() {
                         bail!("{context}: {field}.command must not be empty");
-                    }
-                    if hook.runtime.is_some() {
-                        bail!("{context}: {field}.runtime is only valid with script");
                     }
                     AppHookAction::Command(command)
                 }
@@ -555,9 +567,6 @@ fn hooks(
                         script: normalized,
                         runtime,
                     }
-                }
-                (Some(_), Some(_)) => {
-                    bail!("{context}: {field} must declare only one of command or script")
                 }
                 (None, None) => {
                     bail!("{context}: {field} must declare one of command or script")

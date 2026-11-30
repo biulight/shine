@@ -648,7 +648,7 @@ fn explicit_migration_captures_only_the_selected_category_through_apply() {
 }
 
 #[test]
-fn explicit_migration_preserves_excluded_category_directories() {
+fn authoring_entry_points_share_category_exclusions() {
     let f = Fixture::new();
     for name in ["node_modules", ".Git"] {
         let category = format!("presets/app/{name}");
@@ -657,14 +657,35 @@ fn explicit_migration_preserves_excluded_category_directories() {
         let original = "dest='~/.demo'\n[[files]]\nsource='data'\n";
         fs::write(path.join("shine.toml"), original).unwrap();
         fs::write(path.join("data"), "demo").unwrap();
-        let result = f.run_no_color(&["preset", "migrate", &category, "--yes"]);
-        assert!(!result.status.success(), "{result:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("excluded"));
+        for target in [&category, &format!("{category}/shine.toml")] {
+            for args in [
+                vec!["preset", "migrate", target, "--yes"],
+                vec!["preset", "validate", target],
+                vec!["preset", "pack", target, "--output", "output.tar.gz"],
+            ] {
+                let result = f.run_no_color(&args);
+                assert!(!result.status.success(), "{args:?}: {result:?}");
+            }
+            assert!(!f.0.join("output.tar.gz").exists());
+        }
         assert_eq!(
             fs::read_to_string(path.join("shine.toml")).unwrap(),
             original
         );
     }
+    let valid = f.0.join("presets/app/ordinary");
+    fs::create_dir_all(&valid).unwrap();
+    fs::write(
+        valid.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/.demo'\n[[files]]\nsource='data'",
+    )
+    .unwrap();
+    fs::write(valid.join("data"), "demo").unwrap();
+    let repo = f.run_no_color(&["preset", "validate", "presets", "--format", "json"]);
+    assert!(repo.status.success(), "{repo:?}");
+    let report: serde_json::Value = serde_json::from_slice(&repo.stdout).unwrap();
+    assert_eq!(report["summary"]["categories"], 1);
+    assert_eq!(report["categories"][0]["name"], "ordinary");
 }
 
 #[test]
@@ -699,6 +720,34 @@ fn migration_removes_matching_hook_tables_and_preserves_the_other_tables() {
     let report: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(report["summary"]["changes"], 0);
     assert_eq!(report["summary"]["advisories"], 0);
+}
+
+#[test]
+fn migration_preserves_ambiguous_recursive_hook_actions() {
+    let f = Fixture::new();
+    let app = f.0.join("app/demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("data"), "data").unwrap();
+    fs::write(app.join("local.sh"), "# fixture").unwrap();
+    for field in ["script='local.sh'", "runtime='bun'"] {
+        let original = format!(
+            "dest='~/.demo'\n[[post_install]]\ncommand='shine'\nargs=['app','artifact','apply','demo']\n{field}\n[[files]]\nsource='data'\n"
+        );
+        fs::write(app.join("shine.toml"), &original).unwrap();
+        for mode in ["--dry-run", "--yes"] {
+            let output =
+                f.run_no_color(&["preset", "migrate", "app/demo", mode, "--format", "json"]);
+            assert!(!output.status.success(), "{output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["diagnostics"][0]["code"], "invalid_app_metadata");
+            assert_eq!(report["summary"]["changes"], 0);
+            assert_eq!(
+                fs::read_to_string(app.join("shine.toml")).unwrap(),
+                original
+            );
+            assert!(!f.0.join("state/preset-migration-backups").exists());
+        }
+    }
 }
 
 #[test]

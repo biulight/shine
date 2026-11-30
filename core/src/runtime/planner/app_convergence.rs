@@ -25,7 +25,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 category
                     .files
                     .iter()
-                    .map(|file| logical_app_source(category, file))
+                    .map(|file| file.logical_source(&category.name))
             })
             .collect::<BTreeSet<_>>();
 

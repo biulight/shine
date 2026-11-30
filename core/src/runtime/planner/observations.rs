@@ -344,14 +344,6 @@ pub(super) fn shell_entry_selected(
     })
 }
 
-pub(super) fn logical_app_source(category: &AppCategory, file: &AppFile) -> String {
-    format!("app/{}/{}", category.name, logical_path(&file.source_rel))
-}
-
-pub(super) fn logical_app_source_for(category: &str, file: &AppFile) -> String {
-    format!("app/{category}/{}", logical_path(&file.source_rel))
-}
-
 pub(super) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
     let mut parts = source.splitn(3, '/');
     (parts.next()? == "app").then_some((parts.next()?, parts.next()?))

@@ -235,26 +235,53 @@ pub async fn handle_update_target(
 ) -> Result<()> {
     let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
-    handle_update_target_with_verbosity(config, service, target, run_generators, false).await
+    let prepared = ResolvedUpdateTarget::prepare(service, target).await?;
+    render_update_target(prepared, config, target, run_generators, false).await
 }
 
-pub(crate) async fn handle_update_target_with_verbosity(
+pub(crate) struct ResolvedUpdateTarget {
+    diffs: UpdateDiffs,
+    refs: Vec<InfoRef>,
+}
+
+impl ResolvedUpdateTarget {
+    pub(crate) async fn prepare(mut service: ConfiguredFrontend, target: &str) -> Result<Self> {
+        let inspections =
+            crate::core_runtime::inspect_app_files(&mut service, Vec::new(), false).await?;
+        let diffs = UpdateDiffs::collect_with_app_inspections(service, inspections).await?;
+
+        if diffs.app_files.is_empty() && diffs.shell_files.is_empty() {
+            bail!("nothing installed yet. Run `shine shell install` or `shine app install`.");
+        }
+
+        let candidates = resolve::build_candidates(&diffs.app_files, &diffs.shell_files);
+        let refs = resolve::resolve_target(target, &candidates)?;
+        Ok(Self { diffs, refs })
+    }
+
+    pub(crate) fn categories(&self) -> BTreeSet<String> {
+        self.refs
+            .iter()
+            .map(|item| match item {
+                InfoRef::AppCategory(category) | InfoRef::AppFile { category, .. } => {
+                    format!("app/{category}")
+                }
+                InfoRef::ShellCategory(category) | InfoRef::ShellFile { category, .. } => {
+                    format!("shell/{category}")
+                }
+            })
+            .collect()
+    }
+}
+
+pub(crate) async fn render_update_target(
+    prepared: ResolvedUpdateTarget,
     config: &Config,
-    mut service: ConfiguredFrontend,
     target: &str,
     run_generators: bool,
     verbose: bool,
 ) -> Result<()> {
-    let inspections =
-        crate::core_runtime::inspect_app_files(&mut service, Vec::new(), false).await?;
-    let mut diffs = UpdateDiffs::collect_with_app_inspections(service, inspections).await?;
-
-    if diffs.app_files.is_empty() && diffs.shell_files.is_empty() {
-        bail!("nothing installed yet. Run `shine shell install` or `shine app install`.");
-    }
-
-    let candidates = resolve::build_candidates(&diffs.app_files, &diffs.shell_files);
-    let refs = resolve::resolve_target(target, &candidates)?;
+    let ResolvedUpdateTarget { mut diffs, refs } = prepared;
     let failure = if run_generators {
         let categories = app_categories_for_refs(&refs);
         if categories.is_empty() {

@@ -122,6 +122,19 @@ pub struct AppFile {
     pub generator: Option<AppGenerator>,
 }
 
+impl AppFile {
+    pub(super) fn logical_source(&self, category: &str) -> String {
+        logical_app_source_key(category, &self.source_rel)
+    }
+}
+
+fn logical_app_source_key(category: &str, resource: &Path) -> String {
+    format!(
+        "app/{category}/{}",
+        super::review_path::logical_path(resource)
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppDestinationRoot {
     Path(String),

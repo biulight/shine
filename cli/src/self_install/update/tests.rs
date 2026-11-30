@@ -93,7 +93,7 @@ async fn source_notes_and_app_paths_follow_the_captured_overlay() {
             notes.contains(&crate::colors::presets_overlay_note(&overlay)),
             has_overlay
         );
-        let frontend = capture.into_frontend(&config).await.unwrap();
+        let frontend = capture.frontend(&config).await.unwrap();
         let inspection = frontend.inspect_apps(vec!["demo".into()]).await.unwrap();
         assert_eq!(inspection.files.len(), 1);
         assert_eq!(&inspection.files[0].source_path, expected_source);

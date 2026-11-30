@@ -99,7 +99,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             manifest,
             active_sources,
         } = *inputs;
-        let source = logical_app_source(category, file);
+        let source = file.logical_source(&category.name);
         let destination = self.app_destination(category, file)?;
         let direct = manifest.find_by_dest(&destination);
         let by_source = manifest.find_by_source(&source);

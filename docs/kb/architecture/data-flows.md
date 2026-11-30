@@ -338,8 +338,9 @@ selection to `list/projection.rs`, and output to `list/render.rs`. Global and ta
 inspections for diff collection without re-evaluation. The command captures the effective
 Preset once, including its overlay. Capture identifies the global Git mirror independently of the
 selected base and overlay. Migration guidance compares captured origins with mirror ownership,
-including aliases and project overrides. Update compatibility reads that snapshot before trust
-loading and compares it to the embedded migration baseline. Catalog selection, explicit
+including aliases and project overrides. Global updates and qualified App/Shell operands can assess compatibility before trust loading.
+File and display aliases use the installed target resolver. Its category selects the migration report
+from the same snapshot and released baseline before optional generator evaluation. Catalog selection, explicit
 generator evaluation, App source labels and detailed Shell diffs consume the same snapshot.
 The source note uses the overlay selected for capture, even if the checkout appears or disappears later. Before generator
 evaluation the CLI reloads the trust store for the captured Shine directory. Filesystem
@@ -350,7 +351,8 @@ Managed Sys inventory uses the frontend's OS/managed receipt filter; its former 
 query has been removed (ADR 0134). Update derives Shell display rows and lifecycle outcomes from one inspection, then queries
 App, Sys and missing sources before output; status prints its initial note and Shell
 attention before loading App/Sys, then queries missing App sources through the existing read-only
-frontend. Receipt-only App resources prevent an empty-status result and reuse the retained-content
+frontend. Installed App inventory reads receipts independently and checks source metadata only for
+receipt-owned categories, using the same logical source key as installation. Receipt-only App resources prevent an empty-status result and reuse the retained-content
 notice/uninstall preview; they do not enter active App rows or summary counts. Detailed diff
 collection remains after the original empty-result checks (and after initial update attention
 output). Renderers still perform the existing per-row

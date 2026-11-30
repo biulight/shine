@@ -406,14 +406,17 @@ fn plan_app(
         operations.push("set_app_metadata_schema_v2".to_string());
     }
     for key in ["post_install", "post_upgrade"] {
-        let Ok(removed) = remove_recursive_hooks(&mut document, key, category) else {
-            diagnostics.push(diagnostic(
-                PresetMigrationSeverityV1::Blocker,
-                "invalid_app_metadata",
-                target,
-                "App hook args must be an array of strings",
-            ));
-            return;
+        let removed = match remove_recursive_hooks(&mut document, key, category) {
+            Ok(removed) => removed,
+            Err(message) => {
+                diagnostics.push(diagnostic(
+                    PresetMigrationSeverityV1::Blocker,
+                    "invalid_app_metadata",
+                    target,
+                    &format!("{key}: {message}"),
+                ));
+                return;
+            }
         };
         if removed {
             operations.push("remove_recursive_artifact_hook".to_string());
@@ -459,20 +462,26 @@ fn remove_recursive_hooks(
     document: &mut DocumentMut,
     key: &str,
     category: &str,
-) -> Result<bool, ()> {
+) -> Result<bool, &'static str> {
     let Some(item) = document.get_mut(key) else {
         return Ok(false);
     };
-    let matches = |hook: &dyn toml_edit::TableLike| -> Result<bool, ()> {
+    let matches = |hook: &dyn toml_edit::TableLike| -> Result<bool, &'static str> {
         if hook.get("command").and_then(Item::as_str) != Some("shine") {
             return Ok(false);
         }
+        super::app_metadata::check_command_hook_fields(
+            hook.contains_key("script"),
+            hook.contains_key("runtime"),
+        )?;
         let Some(args) = hook.get("args") else {
             return Ok(false);
         };
-        let args = args.as_array().ok_or(())?;
+        let args = args
+            .as_array()
+            .ok_or("App hook args must be an array of strings")?;
         if args.iter().any(|arg| arg.as_str().is_none()) {
-            return Err(());
+            return Err("App hook args must be an array of strings");
         }
         Ok(args
             .iter()

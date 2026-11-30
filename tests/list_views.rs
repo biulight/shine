@@ -1259,6 +1259,122 @@ fn stale_trust_list_hints_preserve_targets_without_changing_grants() {
 }
 
 #[test]
+fn update_aliases_report_the_resolved_installed_category_migration() {
+    let f = Fixture::new();
+    f.app(false);
+    let manifest = f.0.join("state/presets/app/demo/shine.toml");
+    let current = "metadata_schema_version = 2\ndest='~/.demo'\n[[files]]\nsource='config.txt'\ndisplay_name='User settings'\n[[files]]\nsource='manual.txt'\ndisplay_name='app/other'\n";
+    fs::write(&manifest, current).unwrap();
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    for legacy in [true, false] {
+        fs::write(
+            &manifest,
+            if legacy {
+                current.replace("metadata_schema_version = 2\n", "")
+            } else {
+                current.to_owned()
+            },
+        )
+        .unwrap();
+        for target in [
+            "app/demo/config.txt",
+            "config.txt",
+            "User settings",
+            "demo/config.txt",
+            "app/other",
+        ] {
+            let output = f.run(&["update", target]);
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(legacy)),
+                "{target}: {output:?}"
+            );
+            assert_eq!(
+                stdout(&output).contains("migrate app/demo/shine.toml"),
+                legacy,
+                "{output:?}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).contains("1 automatic change"),
+                legacy,
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn installed_inventory_is_independent_of_unrelated_app_metadata() {
+    let f = Fixture::new();
+    f.app(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let receipt = f.app_manifest_bytes();
+    let apps = f.0.join("state/presets/app");
+    let invalid = "metadata_schema_version=900\ndest='~/.other'\n";
+    fs::create_dir(apps.join("other")).unwrap();
+    fs::write(apps.join("other/shine.toml"), invalid).unwrap();
+    let inventory = f.run(&["list"]);
+    success(&inventory);
+    assert!(stdout(&inventory).contains("demo"));
+    assert!(inventory.stderr.is_empty(), "{inventory:?}");
+    fs::write(apps.join("demo/shine.toml"), invalid).unwrap();
+    let failed = f.run(&["list"]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(stdout(&failed).contains("demo"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("app/demo/shine.toml"));
+    assert_eq!(f.app_manifest_bytes(), receipt);
+}
+
+#[test]
+fn missing_sources_use_the_same_logical_key_as_the_install_receipt() {
+    let f = Fixture::new();
+    f.app(false);
+    let app = f.0.join("state/presets/app/demo");
+    fs::create_dir(app.join("sub")).unwrap();
+    fs::rename(app.join("config.txt"), app.join("sub/config.txt")).unwrap();
+    let path = app.join("shine.toml");
+    let metadata = fs::read_to_string(&path)
+        .unwrap()
+        .replace("source = 'config.txt'", "source = 'sub//config.txt'");
+    fs::write(&path, &metadata).unwrap();
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let receipt_path = f.0.join("state/app-manifest.toml");
+    let mut receipt: toml::Table =
+        toml::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    for spelling in ["app/demo/sub//config.txt", "app/demo/sub/config.txt"] {
+        let entry = receipt["entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["source"].as_str().unwrap().ends_with("config.txt"))
+            .unwrap();
+        entry["source"] = spelling.into();
+        let bytes = toml::to_string(&receipt).unwrap();
+        fs::write(&receipt_path, &bytes).unwrap();
+        let inventory = f.run(&["list"]);
+        success(&inventory);
+        assert!(
+            !stdout(&inventory).contains("Preset source missing"),
+            "{inventory:?}"
+        );
+        assert_eq!(f.app_manifest_bytes(), bytes.as_bytes());
+    }
+    let receipt = f.app_manifest_bytes();
+    fs::write(
+        path,
+        metadata.replace("[[files]]\nsource = 'sub//config.txt'\n", ""),
+    )
+    .unwrap();
+    let inventory = f.run(&["list"]);
+    success(&inventory);
+    assert!(
+        stdout(&inventory).contains("sub/config.txt: Preset source missing"),
+        "{inventory:?}"
+    );
+    assert_eq!(f.app_manifest_bytes(), receipt);
+}
+
+#[test]
 fn missing_app_source_hints_preserve_arguments_and_installed_state() {
     let fixture = Fixture::new();
     fixture.app(false);

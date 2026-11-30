@@ -25,7 +25,7 @@ pub(super) struct InventoryInputs {
     pub installed_shell: Vec<String>,
     pub installed_app: Vec<String>,
     pub installed_sys: Vec<String>,
-    pub missing_sources: Vec<(String, String)>,
+    pub missing_sources: Result<Vec<(String, String)>>,
 }
 
 async fn build_update_app_rows(
@@ -125,16 +125,11 @@ pub(super) async fn collect_inventory(service: &ConfiguredFrontend) -> Result<In
         .map_err(FrontendServiceError::into_source)?;
     let installed_shell = installed_shell_categories_from_inventory(&shell_inventory);
 
-    let installed_app = match service
-        .inventory(InventoryRequest::for_kind(CapabilityKindV1::App))
+    let app_inventory = service
+        .inventory(InventoryRequest::for_kind(CapabilityKindV1::App).installed_only())
         .await
-    {
-        Ok(report) => installed_app_categories_from_inventory(&report),
-        Err(error) if error.diagnostic().code == "frontend_inventory_app_source_failed" => {
-            Vec::new()
-        }
-        Err(error) => return Err(error.into_source()),
-    };
+        .map_err(FrontendServiceError::into_source)?;
+    let installed_app = installed_app_categories_from_inventory(&app_inventory);
 
     let os_id = sys::detect_os_id().await?;
     let sys_inventory = service
@@ -147,7 +142,7 @@ pub(super) async fn collect_inventory(service: &ConfiguredFrontend) -> Result<In
         .map_err(FrontendServiceError::into_source)?;
     let installed_sys = installed_sys_items_from_inventory(&sys_inventory);
 
-    let missing_sources = missing_app_sources(service).await?;
+    let missing_sources = missing_app_sources(service).await;
     let installed_shell = sorted_names(installed_shell);
     let installed_app = sorted_names(installed_app);
     let installed_sys = sorted_names(installed_sys);
