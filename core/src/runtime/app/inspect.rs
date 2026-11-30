@@ -16,17 +16,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let (categories, manifest) = self.app_inspection_inputs(selected).await?;
         let assessments =
             self.assess_app_files_static(&categories, StaticAssessmentMode::Inspect)?;
-        let mut result = self
-            .observe_app_inspections(assessments, &manifest, AppInspectionMode::Deferred)
-            .await?;
-        result.extend(self.inspect_secret_files(&categories).await?);
-        Ok(result)
+        self.observe_app_inspections(
+            &categories,
+            assessments,
+            &manifest,
+            AppInspectionMode::Deferred,
+        )
+        .await
     }
     /// Receipt-owned resources absent from the effective App metadata. No code is evaluated.
     pub(crate) async fn missing_app_sources(&self) -> Result<Vec<(String, String)>> {
         let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
         let mut receipts = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for entry in &manifest.entries {
+        for entry in manifest.upgrade_entries(None) {
             if let Some((category, resource)) = app_source_parts(&entry.source) {
                 receipts.entry(category).or_default().insert(resource);
             }
@@ -76,23 +78,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
     async fn observe_app_inspections(
         &self,
+        categories: &[AppCategory],
         assessments: Vec<AssessedAppFile>,
         manifest: &AppManifest,
         mode: AppInspectionMode,
     ) -> Result<Vec<AppFileInspection>> {
-        let installed_categories = manifest
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                app_source_parts(&entry.source).map(|(category, _)| category.to_string())
-            })
-            .collect::<BTreeSet<_>>();
+        let store = self.observed_secret_store().await?;
+        let installed_categories = manifest.installed_categories(&store);
         let mut files = Vec::new();
         for assessment in assessments {
             let source = assessment.file.logical_source(&assessment.category.name);
-            let occupied = manifest
-                .find_by_dest(&assessment.destination)
-                .is_some_and(|entry| !entry.matches_source(&source));
+            let occupied = manifest.claims_backup(&assessment.destination)
+                || manifest
+                    .find_by_dest(&assessment.destination)
+                    .is_some_and(|entry| !entry.matches_source(&source));
             let entry = manifest.find_by_source(&source);
             let current_content = match entry.filter(|_| !occupied) {
                 Some(entry) => match self.host.read(&entry.destination).await {
@@ -143,6 +142,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             files.push(inspection);
         }
+        files.extend(self.inspect_secret_files(categories, &store).await?);
         Ok(files)
     }
 }
@@ -165,11 +165,13 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 observer,
             )
             .await?;
-        let mut result = self
-            .observe_app_inspections(assessments, &manifest, AppInspectionMode::Evaluated)
-            .await?;
-        result.extend(self.inspect_secret_files(&categories).await?);
-        Ok(result)
+        self.observe_app_inspections(
+            &categories,
+            assessments,
+            &manifest,
+            AppInspectionMode::Evaluated,
+        )
+        .await
     }
 }
 

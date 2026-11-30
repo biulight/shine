@@ -42,6 +42,7 @@ where
                 !removed_app_receipt_committed(&manifest, action)
             } else {
                 !matching_app_receipt(&manifest, action)
+                    || conflicting_app_receipt(&manifest, action)
             }
         }) {
             bail!("App operation journal cannot commit before its matching manifest receipt state");

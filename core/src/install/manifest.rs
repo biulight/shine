@@ -65,7 +65,31 @@ pub(crate) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
     source.strip_prefix("app/")?.split_once('/')
 }
 
+pub(crate) fn folded_path_key(path: &Path) -> PathBuf {
+    // Match the workspace's conservative case and Unicode alias policy.
+    use unicode_normalization::UnicodeNormalization;
+    PathBuf::from(
+        path.to_string_lossy()
+            .nfd()
+            .flat_map(char::to_lowercase)
+            .collect::<String>(),
+    )
+}
+
+/// Use a conservative key for ownership checks on platforms with case-insensitive volumes.
+pub(crate) fn claim_key(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        folded_path_key(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 impl AppEntry {
+    pub(crate) fn claimed_paths(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.destination.as_path()).chain(self.backup.as_deref())
+    }
+
     pub(crate) fn in_category(&self, selected: Option<&str>) -> bool {
         selected.is_none_or(|target| {
             app_source_parts(&self.source).is_some_and(|(name, _)| name == target)
@@ -141,6 +165,34 @@ impl AppManifest {
         } else {
             None
         }
+    }
+
+    pub(crate) fn claims_path(&self, path: &Path) -> bool {
+        let key = claim_key(path);
+        self.entries
+            .iter()
+            .flat_map(AppEntry::claimed_paths)
+            .any(|p| claim_key(p) == key)
+    }
+
+    pub(crate) fn claims_backup(&self, path: &Path) -> bool {
+        let key = claim_key(path);
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.backup.as_deref())
+            .any(|backup| claim_key(backup) == key)
+    }
+
+    /// Older manifests may already contain a destination overlapping another receipt's backup.
+    pub(crate) fn has_backup_conflict(&self, entry: &AppEntry) -> bool {
+        self.claims_backup(&entry.destination)
+            || entry.backup.as_ref().is_some_and(|backup| {
+                self.entries
+                    .iter()
+                    .filter(|other| !std::ptr::eq(*other, entry))
+                    .flat_map(AppEntry::claimed_paths)
+                    .any(|path| claim_key(path) == claim_key(backup))
+            })
     }
 
     pub fn find_by_dest(&self, dest: &Path) -> Option<&AppEntry> {

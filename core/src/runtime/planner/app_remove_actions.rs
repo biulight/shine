@@ -79,11 +79,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             })
             .collect::<BTreeSet<_>>();
         let mut actions = Vec::new();
-        for entry in manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.in_category(request.target.as_deref()))
-        {
+        for entry in manifest.upgrade_entries(request.target.as_deref()) {
             if active_sources.contains(&entry.logical_source()) {
                 continue;
             }
@@ -155,9 +151,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 return Ok(None);
             }
             let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-            if manifest.find_by_dest(&rollback).is_some()
-                || path_exists(self.host(), &rollback).await?
-            {
+            if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
                 bail!("managed JSON removal rollback path changed after Plan approval");
             }
             let action = DeclarativeActionV1::remove_managed_json(
@@ -212,8 +206,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             None
         };
         let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-        if manifest.find_by_dest(&rollback).is_some() || path_exists(self.host(), &rollback).await?
-        {
+        if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
             bail!("App removal rollback path changed after Plan approval");
         }
         let action = if current_hash != entry.content_hash {

@@ -55,7 +55,8 @@ impl UpdateDiffs {
             .await?;
             // A qualified name can also be a display alias. Only a canonical match
             // establishes the scope without consulting other installed targets.
-            if inspections.iter().any(|file| {
+            let app_files = collect::app_info_files_from_inspections(inspections);
+            if app_files.iter().any(|file| {
                 target == format!("app/{}", file.category.name)
                     || target
                         == format!(
@@ -65,11 +66,18 @@ impl UpdateDiffs {
                         )
             }) {
                 return Ok(Self {
-                    app_files: collect::app_info_files_from_inspections(inspections),
+                    app_files,
                     shell_files: Vec::new(),
                     frontend,
                 });
             }
+            let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
+            let inspections = if categories.is_empty() {
+                Vec::new()
+            } else {
+                crate::core_runtime::inspect_app_files(&mut frontend, categories, false).await?
+            };
+            return Self::collect_with_app_inspections(frontend, inspections).await;
         }
         let inspections =
             crate::core_runtime::inspect_app_files(&mut frontend, Vec::new(), false).await?;

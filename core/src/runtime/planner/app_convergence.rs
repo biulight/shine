@@ -6,19 +6,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_convergence(
         &self,
         request: &AppPlanRequest,
-        categories: Vec<AppCategory>,
-        manifest: &AppManifest,
+        sources: &AppPlanSources<'_>,
         state: &mut StateCapture,
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
     ) -> Result<()> {
-        let installed_categories = manifest
+        let AppPlanSources {
+            categories,
+            manifest,
+            secrets,
+        } = *sources;
+        let declared_targets = crate::runtime::app::validate_app_destinations(self, categories)?;
+        let secret_targets: BTreeSet<_> = secrets
             .entries
             .iter()
-            .filter_map(|entry| {
-                app_source_parts(&entry.source).map(|(category, _)| category.to_string())
-            })
-            .collect::<BTreeSet<_>>();
+            .map(|entry| crate::runtime::secret_files::path_key(&entry.target))
+            .collect();
         let active_sources = categories
             .iter()
             .flat_map(|category| {
@@ -30,19 +33,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .collect::<BTreeSet<_>>();
 
         for category in categories {
-            let installed_category = installed_categories.contains(&category.name);
-            if request.operation != LifecycleOperation::Install && !installed_category {
-                continue;
-            }
             permissions.declaration_without_opaque_code(
                 category.permissions.as_ref(),
                 "app_permission_declaration_missing",
             );
-            if !self.context().is_external_presets
-                && (request.operation == LifecycleOperation::Install
-                    || installed_categories.contains(&category.name))
-            {
-                self.plan_app_cache_convergence(request, &category, state, permissions, steps)
+            if !self.context().is_external_presets {
+                self.plan_app_cache_convergence(request, category, state, permissions, steps)
                     .await?;
             }
             let mut category_changes = steps.iter().any(|s| {
@@ -58,9 +54,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         file,
                         AppFilePlanInputs {
                             request,
-                            category: &category,
+                            category,
                             manifest,
                             active_sources: &active_sources,
+                            declared_targets: &declared_targets,
+                            secret_targets: &secret_targets,
                         },
                         state,
                         permissions,
@@ -83,7 +81,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 };
                 plan_app_hooks(
                     self,
-                    &category,
+                    category,
                     hooks,
                     &request.input_versions,
                     state,

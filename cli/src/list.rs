@@ -528,7 +528,7 @@ mod tests {
         };
 
         assert_eq!(
-            installed_app_categories_from_inventory(&report),
+            crate::core_runtime::installed_app_categories_from_inventory(&report),
             ["installed", "orphan"]
         );
         assert_eq!(

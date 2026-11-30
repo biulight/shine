@@ -54,6 +54,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 let destination = self.app_destination(&category, file)?;
                 let resource = file.source_rel.display().to_string();
                 let target = format!("app/{}", category.name);
+                if !plan.steps.iter().any(|step| {
+                    step.target == target
+                        && step.resource.as_deref() == Some(resource.as_str())
+                        && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
+                }) {
+                    continue;
+                }
                 let desired = crate::install::transforms::apply(
                     &file.transforms,
                     self.app_source_bytes(&category.name, file)?,
@@ -79,7 +86,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             Some(StaticAppRelocation::Json.step_kind()),
                         )
                 }) {
-                    if manifest.find_by_dest(&destination).is_some()
+                    if manifest.claims_path(&destination)
                         || path_exists(self.host(), &destination).await?
                     {
                         bail!("managed JSON relocation destination changed after Plan approval");
@@ -129,7 +136,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         (false, None, None)
                     };
                     let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-                    if manifest.find_by_dest(&rollback).is_some()
+                    if manifest.claims_path(&rollback)
                         || path_exists(self.host(), &rollback).await?
                     {
                         bail!("managed JSON relocation rollback path changed after Plan approval");
@@ -171,7 +178,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             Some(StaticAppRelocation::File.step_kind()),
                         )
                 }) {
-                    if manifest.find_by_dest(&destination).is_some()
+                    if manifest.claims_path(&destination)
                         || path_exists(self.host(), &destination).await?
                     {
                         bail!("App relocation destination changed after Plan approval");
@@ -217,7 +224,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         None
                     };
                     let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-                    if manifest.find_by_dest(&rollback).is_some()
+                    if manifest.claims_path(&rollback)
                         || path_exists(self.host(), &rollback).await?
                     {
                         bail!("App relocation rollback path changed after Plan approval");
@@ -285,7 +292,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         continue;
                     }
                     let rollback = crate::action::managed_file_rollback_path(&destination);
-                    if manifest.find_by_dest(&rollback).is_some()
+                    if manifest.claims_path(&rollback)
                         || path_exists(self.host(), &rollback).await?
                     {
                         bail!("managed JSON rollback path changed after Plan approval");
@@ -336,7 +343,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         }
                         let original_mode = original_mode.unix_mode;
                         let rollback = crate::action::managed_file_rollback_path(&destination);
-                        if manifest.find_by_dest(&rollback).is_some()
+                        if manifest.claims_path(&rollback)
                             || path_exists(self.host(), &rollback).await?
                         {
                             bail!("App update rollback path changed after Plan approval");
@@ -356,7 +363,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                     } else {
                         if request.operation != LifecycleOperation::Install
-                            || manifest.find_by_dest(&destination).is_some()
+                            || manifest.claims_path(&destination)
                             || !has_app_file_step(
                                 plan,
                                 &target,
@@ -378,7 +385,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             ),
                             Some(original) => {
                                 let backup = crate::install::backup_path(&destination);
-                                if manifest.find_by_dest(&backup).is_some()
+                                if manifest.claims_path(&backup)
                                     || path_exists(self.host(), &backup).await?
                                 {
                                     bail!("App backup path changed after Plan approval");

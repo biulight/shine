@@ -57,9 +57,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut selected = Vec::new();
         for file in candidates {
             let destination = self.app_destination(category, &file)?;
-            let Some(entry) = manifest
-                .find_by_dest(&destination)
-                .filter(|entry| entry.matches_source(&file.logical_source(&category.name)))
+            let latest = manifest.find_by_source(&file.logical_source(&category.name));
+            if explicit_file && latest.is_some_and(|entry| entry.destination != destination) {
+                bail!(
+                    "cannot refresh {}/{}: the latest installation receipt records a different destination",
+                    category.name,
+                    file.source_rel.display()
+                );
+            }
+            let Some(entry) = latest
+                .filter(|entry| {
+                    entry.destination == destination
+                        && !manifest.has_backup_conflict(entry)
+                        && manifest
+                            .find_by_dest(&destination)
+                            .is_some_and(|owner| owner.matches_source(&entry.source))
+                })
                 .cloned()
             else {
                 if explicit_file {

@@ -125,11 +125,7 @@ pub(super) async fn collect_inventory(service: &ConfiguredFrontend) -> Result<In
         .map_err(FrontendServiceError::into_source)?;
     let installed_shell = installed_shell_categories_from_inventory(&shell_inventory);
 
-    let app_inventory = service
-        .inventory(InventoryRequest::for_kind(CapabilityKindV1::App).installed_only())
-        .await
-        .map_err(FrontendServiceError::into_source)?;
-    let installed_app = installed_app_categories_from_inventory(&app_inventory);
+    let installed_app = crate::core_runtime::installed_app_categories(service).await?;
 
     let os_id = sys::detect_os_id().await?;
     let sys_inventory = service

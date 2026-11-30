@@ -5903,6 +5903,68 @@ fn install_relocation_preserves_the_original_receipt_and_restorable_backup() {
 }
 
 #[test]
+fn app_install_reserves_receipt_backups_and_planned_backups() {
+    let f = Fixture::new();
+    let dest = f.0.join("home/shared/config");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, b"original").unwrap();
+    write_app_fixture(&f, "a", "shared", &["config", "config.shine.bak"]);
+    f.run_expect_code(&["install", "app/a", "--yes"], 1);
+    assert_eq!(fs::read(&dest).unwrap(), b"original");
+    write_app_fixture(&f, "a", "shared", &["config"]);
+    fs::remove_file(f.0.join("state/presets/app/a/config.shine.bak")).unwrap();
+    f.run_expect_code(&["install", "app/a", "--yes"], 0);
+    let receipt = f.0.join("state/app-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    write_app_fixture(&f, "b", "shared", &["config.shine.bak"]);
+    for replace in [false, true] {
+        let mut args = vec!["install", "app/b", "--yes"];
+        if replace {
+            args.push("--replace-managed");
+        }
+        f.run_expect_code(&args, 1);
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert_eq!(
+            fs::read(dest.with_file_name("config.shine.bak")).unwrap(),
+            b"original"
+        );
+    }
+    f.run_expect_code(&["uninstall", "app/a", "--yes"], 0);
+    assert_eq!(fs::read(dest).unwrap(), b"original");
+}
+
+#[test]
+fn stale_prune_cannot_offer_a_destination_that_will_restore_a_backup() {
+    let f = Fixture::new();
+    let dest = f.0.join("home/shared/config");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, b"user original").unwrap();
+    let meta = write_app_fixture(&f, "a", "shared", &["old"]);
+    let metadata = |source| {
+        format!(
+            "metadata_schema_version=2\ndest='~/shared'\n[[files]]\nsource='{source}'\ntarget='config'\n"
+        )
+    };
+    fs::write(&meta, metadata("old")).unwrap();
+    f.run_expect_code(&["install", "app/a", "--yes"], 0);
+    let receipt = f.0.join("state/app-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    fs::rename(meta.with_file_name("old"), meta.with_file_name("new")).unwrap();
+    fs::write(meta, metadata("new")).unwrap();
+    let result = f.run_expect_code(
+        &["upgrade", "app/a", "--prune-stale", "--yes", "--verbose"],
+        1,
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("app_destination_occupied"));
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    assert_eq!(fs::read(&dest).unwrap(), b"managed");
+    assert_eq!(
+        fs::read(dest.with_file_name("config.shine.bak")).unwrap(),
+        b"user original"
+    );
+}
+
+#[test]
 fn targeted_prune_keeps_destinations_owned_outside_its_scope_blocked() {
     let fixture = Fixture::new();
     write_app_fixture(&fixture, "a", "shared", &["data"]);

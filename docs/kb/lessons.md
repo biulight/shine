@@ -1,5 +1,21 @@
 # Lessons Learned
 
+## 2026-12-01 — Derive App upgrade decisions from the receipts that authorize them
+
+A category remains installed while either its ordinary or private secret receipt survives. Capture
+that scope before applying secret changes. Inspection and upgrade must agree on newly added files.
+Use the latest receipt per logical source to plan and execute stale removals, then retire its older
+receipts without touching their historical destinations. Only an unchanged copy without a backup
+frees its destination on removal. Restoring a backup or removing managed JSON keys leaves a file.
+
+Skip transforms and generator assessment for preserved files before constructing actions. A global
+upgrade cannot require template variables from uninstalled categories. Explicit generator refresh
+must select the latest source receipt before checking its destination.
+
+A persistent backup belongs to its receipt even when its bytes are missing. Check backup claims
+when admitting a destination or rollback path, including backups planned for the same installation.
+Resolve qualified inspection targets against installed candidates before interpreting a display alias.
+
 ## 2026-12-01 — Preserve App ownership when a destination changes
 
 Install must detect a receipt at the old destination before replacing it by source. Only upgrade

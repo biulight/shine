@@ -44,7 +44,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(super) async fn assess_app_files(
         &self,
         categories: &[AppCategory],
-        policy: AppAssessmentPolicy,
+        policy: AppAssessmentPolicy<'_>,
         manifest: &AppManifest,
         observer: &mut impl RuntimeObserver,
     ) -> Result<Vec<AssessedAppFile>> {
@@ -57,10 +57,25 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             for file in &category.files {
                 self.check_analysis_command()?;
                 let destination = self.app_destination(category, file)?;
+                if let AppAssessmentPolicy::Upgrade(plan) = policy
+                    && plan_preserves_app_file(
+                        plan,
+                        &format!("app/{}", category.name),
+                        &file.source_rel.display().to_string(),
+                    )
+                {
+                    assessed.push(AssessedAppFile {
+                        category: category.clone(),
+                        file: file.clone(),
+                        destination,
+                        content: AppContentAssessment::NotEvaluated,
+                    });
+                    continue;
+                }
                 let raw = if let Some(generator) = &file.generator {
                     let generator = generator.selected(&self.context.env);
                     let triggered = self.context.env.contains_key(&generator.when_env)
-                        && (policy != AppAssessmentPolicy::Upgrade || generator.auto);
+                        && (!matches!(policy, AppAssessmentPolicy::Upgrade(_)) || generator.auto);
                     if preserve_errors && triggered {
                         let binding = self.generator_analysis(
                             category,
@@ -113,7 +128,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                                 category: category.name.clone(),
                                 source: file.source_rel.display().to_string(),
                                 generator: generator.clone(),
-                                explicit: policy != AppAssessmentPolicy::Upgrade,
+                                explicit: !matches!(policy, AppAssessmentPolicy::Upgrade(_)),
                             },
                             observer,
                         )

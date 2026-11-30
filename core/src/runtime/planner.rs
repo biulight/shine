@@ -374,11 +374,24 @@ struct ShellPlanning {
     typed_launcher_transaction: bool,
 }
 
+pub(super) struct PreparedAppPlan {
+    pub(super) plan: PlanV1,
+    pub(super) installed_categories: BTreeSet<String>,
+}
+
+struct AppPlanSources<'a> {
+    categories: &'a [AppCategory],
+    manifest: &'a AppManifest,
+    secrets: &'a crate::runtime::secret_files::SecretStore,
+}
+
 struct AppFilePlanInputs<'a> {
     request: &'a AppPlanRequest,
     category: &'a AppCategory,
     manifest: &'a AppManifest,
     active_sources: &'a BTreeSet<String>,
+    declared_targets: &'a BTreeMap<PathBuf, String>,
+    secret_targets: &'a BTreeSet<PathBuf>,
 }
 
 mod app_actions;

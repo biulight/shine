@@ -138,6 +138,35 @@ impl AppEntry {
     }
 }
 
+impl AppManifest {
+    pub(super) fn installed_categories(
+        &self,
+        secrets: &super::secret_files::SecretStore,
+    ) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                app_source_parts(&entry.source).map(|(category, _)| category.to_owned())
+            })
+            .chain(secrets.entries.iter().map(|entry| entry.category.clone()))
+            .collect()
+    }
+
+    /// Legacy relocations appended a second receipt. Only the newest receipt
+    /// for each logical source authorizes an upgrade or stale removal.
+    pub(super) fn upgrade_entries(&self, category: Option<&str>) -> Vec<&AppEntry> {
+        let mut seen = BTreeSet::new();
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.in_category(category) && seen.insert(entry.logical_source()))
+            .collect();
+        entries.reverse();
+        entries
+    }
+}
+
 fn logical_app_source_key(category: &str, resource: &Path) -> String {
     format!(
         "app/{category}/{}",
@@ -368,11 +397,19 @@ impl AppContentAssessment {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AppAssessmentPolicy {
+enum AppAssessmentPolicy<'a> {
     InstallPreview,
     Install,
-    Upgrade,
+    Upgrade(&'a PlanV1),
     InspectEvaluated,
+}
+
+fn plan_preserves_app_file(plan: &PlanV1, target: &str, resource: &str) -> bool {
+    plan.steps.iter().any(|step| {
+        step.target == target
+            && step.resource.as_deref() == Some(resource)
+            && step.action == PlanActionV1::Preserve
+    })
 }
 
 struct ApprovedAppInstall<'a> {
@@ -546,14 +583,15 @@ where
 pub(in crate::runtime) fn validate_app_destinations<H>(
     runtime: &CoreRuntime<H>,
     categories: &[AppCategory],
-) -> Result<()> {
+) -> Result<BTreeMap<PathBuf, String>> {
+    use crate::install::manifest::claim_key;
     let mut destinations = BTreeMap::<PathBuf, String>::new();
     for category in categories {
         let mut sources = BTreeSet::new();
         for file in &category.files {
             let destination = runtime.app_destination(category, file)?;
             let source = file.logical_source(&category.name);
-            if let Some(previous) = destinations.insert(destination.clone(), source.clone()) {
+            if let Some(previous) = destinations.insert(claim_key(&destination), source.clone()) {
                 bail!(MetadataDiagnosticError::new(
                     MetadataDiagnosticKind::DuplicateTarget,
                     format!(
@@ -581,14 +619,20 @@ pub(in crate::runtime) fn validate_app_destinations<H>(
                 bail!("secret destination overlaps another App resource");
             }
             let rollback = super::secret_files::managed::rollback_path(&destination);
-            if destinations.contains_key(&rollback) {
+            if destinations.contains_key(&claim_key(&rollback)) {
                 bail!("secret rollback path overlaps an App resource");
             }
-            destinations.insert(rollback, format!("app/{}/secret-rollback", category.name));
-            destinations.insert(destination, format!("app/{}/secret", category.name));
+            destinations.insert(
+                claim_key(&rollback),
+                format!("app/{}/secret-rollback", category.name),
+            );
+            destinations.insert(
+                claim_key(&destination),
+                format!("app/{}/secret", category.name),
+            );
         }
     }
-    Ok(())
+    Ok(destinations)
 }
 
 fn app_entry(assessment: &AssessedAppFile, content_hash: u64, backup: Option<PathBuf>) -> AppEntry {

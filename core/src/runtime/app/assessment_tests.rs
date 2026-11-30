@@ -240,6 +240,60 @@ async fn inspection_keeps_missing_and_user_modified_priority_over_generator_stat
 }
 
 #[tokio::test]
+async fn approved_upgrade_preserves_modified_generator_output_before_assessment() {
+    let mut runtime = generated_runtime(PresetSourceKind::Embedded, true);
+    let destination = seed_installed(&runtime).await;
+    runtime
+        .host()
+        .put_file(&destination, b"local edit".to_vec());
+    runtime.context_mut_for_test().env.remove("VALUE");
+    let req = AppPlanRequest {
+        operation: LifecycleOperation::Upgrade,
+        target: Some("demo".into()),
+        force: false,
+        purge: false,
+        prune_stale: true,
+        input_versions: Default::default(),
+    };
+    let plan = runtime.plan_apps(req.clone()).await.unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.resource.as_deref() == Some("config") && s.action == PlanActionV1::Preserve)
+    );
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let since = runtime.host().operations().len();
+    let report = runtime
+        .upgrade_apps_approved(
+            req,
+            &approval,
+            AppApprovedUpgradeOptions::default(),
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.user_modified, 1);
+    assert_eq!(report.failed, 0);
+    assert!(
+        !runtime.host().operations()[since..]
+            .iter()
+            .any(|op| matches!(op, HostOperation::Run { .. }))
+    );
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        b"local edit"
+    );
+    assert!(
+        AppManifest::load(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap()
+            .find_by_source("app/demo/config")
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn generator_failure_preserves_install_and_upgrade_report_semantics_and_receipts() {
     let runtime = generated_runtime(PresetSourceKind::Embedded, true);
     let destination = seed_installed(&runtime).await;
@@ -341,6 +395,17 @@ async fn assessment_policies_keep_preview_fallback_and_manual_generator_executio
     let mut categories = runtime.app_categories(None).unwrap();
     categories[0].files[0].generator.as_mut().unwrap().auto = false;
     runtime.lint_app_code(&categories[0]).await.unwrap();
+    let plan = runtime
+        .plan_apps(AppPlanRequest {
+            operation: LifecycleOperation::Upgrade,
+            target: Some("demo".into()),
+            force: false,
+            purge: false,
+            prune_stale: false,
+            input_versions: Default::default(),
+        })
+        .await
+        .unwrap();
     for (policy, expected, runs) in [
         (
             AppAssessmentPolicy::InstallPreview,
@@ -348,7 +413,7 @@ async fn assessment_policies_keep_preview_fallback_and_manual_generator_executio
             0,
         ),
         (
-            AppAssessmentPolicy::Upgrade,
+            AppAssessmentPolicy::Upgrade(&plan),
             b"fallback resolved".as_slice(),
             0,
         ),

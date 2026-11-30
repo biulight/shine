@@ -1266,6 +1266,17 @@ fn update_aliases_report_the_resolved_installed_category_migration() {
     let current = "metadata_schema_version = 2\ndest='~/.demo'\n[[files]]\nsource='config.txt'\ndisplay_name='User settings'\n[[files]]\nsource='manual.txt'\ndisplay_name='app/other'\n";
     fs::write(&manifest, current).unwrap();
     success(&f.run(&["app", "install", "demo", "--yes"]));
+    let other = f.0.join("state/presets/app/other");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        other.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/.other'\n[[files]]\nsource='canonical.txt'\n",
+    )
+    .unwrap();
+    fs::write(other.join("canonical.txt"), b"other").unwrap();
+    let info = f.run(&["info", "app/other", "--verbose"]);
+    success(&info);
+    assert!(stdout(&info).contains("manual.txt"), "{info:?}");
     for legacy in [true, false] {
         fs::write(
             &manifest,
@@ -1301,6 +1312,14 @@ fn update_aliases_report_the_resolved_installed_category_migration() {
             );
         }
     }
+    success(&f.run(&["app", "install", "other", "--yes"]));
+    let canonical = f.run(&["info", "app/other", "--verbose"]);
+    success(&canonical);
+    assert!(
+        stdout(&canonical).contains("canonical.txt"),
+        "{canonical:?}"
+    );
+    assert!(!stdout(&canonical).contains("manual.txt"));
 }
 
 #[test]
@@ -1359,7 +1378,17 @@ fn missing_sources_use_the_same_logical_key_as_the_install_receipt() {
         );
         assert_eq!(f.app_manifest_bytes(), bytes.as_bytes());
     }
-    let receipt = f.app_manifest_bytes();
+    let entries = receipt["entries"].as_array_mut().unwrap();
+    let mut historical = entries
+        .iter()
+        .find(|e| e["source"].as_str().unwrap().ends_with("config.txt"))
+        .unwrap()
+        .clone();
+    historical["source"] = "app/demo/sub/./config.txt".into();
+    historical["destination"] = f.0.join("old").to_str().unwrap().into();
+    entries.insert(0, historical);
+    let receipt = toml::to_string(&receipt).unwrap().into_bytes();
+    fs::write(&receipt_path, &receipt).unwrap();
     fs::write(
         path,
         metadata.replace("[[files]]\nsource = 'sub//config.txt'\n", ""),
@@ -1368,7 +1397,11 @@ fn missing_sources_use_the_same_logical_key_as_the_install_receipt() {
     let inventory = f.run(&["list"]);
     success(&inventory);
     assert!(
-        stdout(&inventory).contains("sub/config.txt: Preset source missing"),
+        stdout(&inventory).contains("sub/config.txt: Preset source missing")
+            && stdout(&inventory)
+                .matches("config.txt: Preset source missing")
+                .count()
+                == 1,
         "{inventory:?}"
     );
     assert_eq!(f.app_manifest_bytes(), receipt);

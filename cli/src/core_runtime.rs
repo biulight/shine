@@ -15,6 +15,26 @@ use shine_core::runtime::{
 
 pub(crate) type ConfiguredFrontend = shine_core::frontend::FrontendService<RealHost>;
 
+pub(crate) async fn installed_app_categories(service: &ConfiguredFrontend) -> Result<Vec<String>> {
+    use shine_core::frontend::{CapabilityKindV1, FrontendServiceError, InventoryRequest};
+    let report = service
+        .inventory(InventoryRequest::for_kind(CapabilityKindV1::App).installed_only())
+        .await
+        .map_err(FrontendServiceError::into_source)?;
+    Ok(installed_app_categories_from_inventory(&report))
+}
+
+pub(crate) fn installed_app_categories_from_inventory(
+    report: &shine_core::frontend::InventoryReportV1,
+) -> Vec<String> {
+    report
+        .items
+        .iter()
+        .filter(|item| item.installed)
+        .filter_map(|item| item.target.strip_prefix("app/").map(str::to_string))
+        .collect()
+}
+
 pub(crate) async fn inspect_app_files(
     service: &mut ConfiguredFrontend,
     categories: Vec<String>,

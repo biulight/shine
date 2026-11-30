@@ -1086,7 +1086,7 @@ async fn stale_app_hashing_preserves_destination_admission_and_prune_semantics()
         (false, Some("managed"), true, true),
         (false, Some("user edit"), false, false),
         (false, None, false, true),
-        (true, Some(r#"{"managed":true,"unowned":42}"#), true, true),
+        (true, Some(r#"{"managed":true,"unowned":42}"#), false, true),
         (true, Some(r#"{"managed":false}"#), false, false),
         (true, Some(r#"{"unowned":42}"#), false, false),
         (true, Some("invalid JSON"), false, false),

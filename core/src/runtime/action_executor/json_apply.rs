@@ -81,13 +81,13 @@ where
         } else {
             let source_identity = action_source_identity(action);
             if manifest.find_by_source(&source_identity).is_some()
-                || manifest.find_by_dest(&destination).is_some()
+                || manifest.claims_path(&destination)
             {
                 bail!("managed JSON creation requires an unowned destination");
             }
         }
         if managed_file_rollback_path(&destination) != rollback
-            || manifest.find_by_dest(&rollback).is_some()
+            || manifest.claims_path(&rollback)
             || path_exists(self.host(), &rollback).await?
         {
             bail!("managed JSON rollback path must be absent and unowned");
@@ -226,7 +226,7 @@ where
             bail!("managed JSON removal requires its exact previous App receipt");
         }
         if managed_file_rollback_path(&destination) != rollback
-            || manifest.find_by_dest(&rollback).is_some()
+            || manifest.claims_path(&rollback)
             || path_exists(self.host(), &rollback).await?
         {
             bail!("managed JSON rollback path must be absent and unowned");

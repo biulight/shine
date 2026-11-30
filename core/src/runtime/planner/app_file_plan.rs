@@ -35,10 +35,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         steps: &mut Vec<PlanStepV1>,
     ) -> Result<bool> {
         let destination = self.app_destination(inputs.category, file)?;
-        if self.observed_secret_store().await?.entries.iter().any(|e| {
-            super::super::secret_files::path_key(&e.target)
-                == super::super::secret_files::path_key(&destination)
-        }) {
+        if inputs
+            .secret_targets
+            .contains(&crate::runtime::secret_files::path_key(&destination))
+        {
             steps.push(
                 PlanStepV1::new(
                     format!("app/{}", inputs.category.name),
@@ -98,9 +98,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             category,
             manifest,
             active_sources,
+            declared_targets,
+            secret_targets,
         } = *inputs;
         let source = file.logical_source(&category.name);
         let destination = self.app_destination(category, file)?;
+        if manifest.claims_backup(&destination) {
+            return Ok(AppFileAssessment::Stop {
+                action: PlanActionV1::Blocked,
+                diagnostic: "app_backup_occupied",
+            });
+        }
         let direct = manifest.find_by_dest(&destination);
         let entry = manifest.find_by_source(&source);
 
@@ -151,7 +159,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         };
         if let Some(backup) = &backup {
             capture_path_state(self.host(), state, format!("backup:{source}"), backup).await?;
-            if manifest.find_by_dest(backup).is_some() || path_exists(self.host(), backup).await? {
+            if secret_targets.contains(&crate::runtime::secret_files::path_key(backup))
+                || declared_targets.contains_key(&crate::install::manifest::claim_key(backup))
+                || manifest.claims_path(backup)
+                || path_exists(self.host(), backup).await?
+            {
                 return Ok(AppFileAssessment::Stop {
                     action: PlanActionV1::Blocked,
                     diagnostic: "app_backup_occupied",
@@ -163,17 +175,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             && request.prune_stale
             && let Some(entry) = other_owner.filter(|entry| {
                 entry.in_category(request.target.as_deref())
+                    && manifest.find_by_source(&entry.source) == Some(*entry)
+                    && entry.backup.is_none()
+                    && entry.install_strategy == crate::install::AppInstallStrategy::Copy
                     && !active_sources.contains(&entry.logical_source())
             }) {
             read_optional(self.host(), &entry.destination)
                 .await?
                 .as_deref()
-                .and_then(|bytes| {
-                    installed_strategy_hash(&entry.install_strategy, bytes)
-                        .ok()
-                        .flatten()
-                })
-                .is_some_and(|hash| hash == entry.content_hash)
+                .is_some_and(|bytes| crate::install::hash_content(bytes) == entry.content_hash)
         } else {
             false
         };

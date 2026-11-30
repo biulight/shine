@@ -131,8 +131,7 @@ where
         if hash_content(&original) != original_hash {
             bail!("managed App destination changed after Plan approval");
         }
-        if path_exists(self.host(), &rollback).await? || manifest.find_by_dest(&rollback).is_some()
-        {
+        if path_exists(self.host(), &rollback).await? || manifest.claims_path(&rollback) {
             bail!("managed-file rollback path must be absent before removal");
         }
         if let Some((backup_path, backup_mode, backup_hash)) = &backup {

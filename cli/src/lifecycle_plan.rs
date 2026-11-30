@@ -652,7 +652,7 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     } else if diagnostics.contains("app_recovery_opaque_action") {
         "App recovery is blocked because the interrupted operation contains an action that cannot be rolled back automatically; no changes were made"
     } else if diagnostics.contains("app_backup_occupied") {
-        "security Plan is blocked because the fixed App backup path already exists; the destination and existing backup were preserved"
+        "security Plan is blocked because the App backup path already exists or is reserved by another resource; check the preset destinations and installation receipts"
     } else if diagnostics.contains("app_backup_source_not_regular") {
         "security Plan is blocked because backup-aware App creation requires an unowned regular file; the destination was preserved"
     } else if diagnostics.contains("app_update_rollback_occupied") {

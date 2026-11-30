@@ -104,12 +104,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 let mut selected = Vec::new();
                 for file in std::mem::take(&mut category.files) {
                     let resource = file.source_rel.display().to_string();
-                    let preserved = approved.plan.steps.iter().any(|step| {
-                        step.target == target
-                            && step.resource.as_deref() == Some(resource.as_str())
-                            && step.action == PlanActionV1::Preserve
-                    });
-                    if !preserved {
+                    if !plan_preserves_app_file(approved.plan, &target, &resource) {
                         selected.push(file);
                         continue;
                     }
@@ -193,6 +188,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             changed,
         } = state;
 
+        if manifest.claims_backup(&assessment.destination) {
+            bail!("App destination is reserved by a persistent backup");
+        }
         let source = assessment.file.source_rel.clone();
         let target = format!("app/{}", assessment.category.name);
         if assessment.file.requires_admin && !admin_authorized {

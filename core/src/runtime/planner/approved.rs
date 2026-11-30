@@ -80,9 +80,16 @@ where
         request: &AppPlanRequest,
         approval: &PlanApprovalV1,
         interaction: &mut impl RuntimeInteraction,
-    ) -> Result<(PlanV1, Vec<ActionIrV1>)> {
-        let plan = self.plan_apps_prepared(request.clone()).await?;
-        approval.validate(&plan)?;
+    ) -> Result<(PreparedAppPlan, Vec<ActionIrV1>)> {
+        let prepared = self.plan_apps_with_scope(request.clone()).await?;
+        let plan = &prepared.plan;
+        approval.validate(plan)?;
+        if request.operation == LifecycleOperation::Upgrade
+            && let Some(target) = &request.target
+            && !prepared.installed_categories.contains(target)
+        {
+            bail!("app preset is not installed: {target}");
+        }
         if plan.steps.iter().any(|s| {
             s.resource
                 .as_deref()
@@ -100,10 +107,12 @@ where
         {
             bail!("administrator permission was not granted");
         }
-        let prepared_secrets = self.prepare_secrets(request, &plan).await?;
+        let prepared_secrets = self
+            .prepare_secrets(request, plan, &prepared.installed_categories)
+            .await?;
         approval.validate(&self.plan_apps_prepared(request.clone()).await?)?;
         let action_irs = self
-            .approved_app_file_action_irs(request, &plan, approval)
+            .approved_app_file_action_irs(request, plan, approval)
             .await?;
         // Secret preparation happens before any category destination mutation. Each
         // secret transaction commits independently and retains durable recovery state.
@@ -119,7 +128,7 @@ where
             .lock()
             .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))? =
             self.apply_secrets(prepared_secrets)?;
-        Ok((plan, action_irs))
+        Ok((prepared, action_irs))
     }
 
     pub async fn install_apps_approved(
@@ -133,7 +142,7 @@ where
             bail!("approved App install requires an install Plan");
         }
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
-        let (plan, action_irs) = self
+        let (PreparedAppPlan { plan, .. }, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -178,7 +187,7 @@ where
             bail!("approved App uninstall requires an uninstall Plan");
         }
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
-        let (plan, action_irs) = self
+        let (PreparedAppPlan { plan, .. }, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -226,7 +235,7 @@ where
             bail!("approved App upgrade requires an upgrade Plan");
         }
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
-        let (plan, action_irs) = self
+        let (prepared, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -238,7 +247,7 @@ where
                     prompt_stale: false,
                     show_hook_success: options.show_hook_success,
                 },
-                &plan,
+                &prepared,
                 approval,
                 action_irs,
                 observer,
@@ -247,7 +256,7 @@ where
             .await;
         self.check_analysis_command()?;
         result.and_then(|mut report| {
-            let rows = self.secret_report_rows(&plan, false)?;
+            let rows = self.secret_report_rows(&prepared.plan, false)?;
             report.user_modified += rows
                 .iter()
                 .filter(|r| r.action == crate::runtime::AppFileAction::UserModified)

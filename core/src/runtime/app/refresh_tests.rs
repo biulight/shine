@@ -133,6 +133,45 @@ fn assert_only_reads_and_locks(operations: &[HostOperation]) {
 }
 
 #[tokio::test]
+async fn explicit_refresh_cannot_select_a_superseded_destination() {
+    let runtime = runtime(false).await;
+    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let historical = manifest.entries[0].clone();
+    let latest = runtime.context().home_dir.join("relocated");
+    runtime.host().put_file(&latest, b"new".to_vec());
+    manifest.entries.push(AppEntry {
+        destination: latest.clone(),
+        content_hash: hash_content(b"new"),
+        ..historical.clone()
+    });
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let req = AppRefreshPlanRequest {
+        file: Some("first".into()),
+        ..request()
+    };
+    let since = runtime.host().operations().len();
+    assert!(
+        runtime
+            .plan_app_refresh(req)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("latest installation receipt records a different destination")
+    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
+    assert_eq!(
+        runtime.host().read(&historical.destination).await.unwrap(),
+        b"old"
+    );
+    assert_eq!(runtime.host().read(&latest).await.unwrap(), b"new");
+}
+
+#[tokio::test]
 async fn refresh_continues_after_file_failure_saves_once_and_runs_hooks_after_receipt() {
     let runtime = runtime(false).await;
     runtime.host().queue_process_output(Ok(ProcessOutput {

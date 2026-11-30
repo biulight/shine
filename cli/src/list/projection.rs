@@ -100,15 +100,6 @@ pub(super) fn installed_shell_categories_from_inventory(report: &InventoryReport
         .collect()
 }
 
-pub(super) fn installed_app_categories_from_inventory(report: &InventoryReportV1) -> Vec<String> {
-    report
-        .items
-        .iter()
-        .filter(|item| item.installed)
-        .filter_map(|item| item.target.strip_prefix("app/").map(str::to_string))
-        .collect()
-}
-
 pub(super) fn installed_sys_items_from_inventory(report: &InventoryReportV1) -> Vec<String> {
     report
         .items

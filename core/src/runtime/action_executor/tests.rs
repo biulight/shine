@@ -1021,6 +1021,46 @@ async fn managed_update_retains_previous_bytes_until_receipt_commit() {
 }
 
 #[tokio::test]
+async fn committed_update_keeps_rollback_claimed_by_another_receipt() {
+    let runtime = runtime();
+    let (_, rollback) = seed_receipted_file(&runtime, b"old", b"old").await;
+    let ir = update_action_ir(&runtime, b"old", b"new");
+    let (plan, approval) = approved_update_plan(&runtime, &ir);
+    let execution = runtime
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, b"new")
+        .await
+        .unwrap();
+    save_matching_receipt(&runtime, b"new").await;
+    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    manifest.entries.push(AppEntry {
+        source: "app/other/keep".into(),
+        destination: rollback.clone(),
+        content_hash: hash_content(b"old"),
+        ..manifest.entries[0].clone()
+    });
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .commit_app_managed_file_operation(&execution)
+            .await
+            .is_err()
+    );
+    let recovery = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &recovery,
+        PlanActionV1::Blocked,
+        "app_recovery_receipt_conflict",
+    );
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"old");
+    assert!(read_journal(&runtime).await.is_ok());
+}
+
+#[tokio::test]
 async fn privileged_update_uses_locked_privileged_move_write_mode_and_cleanup() {
     let runtime = runtime();
     let original = b"previous-managed";

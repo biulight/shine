@@ -92,12 +92,12 @@ where
             bail!("another App receipt conflicts with the relocation paths");
         }
         if managed_file_rollback_path(&previous_destination) != previous_rollback
-            || manifest.find_by_dest(&previous_rollback).is_some()
+            || manifest.claims_path(&previous_rollback)
             || path_exists(self.host(), &previous_rollback).await?
         {
             bail!("App relocation rollback path must be absent and unowned");
         }
-        if manifest.find_by_dest(&desired_destination).is_some()
+        if manifest.claims_path(&desired_destination)
             || path_exists(self.host(), &desired_destination).await?
         {
             bail!("App relocation requires an absent, unowned destination");
@@ -270,12 +270,12 @@ where
             bail!("another App receipt conflicts with the managed JSON relocation paths");
         }
         if managed_file_rollback_path(&previous_destination) != previous_rollback
-            || manifest.find_by_dest(&previous_rollback).is_some()
+            || manifest.claims_path(&previous_rollback)
             || path_exists(self.host(), &previous_rollback).await?
         {
             bail!("managed JSON relocation rollback path must be absent and unowned");
         }
-        if manifest.find_by_dest(&desired_destination).is_some()
+        if manifest.claims_path(&desired_destination)
             || path_exists(self.host(), &desired_destination).await?
         {
             bail!("managed JSON relocation requires an absent, unowned destination");

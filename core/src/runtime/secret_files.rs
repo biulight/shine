@@ -276,14 +276,7 @@ pub(super) fn resolve_declarations(
 }
 
 pub fn path_key(path: &Path) -> PathBuf {
-    // Match the workspace's conservative case and Unicode alias policy.
-    use unicode_normalization::UnicodeNormalization;
-    PathBuf::from(
-        path.to_string_lossy()
-            .nfd()
-            .flat_map(char::to_lowercase)
-            .collect::<String>(),
-    )
+    crate::install::manifest::folded_path_key(path)
 }
 
 /// One immutable release request, shared by App preparation and explicit export.

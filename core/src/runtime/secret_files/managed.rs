@@ -315,14 +315,21 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &AppPlanRequest,
         plan: &crate::plan::PlanV1,
+        installed_categories: &BTreeSet<String>,
     ) -> Result<Option<PreparedSecrets>> {
         let store = self.observed_secret_store().await?;
-        let categories = if request.operation == LifecycleOperation::Uninstall {
+        let mut categories = if request.operation == LifecycleOperation::Uninstall {
             Vec::new()
         } else {
             self.app_categories(request.target.as_deref())?
         };
-        if store.entries.is_empty() && categories.iter().all(|c| c.secret_files.is_empty()) {
+        if request.operation == LifecycleOperation::Upgrade {
+            categories.retain(|category| installed_categories.contains(&category.name));
+        }
+        let selected = |e: &SecretEntry| request.target.as_ref().is_none_or(|c| c == &e.category);
+        if !store.entries.iter().any(selected)
+            && categories.iter().all(|c| c.secret_files.is_empty())
+        {
             return Ok(None);
         }
         let io = self
@@ -332,11 +339,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             io.state(JOURNAL)?.is_none(),
             "App secret recovery required; run shine app recover"
         );
-        let selected = |e: &&SecretEntry| request.target.as_ref().is_none_or(|c| c == &e.category);
         let mut paths = store
             .entries
             .iter()
-            .filter(selected)
+            .filter(|entry| selected(entry))
             .map(|e| e.target.clone())
             .collect::<Vec<_>>();
         for category in &categories {
@@ -495,7 +501,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        for entry in store.entries.iter().filter(selected) {
+        for entry in store.entries.iter().filter(|entry| selected(entry)) {
             if request.operation != LifecycleOperation::Uninstall
                 && (!request.prune_stale
                     || active.contains(&(entry.category.clone(), entry.source.clone())))
@@ -890,9 +896,9 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     pub(crate) async fn inspect_secret_files(
         &self,
         categories: &[AppCategory],
+        store: &SecretStore,
     ) -> Result<Vec<crate::runtime::AppFileInspection>> {
         use crate::runtime::{AppFileInspection, InspectionChange, InspectionFileStatus as Status};
-        let store = self.observed_secret_store().await?;
         let mut result = Vec::new();
         for category in categories {
             for file in &category.secret_files {

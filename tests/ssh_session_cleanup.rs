@@ -26,6 +26,19 @@ impl Fixture {
     }
 
     async fn local_status(&self, session: &str, socket: &std::path::Path) -> std::process::Output {
+        // The protocol deadline covers only the local fixture and CLI.
+        let checked_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fs::write(
+            self.0.join("state/update-check.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "latest_version": env!("CARGO_PKG_VERSION"), "checked_at_unix_secs": checked_at
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         tokio::process::Command::new(env!("CARGO_BIN_EXE_shine"))
             .args(["local", "status"])
             .current_dir(&self.0)

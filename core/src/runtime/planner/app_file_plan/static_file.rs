@@ -181,9 +181,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 &rollback,
             )
             .await?;
-            if manifest.find_by_dest(&rollback).is_some()
-                || path_exists(self.host(), &rollback).await?
-            {
+            if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
                 steps.push(
                     PlanStepV1::new(
                         &target,
@@ -276,9 +274,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 rollback,
             )
             .await?;
-            if manifest.find_by_dest(rollback).is_some()
-                || path_exists(self.host(), rollback).await?
-            {
+            if manifest.claims_path(rollback) || path_exists(self.host(), rollback).await? {
                 steps.push(
                     PlanStepV1::new(
                         &target,

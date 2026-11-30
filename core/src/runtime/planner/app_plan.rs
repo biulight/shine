@@ -16,10 +16,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: AppPlanRequest,
     ) -> Result<PlanV1> {
+        Ok(self.plan_apps_with_scope(request).await?.plan)
+    }
+
+    pub(super) async fn plan_apps_with_scope(
+        &self,
+        request: AppPlanRequest,
+    ) -> Result<PreparedAppPlan> {
         validate_app_request(&request)?;
 
-        let selected_categories = if request.operation == LifecycleOperation::Uninstall {
-            None
+        let mut categories = if request.operation == LifecycleOperation::Uninstall {
+            Vec::new()
         } else {
             let categories = self.app_categories(request.target.as_deref())?;
             if request.target.is_some() && categories.is_empty() {
@@ -28,8 +35,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     request.target.as_deref().unwrap_or_default()
                 );
             }
-            crate::runtime::app::validate_app_destinations(self, &categories)?;
-            Some(categories)
+            categories
         };
         let mut state = StateCapture::new("app", request.operation)?;
         capture_request_mode(
@@ -68,14 +74,42 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut permissions = PermissionAccumulator::default();
         let mut steps = Vec::new();
 
+        for entry in manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.in_category(request.target.as_deref()))
+        {
+            if manifest.has_backup_conflict(entry) {
+                steps.push(
+                    PlanStepV1::new(
+                        format!(
+                            "app/{}",
+                            app_source_parts(&entry.source)
+                                .map_or("unknown", |(category, _)| category)
+                        ),
+                        Some(entry.source.clone()),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code("app_backup_occupied"),
+                );
+            }
+        }
+
+        let secrets = self.observed_secret_store().await?;
+        let mut installed_categories = manifest.installed_categories(&secrets);
+        if let Some(target) = &request.target {
+            installed_categories.retain(|name| name == target);
+        }
+        if request.operation == LifecycleOperation::Upgrade {
+            categories.retain(|category| installed_categories.contains(&category.name));
+        }
+        let sources = AppPlanSources {
+            categories: &categories,
+            manifest: &manifest,
+            secrets: &secrets,
+        };
         let remaining_secrets = self
-            .plan_app_secrets(
-                &request,
-                &manifest,
-                &mut state,
-                &mut permissions,
-                &mut steps,
-            )
+            .plan_app_secrets(&request, &sources, &mut state, &mut permissions, &mut steps)
             .await?;
 
         if interrupted_operation || self.secret_journal().await?.is_some() {
@@ -91,7 +125,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
                 .with_diagnostic_code("app_recovery_required"),
             );
-            return finish_plan(self, request.operation, state, permissions, steps);
+            return Ok(PreparedAppPlan {
+                plan: finish_plan(self, request.operation, state, permissions, steps)?,
+                installed_categories,
+            });
         }
 
         if request.operation == LifecycleOperation::Uninstall {
@@ -122,18 +159,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 ));
             }
         } else {
-            self.plan_app_convergence(
-                &request,
-                selected_categories.unwrap_or_default(),
-                &manifest,
-                &mut state,
-                &mut permissions,
-                &mut steps,
-            )
-            .await?;
+            self.plan_app_convergence(&request, &sources, &mut state, &mut permissions, &mut steps)
+                .await?;
         }
 
-        finish_plan(self, request.operation, state, permissions, steps)
+        Ok(PreparedAppPlan {
+            plan: finish_plan(self, request.operation, state, permissions, steps)?,
+            installed_categories,
+        })
     }
 }
 
@@ -393,9 +426,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     rollback,
                 )
                 .await?;
-                if manifest.find_by_dest(rollback).is_some()
-                    || path_exists(self.host(), rollback).await?
-                {
+                if manifest.claims_path(rollback) || path_exists(self.host(), rollback).await? {
                     steps.push(
                         PlanStepV1::new(
                             format!("app/{category}"),
