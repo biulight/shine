@@ -276,6 +276,50 @@ impl PresetSnapshotBuilder {
         self
     }
 
+    /// Files observed on a host have native names. Keep that provenance even when
+    /// two spellings normalize to the same portable lookup key.
+    pub(super) fn capture_file(
+        &mut self,
+        layer: PresetSourceKind,
+        root: &Path,
+        physical: &Path,
+        bytes: Vec<u8>,
+        executable: bool,
+    ) -> anyhow::Result<()> {
+        let relative = physical.strip_prefix(root)?;
+        let key = normalize_logical_path(super::path_text::preset_path(relative));
+        let files = if layer == PresetSourceKind::Overlay {
+            &mut self.overlay
+        } else {
+            &mut self.base
+        };
+        if let Some(previous) = files.get(&key) {
+            let previous = previous
+                .origin
+                .physical_path
+                .as_deref()
+                .unwrap_or(Path::new(&key));
+            anyhow::bail!(
+                "preset paths {previous:?} and {physical:?} resolve to the same logical path {key:?}"
+            );
+        }
+        let origin = PresetFileOrigin {
+            source_kind: layer,
+            physical_path: Some(physical.to_owned()),
+            category_root: category_root(root, &key)
+                .filter(|category| physical.starts_with(category)),
+        };
+        files.insert(
+            key,
+            Arc::new(PresetFile {
+                bytes,
+                executable,
+                origin,
+            }),
+        );
+        Ok(())
+    }
+
     pub fn build(self) -> PresetSnapshot {
         let mut effective = self.base.clone();
         effective.extend(

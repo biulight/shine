@@ -80,7 +80,7 @@ pub async fn handle_preset_export(
     use anyhow::Context as _;
 
     let target = dir.unwrap_or_else(|| config.presets_dir().to_owned());
-    let overlay = config.export_overlay_dir()?;
+    let overlay = config.checked_presets_overlay_dir()?;
     let export = presets::PresetAssetReader::new(overlay).prepare_export()?;
     config.initialize_runtime_files().await?;
     tokio::fs::create_dir_all(&target).await.with_context(|| {

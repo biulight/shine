@@ -44,6 +44,7 @@ include = [
     "/skills/**",
     "/tests/source_package.rs",
     "!**/node_modules/**",
+    "!**/.DS_Store",
 ]
 build = "cli/build.rs"
 
@@ -92,7 +93,7 @@ shellexpand = "3.1.2"
 tokio = { version = "1.52.1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "fs", "process", "sync", "signal", "time"] }
 toml = { workspace = true }
 toml_edit = { workspace = true }
-rust-embed = { version = "8.14.0", features = ["debug-embed", "interpolate-folder-path"] }
+rust-embed = { version = "8.14.0", features = ["debug-embed", "interpolate-folder-path", "include-exclude"] }
 owo-colors = { version = "4", features = ["supports-colors"] }
 similar = "3.2.1"
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls", "socks"] }

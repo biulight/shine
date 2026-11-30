@@ -41,6 +41,10 @@ file supplies the effective value. Use `--reveal` only in a trusted terminal; it
 secrets. Injection prefers `KEY_SECRET` over `KEY`, so changing a plaintext value may not change
 what a command receives.
 
+If `env list` reports that it cannot read the preset catalog (`env.toml`), restore access to the
+reported file or its overlay directory and retry. Shine needs the catalog's sensitivity flags
+before it can safely display values.
+
 If Shine reports invalid TOML, correct the indicated file or field before retrying the edit.
 
 Global `~/.shine/config.toml` and project `shine.config.toml` support either a string or a value with

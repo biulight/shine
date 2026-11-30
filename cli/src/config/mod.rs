@@ -466,7 +466,7 @@ impl Config {
         })
     }
 
-    pub(crate) fn export_overlay_dir(&self) -> anyhow::Result<Option<&Path>> {
+    pub(crate) fn checked_presets_overlay_dir(&self) -> anyhow::Result<Option<&Path>> {
         use anyhow::Context;
         if let Some(dir) = self.presets_overlay_dir_override.as_deref() {
             return Ok(Some(dir));

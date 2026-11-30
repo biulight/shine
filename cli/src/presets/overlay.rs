@@ -102,6 +102,30 @@ impl<'a> Overlay<'a> {
     }
 }
 
+/// Only a missing catalog entry allows fallback. Keep a selected root open through lookup.
+pub(crate) fn read_overlay_env_catalog(
+    root: &Path,
+    external_base: bool,
+) -> Result<Option<Vec<u8>>> {
+    let overlay = Overlay::open(root)?;
+    let path = Path::new(super::ENV_CATALOG_FILE);
+    let metadata = match overlay.root.symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting catalog {}", overlay.display_path(path)));
+        }
+    };
+    // The full-external catalog historically follows an explicitly linked catalog file.
+    if external_base && is_link(&metadata) {
+        return std::fs::read(root.join(path))
+            .map(Some)
+            .with_context(|| format!("reading catalog {}", overlay.display_path(path)));
+    }
+    overlay.read(path).map(Some)
+}
+
 pub(super) fn open_asset_directory(root: &Dir, relative: &Path) -> Result<Dir> {
     let mut dir = root.try_clone()?;
     for part in relative.components() {

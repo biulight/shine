@@ -38,6 +38,8 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 只在安全终端中使用 `--reveal`；它不会解密秘密。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
 因此修改明文值不一定会改变命令收到的值。
 
+如果 `env list` 提示无法读取预设目录文件 `env.toml`，请恢复提示中该文件或其 overlay 目录的访问权限后重试。Shine 需要先读取敏感标记，才能安全地显示变量值。
+
 如果 Shine 报告 TOML 格式错误，请修正提示的文件或字段后重试。
 
 全局 `~/.shine/config.toml` 和项目 `shine.config.toml` 的 `[env]` 支持简写字符串，也支持

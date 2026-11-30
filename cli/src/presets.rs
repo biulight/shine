@@ -3,13 +3,17 @@ mod overlay;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
 use overlay::Overlay;
+pub(crate) use overlay::read_overlay_env_catalog;
 use shine_core::runtime::is_git_metadata_entry;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
+pub(crate) const ENV_CATALOG_FILE: &str = "env.toml";
+
 #[derive(rust_embed::RustEmbed)]
 #[folder = "$CARGO_MANIFEST_DIR/presets"]
+#[exclude = "**/.DS_Store"]
 struct PresetAssets;
 
 /// A live view of the embedded bundle with one explicitly selected overlay.
@@ -398,6 +402,15 @@ mod tests {
     }
 
     use tokio::fs;
+
+    #[test]
+    fn embedded_bundle_excludes_finder_metadata_from_lookup_and_inventory() {
+        assert!(PresetAssets::get("env.toml").is_some());
+        for name in [".DS_Store", "app/.DS_Store"] {
+            assert!(PresetAssets::get(name).is_none(), "{name}");
+        }
+        assert!(!PresetAssets::iter().any(|name| Path::new(name.as_ref()).ends_with(".DS_Store")));
+    }
 
     async fn make_temp_dir() -> PathBuf {
         crate::test_support::make_temp_dir("shine-presets").await

@@ -366,7 +366,9 @@ bugs. Check this list before changing the modules named in each entry.
 - **Preset snapshot identity excludes checkout location but includes the trust layer.** The v1
   digest binds sorted effective logical paths, exact bytes, captured executable intent, and each
   file's embedded, external, or overlay origin. Runtime, authoring and export walks reserve every ASCII case spelling of the `.git`
-  component, including worktree pointer files. This keeps bundles portable across filesystems. Other dotfiles remain eligible preset resources.
+  component, including worktree pointer files. Capturing a filesystem layer must reject two native
+  names with the same logical key and retain the native path as each file's origin. An overlay can
+  shadow a base entry. The embedded distribution excludes Finder's `.DS_Store` at every depth.
   It must not include physical source roots: relocating unchanged source is not a
   semantic change, while changing an effective layer is. State observations use the same framed
   SHA-256 contract. Labels use canonical targets and logical resources; request flags, relevant

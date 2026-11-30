@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-11-30 — Keep sensitivity flags and captured file identities intact
+
+An unreadable overlay catalog can hide a custom variable's sensitivity flag. Only a missing
+entry permits base lookup. Filesystem snapshots also need the original native path alongside
+the normalized key, since two Unix names can normalize to one entry before migration or validation.
+
 ## 2026-11-30 — Bind create-only writes and overlay reads to their original selection
 
 Project initialization can race another creator after ancestor discovery. Hold the target lock and

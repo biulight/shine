@@ -1,6 +1,6 @@
 //! Observation-only discovery and immutable source capture.
 
-use super::super::path_text::{is_git_metadata_entry, preset_path as logical_path};
+use super::super::path_text::is_git_metadata_entry;
 use super::{CategoryPath, PresetDiagnostic, PresetSourceScope, error};
 use crate::runtime::{FileKind, FileSystemObservationHost, PresetSnapshot, PresetSourceKind};
 use std::path::{Path, PathBuf};
@@ -188,8 +188,7 @@ async fn snapshot_tree(
     host: &impl FileSystemObservationHost,
     root: &Path,
 ) -> Result<PresetSnapshot, PresetDiagnostic> {
-    let mut builder =
-        PresetSnapshot::builder(PresetSourceKind::External).base_root(root.to_path_buf());
+    let mut builder = PresetSnapshot::builder(PresetSourceKind::External);
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in host.read_dir(&directory).await.map_err(|error_value| {
@@ -217,10 +216,6 @@ async fn snapshot_tree(
                     pending.push(entry);
                 }
             } else if kind.kind == FileKind::File {
-                let relative = entry
-                    .strip_prefix(root)
-                    .map_err(|error_value| error("read_failed", error_value.to_string(), &entry))?
-                    .to_path_buf();
                 let bytes = host.read(&entry).await.map_err(|error_value| {
                     error(
                         "read_failed",
@@ -231,11 +226,15 @@ async fn snapshot_tree(
                         &entry,
                     )
                 })?;
-                builder = builder.file_with_executable(
-                    logical_path(&relative),
-                    bytes,
-                    kind.unix_mode.unwrap_or(0) & 0o111 != 0,
-                );
+                builder
+                    .capture_file(
+                        PresetSourceKind::External,
+                        root,
+                        &entry,
+                        bytes,
+                        kind.unix_mode.unwrap_or(0) & 0o111 != 0,
+                    )
+                    .map_err(|e| error("invalid_preset_path", e.to_string(), &entry))?;
             }
         }
     }

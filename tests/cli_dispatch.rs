@@ -425,6 +425,129 @@ fn display_path_fixture() -> Fixture {
 }
 
 #[test]
+fn env_list_checks_the_selected_catalog_before_printing_values() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let overlay = fixture.0.join("overlay");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&overlay).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=2\npresets_overlay_dir='../overlay'\n[env]\nCUSTOM_IDENTIFIER='fixture-value'\n").unwrap();
+    let project = fixture.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("shine.config.toml"), "").unwrap();
+    let catalog = overlay.join("env.toml");
+    let run = |cwd: &std::path::Path| {
+        fixture
+            .command()
+            .current_dir(cwd)
+            .args(["env", "list"])
+            .output()
+            .unwrap()
+    };
+    for cwd in [&project, &fixture.0] {
+        fs::write(
+            &catalog,
+            "[[variables]]\nkey='CUSTOM_IDENTIFIER'\ndescription='test'\nsensitive=true\n",
+        )
+        .unwrap();
+        let listed = run(cwd);
+        assert!(listed.status.success(), "{listed:?}");
+        let output = String::from_utf8(listed.stdout).unwrap();
+        assert!(output.contains("<redacted>") && !output.contains("fixture-value"));
+        let assert_closed = |output: Output| {
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-value"));
+        };
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&catalog, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = run(cwd);
+            fs::set_permissions(&catalog, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_closed(denied);
+        }
+        #[cfg(unix)]
+        {
+            let linked = fixture.0.join("linked-catalog");
+            fs::rename(&catalog, &linked).unwrap();
+            std::os::unix::fs::symlink(&linked, &catalog).unwrap();
+            let output = run(cwd);
+            if cwd == &fixture.0 {
+                assert!(output.status.success());
+                assert!(String::from_utf8_lossy(&output.stdout).contains("<redacted>"));
+            } else {
+                assert_closed(output);
+            }
+            fs::remove_file(&linked).unwrap();
+            assert_closed(run(cwd));
+            fs::remove_file(&catalog).unwrap();
+        }
+        fs::write(&catalog, "invalid = 'fixture-value").unwrap();
+        assert_closed(run(cwd));
+        fs::remove_file(&catalog).unwrap();
+        fs::create_dir(&catalog).unwrap();
+        assert_closed(run(cwd));
+        fs::remove_dir(&catalog).unwrap();
+        assert!(run(cwd).status.success());
+        fs::remove_dir(&overlay).unwrap();
+        assert_closed(run(cwd));
+        fs::create_dir(&overlay).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_and_authoring_reject_colliding_native_preset_paths() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("source");
+    let category = root.join("app/demo");
+    fs::create_dir_all(&category).unwrap();
+    let nested = category.join("shine.toml");
+    let literal = root.join(r"app/demo\shine.toml");
+    let legacy = "dest='~/demo'\n[[files]]\nsource='config.txt'\n";
+    fs::write(&nested, legacy).unwrap();
+    fs::write(category.join("config.txt"), "data").unwrap();
+    fs::write(&literal, format!("metadata_schema_version=2\n{legacy}")).unwrap();
+    let migrate = fixture
+        .command()
+        .args(["preset", "migrate"])
+        .arg(&root)
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!migrate.status.success());
+    let diagnostic = String::from_utf8(migrate.stderr).unwrap();
+    let validate = fixture
+        .command()
+        .args(["preset", "validate"])
+        .arg(&root)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!validate.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&validate.stdout).unwrap();
+    let validation = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "invalid_preset_path")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap();
+    for message in [&*diagnostic, validation] {
+        assert!(message.contains("same logical path"), "{message}");
+        assert!(
+            message.contains(r"demo\\shine.toml") && message.contains("demo/shine.toml"),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read_to_string(nested).unwrap(), legacy);
+}
+
+#[test]
 fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
     let f = Fixture::new();
     let app = f.0.join("overlay/app/demo");

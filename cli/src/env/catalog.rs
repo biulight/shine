@@ -1,10 +1,9 @@
-use crate::{config::Config, presets};
+use crate::config::Config;
+use crate::presets::{self, ENV_CATALOG_FILE};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tokio::fs;
-
-const ENV_CATALOG_FILE: &str = "env.toml";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvMetadata {
@@ -27,29 +26,35 @@ struct EnvMetadataToml {
 }
 
 pub async fn load(config: &Config) -> Result<BTreeMap<String, EnvMetadata>> {
-    let bytes = if config.is_external_presets {
-        let path = config.preset_path(ENV_CATALOG_FILE);
-        match fs::read(&path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", path.display()));
-            }
-        }
-    } else {
-        presets::PresetAssetReader::new(config.active_presets_overlay_dir())
-            .read_asset_bytes(ENV_CATALOG_FILE)
-    };
+    if let Some(root) = config.checked_presets_overlay_dir()?
+        && let Some(bytes) = presets::read_overlay_env_catalog(root, config.is_external_presets)?
+    {
+        return parse(&bytes);
+    }
 
-    bytes
-        .as_deref()
-        .map(parse)
-        .transpose()
-        .map(Option::unwrap_or_default)
+    if config.is_external_presets {
+        let path = config.presets_dir().join(ENV_CATALOG_FILE);
+        match fs::symlink_metadata(&path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            result => result.with_context(|| format!("inspecting catalog {path:?}"))?,
+        };
+        return parse(
+            &fs::read(&path)
+                .await
+                .with_context(|| format!("reading catalog {path:?}"))?,
+        );
+    }
+    let embedded = presets::read_embedded_asset_bytes(ENV_CATALOG_FILE)
+        .context("missing embedded env.toml")?;
+    parse(&embedded)
 }
 
 fn parse(bytes: &[u8]) -> Result<BTreeMap<String, EnvMetadata>> {
-    let parsed: EnvCatalogToml = toml::from_slice(bytes).context("failed to parse env.toml")?;
+    let parsed: EnvCatalogToml = toml::from_slice(bytes)
+        .map_err(crate::config::config_parse_error)
+        .context("failed to parse env.toml")?;
     let mut catalog = BTreeMap::new();
     for variable in parsed.variables {
         if variable.key.trim().is_empty() {

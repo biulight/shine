@@ -1503,14 +1503,16 @@ See [ADR 0109](../decisions/0109-env-baseline-and-directed-writes.md).
 
 Config loading resolves overlay roots on its own `Config` instance without registering global
 asset state. Manual roots take precedence. A managed checkout can be absent before its first pull.
-Env catalog reads allow embedded fallback for an absent or unreadable overlay file. Export opens
+Env catalog lookup inspects the selected overlay first. A missing catalog entry falls back to the
+base. An inaccessible selected root or unreadable catalog stops the command before it lists values.
+Export opens
 the selected directory once, follows an explicit root alias and excludes links below it. It finishes
 the overlay inventory before creating the destination. Reads use the retained root and the inventoried
 source for each name. Before publishing files, export resolves ambiguous names in their destination
 directories so initial and forced exports choose the same overlay source. An enumeration error or
 a failed read of a selected overlay file is reported.
-The env catalog's full-external mode still uses `Config::preset_path` and never borrows a missing
-catalog from the binary. Export still selects embedded assets plus overlay, even with a full
+The env catalog's full-external mode reads the external base when the overlay lacks a catalog.
+An absent external catalog yields an empty catalog. Export still selects embedded assets plus overlay, even with a full
 external source; it does not export that external tree. `preset copy` and Core bootstrap use the
 pristine embedded APIs. All extraction retains the same output-root, link, permission and atomic
 publication checks. These CLI readers are live views; Core lifecycle execution continues to use
