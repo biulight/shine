@@ -66,6 +66,12 @@ pub(crate) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
 }
 
 impl AppEntry {
+    pub(crate) fn in_category(&self, selected: Option<&str>) -> bool {
+        selected.is_none_or(|target| {
+            app_source_parts(&self.source).is_some_and(|(name, _)| name == target)
+        })
+    }
+
     pub(crate) fn matches_source(&self, source: &str) -> bool {
         self.source == source
             || matches!(

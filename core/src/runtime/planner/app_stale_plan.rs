@@ -14,11 +14,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     ) -> Result<()> {
         if request.operation == LifecycleOperation::Upgrade {
             let mut stale_receipt_changes = false;
-            for entry in manifest.entries.iter().filter(|entry| {
-                request.target.as_ref().is_none_or(|target| {
-                    app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-                })
-            }) {
+            for entry in manifest
+                .entries
+                .iter()
+                .filter(|entry| entry.in_category(request.target.as_deref()))
+            {
                 if !active_sources.contains(&entry.logical_source()) {
                     let (category, resource) =
                         app_source_parts(&entry.source).unwrap_or(("unknown", "unknown"));

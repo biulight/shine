@@ -339,7 +339,9 @@ inspections for diff collection without re-evaluation. The command captures the 
 Preset once, including its overlay. Capture identifies the global Git mirror independently of the
 selected base and overlay. Migration guidance compares captured origins with mirror ownership,
 including aliases and project overrides. Global updates and qualified App/Shell operands can assess compatibility before trust loading.
-File and display aliases use the installed target resolver. Its category selects the migration report
+Qualified App inspection resolves its category from the snapshot before reading other metadata.
+For a bare upgrade, compatibility assessment and lifecycle planning use the same App or Shell
+namespace. File and display aliases use the installed target resolver. Its category selects the migration report
 from the same snapshot and released baseline before optional generator evaluation. Catalog selection, explicit
 generator evaluation, App source labels and detailed Shell diffs consume the same snapshot.
 The source note uses the overlay selected for capture, even if the checkout appears or disappears later. Before generator

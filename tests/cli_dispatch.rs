@@ -5859,6 +5859,141 @@ fn app_mutation_requires_consent_and_preserves_modified_files() {
     );
 }
 
+fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&str]) -> PathBuf {
+    let preset = fixture.0.join("state/presets/app").join(category);
+    fs::create_dir_all(&preset).unwrap();
+    let mut metadata = format!("metadata_schema_version=2\ndest='~/{dest}'\n");
+    for source in files {
+        metadata.push_str(&format!("[[files]]\nsource='{source}'\n"));
+        fs::write(preset.join(source), b"managed").unwrap();
+    }
+    let path = preset.join("shine.toml");
+    fs::write(&path, metadata).unwrap();
+    path
+}
+
+#[test]
+fn install_relocation_preserves_the_original_receipt_and_restorable_backup() {
+    let fixture = Fixture::new();
+    let old = fixture.0.join("home/old/data");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, b"original").unwrap();
+    write_app_fixture(&fixture, "demo", "old", &["data"]);
+    fixture.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let manifest = fixture.0.join("state/app-manifest.toml");
+    let before = fs::read(&manifest).unwrap();
+    write_app_fixture(&fixture, "demo", "new", &["data"]);
+    for replace in [false, true] {
+        let mut args = vec!["install", "app/demo", "--yes"];
+        if replace {
+            args.push("--replace-managed");
+        }
+        let output = fixture.run_expect_code(&args, 1);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("shine upgrade app/<category>"));
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(fs::read(&old).unwrap(), b"managed");
+        assert_eq!(
+            fs::read(old.with_file_name("data.shine.bak")).unwrap(),
+            b"original"
+        );
+        assert!(!fixture.0.join("home/new/data").exists());
+    }
+    fixture.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(&old).unwrap(), b"original");
+}
+
+#[test]
+fn targeted_prune_keeps_destinations_owned_outside_its_scope_blocked() {
+    let fixture = Fixture::new();
+    write_app_fixture(&fixture, "a", "shared", &["data"]);
+    write_app_fixture(&fixture, "b", "shared", &["keep"]);
+    for target in ["app/a", "app/b"] {
+        fixture.run_expect_code(&["install", target, "--yes"], 0);
+    }
+    write_app_fixture(&fixture, "a", "new-a", &["data"]);
+    write_app_fixture(&fixture, "b", "shared", &["keep", "data"]);
+    let receipt = fixture.0.join("state/app-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    let output = fixture.run_expect_code(
+        &["upgrade", "app/b", "--prune-stale", "--yes", "--verbose"],
+        1,
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("app_destination_occupied"));
+    assert_eq!(fs::read(receipt).unwrap(), before);
+    assert_eq!(
+        fs::read(fixture.0.join("home/shared/data")).unwrap(),
+        b"managed"
+    );
+}
+
+#[test]
+fn bare_upgrade_checks_the_resolved_app_despite_a_same_named_sys_directory() {
+    let fixture = Fixture::new();
+    let meta = write_app_fixture(&fixture, "macos", "demo", &["data"]);
+    fixture.run_expect_code(&["install", "app/macos", "--yes"], 0);
+    fs::write(&meta, "dest='~/demo'\n[[files]]\nsource='data'\n").unwrap();
+    fs::write(meta.with_file_name("data"), b"new").unwrap();
+    let sys = fixture.0.join("state/presets/sys/macos");
+    fs::create_dir_all(&sys).unwrap();
+    fs::write(sys.join("shine.toml"), "version=2\n").unwrap();
+    for target in ["macos", "app/macos"] {
+        let output = fixture.run_expect_code(&["upgrade", target, "--yes"], 1);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("app/macos/shine.toml"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Preset compatibility"));
+        assert_eq!(
+            fs::read(fixture.0.join("home/demo/data")).unwrap(),
+            b"managed"
+        );
+    }
+}
+
+#[test]
+fn app_inspection_reports_foreign_ownership_without_showing_the_other_receipt() {
+    let f = Fixture::new();
+    write_app_fixture(&f, "a", "shared", &["data"]);
+    f.run_expect_code(&["install", "app/a", "--yes"], 0);
+    write_app_fixture(&f, "a", "new-a", &["data"]);
+    write_app_fixture(&f, "b", "shared", &["data"]);
+    fs::write(f.0.join("home/shared/data"), b"foreign-content-marker").unwrap();
+    for args in [
+        vec!["app", "info", "b", "--diff"],
+        vec!["info", "app/b", "--verbose", "--diff"],
+        vec!["update", "app/b"],
+    ] {
+        let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
+        assert!(
+            stdout.contains("destination managed by another source"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("Manifest hash") && !stdout.contains("foreign-content-marker"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn qualified_app_inspection_skips_unrelated_invalid_metadata() {
+    let f = Fixture::new();
+    let valid = write_app_fixture(&f, "demo", "demo", &["data"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let broken = write_app_fixture(&f, "broken", "broken", &["other"]);
+    f.run_expect_code(&["install", "app/broken", "--yes"], 0);
+    fs::write(broken, "files=7").unwrap();
+    for args in [
+        vec!["app", "info", "demo"],
+        vec!["info", "app/demo/data"],
+        vec!["update", "app/demo"],
+    ] {
+        f.run_expect_code(&args, 0);
+    }
+    f.run_expect_code(&["app", "info", "broken"], 1);
+    let global = f.run_expect_code(&["list", "--available"], 1);
+    assert!(String::from_utf8_lossy(&global.stderr).contains("app/broken/shine.toml"));
+    fs::write(valid, "files=7").unwrap();
+    f.run_expect_code(&["info", "app/demo"], 1);
+}
+
 #[test]
 fn targeted_upgrade_keeps_category_scope_consent_and_summary_contracts() {
     let fixture = Fixture::new();

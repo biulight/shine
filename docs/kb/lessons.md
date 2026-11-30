@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-12-01 — Preserve App ownership when a destination changes
+
+Install must detect a receipt at the old destination before replacing it by source. Only upgrade
+can relocate that file and restore its backup. A targeted prune can release a destination only
+within its receipt scope. Inspection must report another source’s claim before reading the file.
+
 ## 2026-12-01 — Compare App receipt paths by component
 
 A receipt can retain redundant separators from older metadata. Compare the category and resource

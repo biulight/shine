@@ -61,6 +61,9 @@ pub(super) async fn print_app_file(
             );
         }
     }
+    if item.status == FileStatus::DestinationConflict {
+        return Ok(());
+    }
     if diff {
         let diff_output = app_diff_output(config, item).await?;
         print_block("Diff", &app_current_path(item), &diff_output);
@@ -166,6 +169,9 @@ pub(super) async fn print_app_update_diff(config: &Config, item: &AppInfoFile) -
 }
 
 pub(crate) async fn print_app_expected_diff(config: &Config, item: &AppInfoFile) -> Result<()> {
+    if item.status == FileStatus::DestinationConflict {
+        return Ok(());
+    }
     let diff_output = app_diff_output(config, item).await?;
     print_block("Diff", &app_current_path(item), &diff_output);
     Ok(())
@@ -368,6 +374,7 @@ fn fallback_app_label(category: &AppCategory, file: &AppFile) -> String {
 
 fn status_parts(status: FileStatus) -> (&'static str, &'static str) {
     match status {
+        FileStatus::DestinationConflict => ("destination managed by another source", "!"),
         FileStatus::Missing => ("destination missing", "!"),
         FileStatus::UserModified => ("user modified", "~"),
         FileStatus::UpdateAvail => ("update available", "↑"),

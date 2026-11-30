@@ -20,7 +20,8 @@ pub async fn handle_config_upgrade(
     prune_stale: bool,
     yes: bool,
 ) -> Result<()> {
-    let compatibility = crate::preset_migration::active_compatibility_plan(target).await?;
+    let (canonical, compatibility) =
+        crate::preset_migration::prepare_upgrade_target(config, target).await?;
     crate::preset_migration::print_compatibility(&compatibility);
     if crate::preset_migration::compatibility_required(&compatibility) {
         bail!(
@@ -28,8 +29,9 @@ pub async fn handle_config_upgrade(
             crate::preset_migration::compatibility_failure_message(&compatibility)
         );
     }
-    if let Some(target) = target {
-        return handle_config_target_upgrade(config, target, verbose, prune_stale, yes).await;
+    if let (Some(target), Some(canonical)) = (target, canonical) {
+        return handle_config_target_upgrade(config, target, &canonical, verbose, prune_stale, yes)
+            .await;
     }
     if verbose {
         println!("{}", colors::bold("Upgrading installed configs"));
@@ -136,13 +138,14 @@ pub(crate) async fn finish_converged_upgrade(
     prune_stale: bool,
     verbose: bool,
 ) -> Result<bool> {
-    let compatibility = crate::preset_migration::active_compatibility_plan(target).await?;
+    let (canonical, compatibility) =
+        crate::preset_migration::prepare_upgrade_target(config, target).await?;
     if crate::preset_migration::compatibility_required(&compatibility) {
         return Ok(false);
     }
     crate::lifecycle_plan::finish_converged_upgrade(
         config,
-        upgrade_plan_requests(config, target, prune_stale).await?,
+        upgrade_plan_requests(config, canonical.as_deref(), prune_stale).await?,
         verbose,
     )
     .await
@@ -261,6 +264,7 @@ async fn target_upgrade_request(
 async fn handle_config_target_upgrade(
     config: &Config,
     target: &str,
+    canonical: &str,
     verbose: bool,
     prune_stale: bool,
     yes: bool,
@@ -282,7 +286,7 @@ async fn handle_config_target_upgrade(
         )))
     };
 
-    let request = target_upgrade_request(config, target, prune_stale).await?;
+    let request = target_upgrade_request(config, canonical, prune_stale).await?;
     let TargetUpgradeSummary {
         updated,
         user_modified,

@@ -11,11 +11,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let fingerprint = plan.fingerprint()?.as_hex();
         let (manifest, _) = load_app_manifest(self.host(), &self.context().shine_dir).await?;
         let mut actions = Vec::new();
-        for entry in manifest.entries.iter().filter(|entry| {
-            request.target.as_ref().is_none_or(|target| {
-                app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-            })
-        }) {
+        for entry in manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.in_category(request.target.as_deref()))
+        {
             let Some((category, resource)) = app_source_parts(&entry.source) else {
                 continue;
             };
@@ -79,11 +79,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             })
             .collect::<BTreeSet<_>>();
         let mut actions = Vec::new();
-        for entry in manifest.entries.iter().filter(|entry| {
-            request.target.as_ref().is_none_or(|target| {
-                app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-            })
-        }) {
+        for entry in manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.in_category(request.target.as_deref()))
+        {
             if active_sources.contains(&entry.logical_source()) {
                 continue;
             }

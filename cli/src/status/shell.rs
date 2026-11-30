@@ -42,7 +42,7 @@ impl ShellRowStatus {
             FileStatus::NotInstalled => Self::NotInstalled,
             FileStatus::UpToDate => Self::UpToDate,
             FileStatus::UpdateAvail => Self::UpdateAvail,
-            FileStatus::Missing => Self::Attention,
+            FileStatus::DestinationConflict | FileStatus::Missing => Self::Attention,
             FileStatus::Partial
             | FileStatus::UserModified
             | FileStatus::GeneratorNotEvaluated

@@ -104,6 +104,7 @@ fn state(status: FileStatus) -> InspectionStateV1 {
         FileStatus::GeneratorTrustRequired => InspectionStateV1::GeneratorTrustRequired,
         FileStatus::Partial => InspectionStateV1::Partial,
         FileStatus::UserModified => InspectionStateV1::UserModified,
+        FileStatus::DestinationConflict => InspectionStateV1::Conflict,
         FileStatus::Missing => InspectionStateV1::Missing,
     }
 }
@@ -356,6 +357,11 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
         if let Some(os) = os {
             request = request.with_sys_os_id(os);
         }
+        // App rows already describe every available file in the inspected scope.
+        // Query receipts alone so inventory does not reparse other categories.
+        if kind == CapabilityKindV1::App {
+            request = request.installed_only();
+        }
         let inventory = self.inventory(request).await?;
         for item in inventory
             .items
@@ -365,19 +371,22 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
             if !categories.is_empty()
                 && !categories
                     .iter()
-                    .any(|category| item.target == format!("app/{category}"))
+                    .any(|name| item.target == format!("app/{name}"))
             {
+                continue;
+            }
+            let observed = report
+                .items
+                .iter()
+                .any(|existing| existing.target == item.target);
+            if kind == CapabilityKindV1::App && observed {
                 continue;
             }
             report.diagnostics.push(FrontendDiagnosticV1::warning(
                 "frontend_inspection_preset_missing",
                 Some(item.target.clone()),
             ));
-            if report
-                .items
-                .iter()
-                .any(|existing| existing.target == item.target)
-            {
+            if observed {
                 continue;
             }
             report.items.push(InspectionItemV1 {
@@ -402,7 +411,7 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 .changes
                 .iter()
                 .any(|change| matches!(change, UpdateChange::NewFile { .. }));
-        if manifest_owned {
+        if manifest_owned || inspection.status == FileStatus::DestinationConflict {
             let target = format!("app/{}", category.name);
             let resource = Some(inspection.file.source_rel.display().to_string());
             let outcome = match inspection.status {
@@ -464,6 +473,10 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                         [LifecycleEffect::UserResourcePreserved],
                     )
                     .with_diagnostic_code("app_user_modified"),
+                ),
+                FileStatus::DestinationConflict => Some(
+                    LifecycleOutcomeV1::new(target, resource, LifecycleStatus::Conflict, [])
+                        .with_diagnostic_code("app_destination_occupied"),
                 ),
                 FileStatus::NotInstalled | FileStatus::Partial => None,
             };

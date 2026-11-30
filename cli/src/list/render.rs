@@ -619,7 +619,8 @@ pub(super) async fn status(
                 }
                 FileStatus::GeneratorNotEvaluated
                 | FileStatus::GeneratorEvaluationFailed
-                | FileStatus::GeneratorTrustRequired => {}
+                | FileStatus::GeneratorTrustRequired
+                | FileStatus::DestinationConflict => {}
                 FileStatus::UpToDate => up_to_date += 1,
                 FileStatus::NotInstalled => {}
             }
@@ -633,6 +634,10 @@ pub(super) async fn status(
             missing,
         );
         for (status, label) in [
+            (
+                FileStatus::DestinationConflict,
+                "destination managed by another source",
+            ),
             (FileStatus::GeneratorNotEvaluated, "generator not evaluated"),
             (
                 FileStatus::GeneratorEvaluationFailed,

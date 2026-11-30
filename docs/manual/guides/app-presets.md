@@ -47,6 +47,9 @@ shine app install starship --replace-managed --dry-run
 shine app install starship --replace-managed
 ```
 
+If a preset changes an installed file’s destination, run `shine upgrade app/<CATEGORY>` to review
+the move. Reinstalling stops at this point so the old file and its backup remain available.
+
 To remove unchanged files no longer declared by the preset, add `--prune-stale` to the upgrade
 command you review. Modified files remain preserved.
 

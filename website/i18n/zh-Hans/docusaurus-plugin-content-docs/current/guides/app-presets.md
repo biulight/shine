@@ -42,6 +42,9 @@ shine app install starship --replace-managed --dry-run
 shine app install starship --replace-managed
 ```
 
+如果预设更改了已安装文件的目标路径，请运行 `shine upgrade app/<CATEGORY>` 审阅迁移计划。
+此时重新安装会停止，旧文件及其备份仍保留在原处。
+
 要移除预设不再声明且未被修改的文件，在审阅的 upgrade 命令中添加 `--prune-stale`。修改过的文件仍会保留。
 
 ### 理解配置变化 {#配置变换}

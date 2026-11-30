@@ -141,11 +141,7 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
             let target = escape_controls(&path_display::format(relative));
             format!("  {}", colors::dim(&format!("→ {target}")))
         });
-    let (label, symbol) = if destination_managed_by_other_source(inspection) {
-        ("destination managed by another source", "!")
-    } else {
-        app_info_status(inspection.status)
-    };
+    let (label, symbol) = app_info_status(inspection.status);
     let status = colors::status_label(&format!("[{label}]"), symbol);
     println!(
         "  {}  {}  {status}{inline_mapping}",
@@ -172,6 +168,7 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
 
 fn app_info_status(status: FileStatus) -> (&'static str, &'static str) {
     match status {
+        FileStatus::DestinationConflict => ("destination managed by another source", "!"),
         FileStatus::NotInstalled => ("not installed", "✗"),
         FileStatus::UpToDate => ("up to date", "✓"),
         FileStatus::UpdateAvail => ("update available", "↑"),
@@ -184,22 +181,12 @@ fn app_info_status(status: FileStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn destination_managed_by_other_source(file: &AppFileInspection) -> bool {
-    file.manifest_entry.as_ref().is_some_and(|entry| {
-        Some(&entry.destination) == file.destination.as_ref()
-            && !entry
-                .source
-                .strip_prefix(&format!("app/{}/", file.category.name))
-                .is_some_and(|source| Path::new(source) == file.file.source_rel)
-    })
-}
-
 fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
     let mut counts = BTreeMap::new();
     let mut deferred = 0;
     let mut conflicts = 0;
     for file in files {
-        if destination_managed_by_other_source(file) {
+        if file.status == FileStatus::DestinationConflict {
             conflicts += 1;
         } else if file.status != FileStatus::GeneratorNotEvaluated {
             *counts.entry(file.status).or_insert(0) += 1;

@@ -498,6 +498,9 @@ fn blocked_plan_error(
     }) {
         reasons.push("code analysis blocked this operation; fix the reported declarations or source before retrying".into());
     }
+    if diagnostics.contains("app_relocation_requires_upgrade") {
+        reasons.push("an installed App file has moved in the preset; run `shine upgrade app/<category>` to review the relocation".into());
+    }
     if diagnostics.contains("shell_snapshot_contains_missing_preset") {
         reasons.push("a shared Shell snapshot still serves an installed command whose Preset is missing; restore its Preset or explicitly uninstall that command before replacing the snapshot".to_string());
     }

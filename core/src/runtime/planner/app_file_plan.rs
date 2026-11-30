@@ -112,6 +112,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         )
         .await?;
         if let Some(entry) = entry.filter(|entry| entry.destination != destination) {
+            if request.operation == LifecycleOperation::Install {
+                return Ok(AppFileAssessment::Stop {
+                    action: PlanActionV1::Blocked,
+                    diagnostic: "app_relocation_requires_upgrade",
+                });
+            }
             capture_path_state(
                 self.host(),
                 state,
@@ -155,9 +161,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let other_owner = direct.filter(|entry| !entry.matches_source(&source));
         let stale_destination_released = if request.operation == LifecycleOperation::Upgrade
             && request.prune_stale
-            && let Some(entry) =
-                other_owner.filter(|entry| !active_sources.contains(&entry.logical_source()))
-        {
+            && let Some(entry) = other_owner.filter(|entry| {
+                entry.in_category(request.target.as_deref())
+                    && !active_sources.contains(&entry.logical_source())
+            }) {
             read_optional(self.host(), &entry.destination)
                 .await?
                 .as_deref()

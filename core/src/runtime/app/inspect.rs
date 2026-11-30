@@ -53,12 +53,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         selected: &[String],
     ) -> Result<(Vec<AppCategory>, AppManifest)> {
-        let selected = selected.iter().collect::<BTreeSet<_>>();
-        let categories = self
-            .app_categories(None)?
-            .into_iter()
-            .filter(|category| selected.is_empty() || selected.contains(&category.name))
-            .collect::<Vec<_>>();
+        let categories = if selected.is_empty() {
+            self.app_categories(None)?
+        } else {
+            selected
+                .iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|name| !name.is_empty() && !name.contains('/'))
+                .filter_map(|name| self.parse_app_category(name).transpose())
+                .collect::<Result<Vec<_>>>()?
+        };
         let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
         if self.secret_observer().is_none()
             && categories
@@ -85,10 +90,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut files = Vec::new();
         for assessment in assessments {
             let source = assessment.file.logical_source(&assessment.category.name);
-            let direct_entry = manifest.find_by_dest(&assessment.destination).cloned();
-            let source_entry = manifest.find_by_source(&source).cloned();
-            let entry = direct_entry.clone().or_else(|| source_entry.clone());
-            let current_content = match entry.as_ref() {
+            let occupied = manifest
+                .find_by_dest(&assessment.destination)
+                .is_some_and(|entry| !entry.matches_source(&source));
+            let entry = manifest.find_by_source(&source);
+            let current_content = match entry.filter(|_| !occupied) {
                 Some(entry) => match self.host.read(&entry.destination).await {
                     Ok(bytes) => Some(bytes),
                     Err(error) if error.is_not_found() => None,
@@ -104,8 +110,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let mut inspection = project_app_inspection(
                 assessment,
                 source_path,
-                direct_entry,
-                source_entry,
+                entry.cloned(),
+                occupied,
                 current_content,
                 &installed_categories,
                 mode,
@@ -170,20 +176,24 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
 fn project_app_inspection(
     assessment: AssessedAppFile,
     source_path: PathBuf,
-    direct_entry: Option<AppEntry>,
-    source_entry: Option<AppEntry>,
+    entry: Option<AppEntry>,
+    occupied: bool,
     current_content: Option<Vec<u8>>,
     installed_categories: &BTreeSet<String>,
     mode: AppInspectionMode,
 ) -> Result<AppFileInspection> {
-    let entry = direct_entry.clone().or_else(|| source_entry.clone());
     let manual_generator = assessment
         .file
         .generator
         .as_ref()
         .is_some_and(|generator| !generator.auto);
     let mut changes = Vec::new();
-    let status = if let Some(entry) = direct_entry.as_ref() {
+    let status = if occupied {
+        InspectionFileStatus::DestinationConflict
+    } else if let Some(entry) = entry
+        .as_ref()
+        .filter(|entry| entry.destination == assessment.destination)
+    {
         let current_hash = current_content
             .as_deref()
             .map(|bytes| installed_strategy_hash(&assessment.file.install_strategy, bytes))
@@ -209,7 +219,7 @@ fn project_app_inspection(
                 }
             }
         }
-    } else if let Some(entry) = source_entry.as_ref() {
+    } else if let Some(entry) = entry.as_ref() {
         if let Some(status) = assessment.content.generator_status() {
             status
         } else if manual_generator && mode != AppInspectionMode::Evaluated {

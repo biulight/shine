@@ -2410,7 +2410,8 @@ fn global_generator_notices_escape_labels_and_keep_failure_exit_and_column_align
 
 #[test]
 fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls() {
-    let fixture = Fixture::installed_app_with_generator();
+    let fixture = Fixture::new();
+    fixture.app(true);
     let preset = fixture.0.join("state/presets/app/demo");
     let source = if cfg!(unix) {
         "manual\nFORGED\r\t\u{1b}.txt"
@@ -2426,9 +2427,15 @@ fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls
                 toml::Value::String(source.into())
             ),
         );
-    fs::write(preset.join("shine.toml"), &metadata).unwrap();
     fs::rename(preset.join("manual.txt"), preset.join(source)).unwrap();
+    fs::write(preset.join("shine.toml"), &metadata).unwrap();
+    // Install its fallback with the generator disabled, retaining the exact source identity.
+    let config = fixture.0.join("state/config.toml");
+    let enabled = fs::read(&config).unwrap();
+    fs::write(&config, "schema_version = 2\n").unwrap();
     success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    fs::write(config, enabled).unwrap();
     let manifest = fixture.app_manifest_bytes();
     let deferred = fixture.run(&["update"]);
     success(&deferred);

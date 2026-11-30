@@ -134,6 +134,53 @@ pub async fn active_compatibility_plan(target: Option<&str>) -> Result<PresetMig
     compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_slice(), target).await
 }
 
+fn app_shell_categories_named(snapshot: &PresetSnapshot, name: &str) -> BTreeSet<String> {
+    ["app", "shell"]
+        .into_iter()
+        .map(|kind| format!("{kind}/{name}"))
+        .filter(|target| {
+            let prefix = format!("{target}/");
+            snapshot.paths().any(|path| path.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// Carry the selected namespace into upgrade planning as well as migration assessment.
+pub(crate) async fn prepare_upgrade_target(
+    config: &crate::config::Config,
+    target: Option<&str>,
+) -> Result<(Option<String>, PresetMigrationPlan)> {
+    let inputs = migration_inputs(None).await?;
+    let canonical = match target {
+        Some(name) if !name.contains('/') => {
+            if name.trim().is_empty() {
+                bail!("upgrade target must not be empty");
+            }
+            let mut candidates = app_shell_categories_named(&inputs.snapshot, name).into_iter();
+            // An unambiguous legacy category can require migration before its metadata parses.
+            match (candidates.next(), candidates.next()) {
+                (Some(target), None) => Some(target),
+                _ => {
+                    let (kind, category) = crate::shim::resolve_preset_kind(config, name).await?;
+                    let namespace = match kind {
+                        crate::shim::PresetKind::App => "app",
+                        crate::shim::PresetKind::Shell => "shell",
+                    };
+                    Some(format!("{namespace}/{category}"))
+                }
+            }
+        }
+        _ => target.map(str::to_owned),
+    };
+    let plan = compatibility_from_snapshot(
+        &inputs.snapshot,
+        inputs.managed_overlay.as_slice(),
+        canonical.as_deref(),
+    )
+    .await?;
+    Ok((canonical, plan))
+}
+
 pub(crate) fn qualified_app_shell_category(target: &str) -> Option<String> {
     let (kind @ ("app" | "shell"), rest) = target.split_once('/')? else {
         return None;
@@ -154,15 +201,7 @@ pub(crate) async fn compatibility_from_snapshot(
         } else if let Some(category) = qualified_app_shell_category(target) {
             BTreeSet::from([category])
         } else {
-            let categories = snapshot
-                .paths()
-                .filter_map(|path| {
-                    let mut parts = path.split('/');
-                    let kind = parts.next()?;
-                    let name = parts.next()?;
-                    (name == target).then(|| format!("{kind}/{name}"))
-                })
-                .collect::<BTreeSet<_>>();
+            let categories = app_shell_categories_named(snapshot, target);
             if categories.len() == 1 {
                 categories
             } else {
