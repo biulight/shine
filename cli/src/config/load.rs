@@ -258,7 +258,9 @@ impl Config {
     /// Initialize paths and return the input created by the first global save.
     pub(crate) async fn initialize_runtime_files(&self) -> Result<Option<super::ConfigInput>> {
         fs::create_dir_all(self.shine_dir()).await?;
-        fs::create_dir_all(self.presets_dir()).await?;
+        if !self.is_external_presets || self.allow_missing_presets_root {
+            fs::create_dir_all(self.presets_dir()).await?;
+        }
         fs::create_dir_all(self.bin_dir()).await?;
         // Empty explicit env table: defaults are runtime-only.
         if !self.global_config_path().exists() {

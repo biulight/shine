@@ -162,10 +162,8 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub app_default_dest_root_override: Option<PathBuf>,
-    /// `true` when the presets directory is provided by the user (via env var or config
-    /// `presets_dir` key) rather than the default `~/.shine/presets/`.
-    /// When `true`, commands resolve desired presets from disk without extracting embedded
-    /// assets. Shell deployment then follows `external_shell_mode`.
+    /// Read presets from disk for an explicit source or the state-local default selected
+    /// by `SHINE_CONFIG_DIR`. Shell deployment then follows `external_shell_mode`.
     #[serde(skip)]
     pub is_external_presets: bool,
     /// The implicit state-local presets directory can be absent before first use.

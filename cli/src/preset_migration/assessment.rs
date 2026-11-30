@@ -60,6 +60,13 @@ pub(super) async fn validate_candidate(
     let mut invalid_targets = BTreeSet::new();
     for category in categories.into_iter().filter(|category| !category.valid) {
         let target = format!("{}/{}", category.kind, category.name);
+        let manifest = format!("{target}/shine.toml");
+        let source_layer = plan
+            .report
+            .files
+            .iter()
+            .find(|file| file.target == manifest)
+            .map(|file| file.source_layer.clone());
         for item in category
             .diagnostics
             .iter()
@@ -69,7 +76,7 @@ pub(super) async fn validate_candidate(
                 severity: PresetMigrationSeverityV1::Blocker,
                 code: format!("candidate_{}", item.code),
                 target: target.clone(),
-                source_layer: report_source_layer(plan, &target),
+                source_layer: source_layer.clone(),
                 message: item.message.clone(),
             });
         }
@@ -81,14 +88,6 @@ pub(super) async fn validate_candidate(
     }
     sync_report_with_edits(plan);
     Ok(())
-}
-
-pub(super) fn report_source_layer(plan: &PresetMigrationPlan, target: &str) -> Option<String> {
-    plan.report
-        .files
-        .iter()
-        .find(|file| file.target.starts_with(target))
-        .map(|file| file.source_layer.clone())
 }
 
 pub(super) fn sync_report_with_edits(plan: &mut PresetMigrationPlan) {

@@ -27,7 +27,7 @@ struct CategoryToml {
     permissions: Option<PermissionDeclarationV1>,
 }
 
-const CURRENT_METADATA_SCHEMA_VERSION: u32 = 3;
+pub(super) const CURRENT_METADATA_SCHEMA_VERSION: u32 = 3;
 
 fn legacy_metadata_schema_version() -> u32 {
     1

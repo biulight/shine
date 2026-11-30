@@ -88,6 +88,7 @@ pub use memory::InMemoryHost;
 pub use pack::{
     PRESET_BUNDLE_SCHEMA_VERSION, PresetPackArtifactV1, PresetPackArtifactV2, PresetPackArtifactV3,
     PresetPackReportV1, PresetPackReportV2, PresetPackReportV3, pack_preset_path,
+    pack_preset_path_with_root,
 };
 pub use path_text::{is_git_metadata_entry, is_relative_preset_path};
 pub use planner::sys_profile_block_paths;

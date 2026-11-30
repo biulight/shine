@@ -1507,12 +1507,12 @@ asset state. Manual roots take precedence. A managed checkout can be absent befo
 Env catalog lookup inspects the selected overlay first. A missing catalog entry falls back to the
 base. An inaccessible selected root or unreadable catalog stops the command before it lists values.
 Export opens the selected directory once, follows an explicit root alias and excludes links below it. It finishes
-the overlay inventory before creating the destination. Reads use the retained root and the inventoried
+the overlay inventory before creating the destination, skipping an existing nested output by directory identity. Reads use the retained root and the inventoried
 source for each name. Before publishing files, export resolves ambiguous names in their destination
 directories so initial and forced exports choose the same overlay source. An enumeration error or
 a failed read of a selected overlay file is reported.
 The env catalog's full-external mode reads the external base when the overlay lacks a catalog.
-An explicitly selected external root must open. A missing catalog within that root, or a state-default
+General initialization creates only managed preset directories. An explicitly selected external root must open. A missing catalog within that root, or a state-default
 presets directory awaiting first use, yields an empty catalog. Full-external mode permits a catalog
 link to a regular file and resolves relative links from the opened directory.
 Export still selects embedded assets plus overlay, even with a full external source; it does not export that external tree. `preset copy` and Core bootstrap use the

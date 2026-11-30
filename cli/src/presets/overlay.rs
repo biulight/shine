@@ -1,7 +1,7 @@
 //! A live overlay rooted at one open directory. Only its explicitly selected root may be a link.
 use super::{escape_controls, is_git_metadata_entry, is_safe_asset_path};
 use anyhow::{Context, Result, ensure};
-use cap_fs_ext::DirExt;
+use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::{Dir, Metadata};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -30,13 +30,30 @@ impl<'a> Overlay<'a> {
         escape_controls(&self.display.join(relative).display().to_string())
     }
 
-    pub(super) fn collect_paths(&self, prefix: &str, paths: &mut BTreeSet<String>) -> Result<()> {
+    pub(super) fn collect_paths(
+        &self,
+        prefix: &str,
+        paths: &mut BTreeSet<String>,
+        exclude: Option<&Dir>,
+    ) -> Result<()> {
+        let identity = |dir: &Dir| -> std::io::Result<_> {
+            let metadata = dir.dir_metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let excluded = exclude.map(identity).transpose()?;
         let prefix = Path::new(prefix);
         let mut pending = vec![PathBuf::new()];
         while let Some(relative) = pending.pop() {
             let dir = open_asset_directory(&self.root, &relative).with_context(|| {
                 format!("opening overlay directory {}", self.display_path(&relative))
             })?;
+            // In-place export still inventories the root. A nested output is destination-only.
+            if !relative.as_os_str().is_empty()
+                && let Some(excluded) = excluded
+                && identity(&dir)? == excluded
+            {
+                continue;
+            }
             let context = || {
                 format!(
                     "enumerating overlay directory {}",

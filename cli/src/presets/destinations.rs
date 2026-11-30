@@ -6,7 +6,36 @@ use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Resolve existing directory aliases before interpreting each subsequent `..`.
+/// Missing directories stay virtual until the caller publishes its output.
+pub(crate) fn resolve_output_directory(directory: &Path) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for part in directory.components() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => resolved.push(part.as_os_str()),
+            Component::Normal(_) => {
+                resolved.push(part.as_os_str());
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(_) => {
+                        resolved = std::fs::canonicalize(&resolved)?;
+                        if !std::fs::metadata(&resolved)?.is_dir() {
+                            return Err(std::io::ErrorKind::NotADirectory.into());
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
 
 pub(super) async fn select(
     target: &Path,

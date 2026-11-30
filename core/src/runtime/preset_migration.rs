@@ -379,16 +379,21 @@ fn plan_app(
         ));
         return;
     };
-    let version = parsed
-        .get("metadata_schema_version")
-        .and_then(toml::Value::as_integer)
-        .unwrap_or(1);
-    if version > 3 {
+    let Some(version) = app_schema_version(&parsed) else {
+        diagnostics.push(diagnostic(
+            PresetMigrationSeverityV1::Blocker,
+            "invalid_app_metadata",
+            target,
+            "metadata_schema_version must be an unsigned integer",
+        ));
+        return;
+    };
+    if !(1..=super::app_metadata::CURRENT_METADATA_SCHEMA_VERSION).contains(&version) {
         diagnostics.push(diagnostic(
             PresetMigrationSeverityV1::Blocker,
             "unsupported_app_metadata_schema",
             target,
-            "App metadata is newer than this Shine supports",
+            "App metadata schema version is outside the supported range",
         ));
         return;
     }
@@ -605,15 +610,17 @@ fn preserve_metadata_line_endings(original: &[u8], candidate: &[u8]) -> Option<V
     Some(bytes)
 }
 
+fn app_schema_version(value: &toml::Value) -> Option<u32> {
+    match value.get("metadata_schema_version") {
+        None => Some(1),
+        Some(version) => version.as_integer()?.try_into().ok(),
+    }
+}
+
 fn metadata_schema_version(logical: &str, bytes: &[u8]) -> Option<u32> {
     let value = toml::from_slice::<toml::Value>(bytes).ok()?;
     if logical.starts_with("app/") {
-        return value
-            .get("metadata_schema_version")
-            .and_then(toml::Value::as_integer)
-            .unwrap_or(1)
-            .try_into()
-            .ok();
+        return app_schema_version(&value);
     }
     if logical.starts_with("sys/") {
         return value

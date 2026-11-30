@@ -2,6 +2,7 @@ mod destinations;
 mod overlay;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
+pub(crate) use destinations::resolve_output_directory;
 use overlay::Overlay;
 pub(crate) use overlay::read_env_catalog;
 use shine_core::runtime::is_git_metadata_entry;
@@ -34,7 +35,7 @@ impl<'a> PresetAssetReader<'a> {
         let prefix = prefix.trim_end_matches('/');
         let mut paths: BTreeSet<_> = embedded_asset_paths(prefix).into_iter().collect();
         if let Some(overlay) = self.overlay_dir.and_then(|path| Overlay::open(path).ok()) {
-            let _ = overlay.collect_paths(prefix, &mut paths);
+            let _ = overlay.collect_paths(prefix, &mut paths, None);
         }
         paths.into_iter().collect()
     }
@@ -98,31 +99,42 @@ fn is_safe_asset_path(path: &str) -> bool {
 }
 
 pub(crate) struct PresetExport<'a> {
+    target: PathBuf,
     overlay: Option<Overlay<'a>>,
     overrides: BTreeSet<String>,
 }
 
 impl<'a> PresetAssetReader<'a> {
-    pub(crate) fn prepare_export(&self) -> Result<PresetExport<'a>> {
+    pub(crate) fn prepare_export(&self, target: &Path) -> Result<PresetExport<'a>> {
         let overlay = self.overlay_dir.map(Overlay::open).transpose()?;
         let mut overrides = BTreeSet::new();
         if let Some(overlay) = &overlay {
-            overlay.collect_paths("", &mut overrides)?;
+            let directory = resolve_output_directory(&std::env::current_dir()?.join(target))?;
+            let output_dir = match cap_std::fs::Dir::open_ambient_dir(
+                &directory,
+                cap_std::ambient_authority(),
+            ) {
+                Ok(dir) => Some(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).context("opening preset export destination"),
+            };
+            overlay.collect_paths("", &mut overrides, output_dir.as_ref())?;
         }
-        Ok(PresetExport { overlay, overrides })
+        Ok(PresetExport {
+            target: target.to_owned(),
+            overlay,
+            overrides,
+        })
     }
 
     pub async fn extract_all(&self, target_dir: &Path, overwrite: bool) -> Result<ExtractReport> {
-        self.prepare_export()?.extract(target_dir, overwrite).await
+        self.prepare_export(target_dir)?.extract(overwrite).await
     }
 }
 
 impl PresetExport<'_> {
-    pub(crate) async fn extract(
-        &self,
-        target_dir: &Path,
-        overwrite: bool,
-    ) -> Result<ExtractReport> {
+    pub(crate) async fn extract(&self, overwrite: bool) -> Result<ExtractReport> {
+        let target_dir = &self.target;
         let paths = destinations::select(
             target_dir,
             embedded_asset_paths(""),
@@ -808,8 +820,9 @@ mod tests {
             );
         };
         link(&original);
+        let out = root.join("export");
         let export = PresetAssetReader::new(Some(&alias))
-            .prepare_export()
+            .prepare_export(&out)
             .unwrap();
         #[cfg(unix)]
         {
@@ -824,8 +837,7 @@ mod tests {
             fs::remove_dir(&alias).await.unwrap();
             link(&replacement);
         }
-        let out = root.join("export");
-        export.extract(&out, true).await.unwrap();
+        export.extract(true).await.unwrap();
         assert_eq!(fs::read(out.join("env.toml")).await.unwrap(), b"selected");
         drop(export);
         fs::remove_dir_all(root).await.unwrap();

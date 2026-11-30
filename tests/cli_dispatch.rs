@@ -575,6 +575,88 @@ fn migration_and_authoring_reject_colliding_native_preset_paths() {
 }
 
 #[test]
+fn app_migration_requires_a_supported_integer_schema_version() {
+    let f = Fixture::new();
+    let app = f.0.join("app/demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("data"), "data").unwrap();
+    let manifest = app.join("shine.toml");
+    let legacy = "dest='~/.demo'\n[[files]]\nsource='data'\n";
+    for (version, code) in [
+        ("'9'", "invalid_app_metadata"),
+        ("2.5", "invalid_app_metadata"),
+        ("-1", "invalid_app_metadata"),
+        ("0", "unsupported_app_metadata_schema"),
+        ("4", "unsupported_app_metadata_schema"),
+    ] {
+        let original = format!("metadata_schema_version={version}\n{legacy}");
+        fs::write(&manifest, &original).unwrap();
+        for mode in ["--dry-run", "--yes"] {
+            let result =
+                f.run_no_color(&["preset", "migrate", "app/demo", mode, "--format", "json"]);
+            assert!(!result.status.success(), "{result:?}");
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["diagnostics"][0]["code"], code, "{report}");
+            assert_eq!(report["summary"]["changes"], 0);
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+            assert!(!f.0.join("state/preset-migration-backups").exists());
+        }
+    }
+    for header in ["", "metadata_schema_version=1\n"] {
+        fs::write(&manifest, format!("{header}{legacy}")).unwrap();
+        let result = f.run_no_color(&[
+            "preset",
+            "migrate",
+            "app/demo",
+            "--dry-run",
+            "--format",
+            "json",
+        ]);
+        assert!(result.status.success(), "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["files"][0]["original_schema_version"], 1);
+        assert_eq!(report["files"][0]["candidate_schema_version"], 2);
+    }
+}
+
+#[test]
+fn migration_candidate_uses_the_exact_category_for_its_source_layer() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let base = state.join("presets/app/demo-extra");
+    let overlay = f.0.join("overlay/app/demo");
+    for dir in [&base, &overlay] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("shine.toml"),
+            "dest='~/.demo'\n[[files]]\nsource='data'\n",
+        )
+        .unwrap();
+    }
+    fs::write(base.join("data"), "data").unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "presets_overlay_dir='../overlay'",
+    )
+    .unwrap();
+    let result = f.run_no_color(&["preset", "migrate", "--dry-run", "--format", "json"]);
+    assert!(!result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let diagnostic = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["target"] == "app/demo" && item["code"].as_str().unwrap().starts_with("candidate_")
+        })
+        .unwrap();
+    assert_eq!(diagnostic["source_layer"], "overlay", "{report}");
+    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+    assert_eq!(report["files"][0]["target"], "app/demo-extra/shine.toml");
+    assert_eq!(report["files"][0]["source_layer"], "external");
+}
+
+#[test]
 fn migration_requires_configured_roots_before_preview_and_apply() {
     let f = Fixture::new();
     let state = f.0.join("state");
@@ -6728,6 +6810,64 @@ fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() 
         "{output:?}"
     );
     assert_eq!(fs::read(global.join("marker")).unwrap(), b"global");
+}
+
+#[test]
+fn export_initialization_preserves_a_missing_explicit_preset_source() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("shine.config.toml"),
+        "presets_dir='selected-source'",
+    )
+    .unwrap();
+    let result = f.run_no_color(&["preset", "export", "output"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(f.0.join("output/env.toml").is_file());
+    assert!(!f.0.join("selected-source").exists());
+    let result = f.run_no_color(&["env", "list"]);
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("selected-source"));
+}
+
+#[test]
+fn export_skips_its_nested_destination_on_subsequent_runs() {
+    let f = Fixture::new();
+    let overlay = f.0.join("overlay");
+    fs::create_dir_all(&overlay).unwrap();
+    fs::write(overlay.join("marker"), "first").unwrap();
+    fs::write(
+        f.0.join("shine.config.toml"),
+        "presets_overlay_dir='overlay'",
+    )
+    .unwrap();
+
+    let out = overlay.join("exports");
+    let first = f.run_no_color(&["preset", "export", "overlay/exports"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(fs::read(out.join("marker")).unwrap(), b"first");
+    fs::write(overlay.join("marker"), "second").unwrap();
+    fs::write(out.join("output-only"), "keep").unwrap();
+    #[cfg(unix)]
+    let target = {
+        std::os::unix::fs::symlink(&out, f.0.join("output-alias")).unwrap();
+        "output-alias"
+    };
+    #[cfg(not(unix))]
+    let target = "overlay/exports";
+    let second = f.run_no_color(&["preset", "export", target, "--force"]);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(fs::read(out.join("marker")).unwrap(), b"second");
+    assert_eq!(fs::read(out.join("output-only")).unwrap(), b"keep");
+    assert!(!out.join("exports").exists());
+
+    let catalog = overlay.join("env.toml");
+    fs::write(&catalog, "# local catalog").unwrap();
+    let in_place = f.run_no_color(&["preset", "export", "overlay", "--force"]);
+    assert!(in_place.status.success(), "{in_place:?}");
+    assert_eq!(fs::read(catalog).unwrap(), b"# local catalog");
 }
 
 #[test]

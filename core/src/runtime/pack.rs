@@ -1,6 +1,8 @@
 //! Deterministic, policy-gated Preset bundle construction.
 
-use super::validation::{load_preset_source_scope, validate_preset_source_scope};
+use super::validation::{
+    CategoryPath, PresetSourceScope, load_preset_source_scope, validate_preset_source_scope,
+};
 use super::{PresetTreeHost, SysInstall, SysManifest};
 use crate::digest::sha256_hex as sha256;
 use crate::permission::{PermissionDeclarationV1, PermissionPathBaseV1};
@@ -9,7 +11,7 @@ use flate2::{Compression, GzBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PRESET_BUNDLE_SCHEMA_VERSION: u32 = 3;
 
@@ -59,17 +61,36 @@ pub async fn pack_preset_path(
     cwd: &Path,
     path: &Path,
 ) -> PresetPackArtifactV3 {
+    pack_preset_path_with_root(source_host, cwd, path).await.0
+}
+
+/// Return the captured category root alongside the artifact for local output checks.
+/// The path is independent of the portable report and archive.
+pub async fn pack_preset_path_with_root(
+    source_host: &impl PresetTreeHost,
+    cwd: &Path,
+    path: &Path,
+) -> (PresetPackArtifactV3, Option<PathBuf>) {
     let Ok(scope) = load_preset_source_scope(source_host, cwd, path).await else {
-        return invalid(None, "invalid_input");
+        return (invalid(None, "invalid_input"), None);
     };
-    if scope.categories.len() != 1
-        || (scope.canonical != scope.categories[0].root
-            && scope.canonical != scope.categories[0].root.join("shine.toml"))
-    {
-        return invalid(None, "single_category_required");
-    }
-    let validation = validate_preset_source_scope(&scope).await;
-    let category = &scope.categories[0];
+    let category = match scope.categories.as_slice() {
+        [category]
+            if scope.canonical == category.root
+                || scope.canonical == category.root.join("shine.toml") =>
+        {
+            category
+        }
+        _ => return (invalid(None, "single_category_required"), None),
+    };
+    (
+        pack_category(&scope, category).await,
+        Some(category.root.clone()),
+    )
+}
+
+async fn pack_category(scope: &PresetSourceScope, category: &CategoryPath) -> PresetPackArtifactV3 {
+    let validation = validate_preset_source_scope(scope).await;
     let target = format!("{}/{}", category.kind, category.name);
     if !validation.valid {
         return invalid(Some(target), "preset_validation_failed");
