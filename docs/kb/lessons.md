@@ -8,9 +8,9 @@ Use the latest receipt per logical source to plan and execute stale removals, th
 receipts without touching their historical destinations. Only an unchanged copy without a backup
 frees its destination on removal. Restoring a backup or removing managed JSON keys leaves a file.
 
-Skip transforms and generator assessment for preserved files before constructing actions. A global
-upgrade cannot require template variables from uninstalled categories. Explicit generator refresh
-must select the latest source receipt before checking its destination.
+Filter files by approved steps before resolving destinations, rendering templates or assessing
+generators. Unused legacy path annotations and template variables cannot block a global upgrade.
+Explicit generator refresh must select the latest source receipt before checking its destination.
 
 A persistent backup belongs to its receipt even when its bytes are missing. Check backup claims
 when admitting a destination or rollback path, including backups planned for the same installation.

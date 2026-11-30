@@ -808,6 +808,10 @@ async fn global_upgrade_renders_only_reviewed_static_files() {
                 b"dest='~/other'\n[[files]]\nsource='template'\ntransforms=['template']\n".to_vec(),
             )
             .file("app/other/template", b"@@UNCONFIGURED@@".to_vec())
+            .file(
+                "app/legacy/config",
+                b"# shine-dest: relative/path\n".to_vec(),
+            )
             .build(),
     );
     let dest = runtime.context().home_dir.join("demo/config");
