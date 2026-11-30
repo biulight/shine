@@ -76,7 +76,7 @@ where
             .iter()
             .filter(|entry| {
                 entry.requires_admin
-                    && assessments.get(&entry.source).is_some_and(|assessment| {
+                    && assessments.get(&entry.logical_source()).is_some_and(|assessment| {
                         assessment.file.generator.is_some()
                             && !assessment.file.requires_admin
                             && approved.plan.steps.iter().any(|step| {
@@ -185,7 +185,7 @@ where
                 .filter(|entry| {
                     request.category.as_ref().is_none_or(|category| {
                         entry.source.starts_with(&format!("app/{category}/"))
-                    }) && selected_sources.insert(entry.source.clone())
+                    }) && selected_sources.insert(entry.logical_source())
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -237,11 +237,7 @@ where
             .into_iter()
             .map(|assessment| {
                 (
-                    format!(
-                        "app/{}/{}",
-                        assessment.category.name,
-                        assessment.file.source_rel.display()
-                    ),
+                    assessment.file.logical_source(&assessment.category.name),
                     assessment,
                 )
             })
@@ -282,7 +278,7 @@ where
             return Ok(());
         };
 
-        let Some(assessment) = assessments.remove(&entry.source) else {
+        let Some(assessment) = assessments.remove(&entry.logical_source()) else {
             return self
                 .prune_stale_app_file(entry, request, state, interaction)
                 .await;
@@ -385,7 +381,7 @@ where
             return Ok(());
         }
         let target = format!("app/{category_name}");
-        let resource = file_rel.to_string();
+        let resource = assessment.file.source_rel.display().to_string();
         let action_index = approved.action_irs.iter().position(|ir| {
                 matches!(ir.actions.as_slice(), [action] if action.target == target && action.resource == resource)
             });

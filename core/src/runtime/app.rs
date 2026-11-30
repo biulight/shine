@@ -31,6 +31,7 @@ use crate::env::EnvVarSpec;
 use crate::install::file_ops::{
     InstallOutcome, UninstallOutcome, install_bytes_with_host, uninstall_entry_with_host,
 };
+use crate::install::manifest::app_source_parts;
 use crate::install::{AppEntry, AppInstallStrategy, AppManifest, hash_content};
 use crate::lifecycle::{
     LifecycleEffect, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
@@ -125,6 +126,15 @@ pub struct AppFile {
 impl AppFile {
     pub(super) fn logical_source(&self, category: &str) -> String {
         logical_app_source_key(category, &self.source_rel)
+    }
+}
+
+impl AppEntry {
+    pub(super) fn logical_source(&self) -> String {
+        app_source_parts(&self.source).map_or_else(
+            || self.source.clone(),
+            |(category, resource)| logical_app_source_key(category, Path::new(resource)),
+        )
     }
 }
 
@@ -539,9 +549,10 @@ pub(in crate::runtime) fn validate_app_destinations<H>(
 ) -> Result<()> {
     let mut destinations = BTreeMap::<PathBuf, String>::new();
     for category in categories {
+        let mut sources = BTreeSet::new();
         for file in &category.files {
             let destination = runtime.app_destination(category, file)?;
-            let source = format!("app/{}/{}", category.name, file.source_rel.display());
+            let source = file.logical_source(&category.name);
             if let Some(previous) = destinations.insert(destination.clone(), source.clone()) {
                 bail!(MetadataDiagnosticError::new(
                     MetadataDiagnosticKind::DuplicateTarget,
@@ -549,6 +560,12 @@ pub(in crate::runtime) fn validate_app_destinations<H>(
                         "app destinations conflict: {previous} and {source} both resolve to {}",
                         destination.display()
                     ),
+                ));
+            }
+            if !sources.insert(&file.source_rel) {
+                bail!(MetadataDiagnosticError::new(
+                    MetadataDiagnosticKind::DuplicateTarget,
+                    format!("app source {source} has multiple effective destinations"),
                 ));
             }
         }
@@ -576,11 +593,7 @@ pub(in crate::runtime) fn validate_app_destinations<H>(
 
 fn app_entry(assessment: &AssessedAppFile, content_hash: u64, backup: Option<PathBuf>) -> AppEntry {
     AppEntry {
-        source: format!(
-            "app/{}/{}",
-            assessment.category.name,
-            assessment.file.source_rel.display()
-        ),
+        source: assessment.file.logical_source(&assessment.category.name),
         destination: assessment.destination.clone(),
         backup,
         content_hash,
@@ -593,11 +606,6 @@ fn app_entry(assessment: &AssessedAppFile, content_hash: u64, backup: Option<Pat
             || assessment.file.generator.is_some(),
         requires_admin: assessment.file.requires_admin,
     }
-}
-
-fn app_source_parts(source: &str) -> Option<(&str, &str)> {
-    let mut parts = source.splitn(3, '/');
-    (parts.next()? == "app").then_some((parts.next()?, parts.next()?))
 }
 
 fn app_upgrade_file_report(

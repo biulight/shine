@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-01 — Compare App receipt paths by component
+
+A receipt can retain redundant separators from older metadata. Compare the category and resource
+path components when looking up ownership, detecting stale entries, and checking action receipts.
+Bind execution to the exact resource spelling in the approved action. Two effective destinations
+for one source cannot be represented by the manifest.
+
 ## 2026-11-30 — Preserve source selection during validation
 
 A missing manual overlay can expose a base metadata edit that the user never selected. Fail

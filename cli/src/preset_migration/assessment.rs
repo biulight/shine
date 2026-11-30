@@ -77,7 +77,8 @@ pub(super) async fn validate_candidate(
                 code: format!("candidate_{}", item.code),
                 target: target.clone(),
                 source_layer: source_layer.clone(),
-                message: item.message.clone(),
+                // Validator messages can include TOML excerpts and physical paths.
+                message: "candidate validation failed; run shine preset validate on the category for details".into(),
             });
         }
         invalid_targets.insert(target);

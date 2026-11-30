@@ -39,6 +39,7 @@ use crate::action::{
 use crate::digest::sha256_hex;
 #[cfg(test)]
 use crate::install::manifest::APP_MANIFEST_SCHEMA_VERSION;
+use crate::install::manifest::app_source_parts;
 use crate::install::transforms::MissingTemplateVariables;
 use crate::install::{AppEntry, AppManifest};
 use crate::lifecycle::LifecycleOperation;

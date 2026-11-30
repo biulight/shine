@@ -31,7 +31,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .app_categories(Some(category))?
                 .into_iter()
                 .flat_map(|category| category.files)
-                .find(|file| file.logical_source(category) == entry.source);
+                .find(|file| entry.matches_source(&file.logical_source(category)));
             if !active_file.as_ref().is_some_and(|file| {
                 file.generator.is_none() && file.install_strategy == entry.install_strategy
             }) || !plan.steps.iter().any(|step| {
@@ -84,7 +84,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
             })
         }) {
-            if active_sources.contains(&entry.source) {
+            if active_sources.contains(&entry.logical_source()) {
                 continue;
             }
             let Some((category, resource)) = app_source_parts(&entry.source) else {

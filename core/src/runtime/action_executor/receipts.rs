@@ -437,7 +437,7 @@ pub(super) fn conflicting_app_receipt(
         }
         let source = action_source_identity(action);
         return manifest.entries.iter().any(|entry| {
-            entry.source != source
+            !entry.matches_source(&source)
                 && std::iter::once(entry.destination.as_path())
                     .chain(entry.backup.iter().map(PathBuf::as_path))
                     .any(|claimed| {
@@ -464,7 +464,7 @@ pub(super) fn conflicting_app_receipt(
         }
         let source = action_source_identity(action);
         return manifest.entries.iter().any(|entry| {
-            entry.source != source
+            !entry.matches_source(&source)
                 && std::iter::once(entry.destination.as_path())
                     .chain(entry.backup.iter().map(PathBuf::as_path))
                     .any(|claimed| {

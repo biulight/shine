@@ -729,9 +729,9 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(
                 "app/demo/shine.toml",
-                b"dest = '~/.shine/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'config.toml'\n".to_vec(),
+                b"dest = '~/.shine/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'sub//config.toml'\ntarget = 'config.toml'\n".to_vec(),
             )
-            .file("app/demo/config.toml", b"next-managed".to_vec())
+            .file("app/demo/sub/config.toml", b"next-managed".to_vec())
             .build();
     let runtime = runtime(snapshot);
     let previous_destination = runtime.context().home_dir.join(".config/demo/config.toml");
@@ -739,8 +739,8 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     for path in [&previous_destination, &destination] {
         runtime.host().put_file(path, b"previous-managed".to_vec());
     }
-    let entry = |destination: PathBuf| AppEntry {
-        source: "app/demo/config.toml".to_string(),
+    let entry = |source: &str, destination: PathBuf| AppEntry {
+        source: source.to_string(),
         destination,
         backup: None,
         content_hash: crate::install::hash_content(b"previous-managed"),
@@ -751,19 +751,26 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     let manifest = AppManifest {
         schema_version: APP_MANIFEST_SCHEMA_VERSION,
         entries: vec![
-            entry(previous_destination.clone()),
-            entry(destination.clone()),
+            entry("app/demo/sub/config.toml", previous_destination.clone()),
+            entry("app/demo/sub/./config.toml", destination.clone()),
         ],
     };
     runtime.host().put_file(
         runtime.context().shine_dir.join("app-manifest.toml"),
         toml::to_string(&manifest).unwrap().into_bytes(),
     );
-    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    let request = AppPlanRequest {
+        prune_stale: true,
+        ..app_request(LifecycleOperation::Upgrade, Some("demo"))
+    };
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
 
+    assert!(matches!(
+        single_approved_action(&runtime, &request, &plan, &approval).await,
+        ActionKindV1::UpdateManagedFile { .. }
+    ));
     let report = upgrade(&runtime, request, &approval).await.unwrap();
 
     assert_eq!(report.updated_categories, vec!["demo"]);
@@ -776,15 +783,13 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
         b"previous-managed"
     );
     let manifest = app_manifest(&runtime).await;
-    let matching = manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.source == "app/demo/config.toml")
-        .collect::<Vec<_>>();
-    assert_eq!(matching.len(), 1);
-    assert_eq!(matching[0].destination, destination);
+    assert_eq!(manifest.entries.len(), 1);
+    let current = &manifest.entries[0];
+    assert_eq!(current.source, "app/demo/sub/config.toml");
+    assert_eq!(current.destination, destination);
+    assert_no_app_journal(&runtime).await;
     assert_eq!(
-        matching[0].content_hash,
+        current.content_hash,
         crate::install::hash_content(b"next-managed")
     );
 }

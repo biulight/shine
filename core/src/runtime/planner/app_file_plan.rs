@@ -102,8 +102,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let source = file.logical_source(&category.name);
         let destination = self.app_destination(category, file)?;
         let direct = manifest.find_by_dest(&destination);
-        let by_source = manifest.find_by_source(&source);
-        let entry = by_source.or_else(|| direct.filter(|entry| entry.source == source));
+        let entry = manifest.find_by_source(&source);
 
         capture_path_state(
             self.host(),
@@ -153,28 +152,25 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 });
             }
         }
-        let stale_destination_released =
-            if request.operation == LifecycleOperation::Upgrade && request.prune_stale {
-                if let Some(entry) = direct.filter(|entry| {
-                    entry.source != source && !active_sources.contains(&entry.source)
-                }) {
-                    read_optional(self.host(), &entry.destination)
-                        .await?
-                        .as_deref()
-                        .and_then(|bytes| {
-                            installed_strategy_hash(&entry.install_strategy, bytes)
-                                .ok()
-                                .flatten()
-                        })
-                        .is_some_and(|hash| hash == entry.content_hash)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-        let destination_owned_by_other =
-            direct.is_some_and(|entry| entry.source != source) && !stale_destination_released;
+        let other_owner = direct.filter(|entry| !entry.matches_source(&source));
+        let stale_destination_released = if request.operation == LifecycleOperation::Upgrade
+            && request.prune_stale
+            && let Some(entry) =
+                other_owner.filter(|entry| !active_sources.contains(&entry.logical_source()))
+        {
+            read_optional(self.host(), &entry.destination)
+                .await?
+                .as_deref()
+                .and_then(|bytes| {
+                    installed_strategy_hash(&entry.install_strategy, bytes)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|hash| hash == entry.content_hash)
+        } else {
+            false
+        };
+        let destination_owned_by_other = other_owner.is_some() && !stale_destination_released;
         let destination_unowned =
             entry.is_none() && destination_exists && !stale_destination_released;
         let occupied_relocation =

@@ -148,16 +148,9 @@ pub(crate) async fn compatibility_from_snapshot(
     target: Option<&str>,
 ) -> Result<PresetMigrationPlan> {
     let selected = if let Some(target) = target {
-        let canonical = if let Some(item) = target.strip_prefix("sys/") {
-            let mut categories = sys_categories_for_item(snapshot, item);
-            if categories.is_empty() {
-                let os_id = crate::sys::detect_os_id().await?;
-                let active = format!("sys/{os_id}");
-                if snapshot.get(&format!("{active}/shine.toml")).is_some() {
-                    categories.insert(active);
-                }
-            }
-            categories
+        let canonical = if target.starts_with("sys/") {
+            let os_id = crate::sys::detect_os_id().await?;
+            BTreeSet::from([format!("sys/{os_id}")])
         } else if let Some(category) = qualified_app_shell_category(target) {
             BTreeSet::from([category])
         } else {
@@ -725,6 +718,65 @@ mod tests {
                     .iter()
                     .any(|d| d.code == "candidate_bun_dependency_policy"),
                 same_layer
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_candidate_report_omits_private_metadata() {
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
+            .base_root("/presets")
+            .file(
+                "app/demo/shine.toml",
+                [
+                    LEGACY_APP_METADATA,
+                    b"requires_admin = 'private-fixture-value'\n",
+                ]
+                .concat(),
+            )
+            .file("app/demo/config.toml", Vec::new())
+            .build();
+        let mut plan = plan_preset_migration(&snapshot, "test", None, None);
+        validate_candidate(&snapshot, &mut plan).await.unwrap();
+        assert!(plan.edits.is_empty());
+        assert!(
+            plan.report
+                .diagnostics
+                .iter()
+                .any(|d| d.target == "app/demo" && d.code == "candidate_invalid_metadata")
+        );
+        assert!(
+            !serde_json::to_string(&plan.report)
+                .unwrap()
+                .contains("private-fixture-value")
+        );
+    }
+
+    #[tokio::test]
+    async fn qualified_sys_compatibility_uses_only_the_active_os() {
+        let active = crate::sys::detect_os_id().await.unwrap();
+        let legacy = b"version=1\n[[items]]\nid='demo'\n";
+        let current = b"version=2\n[[items]]\nid='demo'\n";
+        for (metadata, blocked) in [(current.as_slice(), false), (legacy.as_slice(), true)] {
+            let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
+                .base_root("/presets")
+                .file(format!("sys/{active}/shine.toml"), metadata.to_vec())
+                .file("sys/inactive-os/shine.toml", legacy.to_vec())
+                .build();
+            let targeted = compatibility_from_snapshot(&snapshot, &[], Some("sys/demo"))
+                .await
+                .unwrap();
+            assert_eq!(compatibility_required(&targeted), blocked);
+            let global = compatibility_from_snapshot(&snapshot, &[], None)
+                .await
+                .unwrap();
+            assert!(
+                global
+                    .report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.target.starts_with("sys/inactive-os")
+                        && d.code == "sys_v1_manual_migration_required")
             );
         }
     }

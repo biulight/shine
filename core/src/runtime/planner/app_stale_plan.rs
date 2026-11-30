@@ -19,7 +19,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
                 })
             }) {
-                if !active_sources.contains(&entry.source) {
+                if !active_sources.contains(&entry.logical_source()) {
                     let (category, resource) =
                         app_source_parts(&entry.source).unwrap_or(("unknown", "unknown"));
                     if !request.prune_stale {

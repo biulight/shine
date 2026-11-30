@@ -994,6 +994,22 @@ generator={script='gen.ts',runtime='bun',env=[{source='URL',target='INPUT',sensi
     }
 
     #[test]
+    fn one_logical_app_source_cannot_own_two_destinations() {
+        let runtime = destination_runtime(
+            PresetSnapshot::builder(PresetSourceKind::External)
+                .file("app/demo/shine.toml", b"dest='~/demo'\n[[files]]\nsource='sub/data'\ntarget='one'\n[[files]]\nsource='sub//data'\ntarget='two'\n".to_vec())
+                .file("app/demo/sub/data", Vec::new())
+                .build(),
+        );
+        let error = runtime.validate_app_category_snapshot("demo").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("app/demo/sub/data has multiple effective destinations")
+        );
+    }
+
+    #[test]
     fn duplicate_effective_destinations_are_rejected() {
         let runtime = destination_runtime(
             PresetSnapshot::builder(PresetSourceKind::External)

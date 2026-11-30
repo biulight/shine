@@ -61,6 +61,21 @@ pub struct AppEntry {
     pub requires_admin: bool,
 }
 
+pub(crate) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
+    source.strip_prefix("app/")?.split_once('/')
+}
+
+impl AppEntry {
+    pub(crate) fn matches_source(&self, source: &str) -> bool {
+        self.source == source
+            || matches!(
+                (app_source_parts(&self.source), app_source_parts(source)),
+                (Some((category, resource)), Some((other_category, other_resource)))
+                    if category == other_category && Path::new(resource) == Path::new(other_resource)
+            )
+    }
+}
+
 pub fn hash_content(bytes: &[u8]) -> u64 {
     // FNV-1a: stable across Rust versions, unlike DefaultHasher
     const FNV_OFFSET: u64 = 14695981039346656037;
@@ -109,7 +124,7 @@ impl AppManifest {
 
     pub fn upsert(&mut self, entry: AppEntry) {
         self.entries.retain(|existing| {
-            existing.destination != entry.destination && existing.source != entry.source
+            existing.destination != entry.destination && !existing.matches_source(&entry.source)
         });
         self.entries.push(entry);
     }
@@ -134,7 +149,7 @@ impl AppManifest {
         self.entries
             .iter()
             .rev()
-            .find(|entry| entry.source == source)
+            .find(|entry| entry.matches_source(source))
     }
 }
 

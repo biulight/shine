@@ -59,9 +59,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let destination = self.app_destination(category, &file)?;
             let Some(entry) = manifest
                 .find_by_dest(&destination)
-                .filter(|entry| {
-                    entry.source == format!("app/{}/{}", category.name, file.source_rel.display())
-                })
+                .filter(|entry| entry.matches_source(&file.logical_source(&category.name)))
                 .cloned()
             else {
                 if explicit_file {

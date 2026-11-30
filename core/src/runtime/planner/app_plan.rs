@@ -320,7 +320,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 self.app_categories(Some(category))?
                     .into_iter()
                     .flat_map(|category| category.files)
-                    .find(|file| file.logical_source(category) == entry.source)
+                    .find(|file| entry.matches_source(&file.logical_source(category)))
             } else {
                 None
             };

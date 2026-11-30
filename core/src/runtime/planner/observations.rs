@@ -344,11 +344,6 @@ pub(super) fn shell_entry_selected(
     })
 }
 
-pub(super) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
-    let mut parts = source.splitn(3, '/');
-    (parts.next()? == "app").then_some((parts.next()?, parts.next()?))
-}
-
 pub(super) fn operation_name(operation: PlanOperationV1) -> &'static str {
     operation.as_str()
 }

@@ -84,11 +84,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .collect::<BTreeSet<_>>();
         let mut files = Vec::new();
         for assessment in assessments {
-            let source = format!(
-                "app/{}/{}",
-                assessment.category.name,
-                assessment.file.source_rel.display()
-            );
+            let source = assessment.file.logical_source(&assessment.category.name);
             let direct_entry = manifest.find_by_dest(&assessment.destination).cloned();
             let source_entry = manifest.find_by_source(&source).cloned();
             let entry = direct_entry.clone().or_else(|| source_entry.clone());
