@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     outputs:
       needs_publish: ${{ steps.compare.outputs.needs_publish }}

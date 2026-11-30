@@ -60,7 +60,7 @@ jobs:
         run: mise exec -- python3 scripts/test-publish-crates.py
       - name: Check the package for errors
         run: cargo check --all
-      - name: Check tests from the standalone Core source package
+      - name: Run tests from the standalone Core source package
         shell: bash
         run: |
           cargo package --locked --no-verify -p shine-core
@@ -68,7 +68,7 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           archive="target/package/shine-core-$version.crate"
           tar -xzf "$archive" --strip-components=1 -C "$core_package"
-          cargo check --locked --tests --manifest-path "$core_package/Cargo.toml" --target-dir target
+          cargo test --locked --lib --tests --manifest-path "$core_package/Cargo.toml" --target-dir target
       - name: Run workspace doctests
         run: cargo test --workspace --all-features --doc
       - name: Verify Preset authoring example

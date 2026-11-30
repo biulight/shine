@@ -88,6 +88,10 @@ files for overrides. Export skips links inside the overlay and keeps any matchin
 copy files that exist only in the external base directory. `preset copy` always extracts the original
 built-in category.
 
+On a case-insensitive destination, an overlay file named `ENV.toml` overrides the built-in
+`env.toml`, including with `--force`. If two overlay files map to the same destination,
+rename one or choose a destination that distinguishes their names.
+
 Both `preset copy` and `preset export` reject linked or special output files and linked
 subdirectories, including with `--force`. Choose an ordinary directory tree for the output.
 Without `--force`, existing regular files are preserved.

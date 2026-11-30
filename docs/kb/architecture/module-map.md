@@ -251,7 +251,7 @@ execution primitives and transforms live in `core/src/install/`.
 | `cli/src/config/env_layer.rs` | Env value parsing, removed-file diagnosis and override persistence |
 | `cli/src/config/env_resolution.rs` | Raw six-layer env resolution, input snapshots and independent value/description provenance |
 | `cli/src/config/env_write.rs` | Explicit write targets, preflight, snapshot checks and shared per-target config locks |
-| `cli/src/presets.rs`, `cli/src/presets/overlay.rs` | Embedded asset selection, prefix copy and output publication. The overlay module opens the selected root and handles directory-relative enumeration and reads for export and catalog lookup. |
+| `cli/src/presets.rs`, `cli/src/presets/` | Embedded asset selection, prefix copy and output publication. `overlay.rs` owns directory-relative source reads. `destinations.rs` resolves export name collisions on the target filesystem. |
 | `cli/src/preset_commands.rs` | Preset copy/export/link/unlink/overlay commands |
 | `tests/builtin_presets.rs`, `tests/builtin_presets/` | Built-in preset contracts: inventory, App destinations, Shell scripts, Sys Plans and public capability-document parity through production interfaces |
 | `tests/source_package.rs` | Cargo source-package include-policy regression with required files and dependency-tree sentinels |

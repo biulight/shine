@@ -1253,6 +1253,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   loading must not register an overlay in process-global state. Pristine copy/bootstrap APIs
   remain embedded-only. Export finishes enumeration before writing to the destination. It retains the
   open overlay root for reads, uses each asset's enumerated source, and skips links below the root.
+  When two spellings share a destination entry, the overlay wins over the embedded file on both
+  first and forced export. Reject competing overlay files and file/directory name conflicts
+  before publishing any preset bytes.
   Lifecycle execution uses Core's immutable snapshot;
   sharing bytes and the whole-tree digest is scoped to that capture. Fresh captures re-read the source
   ([ADR 0176](../decisions/0176-preset-snapshot-storage.md)).

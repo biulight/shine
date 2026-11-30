@@ -8,6 +8,8 @@ use atomic replacement, including the first global save on filesystems without h
 During export, keep the selected overlay directory open through enumeration and reads. An
 enumeration error must stop export before destination creation, since a missing name in an incomplete
 inventory could make a forced export overwrite a user's file with embedded bytes.
+Different logical names can also refer to one output entry. Resolve their source precedence
+on the destination filesystem before publishing either file.
 Track Git mirror ownership independently of the active manual overlay.
 
 ## 2026-11-25 — Keep one update source and refresh execution trust

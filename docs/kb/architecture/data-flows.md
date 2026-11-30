@@ -1506,7 +1506,9 @@ asset state. Manual roots take precedence. A managed checkout can be absent befo
 Env catalog reads allow embedded fallback for an absent or unreadable overlay file. Export opens
 the selected directory once, follows an explicit root alias and excludes links below it. It finishes
 the overlay inventory before creating the destination. Reads use the retained root and the inventoried
-source for each name. An enumeration error or a failed read of a selected overlay file is reported.
+source for each name. Before publishing files, export resolves ambiguous names in their destination
+directories so initial and forced exports choose the same overlay source. An enumeration error or
+a failed read of a selected overlay file is reported.
 The env catalog's full-external mode still uses `Config::preset_path` and never borrows a missing
 catalog from the binary. Export still selects embedded assets plus overlay, even with a full
 external source; it does not export that external tree. `preset copy` and Core bootstrap use the

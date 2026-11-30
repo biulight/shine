@@ -8,14 +8,14 @@ All workflows live in `.github/workflows/`.
 | `msrv.yml` | reusable by releases; push/PR to `release` or `main`, manual | `cargo check --locked --workspace` with Rust 1.90; release asset building and crate publishing wait for it |
 | `ci.yml` | push to `release`; PRs to `release`/`main` | calls `test.yml` |
 | `release.yml` | push of a `v*` tag | test + MSRV → six checked and uploaded platform tarballs → crates.io publication → GitHub Release → six-target cargo-binstall verification → stable `release` → `main` sync PR. RC notes are tag-to-tag increments, while stable notes cover the previous stable release through the new stable tag. |
-| `preview.yml` | daily cron (00:00 UTC) + manual dispatch | skip a scheduled run only when the tag and published prerelease identify the requested commit and all expected assets are uploaded; otherwise test, build, verify local assets and publish the completed draft |
+| `preview.yml` | daily cron (00:00 UTC) + manual dispatch on `release` | test and build when the scheduled preview is incomplete or publication was requested manually. Before moving the tag, compare the run's commit with the remote `release` head. A superseded run leaves the published preview in place. |
 | `package-assets.yml` | `workflow_call` | builds the release tarballs consumed by `release.yml`/`preview.yml` |
 | `docs.yml` | documentation changes pushed to `release`, matching PRs, or manual dispatch | type-checks, checks documentation version retention and resource consistency (including regression tests), checks locale parity, and builds the documentation; non-PR runs deploy to GitHub Pages and, when enabled, the configured documentation server |
 | `setup-labels.yml` | (repo maintenance) | syncs GitHub issue labels |
 
 Notes:
 
-- The Ubuntu quality job checks the test targets from an unpacked Core crate and exercises Cargo uploads and retries against a local registry. For a
+- The Ubuntu quality job runs the library and integration tests from an unpacked Core crate and exercises Cargo uploads and retries against a local registry. For a
   failed tagged publication, follow the [crate recovery steps](release-runbook.md#recovering-a-partial-crate-publication).
 - `test.yml` runs offline release-installer tests on Linux, macOS, and Windows. These execute
   the real scripts with local archives and mocked downloads, including preview selection and

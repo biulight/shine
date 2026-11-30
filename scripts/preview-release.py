@@ -79,6 +79,12 @@ def main(action):
         raise ValueError(f"Unknown preview action: {action}")
     files = local_assets(Path("dist"), expected)
     releases = previews()
+    head = subprocess.check_output(
+        ["git", "ls-remote", "--exit-code", "origin", "refs/heads/release"], text=True
+    ).split()
+    if head != [sha, "refs/heads/release"]:
+        print(f"Skipping superseded preview build {sha}.")
+        return
     subprocess.run(
         [
             "git",

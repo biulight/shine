@@ -54,6 +54,11 @@ class PreviewTests(unittest.TestCase):
             )
             with (
                 patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_OUTPUT=str(output)),
+                patch.object(
+                    subprocess,
+                    "check_output",
+                    return_value=f"{sha}\trefs/heads/release\n",
+                ),
                 patch.dict(
                     main.__globals__,
                     previews=lambda: [draft],
@@ -76,6 +81,27 @@ class PreviewTests(unittest.TestCase):
                 ):
                     main("check")
             self.assertEqual(output.read_text(), "needs_publish=true\n")
+
+    def test_old_run_cannot_replace_a_newer_preview(self):
+        main = preview["main"]
+        with (
+            patch.dict(os.environ, GITHUB_SHA="old"),
+            patch.dict(
+                main.__globals__,
+                previews=lambda: [dict(id=123)],
+                local_assets=lambda *_: [],
+            ),
+            patch.object(
+                subprocess, "check_output", return_value="new\trefs/heads/release\n"
+            ) as lookup,
+            patch.object(subprocess, "run") as mutate,
+        ):
+            main("publish")
+            lookup.assert_called_once_with(
+                ["git", "ls-remote", "--exit-code", "origin", "refs/heads/release"],
+                text=True,
+            )
+            mutate.assert_not_called()
 
     def test_all_platforms_and_both_installers_are_required_before_replacing_preview(
         self,

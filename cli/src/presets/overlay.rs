@@ -31,28 +31,11 @@ impl<'a> Overlay<'a> {
         escape_controls(&self.display.join(relative).display().to_string())
     }
 
-    fn directory(&self, relative: &Path) -> Result<Dir> {
-        let mut dir = self.root.try_clone()?;
-        for part in relative.components() {
-            let Component::Normal(name) = part else {
-                anyhow::bail!("invalid overlay path");
-            };
-            ensure!(name != "node_modules", "invalid overlay path");
-            dir = dir.open_dir_nofollow(name)?;
-            #[cfg(windows)]
-            ensure!(
-                !is_link(&dir.dir_metadata()?),
-                "overlay directory is a reparse point"
-            );
-        }
-        Ok(dir)
-    }
-
     pub(super) fn collect_paths(&self, prefix: &str, paths: &mut BTreeSet<String>) -> Result<()> {
         let prefix = Path::new(prefix);
         let mut pending = vec![PathBuf::new()];
         while let Some(relative) = pending.pop() {
-            let dir = self.directory(&relative).with_context(|| {
+            let dir = open_asset_directory(&self.root, &relative).with_context(|| {
                 format!("opening overlay directory {}", self.display_path(&relative))
             })?;
             let context = || {
@@ -96,9 +79,11 @@ impl<'a> Overlay<'a> {
 
     pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>> {
         let read = || -> Result<Vec<u8>> {
-            let parent = self.directory(path.parent().context("overlay path has no parent")?)?;
+            let parent = open_asset_directory(
+                &self.root,
+                path.parent().context("overlay path has no parent")?,
+            )?;
             let name = path.file_name().context("overlay path has no filename")?;
-            ensure!(name != "node_modules", "invalid overlay path");
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
             #[cfg(unix)]
@@ -115,6 +100,23 @@ impl<'a> Overlay<'a> {
         };
         read().with_context(|| format!("reading overlay file {}", self.display_path(path)))
     }
+}
+
+pub(super) fn open_asset_directory(root: &Dir, relative: &Path) -> Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            anyhow::bail!("invalid preset directory");
+        };
+        ensure!(name != "node_modules", "invalid preset directory");
+        dir = dir.open_dir_nofollow(name)?;
+        #[cfg(windows)]
+        ensure!(
+            !is_link(&dir.dir_metadata()?),
+            "preset directory is a reparse point"
+        );
+    }
+    Ok(dir)
 }
 
 fn is_link(metadata: &Metadata) -> bool {

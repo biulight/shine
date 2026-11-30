@@ -1,3 +1,4 @@
+mod destinations;
 mod overlay;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
@@ -117,10 +118,13 @@ impl PresetExport<'_> {
         target_dir: &Path,
         overwrite: bool,
     ) -> Result<ExtractReport> {
-        let paths: BTreeSet<_> = embedded_asset_paths("")
-            .into_iter()
-            .chain(self.overrides.iter().cloned())
-            .collect();
+        let paths = destinations::select(
+            target_dir,
+            embedded_asset_paths(""),
+            &self.overrides,
+            overwrite,
+        )
+        .await?;
         extract_matching(
             paths,
             |_| true,
@@ -1011,6 +1015,126 @@ mod tests {
         }
 
         fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_resolves_case_aliases_on_the_destination_and_keeps_regular_node_modules() {
+        let root = make_temp_dir().await;
+        let overlay = root.join("overlay");
+        fs::create_dir_all(overlay.join("p/node_modules"))
+            .await
+            .unwrap();
+        fs::write(overlay.join("p/node_modules/ignored"), b"dependency")
+            .await
+            .unwrap();
+        fs::write(overlay.join("node_modules"), b"ordinary file")
+            .await
+            .unwrap();
+        fs::write(overlay.join("ENV.toml"), b"override")
+            .await
+            .unwrap();
+        let out = root.join("out");
+        fs::create_dir(&out).await.unwrap();
+        fs::write(out.join("probe"), b"").await.unwrap();
+        let aliases = out.join("PROBE").exists();
+        let reader = PresetAssetReader::new(Some(&overlay));
+        for overwrite in [false, true] {
+            let report = reader.extract_all(&out, overwrite).await.unwrap();
+            assert_eq!(fs::read(out.join("ENV.toml")).await.unwrap(), b"override");
+            let lower = fs::read(out.join("env.toml")).await.unwrap();
+            if aliases {
+                assert_eq!(lower, b"override");
+            } else {
+                assert_eq!(lower, read_embedded_asset_bytes("env.toml").unwrap());
+            }
+            let written = if overwrite {
+                report.overwritten
+            } else {
+                report.created
+            };
+            assert!(written.contains(&out.join("ENV.toml")));
+            assert_eq!(written.contains(&out.join("env.toml")), !aliases);
+            assert_eq!(
+                fs::read(out.join("node_modules")).await.unwrap(),
+                b"ordinary file"
+            );
+            assert!(!out.join("p/node_modules/ignored").exists());
+        }
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_rejects_a_file_used_as_a_directory_before_writing_assets() {
+        let root = make_temp_dir().await;
+        for name in ["env.toml", "ENV.TOML"] {
+            let overlay = root.join("overlay");
+            let out = root.join("out");
+            fs::create_dir_all(overlay.join(name)).await.unwrap();
+            fs::write(overlay.join(name).join("setting"), b"overlay")
+                .await
+                .unwrap();
+            fs::create_dir(&out).await.unwrap();
+            fs::write(out.join("probe"), b"existing").await.unwrap();
+            let aliases = name == "env.toml" || out.join("PROBE").exists();
+            let result = PresetAssetReader::new(Some(&overlay))
+                .extract_all(&out, true)
+                .await;
+            if aliases {
+                assert!(result.err().unwrap().to_string().contains("file and"));
+                assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+            } else {
+                result.unwrap();
+                assert!(out.join("env.toml").is_file());
+                assert_eq!(
+                    fs::read(out.join(name).join("setting")).await.unwrap(),
+                    b"overlay"
+                );
+            }
+            assert_eq!(fs::read(out.join("probe")).await.unwrap(), b"existing");
+            fs::remove_dir_all(overlay).await.unwrap();
+            fs::remove_dir_all(out).await.unwrap();
+        }
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn competing_overlay_spellings_leave_existing_output_untouched() {
+        let dir = make_temp_dir().await;
+        let out = dir.join("out");
+        fs::create_dir(&out).await.unwrap();
+        // Model a source that supports both spellings even when the host volume does not.
+        for (first, second) in [("example", "EXAMPLE"), ("café", "cafe\u{301}")] {
+            fs::write(out.join(first), b"existing").await.unwrap();
+            let aliases = out.join(second).exists();
+            let overrides = BTreeSet::from([format!("new/{first}"), format!("new/{second}")]);
+            let plan = destinations::select(&out, vec![], &overrides, true).await;
+            if aliases {
+                assert!(plan.unwrap_err().to_string().contains("same destination"));
+            } else {
+                assert_eq!(plan.unwrap(), overrides);
+            }
+            assert_eq!(fs::read(out.join(first)).await.unwrap(), b"existing");
+            assert!(!out.join("new").exists());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+            #[cfg(unix)]
+            if aliases && unsafe { libc::geteuid() } != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let existing = BTreeSet::from([first.to_string(), second.to_string()]);
+                fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555))
+                    .await
+                    .unwrap();
+                let plan = destinations::select(&out, vec![], &existing, false).await;
+                fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))
+                    .await
+                    .unwrap();
+                assert!(
+                    plan.is_err(),
+                    "read-only skip must still reject competing overlays"
+                );
+            }
+            fs::remove_file(out.join(first)).await.unwrap();
+        }
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]
