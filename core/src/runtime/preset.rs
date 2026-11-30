@@ -75,6 +75,39 @@ impl PresetSnapshot {
         }
     }
 
+    /// Edit the effective file in its original layer. Removing an override reveals the base file.
+    pub(super) fn with_file_edits<'a>(
+        &self,
+        edits: impl IntoIterator<Item = (&'a str, Option<&'a [u8]>)>,
+    ) -> anyhow::Result<Self> {
+        let mut builder = Self::builder(self.source_kind());
+        builder.base = self.0.base.clone();
+        builder.overlay = self.0.overlay.clone();
+        for (path, replacement) in edits {
+            let layer = if self.is_overlay(path) {
+                &mut builder.overlay
+            } else {
+                &mut builder.base
+            };
+            let original = layer
+                .get_mut(path)
+                .ok_or_else(|| anyhow::anyhow!("missing snapshot member {path:?}"))?;
+            match replacement {
+                Some(bytes) => {
+                    *original = Arc::new(PresetFile {
+                        bytes: bytes.to_vec(),
+                        executable: original.executable,
+                        origin: original.origin.clone(),
+                    });
+                }
+                None => {
+                    layer.remove(path);
+                }
+            }
+        }
+        Ok(builder.build())
+    }
+
     pub fn source_kind(&self) -> PresetSourceKind {
         self.0.source_kind
     }
@@ -171,14 +204,10 @@ impl PresetSnapshot {
     }
 
     fn check_member_path(&self, key: &str) -> anyhow::Result<()> {
-        for part in key.split('/') {
-            let bytes = part.as_bytes();
-            anyhow::ensure!(
-                !matches!(part, "" | "." | "..")
-                    && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'),
-                "invalid preset path {key:?}"
-            );
-        }
+        anyhow::ensure!(
+            super::is_relative_preset_path(key),
+            "invalid preset path {key:?}"
+        );
         for (end, _) in key.match_indices('/') {
             anyhow::ensure!(
                 self.file(&key[..end]).is_none(),
@@ -464,6 +493,30 @@ mod tests {
                 .check_tree_paths()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn editing_an_overlay_preserves_its_origin_and_removal_reveals_the_base() {
+        let key = "app/demo/shine.toml";
+        let snapshot = PresetSnapshot::builder(External)
+            .base_root("/base")
+            .file(key, b"base".to_vec())
+            .overlay_root("/overlay")
+            .overlay_file_with_executable(key, b"overlay".to_vec(), true)
+            .build();
+        let candidate = snapshot
+            .with_file_edits([(key, Some(b"replacement".as_slice()))])
+            .unwrap();
+        let file = candidate.file(key).unwrap();
+        assert_eq!(file.bytes, b"replacement");
+        assert_eq!(candidate.origin(key), snapshot.origin(key));
+        assert!(file.executable);
+        let revealed = candidate.with_file_edits([(key, None)]).unwrap();
+        let base = revealed.file(key).unwrap();
+        assert_eq!(base.bytes, b"base");
+        assert_eq!(base.origin.source_kind, External);
+        assert!(!base.executable);
+        assert_eq!(snapshot.get(key).unwrap(), b"overlay");
     }
 
     #[test]

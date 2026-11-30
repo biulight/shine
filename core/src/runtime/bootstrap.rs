@@ -6,13 +6,21 @@
 
 use super::preset::PresetSnapshotBuilder;
 use super::{FileKind, PresetSnapshot, PresetSourceKind, PresetTreeHost};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum PresetSnapshotSource {
     Embedded(Vec<(String, Vec<u8>)>),
     External(PathBuf),
+}
+
+/// Inventory and recovery can inspect installed state after sources have been moved.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MissingPresetRoots {
+    Allow,
+    AllowBaseOnly,
+    Reject,
 }
 
 #[derive(Clone, Debug)]
@@ -37,18 +45,38 @@ pub async fn capture_preset_snapshot(
     host: &impl PresetTreeHost,
     request: PresetSnapshotRequest,
 ) -> Result<PresetSnapshot> {
+    capture_preset_snapshot_with_policy(host, request, MissingPresetRoots::Allow).await
+}
+
+pub async fn capture_preset_snapshot_with_policy(
+    host: &impl PresetTreeHost,
+    request: PresetSnapshotRequest,
+    missing: MissingPresetRoots,
+) -> Result<PresetSnapshot> {
     let mut builder = match request.source {
         PresetSnapshotSource::Embedded(files) => embedded_snapshot_builder(files),
         PresetSnapshotSource::External(root) => {
-            let root = resolve_preset_root(host, &root).await?;
             let mut builder = PresetSnapshot::builder(PresetSourceKind::External);
-            capture_preset_tree(host, &root, PresetSourceKind::External, &mut builder).await?;
+            capture_preset_tree(
+                host,
+                &root,
+                missing != MissingPresetRoots::Reject,
+                PresetSourceKind::External,
+                &mut builder,
+            )
+            .await?;
             builder
         }
     };
     if let Some(root) = request.overlay_root {
-        let root = resolve_preset_root(host, &root).await?;
-        capture_preset_tree(host, &root, PresetSourceKind::Overlay, &mut builder).await?;
+        capture_preset_tree(
+            host,
+            &root,
+            missing == MissingPresetRoots::Allow,
+            PresetSourceKind::Overlay,
+            &mut builder,
+        )
+        .await?;
     }
     let snapshot = builder.build();
     snapshot.check_tree_paths()?;
@@ -57,12 +85,18 @@ pub async fn capture_preset_snapshot(
 
 // Resolve only the selected root. Links inside the tree remain excluded, and
 // origins bind the resolved source so retargeting a link changes development trust.
-async fn resolve_preset_root(host: &impl PresetTreeHost, root: &Path) -> Result<PathBuf> {
+async fn resolve_preset_root(
+    host: &impl PresetTreeHost,
+    root: &Path,
+    optional: bool,
+) -> Result<Option<PathBuf>> {
     match host.metadata(root).await {
         // Preserve existing lexical origins for ordinary directories (for
         // example macOS /var versus /private/var) and their stored receipts.
-        Ok(metadata) if metadata.kind == FileKind::Directory => return Ok(root.to_path_buf()),
-        Err(error) if error.is_not_found() => return Ok(root.to_path_buf()),
+        Ok(metadata) if metadata.kind == FileKind::Directory => {
+            return Ok(Some(root.to_path_buf()));
+        }
+        Err(error) if optional && error.is_not_found() => return Ok(None),
         Err(error) => return Err(error.into_anyhow("inspecting preset root")),
         Ok(_) => {}
     }
@@ -78,22 +112,28 @@ async fn resolve_preset_root(host: &impl PresetTreeHost, root: &Path) -> Result<
         metadata.kind == FileKind::Directory,
         "preset root is not a directory"
     );
-    Ok(resolved)
+    Ok(Some(resolved))
 }
 
 async fn capture_preset_tree(
     host: &impl PresetTreeHost,
     root: &Path,
+    optional: bool,
     layer: PresetSourceKind,
     builder: &mut PresetSnapshotBuilder,
 ) -> Result<()> {
-    let tree = match host.read_preset_tree(root).await {
-        Ok(tree) => tree,
-        Err(error) if error.is_not_found() => return Ok(()),
-        Err(error) => return Err(error.into_anyhow("capturing preset tree")),
+    let Some(root) = resolve_preset_root(host, root, optional)
+        .await
+        .with_context(|| format!("selecting preset root {root:?}"))?
+    else {
+        return Ok(());
     };
+    let tree = host
+        .read_preset_tree(&root)
+        .await
+        .map_err(|e| e.into_anyhow("capturing preset tree"))?;
     for (path, bytes, executable) in tree.files {
-        builder.capture_file(layer, root, &path, bytes, executable)?;
+        builder.capture_file(layer, &root, &path, bytes, executable)?;
     }
     Ok(())
 }
@@ -241,6 +281,6 @@ mod tests {
         let error = capture_external(&host, "/virtual/link", None)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("resolving preset root"));
+        assert!(format!("{error:#}").contains("resolving preset root"));
     }
 }

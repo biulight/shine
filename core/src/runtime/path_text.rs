@@ -12,6 +12,15 @@ pub fn is_git_metadata_entry(path: &Path) -> bool {
     })
 }
 
+/// Check components before a portable preset key is joined to a filesystem root.
+pub fn is_relative_preset_path(path: &str) -> bool {
+    path.split(['/', '\\']).all(|part| {
+        let bytes = part.as_bytes();
+        !matches!(part, "" | "." | "..")
+            && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    })
+}
+
 /// Join native components for preset snapshot keys; keep the historical component spelling.
 pub(super) fn preset_path(path: &Path) -> String {
     path.components()

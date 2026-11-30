@@ -420,7 +420,8 @@ item succeeded. Validation rejection produces no execution events or effects. Se
 
 `shine preset migrate` is routed before mutable config initialization. Default scope uses read-only
 discovery for the active external source and overlay. It skips absent configuration files.
-Unreadable files and invalid source settings stop migration before planning. An explicit repository,
+A missing explicit base or manual overlay stops planning. The implicit state-local preset directory
+and a managed overlay awaiting its first checkout may be absent. An explicit repository,
 category, or manifest path still requires discovery to identify the global managed checkout.
 Migration compares resolved source paths even when a project selects a different overlay. Core
 plans only `shine.toml` changes from one effective snapshot and returns a content-free report plus
@@ -432,7 +433,7 @@ any edit; each file is also checked immediately before its replacement/removal (
 ```text
 read-only source discovery or explicit PATH → immutable effective/base/current-embedded snapshots
     → released-1.x fingerprint and structural compatibility assessment
-    → process-local TOML candidates → authoritative same-scope validation
+    → metadata edits applied to a copy of the layered snapshot → same-category validation
     → versioned hash/action/diagnostic report + CLI-only unified diffs
     → default-No approval → source hash recheck → complete private backup set
     → per-file hash recheck → atomic replace/remove → final status
@@ -541,8 +542,8 @@ Forced replacement does not modify another name pointing at the old inode.
 
 ## Preset pack
 
-Packing validates one immutable category snapshot, then separately walks the physical category with
-an observation-only host so ignored trees and symlinks cannot evade policy. After policy checks,
+Packing captures the selected category once. The same traversal records file bytes, executable
+flags, links and dependency entries for validation and bundle policy. After policy checks,
 Core sorts logical files, excludes the author-only fixture, builds the versioned hash/mode manifest,
 and encodes fixed-metadata tar.gz bytes. The CLI resolves the category and output parent through
 symlinks and parent components, rejects output inside the category, and performs the requested
@@ -553,7 +554,7 @@ writers cannot overwrite the winner. Existing entries report `output_exists`, in
 symlinks; `--force` retains atomic directory-entry replacement.
 
 ```text
-category → immutable validation → physical policy scan
+category capture → snapshot validation → policy checks on captured entries
     → sorted logical files - shine.test.toml → shine.bundle.json
     → fixed tar/gzip metadata → bytes + SHA-256 → explicit CLI output
 ```
@@ -739,7 +740,7 @@ from the captured format/root, including both Windows shims (ADR 0102).
 destination resolution, one-pass assessment, generators, transforms, Copy/JSON merge, relocation,
 ownership, hooks, artifacts, embedded cache, manifest persistence, and Contract v1 mapping. The
 CLI supplies resolved config plus `rust-embed` bytes. Shared runtime bootstrap discovers any
-external/overlay tree through `FileSystemHost`, constructs the immutable snapshot, and submits the
+external/overlay tree through `PresetTreeHost`, constructs the immutable snapshot, and submits the
 request; the CLI renders typed events/reports. There is no frontend-specific directory walker,
 prepared-file path, or CLI fallback executor.
 

@@ -85,7 +85,7 @@ pub(crate) struct ReadOnlyRuntimePaths {
     pub(crate) shine_dir: PathBuf,
     pub(crate) presets_dir: PathBuf,
     pub(crate) presets_overlay_dir: Option<PathBuf>,
-    pub(crate) is_external_presets: bool,
+    pub(crate) preset_root: PresetRoot,
     pub(crate) managed_overlay_dir: Option<PathBuf>,
 }
 
@@ -164,7 +164,7 @@ fn resolve_read_only_paths(
         global_presets.as_deref(),
         false,
     );
-    let global_is_external = global_source != PresetRoot::Embedded;
+    let global_is_external = global_source.is_external();
     let managed_overlay_dir = global
         .as_ref()
         .filter(|config| config.presets_overlay_git.is_some())
@@ -173,14 +173,22 @@ fn resolve_read_only_paths(
         .as_ref()
         .and_then(|config| config.presets_overlay_dir.as_deref())
         .map(|path| resolve_config_presets_path(path, global_dir))
-        .or_else(|| managed_overlay_dir.clone().filter(|path| path.exists()));
+        .or_else(|| {
+            managed_overlay_dir
+                .as_ref()
+                .filter(|path| {
+                    !std::fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+                .cloned()
+        });
 
     let Some((project_root, project_config)) = project else {
         return ReadOnlyRuntimePaths {
             shine_dir: global_shine_dir,
             presets_dir: global_presets_dir,
             presets_overlay_dir: global_overlay,
-            is_external_presets: global_is_external,
+            preset_root: global_source,
             managed_overlay_dir,
         };
     };
@@ -215,7 +223,7 @@ fn resolve_read_only_paths(
         shine_dir,
         presets_dir,
         presets_overlay_dir,
-        is_external_presets: source != PresetRoot::Embedded,
+        preset_root: source,
         managed_overlay_dir,
     }
 }
@@ -225,11 +233,17 @@ fn read_minimal_config_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
     toml::from_str(&content).ok()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PresetRoot {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresetRoot {
     Embedded,
     StateDefault,
     Explicit,
+}
+
+impl PresetRoot {
+    pub(crate) fn is_external(self) -> bool {
+        self != Self::Embedded
+    }
 }
 
 /// Resolve the runtime (shine_dir, presets_dir) pair.

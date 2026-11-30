@@ -353,7 +353,7 @@ bugs. Check this list before changing the modules named in each entry.
   `NO_COLOR` and ordinary redirection detection. Display escapes and colors never enter candidates or JSON.
   Control-bearing remediation targets require original operands rather than escaped command aliases.
 - **Preset bundle bytes exclude host identity and author-only state.** `shine preset pack` uses one
-  validation-clean immutable category snapshot plus a read-only physical-tree policy scan. Logical
+  validation-clean immutable category snapshot and exclusion records from the same traversal. Logical
   file order, normalized mode, zero uid/gid/mtime, and a fixed gzip header determine bytes; physical
   checkout roots and enumeration order do not. `shine.test.toml` is excluded. `node_modules`,
   symlinks, private key candidates, private HOME paths, and executable files not referenced by a

@@ -187,6 +187,17 @@ async fn repository_category_and_manifest_inputs_share_read_only_snapshot_valida
             .collect::<Vec<_>>(),
         [("app", "demo"), ("shell", "tools")]
     );
+    let full_scope = load_preset_source_scope(&reader, &root, Path::new("."))
+        .await
+        .unwrap();
+    assert!(
+        full_scope
+            .snapshot
+            .file("shell/tools/tool.sh")
+            .unwrap()
+            .executable
+    );
+    let reads_before = host.operations().len();
     for input in ["app/demo", "app/demo/shine.toml"] {
         let report = validate_preset_path(&reader, &root, Path::new(input)).await;
         assert!(report.valid, "{report:#?}");
@@ -200,14 +211,9 @@ async fn repository_category_and_manifest_inputs_share_read_only_snapshot_valida
                 .get("app/demo/node_modules/broken/shine.toml")
                 .is_none()
         );
-        assert!(
-            scope
-                .snapshot
-                .file("shell/tools/tool.sh")
-                .unwrap()
-                .executable
-        );
+        assert!(scope.snapshot.file("shell/tools/tool.sh").is_none());
     }
+    assert!(!host.operations()[reads_before..].iter().any(|op| matches!(op, crate::runtime::HostOperation::Read(path) if path.starts_with(root.join("shell")))));
     assert!(
         host.operations()
             .iter()

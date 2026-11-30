@@ -94,7 +94,7 @@ fn contains_git_metadata(path: &str) -> bool {
 }
 
 fn is_safe_asset_path(path: &str) -> bool {
-    !path.contains("..") && !Path::new(path).is_absolute() && !contains_git_metadata(path)
+    shine_core::runtime::is_relative_preset_path(path) && !contains_git_metadata(path)
 }
 
 pub(crate) struct PresetExport<'a> {
@@ -1118,6 +1118,25 @@ mod tests {
             );
             assert!(!out.join("p/node_modules/ignored").exists());
         }
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_preserves_dots_inside_path_components() {
+        let root = make_temp_dir().await;
+        let overlay = root.join("overlay");
+        let output = root.join("out");
+        let key = "notes..old/v1..2.txt";
+        fs::create_dir_all(overlay.join("notes..old"))
+            .await
+            .unwrap();
+        fs::write(overlay.join(key), b"dotted asset").await.unwrap();
+        let report = PresetAssetReader::new(Some(&overlay))
+            .extract_all(&output, false)
+            .await
+            .unwrap();
+        assert!(report.created.contains(&output.join(key)));
+        assert_eq!(fs::read(output.join(key)).await.unwrap(), b"dotted asset");
         fs::remove_dir_all(root).await.unwrap();
     }
 

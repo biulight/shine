@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-11-30 — Preserve source selection during validation
+
+A missing manual overlay can expose a base metadata edit that the user never selected. Fail
+capture before planning it. Candidate validation also needs the original source layers: Shell
+resolves Bun dependencies from the script's layer. Validate the proposed bytes on that snapshot.
+
 ## 2026-11-30 — Recheck the source tree at each review boundary
 
 A successful byte comparison for every previously listed file cannot detect new overlay members.

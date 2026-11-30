@@ -6,11 +6,12 @@ use crate::{core_runtime, persist};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use shine_core::runtime::{
-    InMemoryHost, PresetDiagnosticSeverity, PresetMigrationBaseline, PresetMigrationDiagnosticV1,
-    PresetMigrationEdit, PresetMigrationPlan, PresetMigrationSeverityV1, PresetMigrationStatusV1,
-    PresetSnapshot, PresetSnapshotRequest, PresetSnapshotSource, RealHost,
-    capture_embedded_preset_snapshot, capture_preset_snapshot, plan_preset_migration, sha256,
-    validate_preset_path,
+    MissingPresetRoots, PresetDiagnosticSeverity, PresetMigrationBaseline,
+    PresetMigrationDiagnosticV1, PresetMigrationEdit, PresetMigrationPlan,
+    PresetMigrationSeverityV1, PresetMigrationStatusV1, PresetSnapshot, PresetSnapshotRequest,
+    PresetSnapshotSource, RealHost, capture_embedded_preset_snapshot,
+    capture_preset_snapshot_with_policy, plan_preset_migration, sha256,
+    validate_preset_migration_candidate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -56,7 +57,7 @@ pub async fn handle_migrate(
             legacy_metadata_sha256: &legacy,
         }),
     );
-    validate_candidate(&snapshot, &mut plan).await;
+    validate_candidate(&snapshot, &mut plan).await?;
     let display_edits = plan.edits.clone();
     if let Some(root) = managed_overlay.as_deref() {
         mark_managed_overlay_read_only(&mut plan, root);
@@ -187,7 +188,7 @@ pub(crate) async fn compatibility_from_snapshot(
             legacy_metadata_sha256: &legacy,
         }),
     );
-    validate_candidate(snapshot, &mut plan).await;
+    validate_candidate(snapshot, &mut plan).await?;
     for root in managed_roots {
         mark_managed_overlay_read_only(&mut plan, root);
     }
@@ -680,6 +681,36 @@ mod tests {
 
         drop(guard);
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_candidate_validates_bun_dependencies_in_the_scripts_layer() {
+        use shine_core::runtime::PresetSourceKind;
+        let metadata = b"[[files]]\nsource='run.ts'\nruntime='bun'\nenv=['DEMO_VALUE=ALIAS']\n[files.permissions]\nschema_version=1\nenvironment=[{name='DEMO_VALUE',sensitivity='plain'}]\n";
+        for same_layer in [false, true] {
+            let mut builder = PresetSnapshot::builder(PresetSourceKind::External)
+                .base_root("/base")
+                .overlay_root("/overlay")
+                .overlay_file("shell/demo/shine.toml", metadata.to_vec())
+                .overlay_file_with_executable("shell/demo/run.ts", b"// fixture".to_vec(), true);
+            builder = if same_layer {
+                builder.overlay_file("shell/demo/package.json", b"{}".to_vec())
+            } else {
+                builder.file("shell/demo/package.json", b"{}".to_vec())
+            };
+            let snapshot = builder.build();
+            let mut plan = plan_preset_migration(&snapshot, "test", None, None);
+            assert_eq!(plan.edits.len(), 1);
+            validate_candidate(&snapshot, &mut plan).await.unwrap();
+            assert_eq!(plan.edits.len(), usize::from(!same_layer));
+            assert_eq!(
+                plan.report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "candidate_bun_dependency_policy"),
+                same_layer
+            );
+        }
     }
 
     #[test]

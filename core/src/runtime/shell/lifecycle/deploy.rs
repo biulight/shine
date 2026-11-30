@@ -41,7 +41,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             bail!("no shell preset categories found");
         }
-        self.validate_shell_snapshot(&categories).await?;
+        self.validate_shell_snapshot(&categories)?;
         let prefix = category_filter.map_or_else(
             || "shell".to_string(),
             |category| format!("shell/{category}"),

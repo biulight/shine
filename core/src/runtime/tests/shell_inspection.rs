@@ -90,6 +90,41 @@ fn snapshot(source: PresetSourceKind, transformed: bool) -> PresetSnapshot {
         .build()
 }
 
+#[test]
+fn shell_snapshot_preflight_reads_only_captured_template_bytes() {
+    let root = std::env::temp_dir().join("shine-shell-preflight-memory");
+    let mut context = RuntimeContext::isolated(
+        root.join("home"),
+        root.join("state"),
+        root.join("presets"),
+        root.join("bin"),
+        RuntimePlatform::Linux,
+    );
+    context.shell = ShellType::Bash;
+    context.is_external_presets = true;
+    for (value, valid) in [(None, false), (Some("captured"), true)] {
+        if let Some(value) = value {
+            context.env.insert("DEMO_VALUE".into(), value.into());
+        }
+        let preset = PresetSnapshot::builder(PresetSourceKind::External)
+            .base_root(&context.presets_dir)
+            .file(
+                "shell/demo/shine.toml",
+                b"[[files]]\nsource='demo.sh'\n".to_vec(),
+            )
+            .file(
+                "shell/demo/demo.sh",
+                b"# shine-template: true\n@@DEMO_VALUE@@".to_vec(),
+            )
+            .build();
+        let runtime = CoreRuntime::new(InMemoryHost::new(), context.clone(), preset);
+        let categories = runtime.shell_categories(Some("demo")).unwrap();
+        assert!(!categories[0].files.is_empty());
+        assert_eq!(runtime.validate_shell_snapshot(&categories).is_ok(), valid);
+        assert!(runtime.host().operations().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn shell_install_rejects_conflicting_members_before_staging() {
     let root = std::env::temp_dir().join("shine-shell-tree-memory");

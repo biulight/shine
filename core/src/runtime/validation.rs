@@ -102,6 +102,49 @@ pub async fn validate_preset_path(
 pub(super) async fn validate_preset_source_scope(
     scope: &PresetSourceScope,
 ) -> PresetValidationReportV1 {
+    let reports = validate_categories(
+        &scope.snapshot,
+        &scope.repository_root,
+        scope.categories.iter().cloned(),
+    )
+    .await;
+    finish(scope.canonical.clone(), Vec::new(), reports)
+}
+
+/// Validate just the proposed metadata edits with their original base and overlay provenance.
+pub async fn validate_preset_migration_candidate(
+    snapshot: &PresetSnapshot,
+    edits: &[super::PresetMigrationEdit],
+) -> anyhow::Result<Vec<PresetCategoryValidation>> {
+    let candidate = snapshot.with_file_edits(
+        edits
+            .iter()
+            .map(|edit| (edit.logical_path.as_str(), edit.candidate.as_deref())),
+    )?;
+    #[cfg(windows)]
+    let root = Path::new(r"C:\shine-preset-migration");
+    #[cfg(not(windows))]
+    let root = Path::new("/shine-preset-migration");
+    let mut categories = std::collections::BTreeMap::new();
+    for edit in edits {
+        let (target, _) = edit
+            .logical_path
+            .rsplit_once('/')
+            .ok_or_else(|| anyhow::anyhow!("missing migration category"))?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = categories.entry(target) {
+            let category = source::category_from_root(&root.join(target))
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            entry.insert(category);
+        }
+    }
+    Ok(validate_categories(&candidate, root, categories.into_values()).await)
+}
+
+async fn validate_categories(
+    snapshot: &PresetSnapshot,
+    repository_root: &Path,
+    categories: impl IntoIterator<Item = CategoryPath>,
+) -> Vec<PresetCategoryValidation> {
     // Validation is hypothetical and its home must be absolute under the compiling host's
     // Path semantics, even when a synthetic source scope uses a foreign-style root.
     #[cfg(windows)]
@@ -109,22 +152,21 @@ pub(super) async fn validate_preset_source_scope(
     #[cfg(not(windows))]
     let validation_home = PathBuf::from("/shine-validation-home");
     let mut reports = Vec::new();
-    for category in scope.categories.iter().cloned() {
-        let mut diagnostics = permission_declaration_diagnostics(&scope.snapshot, &category);
+    for category in categories {
+        let mut diagnostics = permission_declaration_diagnostics(snapshot, &category);
         let permission_error = diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == PresetDiagnosticSeverity::Error);
         let mut diagnostic = if category.kind == "app" {
             (!permission_error)
-                .then(|| validate_all_app_destination_branches(&scope.snapshot, &category))
+                .then(|| validate_all_app_destination_branches(snapshot, &category))
                 .transpose()
                 .err()
                 .map(|error| error_diagnostic(&category.root, error, None))
         } else {
             None
         };
-        let mut has_metadata = scope
-            .snapshot
+        let mut has_metadata = snapshot
             .get(&format!("{}/{}/shine.toml", category.kind, category.name))
             .is_some();
         for platform in RuntimePlatform::ALL {
@@ -134,7 +176,7 @@ pub(super) async fn validate_preset_source_scope(
             let mut context = RuntimeContext::isolated(
                 validation_home.clone(),
                 validation_home.join(".shine"),
-                scope.repository_root.clone(),
+                repository_root.to_owned(),
                 validation_home.join(".shine/bin"),
                 platform,
             );
@@ -144,7 +186,7 @@ pub(super) async fn validate_preset_source_scope(
                 super::ShellType::Zsh
             };
             context.is_external_presets = true;
-            let runtime = CoreRuntime::new(InMemoryHost::new(), context, scope.snapshot.clone());
+            let runtime = CoreRuntime::new(InMemoryHost::new(), context, snapshot.clone());
             let result = match category.kind {
                 "app" => runtime.validate_app_category_snapshot(&category.name),
                 "shell" => {
@@ -194,7 +236,7 @@ pub(super) async fn validate_preset_source_scope(
             diagnostics,
         });
     }
-    finish(scope.canonical.clone(), Vec::new(), reports)
+    reports
 }
 
 fn error_diagnostic(

@@ -575,6 +575,51 @@ fn migration_and_authoring_reject_colliding_native_preset_paths() {
 }
 
 #[test]
+fn migration_requires_configured_roots_before_preview_and_apply() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let first_use = f
+        .command()
+        .args(["preset", "migrate", "--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(first_use.status.success(), "{first_use:?}");
+    assert!(!state.exists());
+    let base = state.join("presets/app/demo");
+    fs::create_dir_all(&base).unwrap();
+    let legacy = b"dest='~/.demo'\n[[files]]\nsource='data'\n";
+    fs::write(base.join("shine.toml"), legacy).unwrap();
+    fs::write(base.join("data"), b"original").unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "presets_overlay_dir='../missing-overlay'",
+    )
+    .unwrap();
+    for mode in ["--dry-run", "--yes"] {
+        let result = f
+            .command()
+            .args(["preset", "migrate", mode])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("missing-overlay"));
+        assert_eq!(fs::read(base.join("shine.toml")).unwrap(), legacy);
+        assert!(!state.join("preset-migration-backups").exists());
+    }
+    fs::write(state.join("config.toml"), "").unwrap();
+    fs::write(f.0.join("shine.config.toml"), "presets_dir='missing-base'").unwrap();
+    let result = f
+        .command()
+        .args(["preset", "migrate", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        !result.status.success()
+            && String::from_utf8_lossy(&result.stderr).contains("missing-base")
+    );
+}
+
+#[test]
 fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
     let f = Fixture::new();
     let app = f.0.join("overlay/app/demo");
@@ -874,6 +919,7 @@ fn project_migration_keeps_the_global_mirror_read_only() {
         "presets_dir='state/overlay'\npresets_overlay_dir='team'\n",
     )
     .unwrap();
+    fs::create_dir(fixture.0.join("team")).unwrap();
     let before = upgrade_tree_state(&fixture.0);
     for target in [None, Some(&app)] {
         let mut cmd = fixture.command();

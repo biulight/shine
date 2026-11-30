@@ -724,6 +724,39 @@ impl<H> CoreRuntime<H> {
             .collect()
     }
 
+    pub(in crate::runtime) fn validate_shell_snapshot(
+        &self,
+        categories: &[ShellCategory],
+    ) -> Result<()> {
+        if !self.context().is_external_presets
+            || self.context().external_shell_mode != ExternalShellMode::Snapshot
+        {
+            return Ok(());
+        }
+        self.presets().check_tree_paths()?;
+        for category in categories {
+            for file in &category.files {
+                let logical = format!(
+                    "shell/{}/{}",
+                    category.name,
+                    shell_logical_path(&file.source_rel)
+                );
+                let bytes = self
+                    .presets()
+                    .get(&logical)
+                    .with_context(|| format!("missing Shell snapshot member {logical:?}"))?;
+                let transforms = source_transforms(file, bytes);
+                if !transforms.is_empty() {
+                    crate::install::apply_transforms(&transforms, bytes, &self.context().env)
+                        .with_context(|| {
+                            format!("validating transformed shell source {logical:?}")
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn shell_snapshot_files(&self, category: &str) -> Vec<ShellSnapshotFile> {
         let prefix = format!("shell/{category}/");
         self.presets()
@@ -848,11 +881,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .read(source)
             .await
             .map_err(|error| error.into_anyhow("reading shell source"))?;
-        Ok(if has_template_annotation(&bytes) {
-            vec!["template".to_string()]
-        } else {
-            Vec::new()
-        })
+        Ok(source_transforms(file, &bytes))
     }
 
     pub(in crate::runtime) async fn reconcile_shell_cache(
@@ -933,36 +962,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             }
         }
         Ok(report)
-    }
-
-    pub(in crate::runtime) async fn validate_shell_snapshot(
-        &self,
-        categories: &[ShellCategory],
-    ) -> Result<()> {
-        if !self.context().is_external_presets
-            || self.context().external_shell_mode != ExternalShellMode::Snapshot
-        {
-            return Ok(());
-        }
-        self.presets().check_tree_paths()?;
-        for category in categories {
-            for file in &category.files {
-                let source = self.preset_source_path("shell", &category.name, &file.source_rel);
-                let transforms = self.effective_shell_transforms(file, &source).await?;
-                if !transforms.is_empty() {
-                    let bytes = self
-                        .host()
-                        .read(&source)
-                        .await
-                        .map_err(|error| error.into_anyhow("reading desired Shell source"))?;
-                    crate::install::apply_transforms(&transforms, &bytes, &self.context().env)
-                        .with_context(|| {
-                            format!("validating transformed shell source: {}", source.display())
-                        })?;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(in crate::runtime) async fn materialize_shell_snapshots(

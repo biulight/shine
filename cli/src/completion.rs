@@ -242,7 +242,7 @@ fn shell_command_names() -> Vec<(String, BTreeSet<String>)> {
     let Some(paths) = runtime_paths() else {
         return Vec::new();
     };
-    let mut commands = if paths.is_external_presets {
+    let mut commands = if paths.preset_root.is_external() {
         collect_fs_shell_command_names(&paths.presets_dir.join("shell"))
     } else {
         crate::shells::metadata::load_embedded_categories(None)
@@ -370,7 +370,7 @@ fn app_capability_names(capability: AppCapability) -> BTreeSet<String> {
     let Some(paths) = runtime_paths() else {
         return BTreeSet::new();
     };
-    let mut names: BTreeSet<String> = if paths.is_external_presets {
+    let mut names: BTreeSet<String> = if paths.preset_root.is_external() {
         collect_fs_app_capabilities(&paths.presets_dir.join("app"), capability)
     } else {
         crate::apps::load_embedded_categories(None)
@@ -521,7 +521,7 @@ fn sys_item_names() -> BTreeSet<String> {
     let Some(paths) = runtime_paths() else {
         return names;
     };
-    if paths.is_external_presets {
+    if paths.preset_root.is_external() {
         collect_fs_sys_item_names(&paths.presets_dir.join("sys"), &mut names);
     } else {
         for path in crate::presets::embedded_asset_paths("sys") {
@@ -595,7 +595,7 @@ fn category_names(kind: &str) -> BTreeSet<String> {
     let Some(paths) = runtime_paths() else {
         return names;
     };
-    if paths.is_external_presets
+    if paths.preset_root.is_external()
         && let Some(fs_names) = fs_category_names(&paths.presets_dir.join(kind))
     {
         names.extend(fs_names);

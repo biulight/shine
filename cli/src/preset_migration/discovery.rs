@@ -1,5 +1,6 @@
 //! Read-only source discovery and named migration inputs.
 use super::*;
+use crate::config::PresetRoot;
 
 pub(super) struct MigrationInputs {
     pub(super) snapshot: PresetSnapshot,
@@ -25,12 +26,13 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
             )
         })?;
         let (root, selected) = explicit_scope(&canonical)?;
-        let snapshot = capture_preset_snapshot(
+        let snapshot = capture_preset_snapshot_with_policy(
             &RealHost,
             PresetSnapshotRequest {
                 source: PresetSnapshotSource::External(root),
                 overlay_root: None,
             },
+            MissingPresetRoots::Reject,
         )
         .await?;
         let scope = selected
@@ -50,24 +52,30 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
     // Compare edit origins and the globally owned checkout in the same path namespace,
     // including when a project selects another overlay or refers to the mirror as its base.
     if managed.is_some() {
-        if runtime.is_external_presets {
+        if runtime.preset_root.is_external() {
             runtime.presets_dir = canonical_source_root(runtime.presets_dir).await?;
         }
         if let Some(dir) = runtime.presets_overlay_dir {
             runtime.presets_overlay_dir = Some(canonical_source_root(dir).await?);
         }
     }
-    let source = if runtime.is_external_presets {
+    let source = if runtime.preset_root.is_external() {
         PresetSnapshotSource::External(runtime.presets_dir)
     } else {
         PresetSnapshotSource::Embedded(core_runtime::embedded_preset_files())
     };
-    let snapshot = capture_preset_snapshot(
+    let missing = if runtime.preset_root == PresetRoot::StateDefault {
+        MissingPresetRoots::AllowBaseOnly
+    } else {
+        MissingPresetRoots::Reject
+    };
+    let snapshot = capture_preset_snapshot_with_policy(
         &RealHost,
         PresetSnapshotRequest {
             source,
             overlay_root: runtime.presets_overlay_dir,
         },
+        missing,
     )
     .await?;
     Ok(MigrationInputs {

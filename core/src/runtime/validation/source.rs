@@ -36,11 +36,19 @@ pub(in crate::runtime) async fn load_preset_source_scope(
         ));
     }
     let repository_root = common_repository_root(&categories);
-    let tree = host.read_preset_tree(&repository_root).await.map_err(|e| {
+    let capture_root = match categories.as_slice() {
+        [category]
+            if canonical == category.root || canonical == category.root.join("shine.toml") =>
+        {
+            &category.root
+        }
+        _ => &repository_root,
+    };
+    let tree = host.read_preset_tree(capture_root).await.map_err(|e| {
         error(
             "read_failed",
             format!("{:#}", e.into_anyhow("reading preset snapshot")),
-            &repository_root,
+            capture_root,
         )
     })?;
     let mut builder = PresetSnapshot::builder(PresetSourceKind::External);
@@ -174,7 +182,7 @@ async fn discover_categories(
     Ok(categories)
 }
 
-fn category_from_root(root: &Path) -> Result<CategoryPath, PresetDiagnostic> {
+pub(super) fn category_from_root(root: &Path) -> Result<CategoryPath, PresetDiagnostic> {
     let kind = root
         .parent()
         .and_then(Path::file_name)

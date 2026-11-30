@@ -89,7 +89,7 @@ pub use pack::{
     PRESET_BUNDLE_SCHEMA_VERSION, PresetPackArtifactV1, PresetPackArtifactV2, PresetPackArtifactV3,
     PresetPackReportV1, PresetPackReportV2, PresetPackReportV3, pack_preset_path,
 };
-pub use path_text::is_git_metadata_entry;
+pub use path_text::{is_git_metadata_entry, is_relative_preset_path};
 pub use planner::sys_profile_block_paths;
 pub use planner::{
     AppApprovedUpgradeOptions, AppArtifactPlanRequest, AppPlanRequest, AppRefreshPlanRequest,
@@ -152,7 +152,7 @@ pub use trust::ExternalCodeRequirementReport;
 pub use validation::{
     PRESET_VALIDATION_SCHEMA_VERSION, PresetCategoryValidation, PresetDiagnostic,
     PresetDiagnosticSeverity, PresetValidationReportV1, PresetValidationSummary,
-    validate_preset_path,
+    validate_preset_migration_candidate, validate_preset_path,
 };
 
 /// Fully resolved runtime inputs. Domain code must not rediscover these from
@@ -386,7 +386,7 @@ pub use app::{
     AppUninstallLifecycleRequest, AppUpgradeLifecycleReport, AppUpgradeRequest, ArtifactRuntime,
 };
 pub use bootstrap::{
-    PresetSnapshotRequest, PresetSnapshotSource, capture_embedded_preset_snapshot,
-    capture_preset_snapshot,
+    MissingPresetRoots, PresetSnapshotRequest, PresetSnapshotSource,
+    capture_embedded_preset_snapshot, capture_preset_snapshot, capture_preset_snapshot_with_policy,
 };
 pub use preset_tree::{PresetTree, read_preset_file_at};
