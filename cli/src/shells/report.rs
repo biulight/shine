@@ -130,7 +130,7 @@ pub async fn handle_list_with_presets_note(
     config: &crate::config::Config,
     print_presets_note: bool,
 ) -> anyhow::Result<()> {
-    let overlay = config.active_presets_overlay_dir();
+    let overlay = config.checked_presets_overlay_dir()?;
     if print_presets_note {
         crate::config::print_presets_note_with_overlay(config, overlay);
     }
@@ -219,7 +219,7 @@ pub(crate) fn print_categories(mut categories: Vec<metadata::ShellCategory>) {
 }
 
 pub async fn handle_info(config: &crate::config::Config, target: &str) -> anyhow::Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
     print_info(&service, target).await
 }

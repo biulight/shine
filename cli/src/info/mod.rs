@@ -233,7 +233,7 @@ pub async fn handle_update_target(
     target: &str,
     run_generators: bool,
 ) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
     handle_update_target_with_verbosity(config, service, target, run_generators, false).await
 }

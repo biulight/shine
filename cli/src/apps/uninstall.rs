@@ -71,7 +71,7 @@ async fn handle_uninstall_with_reporter(
     let runtime = if let Some(reviewed) = &reviewed {
         crate::lifecycle_plan::prepare_runtime(config, reviewed).await?
     } else {
-        crate::core_runtime::from_config(config).await?
+        crate::core_runtime::from_config_for_cleanup(config).await?
     };
     let mut observer = UninstallObserver { reporter };
     let mut interaction = crate::presentation::TerminalInteraction;
@@ -823,9 +823,12 @@ mod tests {
             },
         )
         .await;
-        let frontend = crate::core_runtime::frontend_from_config(&config)
-            .await
-            .unwrap();
+        let frontend = crate::core_runtime::inventory_frontend(
+            &config,
+            config.checked_presets_overlay_dir().unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             frontend.missing_app_sources().await.unwrap(),
             [("retired".into(), "config".into())]

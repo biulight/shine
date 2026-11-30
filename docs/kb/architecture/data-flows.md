@@ -1508,7 +1508,8 @@ Env catalog lookup inspects the selected overlay first. A missing catalog entry 
 base. An inaccessible selected root or unreadable catalog stops the command before it lists values.
 Export opens the selected directory once, follows an explicit root alias and excludes links below it. It finishes
 the overlay inventory before creating the destination, skipping an existing nested output by directory identity. Reads use the retained root and the inventoried
-source for each name. Before publishing files, export resolves ambiguous names in their destination
+source for each name. A forced export to an ancestor checks for outputs that would replace overlay inputs
+before initializing state or writing preset files. Before publishing files, export resolves ambiguous names in their destination
 directories so initial and forced exports choose the same overlay source. An enumeration error or
 a failed read of a selected overlay file is reported.
 The env catalog's full-external mode reads the external base when the overlay lacks a catalog.
@@ -1518,7 +1519,8 @@ link to a regular file and resolves relative links from the opened directory.
 Export still selects embedded assets plus overlay, even with a full external source; it does not export that external tree. `preset copy` and Core bootstrap use the
 pristine embedded APIs. All extraction retains the same output-root, link, permission and atomic
 publication checks. These CLI readers are live views; Core lifecycle execution continues to use
-host-captured immutable snapshots. Runtime capture and authoring traverse opened directories, take
+host-captured immutable snapshots. Catalog and desired-state operations require explicitly selected roots;
+receipt-based inventory, uninstall and recovery can read installed state after a source moves. Runtime capture and authoring traverse opened directories, take
 bytes and executable intent from each open file, and check that logical paths form a relative tree.
 Packing uses those same observations for file modes and excluded entries. See [ADR 0119](../decisions/0119-explicit-preset-asset-readers.md).
 

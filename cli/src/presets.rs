@@ -100,12 +100,17 @@ fn is_safe_asset_path(path: &str) -> bool {
 
 pub(crate) struct PresetExport<'a> {
     target: PathBuf,
+    overwrite: bool,
     overlay: Option<Overlay<'a>>,
     overrides: BTreeSet<String>,
 }
 
 impl<'a> PresetAssetReader<'a> {
-    pub(crate) fn prepare_export(&self, target: &Path) -> Result<PresetExport<'a>> {
+    pub(crate) fn prepare_export(
+        &self,
+        target: &Path,
+        overwrite: bool,
+    ) -> Result<PresetExport<'a>> {
         let overlay = self.overlay_dir.map(Overlay::open).transpose()?;
         let mut overrides = BTreeSet::new();
         if let Some(overlay) = &overlay {
@@ -119,22 +124,27 @@ impl<'a> PresetAssetReader<'a> {
                 Err(e) => return Err(e).context("opening preset export destination"),
             };
             overlay.collect_paths("", &mut overrides, output_dir.as_ref())?;
+            if overwrite && let Some(output) = &output_dir {
+                overlay.check_export_overwrites(output, &directory, &overrides)?;
+            }
         }
         Ok(PresetExport {
             target: target.to_owned(),
+            overwrite,
             overlay,
             overrides,
         })
     }
 
     pub async fn extract_all(&self, target_dir: &Path, overwrite: bool) -> Result<ExtractReport> {
-        self.prepare_export(target_dir)?.extract(overwrite).await
+        self.prepare_export(target_dir, overwrite)?.extract().await
     }
 }
 
 impl PresetExport<'_> {
-    pub(crate) async fn extract(&self, overwrite: bool) -> Result<ExtractReport> {
+    pub(crate) async fn extract(&self) -> Result<ExtractReport> {
         let target_dir = &self.target;
+        let overwrite = self.overwrite;
         let paths = destinations::select(
             target_dir,
             embedded_asset_paths(""),
@@ -822,7 +832,7 @@ mod tests {
         link(&original);
         let out = root.join("export");
         let export = PresetAssetReader::new(Some(&alias))
-            .prepare_export(&out)
+            .prepare_export(&out, true)
             .unwrap();
         #[cfg(unix)]
         {
@@ -837,7 +847,7 @@ mod tests {
             fs::remove_dir(&alias).await.unwrap();
             link(&replacement);
         }
-        export.extract(true).await.unwrap();
+        export.extract().await.unwrap();
         assert_eq!(fs::read(out.join("env.toml")).await.unwrap(), b"selected");
         drop(export);
         fs::remove_dir_all(root).await.unwrap();

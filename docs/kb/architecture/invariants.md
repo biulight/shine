@@ -333,7 +333,8 @@ bugs. Check this list before changing the modules named in each entry.
   derives candidates from one immutable effective snapshot, preserves unchanged TOML formatting,
   uniform LF/CRLF style and final-newline presence on rewritten metadata, validates candidates
   authoritatively, renders diffs through a CLI-only side channel, and recaptures both layers
-  immediately before backup and apply. The edited categories must retain the same members, origins,
+  immediately before backup and apply. An explicit category or manifest limits all three captures to
+  that category while retaining repository-relative file identities. The edited categories must retain the same members, origins,
   executable flags and bytes, including shadowed files. Its versioned report contains only logical
   targets, source layers, actions, stable codes, schema versions, hashes, and summary counts—never
   file content, diffs, private values, or physical checkout paths. Mixed LF/CRLF blocks rewrites

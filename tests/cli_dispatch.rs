@@ -575,6 +575,155 @@ fn migration_and_authoring_reject_colliding_native_preset_paths() {
 }
 
 #[test]
+fn missing_selected_overlay_blocks_catalog_and_install_but_allows_receipt_cleanup() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let demo = state.join("presets/app/demo");
+    fs::create_dir_all(&demo).unwrap();
+    fs::write(
+        demo.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/.demo'\n[[files]]\nsource='data'",
+    )
+    .unwrap();
+    fs::write(demo.join("data"), "demo").unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='../missing-overlay'",
+    )
+    .unwrap();
+    for args in [
+        &["app", "list"][..],
+        &["app", "install", "demo", "--dry-run"],
+        &["app", "install", "demo", "--yes"],
+        &["upgrade", "--yes"],
+    ] {
+        let result = f.run_no_color(args);
+        assert!(!result.status.success(), "{args:?} {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("missing-overlay"),
+            "{args:?} {result:?}"
+        );
+    }
+    assert!(!f.0.join("home/.demo/data").exists());
+    let result = f.run_no_color(&["app", "uninstall", "demo", "--dry-run"]);
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_migration_captures_only_the_selected_category_through_apply() {
+    let f = Fixture::new();
+    let repo = f.0.join("repo");
+    let app = repo.join("app/demo");
+    let sibling = repo.join("app/sibling");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    // Two valid Unix filenames share a portable key. Only a repository-wide capture sees them.
+    fs::write(sibling.join(r"a\b"), "one").unwrap();
+    fs::create_dir(sibling.join("a")).unwrap();
+    fs::write(sibling.join("a/b"), "two").unwrap();
+    fs::write(
+        app.join("shine.toml"),
+        "dest='~/.demo'\n[[files]]\nsource='data'",
+    )
+    .unwrap();
+    fs::write(app.join("data"), "demo").unwrap();
+    for (path, mode) in [
+        ("repo/app/demo", "--dry-run"),
+        ("repo/app/demo/shine.toml", "--yes"),
+    ] {
+        let result = f.run_no_color(&["preset", "migrate", path, mode, "--format", "json"]);
+        assert!(result.status.success(), "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["files"][0]["target"], "app/demo/shine.toml");
+    }
+    assert!(
+        fs::read_to_string(app.join("shine.toml"))
+            .unwrap()
+            .contains("metadata_schema_version = 2")
+    );
+    let full = f.run_no_color(&["preset", "migrate", "repo", "--dry-run"]);
+    assert!(!full.status.success(), "{full:?}");
+    assert!(String::from_utf8_lossy(&full.stderr).contains("sibling"));
+}
+
+#[test]
+fn explicit_migration_preserves_excluded_category_directories() {
+    let f = Fixture::new();
+    for name in ["node_modules", ".Git"] {
+        let category = format!("presets/app/{name}");
+        let path = f.0.join(&category);
+        fs::create_dir_all(&path).unwrap();
+        let original = "dest='~/.demo'\n[[files]]\nsource='data'\n";
+        fs::write(path.join("shine.toml"), original).unwrap();
+        fs::write(path.join("data"), "demo").unwrap();
+        let result = f.run_no_color(&["preset", "migrate", &category, "--yes"]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("excluded"));
+        assert_eq!(
+            fs::read_to_string(path.join("shine.toml")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn migration_removes_matching_hook_tables_and_preserves_the_other_tables() {
+    let f = Fixture::new();
+    let app = f.0.join("app/demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("data"), "demo").unwrap();
+    let old = "metadata_schema_version=2\ndest='~/.demo'\n[[files]]\nsource='data'\n";
+    let keep = "[[post_install]]\ncommand='echo'\nargs=['keep']\n";
+    let remove = "[[post_install]]\ncommand='shine'\nargs=['app','artifact','apply','demo']\n";
+    fs::write(
+        app.join("shine.toml"),
+        format!("{old}{remove}{keep}{remove}"),
+    )
+    .unwrap();
+    let result = f.run_no_color(&["preset", "migrate", "app/demo", "--yes", "--format", "json"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read_to_string(app.join("shine.toml")).unwrap(),
+        format!("{old}{keep}")
+    );
+    let again = f.run_no_color(&[
+        "preset",
+        "migrate",
+        "app/demo",
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    assert!(again.status.success(), "{again:?}");
+    let report: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(report["summary"]["changes"], 0);
+    assert_eq!(report["summary"]["advisories"], 0);
+}
+
+#[test]
+fn migration_blocks_mixed_argument_types_without_removing_the_hook() {
+    let f = Fixture::new();
+    let app = f.0.join("app/demo");
+    fs::create_dir_all(&app).unwrap();
+    let original = "metadata_schema_version=2\ndest='~/.demo'\npost_install={command='shine',args=['app','artifact',9,'apply','demo']}\n[[files]]\nsource='data'\n";
+    fs::write(app.join("shine.toml"), original).unwrap();
+    fs::write(app.join("data"), "demo").unwrap();
+    for mode in ["--dry-run", "--yes"] {
+        let result = f.run_no_color(&["preset", "migrate", "app/demo", mode, "--format", "json"]);
+        assert!(!result.status.success(), "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["summary"]["changes"], 0);
+        assert_eq!(report["diagnostics"][0]["code"], "invalid_app_metadata");
+        assert_eq!(
+            fs::read_to_string(app.join("shine.toml")).unwrap(),
+            original
+        );
+        assert!(!f.0.join("state/preset-migration-backups").exists());
+    }
+}
+
+#[test]
 fn app_migration_requires_a_supported_integer_schema_version() {
     let f = Fixture::new();
     let app = f.0.join("app/demo");
@@ -6830,6 +6979,49 @@ fn export_initialization_preserves_a_missing_explicit_preset_source() {
         "{result:?}"
     );
     assert!(String::from_utf8_lossy(&result.stderr).contains("selected-source"));
+}
+
+#[test]
+fn forced_export_checks_ancestor_output_before_overwriting_an_input() {
+    let f = Fixture::new();
+    let out = f.0.join("out");
+    let overlay = out.join("layer");
+    fs::create_dir_all(overlay.join("layer")).unwrap();
+    fs::write(overlay.join("settings.txt"), "first").unwrap();
+    fs::write(overlay.join("layer/settings.txt"), "second").unwrap();
+    fs::write(
+        f.0.join("shine.config.toml"),
+        "presets_overlay_dir='out/layer'",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let target = {
+        std::os::unix::fs::symlink(&out, f.0.join("alias")).unwrap();
+        "alias"
+    };
+    #[cfg(not(unix))]
+    let target = "out";
+    let failed = f.run_no_color(&["preset", "export", target, "--force"]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("would overwrite overlay input"),
+        "{failed:?}"
+    );
+    assert!(!f.0.join("state/config.toml").exists());
+    assert!(!out.join("env.toml").exists());
+    assert_eq!(fs::read(overlay.join("settings.txt")).unwrap(), b"first");
+    assert_eq!(
+        fs::read(overlay.join("layer/settings.txt")).unwrap(),
+        b"second"
+    );
+    let safe = f.run_no_color(&["preset", "export", target]);
+    assert!(safe.status.success(), "{safe:?}");
+    assert_eq!(fs::read(out.join("settings.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(overlay.join("settings.txt")).unwrap(), b"first");
+    fs::remove_file(overlay.join("layer/settings.txt")).unwrap();
+    let disjoint = f.run_no_color(&["preset", "export", target, "--force"]);
+    assert!(disjoint.status.success(), "{disjoint:?}");
+    assert_eq!(fs::read(overlay.join("settings.txt")).unwrap(), b"first");
 }
 
 #[test]

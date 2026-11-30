@@ -91,6 +91,17 @@ impl LifecyclePlanRequest {
         }
     }
 
+    fn permits_missing_sources(&self) -> bool {
+        use shine_core::lifecycle::LifecycleOperation::Uninstall;
+        match self {
+            Self::AppRecovery | Self::ShellRecovery | Self::SysRecovery => true,
+            Self::App(r) => r.operation == Uninstall,
+            Self::Shell(r) => r.operation == Uninstall,
+            Self::Sys(r) => r.operation == Uninstall,
+            _ => false,
+        }
+    }
+
     fn configure_runtime(&self, runtime: CoreRuntime<RealHost>) -> CoreRuntime<RealHost> {
         match self {
             Self::SysBootstrap { request, proxy_env } => {
@@ -265,7 +276,8 @@ async fn review_plans_with_render_mode(
     let code_confirmation =
         !yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let config_digest = active_config_digest(config).await?;
-    let mut runtime = crate::core_runtime::from_config(config).await?;
+    let requests: Vec<_> = requests.into_iter().collect();
+    let mut runtime = runtime_for_requests(config, &requests).await?;
     let mut planned = Vec::new();
     let mut human_reviews = Vec::new();
     let mut needs_confirmation = false;
@@ -647,14 +659,28 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     }
 }
 
+async fn runtime_for_requests(
+    config: &Config,
+    requests: &[LifecyclePlanRequest],
+) -> Result<CoreRuntime<RealHost>> {
+    if requests
+        .iter()
+        .all(LifecyclePlanRequest::permits_missing_sources)
+    {
+        crate::core_runtime::from_config_for_cleanup(config).await
+    } else {
+        crate::core_runtime::from_config(config).await
+    }
+}
+
 pub(crate) async fn prepare_runtime(
     config: &Config,
     reviewed: &ReviewedLifecyclePlan,
 ) -> Result<CoreRuntime<RealHost>> {
     let revision = active_config_digest(config).await?;
-    let runtime = reviewed
-        .request
-        .configure_runtime(crate::core_runtime::from_config(config).await?);
+    let runtime = reviewed.request.configure_runtime(
+        runtime_for_requests(config, std::slice::from_ref(&reviewed.request)).await?,
+    );
     let trusted = shine_core::frontend::FrontendService::new(runtime)
         .with_configuration_revision(Some(revision))
         .into_trusted();

@@ -210,7 +210,9 @@ async fn resolve_shim_category(config: &Config, category: &str) -> Result<ShimRe
 async fn resolve_uninstall_category(config: &Config, category: &str) -> Result<ShimResolution> {
     use shine_core::frontend::{CapabilityKindV1, FrontendServiceError, InventoryRequest};
 
-    let frontend = crate::core_runtime::frontend_from_config(config).await?;
+    let frontend =
+        crate::core_runtime::inventory_frontend(config, config.checked_presets_overlay_dir()?)
+            .await?;
     let apps = frontend
         .inventory(InventoryRequest::for_kind(CapabilityKindV1::App))
         .await

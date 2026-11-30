@@ -18,6 +18,7 @@ mod tests;
 use destinations::validate_all_app_destination_branches;
 use permissions::permission_declaration_diagnostics;
 use source::absolute_path;
+pub use source::capture_preset_migration_path;
 pub(super) use source::load_preset_source_scope;
 use sys::validate_sys_category;
 

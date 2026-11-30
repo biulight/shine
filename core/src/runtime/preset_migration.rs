@@ -398,51 +398,29 @@ fn plan_app(
         return;
     }
     let category = target.strip_prefix("app/").unwrap_or_default();
-    let mut changed = false;
     let mut operations = Vec::new();
     if version < 2 {
         document
             .as_table_mut()
             .insert("metadata_schema_version", value(2));
-        changed = true;
         operations.push("set_app_metadata_schema_v2".to_string());
     }
     for key in ["post_install", "post_upgrade"] {
-        let hook = parsed.get(key);
-        let single_match = hook
-            .is_some_and(|value| value.is_table() && is_recursive_artifact_hook(value, category));
-        let indices = recursive_hook_indices(hook, category);
-        let has_array_matches = !indices.is_empty();
-        if single_match {
-            document.remove(key);
-            changed = true;
-        } else if has_array_matches
-            && let Some(array) = document
-                .get_mut(key)
-                .and_then(Item::as_value_mut)
-                .and_then(Value::as_array_mut)
-        {
-            for index in indices.into_iter().rev() {
-                array.remove(index);
-            }
-            if array.is_empty() {
-                document.remove(key);
-            }
-            changed = true;
-        }
-        if single_match || has_array_matches {
-            operations.push("remove_recursive_artifact_hook".to_string());
+        let Ok(removed) = remove_recursive_hooks(&mut document, key, category) else {
             diagnostics.push(diagnostic(
-                PresetMigrationSeverityV1::Advisory,
-                "recursive_artifact_hook_removed",
+                PresetMigrationSeverityV1::Blocker,
+                "invalid_app_metadata",
                 target,
-                "the recursive artifact hook was removed; artifact application is now an explicit operation",
+                "App hook args must be an array of strings",
             ));
+            return;
+        };
+        if removed {
+            operations.push("remove_recursive_artifact_hook".to_string());
         }
     }
     match env::migrate("app", &mut document) {
         Ok(true) => {
-            changed = true;
             operations.push("structure_env_declarations".to_string());
         }
         Ok(false) => {}
@@ -452,7 +430,11 @@ fn plan_app(
             return;
         }
     }
-    if changed {
+    if !operations.is_empty() {
+        let removed_hook = operations
+            .iter()
+            .any(|op| op == "remove_recursive_artifact_hook");
+        let before = edits.len();
         push_edit(
             snapshot,
             logical,
@@ -462,31 +444,82 @@ fn plan_app(
             edits,
             diagnostics,
         );
+        if edits.len() > before && removed_hook {
+            diagnostics.push(diagnostic(
+                PresetMigrationSeverityV1::Advisory,
+                "recursive_artifact_hook_removed",
+                target,
+                "the recursive artifact hook was removed; artifact application is now an explicit operation",
+            ));
+        }
     }
 }
 
-fn recursive_hook_indices(value: Option<&toml::Value>, category: &str) -> Vec<usize> {
-    value
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, hook)| is_recursive_artifact_hook(hook, category).then_some(index))
-        .collect()
-}
-
-fn is_recursive_artifact_hook(hook: &toml::Value, category: &str) -> bool {
-    let command = hook.get("command").and_then(toml::Value::as_str);
-    let args = hook
-        .get("args")
-        .and_then(toml::Value::as_array)
-        .map(|args| {
-            args.iter()
-                .filter_map(toml::Value::as_str)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    command == Some("shine") && args == ["app", "artifact", "apply", category]
+fn remove_recursive_hooks(
+    document: &mut DocumentMut,
+    key: &str,
+    category: &str,
+) -> Result<bool, ()> {
+    let Some(item) = document.get_mut(key) else {
+        return Ok(false);
+    };
+    let matches = |hook: &dyn toml_edit::TableLike| -> Result<bool, ()> {
+        if hook.get("command").and_then(Item::as_str) != Some("shine") {
+            return Ok(false);
+        }
+        let Some(args) = hook.get("args") else {
+            return Ok(false);
+        };
+        let args = args.as_array().ok_or(())?;
+        if args.iter().any(|arg| arg.as_str().is_none()) {
+            return Err(());
+        }
+        Ok(args
+            .iter()
+            .map(Value::as_str)
+            .eq(["app", "artifact", "apply", category].map(Some)))
+    };
+    let empty = match item {
+        Item::ArrayOfTables(tables) => {
+            let before = tables.len();
+            for i in (0..before).rev() {
+                if matches(tables.get(i).expect("existing table index"))? {
+                    tables.remove(i);
+                }
+            }
+            if tables.len() == before {
+                return Ok(false);
+            }
+            tables.is_empty()
+        }
+        Item::Value(Value::Array(array)) => {
+            let before = array.len();
+            for i in (0..before).rev() {
+                if let Some(table) = array.get(i).and_then(Value::as_inline_table)
+                    && matches(table)?
+                {
+                    array.remove(i);
+                }
+            }
+            if array.len() == before {
+                return Ok(false);
+            }
+            array.is_empty()
+        }
+        _ => {
+            let Some(table) = item.as_table_like() else {
+                return Ok(false);
+            };
+            if !matches(table)? {
+                return Ok(false);
+            }
+            true
+        }
+    };
+    if empty {
+        document.remove(key);
+    }
+    Ok(true)
 }
 
 fn plan_shell(

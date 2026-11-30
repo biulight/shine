@@ -115,7 +115,9 @@ impl From<ShellFileInspection> for ShellRow {
 
 /// Build Shell rows without changing inspection capture or observation order.
 pub async fn build_shell_rows(config: &Config) -> Result<Vec<ShellRow>> {
-    let service = crate::core_runtime::frontend_from_config(config).await?;
+    let service =
+        crate::core_runtime::inventory_frontend(config, config.checked_presets_overlay_dir()?)
+            .await?;
     inspect_shell_rows(&service).await
 }
 

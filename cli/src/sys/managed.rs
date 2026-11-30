@@ -275,7 +275,11 @@ async fn run_managed_for_os_with_reporter(
             .await;
     }
 
-    let runtime = crate::core_runtime::from_config(config).await?;
+    let runtime = if operation == LifecycleOperation::Uninstall {
+        crate::core_runtime::from_config_for_cleanup(config).await?
+    } else {
+        crate::core_runtime::from_config(config).await?
+    };
     let mut observer = ManagedObserver {
         reporter,
         action,

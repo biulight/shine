@@ -451,6 +451,7 @@ mod tests {
         let mut old_config =
             Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(old_overlay.clone()));
         old_config.is_external_presets = true;
+        fs::create_dir_all(old_config.presets_dir()).await.unwrap();
         old_config.external_shell_mode = crate::config::ExternalShellMode::Live;
         fs::create_dir_all(old_config.bin_dir()).await.unwrap();
         crate::trust::grant_development_for_test(&old_config, "preset").await;
@@ -501,6 +502,7 @@ mod tests {
         let mut old_config =
             Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(old_overlay.clone()));
         old_config.is_external_presets = true;
+        fs::create_dir_all(old_config.presets_dir()).await.unwrap();
         install_trusted_shell(&old_config, "custom").await;
 
         fs::rename(&old_overlay, &new_overlay).await.unwrap();

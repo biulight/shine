@@ -71,7 +71,7 @@ async fn handle_uninstall_with_reporter(
     let runtime = if let Some(reviewed) = &reviewed {
         crate::lifecycle_plan::prepare_runtime(config, reviewed).await?
     } else {
-        crate::core_runtime::from_config(config).await?
+        crate::core_runtime::from_config_for_cleanup(config).await?
     };
     let core_report = if let Some(reviewed) = reviewed {
         match crate::lifecycle_plan::execute_reviewed(

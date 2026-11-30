@@ -36,11 +36,7 @@ impl<'a> Overlay<'a> {
         paths: &mut BTreeSet<String>,
         exclude: Option<&Dir>,
     ) -> Result<()> {
-        let identity = |dir: &Dir| -> std::io::Result<_> {
-            let metadata = dir.dir_metadata()?;
-            Ok((metadata.dev(), metadata.ino()))
-        };
-        let excluded = exclude.map(identity).transpose()?;
+        let excluded = exclude.map(dir_identity).transpose()?;
         let prefix = Path::new(prefix);
         let mut pending = vec![PathBuf::new()];
         while let Some(relative) = pending.pop() {
@@ -50,7 +46,7 @@ impl<'a> Overlay<'a> {
             // In-place export still inventories the root. A nested output is destination-only.
             if !relative.as_os_str().is_empty()
                 && let Some(excluded) = excluded
-                && identity(&dir)? == excluded
+                && dir_identity(&dir)? == excluded
             {
                 continue;
             }
@@ -93,6 +89,61 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
+    // A strict ancestor output can replace an input under a different logical name.
+    // Compare open directories so case folding and explicitly selected aliases agree.
+    pub(super) fn check_export_overwrites(
+        &self,
+        output: &Dir,
+        target: &Path,
+        overrides: &BTreeSet<String>,
+    ) -> Result<()> {
+        let source = dir_identity(&self.root)?;
+        if dir_identity(output)? == source {
+            return Ok(());
+        }
+        let embedded = super::embedded_asset_paths("");
+        let paths: Vec<_> = embedded.iter().chain(overrides).map(Path::new).collect();
+        let prefixes: BTreeSet<_> = paths
+            .iter()
+            .flat_map(|p| p.ancestors().skip(1))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        for prefix in prefixes {
+            let dir = match open_asset_directory(output, prefix) {
+                Ok(dir) => dir,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("checking export directory {:?}", target.join(prefix))
+                    });
+                }
+            };
+            if dir_identity(&dir)? != source {
+                continue;
+            }
+            for path in &paths {
+                let Ok(relative) = path.strip_prefix(prefix) else {
+                    continue;
+                };
+                match self.root.symlink_metadata(relative) {
+                    Ok(meta) if meta.is_file() => anyhow::bail!(
+                        "exporting {path:?} to {:?} would overwrite overlay input {relative:?}",
+                        target.join(path)
+                    ),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>> {
         let read = || -> Result<Vec<u8>> {
             let parent = open_asset_directory(
@@ -104,6 +155,11 @@ impl<'a> Overlay<'a> {
         };
         read().with_context(|| format!("reading overlay file {}", self.display_path(path)))
     }
+}
+
+fn dir_identity(dir: &Dir) -> std::io::Result<(u64, u64)> {
+    let meta = dir.dir_metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn read_regular(parent: &Dir, name: &std::ffi::OsStr) -> Result<Vec<u8>> {

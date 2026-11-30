@@ -22,7 +22,7 @@ use super::{
 };
 
 pub async fn handle_list(config: &Config, all: bool) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let current_os = if all {
         detect_os_id().await.ok()
     } else {
@@ -127,7 +127,7 @@ pub(crate) fn print_list(
 }
 
 pub async fn handle_info(config: &Config, item_id: &str) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let os_id = detect_os_id().await?;
     let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
     let runtime = service.runtime();

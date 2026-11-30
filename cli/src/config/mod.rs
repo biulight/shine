@@ -538,13 +538,13 @@ impl AsRef<Path> for Config {
 /// shell deployment mode. This makes built-in, external, and overlay-backed
 /// runs report provenance with the same vocabulary.
 pub fn print_presets_note(config: &Config) {
-    print_presets_note_and_get_overlay(config);
+    print_presets_note_with_overlay(config, config.active_presets_overlay_dir());
 }
 
-pub(crate) fn print_presets_note_and_get_overlay(config: &Config) -> Option<&Path> {
-    let overlay = config.active_presets_overlay_dir();
+pub(crate) fn print_presets_note_and_get_overlay(config: &Config) -> anyhow::Result<Option<&Path>> {
+    let overlay = config.checked_presets_overlay_dir()?;
     print_presets_note_with_overlay(config, overlay);
-    overlay
+    Ok(overlay)
 }
 
 pub(crate) fn print_presets_note_with_overlay(config: &Config, overlay: Option<&Path>) {

@@ -153,7 +153,7 @@ pub use trust::ExternalCodeRequirementReport;
 pub use validation::{
     PRESET_VALIDATION_SCHEMA_VERSION, PresetCategoryValidation, PresetDiagnostic,
     PresetDiagnosticSeverity, PresetValidationReportV1, PresetValidationSummary,
-    validate_preset_migration_candidate, validate_preset_path,
+    capture_preset_migration_path, validate_preset_migration_candidate, validate_preset_path,
 };
 
 /// Fully resolved runtime inputs. Domain code must not rediscover these from

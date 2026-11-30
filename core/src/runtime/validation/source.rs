@@ -5,6 +5,7 @@ use super::{CategoryPath, PresetDiagnostic, PresetSourceScope, error};
 use crate::runtime::{
     FileKind, FileSystemObservationHost, PresetSnapshot, PresetSourceKind, PresetTreeHost,
 };
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 pub(in crate::runtime) async fn load_preset_source_scope(
@@ -51,22 +52,7 @@ pub(in crate::runtime) async fn load_preset_source_scope(
             capture_root,
         )
     })?;
-    let mut builder = PresetSnapshot::builder(PresetSourceKind::External);
-    for (path, bytes, executable) in tree.files {
-        builder
-            .capture_file(
-                PresetSourceKind::External,
-                &repository_root,
-                &path,
-                bytes,
-                executable,
-            )
-            .map_err(|e| error("invalid_preset_path", e.to_string(), &path))?;
-    }
-    let snapshot = builder.build();
-    snapshot
-        .check_tree_paths()
-        .map_err(|e| error("invalid_preset_path", e.to_string(), &repository_root))?;
+    let snapshot = external_snapshot(&repository_root, tree.files)?;
     Ok(PresetSourceScope {
         links: tree.links,
         dependency_entries: tree.dependency_entries,
@@ -77,10 +63,70 @@ pub(in crate::runtime) async fn load_preset_source_scope(
     })
 }
 
-async fn discover_categories(
+fn external_snapshot(
+    repository_root: &Path,
+    files: Vec<(PathBuf, Vec<u8>, bool)>,
+) -> Result<PresetSnapshot, PresetDiagnostic> {
+    let mut builder = PresetSnapshot::builder(PresetSourceKind::External);
+    for (path, bytes, executable) in files {
+        builder
+            .capture_file(
+                PresetSourceKind::External,
+                repository_root,
+                &path,
+                bytes,
+                executable,
+            )
+            .map_err(|e| error("invalid_preset_path", e.to_string(), &path))?;
+    }
+    let snapshot = builder.build();
+    snapshot
+        .check_tree_paths()
+        .map_err(|e| error("invalid_preset_path", e.to_string(), repository_root))?;
+    Ok(snapshot)
+}
+
+/// Capture the explicitly named repository, category or manifest with repository-relative keys.
+pub async fn capture_preset_migration_path(
+    host: &impl PresetTreeHost,
+    path: &Path,
+) -> anyhow::Result<(PresetSnapshot, Option<String>)> {
+    let canonical = host
+        .canonicalize(path)
+        .await
+        .map_err(|e| e.into_anyhow("resolving Preset path"))
+        .with_context(|| format!("resolving Preset path {path:?}"))?;
+    let category = explicit_category(host, &canonical)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    let (capture_root, repository_root) = if let Some(category) = &category {
+        // Direct capture must honor the same exclusions as a walk from the repository.
+        anyhow::ensure!(
+            !is_git_metadata_entry(&category.root) && category.name != "node_modules",
+            "the selected category is excluded from the preset source"
+        );
+        let repository = category
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .context("Preset category has no repository root")?;
+        (category.root.as_path(), repository)
+    } else {
+        (canonical.as_path(), canonical.as_path())
+    };
+    let tree = host
+        .read_preset_tree(capture_root)
+        .await
+        .map_err(|e| e.into_anyhow("capturing preset tree"))?;
+    let snapshot =
+        external_snapshot(repository_root, tree.files).map_err(|e| anyhow::anyhow!(e.message))?;
+    Ok((snapshot, category.map(|c| format!("{}/{}", c.kind, c.name))))
+}
+
+async fn explicit_category(
     host: &impl FileSystemObservationHost,
     path: &Path,
-) -> Result<Vec<CategoryPath>, PresetDiagnostic> {
+) -> Result<Option<CategoryPath>, PresetDiagnostic> {
     let metadata = host.metadata(path).await.map_err(|error_value| {
         error(
             "invalid_input",
@@ -100,9 +146,9 @@ async fn discover_categories(
                 path,
             ));
         }
-        return Ok(vec![category_from_root(
+        return Ok(Some(category_from_root(
             path.parent().expect("canonical file parent"),
-        )?]);
+        )?));
     }
     if metadata.kind != FileKind::Directory {
         return Err(error(
@@ -117,7 +163,17 @@ async fn discover_categories(
         .and_then(|name| name.to_str())
         .is_some_and(is_kind)
     {
-        return Ok(vec![category_from_root(path)?]);
+        return Ok(Some(category_from_root(path)?));
+    }
+    Ok(None)
+}
+
+async fn discover_categories(
+    host: &impl FileSystemObservationHost,
+    path: &Path,
+) -> Result<Vec<CategoryPath>, PresetDiagnostic> {
+    if let Some(category) = explicit_category(host, path).await? {
+        return Ok(vec![category]);
     }
     let mut categories = Vec::new();
     for kind in ["app", "shell", "sys"] {

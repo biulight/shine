@@ -15,7 +15,7 @@ pub async fn handle_info(
     run_generators: bool,
     diff: bool,
 ) -> Result<()> {
-    let overlay = config.active_presets_overlay_dir();
+    let overlay = config.checked_presets_overlay_dir()?;
     print_info_note(config, overlay);
     let mut frontend = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
     print_info(config, &mut frontend, category, run_generators, diff).await
@@ -297,7 +297,7 @@ pub async fn handle_list_with_presets_note(
     config: &Config,
     print_presets_note: bool,
 ) -> Result<()> {
-    let overlay = config.active_presets_overlay_dir();
+    let overlay = config.checked_presets_overlay_dir()?;
     if print_presets_note {
         print_info_note(config, overlay);
     }

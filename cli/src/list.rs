@@ -37,8 +37,12 @@ pub(crate) async fn update_with_frontend(
 }
 
 pub async fn handle_status_list(config: &Config, diff: bool, run_generators: bool) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
-    let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
+    let service = if run_generators {
+        crate::core_runtime::frontend_with_overlay(config, overlay).await?
+    } else {
+        crate::core_runtime::inventory_frontend(config, overlay).await?
+    };
     status_with_frontend(config, service, diff, run_generators).await
 }
 
@@ -55,8 +59,8 @@ pub(crate) async fn status_with_frontend(
 }
 
 pub async fn handle_list(config: &Config) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
-    let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
+    let service = crate::core_runtime::inventory_frontend(config, overlay).await?;
     let inputs = query::collect_inventory(&service).await?;
     render::inventory(inputs)
 }

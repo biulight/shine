@@ -400,7 +400,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         "run self uninstall as the installation user; domain operations request elevation separately"
     );
     let config = Config::load_read_only().await?;
-    let runtime = core_runtime::from_config(&config).await?;
+    let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     let os = sys::detect_os_id().await?;
     let work = inventory(&config, &runtime, &os).await?;
     let preview = Cleanup::capture(&config, &runtime, &os).await?;
@@ -459,7 +459,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         confirm_removal("Remove the displayed legacy service?", yes)?;
         legacy_serve::handle_uninstall().await?;
     }
-    let runtime = core_runtime::from_config(&config).await?;
+    let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     ensure!(
         !inventory(&config, &runtime, &os).await?.any(),
         "managed work remains; retry before removing the program"
@@ -493,7 +493,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             current_config.shine_dir() == config.shine_dir(),
             "configuration root changed; retry"
         );
-        let runtime = core_runtime::from_config(&current_config).await?;
+        let runtime = core_runtime::from_config_for_cleanup(&current_config).await?;
         ensure!(
             !inventory(&current_config, &runtime, &os).await?.any()
                 && Cleanup::capture(&current_config, &runtime, &os).await? == cleanup,
