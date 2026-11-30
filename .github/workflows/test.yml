@@ -54,6 +54,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check code format
         run: cargo fmt -- --check
+      - name: Verify crate publication against a local registry
+        run: mise exec -- python3 scripts/test-publish-crates.py
       - name: Check the package for errors
         run: cargo check --all
       - name: Run workspace doctests

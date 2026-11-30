@@ -35,8 +35,11 @@ How to cut a stable release. Prerequisite reading:
 6. **Commit** as `chore(release): prepare vX.Y.Z` (pre-commit gates must pass).
 7. **Get explicit user approval before pushing anything** (Git Push Policy). Then push the
    branch, tag `vX.Y.Z`, and push the tag.
-8. **`release.yml` takes over**: tests + MSRV → asset build and crate publication → GitHub Release
-   (git-cliff notes) → cargo-binstall verification → automatic `release` → `main` sync PR.
+8. **Follow the tagged workflow.** After tests and MSRV pass, all six platform jobs must build,
+   pass their archive checks, and upload their tarballs before crate publication starts.
+   The workflow verifies `shine-core` on crates.io before publishing `shine-cli`. Once both
+   checksums match, it creates the GitHub Release, verifies cargo-binstall, and opens the
+   stable `release` → `main` sync PR.
    Stable notes cover the previous stable tag through the
    new stable tag as one consolidated release section, excluding intervening RC boundaries and
    `chore(release)` commits.
@@ -45,6 +48,19 @@ For a release candidate, use `X.Y.Z-rc.N` and tag `vX.Y.Z-rc.N`. The workflow pu
 assets as a GitHub prerelease, leaves the latest stable release unchanged, and skips the
 `release` → `main` sync PR. RC notes remain incremental from the immediately preceding versioned
 tag. The moving `preview` release remains a separate daily channel.
+
+## Recovering a partial crate publication
+
+If core was published and CLI failed, rerun the failed jobs for the same tag. The job packages
+each crate from the tagged checkout with the pinned Cargo version and compares the candidate
+`.crate` SHA-256 with the checksum in the crates.io index. A match lets it skip that upload and
+continue. After an upload attempt it polls the index, including when Cargo reports an error.
+
+- **Index lookup failed or timed out.** Check the Cargo and index errors in the job log. Once the
+  registry is reachable and the index has caught up, rerun the failed jobs on the same tag.
+- **SHA-256 conflict.** Stop and compare the tagged source, lockfile, and packaging toolchain
+  with the original publication. Crate versions are immutable. If the intended package contents
+  have changed, prepare a new version and tag through the normal release steps.
 
 ## Post-release checks
 

@@ -7,7 +7,7 @@ All workflows live in `.github/workflows/`.
 | `test.yml` | `workflow_call` only (reused by the others) | Ubuntu runs Bun checks, fmt, `cargo check --all`, workspace doctests, clippy `-D warnings`, and `cargo audit`. A blocking Ubuntu x86_64 / macOS arm64 / Windows x86_64 matrix runs `cargo nextest run --workspace --all-features` natively. |
 | `msrv.yml` | reusable by releases; push/PR to `release` or `main`, manual | `cargo check --locked --workspace` with Rust 1.90; release asset building and crate publishing wait for it |
 | `ci.yml` | push to `release`; PRs to `release`/`main` | calls `test.yml` |
-| `release.yml` | push of a `v*` tag | test + MSRV → per-platform tarballs and crates.io publish → GitHub Release → six-target cargo-binstall verification → stable `release` → `main` sync PR; RC notes are tag-to-tag increments, while stable notes cover the previous stable release through the new stable tag |
+| `release.yml` | push of a `v*` tag | test + MSRV → six checked and uploaded platform tarballs → crates.io publication → GitHub Release → six-target cargo-binstall verification → stable `release` → `main` sync PR. RC notes are tag-to-tag increments, while stable notes cover the previous stable release through the new stable tag. |
 | `preview.yml` | daily cron (00:00 UTC) + manual dispatch | if there are new commits since the `preview` tag: test → build assets → force-move `preview` tag → delete and re-publish the `Preview` prerelease |
 | `package-assets.yml` | `workflow_call` | builds the release tarballs consumed by `release.yml`/`preview.yml` |
 | `docs.yml` | documentation changes pushed to `release`, matching PRs, or manual dispatch | type-checks, checks documentation version retention and resource consistency (including regression tests), checks locale parity, and builds the documentation; non-PR runs deploy to GitHub Pages and, when enabled, the configured documentation server |
@@ -15,6 +15,8 @@ All workflows live in `.github/workflows/`.
 
 Notes:
 
+- The Ubuntu quality job exercises Cargo uploads and retries against a local registry. For a
+  failed tagged publication, follow the [crate recovery steps](release-runbook.md#recovering-a-partial-crate-publication).
 - `test.yml` runs offline release-installer tests on Linux, macOS, and Windows. These execute
   the real scripts with local archives and mocked downloads, including preview selection and
   failure preservation. Unix runners also check the existing shell PATH hints.

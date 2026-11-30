@@ -138,3 +138,4 @@ jobs:
         with:
           name: ${{ matrix.asset_target }}
           path: dist/*.tar.gz
+          if-no-files-found: error
