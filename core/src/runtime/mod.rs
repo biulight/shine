@@ -27,6 +27,7 @@ mod path_text;
 mod planner;
 mod preset;
 mod preset_migration;
+mod preset_tree;
 mod privileged_files;
 mod process_scope;
 mod profile;
@@ -65,9 +66,10 @@ pub use fixture::{
 };
 pub use host::{
     FileKind, FileMetadata, FileSystemHost, FileSystemObservationHost, HostError, HostOperation,
-    NullObserver, PrivilegedFileSystemHost, PrivilegedOperationGuard, ProcessHost, ProcessIo,
-    ProcessOutput, ProcessOutputChunk, ProcessRequest, RealHost, RuntimeEvent, RuntimeInteraction,
-    RuntimeObserver, SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest, SplitDnsState,
+    NullObserver, PresetTreeHost, PrivilegedFileSystemHost, PrivilegedOperationGuard, ProcessHost,
+    ProcessIo, ProcessOutput, ProcessOutputChunk, ProcessRequest, RealHost, RuntimeEvent,
+    RuntimeInteraction, RuntimeObserver, SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest,
+    SplitDnsState,
 };
 pub(crate) use inspection::JournalInspection;
 pub use inspection::{
@@ -387,3 +389,4 @@ pub use bootstrap::{
     PresetSnapshotRequest, PresetSnapshotSource, capture_embedded_preset_snapshot,
     capture_preset_snapshot,
 };
+pub use preset_tree::{PresetTree, read_preset_file_at};

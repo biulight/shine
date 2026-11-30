@@ -2,10 +2,10 @@
 
 use super::{FrontendService, FrontendServiceError};
 use crate::runtime::{
-    CoreRuntime, FileSystemHost, PresetSnapshotRequest, RuntimeContext, capture_preset_snapshot,
+    CoreRuntime, PresetSnapshotRequest, PresetTreeHost, RuntimeContext, capture_preset_snapshot,
 };
 
-impl<H: FileSystemHost> FrontendService<H> {
+impl<H: PresetTreeHost> FrontendService<H> {
     /// The distribution supplies resolved settings and embedded bytes; Core owns source capture.
     pub async fn capture(
         host: H,

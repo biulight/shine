@@ -3,7 +3,7 @@ mod overlay;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
 use overlay::Overlay;
-pub(crate) use overlay::read_overlay_env_catalog;
+pub(crate) use overlay::read_env_catalog;
 use shine_core::runtime::is_git_metadata_entry;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ pub(crate) const ENV_CATALOG_FILE: &str = "env.toml";
 #[derive(rust_embed::RustEmbed)]
 #[folder = "$CARGO_MANIFEST_DIR/presets"]
 #[exclude = "**/.DS_Store"]
+#[exclude = "**/node_modules/**"]
 struct PresetAssets;
 
 /// A live view of the embedded bundle with one explicitly selected overlay.
@@ -404,12 +405,56 @@ mod tests {
     use tokio::fs;
 
     #[test]
-    fn embedded_bundle_excludes_finder_metadata_from_lookup_and_inventory() {
+    fn embedded_bundle_excludes_finder_metadata_and_dependency_trees() {
         assert!(PresetAssets::get("env.toml").is_some());
-        for name in [".DS_Store", "app/.DS_Store"] {
+        for name in [
+            ".DS_Store",
+            "app/.DS_Store",
+            "node_modules/probe",
+            "tooling/node_modules/probe",
+        ] {
             assert!(PresetAssets::get(name).is_none(), "{name}");
         }
-        assert!(!PresetAssets::iter().any(|name| Path::new(name.as_ref()).ends_with(".DS_Store")));
+        assert!(!PresetAssets::iter().any(|name| {
+            let path = Path::new(name.as_ref());
+            path.ends_with(".DS_Store")
+                || path
+                    .parent()
+                    .is_some_and(|dir| dir.components().any(|c| c.as_os_str() == "node_modules"))
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_catalog_uses_open_root_and_requires_a_regular_target() {
+        use std::os::unix::fs::symlink;
+        let temp = make_temp_dir().await;
+        let root = temp.join("base");
+        fs::create_dir(&root).await.unwrap();
+        fs::write(temp.join("catalog"), b"original").await.unwrap();
+        symlink("../catalog", root.join("env.toml")).unwrap();
+        let opened =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        fs::rename(&root, temp.join("old")).await.unwrap();
+        fs::create_dir(&root).await.unwrap();
+        fs::write(root.join("env.toml"), b"replacement")
+            .await
+            .unwrap();
+        assert_eq!(
+            overlay::read_catalog_entry(&opened, true).unwrap().unwrap(),
+            b"original"
+        );
+        fs::remove_file(temp.join("catalog")).await.unwrap();
+        symlink("/dev/null", temp.join("catalog")).unwrap();
+        assert!(overlay::read_catalog_entry(&opened, true).is_err());
+        let leaf = temp.join("old/env.toml");
+        fs::remove_file(&leaf).await.unwrap();
+        fs::create_dir(&leaf).await.unwrap();
+        for follow_links in [false, true] {
+            let error = overlay::read_catalog_entry(&opened, follow_links).unwrap_err();
+            assert_eq!(error.to_string(), "catalog must be a regular file");
+        }
+        fs::remove_dir_all(temp).await.unwrap();
     }
 
     async fn make_temp_dir() -> PathBuf {

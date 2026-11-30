@@ -90,6 +90,15 @@ pub trait FileSystemObservationHost {
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, HostError>> + Send + 'a>>;
 }
 
+/// Additional read-only capability for consumers that capture preset sources.
+pub trait PresetTreeHost: FileSystemObservationHost {
+    /// Enumerate the selected tree and obtain bytes and executable mode from each open regular file.
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>>;
+}
+
 /// Filesystem mutation capability. Security planners deliberately bind only
 /// [`FileSystemObservationHost`].
 pub trait FileSystemHost: FileSystemObservationHost {
@@ -408,6 +417,20 @@ pub trait RuntimeInteraction {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealHost;
+
+impl crate::runtime::PresetTreeHost for RealHost {
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>> {
+        let root = root.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || super::preset_tree::read_real(&root))
+                .await
+                .map_err(|e| HostError::new(std::io::ErrorKind::Other, e))?
+        })
+    }
+}
 
 impl FileSystemObservationHost for RealHost {
     fn canonicalize<'a>(
@@ -1272,12 +1295,7 @@ mod tests {
         )
         .await
         .expect("snapshot capture opened a FIFO");
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("inspecting preset entry")
-        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("inspecting preset entry"));
         assert!(fifo.exists());
         std::fs::remove_dir_all(root).unwrap();
     }

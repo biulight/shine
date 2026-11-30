@@ -4,9 +4,9 @@ use super::validation::{
     PresetSourceScope, load_preset_source_scope, validate_preset_source_scope,
 };
 use super::{
-    AppPlanRequest, CoreRuntime, FileSystemObservationHost, InMemoryHost, OpaqueSecretVersion,
-    PlanningInputVersions, RuntimeContext, RuntimePlatform, ShellPlanRequest,
-    SysBootstrapPlanRequest, SysItemMode, SysManagedPlanRequest,
+    AppPlanRequest, CoreRuntime, InMemoryHost, OpaqueSecretVersion, PlanningInputVersions,
+    PresetTreeHost, RuntimeContext, RuntimePlatform, ShellPlanRequest, SysBootstrapPlanRequest,
+    SysItemMode, SysManagedPlanRequest,
 };
 use crate::lifecycle::LifecycleOperation;
 use crate::plan::{CodeBoundaryV2, PermissionResolutionV1, PlanOperationV1, PlanStepV1, PlanV1};
@@ -162,7 +162,7 @@ fn version_summary(count: usize) -> String {
 }
 
 pub async fn plan_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
     platform: RuntimePlatform,

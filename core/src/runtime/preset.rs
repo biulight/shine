@@ -93,10 +93,15 @@ impl PresetSnapshot {
     }
 
     pub fn iter_files(&self) -> impl Iterator<Item = (&String, &Vec<u8>)> {
+        self.effective_files()
+            .map(|(path, file)| (path, &file.bytes))
+    }
+
+    pub(super) fn effective_files(&self) -> impl Iterator<Item = (&String, &PresetFile)> {
         self.0
             .effective
             .iter()
-            .map(|(path, file)| (path, &file.bytes))
+            .map(|(path, file)| (path, file.as_ref()))
     }
 
     pub fn get(&self, path: &str) -> Option<&[u8]> {
@@ -160,6 +165,30 @@ impl PresetSnapshot {
         Ok(builder.finish())
     }
 
+    /// Validate the complete effective tree before any consumer turns keys back into paths.
+    pub(super) fn check_tree_paths(&self) -> anyhow::Result<()> {
+        self.paths().try_for_each(|key| self.check_member_path(key))
+    }
+
+    fn check_member_path(&self, key: &str) -> anyhow::Result<()> {
+        for part in key.split('/') {
+            let bytes = part.as_bytes();
+            anyhow::ensure!(
+                !matches!(part, "" | "." | "..")
+                    && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'),
+                "invalid preset path {key:?}"
+            );
+        }
+        for (end, _) in key.match_indices('/') {
+            anyhow::ensure!(
+                self.file(&key[..end]).is_none(),
+                "preset file {:?} is also a directory in {key:?}",
+                &key[..end]
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> PresetValidationReport {
         let mut categories = BTreeSet::new();
         let mut issues = Vec::new();
@@ -173,15 +202,11 @@ impl PresetSnapshot {
                 });
                 continue;
             }
-            if components
-                .iter()
-                .any(|component| component.is_empty() || *component == "." || *component == "..")
-            {
+            if let Err(error) = self.check_member_path(path) {
                 issues.push(PresetValidationIssue {
                     code: "invalid_preset_path",
                     path: path.clone(),
-                    message: "preset paths must be normalized and stay inside the snapshot"
-                        .to_string(),
+                    message: error.to_string(),
                 });
                 continue;
             }
@@ -416,6 +441,28 @@ mod tests {
         assert_eq!(
             overlay_digests(false).0.as_hex(),
             "9f9069ebae057d3fc7e0db32bbf9ce1971db190fa6c1e8ffb412a8cc533e888b"
+        );
+    }
+
+    #[test]
+    fn snapshot_tree_checks_portable_components_and_cross_layer_ancestors() {
+        for suffix in ["", ".", "..", "D:folder", "/empty", "nested/../item"] {
+            let snapshot = PresetSnapshot::builder(External)
+                .file(format!("shell/demo/{suffix}"), vec![])
+                .build();
+            assert!(snapshot.check_tree_paths().is_err(), "{suffix:?}");
+        }
+        let snapshot = PresetSnapshot::builder(External)
+            .file("shell/demo/settings", vec![])
+            .overlay_file("shell/demo/settings/common", vec![])
+            .build();
+        assert!(snapshot.check_tree_paths().is_err());
+        assert!(
+            PresetSnapshot::builder(External)
+                .file("shell/demo/v1..2/config", vec![])
+                .build()
+                .check_tree_paths()
+                .is_ok()
         );
     }
 

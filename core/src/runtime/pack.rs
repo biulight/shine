@@ -1,15 +1,14 @@
 //! Deterministic, policy-gated Preset bundle construction.
 
-use super::path_text::{is_git_metadata_entry, preset_path as logical_path};
 use super::validation::{load_preset_source_scope, validate_preset_source_scope};
-use super::{FileKind, FileSystemObservationHost, SysInstall, SysManifest};
+use super::{PresetTreeHost, SysInstall, SysManifest};
 use crate::digest::sha256_hex as sha256;
 use crate::permission::{PermissionDeclarationV1, PermissionPathBaseV1};
 use crate::plan::FilesystemAccessV1;
 use flate2::{Compression, GzBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const PRESET_BUNDLE_SCHEMA_VERSION: u32 = 3;
@@ -56,7 +55,7 @@ pub(crate) struct BundleFileV1 {
 }
 
 pub async fn pack_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
 ) -> PresetPackArtifactV3 {
@@ -75,10 +74,16 @@ pub async fn pack_preset_path(
     if !validation.valid {
         return invalid(Some(target), "preset_validation_failed");
     }
-    let physical = match scan_tree(source_host, &category.root).await {
-        Ok(physical) => physical,
-        Err(code) => return invalid(Some(target), code),
-    };
+    if scope
+        .dependency_entries
+        .iter()
+        .any(|p| p.starts_with(&category.root))
+    {
+        return invalid(Some(target), "node_modules_forbidden");
+    }
+    if scope.links.iter().any(|p| p.starts_with(&category.root)) {
+        return invalid(Some(target), "symlink_forbidden");
+    }
     let prefix = format!("{}/{}/", category.kind, category.name);
     let manifest_bytes = scope
         .snapshot
@@ -87,7 +92,8 @@ pub async fn pack_preset_path(
     let declared = declared_executable_paths(category.kind, manifest_bytes);
     let mut files = Vec::new();
     let mut diagnostics = BTreeSet::new();
-    for (logical, bytes) in scope.snapshot.iter_files() {
+    for (logical, file) in scope.snapshot.effective_files() {
+        let bytes = &file.bytes;
         let Some(relative) = logical.strip_prefix(&prefix) else {
             continue;
         };
@@ -100,7 +106,7 @@ pub async fn pack_preset_path(
         if plaintext_secret_candidate(relative, bytes) {
             diagnostics.insert("plaintext_secret_candidate".to_string());
         }
-        let mode = physical.get(relative).copied().unwrap_or(0o644);
+        let mode = if file.executable { 0o755 } else { 0o644 };
         if relative != "shine.toml"
             && (mode == 0o755 || bytes.starts_with(b"#!"))
             && !declared.contains(relative)
@@ -165,41 +171,6 @@ pub async fn pack_preset_path(
         },
         bytes,
     }
-}
-
-async fn scan_tree(
-    host: &impl FileSystemObservationHost,
-    root: &Path,
-) -> Result<BTreeMap<String, u32>, &'static str> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut files = BTreeMap::new();
-    while let Some(directory) = pending.pop() {
-        let entries = host.read_dir(&directory).await.map_err(|_| "read_failed")?;
-        for entry in entries {
-            let relative = entry.strip_prefix(root).map_err(|_| "path_escape")?;
-            if relative
-                .components()
-                .any(|part| part.as_os_str() == "node_modules")
-            {
-                return Err("node_modules_forbidden");
-            }
-            let metadata = host.metadata(&entry).await.map_err(|_| "read_failed")?;
-            match metadata.kind {
-                FileKind::Symlink => return Err("symlink_forbidden"),
-                _ if is_git_metadata_entry(&entry) => continue,
-                FileKind::Directory => pending.push(entry),
-                FileKind::File => {
-                    let mode = if metadata.unix_mode.unwrap_or(0) & 0o111 != 0 {
-                        0o755
-                    } else {
-                        0o644
-                    };
-                    files.insert(logical_path(relative), mode);
-                }
-            }
-        }
-    }
-    Ok(files)
 }
 
 #[derive(Deserialize)]
@@ -597,6 +568,15 @@ mod tests {
         assert!(manifest.contains("\"schema_version\": 3"));
         assert!(manifest.contains("\"unrestricted_opaque_code\": true"));
         assert!(manifest.contains("\"unisolated_code\": true"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bundle_uses_captured_mode_for_normalized_names() {
+        let host = source("/repo");
+        host.put_file_with_mode(r"/repo/app/demo/tools\helper", b"fixture".to_vec(), 0o755);
+        let artifact = pack_demo(&host, "/repo").await;
+        assert_eq!(artifact.report.diagnostics, ["undeclared_executable_code"]);
     }
 
     #[tokio::test]

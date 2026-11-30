@@ -1,10 +1,9 @@
 //! A live overlay rooted at one open directory. Only its explicitly selected root may be a link.
 use super::{escape_controls, is_git_metadata_entry, is_safe_asset_path};
 use anyhow::{Context, Result, ensure};
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, Metadata, OpenOptions};
+use cap_fs_ext::DirExt;
+use cap_std::fs::{Dir, Metadata};
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) struct Overlay<'a> {
@@ -84,46 +83,85 @@ impl<'a> Overlay<'a> {
                 path.parent().context("overlay path has no parent")?,
             )?;
             let name = path.file_name().context("overlay path has no filename")?;
-            let mut options = OpenOptions::new();
-            options.read(true).follow(FollowSymlinks::No);
-            #[cfg(unix)]
-            cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-            let mut file = parent.open_with(name, &options)?;
-            let metadata = file.metadata()?;
-            ensure!(
-                metadata.is_file() && !is_link(&metadata),
-                "overlay entry must be a regular file"
-            );
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
+            read_regular(&parent, name)
         };
         read().with_context(|| format!("reading overlay file {}", self.display_path(path)))
     }
 }
 
+fn read_regular(parent: &Dir, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
+    shine_core::runtime::read_preset_file_at(parent, name).map(|(bytes, _)| bytes)
+}
+
+/// Full-external catalogs allow relative and absolute links, including targets outside the tree.
+/// Resolve relative targets against the open containing directory at each hop.
+fn read_linked_catalog(root: &Dir, leaf: &Path) -> Result<Vec<u8>> {
+    let mut dir = root.try_clone()?;
+    let mut path = leaf.to_owned();
+    let mut links = 0;
+    loop {
+        if path.is_absolute() {
+            let anchor = path
+                .ancestors()
+                .last()
+                .context("missing catalog path root")?;
+            dir = Dir::open_ambient_dir(anchor, cap_std::ambient_authority())?;
+            path = path.strip_prefix(anchor)?.to_owned();
+        }
+        let mut parts = path.components();
+        let mut next_target = None;
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir => dir = dir.open_parent_dir(cap_std::ambient_authority())?,
+                Component::Normal(name) => {
+                    let metadata = dir.symlink_metadata(name)?;
+                    if is_link(&metadata) {
+                        links += 1;
+                        ensure!(links <= 40, "too many catalog links");
+                        let mut target = dir.read_link_contents(name)?;
+                        if !parts.as_path().as_os_str().is_empty() {
+                            target.push(parts.as_path());
+                        }
+                        next_target = Some(target);
+                        break;
+                    }
+                    if parts.as_path().as_os_str().is_empty() {
+                        ensure!(metadata.is_file(), "catalog must be a regular file");
+                        return read_regular(&dir, name);
+                    }
+                    dir = dir.open_dir_nofollow(name)?;
+                }
+                _ => anyhow::bail!("invalid catalog link target"),
+            }
+        }
+        path = next_target.context("catalog must be a regular file")?;
+    }
+}
+
 /// Only a missing catalog entry allows fallback. Keep a selected root open through lookup.
-pub(crate) fn read_overlay_env_catalog(
-    root: &Path,
-    external_base: bool,
-) -> Result<Option<Vec<u8>>> {
-    let overlay = Overlay::open(root)?;
+pub(crate) fn read_env_catalog(root: &Path, external_base: bool) -> Result<Option<Vec<u8>>> {
+    let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())
+        .with_context(|| format!("opening preset catalog directory {root:?}"))?;
+    read_catalog_entry(&dir, external_base)
+        .with_context(|| format!("reading catalog {:?}", root.join(super::ENV_CATALOG_FILE)))
+}
+
+pub(super) fn read_catalog_entry(dir: &Dir, follow_links: bool) -> Result<Option<Vec<u8>>> {
     let path = Path::new(super::ENV_CATALOG_FILE);
-    let metadata = match overlay.root.symlink_metadata(path) {
+    let metadata = match dir.symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("inspecting catalog {}", overlay.display_path(path)));
-        }
+        Err(error) => return Err(error.into()),
     };
-    // The full-external catalog historically follows an explicitly linked catalog file.
-    if external_base && is_link(&metadata) {
-        return std::fs::read(root.join(path))
-            .map(Some)
-            .with_context(|| format!("reading catalog {}", overlay.display_path(path)));
+    if follow_links && is_link(&metadata) {
+        return read_linked_catalog(dir, path).map(Some);
     }
-    overlay.read(path).map(Some)
+    ensure!(
+        metadata.is_file() && !is_link(&metadata),
+        "catalog must be a regular file"
+    );
+    read_regular(dir, path.as_os_str()).map(Some)
 }
 
 pub(super) fn open_asset_directory(root: &Dir, relative: &Path) -> Result<Dir> {

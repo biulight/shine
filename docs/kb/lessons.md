@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-11-30 — Recheck the source tree at each review boundary
+
+A successful byte comparison for every previously listed file cannot detect new overlay members.
+Recapture the edited categories before migration backup and apply. Capture executable intent with
+file contents so packing and materialization agree on the same input.
+
 ## 2026-11-30 — Keep sensitivity flags and captured file identities intact
 
 An unreadable overlay catalog can hide a custom variable's sensitivity flag. Only a missing

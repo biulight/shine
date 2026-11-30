@@ -944,6 +944,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         {
             return Ok(());
         }
+        self.presets().check_tree_paths()?;
         for category in categories {
             for file in &category.files {
                 let source = self.preset_source_path("shell", &category.name, &file.source_rel);

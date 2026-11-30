@@ -90,6 +90,46 @@ fn snapshot(source: PresetSourceKind, transformed: bool) -> PresetSnapshot {
         .build()
 }
 
+#[tokio::test]
+async fn shell_install_rejects_conflicting_members_before_staging() {
+    let root = std::env::temp_dir().join("shine-shell-tree-memory");
+    let mut context = RuntimeContext::isolated(
+        root.join("home"),
+        root.join("state"),
+        root.join("presets"),
+        root.join("bin"),
+        RuntimePlatform::Linux,
+    );
+    context.is_external_presets = true;
+    let preset = PresetSnapshot::builder(PresetSourceKind::External)
+        .file(
+            "shell/demo/shine.toml",
+            b"[[files]]\nsource='demo.sh'\n".to_vec(),
+        )
+        .file("shell/demo/demo.sh", vec![])
+        .file("shell/demo/settings", vec![])
+        .overlay_file("shell/demo/settings/common", vec![])
+        .build();
+    let runtime = CoreRuntime::new(InMemoryHost::new(), context, preset);
+    let result = runtime
+        .install_shells(ShellLifecycleRequest::default())
+        .await;
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("also a directory")
+    );
+    assert!(
+        runtime
+            .host()
+            .operations()
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+}
+
 async fn installed_runtime(transformed: bool) -> CoreRuntime<InMemoryHost> {
     let root = std::env::temp_dir().join("shine-shell-inspection-memory");
     let mut context = RuntimeContext::isolated(

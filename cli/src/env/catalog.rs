@@ -27,24 +27,27 @@ struct EnvMetadataToml {
 
 pub async fn load(config: &Config) -> Result<BTreeMap<String, EnvMetadata>> {
     if let Some(root) = config.checked_presets_overlay_dir()?
-        && let Some(bytes) = presets::read_overlay_env_catalog(root, config.is_external_presets)?
+        && let Some(bytes) = presets::read_env_catalog(root, config.is_external_presets)?
     {
         return parse(&bytes);
     }
 
     if config.is_external_presets {
-        let path = config.presets_dir().join(ENV_CATALOG_FILE);
-        match fs::symlink_metadata(&path).await {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new());
-            }
-            result => result.with_context(|| format!("inspecting catalog {path:?}"))?,
+        let root = config.presets_dir();
+        if config.allow_missing_presets_root {
+            match fs::symlink_metadata(root).await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(BTreeMap::new());
+                }
+                result => {
+                    result.with_context(|| format!("inspecting catalog directory {root:?}"))?
+                }
+            };
+        }
+        return match presets::read_env_catalog(root, true)? {
+            Some(bytes) => parse(&bytes),
+            None => Ok(BTreeMap::new()),
         };
-        return parse(
-            &fs::read(&path)
-                .await
-                .with_context(|| format!("reading catalog {path:?}"))?,
-        );
     }
     let embedded = presets::read_embedded_asset_bytes(ENV_CATALOG_FILE)
         .context("missing embedded env.toml")?;
@@ -133,6 +136,7 @@ mod tests {
         let root = crate::test_support::make_temp_dir("shine-catalog-external").await;
         let mut config = Config::new_for_test(&root);
         config.is_external_presets = true;
+        fs::create_dir_all(config.presets_dir()).await.unwrap();
         assert!(load(&config).await.unwrap().is_empty());
         write_catalog(
             config.presets_dir(),

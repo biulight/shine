@@ -3,7 +3,7 @@
 use super::authoring::{PresetAuthoringSyntheticState, plan_preset_source_scope_with_analysis};
 use super::path_text::private_absolute_path as private_absolute_fixture_path;
 use super::validation::load_preset_source_scope;
-use super::{FileSystemObservationHost, InMemoryHost, RuntimePlatform};
+use super::{InMemoryHost, PresetTreeHost, RuntimePlatform};
 use crate::plan::{
     EnvironmentSensitivityV1, FilesystemAccessV1, NetworkScopeV1, OpaqueCodeScopeV1, PermissionV1,
     PlanActionV1,
@@ -186,7 +186,7 @@ pub struct PresetTestReportV1 {
 }
 
 pub async fn test_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
 ) -> PresetTestReportV1 {
@@ -200,7 +200,7 @@ pub async fn test_preset_path(
 }
 
 pub(super) async fn test_preset_path_with_analysis(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
     analysis: super::CodeAnalysisSession,

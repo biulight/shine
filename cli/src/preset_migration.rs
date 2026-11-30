@@ -92,7 +92,7 @@ pub async fn handle_migrate(
         }
     }
 
-    let sources = migration_source_observations(&snapshot, &plan.edits);
+    let sources = ReviewedSources::new(path, &snapshot, managed_overlay.as_deref(), &plan.edits);
     let backup = create_backup_set(&shine_dir, &plan.edits, &sources).await?;
     plan.report.backup_set = backup
         .file_name()
@@ -636,9 +636,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn backup_refuses_a_source_changed_after_review() {
+        let guard = env_lock();
         let root = make_temp_dir("shine-preset-source-change").await;
-        let source = root.join("shine.toml");
+        // SAFETY: env_lock restores process-global discovery settings after the test.
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", root.join("state"));
+        }
+        std::env::set_current_dir(&root).unwrap();
+        let source_root = root.join("base");
+        let source = source_root.join("app/demo/shine.toml");
+        tokio::fs::create_dir_all(source.parent().unwrap())
+            .await
+            .unwrap();
         let original = b"original\r\n";
         tokio::fs::write(&source, original).await.unwrap();
         let edit = PresetMigrationEdit {
@@ -649,7 +660,13 @@ mod tests {
             original: original.to_vec(),
             candidate: Some(b"candidate".to_vec()),
         };
-        let sources = BTreeMap::from([(source.clone(), original.to_vec())]);
+        let inputs = migration_inputs(Some(&source_root)).await.unwrap();
+        let sources = ReviewedSources::new(
+            Some(&source_root),
+            &inputs.snapshot,
+            inputs.managed_overlay.as_deref(),
+            std::slice::from_ref(&edit),
+        );
         for current in [b"changed\r\n".as_slice(), b"original\n".as_slice()] {
             tokio::fs::write(&source, current).await.unwrap();
             let error =
@@ -661,38 +678,8 @@ mod tests {
             assert_eq!(tokio::fs::read(&source).await.unwrap(), current);
         }
 
+        drop(guard);
         tokio::fs::remove_dir_all(root).await.unwrap();
-    }
-
-    #[test]
-    fn migration_observations_include_shadowed_base_files() {
-        let snapshot = PresetSnapshot::builder(shine_core::runtime::PresetSourceKind::External)
-            .base_root("/base")
-            .file("app/demo/shine.toml", b"base metadata".to_vec())
-            .file("app/demo/config.toml", b"base payload".to_vec())
-            .overlay_root("/overlay")
-            .overlay_file("app/demo/shine.toml", b"overlay metadata".to_vec())
-            .build();
-        let edits = vec![PresetMigrationEdit {
-            logical_path: "app/demo/shine.toml".to_string(),
-            physical_path: PathBuf::from("/overlay/app/demo/shine.toml"),
-            source_layer: "overlay".to_string(),
-            operations: Vec::new(),
-            original: b"overlay metadata".to_vec(),
-            candidate: None,
-        }];
-
-        let observations = migration_source_observations(&snapshot, &edits);
-
-        assert_eq!(observations.len(), 3);
-        assert_eq!(
-            observations.get(&PathBuf::from("/base/app/demo/shine.toml")),
-            Some(&b"base metadata".to_vec())
-        );
-        assert_eq!(
-            observations.get(&PathBuf::from("/overlay/app/demo/shine.toml")),
-            Some(&b"overlay metadata".to_vec())
-        );
     }
 
     #[test]

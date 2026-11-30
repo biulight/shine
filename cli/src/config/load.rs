@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use tokio::fs;
 
 use super::discovery::{
-    find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
+    PresetRoot, find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
     resolve_config_presets_path, resolve_runtime_config_dirs,
 };
 use super::env_layer::{deserialize_env_values, parse_env_descriptions};
@@ -201,7 +201,7 @@ impl Config {
         } else {
             effective_presets.clone()
         };
-        let (shine_dir, presets_dir, is_external_presets) = resolve_runtime_config_dirs(
+        let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
             &default_shine_dir,
             &default_presets_dir,
             runtime_presets.as_deref(),
@@ -213,7 +213,8 @@ impl Config {
         config.shine_dir = shine_dir;
         config.presets_dir = presets_dir;
         config.bin_dir = config.shine_dir.join("bin");
-        config.is_external_presets = is_external_presets;
+        config.is_external_presets = root_selection != PresetRoot::Embedded;
+        config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
 
         config.reject_removed_global_env_file().await?;
         if initialize {
@@ -311,7 +312,7 @@ impl Config {
             .as_deref()
             .map(|path| resolve_config_presets_path(path, &config_dir));
 
-        let (shine_dir, presets_dir, is_external_presets) = resolve_runtime_config_dirs(
+        let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
             &default_shine_dir,
             &default_presets_dir,
             toml_presets.as_deref(),
@@ -349,7 +350,8 @@ impl Config {
             config.presets_dir = presets_dir;
             config.bin_dir = bin_dir;
             config.home_dir = home_dir;
-            config.is_external_presets = is_external_presets;
+            config.is_external_presets = root_selection != PresetRoot::Embedded;
+            config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
             config.resolve_presets_overlay_dir(&config_dir);
             config.resolve_managed_overlay_dir();
             if let Some(path) = config.app_default_dest_root_override.as_deref() {
@@ -374,7 +376,8 @@ impl Config {
                 presets_dir,
                 bin_dir,
                 home_dir,
-                is_external_presets,
+                is_external_presets: root_selection != PresetRoot::Embedded,
+                allow_missing_presets_root: root_selection == PresetRoot::StateDefault,
                 config_inputs: vec![global_input],
                 ..Config::default()
             };

@@ -2,12 +2,11 @@
 //!
 //! Frontends provide distribution-owned embedded bytes and resolved settings.
 //! External directory discovery and snapshot construction stay reusable and
-//! testable by observing the selected host through `FileSystemHost`.
+//! testable by observing the selected host through `PresetTreeHost`.
 
-use super::path_text::is_git_metadata_entry;
 use super::preset::PresetSnapshotBuilder;
-use super::{FileKind, FileSystemHost, PresetSnapshot, PresetSourceKind};
-use anyhow::{Context, Result};
+use super::{FileKind, PresetSnapshot, PresetSourceKind, PresetTreeHost};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -35,7 +34,7 @@ fn embedded_snapshot_builder(files: Vec<(String, Vec<u8>)>) -> PresetSnapshotBui
 }
 
 pub async fn capture_preset_snapshot(
-    host: &impl FileSystemHost,
+    host: &impl PresetTreeHost,
     request: PresetSnapshotRequest,
 ) -> Result<PresetSnapshot> {
     let mut builder = match request.source {
@@ -51,12 +50,14 @@ pub async fn capture_preset_snapshot(
         let root = resolve_preset_root(host, &root).await?;
         capture_preset_tree(host, &root, PresetSourceKind::Overlay, &mut builder).await?;
     }
-    Ok(builder.build())
+    let snapshot = builder.build();
+    snapshot.check_tree_paths()?;
+    Ok(snapshot)
 }
 
 // Resolve only the selected root. Links inside the tree remain excluded, and
 // origins bind the resolved source so retargeting a link changes development trust.
-async fn resolve_preset_root(host: &impl FileSystemHost, root: &Path) -> Result<PathBuf> {
+async fn resolve_preset_root(host: &impl PresetTreeHost, root: &Path) -> Result<PathBuf> {
     match host.metadata(root).await {
         // Preserve existing lexical origins for ordinary directories (for
         // example macOS /var versus /private/var) and their stored receipts.
@@ -81,58 +82,18 @@ async fn resolve_preset_root(host: &impl FileSystemHost, root: &Path) -> Result<
 }
 
 async fn capture_preset_tree(
-    host: &impl FileSystemHost,
+    host: &impl PresetTreeHost,
     root: &Path,
     layer: PresetSourceKind,
     builder: &mut PresetSnapshotBuilder,
 ) -> Result<()> {
-    match host.metadata(root).await {
-        Ok(metadata) if metadata.kind == FileKind::Directory => {}
-        Ok(_) => return Ok(()),
+    let tree = match host.read_preset_tree(root).await {
+        Ok(tree) => tree,
         Err(error) if error.is_not_found() => return Ok(()),
-        Err(error) => return Err(error.into_anyhow("inspecting preset root")),
-    }
-
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let mut entries = host
-            .read_dir(&directory)
-            .await
-            .map_err(|error| error.into_anyhow("reading preset directory"))
-            .with_context(|| format!("reading preset directory {}", directory.display()))?;
-        entries.sort();
-        for path in entries {
-            if is_git_metadata_entry(&path) {
-                continue;
-            }
-            let metadata = host
-                .metadata(&path)
-                .await
-                .map_err(|error| error.into_anyhow("inspecting preset entry"))
-                .with_context(|| format!("inspecting preset entry {}", path.display()))?;
-            match metadata.kind {
-                FileKind::Directory => {
-                    if path.file_name().is_none_or(|name| name != "node_modules") {
-                        pending.push(path);
-                    }
-                }
-                FileKind::File => {
-                    let bytes = host
-                        .read(&path)
-                        .await
-                        .map_err(|error| error.into_anyhow("reading preset file"))
-                        .with_context(|| format!("reading preset file {}", path.display()))?;
-                    builder.capture_file(
-                        layer,
-                        root,
-                        &path,
-                        bytes,
-                        metadata.unix_mode.unwrap_or(0) & 0o111 != 0,
-                    )?;
-                }
-                FileKind::Symlink => {}
-            }
-        }
+        Err(error) => return Err(error.into_anyhow("capturing preset tree")),
+    };
+    for (path, bytes, executable) in tree.files {
+        builder.capture_file(layer, root, &path, bytes, executable)?;
     }
     Ok(())
 }
@@ -140,7 +101,7 @@ async fn capture_preset_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::InMemoryHost;
+    use crate::runtime::{FileSystemHost, InMemoryHost};
 
     async fn capture_external(
         host: &InMemoryHost,

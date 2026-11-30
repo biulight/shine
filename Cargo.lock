@@ -1805,6 +1805,8 @@ name = "shine-core"
 version = "2.13.0"
 dependencies = [
  "anyhow",
+ "cap-fs-ext",
+ "cap-std",
  "flate2",
  "hmac",
  "jsonc-parser",

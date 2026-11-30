@@ -168,6 +168,9 @@ pub struct Config {
     /// assets. Shell deployment then follows `external_shell_mode`.
     #[serde(skip)]
     pub is_external_presets: bool,
+    /// The implicit state-local presets directory can be absent before first use.
+    #[serde(skip)]
+    pub(crate) allow_missing_presets_root: bool,
     /// Retired coarse App trust flag, read only to emit a migration warning.
     #[serde(rename = "allow_app_hooks", default, skip_serializing)]
     pub legacy_allow_app_hooks: bool,
@@ -355,6 +358,7 @@ impl Config {
             managed_overlay_dir: None,
             app_default_dest_root_override: None,
             is_external_presets: false,
+            allow_missing_presets_root: false,
             legacy_allow_app_hooks: false,
             legacy_allow_sys_code: false,
             sync_terminal_theme: default_sync_terminal_theme(),
@@ -608,6 +612,7 @@ impl Default for Config {
             managed_overlay_dir: None,
             app_default_dest_root_override: None,
             is_external_presets: false,
+            allow_missing_presets_root: false,
             legacy_allow_app_hooks: false,
             legacy_allow_sys_code: false,
             sync_terminal_theme: default_sync_terminal_theme(),

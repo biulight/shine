@@ -134,6 +134,74 @@ fn insert_parent_dirs(nodes: &mut BTreeMap<PathBuf, MemoryNode>, path: &Path) {
     }
 }
 
+struct MemoryDirectory<'a> {
+    path: PathBuf,
+    state: &'a MemoryState,
+}
+
+impl super::preset_tree::PresetDirectory for MemoryDirectory<'_> {
+    fn names(&self) -> anyhow::Result<Vec<std::ffi::OsString>> {
+        Ok(self
+            .state
+            .nodes
+            .keys()
+            .filter(|p| p.parent() == Some(&self.path))
+            .filter_map(|p| p.file_name().map(ToOwned::to_owned))
+            .collect())
+    }
+    fn kind(&self, name: &std::ffi::OsStr) -> anyhow::Result<FileKind> {
+        Ok(match self.state.nodes[&self.path.join(name)] {
+            MemoryNode::File(_) => FileKind::File,
+            MemoryNode::Directory => FileKind::Directory,
+            MemoryNode::Symlink(_) => FileKind::Symlink,
+        })
+    }
+    fn child(&self, name: &std::ffi::OsStr) -> anyhow::Result<Self> {
+        Ok(Self {
+            path: self.path.join(name),
+            state: self.state,
+        })
+    }
+    fn regular(&self, name: &std::ffi::OsStr) -> anyhow::Result<(Vec<u8>, bool)> {
+        let path = self.path.join(name);
+        let MemoryNode::File(bytes) = &self.state.nodes[&path] else {
+            anyhow::bail!("expected regular file")
+        };
+        Ok((
+            bytes.clone(),
+            self.state.modes.get(&path).copied().unwrap_or(0) & 0o111 != 0,
+        ))
+    }
+}
+
+impl crate::runtime::PresetTreeHost for InMemoryHost {
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().expect("in-memory host lock");
+            if !matches!(state.nodes.get(root), Some(MemoryNode::Directory)) {
+                return Err(not_found(root));
+            }
+            let tree = super::preset_tree::walk(
+                root,
+                MemoryDirectory {
+                    path: root.to_owned(),
+                    state: &state,
+                },
+            )
+            .map_err(|e| HostError::new(std::io::ErrorKind::InvalidData, e))?;
+            state.operations.extend(
+                tree.files
+                    .iter()
+                    .map(|(p, _, _)| HostOperation::Read(p.clone())),
+            );
+            Ok(tree)
+        })
+    }
+}
+
 impl FileSystemObservationHost for InMemoryHost {
     fn canonicalize<'a>(
         &'a self,

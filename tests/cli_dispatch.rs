@@ -498,6 +498,33 @@ fn env_list_checks_the_selected_catalog_before_printing_values() {
     }
 }
 
+#[test]
+fn env_list_requires_the_explicit_base_directory_even_at_the_state_default_path() {
+    let fixture = Fixture::new();
+    let project = fixture.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let presets = fixture.0.join("state/presets");
+    fs::write(
+        project.join("shine.config.toml"),
+        format!("presets_dir = {:?}\n", presets.to_str().unwrap()),
+    )
+    .unwrap();
+    let list = || {
+        fixture
+            .command()
+            .current_dir(&project)
+            .args(["env", "list"])
+            .output()
+            .unwrap()
+    };
+    let missing = list();
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert!(fixture.run_no_color(&["env", "list"]).status.success());
+    assert!(!presets.exists());
+    fs::create_dir_all(&presets).unwrap();
+    assert!(list().status.success());
+}
+
 #[cfg(unix)]
 #[test]
 fn migration_and_authoring_reject_colliding_native_preset_paths() {

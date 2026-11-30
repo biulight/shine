@@ -332,8 +332,9 @@ bugs. Check this list before changing the modules named in each entry.
 - **Preset source migration is reviewed, metadata-only, and backup-first.** `shine preset migrate`
   derives candidates from one immutable effective snapshot, preserves unchanged TOML formatting,
   uniform LF/CRLF style and final-newline presence on rewritten metadata, validates candidates
-  authoritatively, renders diffs through a CLI-only side channel, and rechecks source SHA-256
-  immediately before backup and apply. Its versioned report contains only logical
+  authoritatively, renders diffs through a CLI-only side channel, and recaptures both layers
+  immediately before backup and apply. The edited categories must retain the same members, origins,
+  executable flags and bytes, including shadowed files. Its versioned report contains only logical
   targets, source layers, actions, stable codes, schema versions, hashes, and summary counts—never
   file content, diffs, private values, or physical checkout paths. Mixed LF/CRLF blocks rewrites
   until the author chooses a style. Dry-run creates no directory or file. Apply requires default-No

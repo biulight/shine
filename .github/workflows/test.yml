@@ -123,9 +123,11 @@ jobs:
       - name: Execute rust tests
         if: runner.os != 'Linux'
         run: mise exec -- cargo nextest run --workspace --all-features --target ${{ matrix.target }} --no-fail-fast
-      - name: Seed ignored Finder metadata for the embedded bundle test
+      - name: Seed ignored files for the embedded bundle test
         if: runner.os == 'Linux'
-        run: touch presets/.DS_Store presets/app/.DS_Store
+        run: |
+          mkdir -p presets/node_modules presets/tooling/node_modules
+          touch presets/.DS_Store presets/app/.DS_Store presets/node_modules/probe presets/tooling/node_modules/probe
       - name: Execute Rust tests with coverage
         if: runner.os == 'Linux'
         env:

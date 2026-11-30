@@ -2,8 +2,7 @@
 
 use super::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
 use super::{
-    CoreRuntime, FileSystemObservationHost, InMemoryHost, PresetSnapshot, RuntimeContext,
-    RuntimePlatform,
+    CoreRuntime, InMemoryHost, PresetSnapshot, PresetTreeHost, RuntimeContext, RuntimePlatform,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -76,6 +75,8 @@ pub(super) struct CategoryPath {
 
 #[derive(Clone)]
 pub(super) struct PresetSourceScope {
+    pub(super) links: Vec<PathBuf>,
+    pub(super) dependency_entries: Vec<PathBuf>,
     pub(super) canonical: PathBuf,
     pub(super) categories: Vec<CategoryPath>,
     pub(super) repository_root: PathBuf,
@@ -83,7 +84,7 @@ pub(super) struct PresetSourceScope {
 }
 
 pub async fn validate_preset_path(
-    host: &impl FileSystemObservationHost,
+    host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
 ) -> PresetValidationReportV1 {

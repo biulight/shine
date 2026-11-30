@@ -23,6 +23,16 @@ pub(super) struct ObservationOnlyHost(pub(super) InMemoryHost);
 
 type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, HostError>> + Send + 'a>>;
 
+impl crate::runtime::PresetTreeHost for ObservationOnlyHost {
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::runtime::PresetTree, HostError>> + Send + 'a>>
+    {
+        self.0.read_preset_tree(root)
+    }
+}
+
 impl FileSystemObservationHost for ObservationOnlyHost {
     fn canonicalize<'a>(&'a self, path: &'a Path) -> ReadFuture<'a, PathBuf> {
         self.0.canonicalize(path)
