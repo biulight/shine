@@ -206,8 +206,7 @@ where
             let prefix = format!("app/{category}/");
             if !self
                 .presets
-                .files()
-                .keys()
+                .paths()
                 .any(|logical| logical.starts_with(&prefix))
             {
                 continue;

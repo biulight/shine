@@ -27,6 +27,8 @@ confidence-threshold = 0.8
 exceptions = [
   # serde_json's default hasher; reviewed upstream Zlib notice is retained in its source.
   { allow = ["Zlib"], name = "foldhash", version = "=0.2.0" },
+  # cap-primitives' Windows helper ships Apache 2.0 with the LLVM linking exception.
+  { allow = ["Apache-2.0 WITH LLVM-exception"], name = "winx", version = "=0.36.4" },
 ]
 
 [licenses.private]

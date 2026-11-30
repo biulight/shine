@@ -73,7 +73,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             let prefix = format!("shell/{}/", category.name);
             let effective_logicals = self.effective_shell_cache_logicals(category)?;
             let mut files = Vec::new();
-            for (logical, bytes) in self.presets().files().iter().filter(|(logical, _)| {
+            for (logical, bytes) in self.presets().iter_files().filter(|(logical, _)| {
                 logical.starts_with(&prefix) && effective_logicals.contains(*logical)
             }) {
                 let destination = self.context().presets_dir.join(logical);

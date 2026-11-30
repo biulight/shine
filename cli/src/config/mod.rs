@@ -459,15 +459,33 @@ impl Config {
     }
 
     pub fn active_presets_overlay_dir(&self) -> Option<&Path> {
+        self.presets_overlay_dir_override.as_deref().or_else(|| {
+            self.managed_overlay_dir
+                .as_deref()
+                .filter(|dir| dir.exists())
+        })
+    }
+
+    pub(crate) fn export_overlay_dir(&self) -> anyhow::Result<Option<&Path>> {
+        use anyhow::Context;
         if let Some(dir) = self.presets_overlay_dir_override.as_deref() {
-            return Some(dir);
+            return Ok(Some(dir));
         }
-        // A Git-managed overlay only counts as active once its checkout exists
-        // on disk. Until the first `shine preset pull` clones it, resolution falls back
-        // to the base presets source.
-        self.managed_overlay_dir
-            .as_deref()
-            .filter(|dir| dir.exists())
+        let Some(dir) = self.managed_overlay_dir.as_deref() else {
+            return Ok(None);
+        };
+        // Only an unmaterialized checkout is optional. Opening an existing but
+        // broken root alias must report the same error as any manual overlay.
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => Ok(Some(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "inspecting managed overlay {}",
+                    crate::output::escape_controls(&dir.display().to_string())
+                )
+            }),
+        }
     }
 
     /// Git source for a shine-managed overlay, if configured: `(url, branch,

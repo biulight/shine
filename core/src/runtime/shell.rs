@@ -705,8 +705,7 @@ impl<H> CoreRuntime<H> {
     ) -> BTreeMap<PathBuf, (u64, bool)> {
         let prefix = format!("shell/{category}/");
         self.presets()
-            .files()
-            .iter()
+            .iter_files()
             .filter_map(|(logical, bytes)| {
                 logical.strip_prefix(&prefix).map(|relative| {
                     (
@@ -728,8 +727,7 @@ impl<H> CoreRuntime<H> {
     pub(super) fn shell_snapshot_files(&self, category: &str) -> Vec<ShellSnapshotFile> {
         let prefix = format!("shell/{category}/");
         self.presets()
-            .files()
-            .iter()
+            .iter_files()
             .filter_map(|(logical, bytes)| {
                 logical
                     .strip_prefix(&prefix)
@@ -865,8 +863,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         let mut report = ShellCacheReport::default();
         for (logical, bytes) in self
             .presets()
-            .files()
-            .iter()
+            .iter_files()
             .filter(|(path, _)| *path == prefix || path.starts_with(&format!("{prefix}/")))
         {
             let destination = self.context().presets_dir.join(logical);
@@ -1280,8 +1277,7 @@ impl<H> CoreRuntime<H> {
         let prefix = format!("shell/{}/", category.name);
         let mut selected = self
             .presets()
-            .files()
-            .keys()
+            .paths()
             .filter(|logical| logical.starts_with(&prefix))
             .cloned()
             .collect::<BTreeSet<_>>();

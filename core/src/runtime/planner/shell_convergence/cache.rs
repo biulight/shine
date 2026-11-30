@@ -22,7 +22,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let mut cache_updated = false;
             let mut cache_conflict = false;
             let mut cache_rollback_occupied = false;
-            for (logical, desired) in self.presets().files().iter().filter(|(logical, _)| {
+            for (logical, desired) in self.presets().iter_files().filter(|(logical, _)| {
                 logical.starts_with(&prefix) && effective_logicals.contains(*logical)
             }) {
                 let destination = self.context().presets_dir.join(logical);

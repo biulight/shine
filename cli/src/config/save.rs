@@ -45,7 +45,7 @@ impl Config {
         Ok(())
     }
 
-    fn serialize_table_for_save(&self) -> Result<toml::Table> {
+    pub(super) fn serialize_table_for_save(&self) -> Result<toml::Table> {
         let table = self.serialize_effective_table()?;
         let mut sparse = if let Some(state) = &self.save_state {
             let mut sparse = state.original.clone();

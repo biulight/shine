@@ -1,5 +1,7 @@
+mod overlay;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
+use overlay::Overlay;
 use shine_core::runtime::is_git_metadata_entry;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,10 +25,10 @@ impl<'a> PresetAssetReader<'a> {
     }
 
     pub fn asset_paths(&self, prefix: &str) -> Vec<String> {
-        let normalized = prefix.trim_end_matches('/');
-        let mut paths: BTreeSet<_> = embedded_asset_paths(normalized).into_iter().collect();
-        if let Some(dir) = self.overlay_dir {
-            collect_overlay_paths(dir, normalized, &mut paths);
+        let prefix = prefix.trim_end_matches('/');
+        let mut paths: BTreeSet<_> = embedded_asset_paths(prefix).into_iter().collect();
+        if let Some(overlay) = self.overlay_dir.and_then(|path| Overlay::open(path).ok()) {
+            let _ = overlay.collect_paths(prefix, &mut paths);
         }
         paths.into_iter().collect()
     }
@@ -35,15 +37,10 @@ impl<'a> PresetAssetReader<'a> {
         if !is_safe_asset_path(path) {
             return None;
         }
-        if let Some(dir) = self.overlay_dir {
-            let overlay_path = dir.join(path);
-            if overlay_path.is_file()
-                && let Ok(bytes) = std::fs::read(&overlay_path)
-            {
-                return Some(bytes);
-            }
-        }
-        read_embedded_asset_bytes(path)
+        self.overlay_dir
+            .and_then(|root| Overlay::open(root).ok())
+            .and_then(|overlay| overlay.read(Path::new(path)).ok())
+            .or_else(|| read_embedded_asset_bytes(path))
     }
 }
 
@@ -84,49 +81,6 @@ pub fn read_embedded_asset_bytes(path: &str) -> Option<Vec<u8>> {
     PresetAssets::get(path).map(|file| file.data.as_ref().to_vec())
 }
 
-fn collect_overlay_paths(root: &Path, prefix: &str, out: &mut BTreeSet<String>) {
-    let prefix_path = root.join(prefix);
-    if contains_git_metadata(prefix) || !prefix_path.is_dir() {
-        return;
-    }
-
-    let mut stack = vec![prefix_path];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if is_git_metadata_entry(&path) {
-                continue;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                if entry.file_name() == "node_modules" {
-                    continue;
-                }
-                stack.push(path);
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let Some(rel) = rel.to_str() else {
-                continue;
-            };
-            let rel = rel.replace('\\', "/");
-            if is_safe_asset_path(&rel) {
-                out.insert(rel);
-            }
-        }
-    }
-}
-
 fn contains_git_metadata(path: &str) -> bool {
     Path::new(path)
         .components()
@@ -137,18 +91,58 @@ fn is_safe_asset_path(path: &str) -> bool {
     !path.contains("..") && !Path::new(path).is_absolute() && !contains_git_metadata(path)
 }
 
-impl PresetAssetReader<'_> {
-    /// Extract all assets from the embedded bundle and the selected overlay.
+pub(crate) struct PresetExport<'a> {
+    overlay: Option<Overlay<'a>>,
+    overrides: BTreeSet<String>,
+}
+
+impl<'a> PresetAssetReader<'a> {
+    pub(crate) fn prepare_export(&self) -> Result<PresetExport<'a>> {
+        let overlay = self.overlay_dir.map(Overlay::open).transpose()?;
+        let mut overrides = BTreeSet::new();
+        if let Some(overlay) = &overlay {
+            overlay.collect_paths("", &mut overrides)?;
+        }
+        Ok(PresetExport { overlay, overrides })
+    }
+
     pub async fn extract_all(&self, target_dir: &Path, overwrite: bool) -> Result<ExtractReport> {
+        self.prepare_export()?.extract(target_dir, overwrite).await
+    }
+}
+
+impl PresetExport<'_> {
+    pub(crate) async fn extract(
+        &self,
+        target_dir: &Path,
+        overwrite: bool,
+    ) -> Result<ExtractReport> {
+        let paths: BTreeSet<_> = embedded_asset_paths("")
+            .into_iter()
+            .chain(self.overrides.iter().cloned())
+            .collect();
         extract_matching(
-            self.asset_paths(""),
+            paths,
             |_| true,
-            |path| self.read_asset_bytes(path),
+            |path| {
+                if let Some(overlay) = &self.overlay
+                    && self.overrides.contains(path)
+                {
+                    overlay.read(Path::new(path))
+                } else {
+                    embedded_export_bytes(path)
+                }
+            },
             target_dir,
             overwrite,
         )
         .await
     }
+}
+
+fn embedded_export_bytes(path: &str) -> Result<Vec<u8>> {
+    read_embedded_asset_bytes(path)
+        .with_context(|| format!("preset asset missing: {}", escape_controls(path)))
 }
 
 /// Extract one prefix from the binary's embedded preset bundle only.
@@ -162,7 +156,7 @@ pub async fn extract_embedded_prefix(
     extract_matching(
         embedded_asset_paths(""),
         |p| p.starts_with(filter.as_str()),
-        read_embedded_asset_bytes,
+        embedded_export_bytes,
         target_dir,
         overwrite,
     )
@@ -172,7 +166,7 @@ pub async fn extract_embedded_prefix(
 async fn extract_matching(
     paths: impl IntoIterator<Item = String>,
     predicate: impl Fn(&str) -> bool,
-    read: impl Fn(&str) -> Option<Vec<u8>>,
+    read: impl Fn(&str) -> Result<Vec<u8>>,
     target_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
@@ -207,7 +201,7 @@ async fn extract_matching(
             continue;
         }
 
-        let file = read(relative).with_context(|| format!("preset asset missing: {relative}"))?;
+        let file = read(relative)?;
 
         if !write_extracted_file(
             &root,
@@ -433,7 +427,7 @@ mod tests {
             let result = extract_matching(
                 ["app/demo/config".to_string()],
                 |_| true,
-                |_| Some(b"preset contents".to_vec()),
+                |_| Ok(b"preset contents".to_vec()),
                 &target,
                 force,
             )
@@ -466,7 +460,7 @@ mod tests {
         extract_matching(
             ["config".to_string()],
             |_| true,
-            |_| Some(b"preset contents".to_vec()),
+            |_| Ok(b"preset contents".to_vec()),
             &target,
             true,
         )
@@ -489,7 +483,7 @@ mod tests {
             extract_matching(
                 ["config".to_string()],
                 |_| true,
-                move |_| Some(contents.clone()),
+                move |_| Ok(contents.clone()),
                 &root,
                 false,
             )
@@ -519,7 +513,7 @@ mod tests {
             extract_matching(
                 [name.to_string()],
                 |_| true,
-                |_| Some(b"new".to_vec()),
+                |_| Ok(b"new".to_vec()),
                 &root,
                 true,
             )
@@ -536,13 +530,13 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn extraction_rejects_windows_junction_parents() {
+    async fn extraction_excludes_windows_junctions_in_sources_and_destinations() {
         let root = make_temp_dir().await;
         let target = root.join("output");
         let outside = root.join("outside");
         fs::create_dir_all(&target).await.unwrap();
         fs::create_dir_all(&outside).await.unwrap();
-        let link = target.join("linked");
+        let link = target.join("shell");
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
@@ -551,15 +545,26 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let result = extract_matching(
-            ["linked/config".to_string()],
+            ["shell/config".to_string()],
             |_| true,
-            |_| Some(b"preset".to_vec()),
+            |_| Ok(b"preset".to_vec()),
             &target,
             true,
         )
         .await;
         assert!(result.is_err());
         assert!(!outside.join("config").exists());
+        let key = "shell/proxy/set_proxy.sh";
+        fs::create_dir_all(outside.join("proxy")).await.unwrap();
+        fs::write(outside.join("proxy/set_proxy.sh"), b"outside overlay")
+            .await
+            .unwrap();
+        let reader = PresetAssetReader::new(Some(&target));
+        let exported = root.join("exported");
+        reader.extract_all(&exported, false).await.unwrap();
+        let builtin = read_embedded_asset_bytes(key).unwrap();
+        assert_eq!(reader.read_asset_bytes(key).unwrap(), builtin);
+        assert_eq!(fs::read(exported.join(key)).await.unwrap(), builtin);
         fs::remove_dir(link).await.unwrap();
         fs::remove_dir_all(root).await.unwrap();
     }
@@ -680,7 +685,28 @@ mod tests {
         )
         .unwrap();
         symlink(overlay.join("shell/personal"), overlay.join("shell/linked")).unwrap();
+        symlink(
+            overlay.join("shell/personal/real.sh"),
+            overlay.join("env.toml"),
+        )
+        .unwrap();
+        symlink(overlay.join("shell/personal"), overlay.join("shell/proxy")).unwrap();
+        fs::write(
+            overlay.join("shell/personal/set_proxy.sh"),
+            b"outside selected category",
+        )
+        .await
+        .unwrap();
         let reader = PresetAssetReader::new(Some(&alias));
+        let output = root.join("export");
+        reader.extract_all(&output, false).await.unwrap();
+        for key in ["env.toml", "shell/proxy/set_proxy.sh"] {
+            assert_eq!(reader.read_asset_bytes(key), read_embedded_asset_bytes(key));
+            assert_eq!(
+                fs::read(output.join(key)).await.unwrap(),
+                read_embedded_asset_bytes(key).unwrap()
+            );
+        }
         let paths = reader.asset_paths("shell");
         assert!(paths.contains(&"shell/personal/real.sh".to_string()));
         assert!(
@@ -692,6 +718,54 @@ mod tests {
             reader.read_asset_bytes("shell/personal/real.sh").unwrap(),
             b"real"
         );
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_export_keeps_the_directory_selected_through_a_root_alias() {
+        let root = make_temp_dir().await;
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        let alias = root.join("alias");
+        for (dir, contents) in [(&original, "selected"), (&replacement, "replacement")] {
+            fs::create_dir(dir).await.unwrap();
+            fs::write(dir.join("env.toml"), contents).await.unwrap();
+        }
+        #[cfg(unix)]
+        let link = |target: &Path| std::os::unix::fs::symlink(target, &alias).unwrap();
+        #[cfg(windows)]
+        let link = |target: &Path| {
+            assert!(
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&alias)
+                    .arg(target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        link(&original);
+        let export = PresetAssetReader::new(Some(&alias))
+            .prepare_export()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(&alias).await.unwrap();
+            // Also replace the resolved path, so caching a canonical path would fail.
+            fs::rename(&original, root.join("retired")).await.unwrap();
+            fs::rename(&replacement, &original).await.unwrap();
+            link(&original);
+        }
+        #[cfg(windows)]
+        {
+            fs::remove_dir(&alias).await.unwrap();
+            link(&replacement);
+        }
+        let out = root.join("export");
+        export.extract(&out, true).await.unwrap();
+        assert_eq!(fs::read(out.join("env.toml")).await.unwrap(), b"selected");
+        drop(export);
         fs::remove_dir_all(root).await.unwrap();
     }
 

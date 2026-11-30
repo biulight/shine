@@ -116,7 +116,7 @@ pub fn plan_preset_migration(
     let mut diagnostics = Vec::new();
     let mut categories = BTreeSet::new();
 
-    for logical in snapshot.files().keys() {
+    for logical in snapshot.paths() {
         let Some(target) = category_target(logical) else {
             continue;
         };
@@ -667,7 +667,7 @@ fn diagnostic_source_layer(snapshot: &PresetSnapshot, target: &str) -> Option<St
         return Some(source_layer(snapshot, &direct).to_string());
     }
     if kind == "sys" {
-        for (logical, bytes) in snapshot.files() {
+        for (logical, bytes) in snapshot.iter_files() {
             if !logical.starts_with("sys/") || !logical.ends_with("/shine.toml") {
                 continue;
             }

@@ -550,8 +550,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         let mut files = Vec::new();
                         for logical in self
                             .presets()
-                            .files()
-                            .keys()
+                            .paths()
                             .filter(|logical| logical.starts_with(&prefix))
                         {
                             let destination = self.context().presets_dir.join(logical);

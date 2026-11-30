@@ -80,6 +80,9 @@ pub async fn handle_preset_export(
     use anyhow::Context as _;
 
     let target = dir.unwrap_or_else(|| config.presets_dir().to_owned());
+    let overlay = config.export_overlay_dir()?;
+    let export = presets::PresetAssetReader::new(overlay).prepare_export()?;
+    config.initialize_runtime_files().await?;
     tokio::fs::create_dir_all(&target).await.with_context(|| {
         format!(
             "creating export directory: {}",
@@ -89,7 +92,7 @@ pub async fn handle_preset_export(
 
     println!(
         "Exporting {} to {} ...",
-        if config.active_presets_overlay_dir().is_some() {
+        if overlay.is_some() {
             "built-in presets with overlay overrides and additions"
         } else {
             "built-in presets"
@@ -97,9 +100,7 @@ pub async fn handle_preset_export(
         crate::output::escape_controls(&target.display().to_string())
     );
 
-    let report = presets::PresetAssetReader::new(config.active_presets_overlay_dir())
-        .extract_all(&target, force)
-        .await?;
+    let report = export.extract(&target, force).await?;
 
     let created = report.created.len();
     let overwritten = report.overwritten.len();

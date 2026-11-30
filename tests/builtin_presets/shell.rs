@@ -71,3 +71,21 @@ fn proxy_scripts_fail_fast_when_not_sourced() {
         );
     }
 }
+
+#[tokio::test]
+async fn shipped_proxy_templates_report_missing_inputs_on_each_platform() {
+    use shine_core::runtime::{RealHost, RuntimePlatform, plan_preset_path};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
+    for platform in RuntimePlatform::ALL {
+        let report = plan_preset_path(&RealHost, &root, &root.join("shell/proxy"), platform).await;
+        assert!(report.valid && !report.ready, "{platform:?}: {report:?}");
+        assert!(
+            report
+                .plans
+                .iter()
+                .flat_map(|plan| &plan.steps)
+                .any(|step| step.target == "shell/proxy/setproxy"
+                    && step.diagnostic_codes == ["shell_template_inputs_missing"])
+        );
+    }
+}

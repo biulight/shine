@@ -54,10 +54,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check code format
         run: cargo fmt -- --check
+      - name: Verify preview release completion checks
+        run: python3 scripts/test-preview-release.py
       - name: Verify crate publication against a local registry
         run: mise exec -- python3 scripts/test-publish-crates.py
       - name: Check the package for errors
         run: cargo check --all
+      - name: Check tests from the standalone Core source package
+        shell: bash
+        run: |
+          cargo package --locked --no-verify -p shine-core
+          core_package=$(mktemp -d)
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          archive="target/package/shine-core-$version.crate"
+          tar -xzf "$archive" --strip-components=1 -C "$core_package"
+          cargo check --locked --tests --manifest-path "$core_package/Cargo.toml" --target-dir target
       - name: Run workspace doctests
         run: cargo test --workspace --all-features --doc
       - name: Verify Preset authoring example

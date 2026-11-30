@@ -40,6 +40,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/operation_lock.rs` | Persistent OS file locks and configuration-scoped App/Shell/Sys lifecycle serialization |
 | `core/src/runtime/tests/` | Test-only runtime harness and regressions spanning domain modules; `lifecycle_concurrency.rs` covers receipt preservation and approval revalidation under contention |
 | `core/src/runtime/tests/privileged_contracts.rs` | Shared App/Sys consumer regression probe delegates IO to InMemoryHost and checks guard lifetime across backup restoration, failure and cancellation |
+| `tests/architecture.rs` | Workspace source checks across the CLI and Core crate boundaries |
 | `core/src/runtime/tests/harness.rs`, `core/tests/runtime_boundary.rs` | Captured-input and virtual-state harnesses exercise production Frontend App/Shell inspection and assert read-only Host operations |
 | `core/src/runtime/tests/refactoring_contracts.rs` | Cross-module App static/generator receipt preservation and Shell read-only interruption/recovery/retry contracts |
 | `core/src/runtime/process_scope.rs` | Isolated-process cancellation guard and scoped Unix foreground-terminal handoff |
@@ -250,7 +251,7 @@ execution primitives and transforms live in `core/src/install/`.
 | `cli/src/config/env_layer.rs` | Env value parsing, removed-file diagnosis and override persistence |
 | `cli/src/config/env_resolution.rs` | Raw six-layer env resolution, input snapshots and independent value/description provenance |
 | `cli/src/config/env_write.rs` | Explicit write targets, preflight, snapshot checks and shared per-target config locks |
-| `cli/src/presets.rs` | Pristine embedded assets plus explicit `PresetAssetReader` overlay enumeration/reads and full export; pristine embedded prefix copy; shared safe output publication; removal belongs to the Core lifecycle and Shell discovery to Core metadata |
+| `cli/src/presets.rs`, `cli/src/presets/overlay.rs` | Embedded asset selection, prefix copy and output publication. The overlay module opens the selected root and handles directory-relative enumeration and reads for export and catalog lookup. |
 | `cli/src/preset_commands.rs` | Preset copy/export/link/unlink/overlay commands |
 | `tests/builtin_presets.rs`, `tests/builtin_presets/` | Built-in preset contracts: inventory, App destinations, Shell scripts, Sys Plans and public capability-document parity through production interfaces |
 | `tests/source_package.rs` | Cargo source-package include-policy regression with required files and dependency-tree sentinels |

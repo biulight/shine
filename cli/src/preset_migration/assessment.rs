@@ -3,8 +3,7 @@ use super::*;
 
 pub(super) fn sys_categories_for_item(snapshot: &PresetSnapshot, item: &str) -> BTreeSet<String> {
     snapshot
-        .files()
-        .iter()
+        .iter_files()
         .filter_map(|(logical, bytes)| {
             let category = logical.strip_prefix("sys/")?.strip_suffix("/shine.toml")?;
             if category == item {
@@ -73,7 +72,11 @@ pub(super) async fn validate_candidate(snapshot: &PresetSnapshot, plan: &mut Pre
     if candidate_targets.is_empty() {
         return;
     }
-    let mut files = snapshot.files().clone();
+    let mut files = snapshot
+        .iter_files()
+        .filter(|(logical, _)| candidate_targets.contains(&diagnostic_category(logical)))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect::<BTreeMap<_, _>>();
     for edit in &plan.edits {
         match &edit.candidate {
             Some(candidate) => {
@@ -89,10 +92,6 @@ pub(super) async fn validate_candidate(snapshot: &PresetSnapshot, plan: &mut Pre
         }
     }
     for (logical, bytes) in files {
-        let target = logical.split('/').take(2).collect::<Vec<_>>().join("/");
-        if !candidate_targets.contains(&target) {
-            continue;
-        }
         host.put_file(root.join(logical), bytes);
     }
     let validation = validate_preset_path(&host, root, root).await;

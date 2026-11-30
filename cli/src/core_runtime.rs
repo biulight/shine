@@ -122,6 +122,7 @@ async fn capture_source(
 pub(crate) struct UpdatePresets {
     pub(crate) snapshot: PresetSnapshot,
     pub(crate) overlay: Option<std::path::PathBuf>,
+    pub(crate) managed_roots: Vec<std::path::PathBuf>,
 }
 
 impl UpdatePresets {
@@ -130,19 +131,33 @@ impl UpdatePresets {
             .active_presets_overlay_dir()
             .map(std::path::absolute)
             .transpose()?;
-        let snapshot = capture_source(
-            &std::path::absolute(config.presets_dir())?,
-            config.is_external_presets,
-            overlay.as_deref(),
-        )
-        .await?;
-        Ok(Self { snapshot, overlay })
-    }
-
-    pub(crate) fn managed_overlay(&self, config: &Config) -> Option<&std::path::Path> {
-        self.overlay
-            .as_deref()
-            .filter(|_| config.presets_overlay_dir_override.is_none())
+        let base = std::path::absolute(config.presets_dir())?;
+        let mut managed_roots = Vec::new();
+        if let Some((_, _, mirror)) = config.overlay_git_source() {
+            use crate::preset_migration::canonical_source_root;
+            let mirror = canonical_source_root(std::path::absolute(mirror)?).await?;
+            // Preserve the lexical origins used by status and development trust.
+            // Express mirror ownership in each captured root's path namespace.
+            for selected in overlay
+                .iter()
+                .chain(config.is_external_presets.then_some(&base))
+            {
+                let resolved = canonical_source_root(selected.clone()).await?;
+                if resolved.starts_with(&mirror) {
+                    managed_roots.push(selected.clone());
+                } else if let Ok(relative) = mirror.strip_prefix(&resolved) {
+                    managed_roots.push(selected.join(relative));
+                }
+            }
+            managed_roots.push(mirror);
+        }
+        let snapshot =
+            capture_source(&base, config.is_external_presets, overlay.as_deref()).await?;
+        Ok(Self {
+            snapshot,
+            overlay,
+            managed_roots,
+        })
     }
 
     pub(crate) async fn into_frontend(self, config: &Config) -> Result<ConfiguredFrontend> {

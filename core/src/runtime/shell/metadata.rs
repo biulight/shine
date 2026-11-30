@@ -42,8 +42,7 @@ impl<H> CoreRuntime<H> {
         let prefix = "shell/";
         let names = self
             .presets()
-            .files()
-            .keys()
+            .paths()
             .filter_map(|path| path.strip_prefix(prefix))
             .filter_map(|rest| rest.split_once('/').map(|(category, _)| category))
             .filter(|category| filter.is_none_or(|filter| filter == *category))
@@ -187,7 +186,7 @@ impl<H> CoreRuntime<H> {
         defaults: Option<&PermissionDeclarationV1>,
     ) -> Result<Vec<ShellFile>> {
         let mut files = Vec::new();
-        for path in self.presets().files().keys() {
+        for path in self.presets().paths() {
             let Some(relative) = path.strip_prefix(prefix) else {
                 continue;
             };

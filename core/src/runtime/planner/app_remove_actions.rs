@@ -22,8 +22,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let category_prefix = format!("app/{category}/");
             if !self
                 .presets()
-                .files()
-                .keys()
+                .paths()
                 .any(|path| path.starts_with(&category_prefix))
             {
                 continue;

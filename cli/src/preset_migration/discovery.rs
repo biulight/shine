@@ -79,7 +79,7 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
     })
 }
 
-async fn canonical_source_root(path: PathBuf) -> Result<PathBuf> {
+pub(crate) async fn canonical_source_root(path: PathBuf) -> Result<PathBuf> {
     match tokio::fs::canonicalize(&path).await {
         Ok(root) => Ok(root),
         // A configured checkout may not have been created yet.

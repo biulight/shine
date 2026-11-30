@@ -81,7 +81,16 @@ impl Config {
             ..Config::default()
         };
 
-        config.save().await?;
+        let _guard = super::env_write::lock_target(&config_path).await?;
+        let initial = toml::to_string_pretty(&config.serialize_table_for_save()?)?;
+        crate::persist::atomic_write_private_new(&config_path, initial.as_bytes())
+            .await
+            .with_context(|| {
+                format!(
+                    "creating project config {}",
+                    escape_controls(&config_path.display().to_string())
+                )
+            })?;
         Ok(config_path)
     }
 
@@ -238,6 +247,15 @@ impl Config {
     }
 
     async fn initialize_runtime(&mut self) -> Result<()> {
+        if let Some(input) = self.initialize_runtime_files().await? {
+            self.config_inputs.retain(|i| i.path != input.path);
+            self.config_inputs.push(input);
+        }
+        Ok(())
+    }
+
+    /// Initialize paths and return the input created by the first global save.
+    pub(crate) async fn initialize_runtime_files(&self) -> Result<Option<super::ConfigInput>> {
         fs::create_dir_all(self.shine_dir()).await?;
         fs::create_dir_all(self.presets_dir()).await?;
         fs::create_dir_all(self.bin_dir()).await?;
@@ -253,11 +271,11 @@ impl Config {
                 contents: None,
             });
             initial.save().await?;
-            let input = super::ConfigInput::capture(&self.global_config_path()).await?;
-            self.config_inputs.retain(|i| i.path != input.path);
-            self.config_inputs.push(input);
+            return Ok(Some(
+                super::ConfigInput::capture(&self.global_config_path()).await?,
+            ));
         }
-        Ok(())
+        Ok(None)
     }
 
     // Recovery/theme/identity settings only: deliberately does not resolve env.
@@ -681,6 +699,29 @@ mod tests {
         drop(guard);
         fs::remove_dir_all(&project_dir).await.unwrap();
         fs::remove_dir_all(&state_dir).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn project_init_preserves_a_config_created_while_waiting_for_its_lock() {
+        let _environment = env_lock();
+        let dir = make_temp_dir().await;
+        std::env::set_current_dir(&dir).unwrap();
+        let path = dir.join(PROJECT_CONFIG_FILE);
+        let lock = super::super::env_write::lock_target(&path).await.unwrap();
+        let init = Config::init_current_dir_config();
+        tokio::pin!(init);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut init)
+                .await
+                .is_err()
+        );
+        let winner = "# keep exact bytes\nproject_option = 'existing'\n";
+        fs::write(&path, winner).await.unwrap();
+        drop(lock);
+        assert!(init.await.is_err());
+        assert_eq!(fs::read(&path).await.unwrap(), winner.as_bytes());
+        drop(_environment);
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

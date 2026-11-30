@@ -150,8 +150,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let overwrite = request.operation == LifecycleOperation::Upgrade || request.force;
         for (logical, desired) in self
             .presets()
-            .files()
-            .iter()
+            .iter_files()
             .filter(|(logical, _)| logical.starts_with(&prefix))
         {
             let destination = self.context().presets_dir.join(logical);
@@ -218,8 +217,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let category_prefix = format!("app/{category_name}/");
             if !self
                 .presets()
-                .files()
-                .keys()
+                .paths()
                 .any(|path| path.starts_with(&category_prefix))
             {
                 continue;
@@ -316,8 +314,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let category_prefix = format!("app/{category}/");
             let active_file = if self
                 .presets()
-                .files()
-                .keys()
+                .paths()
                 .any(|path| path.starts_with(&category_prefix))
             {
                 self.app_categories(Some(category))?

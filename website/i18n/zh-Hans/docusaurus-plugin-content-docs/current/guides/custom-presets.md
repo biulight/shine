@@ -77,7 +77,8 @@ shine preset link ~/dotfiles/shine-presets --create
 shine preset export
 ```
 
-导出内容是内置预设加上当前 overlay 的覆盖和新增文件，不包含仅存在于外部基础目录中的文件；
+导出内容包括内置预设和当前 overlay 中的覆盖及新增文件。覆盖内置预设时请使用普通文件。
+导出会跳过 overlay 内部的链接，同名的内置文件仍会导出。仅存在于外部基础目录中的文件不参与导出。
 `preset copy` 始终只提取原始内置类别。
 
 `preset copy` 和 `preset export` 都会拒绝作为输出的链接、特殊文件及链接子目录，即使指定

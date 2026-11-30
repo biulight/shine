@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use crate::plan::{SnapshotDigestError, SnapshotDigestV1};
 
@@ -39,13 +40,29 @@ pub struct PresetValidationReport {
     pub issues: Vec<PresetValidationIssue>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PresetSnapshot {
+#[derive(Clone, Debug)]
+pub struct PresetSnapshot(Arc<SnapshotData>);
+
+#[derive(Debug)]
+struct SnapshotData {
     source_kind: PresetSourceKind,
-    base: BTreeMap<String, PresetFile>,
-    overlay: BTreeMap<String, PresetFile>,
-    files: BTreeMap<String, Vec<u8>>,
+    effective: BTreeMap<String, Arc<PresetFile>>,
+    base: BTreeMap<String, Arc<PresetFile>>,
+    overlay: BTreeMap<String, Arc<PresetFile>>,
+    byte_map: OnceLock<BTreeMap<String, Vec<u8>>>,
+    digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
 }
+
+impl PartialEq for PresetSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.source_kind == other.0.source_kind
+                && self.0.base == other.0.base
+                && self.0.overlay == other.0.overlay)
+    }
+}
+
+impl Eq for PresetSnapshot {}
 
 impl PresetSnapshot {
     pub fn builder(source_kind: PresetSourceKind) -> PresetSnapshotBuilder {
@@ -59,19 +76,35 @@ impl PresetSnapshot {
     }
 
     pub fn source_kind(&self) -> PresetSourceKind {
-        self.source_kind
+        self.0.source_kind
     }
 
+    /// Materialized compatibility view. Prefer `iter_files` or `paths` for traversal.
     pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
-        &self.files
+        self.0.byte_map.get_or_init(|| {
+            self.iter_files()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.0.effective.keys()
+    }
+
+    pub fn iter_files(&self) -> impl Iterator<Item = (&String, &Vec<u8>)> {
+        self.0
+            .effective
+            .iter()
+            .map(|(path, file)| (path, &file.bytes))
     }
 
     pub fn get(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(Vec::as_slice)
+        self.file(path).map(|file| file.bytes.as_slice())
     }
 
     pub fn file(&self, path: &str) -> Option<&PresetFile> {
-        self.overlay.get(path).or_else(|| self.base.get(path))
+        self.0.effective.get(path).map(Arc::as_ref)
     }
 
     pub fn origin(&self, path: &str) -> Option<&PresetFileOrigin> {
@@ -79,37 +112,36 @@ impl PresetSnapshot {
     }
 
     pub fn is_overlay(&self, path: &str) -> bool {
-        self.overlay.contains_key(path)
+        self.0.overlay.contains_key(path)
     }
 
     pub fn base_bytes(&self, path: &str) -> Option<&[u8]> {
-        self.base.get(path).map(|file| file.bytes.as_slice())
+        self.0.base.get(path).map(|file| file.bytes.as_slice())
     }
 
-    /// Iterate over every captured physical source layer. A logical path may
-    /// occur twice when an overlay shadows a base file.
+    /// Iterate the base then the overlay, in logical-path order within each layer.
     pub fn source_files(&self) -> impl Iterator<Item = (&String, &PresetFile)> {
-        self.base.iter().chain(self.overlay.iter())
+        self.0
+            .base
+            .iter()
+            .chain(&self.0.overlay)
+            .map(|(path, file)| (path, file.as_ref()))
     }
 
     /// Bind the effective logical preset tree and trust layer without binding
     /// its machine-local checkout path.
     pub fn digest_v1(&self) -> Result<SnapshotDigestV1, SnapshotDigestError> {
-        let mut builder = SnapshotDigestV1::builder("preset");
-        builder.add_observation("source-kind", source_kind_name(self.source_kind))?;
-        for (path, bytes) in &self.files {
-            let origin = self
-                .origin(path)
-                .map_or(self.source_kind, |origin| origin.source_kind);
-            let mut framed = Vec::with_capacity(bytes.len() + 16);
-            append_digest_frame(&mut framed, source_kind_name(origin));
-            append_digest_frame(&mut framed, bytes);
-            if self.file(path).is_some_and(|file| file.executable) {
-                append_digest_frame(&mut framed, b"executable");
-            }
-            builder.add_observation(format!("file:{path}"), framed)?;
-        }
-        Ok(builder.finish())
+        self.0
+            .digest
+            .get_or_init(|| {
+                let mut builder = SnapshotDigestV1::builder("preset");
+                builder.add_observation("source-kind", source_kind_name(self.source_kind()))?;
+                for (path, file) in &self.0.effective {
+                    add_file_observation(&mut builder, path, file)?;
+                }
+                Ok(builder.finish())
+            })
+            .clone()
     }
 
     /// Bind selected logical code inputs and their effective trust layers.
@@ -121,19 +153,9 @@ impl PresetSnapshot {
         let mut builder = SnapshotDigestV1::builder("external-code");
         let paths = paths.into_iter().collect::<BTreeSet<_>>();
         for path in paths {
-            let Some(bytes) = self.get(path) else {
-                continue;
-            };
-            let origin = self
-                .origin(path)
-                .map_or(self.source_kind, |origin| origin.source_kind);
-            let mut framed = Vec::with_capacity(bytes.len() + 16);
-            append_digest_frame(&mut framed, source_kind_name(origin));
-            append_digest_frame(&mut framed, bytes);
-            if self.file(path).is_some_and(|file| file.executable) {
-                append_digest_frame(&mut framed, b"executable");
+            if let Some(file) = self.file(path) {
+                add_file_observation(&mut builder, path, file)?;
             }
-            builder.add_observation(format!("file:{path}"), framed)?;
         }
         Ok(builder.finish())
     }
@@ -141,7 +163,7 @@ impl PresetSnapshot {
     pub fn validate(&self) -> PresetValidationReport {
         let mut categories = BTreeSet::new();
         let mut issues = Vec::new();
-        for path in self.files.keys() {
+        for path in self.paths() {
             let components = path.split('/').collect::<Vec<_>>();
             if components.len() < 3 || !matches!(components[0], "app" | "shell" | "sys") {
                 issues.push(PresetValidationIssue {
@@ -177,8 +199,8 @@ pub struct PresetSnapshotBuilder {
     source_kind: PresetSourceKind,
     base_root: Option<PathBuf>,
     overlay_root: Option<PathBuf>,
-    base: BTreeMap<String, PresetFile>,
-    overlay: BTreeMap<String, PresetFile>,
+    base: BTreeMap<String, Arc<PresetFile>>,
+    overlay: BTreeMap<String, Arc<PresetFile>>,
 }
 
 impl PresetSnapshotBuilder {
@@ -200,7 +222,7 @@ impl PresetSnapshotBuilder {
             .and_then(|root| category_root(root, &path));
         self.base.insert(
             path,
-            PresetFile {
+            Arc::new(PresetFile {
                 bytes,
                 executable,
                 origin: PresetFileOrigin {
@@ -208,7 +230,7 @@ impl PresetSnapshotBuilder {
                     physical_path,
                     category_root,
                 },
-            },
+            }),
         );
         self
     }
@@ -241,7 +263,7 @@ impl PresetSnapshotBuilder {
             .and_then(|root| category_root(root, &path));
         self.overlay.insert(
             path,
-            PresetFile {
+            Arc::new(PresetFile {
                 bytes,
                 executable,
                 origin: PresetFileOrigin {
@@ -249,28 +271,26 @@ impl PresetSnapshotBuilder {
                     physical_path,
                     category_root,
                 },
-            },
+            }),
         );
         self
     }
 
     pub fn build(self) -> PresetSnapshot {
-        let mut files = self
-            .base
-            .iter()
-            .map(|(path, file)| (path.clone(), file.bytes.clone()))
-            .collect::<BTreeMap<_, _>>();
-        files.extend(
+        let mut effective = self.base.clone();
+        effective.extend(
             self.overlay
                 .iter()
-                .map(|(path, file)| (path.clone(), file.bytes.clone())),
+                .map(|(path, file)| (path.clone(), Arc::clone(file))),
         );
-        PresetSnapshot {
+        PresetSnapshot(Arc::new(SnapshotData {
             source_kind: self.source_kind,
+            effective,
             base: self.base,
             overlay: self.overlay,
-            files,
-        }
+            byte_map: OnceLock::new(),
+            digest: OnceLock::new(),
+        }))
     }
 }
 
@@ -284,6 +304,21 @@ fn source_kind_name(source_kind: PresetSourceKind) -> &'static [u8] {
         PresetSourceKind::External => b"external",
         PresetSourceKind::Overlay => b"overlay",
     }
+}
+
+fn add_file_observation(
+    builder: &mut crate::plan::SnapshotDigestBuilderV1,
+    path: &str,
+    file: &PresetFile,
+) -> Result<(), SnapshotDigestError> {
+    let mut framed = Vec::with_capacity(file.bytes.len() + 32);
+    append_digest_frame(&mut framed, source_kind_name(file.origin.source_kind));
+    append_digest_frame(&mut framed, &file.bytes);
+    if file.executable {
+        append_digest_frame(&mut framed, b"executable");
+    }
+    builder.add_observation(format!("file:{path}"), framed)?;
+    Ok(())
 }
 
 fn append_digest_frame(output: &mut Vec<u8>, bytes: &[u8]) {
@@ -334,6 +369,10 @@ mod tests {
             )
         };
         assert_eq!(overlay_digests(false), overlay_digests(true));
+        assert_eq!(
+            overlay_digests(false).0.as_hex(),
+            "9f9069ebae057d3fc7e0db32bbf9ce1971db190fa6c1e8ffb412a8cc533e888b"
+        );
     }
 
     #[test]

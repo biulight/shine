@@ -1,5 +1,15 @@
 # Lessons Learned
 
+## 2026-11-30 — Bind create-only writes and overlay reads to their original selection
+
+Project initialization can race another creator after ancestor discovery. Hold the target lock and
+publish a complete private project file with create-only semantics. Ordinary configuration saves
+use atomic replacement, including the first global save on filesystems without hard links.
+During export, keep the selected overlay directory open through enumeration and reads. An
+enumeration error must stop export before destination creation, since a missing name in an incomplete
+inventory could make a forced export overwrite a user's file with embedded bytes.
+Track Git mirror ownership independently of the active manual overlay.
+
 ## 2026-11-25 — Keep one update source and refresh execution trust
 
 A separate compatibility capture could report migration requirements for a different revision

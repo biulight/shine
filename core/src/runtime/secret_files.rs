@@ -208,8 +208,7 @@ pub(super) fn resolve_declarations(
             let target = parent.join(relative_path(&mapping.target)?);
             ensure!(
                 !snapshot
-                    .files()
-                    .keys()
+                    .paths()
                     .filter_map(|p| p.strip_prefix(&prefix))
                     .any(|p| path_key(Path::new(p)) == path_key(&target)),
                 "plaintext secret target is present in the preset source; remove it before installing or packing"

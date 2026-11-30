@@ -87,7 +87,7 @@ pub async fn pack_preset_path(
     let declared = declared_executable_paths(category.kind, manifest_bytes);
     let mut files = Vec::new();
     let mut diagnostics = BTreeSet::new();
-    for (logical, bytes) in scope.snapshot.files() {
+    for (logical, bytes) in scope.snapshot.iter_files() {
         let Some(relative) = logical.strip_prefix(&prefix) else {
             continue;
         };

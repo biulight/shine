@@ -6535,6 +6535,74 @@ fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() 
 }
 
 #[test]
+fn preset_export_stops_before_writing_when_the_overlay_cannot_be_enumerated() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let target = state.join("presets");
+    let overlay = fixture.0.join("overlay");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        format!(
+            "schema_version = 2\npresets_overlay_dir = {}\n",
+            toml::Value::String(overlay.to_string_lossy().into_owned())
+        ),
+    )
+    .unwrap();
+    let run = || fixture.run_no_color(&["preset", "export", "--force"]);
+    let missing = run();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("opening preset overlay"),
+        "{missing:?}"
+    );
+    assert!(!target.exists());
+
+    let nested = overlay.join("shell/proxy");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("shine.toml"), "override").unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("env.toml"), "existing export").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    #[cfg(windows)]
+    let locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&nested)
+            .unwrap()
+    };
+    let denied = run();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    drop(locked);
+    assert!(!denied.status.success(), "{denied:?}");
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("proxy"),
+        "{denied:?}"
+    );
+    assert!(denied.stdout.is_empty(), "{denied:?}");
+    assert_eq!(
+        fs::read(target.join("env.toml")).unwrap(),
+        b"existing export"
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+}
+
+#[test]
 fn preset_export_reports_overlay_sources_and_preserves_export_semantics() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");

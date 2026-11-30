@@ -326,7 +326,7 @@ aggregation, then render the returned report. Golden normalization touches only 
 temporary paths, never validity, diagnostics or counts (ADR 0135).
 
 Asset copy tests enter `copy_embedded_preset` and pristine `extract_embedded_prefix`; concurrent
-export tests enter `handle_preset_export` and each Config's `PresetAssetReader::extract_all`.
+export tests enter `handle_preset_export` and use each Config's prepared overlay inventory.
 Both retain the same shared extraction/publication checks. Removal tests instead enter approved
 Shell uninstall and Core's receipt-aware lifecycle, never asset-reader deletion. Config file
 regressions use `read_minimal_config_file`; global-only initialization uses the production
@@ -336,7 +336,9 @@ The CLI list facade delegates ordered observations to `list/query.rs`, pure grou
 selection to `list/projection.rs`, and output to `list/render.rs`. Global and targeted update share
 `generator_review.rs` to present the captured App generator assessments. Local query results retain App
 inspections for diff collection without re-evaluation. The command captures the effective
-Preset once, including its overlay. Update compatibility reads that snapshot before trust
+Preset once, including its overlay. Capture identifies the global Git mirror independently of the
+selected base and overlay. Migration guidance compares captured origins with mirror ownership,
+including aliases and project overrides. Update compatibility reads that snapshot before trust
 loading and compares it to the embedded migration baseline. Catalog selection, explicit
 generator evaluation, App source labels and detailed Shell diffs consume the same snapshot.
 The source note uses the overlay selected for capture, even if the checkout appears or disappears later. Before generator
@@ -1500,10 +1502,11 @@ See [ADR 0109](../decisions/0109-env-baseline-and-directed-writes.md).
 ## CLI preset asset reads and export
 
 Config loading resolves overlay roots on its own `Config` instance without registering global
-asset state. Env catalog reads and `preset export` construct `PresetAssetReader` with that
-instance's `active_presets_overlay_dir()`. The reader merges sorted embedded/overlay paths and
-reads matching overlay files first, retaining embedded fallback for absent/unreadable overlay
-files. Manual roots retain precedence; managed roots become active only when the checkout exists.
+asset state. Manual roots take precedence. A managed checkout can be absent before its first pull.
+Env catalog reads allow embedded fallback for an absent or unreadable overlay file. Export opens
+the selected directory once, follows an explicit root alias and excludes links below it. It finishes
+the overlay inventory before creating the destination. Reads use the retained root and the inventoried
+source for each name. An enumeration error or a failed read of a selected overlay file is reported.
 The env catalog's full-external mode still uses `Config::preset_path` and never borrows a missing
 catalog from the binary. Export still selects embedded assets plus overlay, even with a full
 external source; it does not export that external tree. `preset copy` and Core bootstrap use the

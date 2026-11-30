@@ -496,29 +496,33 @@ mod tests {
 
     fn proxy_source() -> InMemoryHost {
         let source = InMemoryHost::new();
-        for (name, bytes) in [
-            (
-                "shine.toml",
-                include_bytes!("../../../presets/shell/proxy/shine.toml").as_slice(),
-            ),
-            (
-                "set_proxy.sh",
-                include_bytes!("../../../presets/shell/proxy/set_proxy.sh").as_slice(),
-            ),
-            (
-                "uset_proxy.sh",
-                include_bytes!("../../../presets/shell/proxy/uset_proxy.sh").as_slice(),
-            ),
-            (
-                "set_proxy.ps1",
-                include_bytes!("../../../presets/shell/proxy/set_proxy.ps1").as_slice(),
-            ),
-            (
-                "uset_proxy.ps1",
-                include_bytes!("../../../presets/shell/proxy/uset_proxy.ps1").as_slice(),
-            ),
-        ] {
-            source.put_file(Path::new("/repo/shell/proxy").join(name), bytes.to_vec());
+        let root = Path::new("/repo/shell/proxy");
+        source.put_file(
+            root.join("shine.toml"),
+            br#"
+[[files]]
+source = "set_proxy.sh"
+target = "setproxy"
+needs_source = true
+platforms = ["unix"]
+[files.permissions]
+schema_version = 1
+
+[[files]]
+source = "set_proxy.ps1"
+target = "setproxy"
+needs_source = true
+platforms = ["windows"]
+[files.permissions]
+schema_version = 1
+"#
+            .to_vec(),
+        );
+        for name in ["set_proxy.sh", "set_proxy.ps1"] {
+            source.put_file(
+                root.join(name),
+                b"# shine-template: true\n# @@HTTP_PROXY_PORT@@\n".to_vec(),
+            );
         }
         source
     }
@@ -552,16 +556,9 @@ mod tests {
                     .all(|op| matches!(op, HostOperation::Read(_)))
             );
             let mut state = PresetAuthoringSyntheticState::empty(InMemoryHost::new());
-            for name in [
-                "HTTP_PROXY_PORT",
-                "SOCKS5_PROXY_PORT",
-                "PROXY_HOST",
-                "PROXY_NO_PROXY",
-            ] {
-                state
-                    .environment
-                    .insert(name.to_string(), "private-template-value".to_string());
-            }
+            state
+                .environment
+                .insert("HTTP_PROXY_PORT".into(), "private-template-value".into());
             let supplied_host = state.host.clone();
             let supplied = plan_preset_source_scope_with_state(scope, platform, state).await;
             assert!(

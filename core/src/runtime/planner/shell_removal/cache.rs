@@ -18,8 +18,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut blocked = false;
         for logical in self
             .presets()
-            .files()
-            .keys()
+            .paths()
             .filter(|logical| logical.starts_with(&prefix))
         {
             let destination = self.context().presets_dir.join(logical);

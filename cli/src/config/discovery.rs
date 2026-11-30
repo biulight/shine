@@ -166,9 +166,7 @@ fn resolve_read_only_paths(
     );
     let managed_overlay_dir = global
         .as_ref()
-        .filter(|config| {
-            config.presets_overlay_dir.is_none() && config.presets_overlay_git.is_some()
-        })
+        .filter(|config| config.presets_overlay_git.is_some())
         .map(|_| global_shine_dir.join("overlay"));
     let global_overlay = global
         .as_ref()

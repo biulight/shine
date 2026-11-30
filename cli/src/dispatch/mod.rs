@@ -56,7 +56,13 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     cli::maintenance::maybe_notify(&cli.command).await;
 
-    let config = if matches!(cli.command, Commands::Env { .. }) {
+    let config = if matches!(
+        cli.command,
+        Commands::Env { .. }
+            | Commands::Preset {
+                command: PresetCommands::Export(_)
+            }
+    ) {
         Box::pin(Config::load_read_only()).await?
     } else {
         Box::pin(Config::load_or_init()).await?

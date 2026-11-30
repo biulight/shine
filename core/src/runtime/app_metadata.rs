@@ -170,7 +170,7 @@ impl<H> CoreRuntime<H> {
     /// effective preset snapshot. Overlay/source choice is therefore fixed for
     /// the whole command.
     pub fn app_categories(&self, filter: Option<&str>) -> Result<Vec<AppCategory>> {
-        let names = category_names(self.presets().files().keys(), "app", filter);
+        let names = category_names(self.presets().paths(), "app", filter);
         if filter.is_some() && names.is_empty() && self.context().is_external_presets {
             bail!(
                 "app preset category not found: {}",
@@ -187,7 +187,7 @@ impl<H> CoreRuntime<H> {
         let prefix = format!("app/{name}/");
         let metadata_path = format!("{prefix}shine.toml");
         let Some(metadata) = self.presets().get(&metadata_path) else {
-            let files = collect_category_files(self.presets().files().keys(), &prefix)
+            let files = collect_category_files(self.presets().paths(), &prefix)
                 .into_iter()
                 .map(|source_rel| {
                     let bytes = self
@@ -315,7 +315,7 @@ impl<H> CoreRuntime<H> {
         } else if !parsed.secret_files.is_empty() {
             Vec::new()
         } else {
-            collect_category_files(self.presets().files().keys(), &prefix)
+            collect_category_files(self.presets().paths(), &prefix)
                 .into_iter()
                 .map(|source_rel| AppFile {
                     target_rel: source_rel.clone(),

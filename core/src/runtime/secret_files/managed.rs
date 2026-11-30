@@ -226,8 +226,7 @@ impl<H> CoreRuntime<H> {
         let snapshot_sha256 = crate::digest::sha256_hex(&serde_json::to_vec(
             &self
                 .presets()
-                .files()
-                .iter()
+                .iter_files()
                 .filter(|(p, _)| p.starts_with(&prefix))
                 .collect::<BTreeMap<_, _>>(),
         )?);

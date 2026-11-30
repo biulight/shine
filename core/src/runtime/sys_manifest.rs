@@ -86,8 +86,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub fn available_sys_manifests(&self) -> Result<Vec<(String, SysManifest)>> {
         let os_ids = self
             .presets()
-            .files()
-            .keys()
+            .paths()
             .filter_map(|path| {
                 path.strip_prefix("sys/")
                     .and_then(|rest| rest.split_once('/'))
@@ -167,8 +166,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 .map_err(|error| error.into_anyhow("protecting Sys execution snapshot"))?;
             for (logical, bytes) in self
                 .presets()
-                .files()
-                .iter()
+                .iter_files()
                 .filter(|(path, _)| path.starts_with(&prefix))
             {
                 let relative = logical

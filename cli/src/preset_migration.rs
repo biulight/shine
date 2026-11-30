@@ -23,7 +23,8 @@ mod discovery;
 mod render;
 use apply::*;
 use assessment::*;
-use discovery::*;
+pub(crate) use discovery::canonical_source_root;
+use discovery::{MigrationInputs, migration_inputs};
 use render::*;
 pub use render::{compatibility_failure_message, compatibility_required, print_compatibility};
 
@@ -129,12 +130,12 @@ pub async fn handle_migrate(
 
 pub async fn active_compatibility_plan(target: Option<&str>) -> Result<PresetMigrationPlan> {
     let inputs = migration_inputs(None).await?;
-    compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_deref(), target).await
+    compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_slice(), target).await
 }
 
 pub(crate) async fn compatibility_from_snapshot(
     snapshot: &PresetSnapshot,
-    managed_overlay: Option<&Path>,
+    managed_roots: &[PathBuf],
     target: Option<&str>,
 ) -> Result<PresetMigrationPlan> {
     let selected = if let Some(target) = target {
@@ -152,8 +153,7 @@ pub(crate) async fn compatibility_from_snapshot(
             BTreeSet::from([target.split('/').take(2).collect::<Vec<_>>().join("/")])
         } else {
             let categories = snapshot
-                .files()
-                .keys()
+                .paths()
                 .filter_map(|path| {
                     let mut parts = path.split('/');
                     let kind = parts.next()?;
@@ -188,7 +188,7 @@ pub(crate) async fn compatibility_from_snapshot(
         }),
     );
     validate_candidate(snapshot, &mut plan).await;
-    if let Some(root) = managed_overlay {
+    for root in managed_roots {
         mark_managed_overlay_read_only(&mut plan, root);
     }
     Ok(plan)

@@ -39,7 +39,7 @@ async fn handle_captured_update(
 ) -> Result<()> {
     let compatibility = crate::preset_migration::compatibility_from_snapshot(
         &presets.snapshot,
-        presets.managed_overlay(config),
+        &presets.managed_roots,
         target,
     )
     .await?;

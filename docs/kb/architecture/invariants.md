@@ -1251,7 +1251,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **CLI asset source selection is instance-scoped.** `PresetAssetReader` borrows the selected
   overlay root from the consuming `Config`; enumeration and reads use that same root. Config
   loading must not register an overlay in process-global state. Pristine copy/bootstrap APIs
-  remain embedded-only, and lifecycle execution still consumes Core's captured immutable snapshot.
+  remain embedded-only. Export finishes enumeration before writing to the destination. It retains the
+  open overlay root for reads, uses each asset's enumerated source, and skips links below the root.
+  Lifecycle execution uses Core's immutable snapshot;
+  sharing bytes and the whole-tree digest is scoped to that capture. Fresh captures re-read the source
+  ([ADR 0176](../decisions/0176-preset-snapshot-storage.md)).
 - **Preset copy/export writes replace entries inside a resolved output root.** Reject nested
   symlinks, Windows junctions/reparse points, and special output entries before staging and
   publication. Set final permissions on a complete synced staging file before publishing it.

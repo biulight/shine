@@ -59,8 +59,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         // concurrent operations and a previous script's writes out of this copy.
         for logical in self
             .presets()
-            .files()
-            .keys()
+            .paths()
             .filter(|path| path.starts_with(&prefix))
         {
             validate_relative(&logical[prefix.len()..])?;
@@ -83,8 +82,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 .map_err(|error| error.into_anyhow("protecting App execution snapshot"))?;
             for (logical, bytes) in self
                 .presets()
-                .files()
-                .iter()
+                .iter_files()
                 .filter(|(path, _)| path.starts_with(&prefix))
             {
                 let relative = &logical[prefix.len()..];

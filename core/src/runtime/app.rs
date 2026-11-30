@@ -894,10 +894,10 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     ) -> Result<LifecycleOutcomeV1> {
         let target = request.prefix.trim_end_matches('/');
         let mut changed = false;
-        for (logical, bytes) in
-            self.presets.files().iter().filter(|(logical, _)| {
-                *logical == target || logical.starts_with(&format!("{target}/"))
-            })
+        for (logical, bytes) in self
+            .presets
+            .iter_files()
+            .filter(|(logical, _)| *logical == target || logical.starts_with(&format!("{target}/")))
         {
             let destination = self.context.presets_dir.join(logical);
             if request.remove {

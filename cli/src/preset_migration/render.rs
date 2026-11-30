@@ -288,7 +288,7 @@ pub(super) fn metadata_logical_path(snapshot: &PresetSnapshot, target: &str) -> 
     if kind != "sys" {
         return None;
     }
-    snapshot.files().iter().find_map(|(logical, bytes)| {
+    snapshot.iter_files().find_map(|(logical, bytes)| {
         if !logical.starts_with("sys/") || !logical.ends_with("/shine.toml") {
             return None;
         }
