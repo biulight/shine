@@ -928,11 +928,13 @@ bugs. Check this list before changing the modules named in each entry.
   Before the marker, recovery reconstructs missing receipts and restores only exact rollback
   material; afterward it preserves removal and cleans exact rollback. Unselected consumers,
   unrelated files, changed trees, and changed rollback material are preserved or block mutation.
-- **Shell profile recovery owns sentinel blocks, never the whole current file.**
+- **Shell profile recovery preserves user bytes and loader order.**
   `ReconcileShellProfile` binds the previous and desired Shine-owned sentinel subset for every
-  affected profile. Recovery re-reads the current file, verifies only the owned-block transition,
-  and restores or removes those blocks in place. Unrelated content written before or after the
-  interrupted operation is preserved; a changed Shine block blocks recovery.
+  affected profile. When the destination still contains the exact forward output, restore the
+  original bytes from verified rollback material. A later edit requires a sentinel-level merge.
+  A detached block needs an identifiable insertion point before recovery can proceed.
+  Before writing, record the destination in the journal so a failed cleanup can recognize the
+  restored block and retain subsequent personal edits. A changed owned block blocks recovery.
   After all command receipts have been removed, full uninstall may remove remaining integration
   using the reserved `shell/profile` legacy boundary only. It cannot mix with command boundaries
   or create/replace a whole profile: execution and recovery both require an empty manifest, exact

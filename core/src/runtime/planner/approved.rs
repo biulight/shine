@@ -6,6 +6,13 @@ fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
     if plan.steps.iter().any(|step| {
         step.diagnostic_codes
             .iter()
+            .any(|code| code == "app_path_alias_conflict")
+    }) {
+        bail!("App paths alias the same file or transaction path");
+    }
+    if plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
             .any(|code| code == "app_sys_file_ownership_conflict")
     }) {
         bail!("App and Sys claim overlapping file or transaction paths");
@@ -528,6 +535,7 @@ where
         request: SysProfilePlanRequest,
         approval: &PlanApprovalV1,
     ) -> Result<SysProfileStateReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;

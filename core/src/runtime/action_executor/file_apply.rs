@@ -79,8 +79,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         let source = action_source_identity(action);
         if manifest.find_by_source(&source).is_some() || manifest.claims_path(&destination) {
             bail!("managed-file creation requires an unowned destination");
@@ -219,8 +219,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed-file update requires its exact previous App receipt");
         }

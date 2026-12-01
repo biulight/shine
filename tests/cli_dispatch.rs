@@ -4644,6 +4644,29 @@ fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
     f
 }
 
+#[cfg(unix)]
+#[test]
+fn app_install_rejects_another_apps_parent_directory_alias_before_backup() {
+    let f = Fixture::new();
+    let home = f.0.join("home");
+    fs::create_dir(home.join("real")).unwrap();
+    std::os::unix::fs::symlink(home.join("real"), home.join("alias")).unwrap();
+    write_app_fixture(&f, "one", "real", &["data"]);
+    let two = write_app_fixture(&f, "two", "alias", &["data"]);
+    fs::write(two.with_file_name("data"), b"second").unwrap();
+    f.run_expect_code(&["install", "app/one", "--yes"], 0);
+    let manifest = f.0.join("state/app-manifest.toml");
+    let before = fs::read(&manifest).unwrap();
+    let rejected = f.run_expect_code(&["install", "app/two", "--yes"], 1);
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("alias"),
+        "{rejected:?}"
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+    assert_eq!(fs::read(home.join("real/data")).unwrap(), b"managed");
+    assert!(!home.join("real/data.shine.bak").exists());
+}
+
 #[test]
 fn app_and_sys_exclude_each_others_destinations_backups_and_rollbacks() {
     for sys_first in [true, false] {

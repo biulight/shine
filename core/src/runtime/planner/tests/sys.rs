@@ -510,12 +510,21 @@ path = '$HOME/.tool/bin'
         runtime.context().home_dir.join(".tool-present"),
         b"present".to_vec(),
     );
-    runtime.host().put_file(&profile, b"before\n".to_vec());
     let request = SysProfilePlanRequest {
         os_id: "ubuntu".to_string(),
         item_id: "tool".to_string(),
         enabled: true,
     };
+    runtime.host().put_file(
+        &profile,
+        b"# >>> shine ubuntu sys pre >>>\nuser command\n".to_vec(),
+    );
+    let error = runtime.plan_sys_profile(request.clone()).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("incomplete Sys profile block"),
+        "{error:#}"
+    );
+    runtime.host().put_file(&profile, b"before\n".to_vec());
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
     assert!(plan.is_ready());
     assert!(plan.steps.iter().any(|step| {
@@ -2133,6 +2142,27 @@ path = '$HOME/.tool/bin'
                 assert!(recovery.is_ready(), "{os}/{failure}: {recovery:#?}");
                 if failure == "staged-removal" {
                     assert!(runtime.host().read(&bashrc).await.is_err());
+                    for target in [".bashrc", ".bashrc.shine.rollback"] {
+                        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+                            .file(
+                                "app/demo/shine.toml",
+                                format!("dest='~/'\n[[files]]\nsource='data'\ntarget='{target}'\n")
+                                    .into_bytes(),
+                            )
+                            .file("app/demo/data", b"app".to_vec())
+                            .build();
+                        let app = CoreRuntime::new(
+                            runtime.host().clone(),
+                            runtime.context().clone(),
+                            snapshot,
+                        );
+                        let plan = app
+                            .plan_apps(app_request(LifecycleOperation::Install, Some("demo")))
+                            .await
+                            .unwrap();
+                        assert_plan_diagnostic(&plan, "app_sys_file_ownership_conflict");
+                        assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
+                    }
                 }
                 let recovery = if matches!(failure, "rollback-cleanup" | "rollback-marker") {
                     if failure == "rollback-marker" {

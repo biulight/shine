@@ -162,14 +162,26 @@ pub(super) async fn capture_path_state(
     label: String,
     path: &Path,
 ) -> Result<()> {
+    capture_path_state_checked(host, state, label, path, |_| Ok(())).await
+}
+
+pub(super) async fn capture_path_state_checked(
+    host: &impl FileSystemObservationHost,
+    state: &mut StateCapture,
+    label: String,
+    path: &Path,
+    check: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
     match host.metadata(path).await {
         Ok(metadata) => {
             let fingerprint = match metadata.kind {
-                FileKind::File => read_optional(host, path)
-                    .await?
-                    .as_deref()
-                    .map(sha256_hex)
-                    .unwrap_or_else(|| "none".to_string()),
+                FileKind::File => match read_optional(host, path).await? {
+                    Some(bytes) => {
+                        check(&bytes)?;
+                        sha256_hex(&bytes)
+                    }
+                    None => "none".to_string(),
+                },
                 FileKind::Symlink => host
                     .read_link(path)
                     .await

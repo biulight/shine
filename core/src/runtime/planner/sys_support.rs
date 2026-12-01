@@ -307,11 +307,23 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
         .iter()
         .enumerate()
     {
-        capture_path_state(
+        capture_path_state_checked(
             runtime.host(),
             state,
             format!("shell-profile:{sys_shell}:{index}"),
             path,
+            |bytes| {
+                if os_id == "macos"
+                    || os_id == "windows"
+                    || (matches!(os_id, "ubuntu" | "arch") && matches!(sys_shell, "bash" | "zsh"))
+                {
+                    let text = std::str::from_utf8(bytes)
+                        .with_context(|| format!("reading Sys profile {}", path.display()))?;
+                    crate::runtime::sys_profile::validate_sys_markers(text, os_id)
+                        .with_context(|| format!("checking Sys markers in {}", path.display()))?;
+                }
+                Ok(())
+            },
         )
         .await?;
         add_shine_write_permission(

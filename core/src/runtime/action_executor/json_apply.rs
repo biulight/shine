@@ -73,8 +73,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if previous_receipt_hash.is_some() {
             if !matching_previous_app_receipt(&manifest, action) {
                 bail!("managed JSON update requires its exact previous App receipt");
@@ -234,8 +234,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed JSON removal requires its exact previous App receipt");
         }

@@ -711,7 +711,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             .await?
             .overlaps(
                 self.host(),
-                vec![journal.target.clone(), journal.rollback.clone()],
+                &[journal.target.clone(), journal.rollback.clone()],
             )
             .await?;
         let safe = !foreign_owner

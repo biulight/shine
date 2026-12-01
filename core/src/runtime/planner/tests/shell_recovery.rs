@@ -881,6 +881,34 @@ async fn shell_uninstall_recovers_complete_staged_startup_file() {
 }
 
 #[tokio::test]
+async fn shell_uninstall_rollback_restores_loader_position_and_exact_bytes() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = runtime.context().shell_config_paths[0].clone();
+    runtime.host().put_file(&path, b"# before\r\n".to_vec());
+    install_demo_with_receipt(&runtime).await;
+    let mut before = runtime.host().read(&path).await.unwrap();
+    before.extend_from_slice(b"\r\n# command needing the loader\r\n");
+    runtime.host().put_file(&path, before.clone());
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(remove.clone()).await.unwrap())
+            .unwrap();
+    uninstall_with_failing_receipt(&runtime, remove, &approval).await;
+    let detached = runtime.host().read(&path).await.unwrap();
+    runtime
+        .host()
+        .put_file(&path, b"changed on both sides\n".to_vec());
+    let ambiguous = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(!ambiguous.is_ready());
+    assert!(PlanApprovalV1::for_reviewed_plan(&ambiguous).is_err());
+    runtime.host().put_file(&path, detached);
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(runtime.host().read(&path).await.unwrap(), before);
+}
+
+#[tokio::test]
 async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
     let runtime = runtime(shell_launcher_snapshot());
     let config = runtime.context().shell_config_paths[0].clone();
@@ -940,10 +968,33 @@ async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
             .flat_map(|step| step.diagnostic_codes.iter())
             .collect::<Vec<_>>()
     );
-    approve_and_recover_shell(&runtime, &recovery).await;
-    let restored = String::from_utf8(runtime.host().read(&config).await.unwrap()).unwrap();
+    let rollback = crate::action::managed_file_rollback_path(&config);
+    runtime.host().fail_remove_after(&rollback, 0);
+    let error = runtime
+        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cleaning Shell profile rollback"),
+        "{error:#}"
+    );
+    assert!(runtime.host().read(&rollback).await.is_ok());
+    let mut restored_bytes = runtime.host().read(&config).await.unwrap();
+    restored_bytes.extend_from_slice(b"# after cleanup failure\n");
+    runtime.host().put_file(&config, restored_bytes.clone());
+    let retry = runtime.plan_shell_operation_recovery().await.unwrap();
+    approve_and_recover_shell(&runtime, &retry).await;
+    assert!(runtime.host().read(&rollback).await.is_err());
+    assert_eq!(runtime.host().read(&config).await.unwrap(), restored_bytes);
+    let restored = String::from_utf8(restored_bytes).unwrap();
     assert!(restored.contains("before"));
     assert!(restored.contains("user-after-interruption"));
+    assert!(
+        restored
+            .find(crate::runtime::profile::SHELL_SENTINEL_END)
+            .unwrap()
+            < restored.find("user-after-interruption").unwrap()
+    );
     assert!(restored.contains(crate::runtime::profile::SHELL_SENTINEL_START));
     assert!(restored.contains(crate::runtime::profile::SHELL_SENTINEL_END));
 }

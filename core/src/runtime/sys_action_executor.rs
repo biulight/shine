@@ -172,6 +172,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if let Some((journal, _)) =
             load_sys_operation_journal(self.host(), &self.context().shine_dir).await?
         {
+            for action in &journal.action_ir.actions {
+                if let ActionKindV1::ReconcileSysProfileBlocks { files, .. } = &action.kind {
+                    for file in files {
+                        paths.extend([file.destination.clone(), file.rollback.clone()]);
+                    }
+                }
+            }
             for entry in journal
                 .receipt
                 .previous

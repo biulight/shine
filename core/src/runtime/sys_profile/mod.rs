@@ -25,7 +25,7 @@ use files::{ProfilePhaseInstall, install_sys_profile_phase_with_template, sys_pr
 use files::{install_sys_profile_files_with_templates, install_sys_profile_loader_with_templates};
 pub(super) use three_way::fallback_three_way_merge;
 
-pub(crate) use blocks::{restore_sys_owned_blocks, sys_owned_blocks_hash};
+pub(crate) use blocks::{restore_sys_owned_blocks, sys_owned_blocks_hash, validate_sys_markers};
 
 pub use blocks::detach_sys_loader;
 use blocks::update_sys_shell_profiles;
@@ -319,6 +319,8 @@ where
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled)?);
         let templates =
             compose::compose_sys_profiles(&config, os_id, loaded, enabled, sys_shell).await?;
+        let changes =
+            planned_sys_profile_block_changes(self.host(), &config, os_id, sys_shell).await?;
         // The user-editable active/base/new/merge profile set retains its
         // existing explicit, non-transactional three-way-merge classification.
         let file_update = install_sys_profile_files_with_templates(
@@ -343,8 +345,6 @@ where
                 entry.updated_at = self.context().captured_unix_time.to_string();
                 entry.clone()
             });
-        let changes =
-            planned_sys_profile_block_changes(self.host(), &config, os_id, sys_shell).await?;
         if changes.is_empty() {
             super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, manifest)
                 .await?;
@@ -479,7 +479,10 @@ async fn planned_sys_profile_block_changes(
             .context("Sys profile is not UTF-8")?
             .unwrap_or_default();
         let desired_content =
-            blocks::desired_sys_profile_content(previous_content, os_id, shell_name, install);
+            blocks::desired_sys_profile_content(previous_content, os_id, shell_name, install)?;
+        if previous_content == desired_content {
+            continue;
+        }
         let desired = (!desired_content.trim().is_empty()).then(|| desired_content.into_bytes());
         if previous_bytes.as_deref() == desired.as_deref() {
             continue;

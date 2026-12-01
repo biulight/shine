@@ -209,6 +209,44 @@ pub(super) fn remove_shell_sentinel(content: &str) -> String {
     crate::sentinel::remove_block_bytewise(content, &sentinel())
 }
 
+/// Reinsert a detached block only where a surviving boundary identifies its position.
+pub(super) fn restore_detached_shell_loader(current: &str, original: &str) -> Option<String> {
+    let range = crate::sentinel::block_removal_range(original, &sentinel())?;
+    let before = &original[..range.start];
+    let after = &original[range.end..];
+    let block = &original[range];
+    let detached = format!("{before}{after}");
+    let mut matches = current.match_indices(&detached);
+    let original_position = matches
+        .next()
+        .filter(|_| !detached.is_empty() && matches.next().is_none());
+    let offset = if let Some((start, _)) = original_position {
+        start + before.len()
+    } else if current.starts_with(before) {
+        before.len()
+    } else if current.ends_with(after) {
+        current.len() - after.len()
+    } else {
+        return None;
+    };
+    let (left, right) = current.split_at(offset);
+    let separator = if !left.is_empty()
+        && left != "\u{feff}"
+        && !left.ends_with('\n')
+        && !block.starts_with('\n')
+    {
+        "\n"
+    } else {
+        ""
+    };
+    let ending = if !right.is_empty() && !block.ends_with('\n') && !right.starts_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    Some(format!("{left}{separator}{block}{ending}{right}"))
+}
+
 /// A sentinel also occurs in other installations. Only the exact loader for this
 /// configuration can be detached from a user-owned startup file.
 pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Option<String>> {

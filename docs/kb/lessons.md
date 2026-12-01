@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-01 — Check profile boundaries before preparing changes
+
+An unmatched Sys opening marker makes every following line look owned to a line-based remover.
+Check the legacy, pre and post pairs together before editing. On a shell switch, compare the
+original and expected text before converting an empty result into a file removal. An existing
+empty startup file and an absent file are different states.
+
 ## 2026-12-01 — Preserve the complete profile across the first rename
 
 A missing startup file can mean its original is staged and the edited replacement has yet to be published. Merging only the original Shine blocks into an empty string loses personal commands. Restore the staged bytes in this case and retain the backup until all file restorations are durable. Exercise both a failed replacement write and a failed removal during recovery cleanup. For Shell sentinel recovery, distinguish a staged rename from a user deletion after the action was applied. For Sys profile rollback, retain tighter permissions on an edited replacement, including when recovery resumes after restoring the bytes.

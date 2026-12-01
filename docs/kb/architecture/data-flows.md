@@ -1222,7 +1222,7 @@ invocation, then executes or sources the atomically refreshed file under `render
 
 Approved managed operations, bootstrap, independent initialization, profile changes, and recovery acquire `sys-lifecycle.lock`
 before fresh approval validation, retaining it through shared manifest persistence and cleanup.
-Managed execution and recovery first take the App lifecycle lock. Each domain checks the other's
+Managed execution, transactional profile switches and recovery first take the App lifecycle lock. Each domain checks the other's
 file receipts and outstanding transaction paths before acting on the same directory entry.
 Profile synchronization uses the Sys lock. Managed-file roundtrip tests enter through
 `plan_managed_sys` and `run_managed_sys_approved`; the former test-only standalone mutation path

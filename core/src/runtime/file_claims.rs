@@ -3,7 +3,7 @@ use super::{CoreRuntime, FileSystemObservationHost};
 use crate::action::{ActionKindV1, managed_file_rollback_path};
 use anyhow::Result;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -36,6 +36,61 @@ pub(super) fn managed_paths(destination: &Path, backup: Option<&Path>) -> Vec<Pa
     paths
 }
 
+// Ordinary receipt rules decide whether the same spelling may be reused (e.g. stale
+// ownership transfer). A distinct spelling of the same entry cannot use that exception.
+#[derive(Default)]
+pub(super) struct AppPathAliases(BTreeMap<PathBuf, BTreeSet<PathBuf>>);
+
+impl AppPathAliases {
+    // Only equal entry names can alias via their parents. Keep unrelated receipt paths
+    // observation-free, including receipts on currently unavailable filesystems.
+    fn spellings(&mut self, path: &Path) -> &mut BTreeSet<PathBuf> {
+        let name = Path::new(path.file_name().unwrap_or_default());
+        self.0
+            .entry(crate::install::manifest::claim_key(name))
+            .or_default()
+    }
+
+    pub(super) fn record(&mut self, path: PathBuf) {
+        self.spellings(&path).insert(path);
+    }
+
+    pub(super) fn recorded(manifest: &crate::install::AppManifest) -> Self {
+        let mut aliases = Self::default();
+        for entry in &manifest.entries {
+            for path in managed_paths(&entry.destination, entry.backup.as_deref()) {
+                aliases.record(path);
+            }
+        }
+        aliases
+    }
+
+    pub(super) async fn overlaps(
+        &mut self,
+        host: &impl FileSystemObservationHost,
+        paths: &[PathBuf],
+    ) -> Result<bool> {
+        for path in paths {
+            let spellings = self.spellings(path);
+            let lexical = crate::install::manifest::claim_key(path);
+            let mut others = spellings
+                .iter()
+                .filter(|other| crate::install::manifest::claim_key(other) != lexical)
+                .peekable();
+            if others.peek().is_some() {
+                let key = claim_key(host, path).await?;
+                for other in others {
+                    if claim_key(host, other).await? == key {
+                        return Ok(true);
+                    }
+                }
+            }
+            spellings.insert(path.clone());
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FileClaims(BTreeSet<PathBuf>);
 
@@ -60,11 +115,11 @@ impl FileClaims {
     pub(super) async fn overlaps(
         &self,
         host: &impl FileSystemObservationHost,
-        paths: Vec<PathBuf>,
+        paths: &[PathBuf],
     ) -> Result<bool> {
         if !self.is_empty() {
             for path in paths {
-                if self.contains_key(&claim_key(host, &path).await?) {
+                if self.contains_key(&claim_key(host, path).await?) {
                     return Ok(true);
                 }
             }

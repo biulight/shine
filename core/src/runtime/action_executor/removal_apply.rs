@@ -106,8 +106,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed-file removal requires its exact App receipt");
         }

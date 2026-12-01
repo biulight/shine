@@ -583,8 +583,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     match assess_shell_profile_file_recovery(
                         self.host(),
                         file,
-                        committed,
-                        journal.applied.contains(&action.action_id),
+                        journal.profile_phase(action, file),
                     )
                     .await?
                     {
@@ -623,6 +622,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::RestoreSentinel => {
+                            if journal.restoring_sentinels.insert(file.destination.clone()) {
+                                save_shell_operation_journal(
+                                    self.host(),
+                                    &self.context().shine_dir,
+                                    journal,
+                                )
+                                .await?;
+                            }
                             restore_shell_profile_sentinel(self.host(), file).await?;
                             changed = true;
                         }

@@ -17,7 +17,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } = review;
         Ok(match &action.kind {
             ActionKindV1::ReconcileShellProfile { files, .. } => {
-                let committed = journal.receipt_committed.contains(&action.action_id);
                 let receipt_conflict = shared_receipt_conflicts.contains(&action.action_id);
                 let restore_receipts = shared_receipts_to_restore.contains(&action.action_id);
                 let mut any_blocked = receipt_conflict;
@@ -41,11 +40,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         assess_shell_profile_file_recovery(
                             self.host(),
                             file,
-                            committed,
-                            journal.applied.contains(&action.action_id),
+                            journal.profile_phase(action, file),
                         )
                         .await?
                     };
+                    if assessment == ShellProfileFileRecoveryAssessment::RestoreSentinel
+                        && !journal.restoring_sentinels.contains(&file.destination)
+                    {
+                        required.insert(PermissionV1::Filesystem {
+                            access: FilesystemAccessV1::Write,
+                            path: review_path(
+                                self.context(),
+                                &self.context().shine_dir.join(SHELL_OPERATION_JOURNAL_FILE),
+                            ),
+                        });
+                    }
                     any_blocked |= assessment == ShellProfileFileRecoveryAssessment::Blocked;
                     any_restore |= matches!(
                         assessment,
@@ -99,7 +108,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 } else {
                     (
                         PlanActionV1::None,
-                        if committed {
+                        if journal.receipt_committed.contains(&action.action_id) {
                             "shell_recovery_profile_committed"
                         } else {
                             "shell_recovery_profile_not_started"

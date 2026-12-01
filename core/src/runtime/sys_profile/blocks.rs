@@ -131,7 +131,7 @@ async fn update_sys_shell_profile_blocks_with_host(
         Err(error) if error.is_not_found() => String::new(),
         Err(error) => return Err(error.into_anyhow("reading sys shell profile")),
     };
-    let updated = desired_sys_profile_content(&content, os_id, shell_name, true);
+    let updated = desired_sys_profile_content(&content, os_id, shell_name, true)?;
     if updated == content {
         return Ok(false);
     }
@@ -145,14 +145,15 @@ pub(crate) fn desired_sys_profile_content(
     os_id: &str,
     shell_name: Option<&str>,
     install: bool,
-) -> String {
+) -> Result<String> {
+    validate_sys_markers(content, os_id)?;
+    let content_without_bom = content.replace('\u{feff}', "");
     // A shell with no owned loader must remain byte-for-byte untouched when switching shells.
     if !install && sys_owned_blocks_hash(content, os_id).is_none() {
-        return content.to_string();
+        return Ok(content.to_string());
     }
     let had_utf8_bom = content.contains('\u{feff}');
     let bom_was_at_start = content.starts_with('\u{feff}');
-    let content_without_bom = content.replace('\u{feff}', "");
     let pre_block = sys_shell_profile_block(os_id, SysProfilePhase::Pre, shell_name);
     let post_block = sys_shell_profile_block(os_id, SysProfilePhase::Post, shell_name);
     let pre_sentinel = sys_sentinel(os_id, SysProfilePhase::Pre);
@@ -178,7 +179,7 @@ pub(crate) fn desired_sys_profile_content(
         && sentinel_order_is_valid(&content_without_bom, pre_sentinel, post_sentinel)
         && (!had_utf8_bom || bom_was_at_start)
     {
-        return content.to_string();
+        return Ok(content.to_string());
     }
     let mut updated = remove_all_sys_blocks(&content_without_bom, os_id);
     updated = trim_outer_blank_lines(&updated);
@@ -190,7 +191,45 @@ pub(crate) fn desired_sys_profile_content(
     if had_utf8_bom {
         updated.insert(0, '\u{feff}');
     }
-    updated
+    Ok(updated)
+}
+
+// A partial or overlapping block has no safe removal boundary.
+pub(crate) fn validate_sys_markers(content: &str, os_id: &str) -> Result<()> {
+    let markers = [
+        legacy_sys_sentinel(os_id),
+        sys_sentinel(os_id, SysProfilePhase::Pre),
+        sys_sentinel(os_id, SysProfilePhase::Post),
+    ];
+    let mut expected_end = None;
+    let mut seen = [false; 3];
+    for line in content.lines() {
+        let normalized;
+        let line = if line.contains('\u{feff}') {
+            normalized = line.replace('\u{feff}', "");
+            &normalized
+        } else {
+            line
+        };
+        for (index, &(start, end)) in markers.iter().enumerate() {
+            if line == start {
+                anyhow::ensure!(
+                    expected_end.is_none() && !seen[index],
+                    "ambiguous Sys profile marker {start}"
+                );
+                seen[index] = true;
+                expected_end = Some(end);
+            } else if line == end {
+                anyhow::ensure!(
+                    expected_end == Some(end),
+                    "unmatched Sys profile marker {end}"
+                );
+                expected_end = None;
+            }
+        }
+    }
+    anyhow::ensure!(expected_end.is_none(), "incomplete Sys profile block");
+    Ok(())
 }
 
 pub(crate) fn sys_owned_blocks_hash(content: &str, os_id: &str) -> Option<u64> {
@@ -243,11 +282,25 @@ async fn remove_sys_shell_profile_blocks(
     path: &Path,
     os_id: &str,
 ) -> Result<bool> {
-    let mut updated = remove_shell_profile_block(host, path, legacy_sys_sentinel(os_id)).await?;
-    for phase in SYS_PROFILE_PHASES {
-        updated |= remove_shell_profile_block(host, path, sys_sentinel(os_id, phase)).await?;
+    let bytes = match host.read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_not_found() => return Ok(false),
+        Err(error) => return Err(error.into_anyhow("reading Sys shell profile")),
+    };
+    let content = String::from_utf8(bytes).context("Sys profile is not UTF-8")?;
+    validate_sys_markers(&content, os_id)?;
+    if sys_owned_blocks_hash(&content, os_id).is_none() {
+        return Ok(false);
     }
-    Ok(updated)
+    let (bom, text) = content
+        .strip_prefix('\u{feff}')
+        .map_or(("", content.as_str()), |text| ("\u{feff}", text));
+    let updated = format!("{bom}{}", remove_all_sys_blocks(text, os_id));
+    if updated == content {
+        return Ok(false);
+    }
+    super::reconcile::write_if_changed(host, path, updated.as_bytes()).await?;
+    Ok(true)
 }
 
 fn legacy_sys_sentinel(os_id: &str) -> (&'static str, &'static str) {
@@ -432,24 +485,6 @@ fn trim_outer_blank_lines(content: &str) -> String {
     crate::sentinel::trim_outer_blank_lines(content)
 }
 
-async fn remove_shell_profile_block(
-    host: &impl FileSystemHost,
-    path: &Path,
-    sentinel: (&str, &str),
-) -> Result<bool> {
-    let Ok(bytes) = host.read(path).await else {
-        return Ok(false);
-    };
-    let content =
-        String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
-    let updated = remove_sentinel_block(&content, sentinel);
-    if updated == content {
-        return Ok(false);
-    }
-    super::reconcile::write_if_changed(host, path, updated.as_bytes()).await?;
-    Ok(true)
-}
-
 fn extract_sentinel_block<'a>(content: &'a str, sentinel: (&str, &str)) -> Option<&'a str> {
     crate::sentinel::extract_block_with_newline(content, &to_shared_sentinel(sentinel))
 }
@@ -579,14 +614,15 @@ mod tests {
     #[test]
     fn arch_loader_detach_preserves_existing_ubuntu_loader() {
         let ubuntu =
-            desired_sys_profile_content("# personal settings\n", "ubuntu", Some("bash"), true);
-        let combined = desired_sys_profile_content(&ubuntu, "arch", Some("bash"), true);
+            desired_sys_profile_content("# personal settings\n", "ubuntu", Some("bash"), true)
+                .unwrap();
+        let combined = desired_sys_profile_content(&ubuntu, "arch", Some("bash"), true).unwrap();
         let detached = detach_sys_loader(&combined, "arch", Some("bash"))
             .unwrap()
             .unwrap();
         assert_eq!(detached.trim(), ubuntu.trim());
         assert_eq!(
-            desired_sys_profile_content(&ubuntu, "arch", None, false),
+            desired_sys_profile_content(&ubuntu, "arch", None, false).unwrap(),
             ubuntu
         );
     }
@@ -600,11 +636,87 @@ mod tests {
                 "\u{feff}# personal\r\n",
             ] {
                 assert_eq!(
-                    desired_sys_profile_content(content, os, None, false),
+                    desired_sys_profile_content(content, os, None, false).unwrap(),
                     content
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn switching_sys_shell_leaves_empty_unmanaged_startup_file_as_found() {
+        let dir = make_temp_dir("shine-empty-startup").await;
+        let config = profile_config(&dir, ShellType::Zsh);
+        let bashrc = dir.join(".bashrc");
+        for previous in [None, Some(""), Some("\n  \r\n")] {
+            if let Some(text) = previous {
+                tokio::fs::write(&bashrc, text).await.unwrap();
+            }
+            let changes = super::super::planned_sys_profile_block_changes(
+                &RealHost, &config, "ubuntu", "zsh",
+            )
+            .await
+            .unwrap();
+            assert!(
+                changes
+                    .iter()
+                    .all(|change| change.file.destination != bashrc)
+            );
+            assert!(
+                changes
+                    .iter()
+                    .any(|change| change.file.destination == dir.join(".zshrc"))
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&bashrc).await.ok().as_deref(),
+                previous
+            );
+        }
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_valid_sys_loader_keeps_surrounding_personal_blank_lines() {
+        let dir = make_temp_dir("shine-inactive-shell").await;
+        let path = dir.join(".bashrc");
+        let (start, end) = sys_sentinel("ubuntu", SysProfilePhase::Pre);
+        tokio::fs::write(&path, format!("\n\npersonal\n\n{start}\nloader\n{end}\n\n"))
+            .await
+            .unwrap();
+        assert!(
+            remove_sys_shell_profile_blocks(&RealHost, &path, "ubuntu")
+                .await
+                .unwrap()
+        );
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"\n\npersonal\n\n\n");
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_sys_profile_preserves_personal_commands() {
+        let dir = make_temp_dir("shine-malformed-profile").await;
+        let path = dir.join(".bashrc");
+        let (start, end) = sys_sentinel("ubuntu", SysProfilePhase::Pre);
+        for markers in [
+            start.to_owned(),
+            format!("{start}\n{start}\n{end}"),
+            end.to_owned(),
+        ] {
+            let input = format!("before\n{markers}\npersonal command\n");
+            tokio::fs::write(&path, &input).await.unwrap();
+            assert!(
+                update_sys_shell_profile_blocks_with_host(&RealHost, &path, "ubuntu", Some("bash"))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                remove_sys_shell_profile_blocks(&RealHost, &path, "ubuntu")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), input.as_bytes());
+        }
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]

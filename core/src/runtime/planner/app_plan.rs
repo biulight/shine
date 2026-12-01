@@ -3,26 +3,39 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    async fn app_sys_conflict(
+    async fn app_file_conflict(
         &self,
         request: &AppPlanRequest,
         sources: &AppPlanSources<'_>,
     ) -> Result<Option<PlanStepV1>> {
-        use crate::runtime::file_claims::managed_paths;
+        use crate::runtime::file_claims::{AppPathAliases, managed_paths};
         use crate::runtime::secret_files::managed::rollback_path;
         let sys = self.sys_managed_file_claims().await?;
-        if sys.is_empty() {
-            return Ok(None);
+        let mut aliases = AppPathAliases::recorded(sources.manifest);
+        for entry in &sources.secrets.entries {
+            for path in [entry.target.clone(), rollback_path(&entry.target)] {
+                aliases.record(path);
+            }
         }
-        let conflict = |category: &str, resource: &str| {
-            Some(
+        let mut conflict = async |category: &str,
+                                  resource: &str,
+                                  paths: Vec<PathBuf>|
+               -> Result<Option<PlanStepV1>> {
+            let diagnostic = if sys.overlaps(self.host(), &paths).await? {
+                "app_sys_file_ownership_conflict"
+            } else if aliases.overlaps(self.host(), &paths).await? {
+                "app_path_alias_conflict"
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(
                 PlanStepV1::new(
                     format!("app/{category}"),
                     Some(resource),
                     PlanActionV1::Blocked,
                 )
-                .with_diagnostic_code("app_sys_file_ownership_conflict"),
-            )
+                .with_diagnostic_code(diagnostic),
+            ))
         };
         for entry in sources
             .manifest
@@ -30,16 +43,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .filter(|e| e.in_category(request.target.as_deref()))
         {
-            if sys
-                .overlaps(
-                    self.host(),
-                    managed_paths(&entry.destination, entry.backup.as_deref()),
-                )
-                .await?
+            let (category, resource) =
+                app_source_parts(&entry.source).unwrap_or(("unknown", "file"));
+            if let Some(step) = conflict(
+                category,
+                resource,
+                managed_paths(&entry.destination, entry.backup.as_deref()),
+            )
+            .await?
             {
-                let (category, resource) =
-                    app_source_parts(&entry.source).unwrap_or(("unknown", "file"));
-                return Ok(conflict(category, resource));
+                return Ok(Some(step));
             }
         }
         for entry in sources
@@ -48,14 +61,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .filter(|e| request.target.as_ref().is_none_or(|t| t == &e.category))
         {
-            if sys
-                .overlaps(
-                    self.host(),
-                    vec![entry.target.clone(), rollback_path(&entry.target)],
-                )
-                .await?
+            if let Some(step) = conflict(
+                &entry.category,
+                "secret-file",
+                vec![entry.target.clone(), rollback_path(&entry.target)],
+            )
+            .await?
             {
-                return Ok(conflict(&entry.category, "secret-file"));
+                return Ok(Some(step));
             }
         }
         for category in sources.categories {
@@ -66,20 +79,26 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     && sources.manifest.find_by_dest(&dest).is_none()
                     && path_exists(self.host(), &dest).await?;
                 let backup = creates_backup.then(|| crate::install::backup_path(&dest));
-                if sys
-                    .overlaps(self.host(), managed_paths(&dest, backup.as_deref()))
-                    .await?
+                if let Some(step) = conflict(
+                    &category.name,
+                    &file.source_rel.to_string_lossy(),
+                    managed_paths(&dest, backup.as_deref()),
+                )
+                .await?
                 {
-                    return Ok(conflict(&category.name, &file.source_rel.to_string_lossy()));
+                    return Ok(Some(step));
                 }
             }
             for file in &category.secret_files {
                 let dest = self.secret_destination(category, &file.target)?;
-                if sys
-                    .overlaps(self.host(), vec![rollback_path(&dest), dest])
-                    .await?
+                if let Some(step) = conflict(
+                    &category.name,
+                    "secret-file",
+                    vec![rollback_path(&dest), dest],
+                )
+                .await?
                 {
-                    return Ok(conflict(&category.name, "secret-file"));
+                    return Ok(Some(step));
                 }
             }
         }
@@ -196,7 +215,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             manifest: &manifest,
             secrets: &secrets,
         };
-        if let Some(step) = self.app_sys_conflict(&request, &sources).await? {
+        if let Some(step) = self.app_file_conflict(&request, &sources).await? {
             steps.push(step);
             return Ok(PreparedAppPlan {
                 plan: finish_plan(self, request.operation, state, permissions, steps)?,

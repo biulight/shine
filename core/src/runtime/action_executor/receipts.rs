@@ -2,6 +2,25 @@
 
 use super::*;
 
+pub(super) async fn load_app_manifest_for_action(
+    host: &impl FileSystemObservationHost,
+    shine_dir: &Path,
+    action: &crate::action::DeclarativeActionV1,
+) -> Result<AppManifest> {
+    let (manifest, _) = load_app_manifest_receipts(host, shine_dir).await?;
+    let mut aliases = crate::runtime::file_claims::AppPathAliases::recorded(&manifest);
+    if aliases
+        .overlaps(
+            host,
+            &crate::runtime::file_claims::app_action_paths(&action.kind),
+        )
+        .await?
+    {
+        bail!("App paths alias the same file or transaction path");
+    }
+    Ok(manifest)
+}
+
 pub(super) async fn load_app_manifest_receipts(
     host: &impl FileSystemObservationHost,
     shine_dir: &Path,

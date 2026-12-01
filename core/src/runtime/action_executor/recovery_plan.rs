@@ -32,6 +32,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked: false,
         };
 
+        let mut aliases = crate::runtime::file_claims::AppPathAliases::recorded(&manifest);
         let sys = self.sys_managed_file_claims().await?;
         for action in &journal.action_ir.actions {
             let action_state = journal.action_state(&action.action_id)?;
@@ -45,10 +46,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 conflicting_app_receipt(&manifest, action)
             };
             if receipt_conflict
+                || aliases
+                    .overlaps(
+                        self.host(),
+                        &crate::runtime::file_claims::app_action_paths(&action.kind),
+                    )
+                    .await?
                 || sys
                     .overlaps(
                         self.host(),
-                        crate::runtime::file_claims::app_action_paths(&action.kind),
+                        &crate::runtime::file_claims::app_action_paths(&action.kind),
                     )
                     .await?
             {

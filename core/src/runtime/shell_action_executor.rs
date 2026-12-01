@@ -225,6 +225,8 @@ struct ShellOperationJournalV1 {
     applied: Vec<String>,
     #[serde(default)]
     receipt_committed: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    restoring_sentinels: BTreeSet<PathBuf>,
 }
 
 impl ShellOperationJournalV1 {
@@ -235,6 +237,7 @@ impl ShellOperationJournalV1 {
             approval,
             applied: Vec::new(),
             receipt_committed: Vec::new(),
+            restoring_sentinels: BTreeSet::new(),
         }
     }
 
@@ -253,6 +256,15 @@ impl ShellOperationJournalV1 {
         }
         for action in &self.action_ir.actions {
             ShellAction::from_kind(&action.kind)?;
+        }
+        for path in &self.restoring_sentinels {
+            if !self.action_ir.actions.iter().any(|action| {
+                !self.receipt_committed.contains(&action.action_id) &&
+                matches!(&action.kind, ActionKindV1::ReconcileShellProfile { files, .. }
+                    if files.iter().any(|file| file.destination == *path && file.ownership == ShellProfileFileOwnershipV1::SentinelBlock))
+            }) {
+                bail!("Shell journal sentinel recovery path does not match an uncommitted profile action");
+            }
         }
         if self.applied.iter().collect::<BTreeSet<_>>().len() != self.applied.len()
             || self.applied.iter().any(|action_id| {
@@ -607,12 +619,38 @@ async fn observe_shell_profile_block_hash(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellProfilePhase {
+    Prepared,
+    Applied,
+    Committed,
+    RestoringSentinel,
+}
+
+impl ShellOperationJournalV1 {
+    fn profile_phase(
+        &self,
+        action: &DeclarativeActionV1,
+        file: &ShellProfileFileV1,
+    ) -> ShellProfilePhase {
+        if self.receipt_committed.contains(&action.action_id) {
+            ShellProfilePhase::Committed
+        } else if self.restoring_sentinels.contains(&file.destination) {
+            ShellProfilePhase::RestoringSentinel
+        } else if self.applied.contains(&action.action_id) {
+            ShellProfilePhase::Applied
+        } else {
+            ShellProfilePhase::Prepared
+        }
+    }
+}
+
 async fn assess_shell_profile_file_recovery(
     host: &impl FileSystemObservationHost,
     file: &ShellProfileFileV1,
-    committed: bool,
-    applied: bool,
+    phase: ShellProfilePhase,
 ) -> Result<ShellProfileFileRecoveryAssessment> {
+    let committed = phase == ShellProfilePhase::Committed;
     if file.ownership == ShellProfileFileOwnershipV1::WholeFile {
         return match (&file.previous, &file.desired) {
             (previous, Some(desired)) => Ok(
@@ -684,15 +722,19 @@ async fn assess_shell_profile_file_recovery(
             None if !committed && rollback == ShellFileObservation::Missing => {
                 ShellProfileFileRecoveryAssessment::Stable
             }
-            Some(previous) if !committed && !applied && rollback.matches(previous) => {
+            Some(previous)
+                if phase == ShellProfilePhase::Prepared && rollback.matches(previous) =>
+            {
                 ShellProfileFileRecoveryAssessment::RestoreWholeMoved
             }
             _ => ShellProfileFileRecoveryAssessment::Blocked,
         });
     }
     let current_block = observe_shell_profile_block_hash(host, &file.destination).await?;
-    if committed {
-        if current_block != file.desired_block_hash {
+    let restored =
+        phase == ShellProfilePhase::RestoringSentinel && current_block == file.previous_block_hash;
+    if committed || restored {
+        if committed && current_block != file.desired_block_hash {
             return Ok(ShellProfileFileRecoveryAssessment::Blocked);
         }
         return match &file.previous {
@@ -721,20 +763,22 @@ async fn assess_shell_profile_file_recovery(
         None => rollback == ShellFileObservation::Missing,
     };
     if rollback_safe && current_block == file.desired_block_hash {
+        if file.previous_block_hash.is_some()
+            && current_block.is_none()
+            && restored_shell_sentinel(host, file).await?.is_none()
+        {
+            return Ok(ShellProfileFileRecoveryAssessment::Blocked);
+        }
         Ok(ShellProfileFileRecoveryAssessment::RestoreSentinel)
     } else {
         Ok(ShellProfileFileRecoveryAssessment::Blocked)
     }
 }
 
-async fn restore_shell_profile_sentinel(
-    host: &impl FileSystemHost,
+async fn restored_shell_sentinel(
+    host: &impl FileSystemObservationHost,
     file: &ShellProfileFileV1,
-) -> Result<()> {
-    let observed = observe_shell_file(host, &file.destination).await?;
-    let ShellFileObservation::Regular(identity) = observed else {
-        bail!("Shell profile changed before restoring its sentinel");
-    };
+) -> Result<Option<String>> {
     let current = host
         .read(&file.destination)
         .await
@@ -745,20 +789,53 @@ async fn restore_shell_profile_sentinel(
     {
         bail!("Shell profile sentinel changed before restoration");
     }
-    let cleaned = super::profile::remove_shell_sentinel(&current);
-    let previous_block = if file.previous.is_some() {
+    let restored = if let Some(previous) = &file.previous {
         let bytes = host
             .read(&file.rollback)
             .await
             .map_err(|error| error.into_anyhow("reading Shell profile rollback"))?;
-        let content = String::from_utf8(bytes).context("Shell profile rollback is not UTF-8")?;
-        super::profile::shell_sentinel_block(&content).map(str::to_string)
+        anyhow::ensure!(
+            hash_content(&bytes) == previous.content_hash,
+            "Shell profile rollback changed"
+        );
+        let original = String::from_utf8(bytes).context("Shell profile rollback is not UTF-8")?;
+        if file
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.content_hash == hash_content(current.as_bytes()))
+        {
+            original
+        } else {
+            match (
+                super::profile::shell_sentinel_block(&original),
+                super::profile::shell_sentinel_block(&current),
+            ) {
+                (Some(old), Some(new)) => current.replacen(new, old, 1),
+                (Some(_), None) => {
+                    return Ok(super::profile::restore_detached_shell_loader(
+                        &current, &original,
+                    ));
+                }
+                (None, _) => super::profile::remove_shell_sentinel(&current),
+            }
+        }
     } else {
-        None
+        super::profile::remove_shell_sentinel(&current)
     };
-    let restored = previous_block.map_or(cleaned.clone(), |block| {
-        format!("{cleaned}\n{}\n", block.trim_end_matches('\n'))
-    });
+    Ok(Some(restored))
+}
+
+async fn restore_shell_profile_sentinel(
+    host: &impl FileSystemHost,
+    file: &ShellProfileFileV1,
+) -> Result<()> {
+    let observed = observe_shell_file(host, &file.destination).await?;
+    let ShellFileObservation::Regular(identity) = observed else {
+        bail!("Shell profile changed before restoring its sentinel");
+    };
+    let restored = restored_shell_sentinel(host, file)
+        .await?
+        .context("Shell loader position changed before restoration")?;
     if file.previous.is_none() && restored.is_empty() {
         match host.remove_file(&file.destination).await {
             Ok(()) => {}
@@ -1517,7 +1594,9 @@ mod tests {
                 unix_mode: Some(0o600),
             }),
             desired: Some(ShellFileIdentityV1 {
-                content_hash: hash_content(current),
+                content_hash: hash_content(
+                    b"original user content\n# >>> shine >>>\nsource new\n# <<< shine <<<\n",
+                ),
                 unix_mode: Some(0o600),
             }),
             previous_block_hash: shell_profile_block_hash(previous).unwrap(),
