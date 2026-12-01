@@ -6,7 +6,7 @@ use super::reconcile::{
 };
 use super::three_way::is_initial_user_profile_edit;
 use super::*;
-use crate::runtime::FileSystemObservationHost;
+use crate::runtime::{FileKind, FileSystemObservationHost};
 
 pub(super) async fn publish_profile_with_loaders(
     host: &(impl FileSystemHost + ProcessHost),
@@ -122,7 +122,8 @@ pub(super) async fn install_sys_profile_phase_with_template(
 pub(super) struct PreparedPhase {
     active: PathBuf,
     effects: Vec<ProfileEffect>,
-    report: SysProfileFileUpdate,
+    needs_action: bool,
+    detail: String,
 }
 
 enum ProfileEffect {
@@ -143,25 +144,32 @@ impl PreparedPhase {
     }
 
     async fn publish(self, host: &impl FileSystemHost) -> Result<SysProfileFileUpdate> {
+        let mut updated = false;
+        let mut detail = self.detail;
         for effect in self.effects {
-            match effect {
-                ProfileEffect::Write(path, bytes) => {
-                    write_if_changed(host, &path, &bytes).await?;
-                }
-                ProfileEffect::WriteBase(path, bytes) => {
-                    write_if_changed(host, &path, &bytes)
-                        .await
-                        .context("writing sys profile merge base")?;
-                }
+            updated |= match effect {
+                ProfileEffect::Write(path, bytes) => write_if_changed(host, &path, &bytes).await?,
+                ProfileEffect::WriteBase(path, bytes) => write_if_changed(host, &path, &bytes)
+                    .await
+                    .context("writing sys profile merge base")?,
                 ProfileEffect::Artifact(path, bytes) => {
-                    write_profile_artifact(host, &path, &bytes, &self.active).await?
+                    write_profile_artifact(host, &path, &bytes, &self.active).await?;
+                    true
                 }
                 ProfileEffect::Remove(path) => {
-                    remove_if_exists(host, &path).await?;
+                    let removed = remove_if_exists(host, &path).await?;
+                    if removed {
+                        detail.push_str(&format!("; removed {}", path.display()));
+                    }
+                    removed
                 }
-            }
+            };
         }
-        Ok(self.report)
+        Ok(SysProfileFileUpdate {
+            updated,
+            needs_action: self.needs_action,
+            detail,
+        })
     }
 }
 
@@ -205,7 +213,6 @@ async fn prepare_phase(
     let mut conflict = None;
     let path = active.display();
     let detail;
-    let mut updated = true;
     if force_profile {
         detail = if let Some(bytes) = &active_raw
             && !eol_eq(bytes, &template)
@@ -248,11 +255,9 @@ async fn prepare_phase(
             }
             (Some(user), Some(_)) if user == template => {
                 write_base = true;
-                updated = base_raw.as_deref() != Some(&template);
                 detail = format!("{path} already current");
             }
             (Some(_), Some(old)) if old == template => {
-                updated = false;
                 detail = format!("{path} already configured");
             }
             (Some(user), Some(old)) if user == old => {
@@ -303,25 +308,42 @@ async fn prepare_phase(
         (new, new_template.then_some(template)),
         (merge_path, conflict),
     ] {
+        let kind = match host.metadata(&path).await {
+            Ok(metadata) => Some(metadata.kind),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => return Err(error.into_anyhow("inspecting sys profile artifact")),
+        };
+        validate_profile_artifact_kind(&path, kind)?;
         if let Some(bytes) = desired {
-            effects.push(ProfileEffect::Artifact(path, bytes));
-        } else {
-            match host.metadata(&path).await {
-                Ok(_) => effects.push(ProfileEffect::Remove(path)),
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into_anyhow("inspecting sys profile artifact")),
+            if kind == Some(FileKind::Symlink) {
+                bail!(
+                    "sys profile artifact is not a regular file: {}",
+                    path.display()
+                );
             }
+            effects.push(ProfileEffect::Artifact(path, bytes));
+        } else if kind.is_some() {
+            effects.push(ProfileEffect::Remove(path));
         }
     }
     Ok(PreparedPhase {
         active,
         effects,
-        report: SysProfileFileUpdate {
-            updated,
-            needs_action: new_template,
-            detail,
-        },
+        needs_action: new_template,
+        detail,
     })
+}
+
+pub(in crate::runtime) fn validate_profile_artifact_kind(
+    path: &Path,
+    kind: Option<FileKind>,
+) -> Result<()> {
+    anyhow::ensure!(
+        kind != Some(FileKind::Directory),
+        "sys profile artifact is a directory: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 pub(in crate::runtime) fn profile_phase_paths(

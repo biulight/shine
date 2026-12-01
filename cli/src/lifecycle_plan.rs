@@ -598,6 +598,12 @@ fn blocked_plan_error(
     if diagnostics.contains("shell_snapshot_contains_missing_preset") {
         reasons.push("a shared Shell snapshot still serves an installed command whose Preset is missing; restore its Preset or explicitly uninstall that command before replacing the snapshot".to_string());
     }
+    if diagnostics.contains("sys_external_code_not_allowed") {
+        reasons.push(
+            "external Sys preset code is not trusted; review the trust targets listed in the plan"
+                .to_string(),
+        );
+    }
     if diagnostics.contains("shell_foreign_launcher_conflict") {
         reasons.push("a Shell launcher has an ownership conflict; inspect the blocked target and resolve the conflict before retrying (existing files were preserved)".to_string());
     }
@@ -759,6 +765,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App paths alias the same file or transaction path. Review the preset destinations and installation records."
     } else if diagnostics.contains("sys_profile_rollback_occupied") {
         "A Sys startup file needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
+    } else if diagnostics.contains("app_shell_profile_ownership_conflict") {
+        "Shell profile changes overlap an App-managed file or transaction path. Review the App installation records before retrying."
     } else if diagnostics.contains("app_sys_file_ownership_conflict") {
         "App and Sys claim overlapping file or transaction paths. Review the destinations and installation records before retrying."
     } else if diagnostics.contains("sys_file_ownership_conflict") {
@@ -881,7 +889,9 @@ fn planning_input_versions(config: &Config) -> PlanningInputVersions {
 }
 
 pub(crate) fn print_sys_profile_preview(request: LifecyclePlanRequest, plan: PlanV1) -> Result<()> {
-    print_sys_init_preview(&plan)?;
+    for line in render_plan_lines(&plan, "preview")? {
+        println!("{line}");
+    }
     if !plan.is_ready() {
         let diagnostics = plan
             .steps
@@ -889,13 +899,6 @@ pub(crate) fn print_sys_profile_preview(request: LifecyclePlanRequest, plan: Pla
             .flat_map(|step| step.diagnostic_codes.iter().cloned())
             .collect();
         bail!("{}", blocked_plan_error(&[(request, plan)], &diagnostics));
-    }
-    Ok(())
-}
-
-pub(crate) fn print_sys_init_preview(plan: &PlanV1) -> Result<()> {
-    for line in render_plan_lines(plan, "preview")? {
-        println!("{line}");
     }
     Ok(())
 }

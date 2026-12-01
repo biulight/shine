@@ -244,9 +244,51 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn sys_managed_file_claims(&self) -> Result<FileClaims> {
         let manifest = self.inspect_sys_run_manifest().await?;
         let mut paths = self.pending_sys_file_paths().await?;
-        for receipt in manifest.entries.iter().filter_map(|e| e.receipt.as_ref()) {
-            paths.extend(receipt.file_claim_paths());
-        }
+        paths.extend(sys_receipt_paths(&manifest));
         FileClaims::from_paths(self.host(), paths).await
+    }
+}
+
+fn sys_receipt_paths(manifest: &super::SysRunManifest) -> impl Iterator<Item = PathBuf> + '_ {
+    manifest
+        .entries
+        .iter()
+        .filter_map(|entry| entry.receipt.as_ref())
+        .flat_map(|receipt| receipt.file_claim_paths())
+}
+
+pub(super) struct ProfileClaims {
+    app: FileClaims,
+    sys: FileClaims,
+}
+
+impl ProfileClaims {
+    pub(super) async fn recorded<H: FileSystemObservationHost>(
+        runtime: &CoreRuntime<H>,
+        manifest: &super::SysRunManifest,
+    ) -> Result<Self> {
+        Ok(Self {
+            app: runtime.app_file_claims().await?,
+            sys: FileClaims::from_paths(runtime.host(), sys_receipt_paths(manifest).collect())
+                .await?,
+        })
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.app.is_empty() && self.sys.is_empty()
+    }
+
+    pub(super) async fn conflict(
+        &self,
+        host: &impl FileSystemObservationHost,
+        paths: &[impl AsRef<Path>],
+    ) -> Result<Option<&'static str>> {
+        if self.app.overlaps(host, paths).await? {
+            Ok(Some("app_sys_file_ownership_conflict"))
+        } else if self.sys.overlaps(host, paths).await? {
+            Ok(Some("sys_file_ownership_conflict"))
+        } else {
+            Ok(None)
+        }
     }
 }

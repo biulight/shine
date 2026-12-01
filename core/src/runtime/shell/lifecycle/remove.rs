@@ -160,7 +160,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         } = self
             .prepare_shell_tree_removals(&selection, request, approval.is_some())
             .await?;
-        let profile_reconciliations = if approval.is_some() && !request.dry_run {
+        let profile_reconciliations = if approval.is_some() || request.dry_run {
             let mut planned_manifest = manifest.clone();
             for (category, command) in targets {
                 planned_manifest.remove_target(category, command);
@@ -176,6 +176,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         } else {
             Vec::new()
         };
+        if self
+            .app_claims_shell_profile_paths(
+                profile_reconciliations
+                    .iter()
+                    .flat_map(|profile| profile.files.iter().map(|file| &file.destination)),
+            )
+            .await?
+        {
+            bail!("Shell profile removal overlaps an App-managed file or transaction path");
+        }
         Ok(PreparedShellRemoval {
             selection,
             launcher_removals,
@@ -347,30 +357,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 self.remove_empty_shell_roots(&categories_removed).await?;
             }
         }
-        let profile = if request.dry_run {
-            None
-        } else if approval.is_some() {
-            if whole_shell {
-                let managed = crate::runtime::managed_shell_profile_path(
-                    &self.context().shine_dir,
-                    self.context().shell,
-                );
-                Some(ShellProfileRemoval {
-                    config_paths: profile_reconciliations
-                        .iter()
-                        .flat_map(|profile| profile.files.iter())
-                        .filter(|file| file.ownership == ShellProfileFileOwnershipV1::SentinelBlock)
-                        .map(|file| file.destination.clone())
-                        .collect(),
-                    managed_profile: profile_reconciliations
-                        .iter()
-                        .flat_map(|profile| profile.files.iter())
-                        .any(|file| file.destination == managed)
-                        .then_some(managed),
-                })
-            } else {
-                None
+        let profile = if approval.is_some() || request.dry_run {
+            let mut changes = ShellProfileRemoval::default();
+            for file in profile_reconciliations.iter().flat_map(|r| &r.files) {
+                if !whole_shell {
+                    changes.refreshed_paths.push(file.destination.clone());
+                } else if file.ownership == ShellProfileFileOwnershipV1::SentinelBlock {
+                    changes.config_paths.push(file.destination.clone());
+                } else {
+                    changes.managed_profile = Some(file.destination.clone());
+                }
             }
+            (whole_shell || !changes.refreshed_paths.is_empty()).then_some(changes)
         } else if whole_shell {
             Some(
                 self.remove_shell_profile(&self.context().shell_config_paths)

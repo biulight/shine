@@ -772,6 +772,39 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready(), "{recovery:?}");
 
+    let since = runtime.host().operations().len();
+    let denied = runtime.install_shell_completion(false).await.unwrap_err();
+    assert!(denied.to_string().contains("shell recover"), "{denied:#}");
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+    assert_eq!(
+        runtime
+            .plan_shell_operation_recovery()
+            .await
+            .unwrap()
+            .fingerprint()
+            .unwrap(),
+        recovery.fingerprint().unwrap()
+    );
+
+    let (app_file, _) = seed_static_copy_app(&runtime, b"app", None).await;
+    let mut app = app_manifest(&runtime).await;
+    app.entries[0].destination = crate::action::managed_file_rollback_path(&profile);
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let claimed = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&claimed, "app_shell_profile_ownership_conflict");
+    app.entries[0].destination = app_file;
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
     original_manifest
         .save(runtime.host(), &runtime.context().shine_dir)
         .await

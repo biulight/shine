@@ -178,7 +178,10 @@ pub async fn handle_profile_init(
         "An interrupted refresh may leave some files updated. Review and rerun sys init to finish; sys recover cannot undo this refresh."
     );
     if dry_run {
-        crate::lifecycle_plan::print_sys_init_preview(&plan)?;
+        crate::lifecycle_plan::print_sys_profile_preview(
+            crate::lifecycle_plan::LifecyclePlanRequest::SysInit(request),
+            plan,
+        )?;
         println!("[dry-run] No initialization code executed or profiles changed.");
         return Ok(());
     }

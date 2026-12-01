@@ -559,6 +559,26 @@ async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edi
         0o100600,
     );
 
+    // Another Sys item can acquire a claim while the profile journal awaits recovery.
+    let previous_manifest = runtime.inspect_sys_run_manifest().await.unwrap();
+    let mut competing = previous_manifest.clone();
+    let (_, _, mut owner) = installed_managed_file_without_preset();
+    let Some(SystemReceipt::ManagedFile(file)) = &mut owner.receipt else {
+        unreachable!()
+    };
+    file.destination = crate::action::managed_file_rollback_path(&profile);
+    competing.entries.push(owner);
+    competing
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let blocked = runtime.plan_sys_operation_recovery().await.unwrap();
+    assert!(!blocked.is_ready());
+    previous_manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+
     let recovery_plan = runtime.plan_sys_operation_recovery().await.unwrap();
     assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Sys, true).await;
     assert!(recovery_plan.is_ready());
@@ -2782,6 +2802,88 @@ async fn occupied_sys_profile_rollback_blocks_before_phase_publication() {
     let since = runtime.host().operations().len();
     let blocked = runtime.plan_sys_profile(request.clone()).await.unwrap();
     assert_plan_diagnostic(&blocked, "sys_profile_rollback_occupied");
+    assert!(
+        runtime
+            .set_sys_profile_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+}
+
+#[tokio::test]
+async fn sys_profile_preserves_paths_claimed_by_managed_sys_receipts() {
+    let (runtime, request) = profile_toggle_fixture();
+    let artifact = runtime
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.pre.new.sh");
+    runtime.host().put_file(&artifact, b"managed".to_vec());
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let (_, _, mut owner) = installed_managed_file_without_preset();
+    let mut manifest = runtime.inspect_sys_run_manifest().await.unwrap();
+    let rollback =
+        crate::action::managed_file_rollback_path(&runtime.context().home_dir.join(".bashrc"));
+    let other_target = runtime.context().home_dir.join("other-managed-file");
+    for (target, backup) in [
+        (&artifact, None),
+        (&rollback, None),
+        (&other_target, Some(artifact.clone())),
+    ] {
+        let Some(SystemReceipt::ManagedFile(file)) = &mut owner.receipt else {
+            unreachable!()
+        };
+        file.destination = target.clone();
+        file.backup = backup;
+        manifest.entries = vec![owner.clone()];
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let since = runtime.host().operations().len();
+        let blocked = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        assert_plan_diagnostic(&blocked, "sys_file_ownership_conflict");
+        assert!(
+            runtime
+                .set_sys_profile_approved(request.clone(), &approval)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn directory_at_sys_profile_cleanup_path_stops_before_publication() {
+    let (runtime, request) = profile_toggle_fixture();
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let path = runtime
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.post.new.sh");
+    runtime.host().create_dir_all(&path).await.unwrap();
+    let since = runtime.host().operations().len();
+    let error = runtime.plan_sys_profile(request.clone()).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ubuntu-sys.post.new.sh"),
+        "{error:#}"
+    );
     assert!(
         runtime
             .set_sys_profile_approved(request, &approval)

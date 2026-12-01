@@ -161,7 +161,7 @@ pub(super) async fn capture_path_state(
     state: &mut StateCapture,
     label: String,
     path: &Path,
-) -> Result<()> {
+) -> Result<Option<FileKind>> {
     capture_path_state_checked(host, state, label, path, |_| Ok(())).await
 }
 
@@ -171,7 +171,7 @@ pub(super) async fn capture_path_state_checked(
     label: String,
     path: &Path,
     check: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<FileKind>> {
     match host.metadata(path).await {
         Ok(metadata) => {
             let fingerprint = match metadata.kind {
@@ -195,9 +195,13 @@ pub(super) async fn capture_path_state_checked(
                 metadata.unix_mode.unwrap_or_default(),
                 fingerprint
             );
-            state.public(label, value)
+            state.public(label, value)?;
+            Ok(Some(metadata.kind))
         }
-        Err(error) if error.is_not_found() => state.public(label, "missing"),
+        Err(error) if error.is_not_found() => {
+            state.public(label, "missing")?;
+            Ok(None)
+        }
         Err(error) => Err(error.into_anyhow("observing planned resource")),
     }
 }

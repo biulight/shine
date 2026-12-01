@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+use super::file_claims::ProfileClaims;
 use super::sys_action_executor::SysReceiptTransitionV1;
 use crate::action::{
     ActionIrV1, DeclarativeActionV1, ShellFileIdentityV1, SysProfileBlockFileV1,
@@ -31,7 +32,7 @@ pub(crate) use blocks::{restore_sys_owned_blocks, sys_owned_blocks_hash, validat
 pub use blocks::detach_sys_loader;
 use blocks::update_sys_shell_profiles;
 use compose::ComposedSysProfiles;
-pub(in crate::runtime) use files::profile_phase_paths;
+pub(in crate::runtime) use files::{profile_phase_paths, validate_profile_artifact_kind};
 
 #[derive(Clone)]
 struct SysProfileRuntimeConfig {
@@ -85,6 +86,11 @@ impl<H> CoreRuntime<H> {
     ) -> std::collections::BTreeSet<String> {
         compose::enabled_profile_items(manifest, entries, os_id)
     }
+}
+
+pub(in crate::runtime) enum ProfileWriteMode {
+    Toggle,
+    Refresh { force: bool },
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
@@ -151,24 +157,26 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         loaded: &LoadedSysPreset,
         enabled: &std::collections::BTreeSet<String>,
         shell: &str,
-        force: bool,
-        transactional: bool,
+        mode: ProfileWriteMode,
+        manifest: &crate::runtime::SysRunManifest,
     ) -> Result<Option<&'static str>> {
-        let app = self.app_file_claims().await?;
-        if !transactional && app.is_empty() {
+        let transactional = matches!(mode, ProfileWriteMode::Toggle);
+        let force = matches!(mode, ProfileWriteMode::Refresh { force: true });
+        let owners = ProfileClaims::recorded(self, manifest).await?;
+        if !transactional && owners.is_empty() {
             return Ok(None);
         }
-        // Composition is needed during review only if it can affect an App claim.
+        // Composition is needed during review only if it can affect a recorded file claim.
         // In particular, an unrelated bootstrap Plan need not render profile fragments.
         let mut phases = Vec::new();
-        if !app.is_empty() {
+        if !owners.is_empty() {
             let dir = self.context().home_dir.join(".shine/profile");
             let ext = if os_id == "windows" { "ps1" } else { "sh" };
             let candidates: Vec<_> = SYS_PROFILE_PHASES
                 .into_iter()
                 .flat_map(|phase| profile_phase_paths(&dir, os_id, phase.as_str(), ext))
                 .collect();
-            if app.overlaps(self.host(), &candidates).await? {
+            if owners.conflict(self.host(), &candidates).await?.is_some() {
                 let (_, prepared) = self
                     .prepare_profile_phases(
                         os_id,
@@ -189,7 +197,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             os_id,
         )
         .await?;
-        self.profile_file_conflict(&app, &phases, &changes, transactional)
+        self.profile_file_conflict(&owners, &phases, &changes, transactional)
             .await
     }
 }
@@ -221,7 +229,12 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         )
         .await?;
         if let Some(reason) = self
-            .profile_file_conflict(&self.app_file_claims().await?, &phases, &changes, false)
+            .profile_file_conflict(
+                &ProfileClaims::recorded(self, &self.inspect_sys_run_manifest().await?).await?,
+                &phases,
+                &changes,
+                false,
+            )
             .await?
         {
             bail!("Sys profile blocked: {reason}");
@@ -415,7 +428,12 @@ where
         )
         .await?;
         if let Some(reason) = self
-            .profile_file_conflict(&self.app_file_claims().await?, &phases, &changes, true)
+            .profile_file_conflict(
+                &ProfileClaims::recorded(self, previous_manifest).await?,
+                &phases,
+                &changes,
+                true,
+            )
             .await?
         {
             bail!("Sys profile blocked: {reason}");
@@ -619,7 +637,7 @@ async fn sys_profile_block_change(
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     async fn profile_file_conflict(
         &self,
-        app: &super::file_claims::FileClaims,
+        owners: &ProfileClaims,
         phases: &[PreparedPhase],
         changes: &[PlannedSysProfileBlockChange],
         transactional: bool,
@@ -631,8 +649,8 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 paths.push(&change.file.rollback);
             }
         }
-        if app.overlaps(self.host(), &paths).await? {
-            return Ok(Some("app_sys_file_ownership_conflict"));
+        if let Some(reason) = owners.conflict(self.host(), &paths).await? {
+            return Ok(Some(reason));
         }
         if transactional {
             for change in changes {

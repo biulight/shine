@@ -278,7 +278,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
             ext,
         );
         for (suffix, path) in ["", ".base", ".new", ".merge"].into_iter().zip(paths) {
-            capture_path_state(
+            let kind = capture_path_state(
                 runtime.host(),
                 state,
                 format!("profile:{phase}{suffix}"),
@@ -293,6 +293,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
                 "sys/profile",
             );
             if matches!(suffix, ".new" | ".merge") {
+                crate::runtime::sys_profile::validate_profile_artifact_kind(&path, kind)?;
                 permissions.implicit_for(
                     PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Remove,

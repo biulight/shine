@@ -18,6 +18,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             typed_launcher_transaction,
         } = planning;
 
+        let removing_receipts = request.operation == LifecycleOperation::Uninstall
+            && manifest
+                .entries
+                .iter()
+                .any(|entry| shell_entry_selected(entry, selection.as_ref()));
         let profile_changes = if request.operation == LifecycleOperation::Upgrade {
             let mut projected = manifest
                 .entries
@@ -63,17 +68,27 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
             changed
-        } else if request.operation == LifecycleOperation::Uninstall && request.target.is_none() {
-            crate::runtime::shell::prepare_shell_profile_files(
-                self.host(),
-                self.context(),
-                &[],
-                crate::runtime::shell::ShellProfileEdit::Remove,
-            )
-            .await?
-            .into_iter()
-            .map(|file| file.destination)
-            .collect()
+        } else if request.operation == LifecycleOperation::Uninstall
+            && (request.target.is_none() || removing_receipts || *typed_launcher_transaction)
+        {
+            let mut remaining = manifest.clone();
+            remaining
+                .entries
+                .retain(|entry| !shell_entry_selected(entry, selection.as_ref()));
+            let files = self
+                .shell_profile_files_for_manifest(&remaining, request.target.is_none())
+                .await?;
+            if self
+                .app_claims_shell_profile_paths(files.iter().map(|f| &f.destination))
+                .await?
+            {
+                steps.push(
+                    PlanStepV1::new("shell/profile", None::<String>, PlanActionV1::Blocked)
+                        .with_diagnostic_code("app_shell_profile_ownership_conflict"),
+                );
+                return Ok(());
+            }
+            files.into_iter().map(|file| file.destination).collect()
         } else {
             BTreeSet::new()
         };
@@ -84,11 +99,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove
             )
         }) || !profile_changes.is_empty()
-            || (request.operation == LifecycleOperation::Uninstall
-                && manifest
-                    .entries
-                    .iter()
-                    .any(|entry| shell_entry_selected(entry, selection.as_ref())))
+            || removing_receipts
         {
             add_shine_receipt_permission(
                 self.context(),

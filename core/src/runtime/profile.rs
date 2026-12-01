@@ -24,6 +24,8 @@ pub struct ShellConfigUpdate {
 pub struct ShellProfileRemoval {
     pub config_paths: Vec<PathBuf>,
     pub managed_profile: Option<PathBuf>,
+    /// Profiles rewritten to retain commands outside a targeted uninstall.
+    pub refreshed_paths: Vec<PathBuf>,
 }
 
 pub fn managed_shell_profile_path(shine_dir: &Path, shell: ShellType) -> PathBuf {
@@ -361,7 +363,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     ) -> Result<ShellProfileRemoval> {
         let mut removal = ShellProfileRemoval {
             config_paths: self.remove_shell_config_blocks(config_paths).await?,
-            managed_profile: None,
+            ..Default::default()
         };
         removal.managed_profile = self.remove_managed_shell_profile().await?;
         Ok(removal)

@@ -11321,8 +11321,13 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
             .unwrap()
     };
     let preview = run(&["sys", "init", "--dry-run"]);
-    assert!(preview.status.success(), "{preview:?}");
+    assert!(!preview.status.success(), "{preview:?}");
     assert!(String::from_utf8_lossy(&preview.stdout).contains("sys/profile/macos"));
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("sys_external_code_not_allowed"));
+    assert!(
+        String::from_utf8_lossy(&preview.stderr)
+            .contains("external Sys preset code is not trusted")
+    );
     let active = fixture.0.join("home/.shine/profile/macos-sys.pre.sh");
     assert!(!active.exists());
     let denied = run(&["sys", "init", "--yes"]);
@@ -11330,6 +11335,7 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
     assert!(!active.exists());
     let grant = run(&["trust", "grant", "sys/profile/macos", "--yes"]);
     assert!(grant.status.success(), "{grant:?}");
+    assert!(run(&["sys", "init", "--dry-run"]).status.success());
     let applied = run(&["sys", "init", "--yes"]);
     assert!(applied.status.success(), "{applied:?}");
     assert!(String::from_utf8_lossy(&applied.stdout).contains("current terminal was not reloaded"));
@@ -11433,4 +11439,72 @@ fn completions_install_preserves_dotfile_symlinks_before_writing() {
     assert_eq!(fs::read_link(startup).unwrap(), tracked);
     assert_eq!(fs::read(&tracked).unwrap(), b"# personal\n");
     assert!(!state.join("shell/profile.sh").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_uninstall_preview_lists_both_completion_files_without_mutation() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
+    let run = |args: &[&str]| {
+        fixture
+            .command()
+            .env("SHELL", "/bin/zsh")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["completions", "install"]).status.success());
+    let before = upgrade_tree_state(&fixture.0);
+    let preview = run(&["shell", "uninstall", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        text.contains("~/.zshrc") && text.contains("would remove shine entry"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shell/profile.sh") && text.contains("): would remove"),
+        "{text}"
+    );
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+    assert!(run(&["shell", "uninstall", "--yes"]).status.success());
+    assert!(!state.join("shell/profile.sh").exists());
+    assert!(
+        !fs::read_to_string(fixture.0.join("home/.zshrc"))
+            .unwrap()
+            .contains("# >>> shine >>>")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sys_init_blocked_preview_exits_with_the_ownership_reason() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let app = state.join("presets/app/demo");
+    let sys = state.join("presets/sys/macos");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&sys).unwrap();
+    fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
+    fs::write(sys.join("shine.toml"), "version = 2\n").unwrap();
+    fs::write(app.join("shine.toml"), "dest='~/.shine/profile'\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='macos-sys.pre.new.sh'\n").unwrap();
+    fs::write(app.join("data"), "App data\n").unwrap();
+    let run = |args: &[&str]| {
+        fixture
+            .command()
+            .env("SHELL", "/bin/zsh")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["app", "install", "demo", "--yes"]).status.success());
+    let before = upgrade_tree_state(&fixture.0);
+    let preview = run(&["sys", "init", "--dry-run"]);
+    assert!(!preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("app_sys_file_ownership_conflict"));
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("App and Sys"));
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
 }

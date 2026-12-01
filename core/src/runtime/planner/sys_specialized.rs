@@ -1,6 +1,7 @@
 //! Sys specialized.
 
 use super::*;
+use crate::runtime::sys_profile::ProfileWriteMode;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn plan_sys_profile(&self, request: SysProfilePlanRequest) -> Result<PlanV1> {
@@ -247,8 +248,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     &loaded,
                     &enabled,
                     sys_shell,
-                    false,
-                    true,
+                    ProfileWriteMode::Toggle,
+                    &manifest,
                 )
                 .await?
         {
@@ -492,8 +493,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         &loaded,
                         &enabled,
                         &request.sys_shell,
-                        request.force_profile,
-                        false,
+                        ProfileWriteMode::Refresh {
+                            force: request.force_profile,
+                        },
+                        &run_manifest,
                     )
                     .await?
             {
@@ -646,8 +649,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     &loaded,
                     &enabled,
                     shell,
-                    request.force_profile,
-                    false,
+                    ProfileWriteMode::Refresh {
+                        force: request.force_profile,
+                    },
+                    &manifest,
                 )
                 .await?
         {

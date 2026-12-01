@@ -1015,3 +1015,30 @@ async fn sys_init_repeated_conflicts_replace_artifacts_and_keep_active_private()
         b"second user edit\n"
     );
 }
+
+#[tokio::test]
+async fn sys_init_reports_stale_artifact_cleanup_once() {
+    let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("base"), None));
+    apply(&runtime).await;
+    let path = runtime
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.pre.merge.sh");
+    runtime.host().put_file(&path, b"old conflict".to_vec());
+    assert_eq!(
+        apply(&runtime).await.status,
+        crate::runtime::SysItemStatus::Updated
+    );
+    assert!(
+        runtime
+            .host()
+            .metadata(&path)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(
+        apply(&runtime).await.status,
+        crate::runtime::SysItemStatus::Skipped
+    );
+}

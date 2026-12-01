@@ -840,3 +840,122 @@ async fn completion_and_profile_reconciliation_keep_an_equivalent_crlf_loader_in
         personal.as_bytes()
     );
 }
+
+#[tokio::test]
+async fn shell_uninstall_preserves_app_owned_profile_and_rollback_paths() {
+    let runtime = runtime(shell_launcher_snapshot());
+    runtime.install_shell_completion(false).await.unwrap();
+    let profile = crate::runtime::managed_shell_profile_path(
+        &runtime.context().shine_dir,
+        runtime.context().shell,
+    );
+    let startup = runtime.context().shell_config_paths[0].clone();
+    let mut request = shell_uninstall_request();
+    request.target = None;
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    seed_static_copy_app(&runtime, b"app", None).await;
+    let mut app = app_manifest(&runtime).await;
+    for claimed in [
+        &profile,
+        &startup,
+        &crate::action::managed_file_rollback_path(&profile),
+    ] {
+        app.entries[0].destination = claimed.clone();
+        app.save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let since = runtime.host().operations().len();
+        let blocked = runtime.plan_shells(request.clone()).await.unwrap();
+        assert_plan_diagnostic(&blocked, "app_shell_profile_ownership_conflict");
+        assert!(
+            runtime
+                .uninstall_shells_approved(request.clone(), &approval)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .preview_uninstall_shells(crate::runtime::ShellUninstallRequest {
+                    target: None,
+                    purge: true,
+                    dry_run: true
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn targeted_shell_uninstall_reviews_only_profile_changes_for_remaining_commands() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let install = shell_install_request();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    runtime
+        .install_shells_approved(install, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    let profile = crate::runtime::managed_shell_profile_path(
+        &runtime.context().shine_dir,
+        runtime.context().shell,
+    );
+    let startup = &runtime.context().shell_config_paths[0];
+    let original = runtime.host().read(startup).await.unwrap();
+    runtime
+        .host()
+        .put_file(&profile, b"old generated profile".to_vec());
+    // The last targeted removal refreshes the generated file, leaving the startup loader alone.
+    seed_static_copy_app(&runtime, b"app", None).await;
+    let mut app = app_manifest(&runtime).await;
+    app.entries[0].destination = startup.clone();
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let remove = shell_uninstall_request();
+    let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let preview = runtime
+        .preview_uninstall_shells(crate::runtime::ShellUninstallRequest {
+            target: remove.target.clone(),
+            purge: remove.purge,
+            dry_run: true,
+        })
+        .await
+        .unwrap();
+    let expected = preview.profile.unwrap();
+    assert_eq!(expected.refreshed_paths, vec![profile.clone()]);
+    assert!(expected.config_paths.is_empty() && expected.managed_profile.is_none());
+    app.entries[0].destination = profile;
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert_plan_diagnostic(
+        &runtime.plan_shells(remove.clone()).await.unwrap(),
+        "app_shell_profile_ownership_conflict",
+    );
+    assert!(
+        runtime
+            .uninstall_shells_approved(remove.clone(), &approval)
+            .await
+            .is_err()
+    );
+    app.entries[0].destination = startup.clone();
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let applied = runtime
+        .uninstall_shells_approved(remove, &approval)
+        .await
+        .unwrap();
+    assert_eq!(applied.profile.unwrap(), expected);
+    assert_eq!(runtime.host().read(startup).await.unwrap(), original);
+}

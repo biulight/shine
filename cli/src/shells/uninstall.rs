@@ -114,6 +114,17 @@ async fn handle_uninstall_with_reporter(
         )));
     }
     if let Some(profile) = &core_report.profile {
+        for path in &profile.refreshed_paths {
+            reporter.emit(PresentationEvent::stdout(format!(
+                "Shell profile ({}): {}",
+                crate::path_display::format_home(path, &config.home_dir),
+                if dry_run {
+                    "would refresh"
+                } else {
+                    "refreshed"
+                }
+            )));
+        }
         for path in &profile.config_paths {
             reporter.emit(PresentationEvent::stdout(format!(
                 "Shell config ({}): {}",

@@ -656,11 +656,11 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
             .iter()
             .flat_map(|file| [&file.destination, &file.rollback])
             .collect::<Vec<_>>();
-        if runtime
-            .app_file_claims()
+        if super::file_claims::ProfileClaims::recorded(runtime, manifest)
             .await?
-            .overlaps(runtime.host(), &paths)
+            .conflict(runtime.host(), &paths)
             .await?
+            .is_some()
         {
             return Ok(ReceiptBoundary::Conflict);
         }

@@ -405,6 +405,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub async fn install_shell_completion(&self, force: bool) -> Result<ShellCompletionReport> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
+        if self.shell_operation_journal_bytes().await?.is_some() {
+            bail!(
+                "an interrupted Shell operation must be recovered with 'shine shell recover' before installing completions"
+            );
+        }
         let source_commands = self.installed_shell_source_commands(None).await?;
         let profile = self.install_shell_profile(force, &source_commands).await?;
         Ok(ShellCompletionReport {
@@ -1448,15 +1453,27 @@ pub(super) async fn prepare_shell_profile_files(
     Ok(files)
 }
 
-impl<H: FileSystemHost> CoreRuntime<H> {
-    async fn prepare_shell_profile_reconciliation(
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn app_claims_shell_profile_paths<'a>(
         &self,
-        manifest_before: &ShellManifest,
+        destinations: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<bool> {
+        let paths: Vec<_> = destinations
+            .flat_map(|path| [path.clone(), managed_file_rollback_path(path)])
+            .collect();
+        Ok(!paths.is_empty()
+            && self
+                .app_file_claims()
+                .await?
+                .overlaps(self.host(), &paths)
+                .await?)
+    }
+
+    pub(in crate::runtime) async fn shell_profile_files_for_manifest(
+        &self,
         manifest_after: &ShellManifest,
         remove_all: bool,
-        _force: bool,
-        legacy_targets: &[String],
-    ) -> Result<Vec<ShellProfileReconciliation>> {
+    ) -> Result<Vec<ShellProfilePreparedFile>> {
         let source_commands = manifest_after
             .entries
             .iter()
@@ -1465,7 +1482,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let files = prepare_shell_profile_files(
+        prepare_shell_profile_files(
             self.host(),
             self.context(),
             &source_commands,
@@ -1477,7 +1494,22 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 ShellProfileEdit::Refresh
             },
         )
-        .await?;
+        .await
+    }
+}
+
+impl<H: FileSystemHost> CoreRuntime<H> {
+    async fn prepare_shell_profile_reconciliation(
+        &self,
+        manifest_before: &ShellManifest,
+        manifest_after: &ShellManifest,
+        remove_all: bool,
+        _force: bool,
+        legacy_targets: &[String],
+    ) -> Result<Vec<ShellProfileReconciliation>> {
+        let files = self
+            .shell_profile_files_for_manifest(manifest_after, remove_all)
+            .await?;
         if files.is_empty() {
             return Ok(Vec::new());
         }

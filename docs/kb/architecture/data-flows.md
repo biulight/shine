@@ -1225,7 +1225,9 @@ before fresh approval validation, retaining it through shared manifest persisten
 Managed execution, profile switches, initialization, bootstrap and Sys recovery take the App lifecycle lock before the Sys lock. Each domain checks the other's
 file receipts and outstanding transaction paths before acting on the same directory entry.
 Sys prepares both phases' writes and removals before publishing either. Ownership checks include
-active files, merge bases and conflict artifacts that the operation will change. An explicit
+active files, merge bases and conflict artifacts that the operation will change, against both App
+claims and file-backed Sys receipts. Planning and preparation reject directories at conflict-artifact
+paths before either phase writes. Removing an obsolete artifact counts as a change. An explicit
 profile switch also requires every rollback path it will use to be absent at preview and apply.
 Profile synchronization uses the Sys lock. Managed-file roundtrip tests enter through
 `plan_managed_sys` and `run_managed_sys_approved`; the former test-only standalone mutation path

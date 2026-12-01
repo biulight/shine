@@ -430,6 +430,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Uninstall {
             bail!("approved Shell uninstall requires an uninstall Plan");
         }
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
         self.uninstall_shells_with_approval(
