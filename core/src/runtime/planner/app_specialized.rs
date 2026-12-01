@@ -83,6 +83,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             entry,
         } in &selected
         {
+            if file.keeps_personal_file(entry, destination) {
+                steps.push(PlanStepV1::new(
+                    format!("app/{}", request.category),
+                    Some(file.source_rel.display().to_string()),
+                    PlanActionV1::None,
+                ));
+                continue;
+            }
             let generator = file
                 .generator
                 .as_ref()
@@ -193,24 +201,31 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     "app_user_modified"
                 });
             }
+            if action == PlanActionV1::Update {
+                step.copy_replaces_personal_keys = file
+                    .copy_replaces_personal_keys(entry, destination)
+                    .cloned();
+            }
             steps.push(step);
         }
-        add_shine_receipt_permission(
-            self.context(),
-            &mut permissions,
-            "app-manifest.toml",
-            LifecycleOperation::Update,
-        );
-        plan_app_hooks(
-            self,
-            &category,
-            &category.post_upgrade,
-            &request.input_versions,
-            &mut state,
-            &mut permissions,
-            &mut steps,
-        )
-        .await?;
+        if steps.iter().any(|step| step.action != PlanActionV1::None) {
+            add_shine_receipt_permission(
+                self.context(),
+                &mut permissions,
+                "app-manifest.toml",
+                LifecycleOperation::Update,
+            );
+            plan_app_hooks(
+                self,
+                &category,
+                &category.post_upgrade,
+                &request.input_versions,
+                &mut state,
+                &mut permissions,
+                &mut steps,
+            )
+            .await?;
+        }
         finish_specialized_plan(self, PlanOperationV1::AppRefresh, state, permissions, steps)
     }
 }

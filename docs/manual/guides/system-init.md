@@ -159,6 +159,10 @@ complete the [private DNS setup](../built-in-presets/split-dns.md).
 | Preview removal | `shine sys uninstall split-dns --dry-run` |
 | Remove the configuration | `shine sys uninstall split-dns` |
 
+Use `shine sys apply` without an item ID to reapply installed managed settings for the current OS.
+If Shine reports a file ownership conflict, give each item a distinct target, including space for
+its backup and rollback files.
+
 Review the plan before confirming. If administrator access is needed, Shine requests it after
 approval. Use `shine sys info split-dns` for details and `shine sys status` for saved results.
 

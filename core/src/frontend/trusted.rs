@@ -44,14 +44,31 @@ impl HumanReview {
         &self.report
     }
 
-    /// Automatic confirmation may approve operations only with already-established code trust.
-    pub fn approve_for_automation(self) -> Result<ApprovedOperation, FrontendServiceError> {
+    /// Check whether this review requires a person to accept a change of ownership or code trust.
+    pub fn ensure_automation_allowed(&self) -> Result<(), FrontendServiceError> {
+        if self.report.plan.steps.iter().any(|step| {
+            step.copy_replaces_personal_keys
+                .as_ref()
+                .is_some_and(|keys| !keys.is_empty())
+        }) {
+            return Err(FrontendServiceError::new(
+                "frontend_personal_keys_confirmation_required",
+                anyhow::anyhow!(
+                    "Switching to whole-file copy cancels saved personal JSON settings. Review this change interactively, or uninstall the previous installation before reinstalling."
+                ),
+            ));
+        }
         if !self.operation_code_grants.is_empty() {
             return Err(FrontendServiceError::new(
                 "frontend_human_code_consent_required",
                 anyhow::anyhow!("automatic confirmation cannot authorize external code"),
             ));
         }
+        Ok(())
+    }
+
+    pub fn approve_for_automation(self) -> Result<ApprovedOperation, FrontendServiceError> {
+        self.ensure_automation_allowed()?;
         self.approve_after_human_confirmation()
     }
 

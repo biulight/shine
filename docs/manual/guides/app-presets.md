@@ -178,10 +178,11 @@ approval: missing or changed backups may need manual repair, and these moves are
 If a static file changes both destination and install mode, uninstall the old installation before
 installing at the new path.
 
-If a preset switches from merging JSON keys to copying the whole file, Shine stops when the
-destination contains settings outside its managed keys. Keep JSON merge if the application still
-needs those settings. If you choose whole-file replacement, save those settings elsewhere and
-remove them from the destination before retrying. For a switch from copy to JSON merge with an
+To switch from JSON merge to whole-file copy, first save any settings outside Shine’s managed
+keys and remove them from the destination. If you previously kept a key personal, review the
+switch interactively. The plan lists the choices you will give up, even for keys you have deleted.
+Approval replaces the entire file, and uninstall will delete it. For an unattended switch,
+uninstall the old category first and review a fresh installation. For a switch from copy to JSON merge with an
 existing installation backup, uninstall the category to restore the original file, then reinstall.
 
 ### Recover an interrupted App operation

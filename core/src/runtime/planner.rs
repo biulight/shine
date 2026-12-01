@@ -419,6 +419,7 @@ mod sys_specialized;
 mod sys_support;
 pub use sys_support::sys_profile_block_paths;
 
+use super::sys::captured_sys_path;
 use app_code::*;
 use app_convergence::generated_relocation_blocker;
 use code_boundaries::*;

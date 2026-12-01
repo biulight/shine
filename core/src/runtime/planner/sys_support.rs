@@ -415,7 +415,13 @@ pub(super) async fn sys_receipt_modified<H: FileSystemObservationHost + SplitDns
     }
 }
 
-pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObservationHost>(
+pub(super) enum SysDesiredState {
+    Current,
+    ReceiptOnly,
+    ChangeResource,
+}
+
+pub(super) async fn sys_desired_state<H: FileSystemObservationHost + SplitDnsObservationHost>(
     runtime: &CoreRuntime<H>,
     os_id: &str,
     item: &SysItem,
@@ -423,7 +429,7 @@ pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObse
     state: &mut StateCapture,
     target: &str,
     permissions: &mut PermissionAccumulator,
-) -> Result<bool> {
+) -> Result<SysDesiredState> {
     match item.driver {
         SysDriverKind::SplitDns => {
             permissions.implicit(PermissionV1::System {
@@ -463,36 +469,19 @@ pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObse
                 observed.exists.then_some(observed.content.as_slice()),
             )?;
             Ok(
-                previous.is_some_and(|previous| split_dns_receipt_matches(previous, &desired))
+                if previous.is_some_and(|previous| split_dns_receipt_matches(previous, &desired))
                     && observed.exists
-                    && observed.content == request.content,
+                    && observed.content == request.content
+                {
+                    SysDesiredState::Current
+                } else {
+                    SysDesiredState::ChangeResource
+                },
             )
         }
         SysDriverKind::ManagedFile => {
-            let source = sys_config_string(&item.config, "source")?;
-            let logical = format!("sys/{os_id}/{}", source.trim_start_matches('/'));
-            let raw = runtime
-                .presets()
-                .get(&logical)
-                .with_context(|| format!("missing {logical}"))?;
-            let transforms = item
-                .config
-                .get("transforms")
-                .and_then(toml::Value::as_array)
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let desired =
-                crate::install::transforms::apply(&transforms, raw, &runtime.context().env)?;
-            let destination = captured_sys_path(
-                &sys_config_string(&item.config, "target")?,
-                &runtime.context().home_dir,
-            )?;
+            let desired = runtime.managed_file_desired(os_id, item)?;
+            let destination = desired.destination;
             permissions.implicit(PermissionV1::Filesystem {
                 access: FilesystemAccessV1::Write,
                 path: review_path(runtime.context(), &destination),
@@ -505,13 +494,23 @@ pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObse
             )
             .await?;
             let current = read_optional(runtime.host(), &destination).await?;
-            let desired_hash = crate::install::hash_content(&desired);
-            Ok(
-                matches!(previous, Some(SystemReceipt::ManagedFile(receipt)) if receipt.destination == destination && receipt.content_hash == desired_hash)
-                    && current.as_deref() == Some(desired.as_slice()),
-            )
+            let desired_hash = crate::install::hash_content(&desired.content);
+            Ok(match previous {
+                Some(SystemReceipt::ManagedFile(receipt))
+                    if receipt.destination == destination
+                        && receipt.content_hash == desired_hash
+                        && current.as_deref() == Some(desired.content.as_slice()) =>
+                {
+                    if receipt.privileged == item.requires_admin {
+                        SysDesiredState::Current
+                    } else {
+                        SysDesiredState::ReceiptOnly
+                    }
+                }
+                _ => SysDesiredState::ChangeResource,
+            })
         }
-        SysDriverKind::Script => Ok(false),
+        SysDriverKind::Script => Ok(SysDesiredState::ChangeResource),
     }
 }
 
@@ -549,33 +548,6 @@ pub(super) fn sys_config_string(config: &toml::Table, key: &str) -> Result<Strin
         .and_then(toml::Value::as_str)
         .map(str::to_string)
         .with_context(|| format!("managed Sys config `{key}` must be a string"))
-}
-
-pub(super) fn captured_sys_path(raw: &str, home: &Path) -> Result<PathBuf> {
-    if raw == "$HOME" || raw == "~" {
-        return Ok(home.to_path_buf());
-    }
-    if let Some(rest) = raw
-        .strip_prefix("$HOME/")
-        .or_else(|| raw.strip_prefix("~/"))
-    {
-        if rest
-            .split(['/', '\\'])
-            .any(|part| matches!(part, "" | "." | ".."))
-        {
-            bail!("invalid managed Sys target");
-        }
-        return Ok(home.join(rest));
-    }
-    let path = PathBuf::from(raw);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        bail!("managed Sys target must be absolute or HOME-relative");
-    }
-    Ok(path)
 }
 
 pub(super) fn split_dns_receipt_matches(

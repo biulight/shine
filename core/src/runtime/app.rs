@@ -354,6 +354,14 @@ struct AssessedAppFile {
     content: AppContentAssessment,
 }
 
+impl AssessedAppFile {
+    fn keeps_personal_file(&self, manifest: &AppManifest) -> bool {
+        manifest
+            .find_by_source(&self.file.logical_source(&self.category.name))
+            .is_some_and(|entry| self.file.keeps_personal_file(entry, &self.destination))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum AppContentAssessment {
     Ready(Vec<u8>),
@@ -850,6 +858,9 @@ async fn install_json_merge(
     current: Option<&[u8]>,
     managed_keys: &[String],
 ) -> Result<InstallOutcome> {
+    if managed_keys.is_empty() && current.is_none() {
+        return Ok(InstallOutcome::AlreadyManaged);
+    }
     let managed = managed_json_payload(source, managed_keys)?;
     let hash = hash_content(&serialize_json_object(&managed)?);
     let mut destination_object = match current {

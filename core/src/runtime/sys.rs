@@ -1,3 +1,5 @@
+mod file_claims;
+pub(super) use file_claims::SysFileClaims;
 mod inspect;
 mod lifecycle;
 #[cfg(test)]
@@ -118,6 +120,21 @@ pub struct ManagedFileReceipt {
     pub content_hash: u64,
     pub privileged: bool,
     pub restart_hint: Option<String>,
+}
+
+impl ManagedFileReceipt {
+    fn with_desired_privilege(&self, privileged: bool) -> ResourceOutcome {
+        ResourceOutcome {
+            changed: self.privileged != privileged,
+            effects: Vec::new(),
+            detail: self.destination.display().to_string(),
+            receipt: Some(SystemReceipt::ManagedFile(Self {
+                privileged,
+                ..self.clone()
+            })),
+            restart_hint: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -425,9 +442,9 @@ impl ResourceConflict {
     }
 }
 
-struct ManagedFileDesired {
-    destination: PathBuf,
-    content: Vec<u8>,
+pub(super) struct ManagedFileDesired {
+    pub(super) destination: PathBuf,
+    pub(super) content: Vec<u8>,
     restart_hint: Option<String>,
 }
 
@@ -460,7 +477,9 @@ where
                     return Ok(false);
                 };
                 let desired = self.managed_file_desired(os_id, item)?;
-                if previous.destination != desired.destination {
+                if previous.destination != desired.destination
+                    || previous.privileged != item.requires_admin
+                {
                     return Ok(false);
                 }
                 let current = match self.host.read(&desired.destination).await {
@@ -525,6 +544,18 @@ where
             None => None,
         };
         if dry_run {
+            if let Some(file) = previous
+                && file.destination == desired.destination
+                && file.privileged != item.requires_admin
+                && file.content_hash == hash_content(&desired.content)
+                && self
+                    .host
+                    .read(&desired.destination)
+                    .await
+                    .is_ok_and(|current| current == desired.content)
+            {
+                return Ok(file.with_desired_privilege(item.requires_admin));
+            }
             return Ok(ResourceOutcome {
                 changed: true,
                 effects: vec![LifecycleEffect::ResourceWritePreviewed],
@@ -550,13 +581,7 @@ where
                     .into());
                 }
                 if current == desired.content {
-                    return Ok(ResourceOutcome {
-                        changed: false,
-                        effects: Vec::new(),
-                        detail: desired.destination.display().to_string(),
-                        receipt: Some(SystemReceipt::ManagedFile(previous.clone())),
-                        restart_hint: None,
-                    });
+                    return Ok(previous.with_desired_privilege(item.requires_admin));
                 }
             }
         }
@@ -670,7 +695,11 @@ impl<H> CoreRuntime<H> {
         })
     }
 
-    fn managed_file_desired(&self, os_id: &str, item: &SysItem) -> Result<ManagedFileDesired> {
+    pub(super) fn managed_file_desired(
+        &self,
+        os_id: &str,
+        item: &SysItem,
+    ) -> Result<ManagedFileDesired> {
         let source = safe_managed_source(&sys_config_string(&item.config, "source")?)?;
         let logical = format!(
             "sys/{os_id}/{}",
@@ -735,21 +764,31 @@ fn safe_managed_source(value: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn captured_sys_path(value: &str, home: &Path) -> Result<PathBuf> {
-    let expanded = if value == "~" || value == "$HOME" {
-        home.to_path_buf()
-    } else if let Some(rest) = value
-        .strip_prefix("~/")
-        .or_else(|| value.strip_prefix("$HOME/"))
-    {
-        home.join(rest)
-    } else {
-        PathBuf::from(value)
-    };
-    if !expanded.is_absolute() {
-        bail!("managed-file target must resolve to an absolute path");
+pub(super) fn captured_sys_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    if raw == "$HOME" || raw == "~" {
+        return Ok(home.to_path_buf());
     }
-    Ok(expanded)
+    if let Some(rest) = raw
+        .strip_prefix("$HOME/")
+        .or_else(|| raw.strip_prefix("~/"))
+    {
+        if rest
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            bail!("invalid managed Sys target");
+        }
+        return Ok(home.join(rest));
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        bail!("managed Sys target must be absolute or HOME-relative");
+    }
+    Ok(path)
 }
 
 async fn install_sys_bytes<H>(
@@ -788,6 +827,30 @@ where
         return uninstall_entry_with_host(host, entry, false, false).await;
     }
     super::privileged_files::uninstall_entry(host, entry, false, super::privileged_files::SYS).await
+}
+
+impl SysRunManifest {
+    /// With no selector, apply re-applies only installed managed items for this OS.
+    pub(in crate::runtime) fn selected_managed_items<'a>(
+        &self,
+        os_id: &str,
+        target: Option<&str>,
+        items: &'a [SysItem],
+    ) -> Vec<&'a SysItem> {
+        let enabled: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.os_id == os_id && entry.managed)
+            .map(|entry| entry.item_id.as_str())
+            .collect();
+        items
+            .iter()
+            .filter(|item| {
+                item.mode == SysItemMode::Managed
+                    && target.map_or_else(|| enabled.contains(item.id.as_str()), |id| id == item.id)
+            })
+            .collect()
+    }
 }
 
 impl fmt::Display for ResourceConflict {

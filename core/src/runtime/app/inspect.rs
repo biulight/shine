@@ -246,6 +246,12 @@ fn project_app_inspection(
     let mut changes = Vec::new();
     let status = if occupied {
         InspectionFileStatus::DestinationConflict
+    } else if entry.as_ref().is_some_and(|entry| {
+        assessment
+            .file
+            .keeps_personal_file(entry, &assessment.destination)
+    }) {
+        InspectionFileStatus::UpToDate
     } else if let Some(entry) = entry
         .as_ref()
         .filter(|entry| entry.destination == assessment.destination)

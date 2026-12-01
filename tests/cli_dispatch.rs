@@ -4626,6 +4626,68 @@ fn preset_lint_summarizes_only_advisory_analysis_without_changing_json_or_exits(
     assert!(!fixture.0.join("state").exists());
 }
 
+fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
+    let f = Fixture::new();
+    for os in ["macos", "windows", "ubuntu"] {
+        let dir = f.0.join("state/presets/sys").join(os);
+        fs::create_dir_all(&dir).unwrap();
+        let mut meta = String::from("version=2\n");
+        for (id, target, fields) in [
+            ("one", "~/shared", ""),
+            ("two", second_target, second_fields),
+        ] {
+            meta.push_str(&format!("[[items]]\nid='{id}'\nlabel='{id}'\nmode='managed'\ndriver='managed-file'\npermissions={{schema_version=1}}\n{fields}\n[items.config]\nsource='data'\ntarget='{target}'\n"));
+        }
+        fs::write(dir.join("shine.toml"), meta).unwrap();
+        fs::write(dir.join("data"), b"same bytes").unwrap();
+    }
+    f
+}
+
+#[test]
+fn sys_file_claims_protect_other_items_with_identical_bytes_and_transaction_paths() {
+    for target in ["~/shared", "~/shared.shine.bak", "~/shared.shine.rollback"] {
+        let f = sys_managed_fixture(target, "");
+        let dest = f.0.join("home/shared");
+        fs::write(&dest, b"original").unwrap();
+        f.run_expect_code(&["sys", "apply", "one", "--yes"], 0);
+        let manifest = f.0.join("state/sys-manifest.toml");
+        let before = fs::read(&manifest).unwrap();
+        let out = f.run_expect_code(&["sys", "apply", "two", "--yes"], 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("overlapping file"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(fs::read(&dest).unwrap(), b"same bytes");
+        assert_eq!(
+            fs::read(dest.with_file_name("shared.shine.bak")).unwrap(),
+            b"original"
+        );
+        assert!(!dest.with_file_name("shared.shine.rollback").exists());
+        f.run_expect_code(&["sys", "uninstall", "one", "--yes"], 0);
+        assert_eq!(fs::read(dest).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn sys_bulk_apply_reviews_only_enabled_items() {
+    let f = sys_managed_fixture("~/second", "required_env=['MISSING_SECOND']");
+    for flags in ["--dry-run", "--yes"] {
+        let out = f.run_expect_code(&["sys", "apply", flags], 0);
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .contains("No managed system configuration items selected")
+        );
+    }
+    f.run_expect_code(&["sys", "apply", "one", "--yes"], 0);
+    for flags in ["--dry-run", "--yes"] {
+        let out = f.run_expect_code(&["sys", "apply", flags], 0);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("sys/two"));
+        assert!(!f.0.join("home/second").exists());
+    }
+}
+
 fn sys_output_fixture() -> Fixture {
     let mut fixture = Fixture::new();
     fixture.0 = fs::canonicalize(&fixture.0).unwrap();
@@ -6042,6 +6104,7 @@ fn app_json_expansion_remembers_personal_keys_even_when_values_match() {
 fn run_json_review(
     fixture: &Fixture,
     args: &[&str],
+    confirm_plan: bool,
     mut answer: impl FnMut(&str) -> Option<&'static [u8]>,
 ) -> (std::process::ExitStatus, String, bool) {
     use std::io::{Read, Write};
@@ -6083,7 +6146,9 @@ fn run_json_review(
         if let Some(input) = answer(&output) {
             master.write_all(input).unwrap();
         } else if !approved && output.contains("Apply this Plan?") {
-            master.write_all(b"y").unwrap();
+            master
+                .write_all(if confirm_plan { b"y" } else { b"n" })
+                .unwrap();
             approved = true;
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -6099,7 +6164,7 @@ fn run_json_review(
     (
         status,
         String::from_utf8_lossy(&transcript).into_owned(),
-        approved,
+        approved && confirm_plan,
     )
 }
 
@@ -6178,7 +6243,7 @@ fn app_json_upgrade_terminal_keeps_adopts_or_cancels_before_applying() {
             args.push("--review-keys");
         }
         let mut chosen = false;
-        let (status, transcript, approved) = run_json_review(&f, &args, |output| {
+        let (status, transcript, approved) = run_json_review(&f, &args, true, |output| {
             if !chosen && output.contains("Cancel this upgrade") {
                 assert!(output.contains("How should Shine handle"));
                 assert_eq!(
@@ -6291,20 +6356,21 @@ fn app_json_multi_file_review_groups_choices_and_cancels_the_whole_upgrade() {
     ];
     for cancel in [true, false] {
         let mut answered = 0;
-        let (status, output, approved) = run_json_review(&f, &["upgrade", "app/demo"], |output| {
-            let page = pages.get(answered)?;
-            let header = format!("[{}/4] {page}", answered + 1);
-            let (_, menu) = output.split_once(&header)?;
-            if !menu.contains("Cancel this upgrade") {
-                return None;
-            }
-            answered += 1;
-            match answered {
-                1 => Some(b"\r"),
-                3 if cancel => Some(b"jj\r"),
-                _ => Some(b"j\r"),
-            }
-        });
+        let (status, output, approved) =
+            run_json_review(&f, &["upgrade", "app/demo"], true, |output| {
+                let page = pages.get(answered)?;
+                let header = format!("[{}/4] {page}", answered + 1);
+                let (_, menu) = output.split_once(&header)?;
+                if !menu.contains("Cancel this upgrade") {
+                    return None;
+                }
+                answered += 1;
+                match answered {
+                    1 => Some(b"\r"),
+                    3 if cancel => Some(b"jj\r"),
+                    _ => Some(b"j\r"),
+                }
+            });
         assert!(
             !output.contains("735192") && !output.contains("319527"),
             "{output}"
@@ -6339,6 +6405,118 @@ fn app_json_multi_file_review_groups_choices_and_cancels_the_whole_upgrade() {
             assert!(managed.contains("editor.json / tabSize  Change 4 to 2"));
         }
     }
+}
+
+#[test]
+fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = f.0.join("home/demo/data");
+    fs::write(&dest, br#"{"a":1,"b":9}"#).unwrap();
+    configure_app_json_keys(&f, &["a", "b"]);
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    let manifest = f.0.join("state/app-manifest.toml");
+    let receipt = fs::read(&manifest).unwrap();
+    let metadata = write_app_fixture(&f, "demo", "demo", &["data"]);
+    fs::write(metadata.with_file_name("data"), br#"{"a":1,"b":2}"#).unwrap();
+    for current in [Some(br#"{"a":1}"#.as_slice()), None] {
+        if let Some(bytes) = current {
+            fs::write(&dest, bytes).unwrap();
+        } else {
+            fs::remove_file(&dest).unwrap();
+        }
+        for args in [
+            vec!["upgrade", "app/demo", "--yes"],
+            vec!["install", "app/demo", "--yes", "--replace-managed"],
+            vec!["upgrade", "app/demo"],
+        ] {
+            let out = f.run_expect_code(&args, 1);
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("saved personal"),
+                "{out:?}"
+            );
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+            assert_eq!(fs::read(&dest).ok().as_deref(), current);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let source = b"{ \"a\":1, \"b\":2, \"new\":true }\n";
+        fs::write(metadata.with_file_name("data"), source).unwrap();
+        fs::write(&dest, br#"{"a":1,"extra":3}"#).unwrap();
+        let (status, output, _) = run_json_review(&f, &["upgrade", "app/demo"], false, |_| None);
+        assert!(
+            !status.success() && !output.contains("Apply this Plan?"),
+            "{output}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), receipt);
+
+        fs::write(&dest, br#"{"a":1}"#).unwrap();
+        for confirm in [false, true] {
+            let (status, output, _) =
+                run_json_review(&f, &["upgrade", "app/demo"], confirm, |_| None);
+            let (review, _) = output.split_once("Apply this Plan?").expect(&output);
+            assert!(
+                review.contains("switch from JSON merge to whole-file copy"),
+                "{review}"
+            );
+            assert!(
+                review.contains("Uninstall will delete the entire file"),
+                "{review}"
+            );
+            assert!(
+                review.contains("Saved personal choices removed: b"),
+                "{review}"
+            );
+            assert!(!review.contains("How should Shine handle"));
+            assert_eq!(status.success(), confirm, "{output}");
+            if !confirm {
+                assert_eq!(fs::read(&manifest).unwrap(), receipt);
+                assert_eq!(fs::read(&dest).unwrap(), br#"{"a":1}"#);
+            }
+        }
+        assert_eq!(fs::read(&dest).unwrap(), source);
+        let saved: shine_core::install::AppManifest =
+            toml::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            saved.entries[0].install_strategy,
+            shine_core::install::AppInstallStrategy::Copy
+        );
+        f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn app_personal_only_receipt_preserves_absence_on_reinstall_and_upgrade() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    configure_app_json_keys(&f, &["b"]);
+    let dest = f.0.join("home/demo/data");
+    fs::write(&dest, br#"{"a":1,"b":9}"#).unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    fs::remove_file(&dest).unwrap();
+    let manifest = f.0.join("state/app-manifest.toml");
+    let receipt = fs::read(&manifest).unwrap();
+    let info = f.run_expect_code(&["app", "info", "demo"], 0);
+    assert!(
+        String::from_utf8_lossy(&info.stdout).contains("up to date"),
+        "{info:?}"
+    );
+    let up = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert!(String::from_utf8_lossy(&up.stdout).contains("Nothing to upgrade"));
+    f.run_expect_code(&["install", "app/demo", "--replace-managed", "--yes"], 0);
+    assert!(!dest.exists());
+    assert_eq!(fs::read(manifest).unwrap(), receipt);
+    configure_app_json_keys(&f, &["a", "b"]);
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(dest).unwrap()).unwrap(),
+        serde_json::json!({"a":1})
+    );
 }
 
 #[test]

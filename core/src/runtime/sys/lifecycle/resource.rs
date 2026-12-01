@@ -53,6 +53,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 }
                 Ok(None) => {
                     let unchanged = match request.action {
+                        SysManagedAction::Apply if item.driver == SysDriverKind::ManagedFile => {
+                            match previous.as_ref() {
+                                Some(SystemReceipt::ManagedFile(file)) => {
+                                    Ok(file.with_desired_privilege(item.requires_admin))
+                                }
+                                _ => bail!("unchanged managed file requires an installed receipt"),
+                            }
+                        }
                         SysManagedAction::Apply => {
                             self.apply_system_item(
                                 &request.os_id,

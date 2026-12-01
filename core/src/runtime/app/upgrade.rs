@@ -98,7 +98,9 @@ where
             .count();
         let admin_count = assessments
             .values()
-            .filter(|assessment| assessment.file.requires_admin)
+            .filter(|assessment| {
+                assessment.file.requires_admin && !assessment.keeps_personal_file(&manifest)
+            })
             .count()
             + additional_admin_count
             + generated_relocation_admin_count;
@@ -287,6 +289,23 @@ where
                 .prune_stale_app_file(entry, request, state, interaction)
                 .await;
         };
+        if assessment
+            .file
+            .keeps_personal_file(&entry, &assessment.destination)
+        {
+            report.skipped += 1;
+            report.lifecycle.push(LifecycleOutcomeV1::new(
+                format!("app/{category_name}"),
+                Some(file_rel.to_string()),
+                LifecycleStatus::Unchanged,
+                [],
+            ));
+            report.files.push(app_upgrade_file_report(
+                &assessment,
+                AppFileOutcome::Unchanged,
+            ));
+            return Ok(());
+        }
         if assessment
             .file
             .generator

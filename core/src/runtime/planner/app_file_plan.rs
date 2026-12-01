@@ -89,6 +89,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if let Some(review) = &review {
             file.apply_json_review(review);
         }
+        if observed
+            .entry
+            .is_some_and(|entry| file.keeps_personal_file(entry, &destination))
+        {
+            steps.push(PlanStepV1::new(
+                target,
+                Some(resource.clone()),
+                PlanActionV1::None,
+            ));
+            attach_ownership_review(steps, target, &resource, review, None);
+            return Ok(false);
+        }
         if let Some(diagnostic) = inputs
             .manifest
             .find_by_dest(&destination)
@@ -158,6 +170,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
         };
+        let copy_replaces = inputs
+            .manifest
+            .find_by_dest(&destination)
+            .and_then(|entry| file.copy_replaces_personal_keys(entry, &destination));
         if let Some(generator) = &file.generator {
             let generator = generator.selected(&self.context().env);
             if inputs.request.operation == LifecycleOperation::Install
@@ -171,14 +187,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 let changed = self
                     .plan_generated_app_file(file, generator, inputs, observed, &mut planning)
                     .await?;
-                attach_json_review(steps, &target, &resource, review);
+                attach_ownership_review(steps, &target, &resource, review, copy_replaces);
                 return Ok(changed);
             }
         }
         let changed = self
             .plan_static_app_file(file, inputs, observed, &mut planning)
             .await?;
-        attach_json_review(steps, &target, &resource, review);
+        attach_ownership_review(steps, &target, &resource, review, copy_replaces);
         Ok(changed)
     }
 
@@ -308,6 +324,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             None => read_optional(self.host(), &destination).await?,
         };
         let user_modified = match (entry, current.as_deref()) {
+            (Some(entry), Some(_)) if entry.install_strategy.has_only_personal_keys() => false,
             (Some(entry), Some(bytes)) => installed_strategy_hash(&entry.install_strategy, bytes)
                 .map(|hash| hash.is_some_and(|hash| hash != entry.content_hash))
                 .unwrap_or(true),
@@ -348,11 +365,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 }
 
-fn attach_json_review(
+fn attach_ownership_review(
     steps: &mut [PlanStepV1],
     target: &str,
     resource: &str,
     review: Option<crate::plan::AppJsonKeysV1>,
+    copy_replaces: Option<&BTreeSet<String>>,
 ) {
     if let Some(step) = steps
         .iter_mut()
@@ -360,5 +378,8 @@ fn attach_json_review(
         .find(|s| s.target == target && s.resource.as_deref() == Some(resource))
     {
         step.json_keys = review.map(Box::new);
+        if matches!(step.action, PlanActionV1::Update | PlanActionV1::Create) {
+            step.copy_replaces_personal_keys = copy_replaces.cloned();
+        }
     }
 }

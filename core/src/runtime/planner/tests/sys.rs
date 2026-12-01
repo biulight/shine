@@ -755,6 +755,30 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
         .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
     assert!(runtime.host().read(&journal).await.is_ok());
 
+    // An older receipt from another item can own the absent destination or the rollback.
+    let mut manifest = runtime.inspect_sys_run_manifest().await.unwrap();
+    for claimed in [&destination, &rollback] {
+        let mut other = previous_entry.clone();
+        other.item_id = "other".into();
+        let Some(SystemReceipt::ManagedFile(file)) = &mut other.receipt else {
+            unreachable!()
+        };
+        file.destination = claimed.clone();
+        manifest.entries.push(other);
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let blocked = runtime.plan_sys_operation_recovery().await.unwrap();
+        assert!(!blocked.is_ready());
+        assert!(runtime.host().read(&destination).await.is_err());
+        assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
+        manifest.entries.pop();
+    }
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
     recover_pending_sys_operation(&runtime).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -1238,32 +1262,33 @@ target = '~/.config/b.txt'
     assert_eq!(runtime.host().read(&b).await.unwrap(), b"new");
 }
 
+struct DenyAdmin {
+    calls: usize,
+}
+impl RuntimeInteraction for DenyAdmin {
+    fn confirm(&mut self, _: &'static str, default: bool) -> Result<bool> {
+        Ok(default)
+    }
+    fn authorize_admin<'a>(
+        &'a mut self,
+        item_count: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        assert_eq!(item_count, 1);
+        self.calls += 1;
+        Box::pin(async { Ok(false) })
+    }
+    fn select_many(
+        &mut self,
+        _: &'static str,
+        _: &[String],
+        defaults: &[String],
+    ) -> Result<Vec<String>> {
+        Ok(defaults.to_vec())
+    }
+}
+
 #[tokio::test]
 async fn managed_sys_preview_and_admin_refusal_preserve_current_and_receipt_only_resources() {
-    struct DenyAdmin {
-        calls: usize,
-    }
-    impl RuntimeInteraction for DenyAdmin {
-        fn confirm(&mut self, _: &'static str, default: bool) -> Result<bool> {
-            Ok(default)
-        }
-        fn authorize_admin<'a>(
-            &'a mut self,
-            item_count: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-            assert_eq!(item_count, 1);
-            self.calls += 1;
-            Box::pin(async { Ok(false) })
-        }
-        fn select_many(
-            &mut self,
-            _: &'static str,
-            _: &[String],
-            defaults: &[String],
-        ) -> Result<Vec<String>> {
-            Ok(defaults.to_vec())
-        }
-    }
     for preset_present in [true, false] {
         let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
         if preset_present {
@@ -1371,6 +1396,108 @@ target = '~/.config/managed.txt'
                 .await
                 .unwrap(),
             manifest
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_file_privilege_change_requires_approval_and_updates_only_the_receipt() {
+    for desired in [false, true] {
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file(
+                "sys/test/shine.toml",
+                format!(
+                    r#"version = 2
+[[items]]
+id = 'managed'
+label = 'Managed'
+mode = 'managed'
+driver = 'managed-file'
+requires_admin = {desired}
+permissions = {{ schema_version = 1, administrator = {desired} }}
+[items.config]
+source = 'managed.txt'
+target = '~/.config/managed.txt'
+"#
+                )
+                .into_bytes(),
+            )
+            .file("sys/test/managed.txt", b"managed".to_vec())
+            .build();
+        let (base, destination, mut entry) = installed_managed_file_without_preset();
+        let runtime = CoreRuntime::new(base.host().clone(), base.context().clone(), snapshot);
+        let Some(SystemReceipt::ManagedFile(receipt)) = &mut entry.receipt else {
+            unreachable!()
+        };
+        receipt.privileged = !desired;
+        assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
+        let previous = SysRunManifest {
+            schema_version: crate::runtime::SYS_MANIFEST_SCHEMA_VERSION,
+            entries: vec![entry],
+        };
+        previous
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let request = managed_request(LifecycleOperation::Upgrade, "test", Some("managed"));
+        let (_, updates, _) = runtime.inspect_managed_sys("test").await.unwrap();
+        assert_eq!(
+            updates[0].details,
+            [format!("Administrator access: {} -> {desired}", !desired)]
+        );
+        let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+        assert_eq!(plan.steps[0].action, PlanActionV1::Update);
+        assert!(
+            plan.permissions
+                .required
+                .contains(&PermissionV1::Administrator)
+        );
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let mut deny = DenyAdmin { calls: 0 };
+        let mut observer = crate::runtime::NullObserver;
+        let denied = runtime
+            .run_managed_sys_approved(request.clone(), &approval, &mut deny, &mut observer)
+            .await
+            .unwrap();
+        assert_eq!(deny.calls, 1);
+        assert_eq!(denied.summary.failed, 1);
+        assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), previous);
+        let since = runtime.host().operations().len();
+        let result = runtime
+            .run_managed_sys_approved(request.clone(), &approval, &mut Interaction, &mut observer)
+            .await
+            .unwrap();
+        assert_eq!(result.summary.updated, 1);
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| match op {
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_) => true,
+                    HostOperation::Write(path) =>
+                        path == &runtime.context().shine_dir.join("sys-manifest.toml"),
+                    _ => false,
+                }),
+            "{:?}",
+            &runtime.host().operations()[since..]
+        );
+        let saved = runtime.inspect_sys_run_manifest().await.unwrap();
+        assert!(
+            matches!(&saved.entries[0].receipt,Some(SystemReceipt::ManagedFile(r)) if r.privileged==desired)
+        );
+        assert!(
+            runtime
+                .plan_managed_sys(request)
+                .await
+                .unwrap()
+                .is_converged_upgrade()
+        );
+        assert!(
+            runtime
+                .inspect_managed_sys("test")
+                .await
+                .unwrap()
+                .1
+                .is_empty()
         );
     }
 }

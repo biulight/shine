@@ -57,6 +57,19 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             for file in &category.files {
                 self.check_analysis_command()?;
                 let destination = self.app_destination(category, file)?;
+                if !preserve_errors
+                    && manifest
+                        .find_by_source(&file.logical_source(&category.name))
+                        .is_some_and(|entry| file.keeps_personal_file(entry, &destination))
+                {
+                    assessed.push(AssessedAppFile {
+                        category: category.clone(),
+                        file: file.clone(),
+                        destination,
+                        content: AppContentAssessment::NotEvaluated,
+                    });
+                    continue;
+                }
                 if let AppAssessmentPolicy::Upgrade(plan) = policy
                     && plan_preserves_app_file(
                         plan,

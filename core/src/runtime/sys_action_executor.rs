@@ -214,7 +214,7 @@ where
         journal_bytes: Vec<u8>,
     ) -> Result<PlanV1> {
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let receipt_state = receipt_boundary(&manifest, &journal.receipt);
+        let receipt_state = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
         let action = &journal.action_ir.actions[0];
         let assessment = if journal.state == SysJournalStateV1::ReceiptCommitted
             && matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. })
@@ -350,7 +350,7 @@ where
             bail!("an interrupted Sys operation must be recovered before starting another one");
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        if receipt_boundary(&manifest, &receipt) != ReceiptBoundary::Previous {
+        if receipt_boundary(self.host(), &manifest, &receipt).await? != ReceiptBoundary::Previous {
             bail!("Sys action requires its exact previous receipt boundary");
         }
         preflight_sys_action(self.host(), &action_kind, desired_content).await?;
@@ -408,7 +408,7 @@ where
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         if !matches!(
-            receipt_boundary(&manifest, &receipt),
+            receipt_boundary(self.host(), &manifest, &receipt).await?,
             ReceiptBoundary::Previous | ReceiptBoundary::Unchanged
         ) || assess_sys_profile_blocks(self.host(), &action.kind).await?
             != SysRecoveryAssessment::Unchanged
@@ -453,7 +453,7 @@ where
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         if !matches!(
-            receipt_boundary(&manifest, &journal.receipt),
+            receipt_boundary(self.host(), &manifest, &journal.receipt).await?,
             ReceiptBoundary::Desired | ReceiptBoundary::Unchanged
         ) {
             bail!("Sys operation cannot commit before its desired receipt boundary is durable");
@@ -480,7 +480,7 @@ where
             .context("no interrupted Sys operation is available for recovery")?;
         let action = &journal.action_ir.actions[0];
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let boundary = receipt_boundary(&manifest, &journal.receipt);
+        let boundary = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
         if boundary == ReceiptBoundary::Conflict {
             bail!("Sys receipt state changed after recovery approval");
         }
@@ -545,10 +545,25 @@ enum ReceiptBoundary {
     Conflict,
 }
 
-fn receipt_boundary(
+async fn receipt_boundary(
+    host: &impl FileSystemObservationHost,
     manifest: &SysRunManifest,
     transition: &SysReceiptTransitionV1,
-) -> ReceiptBoundary {
+) -> Result<ReceiptBoundary> {
+    let owned_files = [&transition.previous, &transition.desired]
+        .into_iter()
+        .filter_map(|side| side.as_deref())
+        .filter(|entry| matches!(entry.receipt, Some(super::SystemReceipt::ManagedFile(_))));
+    let mut files = owned_files.peekable();
+    if files.peek().is_some() {
+        let mut claims = super::sys::SysFileClaims::recorded(host, manifest).await?;
+        for entry in files {
+            claims.add_receipt(host, entry).await?;
+            if claims.conflicts(&entry.os_id, &entry.item_id) {
+                return Ok(ReceiptBoundary::Conflict);
+            }
+        }
+    }
     let identity = transition
         .previous
         .as_deref()
@@ -559,18 +574,20 @@ fn receipt_boundary(
             .iter()
             .find(|entry| entry.os_id == identity.os_id && entry.item_id == identity.item_id)
     });
-    if current.is_some()
-        && current == transition.previous.as_deref()
-        && current == transition.desired.as_deref()
-    {
-        ReceiptBoundary::Unchanged
-    } else if current == transition.previous.as_deref() {
-        ReceiptBoundary::Previous
-    } else if current == transition.desired.as_deref() {
-        ReceiptBoundary::Desired
-    } else {
-        ReceiptBoundary::Conflict
-    }
+    Ok(
+        if current.is_some()
+            && current == transition.previous.as_deref()
+            && current == transition.desired.as_deref()
+        {
+            ReceiptBoundary::Unchanged
+        } else if current == transition.previous.as_deref() {
+            ReceiptBoundary::Previous
+        } else if current == transition.desired.as_deref() {
+            ReceiptBoundary::Desired
+        } else {
+            ReceiptBoundary::Conflict
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

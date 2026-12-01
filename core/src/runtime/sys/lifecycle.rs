@@ -37,6 +37,29 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
     ) -> Result<SysManagedReport> {
         let manifest = load_manifest_with_host(&self.host, &self.context.shine_dir).await?;
         let selected = self.select_managed_sys(&request, &manifest).await?;
+        let items = match &selected {
+            ManagedSysSelection::Current(items) => items.as_slice(),
+            ManagedSysSelection::ReceiptOnly(_) => &[],
+        };
+        let claims = self
+            .sys_file_claims(
+                &request.os_id,
+                &manifest,
+                items
+                    .iter()
+                    .filter(|_| request.action == SysManagedAction::Apply),
+            )
+            .await?;
+        if items
+            .iter()
+            .any(|item| claims.conflicts(&request.os_id, &item.id))
+            || request
+                .target
+                .as_ref()
+                .is_some_and(|id| claims.conflicts(&request.os_id, id))
+        {
+            bail!("Managed Sys items claim overlapping file or transaction paths");
+        }
         let mut state = ManagedSysState {
             manifest,
             report: SysManagedReport {

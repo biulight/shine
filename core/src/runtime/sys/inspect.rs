@@ -49,7 +49,17 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 );
                 continue;
             };
-            let details = self.managed_update_details(os_id, item, entry.receipt.as_ref())?;
+            let mut details = self.managed_update_details(os_id, item, entry.receipt.as_ref())?;
+            let resource_changes = !details.is_empty();
+            if let Some(SystemReceipt::ManagedFile(file)) = &entry.receipt
+                && item.driver == SysDriverKind::ManagedFile
+                && file.privileged != item.requires_admin
+            {
+                details.push(format!(
+                    "Administrator access: {} -> {}",
+                    file.privileged, item.requires_admin
+                ));
+            }
             if details.is_empty() {
                 lifecycle.push(LifecycleOutcomeV1::new(
                     format!("sys/{}", item.id),
@@ -62,10 +72,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     format!("sys/{}", item.id),
                     None::<String>,
                     LifecycleStatus::Pending,
-                    [
-                        LifecycleEffect::ResourceWritePreviewed,
-                        LifecycleEffect::ReceiptWritePreviewed,
-                    ],
+                    resource_changes
+                        .then_some(LifecycleEffect::ResourceWritePreviewed)
+                        .into_iter()
+                        .chain([LifecycleEffect::ReceiptWritePreviewed]),
                 ));
                 updates.push(SysUpdateRow {
                     item_id: item.id.clone(),

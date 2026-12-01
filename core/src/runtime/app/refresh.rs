@@ -25,7 +25,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
 
         let admin_count = selected
             .iter()
-            .filter(|selected| selected.file.requires_admin)
+            .filter(|selected| {
+                selected.file.requires_admin
+                    && !selected
+                        .file
+                        .keeps_personal_file(&selected.entry, &selected.destination)
+            })
             .count();
         if admin_count > 0
             && !self.context.running_as_admin
@@ -122,6 +127,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             destination,
             entry,
         } = selected;
+        if file.keeps_personal_file(entry, destination) {
+            return Ok(RefreshChange::Unchanged);
+        }
         let source = &file.source_rel;
         let generator = file
             .generator

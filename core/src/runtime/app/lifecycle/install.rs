@@ -155,7 +155,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             .await?;
         let admin_count = assessed
             .iter()
-            .filter(|assessment| assessment.file.requires_admin)
+            .filter(|assessment| {
+                assessment.file.requires_admin && !assessment.keeps_personal_file(&manifest)
+            })
             .count();
         let admin_authorized = request.dry_run
             || admin_count == 0
@@ -197,6 +199,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         }
         let source = assessment.file.source_rel.clone();
         let target = format!("app/{}", assessment.category.name);
+        if assessment.keeps_personal_file(manifest) {
+            report.lifecycle.push(LifecycleOutcomeV1::new(
+                &target,
+                Some(source.display().to_string()),
+                LifecycleStatus::Unchanged,
+                [],
+            ));
+            report.files.push(app_upgrade_file_report(
+                &assessment,
+                AppFileOutcome::Unchanged,
+            ));
+            return Ok(());
+        }
         if assessment.file.requires_admin && !admin_authorized {
             report.lifecycle.push(
                 LifecycleOutcomeV1::new(

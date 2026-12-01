@@ -431,6 +431,23 @@ async fn review_plans_with_render_mode(
     };
     for ((_, plan), summary) in planned.iter().zip(key_summaries) {
         rendered.extend(summary);
+        for step in &plan.steps {
+            if let Some(keys) = &step.copy_replaces_personal_keys {
+                let target = crate::output::escape_controls(&step.target);
+                let file =
+                    crate::output::escape_controls(step.resource.as_deref().unwrap_or_default());
+                rendered.push(format!("  {target}/{file}: switch from JSON merge to whole-file copy. Uninstall will delete the entire file."));
+                if !keys.is_empty() {
+                    rendered.push(format!(
+                        "    Saved personal choices removed: {}",
+                        keys.iter()
+                            .map(|k| crate::output::escape_controls(k))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+        }
         rendered.extend(crate::code_analysis::plan_lines(
             plan.code_analysis.iter().map(|binding| &binding.scope),
             matches!(
@@ -474,6 +491,11 @@ async fn review_plans_with_render_mode(
 
     if needs_confirmation && !yes {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            for review in &human_reviews {
+                review
+                    .ensure_automation_allowed()
+                    .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            }
             bail!("security Plan approval requires an interactive terminal or explicit --yes");
         }
         let confirmed = dialoguer::Confirm::new()
@@ -731,6 +753,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "A newly declared JSON setting requires ownership review. Review the App install or upgrade before refreshing."
     } else if diagnostics.contains("app_strategy_backup_requires_restore") {
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
+    } else if diagnostics.contains("sys_file_ownership_conflict") {
+        "Managed Sys items claim overlapping file or transaction paths. Review their destinations and installation records before retrying."
     } else if diagnostics.contains("app_strategy_unowned_json") {
         "The installed receipt covers only selected JSON keys. Preserve the other settings before switching this destination to whole-file copy."
     } else if diagnostics.contains("app_json_receipt_with_backup") {

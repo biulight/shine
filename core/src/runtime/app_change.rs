@@ -82,6 +82,31 @@ impl AppJsonKeysV1 {
 }
 
 impl AppFile {
+    pub(in crate::runtime) fn copy_replaces_personal_keys<'a>(
+        &self,
+        entry: &'a AppEntry,
+        destination: &Path,
+    ) -> Option<&'a BTreeSet<String>> {
+        match (&self.install_strategy, &entry.install_strategy) {
+            (AppInstallStrategy::Copy, AppInstallStrategy::JsonMerge { personal_keys, .. })
+                if entry.destination == destination =>
+            {
+                Some(personal_keys)
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::runtime) fn keeps_personal_file(
+        &self,
+        entry: &AppEntry,
+        destination: &Path,
+    ) -> bool {
+        self.install_strategy.has_only_personal_keys()
+            && self.install_strategy == entry.install_strategy
+            && entry.destination == destination
+    }
+
     pub(super) fn apply_json_review(&mut self, review: &AppJsonKeysV1) {
         if let AppInstallStrategy::JsonMerge {
             managed_keys,

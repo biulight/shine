@@ -187,7 +187,9 @@ bugs. Check this list before changing the modules named in each entry.
 
 - **App strategy changes preserve the installed ownership boundary.** At the same destination,
   whole-file copy may replace a merged JSON object only when every remaining key belongs to the
-  installed receipt. A copy receipt with a backup must restore it before switching to JSON merge.
+  installed receipt. Switching to copy lists the retired personal choices and whole-file uninstall effect;
+  retiring saved choices requires human confirmation. A missing personal-only file stays absent until
+  the reviewed strategy has keys to install. A copy receipt with a backup must restore it before switching to JSON merge.
   Expanding the managed set claims absent keys or keys explicitly adopted in the approved Plan.
   Record declined occupied keys in the same receipt, exclude them from subset hashes and removal,
   and retain their personal status even if their value changes or disappears. Key order has no ownership meaning,
@@ -937,6 +939,9 @@ bugs. Check this list before changing the modules named in each entry.
   same exact non-managed receipt: its positive journal commit marker, never receipt equality,
   decides rollback versus cleanup (ADR 0168). Committed profile cleanup permits missing rollback
   files but still verifies desired owned blocks and any remaining rollback material.
+  Managed-file destinations, persistent backups and rollback paths have one item owner across OS records.
+  Apply, removal and recovery check those claims. Bulk apply selects installed managed items for the current OS.
+  A change to the administrator requirement alone needs approval and updates only the receipt.
   A conflicting receipt or changed resource blocks all recovery mutation. Core transaction entries acquire the privileged-operation lock exactly once;
   split-DNS host mutation primitives run beneath that boundary and must not reacquire it. Profile
   active/base/new/merge composition and bootstrap execution do not

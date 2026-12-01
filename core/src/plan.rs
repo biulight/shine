@@ -266,6 +266,9 @@ pub struct AppJsonKeysV1 {
 pub struct PlanStepV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_keys: Option<Box<AppJsonKeysV1>>,
+    /// A switch to whole-file copy. Names are the personal-key choices it retires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_replaces_personal_keys: Option<BTreeSet<String>>,
     pub target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
@@ -289,6 +292,7 @@ impl PlanStepV1 {
             action,
             kind: None,
             json_keys: None,
+            copy_replaces_personal_keys: None,
             diagnostic_codes: Vec::new(),
         }
     }
