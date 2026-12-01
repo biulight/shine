@@ -394,6 +394,40 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if !request.dry_run {
             bail!("Shell uninstall mutation requires snapshot-bound approval");
         }
+        let plan = self
+            .plan_shells(ShellPlanRequest {
+                operation: LifecycleOperation::Uninstall,
+                target: request.target.clone(),
+                force: false,
+                purge: request.purge,
+                input_versions: PlanningInputVersions::default(),
+            })
+            .await?;
+        if !plan.is_ready() {
+            let mut reasons = Vec::new();
+            for step in plan
+                .steps
+                .iter()
+                .filter(|step| step.action == PlanActionV1::Blocked)
+            {
+                if step
+                    .diagnostic_codes
+                    .iter()
+                    .any(|code| code == "shell_recovery_required")
+                {
+                    bail!(
+                        "An interrupted Shell operation requires 'shine shell recover' before uninstall"
+                    );
+                }
+                reasons.push(format!(
+                    "{}: {}",
+                    step.resource.as_deref().unwrap_or(&step.target),
+                    step.diagnostic_codes.join(", ")
+                ));
+            }
+            reasons.extend(plan.permissions.uncomputable_codes.iter().cloned());
+            bail!("Shell uninstall preview is blocked: {}", reasons.join(", "));
+        }
         self.uninstall_shells(request).await
     }
 }
@@ -407,6 +441,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Install {
             bail!("approved Shell install requires an install Plan");
         }
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
         self.install_shells_with_approval(
@@ -454,6 +489,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Upgrade {
             bail!("approved Shell upgrade requires an upgrade Plan");
         }
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
         self.upgrade_shells(

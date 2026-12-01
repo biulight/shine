@@ -14,6 +14,7 @@ pub(super) async fn publish_profile_with_loaders(
     os_id: &str,
     sys_shell: &str,
     phases: Vec<PreparedPhase>,
+    force_profile: bool,
 ) -> Result<SysItemOutcome> {
     let update = publish_profile_files(host, phases).await?;
     let shell_update = update_sys_shell_profiles(host, config, os_id, sys_shell).await?;
@@ -24,12 +25,17 @@ pub(super) async fn publish_profile_with_loaders(
     } else {
         SysItemStatus::Skipped
     };
-    let detail = if update.needs_action {
-        update.detail
-    } else if shell_update.unsupported_shell {
+    let loader = if shell_update.unsupported_shell {
         format!("unsupported shell for sys profile: {sys_shell}")
     } else {
         shell_update.detail
+    };
+    let detail = if update.needs_action {
+        update.detail
+    } else if force_profile && update.updated {
+        format!("{}; {loader}", update.detail)
+    } else {
+        loader
     };
 
     Ok(SysItemOutcome {

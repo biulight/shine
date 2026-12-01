@@ -45,13 +45,24 @@ pub(super) async fn write_profile_artifact(
         .map_err(|error| error.into_anyhow("writing sys profile artifact"))
 }
 
+pub(in crate::runtime) fn validate_profile_input_kind(
+    path: &Path,
+    kind: Option<crate::runtime::FileKind>,
+) -> Result<()> {
+    anyhow::ensure!(
+        kind.is_none_or(|kind| kind == crate::runtime::FileKind::File),
+        "sys profile is not a regular file: {}",
+        path.display()
+    );
+    Ok(())
+}
+
 pub(super) async fn read_optional_profile(
     host: &impl crate::runtime::FileSystemObservationHost,
     path: &Path,
 ) -> Result<Option<Vec<u8>>> {
     match host.metadata(path).await {
-        Ok(metadata) if metadata.kind == crate::runtime::FileKind::File => {}
-        Ok(_) => bail!("sys profile is not a regular file: {}", path.display()),
+        Ok(metadata) => validate_profile_input_kind(path, Some(metadata.kind))?,
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error.into_anyhow("observing sys profile before replacement")),
     }

@@ -773,6 +773,16 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     assert!(recovery.is_ready(), "{recovery:?}");
 
     let since = runtime.host().operations().len();
+    let preview = runtime
+        .preview_uninstall_shells(crate::runtime::ShellUninstallRequest {
+            target: None,
+            purge: true,
+            dry_run: true,
+        })
+        .await
+        .err()
+        .expect("pending recovery blocks uninstall preview");
+    assert!(preview.to_string().contains("recover"));
     let denied = runtime.install_shell_completion(false).await.unwrap_err();
     assert!(denied.to_string().contains("shell recover"), "{denied:#}");
     assert!(
@@ -803,6 +813,14 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     assert_plan_diagnostic(&claimed, "app_shell_profile_ownership_conflict");
     app.entries[0].destination = app_file;
     app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let sys_before = runtime.inspect_sys_run_manifest().await.unwrap();
+    super::sys::record_sys_file_owner(&runtime, &profile).await;
+    let claimed = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&claimed, "sys_shell_profile_ownership_conflict");
+    sys_before
+        .save(runtime.host(), &runtime.context().shine_dir)
         .await
         .unwrap();
     original_manifest

@@ -66,14 +66,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
 
-        let scope = if selection
-            .as_ref()
-            .is_some_and(|target| target.command.is_some())
-        {
-            ShellManifestUpdateScope::Commands
-        } else {
-            ShellManifestUpdateScope::Categories
-        };
+        let scope = ShellManifestUpdateScope::for_selection(selection.as_ref());
         Ok(ShellDeploymentSelection {
             targets: ShellDeploymentTargets {
                 manifest_before,
@@ -498,27 +491,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     planned_entries.push(entry);
                 }
             }
-            let selected_categories = manifest_categories
-                .iter()
-                .map(|category| category.name.clone())
-                .collect::<BTreeSet<_>>();
-            let selected_targets = planned_entries
-                .iter()
-                .map(|entry| format!("shell/{}/{}", entry.category, entry.command))
-                .collect::<BTreeSet<_>>();
-            match scope {
-                ShellManifestUpdateScope::Categories => {
-                    planned_manifest.replace_categories(&selected_categories, planned_entries)
-                }
-                ShellManifestUpdateScope::Commands => {
-                    planned_manifest.replace_targets(&selected_targets, planned_entries)
-                }
-            }
+            planned_manifest.replace_selection(scope, &manifest_categories, planned_entries);
             self.prepare_shell_profile_reconciliation(
                 &manifest_before,
                 &planned_manifest,
                 false,
-                operation == LifecycleOperation::Install && request.force,
                 &[],
             )
             .await?

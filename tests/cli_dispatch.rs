@@ -11373,6 +11373,10 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
         .filter(|path| path.to_string_lossy().contains(".bak."))
         .collect::<Vec<_>>();
     assert_eq!(backups.len(), 1);
+    assert!(
+        String::from_utf8_lossy(&forced.stdout)
+            .contains(backups[0].file_name().unwrap().to_str().unwrap())
+    );
     assert_eq!(
         fs::read(&backups[0]).unwrap(),
         b"private user configuration\n"
@@ -11470,6 +11474,18 @@ fn shell_uninstall_preview_lists_both_completion_files_without_mutation() {
         "{text}"
     );
     assert_eq!(upgrade_tree_state(&fixture.0), before);
+    for blocker in [
+        state.join("shell/profile.sh.shine.rollback"),
+        state.join("shell-operation-journal.toml"),
+    ] {
+        fs::write(&blocker, "existing file").unwrap();
+        let before = upgrade_tree_state(&fixture.0);
+        let preview = run(&["shell", "uninstall", "--dry-run"]);
+        assert!(!preview.status.success(), "{preview:?}");
+        assert!(!String::from_utf8_lossy(&preview.stdout).contains("would remove"));
+        assert_eq!(upgrade_tree_state(&fixture.0), before);
+        fs::remove_file(blocker).unwrap();
+    }
     assert!(run(&["shell", "uninstall", "--yes"]).status.success());
     assert!(!state.join("shell/profile.sh").exists());
     assert!(

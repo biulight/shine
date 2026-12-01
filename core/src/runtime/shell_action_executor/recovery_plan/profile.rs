@@ -17,15 +17,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } = review;
         Ok(match &action.kind {
             ActionKindV1::ReconcileShellProfile { files, .. } => {
-                if self
-                    .app_claims_shell_profile_paths(files.iter().map(|file| &file.destination))
-                    .await?
-                {
-                    return Ok((
-                        PlanActionV1::Blocked,
-                        "app_shell_profile_ownership_conflict",
-                        true,
-                    ));
+                let paths = files
+                    .iter()
+                    .flat_map(|file| [&file.destination, &file.rollback])
+                    .collect::<Vec<_>>();
+                if let Some(owner) = self.shell_profile_claim_conflict(&paths).await? {
+                    return Ok((PlanActionV1::Blocked, owner.diagnostic(), true));
                 }
                 let receipt_conflict = shared_receipt_conflicts.contains(&action.action_id);
                 let restore_receipts = shared_receipts_to_restore.contains(&action.action_id);

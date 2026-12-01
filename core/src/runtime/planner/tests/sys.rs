@@ -518,8 +518,9 @@ path = '$HOME/.tool/bin'
 
 #[tokio::test]
 async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edits() {
-    let (runtime, request) = profile_toggle_fixture();
+    let (mut runtime, request) = profile_toggle_fixture();
     let profile = runtime.context().home_dir.join(".bashrc");
+    runtime.context_mut_for_test().shell_config_paths = vec![profile.clone()];
     runtime.host().put_file(
         &profile,
         b"# >>> shine ubuntu sys pre >>>\nuser command\n".to_vec(),
@@ -551,6 +552,9 @@ async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edi
             .await
             .is_err()
     );
+    // A pending Sys transaction reserves the startup path before its receipt exists.
+    let completion = runtime.install_shell_completion(false).await.unwrap_err();
+    assert!(completion.to_string().contains("Sys"), "{completion:#}");
     let interrupted = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
     assert!(interrupted.contains("shine ubuntu sys pre"));
     runtime.host().put_file_with_mode(
@@ -2898,4 +2902,48 @@ async fn directory_at_sys_profile_cleanup_path_stops_before_publication() {
                 HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
             ))
     );
+}
+
+pub(super) async fn record_sys_file_owner(runtime: &CoreRuntime<InMemoryHost>, path: &Path) {
+    let (_, _, mut owner) = installed_managed_file_without_preset();
+    let Some(SystemReceipt::ManagedFile(file)) = &mut owner.receipt else {
+        unreachable!()
+    };
+    file.destination = path.to_owned();
+    let mut manifest = runtime.inspect_sys_run_manifest().await.unwrap();
+    manifest.entries.push(owner);
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sys_receipt_protects_shell_profile_on_completion_install_and_uninstall() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let profile = crate::runtime::managed_shell_profile_path(
+        &runtime.context().shine_dir,
+        runtime.context().shell,
+    );
+    runtime.host().put_file(&profile, b"managed".to_vec());
+    record_sys_file_owner(&runtime, &profile).await;
+    let since = runtime.host().operations().len();
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    for request in [shell_install_request(), remove] {
+        assert_plan_diagnostic(
+            &runtime.plan_shells(request).await.unwrap(),
+            "sys_shell_profile_ownership_conflict",
+        );
+    }
+    assert!(runtime.install_shell_completion(false).await.is_err());
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+    assert_eq!(runtime.host().read(&profile).await.unwrap(), b"managed");
 }

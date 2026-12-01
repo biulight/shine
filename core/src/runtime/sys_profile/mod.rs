@@ -33,6 +33,7 @@ pub use blocks::detach_sys_loader;
 use blocks::update_sys_shell_profiles;
 use compose::ComposedSysProfiles;
 pub(in crate::runtime) use files::{profile_phase_paths, validate_profile_artifact_kind};
+pub(in crate::runtime) use reconcile::validate_profile_input_kind;
 
 #[derive(Clone)]
 struct SysProfileRuntimeConfig {
@@ -239,7 +240,15 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         {
             bail!("Sys profile blocked: {reason}");
         }
-        publish_profile_with_loaders(self.host(), &config, os_id, sys_shell, phases).await
+        publish_profile_with_loaders(
+            self.host(),
+            &config,
+            os_id,
+            sys_shell,
+            phases,
+            force_profile,
+        )
+        .await
     }
 
     pub async fn init_sys_profile_approved(

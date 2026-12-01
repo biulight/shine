@@ -231,6 +231,16 @@ pub enum ShellManifestUpdateScope {
     Commands,
 }
 
+impl ShellManifestUpdateScope {
+    pub(in crate::runtime) fn for_selection(target: Option<&ShellTarget<'_>>) -> Self {
+        if target.is_some_and(|target| target.command.is_some()) {
+            Self::Commands
+        } else {
+            Self::Categories
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellCacheRequest {
     pub prefix: String,
@@ -1049,19 +1059,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         let mut manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let previous = manifest.clone();
-        let selected = categories
-            .iter()
-            .map(|category| category.name.clone())
-            .collect::<BTreeSet<_>>();
-        let targets = categories
-            .iter()
-            .flat_map(|category| {
-                category
-                    .files
-                    .iter()
-                    .map(|file| format!("shell/{}/{}", category.name, file.command_name))
-            })
-            .collect::<BTreeSet<_>>();
         let mut entries = Vec::new();
         for category in categories {
             for file in &category.files {
@@ -1077,10 +1074,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 entries.push(entry);
             }
         }
-        match scope {
-            ShellManifestUpdateScope::Categories => manifest.replace_categories(&selected, entries),
-            ShellManifestUpdateScope::Commands => manifest.replace_targets(&targets, entries),
-        }
+        manifest.replace_selection(scope, categories, entries);
         if manifest == previous {
             return Ok(());
         }
@@ -1101,8 +1095,10 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         let transforms = self.effective_shell_transforms(file, &source_path).await?;
         self.shell_manifest_entry_for_content(category, file, source_path, transforms, &bytes)
     }
+}
 
-    fn desired_shell_manifest_entry(
+impl<H> CoreRuntime<H> {
+    pub(in crate::runtime) fn desired_shell_manifest_entry(
         &self,
         category: &ShellCategory,
         file: &ShellFile,
@@ -1142,7 +1138,9 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         };
         Ok(delivery.into_receipt(&category.name, &file.command_name, mode, bytes))
     }
+}
 
+impl<H: FileSystemHost> CoreRuntime<H> {
     pub async fn render_live_shell(&self, target: &str) -> Result<()>
     where
         H: PrivilegedFileSystemHost,
@@ -1453,20 +1451,56 @@ pub(super) async fn prepare_shell_profile_files(
     Ok(files)
 }
 
+#[derive(Debug)]
+pub(in crate::runtime) enum ShellProfileOwner {
+    App,
+    Sys,
+}
+
+impl ShellProfileOwner {
+    pub(in crate::runtime) fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::App => "app_shell_profile_ownership_conflict",
+            Self::Sys => "sys_shell_profile_ownership_conflict",
+        }
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    pub(in crate::runtime) async fn app_claims_shell_profile_paths<'a>(
+    pub(in crate::runtime) async fn shell_profile_claim_conflict(
+        &self,
+        paths: &[impl AsRef<Path>],
+    ) -> Result<Option<ShellProfileOwner>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .app_file_claims()
+            .await?
+            .overlaps(self.host(), paths)
+            .await?
+        {
+            return Ok(Some(ShellProfileOwner::App));
+        }
+        if self
+            .sys_managed_file_claims()
+            .await?
+            .overlaps(self.host(), paths)
+            .await?
+        {
+            return Ok(Some(ShellProfileOwner::Sys));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::runtime) async fn shell_profile_transaction_claim_conflict<'a>(
         &self,
         destinations: impl Iterator<Item = &'a PathBuf>,
-    ) -> Result<bool> {
+    ) -> Result<Option<ShellProfileOwner>> {
         let paths: Vec<_> = destinations
             .flat_map(|path| [path.clone(), managed_file_rollback_path(path)])
             .collect();
-        Ok(!paths.is_empty()
-            && self
-                .app_file_claims()
-                .await?
-                .overlaps(self.host(), &paths)
-                .await?)
+        self.shell_profile_claim_conflict(&paths).await
     }
 
     pub(in crate::runtime) async fn shell_profile_files_for_manifest(
@@ -1504,7 +1538,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         manifest_before: &ShellManifest,
         manifest_after: &ShellManifest,
         remove_all: bool,
-        _force: bool,
         legacy_targets: &[String],
     ) -> Result<Vec<ShellProfileReconciliation>> {
         let files = self
@@ -1514,6 +1547,12 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             return Ok(Vec::new());
         }
 
+        if let Some(owner) = self
+            .shell_profile_transaction_claim_conflict(files.iter().map(|file| &file.destination))
+            .await?
+        {
+            bail!("Shell profile overlaps a file or transaction path owned by {owner:?}");
+        }
         let before = manifest_before
             .entries
             .iter()
@@ -1761,15 +1800,36 @@ impl ShellManifest {
             .find(|entry| canonical_target(entry) == target)
     }
 
-    pub(in crate::runtime) fn replace_categories(
+    pub(in crate::runtime) fn replace_selection(
         &mut self,
-        categories: &BTreeSet<String>,
+        scope: ShellManifestUpdateScope,
+        categories: &[ShellCategory],
         entries: Vec<ShellManifestEntry>,
     ) {
-        self.entries
-            .retain(|entry| !categories.contains(&entry.category));
-        self.entries.extend(entries);
-        self.entries.sort_by_key(canonical_target);
+        match scope {
+            ShellManifestUpdateScope::Categories => {
+                let names: BTreeSet<_> = categories
+                    .iter()
+                    .map(|category| category.name.clone())
+                    .collect();
+                self.entries
+                    .retain(|entry| !names.contains(&entry.category));
+                self.entries.extend(entries);
+                self.entries.sort_by_key(canonical_target);
+            }
+            ShellManifestUpdateScope::Commands => {
+                let targets = categories
+                    .iter()
+                    .flat_map(|category| {
+                        category
+                            .files
+                            .iter()
+                            .map(|file| format!("shell/{}/{}", category.name, file.command_name))
+                    })
+                    .collect();
+                self.replace_targets(&targets, entries);
+            }
+        }
     }
 
     pub(in crate::runtime) fn remove_target(&mut self, category: &str, command: &str) {

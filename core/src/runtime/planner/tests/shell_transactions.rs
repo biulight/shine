@@ -156,15 +156,22 @@ async fn shell_upgrade_ignores_uninstalled_categories_and_noop_permissions() {
         .unwrap();
     assert!(report.updated_targets.is_empty());
     let operations = runtime.host().operations();
-    let new_mutations = operations[operation_count..]
+    let non_reads = operations[operation_count..]
         .iter()
-        .filter(|operation| {
-            !matches!(operation, HostOperation::Read(_))
-                && !matches!(operation, HostOperation::AcquireOperationLock(path)
-                    if path == &runtime.context().shine_dir.join("shell-lifecycle.lock"))
-        })
+        .filter(|operation| !matches!(operation, HostOperation::Read(_)))
+        .cloned()
         .collect::<Vec<_>>();
-    assert!(new_mutations.is_empty(), "{new_mutations:?}");
+    assert_eq!(
+        non_reads,
+        [
+            HostOperation::AcquireOperationLock(
+                runtime.context().shine_dir.join("app-lifecycle.lock")
+            ),
+            HostOperation::AcquireOperationLock(
+                runtime.context().shine_dir.join("shell-lifecycle.lock")
+            ),
+        ]
+    );
 
     let error = runtime
         .plan_shells(ShellPlanRequest {

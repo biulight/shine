@@ -730,7 +730,7 @@ async fn sys_init_clean_merge_force_backup_and_crlf_preserve_user_configuration(
     };
     let plan = runtime.plan_sys_init(forced.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
+    let outcome = runtime
         .init_sys_profile_approved(forced, &approval)
         .await
         .unwrap();
@@ -744,6 +744,11 @@ async fn sys_init_clean_merge_force_backup_and_crlf_preserve_user_configuration(
         .filter(|p| p.to_string_lossy().contains(".bak."))
         .collect::<Vec<_>>();
     assert_eq!(backups.len(), 1);
+    assert!(
+        outcome.detail.contains(&backups[0].display().to_string()),
+        "{}",
+        outcome.detail
+    );
     assert_eq!(
         runtime
             .host()
@@ -932,6 +937,12 @@ async fn sys_init_force_rejects_symlink_even_when_content_is_eol_equivalent() {
             dir.join("ubuntu-sys.pre.sh"),
             b"different user content\n".to_vec(),
         );
+        let req = SysInitPlanRequest {
+            force_profile: true,
+            ..request()
+        };
+        let plan = runtime.plan_sys_init(req.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         if link_name.ends_with("pre.sh") {
             runtime
                 .host()
@@ -944,16 +955,14 @@ async fn sys_init_force_rejects_symlink_even_when_content_is_eol_equivalent() {
             .symlink(&original, &dir.join(link_name))
             .await
             .unwrap();
-        let req = SysInitPlanRequest {
-            force_profile: true,
-            ..request()
-        };
-        let plan = runtime.plan_sys_init(req.clone()).await.unwrap();
         let since = runtime.host().operations().len();
-        let error = runtime
-            .init_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap_err();
+        let error = runtime.plan_sys_init(req.clone()).await.unwrap_err();
+        assert!(
+            runtime
+                .init_sys_profile_approved(req, &approval)
+                .await
+                .is_err()
+        );
         assert!(format!("{error:#}").contains("not a regular file"));
         assert!(
             !runtime.host().operations()[since..]
@@ -1041,4 +1050,35 @@ async fn sys_init_reports_stale_artifact_cleanup_once() {
         apply(&runtime).await.status,
         crate::runtime::SysItemStatus::Skipped
     );
+}
+
+#[tokio::test]
+async fn sys_init_rejects_nonfile_phase_inputs_during_review() {
+    for filename in ["ubuntu-sys.pre.sh", "ubuntu-sys.post.base.sh"] {
+        let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("pre"), None));
+        let approval = approve_init(&runtime).await;
+        let path = runtime
+            .context()
+            .home_dir
+            .join(".shine/profile")
+            .join(filename);
+        runtime.host().create_dir_all(&path).await.unwrap();
+        let since = runtime.host().operations().len();
+        let err = runtime.plan_sys_init(request()).await.unwrap_err();
+        assert!(format!("{err:#}").contains(filename), "{err:#}");
+        assert!(
+            runtime
+                .init_sys_profile_approved(request(), &approval)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+    }
 }

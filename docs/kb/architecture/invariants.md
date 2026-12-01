@@ -662,10 +662,11 @@ bugs. Check this list before changing the modules named in each entry.
   configuration-scoped lifecycle lock through manifest saves and transaction cleanup. Shell recovery,
   completion, live rendering and standalone receipt updates share the Shell lock; Sys bootstrap,
   profile changes, managed operations and recovery share the Sys lock. Internal helpers reuse the
-  outer guard. Completion installation, Shell uninstall and Shell recovery take the App lock before
-  the Shell lock. Uninstall and recovery compare changed profile paths and their rollback siblings
-  with App claims. Completion checks for an interrupted Shell operation before refreshing either
-  the generated profile or startup files.
+  outer guard. Shell install, upgrade, uninstall, recovery and completion take the App lock before
+  the Shell lock. They check profile writes against App and Sys receipts and pending file transactions.
+  Journaled changes also check their rollback paths. Install and uninstall bind the desired profile
+  bytes, including source commands retained from other categories. Uninstall preview checks the
+  same Plan readiness as apply. Completion checks the Shell journal before refreshing any file.
   Sys initialization, bootstrap, profile switches, managed execution and recovery take the App lock
   before the Sys lock, so another domain cannot claim a file between approval validation and receipt persistence
   ([ADR 0179](../decisions/0179-cross-domain-file-ownership.md)). Acquire lifecycle locks before

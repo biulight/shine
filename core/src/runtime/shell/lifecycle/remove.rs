@@ -169,23 +169,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 manifest,
                 &planned_manifest,
                 whole_shell,
-                false,
                 &legacy_targets,
             )
             .await?
         } else {
             Vec::new()
         };
-        if self
-            .app_claims_shell_profile_paths(
-                profile_reconciliations
-                    .iter()
-                    .flat_map(|profile| profile.files.iter().map(|file| &file.destination)),
-            )
-            .await?
-        {
-            bail!("Shell profile removal overlaps an App-managed file or transaction path");
-        }
         Ok(PreparedShellRemoval {
             selection,
             launcher_removals,

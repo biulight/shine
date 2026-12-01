@@ -23,7 +23,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .entries
                 .iter()
                 .any(|entry| shell_entry_selected(entry, selection.as_ref()));
-        let profile_changes = if request.operation == LifecycleOperation::Upgrade {
+        let profile_changes = if request.operation == LifecycleOperation::Install
+            && !profile_selected_categories.is_empty()
+        {
+            let mut projected = manifest.clone();
+            let mut entries = Vec::new();
+            for category in profile_selected_categories {
+                for file in &category.files {
+                    entries.push(self.desired_shell_manifest_entry(category, file)?);
+                }
+            }
+            projected.replace_selection(
+                crate::runtime::ShellManifestUpdateScope::for_selection(selection.as_ref()),
+                profile_selected_categories,
+                entries,
+            );
+            self.planned_shell_manifest_profile(state, &projected, false)
+                .await?
+        } else if request.operation == LifecycleOperation::Upgrade {
             let mut projected = manifest
                 .entries
                 .iter()
@@ -48,24 +65,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let mut changed = BTreeSet::new();
             for (target, needs_source) in selected {
                 projected.insert(target, needs_source);
-                let source_commands = projected
+                let commands = projected
                     .iter()
                     .filter_map(|((_, command), needs_source)| {
                         needs_source.then_some(command.clone())
                     })
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                for file in crate::runtime::shell::prepare_shell_profile_files(
-                    self.host(),
-                    self.context(),
-                    &source_commands,
-                    crate::runtime::shell::ShellProfileEdit::Refresh,
-                )
-                .await?
-                {
-                    changed.insert(file.destination);
-                }
+                    .collect();
+                changed.extend(self.changed_shell_profile_paths(commands).await?);
             }
             changed
         } else if request.operation == LifecycleOperation::Uninstall
@@ -75,23 +81,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             remaining
                 .entries
                 .retain(|entry| !shell_entry_selected(entry, selection.as_ref()));
-            let files = self
-                .shell_profile_files_for_manifest(&remaining, request.target.is_none())
-                .await?;
-            if self
-                .app_claims_shell_profile_paths(files.iter().map(|f| &f.destination))
+            self.planned_shell_manifest_profile(state, &remaining, request.target.is_none())
                 .await?
-            {
-                steps.push(
-                    PlanStepV1::new("shell/profile", None::<String>, PlanActionV1::Blocked)
-                        .with_diagnostic_code("app_shell_profile_ownership_conflict"),
-                );
-                return Ok(());
-            }
-            files.into_iter().map(|file| file.destination).collect()
         } else {
             BTreeSet::new()
         };
+
+        if let Some(owner) = self
+            .shell_profile_transaction_claim_conflict(profile_changes.iter())
+            .await?
+        {
+            steps.push(
+                PlanStepV1::new("shell/profile", None::<String>, PlanActionV1::Blocked)
+                    .with_diagnostic_code(owner.diagnostic()),
+            );
+            return Ok(());
+        }
 
         if steps.iter().any(|step| {
             matches!(
@@ -142,13 +147,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     },
                 )
                 .await?;
-                capture_path_state(
+                let rollback = managed_file_rollback_path(path);
+                let kind = capture_path_state(
                     self.host(),
                     state,
                     format!("shell-profile-rollback:{index}"),
-                    &managed_file_rollback_path(path),
+                    &rollback,
                 )
                 .await?;
+                if kind.is_some() && profile_changes.contains(path) {
+                    steps.push(
+                        PlanStepV1::new(
+                            "shell/profile",
+                            Some(review_path(self.context(), &rollback)),
+                            PlanActionV1::Blocked,
+                        )
+                        .with_diagnostic_code("shell_profile_rollback_occupied"),
+                    );
+                }
             }
             if request.operation == LifecycleOperation::Upgrade {
                 let changed_paths = profile_changes.into_iter().collect::<Vec<_>>();
@@ -183,5 +199,42 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
 
         Ok(())
+    }
+
+    async fn planned_shell_manifest_profile(
+        &self,
+        state: &mut StateCapture,
+        manifest: &ShellManifest,
+        remove_all: bool,
+    ) -> Result<BTreeSet<PathBuf>> {
+        let files = self
+            .shell_profile_files_for_manifest(manifest, remove_all)
+            .await?;
+        let mut changed = BTreeSet::new();
+        for file in files {
+            state.bytes(
+                format!(
+                    "shell-profile-desired:{}",
+                    review_path(self.context(), &file.destination)
+                ),
+                file.desired.as_deref(),
+            )?;
+            changed.insert(file.destination);
+        }
+        Ok(changed)
+    }
+
+    async fn changed_shell_profile_paths(
+        &self,
+        commands: BTreeSet<String>,
+    ) -> Result<BTreeSet<PathBuf>> {
+        let files = crate::runtime::shell::prepare_shell_profile_files(
+            self.host(),
+            self.context(),
+            &commands.into_iter().collect::<Vec<_>>(),
+            crate::runtime::shell::ShellProfileEdit::Refresh,
+        )
+        .await?;
+        Ok(files.into_iter().map(|file| file.destination).collect())
     }
 }

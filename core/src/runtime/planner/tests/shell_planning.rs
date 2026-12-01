@@ -959,3 +959,129 @@ async fn targeted_shell_uninstall_reviews_only_profile_changes_for_remaining_com
     assert_eq!(applied.profile.unwrap(), expected);
     assert_eq!(runtime.host().read(startup).await.unwrap(), original);
 }
+
+#[tokio::test]
+async fn shell_deployment_rechecks_app_profile_claims_before_any_writes() {
+    for operation in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
+        let runtime = runtime(shell_launcher_snapshot());
+        let mut request = shell_install_request();
+        if operation == LifecycleOperation::Upgrade {
+            let plan = runtime.plan_shells(request.clone()).await.unwrap();
+            runtime
+                .install_shells_approved(
+                    request.clone(),
+                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                )
+                .await
+                .unwrap();
+            request.target = Some("demo".into());
+        }
+        request.operation = operation;
+        let startup = &runtime.context().shell_config_paths[0];
+        runtime
+            .host()
+            .put_file(startup, b"personal config\n".to_vec());
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        seed_static_copy_app(&runtime, b"app", None).await;
+        let mut app = app_manifest(&runtime).await;
+        app.entries[0].destination = startup.clone();
+        app.save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let since = runtime.host().operations().len();
+        let blocked = runtime.plan_shells(request.clone()).await.unwrap();
+        assert_plan_diagnostic(&blocked, "app_shell_profile_ownership_conflict");
+        if operation == LifecycleOperation::Install {
+            assert!(
+                runtime
+                    .install_shells_approved(request, &approval)
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(
+                runtime
+                    .upgrade_shells_approved(request, &approval)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn targeted_shell_uninstall_binds_profile_rendered_from_other_receipts() {
+    let runtime = installed_shell_runtime().await;
+    let mut manifest = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let mut sibling = manifest.entries[0].clone();
+    sibling.category = "other".into();
+    sibling.command = "remaining".into();
+    sibling.needs_source = false;
+    manifest.entries.push(sibling);
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let profile = crate::runtime::managed_shell_profile_path(
+        &runtime.context().shine_dir,
+        runtime.context().shell,
+    );
+    runtime.host().put_file(&profile, b"old profile".to_vec());
+    let request = shell_uninstall_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    manifest.entries.last_mut().unwrap().needs_source = true;
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let fresh = runtime.plan_shells(request.clone()).await.unwrap();
+    assert!(fresh.is_ready());
+    assert_ne!(plan.fingerprint().unwrap(), fresh.fingerprint().unwrap());
+    assert!(
+        runtime
+            .uninstall_shells_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.host().read(&profile).await.unwrap(), b"old profile");
+}
+
+#[tokio::test]
+async fn shell_profile_rollback_occupancy_blocks_only_a_planned_change() {
+    let runtime = installed_shell_runtime().await;
+    let profile = crate::runtime::managed_shell_profile_path(
+        &runtime.context().shine_dir,
+        runtime.context().shell,
+    );
+    let rollback = crate::action::managed_file_rollback_path(&profile);
+    runtime.host().put_file(&rollback, b"personal".to_vec());
+    let install = runtime.plan_shells(shell_install_request()).await.unwrap();
+    assert!(install.is_ready(), "{install:?}");
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    let blocked = runtime.plan_shells(remove).await.unwrap();
+    assert_plan_diagnostic(&blocked, "shell_profile_rollback_occupied");
+    let error = runtime
+        .preview_uninstall_shells(crate::runtime::ShellUninstallRequest {
+            target: None,
+            purge: true,
+            dry_run: true,
+        })
+        .await
+        .err()
+        .expect("blocked preview");
+    assert!(format!("{error:#}").contains("rollback"));
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"personal");
+}

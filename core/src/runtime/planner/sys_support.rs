@@ -302,6 +302,8 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
                     FilesystemPurposeV1::Installation,
                     "sys/profile",
                 );
+            } else {
+                crate::runtime::sys_profile::validate_profile_input_kind(&path, kind)?;
             }
         }
     }

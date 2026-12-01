@@ -152,11 +152,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
             }
         }
-        let profile_selected_categories = if request.operation == LifecycleOperation::Upgrade {
-            selected_categories.clone().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let selected_categories = selected_categories.unwrap_or_default();
 
         let available_shell_targets = self
             .shell_categories_or_missing(selection.as_ref().map(|target| target.category))?
@@ -234,7 +230,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } else {
             self.plan_shell_convergence(
                 &request,
-                selected_categories.unwrap_or_default(),
+                &selected_categories,
                 &manifest,
                 &missing_entries,
                 &mut planning,
@@ -245,7 +241,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             &request,
             &selection,
             &manifest,
-            &profile_selected_categories,
+            &selected_categories,
             &mut planning,
         )
         .await?;
