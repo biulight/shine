@@ -159,6 +159,10 @@ impl AppManifest {
         self.entries.push(entry);
     }
 
+    pub(crate) fn remove_by_source(&mut self, source: &str) {
+        self.entries.retain(|entry| !entry.matches_source(source));
+    }
+
     pub fn remove_by_dest(&mut self, dest: &Path) -> Option<AppEntry> {
         if let Some(pos) = self.entries.iter().position(|e| e.destination == dest) {
             Some(self.entries.remove(pos))
@@ -175,7 +179,19 @@ impl AppManifest {
             .any(|p| claim_key(p) == key)
     }
 
-    pub(crate) fn claims_backup(&self, path: &Path) -> bool {
+    /// Distinct spellings with the same claim key cannot establish which
+    /// directory entry the filesystem will mutate. Require the recorded path.
+    fn has_destination_alias(&self, path: &Path) -> bool {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return false;
+        }
+        let key = claim_key(path);
+        self.entries
+            .iter()
+            .any(|entry| entry.destination != path && claim_key(&entry.destination) == key)
+    }
+
+    fn claims_backup(&self, path: &Path) -> bool {
         let key = claim_key(path);
         self.entries
             .iter()
@@ -184,15 +200,31 @@ impl AppManifest {
     }
 
     /// Older manifests may already contain a destination overlapping another receipt's backup.
-    pub(crate) fn has_backup_conflict(&self, entry: &AppEntry) -> bool {
-        self.claims_backup(&entry.destination)
-            || entry.backup.as_ref().is_some_and(|backup| {
-                self.entries
-                    .iter()
-                    .filter(|other| !std::ptr::eq(*other, entry))
-                    .flat_map(AppEntry::claimed_paths)
-                    .any(|path| claim_key(path) == claim_key(backup))
-            })
+    fn has_backup_conflict(&self, entry: &AppEntry) -> bool {
+        entry.backup.as_ref().is_some_and(|backup| {
+            self.entries
+                .iter()
+                .filter(|other| !std::ptr::eq(*other, entry))
+                .flat_map(AppEntry::claimed_paths)
+                .any(|path| claim_key(path) == claim_key(backup))
+        })
+    }
+
+    pub(crate) fn reserved_destination(&self, path: &Path) -> Option<&'static str> {
+        if self.has_destination_alias(path) {
+            Some("app_destination_occupied")
+        } else if self.claims_backup(path) {
+            Some("app_backup_occupied")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn receipt_conflict(&self, entry: &AppEntry) -> Option<&'static str> {
+        self.reserved_destination(&entry.destination).or_else(|| {
+            self.has_backup_conflict(entry)
+                .then_some("app_backup_occupied")
+        })
     }
 
     pub fn find_by_dest(&self, dest: &Path) -> Option<&AppEntry> {

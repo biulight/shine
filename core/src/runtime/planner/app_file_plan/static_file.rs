@@ -53,7 +53,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 if !(request.operation == LifecycleOperation::Install && request.force)
                     && entry.destination == destination
                     && current.as_deref().and_then(|bytes| {
-                        installed_strategy_hash(&file.install_strategy, bytes)
+                        installed_strategy_hash(&entry.install_strategy, bytes)
                             .ok()
                             .flatten()
                     }) == Some(entry.content_hash)

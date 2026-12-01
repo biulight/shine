@@ -803,11 +803,11 @@ requires an explicit namespace. Source availability never substitutes for uninst
 
 Reverse of install, driven entirely by the manifest — never by re-scanning presets:
 
-1. Look up the `AppEntry` by dest in `~/.shine/app-manifest.toml`.
+1. Select the latest receipt for each logical source in the requested categories of `~/.shine/app-manifest.toml`.
 2. Remove the installed static Copy (sudo path if `requires_admin = true`) or remove only the
    receipt-declared top-level keys for JSON merge.
 3. Restore `<name>.shine.bak` if one exists.
-4. Remove the manifest entry.
+4. Retire all receipts for the removed logical source. Historical destinations remain untouched.
 
 CLI cleanup also plans removal of the existing App manifest if it will exhaust both ordinary and
 secret receipts. Under the App lock, execution checks the remaining receipts and journals after

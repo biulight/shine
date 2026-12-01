@@ -1753,6 +1753,86 @@ async fn rendered_uninstall_blocks_an_occupied_rollback_when_destination_is_miss
 }
 
 #[tokio::test]
+async fn uninstall_retires_legacy_receipts_without_removing_historical_files() {
+    for has_source in [true, false] {
+        let mut snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded);
+        if has_source {
+            snapshot = snapshot.file("app/demo/sub/config", b"latest".to_vec());
+        }
+        let runtime = runtime(snapshot.build());
+        let historic = runtime.context().home_dir.join("historical/config");
+        let latest = runtime.context().home_dir.join("current/config");
+        let mut manifest = AppManifest::default();
+        for (path, bytes) in [
+            (&historic, b"old".as_slice()),
+            (&latest, b"latest".as_slice()),
+        ] {
+            runtime.host().put_file(path, bytes.to_vec());
+            manifest.entries.push(AppEntry {
+                source: if !has_source && path == &historic {
+                    "app/demo/sub/./config"
+                } else {
+                    "app/demo/sub/config"
+                }
+                .into(),
+                destination: path.clone(),
+                backup: None,
+                content_hash: crate::install::hash_content(bytes),
+                install_strategy: crate::install::AppInstallStrategy::Copy,
+                uses_env: false,
+                requires_admin: false,
+            });
+        }
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let request = AppPlanRequest {
+            purge: true,
+            ..app_request(LifecycleOperation::Uninstall, Some("demo"))
+        };
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.target == "app/demo"
+                    && s.resource.as_deref() == Some("sub/config")
+                    && s.action == PlanActionV1::Remove)
+                .count(),
+            1
+        );
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        runtime
+            .uninstall_apps_approved(
+                request,
+                &approval,
+                &mut crate::runtime::NullObserver,
+                &mut Interaction,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.host().read(&historic).await.unwrap(), b"old");
+        assert!(
+            runtime
+                .host()
+                .metadata(&latest)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert!(
+            runtime
+                .host()
+                .metadata(&runtime.context().shine_dir.join("app-manifest.toml"))
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert_no_app_journal(&runtime).await;
+    }
+}
+
+#[tokio::test]
 async fn app_uninstall_can_use_manifest_without_original_preset() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
         .file("app/other/config", b"other".to_vec())
@@ -1852,6 +1932,64 @@ async fn approved_app_upgrade_prune_journals_stale_static_copy_removal() {
     assert_no_app_journal(&runtime).await;
     let manifest = app_manifest(&runtime).await;
     assert!(manifest.entries.is_empty());
+}
+
+#[tokio::test]
+async fn prune_only_upgrade_reviews_and_runs_the_hook_once() {
+    let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file("app/demo/shine.toml", b"metadata_schema_version=2\ndest='~/demo'\npost_upgrade={command='reload'}\n[permissions]\nschema_version=1\ncommands=['reload']\n[[files]]\nsource='keep'\n".to_vec())
+        .file("app/demo/keep", b"keep".to_vec()).build());
+    let mut manifest = AppManifest::default();
+    for name in ["keep", "retired"] {
+        let destination = runtime.context().home_dir.join("demo").join(name);
+        runtime
+            .host()
+            .put_file(&destination, name.as_bytes().to_vec());
+        manifest.upsert(AppEntry {
+            source: format!("app/demo/{name}"),
+            destination,
+            backup: None,
+            content_hash: crate::install::hash_content(name.as_bytes()),
+            install_strategy: crate::install::AppInstallStrategy::Copy,
+            uses_env: false,
+            requires_admin: false,
+        });
+    }
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let req = AppPlanRequest {
+        prune_stale: true,
+        ..app_request(LifecycleOperation::Upgrade, Some("demo"))
+    };
+    for expect_hook in [true, false] {
+        let plan = runtime.plan_apps(req.clone()).await.unwrap();
+        assert_eq!(
+            plan.steps.iter().any(|s| s.target == "app/demo"
+                && s.resource.as_deref() == Some("hook:0")
+                && s.action == PlanActionV1::Execute),
+            expect_hook
+        );
+        if expect_hook {
+            runtime
+                .host()
+                .queue_process_output(Ok(crate::runtime::ProcessOutput {
+                    exit_code: Some(0),
+                    ..Default::default()
+                }));
+        }
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let start = runtime.host().operations().len();
+        upgrade(&runtime, req.clone(), &approval).await.unwrap();
+        assert_eq!(
+            runtime.host().operations()[start..]
+                .iter()
+                .filter(|op| matches!(op, HostOperation::Run { .. }))
+                .count(),
+            usize::from(expect_hook)
+        );
+    }
 }
 
 #[tokio::test]

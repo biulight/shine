@@ -153,8 +153,8 @@ impl AppManifest {
     }
 
     /// Legacy relocations appended a second receipt. Only the newest receipt
-    /// for each logical source authorizes an upgrade or stale removal.
-    pub(super) fn upgrade_entries(&self, category: Option<&str>) -> Vec<&AppEntry> {
+    /// for each logical source authorizes changes to installed files.
+    pub(super) fn effective_entries(&self, category: Option<&str>) -> Vec<&AppEntry> {
         let mut seen = BTreeSet::new();
         let mut entries: Vec<_> = self
             .entries

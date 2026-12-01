@@ -188,8 +188,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             changed,
         } = state;
 
-        if manifest.claims_backup(&assessment.destination) {
-            bail!("App destination is reserved by a persistent backup");
+        if let Some(conflict) = manifest.reserved_destination(&assessment.destination) {
+            bail!("App install destination is reserved by an installation receipt ({conflict})");
         }
         let source = assessment.file.source_rel.clone();
         let target = format!("app/{}", assessment.category.name);

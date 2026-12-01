@@ -28,7 +28,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(crate) async fn missing_app_sources(&self) -> Result<Vec<(String, String)>> {
         let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
         let mut receipts = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for entry in manifest.upgrade_entries(None) {
+        for entry in manifest.effective_entries(None) {
             if let Some((category, resource)) = app_source_parts(&entry.source) {
                 receipts.entry(category).or_default().insert(resource);
             }
@@ -88,7 +88,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut files = Vec::new();
         for assessment in assessments {
             let source = assessment.file.logical_source(&assessment.category.name);
-            let occupied = manifest.claims_backup(&assessment.destination)
+            let occupied = manifest
+                .reserved_destination(&assessment.destination)
+                .is_some()
                 || manifest
                     .find_by_dest(&assessment.destination)
                     .is_some_and(|entry| !entry.matches_source(&source));
@@ -198,7 +200,7 @@ fn project_app_inspection(
     {
         let current_hash = current_content
             .as_deref()
-            .map(|bytes| installed_strategy_hash(&assessment.file.install_strategy, bytes))
+            .map(|bytes| installed_strategy_hash(&entry.install_strategy, bytes))
             .transpose()?;
         match (current_hash, assessment.content.generator_status()) {
             (None, _) => InspectionFileStatus::Missing,
@@ -227,7 +229,7 @@ fn project_app_inspection(
         } else if manual_generator && mode != AppInspectionMode::Evaluated {
             let current_hash = current_content
                 .as_deref()
-                .map(|bytes| installed_strategy_hash(&assessment.file.install_strategy, bytes))
+                .map(|bytes| installed_strategy_hash(&entry.install_strategy, bytes))
                 .transpose()?;
             match current_hash {
                 None => InspectionFileStatus::Missing,

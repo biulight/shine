@@ -58,26 +58,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
     ) -> Result<PreparedRemoval> {
         let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
         let selected = manifest
-            .entries
-            .iter()
-            .filter(|entry| {
-                request
-                    .target
-                    .as_ref()
-                    .is_none_or(|category| entry.source.starts_with(&format!("app/{category}/")))
-            })
+            .effective_entries(request.target.as_deref())
+            .into_iter()
             .cloned()
             .collect::<Vec<_>>();
         let category_names = selected
             .iter()
             .filter_map(|entry| entry.source.split('/').nth(1).map(str::to_string))
-            .chain(request.target.iter().cloned())
             .collect::<BTreeSet<_>>();
-        let categories = self
-            .app_categories(None)?
-            .into_iter()
-            .filter(|category| category_names.contains(&category.name))
-            .collect::<Vec<_>>();
+        let categories = category_names
+            .iter()
+            .filter_map(|name| self.parse_app_category(name).transpose())
+            .collect::<Result<Vec<_>>>()?;
         let report = AppLifecycleReport::new(
             LifecycleOperation::Uninstall,
             request.dry_run,
@@ -290,7 +282,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         };
         let status = file_outcome.status();
         if remove_receipt {
-            manifest.remove_by_dest(&entry.destination);
+            manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
                 save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
                 self.commit_app_managed_file_operation(&execution).await?;

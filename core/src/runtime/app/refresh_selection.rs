@@ -68,7 +68,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let Some(entry) = latest
                 .filter(|entry| {
                     entry.destination == destination
-                        && !manifest.has_backup_conflict(entry)
+                        && manifest.receipt_conflict(entry).is_none()
                         && manifest
                             .find_by_dest(&destination)
                             .is_some_and(|owner| owner.matches_source(&entry.source))

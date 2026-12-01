@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-01 — Keep App ownership and lifecycle decisions consistent across commands
+
+An alternate spelling of a claimed destination can address the same file on macOS and Windows.
+Check the ownership key before choosing a backup or a fallback write. Legacy uninstall selects
+the latest receipt per logical source even when its metadata is gone. Read only the selected
+categories for teardown. Use the recorded install strategy to distinguish local edits from changes
+introduced by the next preset. Include stale removal when deciding which post-upgrade hooks need
+review, then dispatch reviewed hooks only after their category actually changed.
+
 ## 2026-12-01 — Derive App upgrade decisions from the receipts that authorize them
 
 A category remains installed while either its ordinary or private secret receipt survives. Capture

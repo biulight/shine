@@ -23,7 +23,7 @@ pub(super) fn matching_app_receipt(
 ) -> bool {
     manifest
         .find_by_source(&action_source_identity(action))
-        .filter(|entry| !manifest.has_backup_conflict(entry))
+        .filter(|entry| manifest.receipt_conflict(entry).is_none())
         .is_some_and(|entry| match &action.kind {
             ActionKindV1::CreateManagedFile {
                 destination,
@@ -135,7 +135,7 @@ pub(super) fn matching_previous_app_receipt(
 ) -> bool {
     let receipt = manifest
         .find_by_source(&action_source_identity(action))
-        .filter(|entry| !manifest.has_backup_conflict(entry));
+        .filter(|entry| manifest.receipt_conflict(entry).is_none());
 
     if let ActionKindV1::RelocateManagedFile {
         previous_destination,

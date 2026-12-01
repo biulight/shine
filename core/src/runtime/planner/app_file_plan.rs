@@ -103,10 +103,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } = *inputs;
         let source = file.logical_source(&category.name);
         let destination = self.app_destination(category, file)?;
-        if manifest.claims_backup(&destination) {
+        if let Some(diagnostic) = manifest.reserved_destination(&destination) {
             return Ok(AppFileAssessment::Stop {
                 action: PlanActionV1::Blocked,
-                diagnostic: "app_backup_occupied",
+                diagnostic,
             });
         }
         let direct = manifest.find_by_dest(&destination);

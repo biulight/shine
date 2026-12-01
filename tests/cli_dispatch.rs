@@ -5902,6 +5902,32 @@ fn install_relocation_preserves_the_original_receipt_and_restorable_backup() {
     assert_eq!(fs::read(&old).unwrap(), b"original");
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn install_rejects_an_alias_of_another_receipts_destination() {
+    let f = Fixture::new();
+    write_app_fixture(&f, "a", "shared", &["Config"]);
+    f.run_expect_code(&["install", "app/a", "--yes"], 0);
+    let receipt = f.0.join("state/app-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    let meta = write_app_fixture(&f, "b", "shared", &["config"]);
+    fs::write(meta.with_file_name("config"), b"second").unwrap();
+    for replace in [false, true] {
+        let mut args = vec!["install", "app/b", "--yes", "--verbose"];
+        if replace {
+            args.push("--replace-managed");
+        }
+        let output = f.run_expect_code(&args, 1);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("app_destination_occupied"));
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert_eq!(
+            fs::read(f.0.join("home/shared/Config")).unwrap(),
+            b"managed"
+        );
+        assert!(!f.0.join("home/shared/config.shine.bak").exists());
+    }
+}
+
 #[test]
 fn app_install_reserves_receipt_backups_and_planned_backups() {
     let f = Fixture::new();
@@ -6054,6 +6080,23 @@ fn qualified_app_inspection_skips_unrelated_invalid_metadata() {
     assert!(String::from_utf8_lossy(&global.stderr).contains("app/broken/shine.toml"));
     fs::write(valid, "files=7").unwrap();
     f.run_expect_code(&["info", "app/demo"], 1);
+}
+
+#[test]
+fn targeted_uninstall_skips_unrelated_broken_metadata() {
+    let f = Fixture::new();
+    write_app_fixture(&f, "demo", "demo", &["data"]);
+    let other = write_app_fixture(&f, "other", "other", &["keep"]);
+    for target in ["app/demo", "app/other"] {
+        f.run_expect_code(&["install", target, "--yes"], 0);
+    }
+    fs::write(other, "files=7").unwrap();
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    assert!(!f.0.join("home/demo/data").exists());
+    assert_eq!(fs::read(f.0.join("home/other/keep")).unwrap(), b"managed");
+    let manifest = fs::read_to_string(f.0.join("state/app-manifest.toml")).unwrap();
+    assert!(manifest.contains("app/other/keep"));
+    assert!(!manifest.contains("app/demo/data"));
 }
 
 #[test]

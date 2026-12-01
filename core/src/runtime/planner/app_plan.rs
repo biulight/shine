@@ -79,7 +79,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .filter(|entry| entry.in_category(request.target.as_deref()))
         {
-            if manifest.has_backup_conflict(entry) {
+            if let Some(diagnostic) = manifest.receipt_conflict(entry) {
                 steps.push(
                     PlanStepV1::new(
                         format!(
@@ -90,7 +90,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         Some(entry.source.clone()),
                         PlanActionV1::Blocked,
                     )
-                    .with_diagnostic_code("app_backup_occupied"),
+                    .with_diagnostic_code(diagnostic),
                 );
             }
         }
@@ -144,7 +144,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             if request.purge
                 && manifest_bytes.is_some()
                 && remaining_secrets == 0
-                && removed_entries == manifest.entries.len()
+                && removed_entries == manifest.effective_entries(None).len()
             {
                 add_shine_receipt_permission(
                     self.context(),
@@ -229,14 +229,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
     ) -> Result<usize> {
-        let receipt_categories = manifest
-            .entries
+        let entries = manifest.effective_entries(request.target.as_deref());
+        let receipt_categories = entries
             .iter()
-            .filter(|entry| {
-                request.target.as_ref().is_none_or(|target| {
-                    app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-                })
-            })
             .filter_map(|entry| {
                 app_source_parts(&entry.source).map(|(category, _)| category.to_string())
             })
@@ -247,16 +242,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             return Ok(0);
         }
         for category_name in &receipt_categories {
-            let category_prefix = format!("app/{category_name}/");
-            if !self
-                .presets()
-                .paths()
-                .any(|path| path.starts_with(&category_prefix))
-            {
-                continue;
-            }
-            let Some(category) = self.app_categories(Some(category_name))?.into_iter().next()
-            else {
+            let Some(category) = self.parse_app_category(category_name)? else {
                 continue;
             };
             if let Some((artifact, teardown)) = category.artifact.as_ref().and_then(|artifact| {
@@ -317,11 +303,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        let entries = manifest.entries.iter().filter(|entry| {
-            request.target.as_ref().is_none_or(|target| {
-                app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-            })
-        });
         let mut changed_categories = BTreeSet::new();
         let mut removed_entries = 0;
         for entry in entries {
@@ -344,19 +325,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .await?;
             }
             let current = read_optional(self.host(), &entry.destination).await?;
-            let category_prefix = format!("app/{category}/");
-            let active_file = if self
-                .presets()
-                .paths()
-                .any(|path| path.starts_with(&category_prefix))
-            {
-                self.app_categories(Some(category))?
-                    .into_iter()
-                    .flat_map(|category| category.files)
-                    .find(|file| entry.matches_source(&file.logical_source(category)))
-            } else {
-                None
-            };
             let hash = match current.as_deref() {
                 Some(bytes) => installed_strategy_hash(&entry.install_strategy, bytes),
                 None => Ok(None),
@@ -373,16 +341,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             if action == PlanActionV1::Remove && current.is_some() {
                 add_app_entry_permissions(self.context(), permissions, entry, request.operation);
             }
-            let typed_removal_candidate = active_file.as_ref().is_some_and(|file| {
-                file.generator.is_none()
-                    && file.install_strategy == entry.install_strategy
-                    && matches!(
-                        file.install_strategy,
-                        crate::install::AppInstallStrategy::Copy
-                            | crate::install::AppInstallStrategy::JsonMerge { .. }
-                    )
-                    && matches!(hash, Ok(Some(value)) if value == entry.content_hash || request.force)
-            });
+            let typed_removal_candidate = self
+                .matches_static_removal_declaration(category, entry)?
+                && matches!(hash, Ok(Some(value)) if value == entry.content_hash || request.force);
             let remove_rollback = if action == PlanActionV1::Remove && typed_removal_candidate {
                 let metadata = self
                     .host()

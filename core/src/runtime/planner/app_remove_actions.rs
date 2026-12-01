@@ -3,6 +3,22 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) fn matches_static_removal_declaration(
+        &self,
+        category: &str,
+        entry: &AppEntry,
+    ) -> Result<bool> {
+        Ok(self.parse_app_category(category)?.is_some_and(|category| {
+            category
+                .files
+                .iter()
+                .find(|file| entry.matches_source(&file.logical_source(&category.name)))
+                .is_some_and(|file| {
+                    file.generator.is_none() && file.install_strategy == entry.install_strategy
+                })
+        }))
+    }
+
     pub(super) async fn approved_app_remove_action_irs(
         &self,
         request: &AppPlanRequest,
@@ -11,34 +27,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let fingerprint = plan.fingerprint()?.as_hex();
         let (manifest, _) = load_app_manifest(self.host(), &self.context().shine_dir).await?;
         let mut actions = Vec::new();
-        for entry in manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.in_category(request.target.as_deref()))
-        {
+        for entry in manifest.effective_entries(request.target.as_deref()) {
             let Some((category, resource)) = app_source_parts(&entry.source) else {
                 continue;
             };
-            let category_prefix = format!("app/{category}/");
-            if !self
-                .presets()
-                .paths()
-                .any(|path| path.starts_with(&category_prefix))
+            if !self.matches_static_removal_declaration(category, entry)?
+                || !plan.steps.iter().any(|step| {
+                    step.target == format!("app/{category}")
+                        && step.resource.as_deref() == Some(resource)
+                        && step.action == PlanActionV1::Remove
+                })
             {
-                continue;
-            }
-            let active_file = self
-                .app_categories(Some(category))?
-                .into_iter()
-                .flat_map(|category| category.files)
-                .find(|file| entry.matches_source(&file.logical_source(category)));
-            if !active_file.as_ref().is_some_and(|file| {
-                file.generator.is_none() && file.install_strategy == entry.install_strategy
-            }) || !plan.steps.iter().any(|step| {
-                step.target == format!("app/{category}")
-                    && step.resource.as_deref() == Some(resource)
-                    && step.action == PlanActionV1::Remove
-            }) {
                 continue;
             }
             if let Some(action) = self
@@ -79,7 +78,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             })
             .collect::<BTreeSet<_>>();
         let mut actions = Vec::new();
-        for entry in manifest.upgrade_entries(request.target.as_deref()) {
+        for entry in manifest.effective_entries(request.target.as_deref()) {
             if active_sources.contains(&entry.logical_source()) {
                 continue;
             }

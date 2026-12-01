@@ -32,6 +32,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             })
             .collect::<BTreeSet<_>>();
 
+        let mut changed_categories = BTreeSet::new();
         for category in categories {
             permissions.declaration_without_opaque_code(
                 category.permissions.as_ref(),
@@ -46,7 +47,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     && s.resource
                         .as_deref()
                         .is_some_and(|r| r.starts_with("secret:"))
-                    && matches!(s.action, PlanActionV1::Create | PlanActionV1::Update)
+                    && matches!(
+                        s.action,
+                        PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove
+                    )
             });
             for file in &category.files {
                 category_changes |= self
@@ -74,6 +78,31 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     "app-manifest.toml",
                     request.operation,
                 );
+                changed_categories.insert(format!("app/{}", category.name));
+            }
+        }
+
+        self.plan_app_stale_resources(
+            request,
+            manifest,
+            &active_sources,
+            state,
+            permissions,
+            steps,
+        )
+        .await?;
+
+        changed_categories.extend(
+            steps
+                .iter()
+                .filter(|step| {
+                    step.kind == Some(PlanStepKindV1::AppStalePrune)
+                        && step.action == PlanActionV1::Remove
+                })
+                .map(|step| step.target.clone()),
+        );
+        for category in categories {
+            if changed_categories.contains(&format!("app/{}", category.name)) {
                 let hooks: &[crate::runtime::AppHook] = match request.operation {
                     LifecycleOperation::Install => &category.post_install,
                     LifecycleOperation::Upgrade => &category.post_upgrade,
@@ -91,16 +120,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .await?;
             }
         }
-
-        self.plan_app_stale_resources(
-            request,
-            manifest,
-            &active_sources,
-            state,
-            permissions,
-            steps,
-        )
-        .await?;
 
         Ok(())
     }

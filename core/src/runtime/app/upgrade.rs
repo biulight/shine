@@ -152,6 +152,22 @@ where
             bail!("approved App update actions were not consumed by lifecycle execution");
         }
         save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+        // A changed receipt alone gives no execution authority. Only dispatch
+        // a category's hook list if each indexed hook was reviewed for execution.
+        let categories = categories
+            .into_iter()
+            .filter(|category| {
+                let target = format!("app/{}", category.name);
+                (0..category.post_upgrade.len()).all(|index| {
+                    let resource = format!("hook:{index}");
+                    approved.plan.steps.iter().any(|step| {
+                        step.target == target
+                            && step.resource.as_deref() == Some(resource.as_str())
+                            && step.action == PlanActionV1::Execute
+                    })
+                })
+            })
+            .collect();
         let hooks = self
             .run_app_hooks(
                 AppHookRequest {
@@ -176,7 +192,7 @@ where
     ) -> Result<PreparedUpgrade> {
         let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
         let selected_entries = manifest
-            .upgrade_entries(request.category.as_deref())
+            .effective_entries(request.category.as_deref())
             .into_iter()
             .cloned()
             .collect();
@@ -756,9 +772,7 @@ where
         };
         let status = file_outcome.status();
         if remove {
-            manifest
-                .entries
-                .retain(|peer| !peer.matches_source(&entry.source));
+            manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
                 save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
                 self.commit_app_managed_file_operation(&execution).await?;
