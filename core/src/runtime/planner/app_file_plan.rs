@@ -344,7 +344,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         ) && !request.adopt_json_keys.iter().any(|(target, resource, _)| {
             target == &format!("app/{}", category.name) && Path::new(resource) == file.source_rel
         }) && !entry.is_some_and(|entry| {
-            entry.destination != destination && file.declares_only_saved_personal_keys(entry)
+            entry.destination != destination
+                && entry.install_strategy.has_only_personal_keys()
+                && file.declares_only_saved_personal_keys(entry)
         }) && file
             .generator
             .as_ref()

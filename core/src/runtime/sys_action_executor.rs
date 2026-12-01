@@ -14,8 +14,8 @@ use split_dns::{
 };
 mod file_ops;
 use file_ops::{
-    ObservedFile, assess_created_file, assess_removed_file, assess_staged_file, file_hash,
-    mode_matches, move_path, observe_file, remove_exact, remove_path, write_path,
+    FileState, ObservedFile, assess_file_steps, file_hash, mode_matches, move_path, observe_file,
+    remove_exact, remove_path, write_path,
 };
 mod journal_io;
 use journal_io::{
@@ -216,17 +216,10 @@ where
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let receipt_state = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
         let action = &journal.action_ir.actions[0];
-        let assessment = if journal.state == SysJournalStateV1::ReceiptCommitted
-            && matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. })
-        {
-            profile::assess_committed_sys_profile_blocks(self.host(), &action.kind).await?
-        } else {
-            assess_sys_action(self.host(), &action.kind).await?
-        };
-        let blocked = receipt_state == ReceiptBoundary::Conflict
-            || assessment == SysRecoveryAssessment::Blocked
-            || (assessment == SysRecoveryAssessment::BothDnsFilesPresent
-                && journal.state == SysJournalStateV1::ReceiptCommitted);
+        let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
+        let assessment = assess_sys_action(self.host(), &action.kind, committed).await?;
+        let receipt_conflict = !receipt_state.allows_recovery(committed);
+        let blocked = receipt_conflict || !assessment.allows_recovery(committed);
 
         let manifest_bytes = read_missing_marker(
             self.host(),
@@ -276,7 +269,7 @@ where
                     PlanActionV1::Update
                 },
             )
-            .with_diagnostic_code(if receipt_state == ReceiptBoundary::Conflict {
+            .with_diagnostic_code(if receipt_conflict {
                 "sys_recovery_receipt_conflict"
             } else if blocked {
                 "sys_recovery_resource_changed"
@@ -483,17 +476,16 @@ where
         let action = &journal.action_ir.actions[0];
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let boundary = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
-        if boundary == ReceiptBoundary::Conflict {
+        let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
+        if !boundary.allows_recovery(committed) {
             bail!("Sys receipt state changed after recovery approval");
         }
+        let assessment = assess_sys_action(self.host(), &action.kind, committed).await?;
+        if !assessment.allows_recovery(committed) {
+            bail!("Sys resource changed before recovery; journal preserved");
+        }
         let mut rolled_back_actions = Vec::new();
-        if journal.state == SysJournalStateV1::ReceiptCommitted {
-            if !matches!(
-                boundary,
-                ReceiptBoundary::Desired | ReceiptBoundary::Unchanged
-            ) {
-                bail!("committed Sys recovery requires its desired receipt boundary");
-            }
+        if committed {
             cleanup_sys_action(self.host(), &action.kind).await?;
         } else {
             if boundary == ReceiptBoundary::Desired {
@@ -502,7 +494,9 @@ where
                 save_manifest_with_host(self.host(), &self.context().shine_dir, &previous_manifest)
                     .await?;
             }
-            recover_sys_action(self.host(), &action.kind).await?;
+            if assessment != SysRecoveryAssessment::Unchanged {
+                recover_sys_action(self.host(), &action.kind).await?;
+            }
             rolled_back_actions.push(action.action_id.clone());
         }
         remove_sys_operation_journal(self.host(), &self.context().shine_dir).await?;
@@ -545,6 +539,12 @@ enum ReceiptBoundary {
     // The durable ReceiptCommitted marker decides cleanup versus rollback.
     Unchanged,
     Conflict,
+}
+
+impl ReceiptBoundary {
+    fn allows_recovery(self, committed: bool) -> bool {
+        self != Self::Conflict && !(committed && self == Self::Previous)
+    }
 }
 
 async fn receipt_boundary(
@@ -603,4 +603,10 @@ enum SysRecoveryAssessment {
     Rollback,
     BothDnsFilesPresent,
     Blocked,
+}
+
+impl SysRecoveryAssessment {
+    fn allows_recovery(self, committed: bool) -> bool {
+        self != Self::Blocked && !(committed && self == Self::BothDnsFilesPresent)
+    }
 }

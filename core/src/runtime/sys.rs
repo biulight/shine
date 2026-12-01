@@ -830,6 +830,19 @@ where
 }
 
 impl SysRunManifest {
+    pub(super) fn ensure_bootstrap_item_unowned(&self, os_id: &str, item_id: &str) -> Result<()> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.os_id == os_id && entry.item_id == item_id && entry.managed)
+        {
+            anyhow::bail!(
+                "sys item `{item_id}` still has a managed installation; run `shine sys uninstall -- {item_id}` before bootstrapping it"
+            );
+        }
+        Ok(())
+    }
+
     /// With no selector, apply re-applies only installed managed items for this OS.
     pub(in crate::runtime) fn selected_managed_items<'a>(
         &self,

@@ -30,7 +30,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
         } = planning;
 
-        if !file.transforms.is_empty() {
+        if !file.transforms.is_empty() && !file.install_strategy.has_only_personal_keys() {
             capture_declared_env_inputs(
                 self.context(),
                 &request.input_versions,
@@ -40,11 +40,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 permissions,
             )?;
         }
-        let desired = crate::install::transforms::apply(
-            &file.transforms,
-            self.app_source_bytes(&category.name, file)?,
-            &self.context().env,
-        )?;
+        let desired = self.static_app_content(&category.name, file, None)?;
         let desired_hash = desired_app_hash(file, &desired)?;
         let action = match entry {
             None if occupied => PlanActionV1::Update,

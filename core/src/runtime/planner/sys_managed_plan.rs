@@ -5,13 +5,10 @@ use super::*;
 impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
     pub async fn plan_managed_sys(&self, request: SysManagedPlanRequest) -> Result<PlanV1> {
         validate_sys_request(&request)?;
-        let sys_manifest_path = format!("sys/{}/shine.toml", request.os_id);
-        let loaded = if request.operation != LifecycleOperation::Uninstall
-            && self.presets().get(&sys_manifest_path).is_some()
-        {
-            Some(self.load_sys_preset(&request.os_id).await?)
-        } else {
+        let loaded = if request.operation == LifecycleOperation::Uninstall {
             None
+        } else {
+            self.load_optional_sys_preset(&request.os_id)?
         };
         let mut state = StateCapture::new("sys", request.operation)?;
         capture_request_mode(&mut state, request.target.as_deref(), false, false, false)?;

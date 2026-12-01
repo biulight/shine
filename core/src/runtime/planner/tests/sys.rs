@@ -1645,28 +1645,186 @@ target = '~/.config/managed.txt'
     }
 }
 
-#[tokio::test]
-async fn managed_file_roundtrip_uses_approved_production_lifecycle_and_receipt() {
-    for original in [None, Some(b"user-original".as_slice())] {
-        let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
-            .file(
-                "sys/test/shine.toml",
-                br#"version = 2
+fn managed_file_snapshot(name: &str) -> PresetSnapshot {
+    PresetSnapshot::builder(PresetSourceKind::External)
+        .file(
+            "sys/test/shine.toml",
+            format!(
+                r#"version = 2
 [[items]]
 id = 'managed'
 label = 'Managed'
 mode = 'managed'
 driver = 'managed-file'
-permissions = { schema_version = 1 }
+permissions = {{ schema_version = 1 }}
 [items.config]
 source = 'managed.txt'
-target = '$HOME/.config/managed.txt'
+target = '$HOME/.config/{name}'
 "#
-                .to_vec(),
             )
-            .file("sys/test/managed.txt", b"desired".to_vec())
-            .build();
-        let runtime = runtime(snapshot);
+            .into_bytes(),
+        )
+        .file("sys/test/managed.txt", b"desired".to_vec())
+        .build()
+}
+
+async fn run_reviewed_sys_file(
+    runtime: &CoreRuntime<InMemoryHost>,
+    operation: LifecycleOperation,
+) -> Result<()> {
+    let request = managed_request(operation, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await?;
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan)?;
+    runtime
+        .run_managed_sys_approved(
+            request,
+            &approval,
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_sys_file_with_identical_original_preserves_it_before_backup() {
+    let runtime = runtime(managed_file_snapshot("managed.txt"));
+    let dest = runtime.context().home_dir.join(".config/managed.txt");
+    let backup = crate::install::backup_path(&dest);
+    runtime.host().put_file(&dest, b"desired".to_vec());
+    runtime.host().fail_rename_after(&dest, &backup, 0);
+    assert!(
+        run_reviewed_sys_file(&runtime, LifecycleOperation::Install)
+            .await
+            .is_err()
+    );
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.host().read(&dest).await.unwrap(), b"desired");
+    assert!(runtime.host().read(&backup).await.is_err());
+    assert!(
+        runtime
+            .inspect_sys_run_manifest()
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn staged_sys_backup_move_recovers_removal_and_relocation() {
+    for relocate in [false, true] {
+        let runtime = runtime(managed_file_snapshot("managed.txt"));
+        let dest = runtime.context().home_dir.join(".config/managed.txt");
+        let backup = crate::install::backup_path(&dest);
+        let rollback = crate::action::managed_file_rollback_path(&dest);
+        runtime.host().put_file(&dest, b"original".to_vec());
+        run_reviewed_sys_file(&runtime, LifecycleOperation::Install)
+            .await
+            .unwrap();
+        let receipt = runtime.inspect_sys_run_manifest().await.unwrap();
+        let runtime = CoreRuntime::new(
+            runtime.host().clone(),
+            runtime.context().clone(),
+            managed_file_snapshot("moved.txt"),
+        );
+        runtime.host().fail_rename_after(&backup, &dest, 0);
+        let operation = if relocate {
+            LifecycleOperation::Install
+        } else {
+            LifecycleOperation::Uninstall
+        };
+        assert!(run_reviewed_sys_file(&runtime, operation).await.is_err());
+        assert!(runtime.host().read(&dest).await.is_err());
+        assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"desired");
+        runtime
+            .host()
+            .put_file_with_mode(&backup, b"original".to_vec(), 0o100600);
+        assert!(
+            !runtime
+                .plan_sys_operation_recovery()
+                .await
+                .unwrap()
+                .is_ready()
+        );
+        runtime.host().put_file(&backup, b"original".to_vec());
+        recover_pending_sys_operation(&runtime).await;
+        assert_eq!(runtime.host().read(&dest).await.unwrap(), b"desired");
+        assert_eq!(runtime.host().read(&backup).await.unwrap(), b"original");
+        assert!(runtime.host().read(&rollback).await.is_err());
+        assert!(
+            runtime
+                .host()
+                .read(&dest.with_file_name("moved.txt"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            runtime.inspect_sys_run_manifest().await.unwrap().entries,
+            receipt.entries
+        );
+    }
+}
+
+#[tokio::test]
+async fn committed_sys_file_recovery_verifies_final_resource_after_cleanup() {
+    let runtime = runtime(managed_file_snapshot("managed.txt"));
+    let dest = runtime.context().home_dir.join(".config/managed.txt");
+    let backup = crate::install::backup_path(&dest);
+    let rollback = crate::action::managed_file_rollback_path(&dest);
+    runtime.host().put_file(&dest, b"original".to_vec());
+    run_reviewed_sys_file(&runtime, LifecycleOperation::Install)
+        .await
+        .unwrap();
+    let journal = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    runtime.host().fail_remove_after(&journal, 0);
+    assert!(
+        run_reviewed_sys_file(&runtime, LifecycleOperation::Uninstall)
+            .await
+            .is_err()
+    );
+    assert!(runtime.host().read(&rollback).await.is_err());
+    assert!(
+        runtime
+            .inspect_sys_run_manifest()
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(runtime.host().read(&dest).await.unwrap(), b"original");
+    // An exact pre-action file layout is also invalid beyond the commit marker.
+    runtime.host().put_file(&dest, b"desired".to_vec());
+    runtime.host().put_file(&backup, b"original".to_vec());
+    assert!(
+        !runtime
+            .plan_sys_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    runtime.host().remove_file(&backup).await.unwrap();
+    runtime.host().put_file(&dest, b"original".to_vec());
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.host().read(&dest).await.unwrap(), b"original");
+    assert!(runtime.host().read(&journal).await.is_err());
+    assert!(
+        runtime
+            .inspect_sys_run_manifest()
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn managed_file_roundtrip_uses_approved_production_lifecycle_and_receipt() {
+    for original in [None, Some(b"user-original".as_slice())] {
+        let runtime = runtime(managed_file_snapshot("managed.txt"));
         let destination = runtime.context().home_dir.join(".config/managed.txt");
         if let Some(bytes) = original {
             runtime.host().put_file(&destination, bytes.to_vec());

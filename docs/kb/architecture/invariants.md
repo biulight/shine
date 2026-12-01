@@ -190,7 +190,10 @@ bugs. Check this list before changing the modules named in each entry.
   installed receipt. Switching to copy lists the retired personal choices and whole-file uninstall effect;
   retiring saved choices requires human confirmation. A missing personal-only file stays absent until
   the reviewed strategy has keys to install, including after relocation. Moving only personal choices
-  updates the receipt without rewriting either path or requiring template inputs. A copy receipt with a backup must restore it before switching to JSON merge.
+  updates the receipt without rewriting either path or requiring template inputs. If the old
+  location also has managed keys, remove those keys and preserve its personal content. The new
+  location still needs no template inputs or file. A copy receipt with a backup must restore
+  it before switching to JSON merge.
   Expanding the managed set claims absent keys or keys explicitly adopted in the approved Plan.
   Record declined occupied keys in the same receipt, exclude them from subset hashes and removal,
   and retain their personal status even if their value changes or disappears. Key order has no ownership meaning,
@@ -940,10 +943,16 @@ bugs. Check this list before changing the modules named in each entry.
   same exact non-managed receipt: its positive journal commit marker, never receipt equality,
   decides rollback versus cleanup (ADR 0168). Committed profile cleanup permits missing rollback
   files but still verifies desired owned blocks and any remaining rollback material.
+  Managed-file recovery recognizes the complete path layout after each rename. An intact
+  pre-operation layout needs no file writes, even when original and desired bytes match.
+  After the commit marker the final destinations and persistent backup must match, whether
+  or not cleanup already removed the rollback file.
   File-backed DNS resources share the managed-file destination, backup and rollback ownership checks.
   An interrupted DNS move may leave both exact rules present. Restore the previous rule before removing the new one.
   Apply, removal and recovery check those claims. Bulk apply selects installed managed items for the current OS.
-  Removal uses the recorded resource and privilege even if its preset changes mode or loses inputs.
+  Apply preview and execution report malformed manifests. Removal uses the recorded resource
+  and privilege even if its preset changes mode or loses inputs. A bootstrap or profile selection
+  with the same OS and item ID requires the old managed installation to be uninstalled first.
   A change to the administrator requirement alone needs approval and updates only the receipt. A converged apply leaves it untouched.
   A conflicting receipt or changed resource blocks all recovery mutation. Core transaction entries acquire the privileged-operation lock exactly once;
   split-DNS host mutation primitives run beneath that boundary and must not reacquire it. Profile

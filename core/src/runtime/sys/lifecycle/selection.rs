@@ -31,7 +31,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             }
             return Ok(ManagedSysSelection::Removal(entries));
         }
-        let loaded = self.load_sys_preset(&request.os_id).await;
+        let loaded = self.load_optional_sys_preset(&request.os_id)?;
         let available = loaded
             .as_ref()
             .map(|loaded| loaded.manifest.items.as_slice())

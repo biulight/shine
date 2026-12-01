@@ -4680,16 +4680,59 @@ fn sys_uninstall_uses_recorded_file_after_required_inputs_or_mode_change() {
         for os in ["macos", "windows", "ubuntu"] {
             let meta = f.0.join("state/presets/sys").join(os).join("shine.toml");
             let data = if changed_mode {
-                "version=2\n[[items]]\nid='one'\nlabel='One'\npermissions={schema_version=1}\ndetect={kind='command',command='unused'}\ninstall={kind='package',provider='homebrew',package='unused'}\n".to_owned()
+                "version=2\n[[items]]\nid='one'\nlabel='One'\npermissions={schema_version=1}\ndetect={kind='path',path='~/shared'}\ninstall={kind='package',provider='homebrew',package='unused'}\n[[items.shell]]\nshells=['zsh','bash','powershell']\nphase='post'\npath='$HOME/bin'\n".to_owned()
             } else {
                 fs::read_to_string(&meta).unwrap().replacen("permissions={schema_version=1}","required_env=['MISSING_INPUT']\npermissions={schema_version=1,environment=[{name='MISSING_INPUT',sensitivity='plain'}]}",1)
             };
             fs::write(meta, data).unwrap();
         }
+        if changed_mode {
+            let path = f.0.join("state/sys-manifest.toml");
+            let receipt = fs::read(&path).unwrap();
+            for args in [
+                vec!["sys", "bootstrap", "one", "--dry-run"],
+                vec!["sys", "bootstrap", "one", "--yes"],
+                vec!["sys", "profile", "enable", "one", "--dry-run"],
+                vec!["sys", "profile", "enable", "one", "--yes"],
+            ] {
+                let out = f.run_no_color(&args);
+                assert!(!out.status.success());
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("shine sys uninstall"),
+                    "{args:?}: {out:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), receipt);
+            }
+        }
         f.run_expect_code(&["sys", "uninstall", "one", "--dry-run"], 0);
         assert_eq!(fs::read(&dest).unwrap(), b"same bytes");
         f.run_expect_code(&["sys", "uninstall", "one", "--yes"], 0);
         assert_eq!(fs::read(dest).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn sys_bulk_apply_reports_invalid_preset_in_preview_and_execution() {
+    let f = sys_managed_fixture("~/second", "");
+    f.run_expect_code(&["sys", "apply", "one", "--yes"], 0);
+    let receipt_path = f.0.join("state/sys-manifest.toml");
+    let receipt = fs::read(&receipt_path).unwrap();
+    for os in ["macos", "windows", "ubuntu"] {
+        fs::write(
+            f.0.join("state/presets/sys").join(os).join("shine.toml"),
+            b"version = [",
+        )
+        .unwrap();
+    }
+    for flag in ["--dry-run", "--yes"] {
+        let out = f.run_no_color(&["sys", "apply", flag]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("shine.toml"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
+        assert_eq!(fs::read(f.0.join("home/shared")).unwrap(), b"same bytes");
     }
 }
 
@@ -6604,9 +6647,17 @@ fn app_json_relocation_only_writes_the_side_with_owned_keys() {
         &meta,
         fs::read_to_string(&meta)
             .unwrap()
-            .replace("~/demo", "~/second"),
+            .replace("~/demo", "~/second")
+            + "transforms=['template']\n",
     )
     .unwrap();
+    fs::write(
+        meta.with_file_name("data"),
+        br#"{"b":"@@UNCONFIGURED_SETTING@@"}"#,
+    )
+    .unwrap();
+    f.run_expect_code(&["app", "info", "demo"], 0);
+    f.run_expect_code(&["update", "app/demo"], 0);
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(&old).unwrap()).unwrap(),

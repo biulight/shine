@@ -5,82 +5,62 @@ pub(super) fn mode_matches(observed: Option<u32>, expected: Option<u32>) -> bool
     expected.is_none() || observed == expected
 }
 
-pub(super) async fn assess_created_file(
-    host: &impl FileSystemObservationHost,
-    destination: &Path,
-    desired_hash: u64,
-) -> Result<SysRecoveryAssessment> {
-    Ok(match observe_file(host, destination).await? {
-        ObservedFile::Missing => SysRecoveryAssessment::Unchanged,
-        ObservedFile::Regular(bytes, _) if hash_content(&bytes) == desired_hash => {
-            SysRecoveryAssessment::Rollback
-        }
-        _ => SysRecoveryAssessment::Blocked,
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileState {
+    Missing,
+    Regular(u64, Option<u32>),
 }
 
-pub(super) async fn assess_staged_file(
+/// Each row describes all paths after an atomic step. Rollback traverses the same rows
+/// in reverse. After the durable commit marker only the last row and its cleanup are valid.
+pub(super) async fn assess_file_steps<const N: usize>(
     host: &impl FileSystemObservationHost,
-    destination: &Path,
-    rollback: &Path,
-    previous_hash: u64,
-    desired_hash: u64,
+    paths: [Option<&Path>; N],
+    steps: &[[FileState; N]],
+    rollback_slot: Option<usize>,
+    committed: bool,
 ) -> Result<SysRecoveryAssessment> {
-    let destination = observe_file(host, destination).await?;
-    let rollback = observe_file(host, rollback).await?;
-    Ok(match (destination, rollback) {
-        (ObservedFile::Regular(bytes, _), ObservedFile::Missing)
-            if hash_content(&bytes) == previous_hash =>
-        {
-            SysRecoveryAssessment::Unchanged
+    let mut actual = [FileState::Missing; N];
+    for (slot, path) in actual.iter_mut().zip(paths) {
+        if let Some(path) = path {
+            *slot = match observe_file(host, path).await? {
+                ObservedFile::Missing => FileState::Missing,
+                ObservedFile::Regular(bytes, mode) => {
+                    FileState::Regular(hash_content(&bytes), mode)
+                }
+                ObservedFile::Other => return Ok(SysRecoveryAssessment::Blocked),
+            };
         }
-        (ObservedFile::Missing, ObservedFile::Regular(bytes, _))
-            if hash_content(&bytes) == previous_hash =>
-        {
-            SysRecoveryAssessment::Rollback
-        }
-        (ObservedFile::Regular(current, _), ObservedFile::Regular(previous, _))
-            if hash_content(&current) == desired_hash
-                && hash_content(&previous) == previous_hash =>
-        {
-            SysRecoveryAssessment::Rollback
-        }
-        _ => SysRecoveryAssessment::Blocked,
-    })
-}
-
-pub(super) async fn assess_removed_file(
-    host: &impl FileSystemObservationHost,
-    destination_path: &Path,
-    rollback_path: &Path,
-    managed_hash: u64,
-    backup: Option<(&PathBuf, u64)>,
-) -> Result<SysRecoveryAssessment> {
-    let destination = observe_file(host, destination_path).await?;
-    let rollback = observe_file(host, rollback_path).await?;
-    let backup_state = match backup {
-        Some((path, _)) => Some(observe_file(host, path).await?),
-        None => None,
-    };
-    let pristine = matches!(&destination, ObservedFile::Regular(bytes, _) if hash_content(bytes) == managed_hash)
-        && matches!(rollback, ObservedFile::Missing)
-        && backup.is_none_or(|(_, hash)| matches!(&backup_state, Some(ObservedFile::Regular(bytes, _)) if hash_content(bytes) == hash));
-    if pristine {
-        return Ok(SysRecoveryAssessment::Unchanged);
     }
-    let applied = matches!(&rollback, ObservedFile::Regular(bytes, _) if hash_content(bytes) == managed_hash)
-        && match backup {
-            None => matches!(destination, ObservedFile::Missing),
-            Some((_, hash)) => {
-                matches!(&destination, ObservedFile::Regular(bytes, _) if hash_content(bytes) == hash)
-                    && matches!(backup_state, Some(ObservedFile::Missing))
+    let matches = |expected: &[FileState; N]| {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(observed, expected)| match (observed, expected) {
+                (
+                    FileState::Regular(hash, mode),
+                    FileState::Regular(expected_hash, expected_mode),
+                ) => hash == expected_hash && mode_matches(*mode, *expected_mode),
+                _ => observed == expected,
+            })
+    };
+    if committed {
+        let mut final_state = *steps.last().expect("file action has a final state");
+        if matches(&final_state) {
+            return Ok(SysRecoveryAssessment::Unchanged);
+        }
+        if let Some(index) = rollback_slot {
+            final_state[index] = FileState::Missing;
+            if matches(&final_state) {
+                return Ok(SysRecoveryAssessment::Unchanged);
             }
-        };
-    Ok(if applied {
-        SysRecoveryAssessment::Rollback
-    } else {
-        SysRecoveryAssessment::Blocked
-    })
+        }
+    } else if matches(&steps[0]) {
+        return Ok(SysRecoveryAssessment::Unchanged);
+    } else if steps[1..].iter().any(matches) {
+        return Ok(SysRecoveryAssessment::Rollback);
+    }
+    Ok(SysRecoveryAssessment::Blocked)
 }
 
 #[derive(Debug)]

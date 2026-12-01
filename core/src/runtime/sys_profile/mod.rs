@@ -234,6 +234,9 @@ where
                 request.item_id
             );
         }
+        let mut manifest =
+            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         if !self.sys_capability_trusted(&request.os_id, item, TrustCapabilityV1::SysProfileCode)? {
             bail!(
                 "sys item `{}` profile code requires scoped external-code trust; run `shine trust grant sys/{}` after review",
@@ -248,8 +251,6 @@ where
                 request.item_id
             );
         }
-        let mut manifest =
-            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let previous_manifest = manifest.clone();
         let existing = manifest.entries.iter_mut().find(|entry| {
             entry.os_id == request.os_id && entry.item_id == request.item_id && !entry.managed

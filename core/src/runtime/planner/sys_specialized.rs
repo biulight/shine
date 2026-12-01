@@ -58,6 +58,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         state.public("enabled", request.enabled.to_string())?;
         let (manifest, manifest_bytes) =
             load_sys_manifest(self.host(), &self.context().shine_dir).await?;
+        manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         let existing = manifest.entries.iter().find(|entry| {
             entry.os_id == request.os_id && entry.item_id == request.item_id && !entry.managed
         });
@@ -299,6 +300,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let (run_manifest, manifest_bytes) =
             load_sys_manifest(self.host(), &self.context().shine_dir).await?;
+        for item in &selected {
+            run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &item.id)?;
+        }
         capture_manifest_selection(
             &mut state,
             "manifest:sys-bootstrap",

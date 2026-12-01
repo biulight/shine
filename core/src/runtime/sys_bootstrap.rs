@@ -72,6 +72,11 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             interaction,
             observer,
         )?;
+        let mut run_manifest =
+            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        for id in &selection.item_ids {
+            run_manifest.ensure_bootstrap_item_unowned(&request.os_id, id)?;
+        }
         let previews = selection
             .item_ids
             .iter()
@@ -94,10 +99,8 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             });
         }
 
-        // Load and version-gate persistent state, and compose every selected profile input,
+        // Preflight every selected installer and profile input
         // before the first installer or administrator prompt.
-        let mut run_manifest =
-            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for item_id in &selection.item_ids {
             let item = loaded
                 .manifest
@@ -247,11 +250,11 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapReport> {
-        // Keep this public single-item entry point independently safe even
-        // when a frontend does not call the batch coordinator first.
-        let _run_manifest =
+        // Recheck persistent state before each installer in the selected batch.
+        let run_manifest =
             super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let loaded = self.load_sys_preset(&request.os_id).await?;
+        run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         let item = loaded
             .manifest
             .items
