@@ -25,6 +25,16 @@ pub(in crate::runtime) struct SysFileClaims {
     conflicts: BTreeSet<(String, String)>,
 }
 
+impl SystemReceipt {
+    pub(in crate::runtime) fn claims_files(&self) -> bool {
+        match self {
+            Self::ManagedFile(_) => true,
+            Self::SplitDns(dns) => matches!(dns.os_id.as_str(), "macos" | "ubuntu"),
+            Self::Script { .. } => false,
+        }
+    }
+}
+
 impl SysFileClaims {
     pub(in crate::runtime) async fn recorded(
         host: &impl FileSystemObservationHost,
@@ -51,6 +61,11 @@ impl SysFileClaims {
                 file.backup.as_deref(),
             )
             .await?;
+        } else if let Some(receipt @ SystemReceipt::SplitDns(dns)) = &entry.receipt
+            && receipt.claims_files()
+        {
+            self.add_path(host, &entry.os_id, &entry.item_id, Path::new(&dns.resource))
+                .await?;
         }
         Ok(())
     }
@@ -63,18 +78,29 @@ impl SysFileClaims {
         dest: &Path,
         backup: Option<&Path>,
     ) -> Result<()> {
-        let owner = (os_id.to_owned(), item_id.to_owned());
         let rollback = crate::action::managed_file_rollback_path(dest);
         for path in [Some(dest), Some(rollback.as_path()), backup]
             .into_iter()
             .flatten()
         {
-            let key = claim_key(host, path).await?;
-            let other = self.owners.entry(key).or_insert_with(|| owner.clone());
-            if other != &owner {
-                self.conflicts.insert(other.clone());
-                self.conflicts.insert(owner.clone());
-            }
+            self.add_path(host, os_id, item_id, path).await?;
+        }
+        Ok(())
+    }
+
+    async fn add_path(
+        &mut self,
+        host: &impl FileSystemObservationHost,
+        os_id: &str,
+        item_id: &str,
+        path: &Path,
+    ) -> Result<()> {
+        let owner = (os_id.to_owned(), item_id.to_owned());
+        let key = claim_key(host, path).await?;
+        let other = self.owners.entry(key).or_insert_with(|| owner.clone());
+        if other != &owner {
+            self.conflicts.insert(other.clone());
+            self.conflicts.insert(owner);
         }
         Ok(())
     }
@@ -93,7 +119,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         proposed: impl Iterator<Item = &'a SysItem>,
     ) -> Result<SysFileClaims> {
         let mut claims = SysFileClaims::recorded(self.host(), manifest).await?;
-        for item in proposed.filter(|item| item.driver == SysDriverKind::ManagedFile) {
+        for item in proposed {
+            if item.driver == SysDriverKind::SplitDns
+                && matches!(os_id, "macos" | "ubuntu")
+                && !item.required_env.iter().any(|key| {
+                    self.context()
+                        .env
+                        .get(key)
+                        .is_none_or(|v| v.trim().is_empty())
+                })
+            {
+                let dns = split_dns_receipt(&self.split_dns_item_request(os_id, item, true)?)?;
+                claims
+                    .add_path(self.host(), os_id, &item.id, Path::new(&dns.resource))
+                    .await?;
+            }
+            if item.driver != SysDriverKind::ManagedFile {
+                continue;
+            }
             let destination = captured_sys_path(
                 &sys_config_string(&item.config, "target")?,
                 &self.context().home_dir,

@@ -102,9 +102,20 @@ impl AppFile {
         entry: &AppEntry,
         destination: &Path,
     ) -> bool {
+        entry.destination == destination && self.has_unchanged_personal_ownership(entry)
+    }
+
+    /// Read-only assessment sees declared keys before the receipt's exceptions are applied.
+    pub(in crate::runtime) fn declares_only_saved_personal_keys(&self, entry: &AppEntry) -> bool {
+        matches!((&entry.install_strategy, &self.install_strategy),
+            (AppInstallStrategy::JsonMerge { managed_keys: owned, personal_keys: saved },
+             AppInstallStrategy::JsonMerge { managed_keys: declared, .. })
+             if owned.is_empty() && !saved.is_empty() && declared.iter().all(|key| saved.contains(key)))
+    }
+
+    pub(in crate::runtime) fn has_unchanged_personal_ownership(&self, entry: &AppEntry) -> bool {
         self.install_strategy.has_only_personal_keys()
             && self.install_strategy == entry.install_strategy
-            && entry.destination == destination
     }
 
     pub(super) fn apply_json_review(&mut self, review: &AppJsonKeysV1) {

@@ -11,13 +11,19 @@ impl<H> CoreRuntime<H> {
     pub(super) fn assess_app_files_static(
         &self,
         categories: &[AppCategory],
+        manifest: &AppManifest,
         mode: StaticAssessmentMode,
     ) -> Result<Vec<AssessedAppFile>> {
         let mut assessed = Vec::new();
         for category in categories {
             for file in &category.files {
                 let destination = self.app_destination(category, file)?;
-                let content = if mode == StaticAssessmentMode::Inspect && file.generator.is_some() {
+                let personal_only = manifest
+                    .find_by_source(&file.logical_source(&category.name))
+                    .is_some_and(|entry| file.declares_only_saved_personal_keys(entry));
+                let content = if personal_only
+                    || (mode == StaticAssessmentMode::Inspect && file.generator.is_some())
+                {
                     AppContentAssessment::NotEvaluated
                 } else {
                     let raw = self.app_source_bytes(&category.name, file)?;
@@ -49,7 +55,11 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         observer: &mut impl RuntimeObserver,
     ) -> Result<Vec<AssessedAppFile>> {
         if policy == AppAssessmentPolicy::InstallPreview {
-            return self.assess_app_files_static(categories, StaticAssessmentMode::InstallPreview);
+            return self.assess_app_files_static(
+                categories,
+                manifest,
+                StaticAssessmentMode::InstallPreview,
+            );
         }
         let preserve_errors = policy == AppAssessmentPolicy::InspectEvaluated;
         let mut assessed = Vec::new();
@@ -57,10 +67,16 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             for file in &category.files {
                 self.check_analysis_command()?;
                 let destination = self.app_destination(category, file)?;
-                if !preserve_errors
-                    && manifest
-                        .find_by_source(&file.logical_source(&category.name))
-                        .is_some_and(|entry| file.keeps_personal_file(entry, &destination))
+                if manifest
+                    .find_by_source(&file.logical_source(&category.name))
+                    .is_some_and(|entry| {
+                        if preserve_errors {
+                            file.generator.is_none()
+                                && file.declares_only_saved_personal_keys(entry)
+                        } else {
+                            file.has_unchanged_personal_ownership(entry)
+                        }
+                    })
                 {
                     assessed.push(AssessedAppFile {
                         category: category.clone(),

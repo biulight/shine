@@ -129,6 +129,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 if let crate::install::AppInstallStrategy::JsonMerge { managed_keys, .. } =
                     &entry.install_strategy
+                    && !managed_keys.is_empty()
                 {
                     let current = current
                         .as_deref()

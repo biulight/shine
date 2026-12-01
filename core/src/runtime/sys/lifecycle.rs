@@ -39,25 +39,20 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         let selected = self.select_managed_sys(&request, &manifest).await?;
         let items = match &selected {
             ManagedSysSelection::Current(items) => items.as_slice(),
-            ManagedSysSelection::ReceiptOnly(_) => &[],
+            ManagedSysSelection::Removal(_) => &[],
         };
         let claims = self
-            .sys_file_claims(
-                &request.os_id,
-                &manifest,
-                items
-                    .iter()
-                    .filter(|_| request.action == SysManagedAction::Apply),
-            )
+            .sys_file_claims(&request.os_id, &manifest, items.iter())
             .await?;
-        if items
-            .iter()
-            .any(|item| claims.conflicts(&request.os_id, &item.id))
-            || request
-                .target
-                .as_ref()
-                .is_some_and(|id| claims.conflicts(&request.os_id, id))
-        {
+        let conflict = match &selected {
+            ManagedSysSelection::Current(items) => items
+                .iter()
+                .any(|item| claims.conflicts(&request.os_id, &item.id)),
+            ManagedSysSelection::Removal(entries) => entries
+                .iter()
+                .any(|entry| claims.conflicts(&request.os_id, &entry.item_id)),
+        };
+        if conflict {
             bail!("Managed Sys items claim overlapping file or transaction paths");
         }
         let mut state = ManagedSysState {
@@ -74,9 +69,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             approval,
         };
         match selected {
-            ManagedSysSelection::ReceiptOnly(record) => {
-                let selection::ReceiptOnlySelection { entry, receipt } = *record;
-                self.remove_receipt_only_sys(&request, entry, receipt, &mut state, ports)
+            ManagedSysSelection::Removal(entries) => {
+                self.remove_recorded_sys(&request, &entries, &mut state, ports)
                     .await?
             }
             ManagedSysSelection::Current(items) if !items.is_empty() => {

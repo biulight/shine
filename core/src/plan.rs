@@ -244,6 +244,7 @@ pub struct CodeBoundaryV2 {
 pub enum PlanStepKindV1 {
     AppFileRelocation,
     AppJsonRelocation,
+    AppPersonalReceiptRelocation,
     AppGeneratedRelocationSourceRemoval,
     AppStalePrune,
     AppForcedRemoval,

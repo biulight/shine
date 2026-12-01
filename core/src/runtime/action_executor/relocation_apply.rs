@@ -304,7 +304,8 @@ where
         } else {
             if previous_original_hash.is_some()
                 || previous_mode.is_some()
-                || path_exists(self.host(), &previous_destination).await?
+                || (!previous_managed_keys.is_empty()
+                    && path_exists(self.host(), &previous_destination).await?)
             {
                 bail!("managed JSON relocation source appeared after Plan approval");
             }
@@ -314,7 +315,9 @@ where
             .as_deref()
             .map(|bytes| remove_managed_json_bytes(bytes, &previous_managed_keys))
             .transpose()?;
-        let desired = merge_managed_json_bytes(None, source, &desired_managed_keys)?;
+        let desired = (!desired_managed_keys.is_empty())
+            .then(|| merge_managed_json_bytes(None, source, &desired_managed_keys))
+            .transpose()?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
         if previous.is_some() {
@@ -347,14 +350,16 @@ where
                 .await?;
             }
         }
-        write_app_managed_path(
-            self.host(),
-            &desired_destination,
-            &desired,
-            false,
-            "failed to create the relocated managed JSON destination",
-        )
-        .await?;
+        if let Some(bytes) = desired {
+            write_app_managed_path(
+                self.host(),
+                &desired_destination,
+                &bytes,
+                false,
+                "failed to create the relocated managed JSON destination",
+            )
+            .await?;
+        }
         journal.mark_applied(&action_id)?;
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);

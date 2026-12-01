@@ -89,17 +89,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if let Some(review) = &review {
             file.apply_json_review(review);
         }
-        if observed
-            .entry
-            .is_some_and(|entry| file.keeps_personal_file(entry, &destination))
+        if let Some(entry) = observed.entry
+            && file.has_unchanged_personal_ownership(entry)
         {
-            steps.push(PlanStepV1::new(
-                target,
-                Some(resource.clone()),
-                PlanActionV1::None,
-            ));
-            attach_ownership_review(steps, target, &resource, review, None);
-            return Ok(false);
+            let relocating = entry.destination != destination;
+            let mut step = PlanStepV1::new(target, Some(resource.clone()), PlanActionV1::None);
+            if relocating {
+                step.action = PlanActionV1::Update;
+                step = step.with_kind(PlanStepKindV1::AppPersonalReceiptRelocation);
+            }
+            step.json_keys = review.map(Box::new);
+            steps.push(step);
+            return Ok(relocating);
         }
         if let Some(diagnostic) = inputs
             .manifest
@@ -342,6 +343,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             LifecycleOperation::Update | LifecycleOperation::Upgrade
         ) && !request.adopt_json_keys.iter().any(|(target, resource, _)| {
             target == &format!("app/{}", category.name) && Path::new(resource) == file.source_rel
+        }) && !entry.is_some_and(|entry| {
+            entry.destination != destination && file.declares_only_saved_personal_keys(entry)
         }) && file
             .generator
             .as_ref()

@@ -2,11 +2,7 @@
 use super::*;
 pub(super) enum ManagedSysSelection {
     Current(Vec<SysItem>),
-    ReceiptOnly(Box<ReceiptOnlySelection>),
-}
-pub(super) struct ReceiptOnlySelection {
-    pub entry: SysRunEntry,
-    pub receipt: SystemReceipt,
+    Removal(Vec<SysRunEntry>),
 }
 impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H> {
     pub(super) async fn select_managed_sys(
@@ -14,6 +10,27 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         request: &SysManagedRequest,
         manifest: &SysRunManifest,
     ) -> Result<ManagedSysSelection> {
+        if request.action == SysManagedAction::Remove {
+            let entries: Vec<_> = manifest
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.managed
+                        && entry.os_id == request.os_id
+                        && request
+                            .target
+                            .as_ref()
+                            .is_none_or(|id| *id == entry.item_id)
+                })
+                .cloned()
+                .collect();
+            if let Some(target) = &request.target
+                && entries.is_empty()
+            {
+                bail!("unknown or unrecorded managed sys item `{target}`");
+            }
+            return Ok(ManagedSysSelection::Removal(entries));
+        }
         let loaded = self.load_sys_preset(&request.os_id).await;
         let available = loaded
             .as_ref()
@@ -30,20 +47,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 .any(|item| item.id == *target && item.mode != SysItemMode::Managed)
         {
             bail!("sys item `{target}` is not managed and cannot be reapplied");
-        }
-        if selected.is_empty()
-            && request.action == SysManagedAction::Remove
-            && let Some(target) = &request.target
-            && let Some(entry) = manifest
-                .entries
-                .iter()
-                .find(|entry| entry.os_id == request.os_id && entry.item_id == *target)
-                .cloned()
-            && let Some(receipt) = entry.receipt.clone()
-        {
-            return Ok(ManagedSysSelection::ReceiptOnly(Box::new(
-                ReceiptOnlySelection { entry, receipt },
-            )));
         }
         if let Some(target) = &request.target
             && selected.is_empty()

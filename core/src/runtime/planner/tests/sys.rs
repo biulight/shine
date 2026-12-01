@@ -821,6 +821,129 @@ async fn split_dns_manifest_failure_removes_created_resource_on_explicit_recover
 }
 
 #[tokio::test]
+async fn file_backed_dns_and_managed_file_cannot_claim_each_others_paths() {
+    for os in ["macos", "ubuntu"] {
+        let resource = if os == "macos" {
+            "/etc/resolver/corp.test"
+        } else {
+            "/etc/systemd/resolved.conf.d/shine-split-dns-split-dns.conf"
+        };
+        for (first, second) in [("file", "split-dns"), ("split-dns", "file")] {
+            let base = split_dns_runtime(os);
+            let meta = format!("sys/{os}/shine.toml");
+            let mut data = base.presets().get(&meta).unwrap().to_vec();
+            data.extend_from_slice(
+                format!(
+                    r#"
+[[items]]
+id = 'file'
+label = 'File'
+mode = 'managed'
+driver = 'managed-file'
+permissions = {{ schema_version = 1 }}
+[items.config]
+source = 'data'
+target = '{resource}'
+"#
+                )
+                .as_bytes(),
+            );
+            let runtime = CoreRuntime::new(
+                base.host().clone(),
+                base.context().clone(),
+                PresetSnapshot::builder(PresetSourceKind::Embedded)
+                    .file(meta, data)
+                    .file(format!("sys/{os}/data"), b"user file".to_vec())
+                    .build(),
+            );
+            let install = |id| managed_request(LifecycleOperation::Install, os, Some(id));
+            let plan = runtime.plan_managed_sys(install(first)).await.unwrap();
+            runtime
+                .run_managed_sys_approved(
+                    install(first),
+                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                    &mut Interaction,
+                    &mut crate::runtime::NullObserver,
+                )
+                .await
+                .unwrap();
+            let conflict = runtime.plan_managed_sys(install(second)).await.unwrap();
+            assert_plan_diagnostic(&conflict, "sys_file_ownership_conflict");
+            assert!(!conflict.is_ready());
+        }
+    }
+
+    let (runtime, resource) = interrupted_split_dns_install().await;
+    let (_, _, mut foreign) = installed_managed_file_without_preset();
+    let Some(SystemReceipt::ManagedFile(file)) = &mut foreign.receipt else {
+        unreachable!()
+    };
+    file.backup = Some(resource.clone());
+    let mut receipts = runtime.inspect_sys_run_manifest().await.unwrap();
+    receipts.upsert(foreign);
+    receipts
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let recovery = runtime.plan_sys_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&recovery, "sys_recovery_receipt_conflict");
+    assert!(!recovery.is_ready());
+    assert!(runtime.host().read(&resource).await.is_ok());
+}
+
+#[tokio::test]
+async fn interrupted_dns_move_recovers_when_both_exact_resolvers_are_present() {
+    let mut runtime = split_dns_runtime("macos");
+    let req = managed_request(LifecycleOperation::Install, "macos", Some("split-dns"));
+    let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
+    runtime
+        .run_managed_sys_approved(
+            req.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+        .unwrap();
+    let previous = runtime.inspect_sys_run_manifest().await.unwrap();
+    let old = Path::new("/etc/resolver/corp.test");
+    let new = Path::new("/etc/resolver/next.test");
+    let old_bytes = runtime.host().read(old).await.unwrap();
+    runtime
+        .context_mut_for_test()
+        .env
+        .insert("PRIVATE_DNS_DOMAIN".into(), "next.test".into());
+    let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, req, &plan).await;
+    let new_bytes = runtime.host().read(new).await.unwrap();
+    runtime.host().put_file(old, old_bytes.clone());
+    for path in [old, new] {
+        runtime
+            .host()
+            .put_file(path, b"changed after interruption".to_vec());
+        assert!(
+            !runtime
+                .plan_sys_operation_recovery()
+                .await
+                .unwrap()
+                .is_ready()
+        );
+        runtime.host().put_file(
+            path,
+            if path == old {
+                old_bytes.clone()
+            } else {
+                new_bytes.clone()
+            },
+        );
+    }
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.host().read(old).await.unwrap(), old_bytes);
+    assert!(runtime.host().read(new).await.is_err());
+    assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), previous);
+}
+
+#[tokio::test]
 async fn split_dns_recovery_checks_resource_bytes_for_unrecognized_os() {
     let (runtime, resource) = interrupted_split_dns_install().await;
     // Model an admitted journal, not a newly supported installation platform.
@@ -1490,6 +1613,26 @@ target = '~/.config/managed.txt'
                 .await
                 .unwrap()
                 .is_converged_upgrade()
+        );
+        let request = managed_request(LifecycleOperation::Install, "test", Some("managed"));
+        let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+        let since = runtime.host().operations().len();
+        runtime
+            .run_managed_sys_approved(
+                request,
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &mut NoAdminInteraction,
+                &mut observer,
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
         );
         assert!(
             runtime

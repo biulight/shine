@@ -19,6 +19,21 @@ independently of package installation. Where provided, `split-dns` is a managed 
 applied with `shine sys apply split-dns`. [Sys initialization](../decisions/0172-independent-sys-init.md) ·
 [Split DNS prerequisites](../../manual/built-in-presets/split-dns.md)
 
+### Pending native Windows NRPT checks (2026-12-01)
+
+Two findings from source review await a Windows restart and native verification. Use an isolated
+test rule and capture its namespace, servers, item marker and Shine receipt before each check.
+
+- **P1 — query failure during uninstall.** A failed PowerShell query currently projects an empty
+  NRPT result. Verify that a query failure is distinguishable from a successful empty result.
+  The fix must report the error and preserve both the installed rule and its receipt.
+- **P2 — domain change for an installed item.** Inspection finds rules by item marker while the
+  relocation check tests existence by namespace. Change the domain on a disposable installed item.
+  The fix must update the intended rule, preserve unrelated rules, publish the new receipt and
+  converge on the next apply. Verify that uninstall removes only the updated rule.
+
+Remove this pending section once both fixes have native regression evidence.
+
 ## Other platform boundaries
 
 | Area | What to check |

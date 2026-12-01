@@ -99,7 +99,12 @@ where
         let admin_count = assessments
             .values()
             .filter(|assessment| {
-                assessment.file.requires_admin && !assessment.keeps_personal_file(&manifest)
+                assessment.file.requires_admin
+                    && !manifest
+                        .find_by_source(&assessment.file.logical_source(&assessment.category.name))
+                        .is_some_and(|entry| {
+                            assessment.file.has_unchanged_personal_ownership(entry)
+                        })
             })
             .count()
             + additional_admin_count
@@ -289,6 +294,43 @@ where
                 .prune_stale_app_file(entry, request, state, interaction)
                 .await;
         };
+        if entry.destination != assessment.destination
+            && assessment.file.has_unchanged_personal_ownership(&entry)
+        {
+            let resource = assessment.file.source_rel.display().to_string();
+            let target = format!("app/{category_name}");
+            let approved_move = approved.plan.steps.iter().any(|step| {
+                step.target == target
+                    && step.resource.as_deref() == Some(resource.as_str())
+                    && step.kind == Some(crate::plan::PlanStepKindV1::AppPersonalReceiptRelocation)
+            });
+            if approved_move {
+                match self.host.metadata(&assessment.destination).await {
+                    Err(error)
+                        if error.is_not_found()
+                            && !manifest.claims_path(&assessment.destination) => {}
+                    Err(error) if !error.is_not_found() => {
+                        return Err(
+                            error.into_anyhow("checking personal JSON relocation destination")
+                        );
+                    }
+                    _ => bail!("personal JSON relocation destination is occupied"),
+                }
+                manifest.upsert(app_entry(&assessment, entry.content_hash, None));
+                changed.insert(category_name.to_owned());
+                report.lifecycle.push(LifecycleOutcomeV1::new(
+                    target,
+                    Some(resource),
+                    LifecycleStatus::Changed,
+                    [LifecycleEffect::ReceiptWritten],
+                ));
+                report.files.push(app_upgrade_file_report(
+                    &assessment,
+                    AppFileOutcome::Installed,
+                ));
+                return Ok(());
+            }
+        }
         if assessment
             .file
             .keeps_personal_file(&entry, &assessment.destination)
@@ -388,7 +430,11 @@ where
             );
             return Ok(());
         }
-        let current_hash = self.installed_app_hash(&entry).await?;
+        let current_hash = if relocated && entry.install_strategy.has_only_personal_keys() {
+            None
+        } else {
+            self.installed_app_hash(&entry).await?
+        };
         if current_hash.is_some_and(|hash| hash != entry.content_hash) {
             record_modified(report);
             return Ok(());

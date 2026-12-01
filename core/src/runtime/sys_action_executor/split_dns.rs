@@ -6,39 +6,43 @@ pub(super) async fn assess_split_dns(
     previous: Option<&SysSplitDnsStateV1>,
     desired: Option<&SysSplitDnsStateV1>,
 ) -> Result<SysRecoveryAssessment> {
-    let previous_current = match previous {
-        Some(state) => split_dns_matches(host, state).await?,
-        None => false,
+    previous.or(desired).context("split DNS transition state")?;
+    let previous_state = match previous {
+        Some(state) => observe_dns_match(host, state).await?,
+        None => None,
     };
-    let desired_current = match desired {
-        Some(state) => split_dns_matches(host, state).await?,
-        None => false,
+    let desired_state = match desired {
+        Some(state) => observe_dns_match(host, state).await?,
+        None => None,
     };
-    let resources_differ = previous.zip(desired).is_some_and(|(previous, desired)| {
-        previous.resource != desired.resource || previous.os_id != desired.os_id
-    });
-    if resources_differ {
-        let previous_exists = split_dns_exists(host, previous.expect("zipped above")).await?;
-        let desired_exists = split_dns_exists(host, desired.expect("zipped above")).await?;
-        return Ok(if previous_current && !desired_exists {
-            SysRecoveryAssessment::Unchanged
-        } else if !previous_exists && desired_current {
-            SysRecoveryAssessment::Rollback
-        } else {
-            SysRecoveryAssessment::Blocked
+    if let (Some(old), Some(new)) = (previous, desired)
+        && (old.resource != new.resource || old.os_id != new.os_id)
+    {
+        return Ok(match (previous_state, desired_state) {
+            (Some(true), None) => SysRecoveryAssessment::Unchanged,
+            (None, Some(true)) => SysRecoveryAssessment::Rollback,
+            (Some(true), Some(true)) if file_dns_move(old, new) => {
+                SysRecoveryAssessment::BothDnsFilesPresent
+            }
+            _ => SysRecoveryAssessment::Blocked,
         });
     }
-    let state = previous.or(desired).context("split DNS transition state")?;
-    let exists = split_dns_exists(host, state).await?;
-    Ok(if previous.is_some() && previous_current {
+    let exists = previous_state.is_some() || desired_state.is_some();
+    Ok(if previous_state == Some(true) {
         SysRecoveryAssessment::Unchanged
-    } else if (desired.is_none() && !exists) || (desired.is_some() && desired_current) {
+    } else if (desired.is_none() && !exists) || desired_state == Some(true) {
         SysRecoveryAssessment::Rollback
     } else if previous.is_none() && !exists {
         SysRecoveryAssessment::Unchanged
     } else {
         SysRecoveryAssessment::Blocked
     })
+}
+
+fn file_dns_move(old: &SysSplitDnsStateV1, new: &SysSplitDnsStateV1) -> bool {
+    old.os_id == new.os_id
+        && matches!(old.os_id.as_str(), "macos" | "ubuntu")
+        && old.resource != new.resource
 }
 
 pub(super) async fn apply_split_dns_transition(
@@ -64,8 +68,22 @@ pub(super) async fn recover_split_dns_transition(
     previous: Option<&SysSplitDnsStateV1>,
     desired: Option<&SysSplitDnsStateV1>,
 ) -> Result<()> {
+    if let (Some(old), Some(new)) = (previous, desired)
+        && file_dns_move(old, new)
+    {
+        // Restore the old rule first so an interruption leaves at least one exact rule.
+        match assess_split_dns(host, previous, desired).await? {
+            SysRecoveryAssessment::Unchanged => return Ok(()),
+            SysRecoveryAssessment::Rollback => {
+                host.apply_split_dns(&split_dns_request(old)).await?
+            }
+            SysRecoveryAssessment::BothDnsFilesPresent => {}
+            SysRecoveryAssessment::Blocked => bail!("split DNS files changed during recovery"),
+        }
+        return host.remove_split_dns(&split_dns_request(new)).await;
+    }
     if let Some(desired) = desired
-        && split_dns_matches(host, desired).await?
+        && observe_dns_match(host, desired).await? == Some(true)
         && previous.is_none_or(|previous| {
             previous.resource != desired.resource || previous.os_id != desired.os_id
         })
@@ -116,23 +134,14 @@ pub(super) fn split_dns_request(state: &SysSplitDnsStateV1) -> SplitDnsRequest {
     }
 }
 
-pub(super) async fn split_dns_matches(
+// None means absent. A present resource must match both the recorded hash and expected bytes.
+async fn observe_dns_match(
     host: &impl SplitDnsObservationHost,
     state: &SysSplitDnsStateV1,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let request = split_dns_request(state);
     let current = host.inspect_split_dns(&request).await?;
-    Ok(current.exists
-        && hash_content(&current.content) == state.content_hash
-        && current.content == request.content)
-}
-
-pub(super) async fn split_dns_exists(
-    host: &impl SplitDnsObservationHost,
-    state: &SysSplitDnsStateV1,
-) -> Result<bool> {
-    Ok(host
-        .inspect_split_dns(&split_dns_request(state))
-        .await?
-        .exists)
+    Ok(current.exists.then(|| {
+        hash_content(&current.content) == state.content_hash && current.content == request.content
+    }))
 }

@@ -15,7 +15,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     ) -> Result<Vec<AppFileInspection>> {
         let (categories, manifest) = self.app_inspection_inputs(selected).await?;
         let assessments =
-            self.assess_app_files_static(&categories, StaticAssessmentMode::Inspect)?;
+            self.assess_app_files_static(&categories, &manifest, StaticAssessmentMode::Inspect)?;
         self.observe_app_inspections(
             &categories,
             assessments,
@@ -246,12 +246,19 @@ fn project_app_inspection(
     let mut changes = Vec::new();
     let status = if occupied {
         InspectionFileStatus::DestinationConflict
-    } else if entry.as_ref().is_some_and(|entry| {
-        assessment
-            .file
-            .keeps_personal_file(entry, &assessment.destination)
-    }) {
-        InspectionFileStatus::UpToDate
+    } else if let Some(entry) = entry
+        .as_ref()
+        .filter(|entry| assessment.file.has_unchanged_personal_ownership(entry))
+    {
+        if entry.destination == assessment.destination {
+            InspectionFileStatus::UpToDate
+        } else {
+            changes.push(InspectionChange::DestinationRelocated {
+                from: entry.destination.clone(),
+                to: assessment.destination.clone(),
+            });
+            InspectionFileStatus::UpdateAvail
+        }
     } else if let Some(entry) = entry
         .as_ref()
         .filter(|entry| entry.destination == assessment.destination)

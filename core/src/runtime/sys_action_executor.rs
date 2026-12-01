@@ -224,7 +224,9 @@ where
             assess_sys_action(self.host(), &action.kind).await?
         };
         let blocked = receipt_state == ReceiptBoundary::Conflict
-            || assessment == SysRecoveryAssessment::Blocked;
+            || assessment == SysRecoveryAssessment::Blocked
+            || (assessment == SysRecoveryAssessment::BothDnsFilesPresent
+                && journal.state == SysJournalStateV1::ReceiptCommitted);
 
         let manifest_bytes = read_missing_marker(
             self.host(),
@@ -276,7 +278,7 @@ where
             )
             .with_diagnostic_code(if receipt_state == ReceiptBoundary::Conflict {
                 "sys_recovery_receipt_conflict"
-            } else if assessment == SysRecoveryAssessment::Blocked {
+            } else if blocked {
                 "sys_recovery_resource_changed"
             } else {
                 "sys_recovery_transaction"
@@ -553,7 +555,12 @@ async fn receipt_boundary(
     let owned_files = [&transition.previous, &transition.desired]
         .into_iter()
         .filter_map(|side| side.as_deref())
-        .filter(|entry| matches!(entry.receipt, Some(super::SystemReceipt::ManagedFile(_))));
+        .filter(|entry| {
+            entry
+                .receipt
+                .as_ref()
+                .is_some_and(super::SystemReceipt::claims_files)
+        });
     let mut files = owned_files.peekable();
     if files.peek().is_some() {
         let mut claims = super::sys::SysFileClaims::recorded(host, manifest).await?;
@@ -594,5 +601,6 @@ async fn receipt_boundary(
 enum SysRecoveryAssessment {
     Unchanged,
     Rollback,
+    BothDnsFilesPresent,
     Blocked,
 }

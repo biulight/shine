@@ -56,6 +56,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     step.target == target
                         && step.resource.as_deref() == Some(resource.as_str())
                         && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
+                        && step.kind != Some(PlanStepKindV1::AppPersonalReceiptRelocation)
                 }) {
                     continue;
                 }
@@ -111,7 +112,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     else {
                         unreachable!("JSON relocation file checked above")
                     };
-                    let previous = read_optional(self.host(), &entry.destination).await?;
+                    let previous = if previous_managed_keys.is_empty() {
+                        None
+                    } else {
+                        read_optional(self.host(), &entry.destination).await?
+                    };
                     let (previous_present, previous_mode, previous_original_hash) = if let Some(
                         bytes,
                     ) = &previous

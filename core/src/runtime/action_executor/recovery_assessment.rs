@@ -150,12 +150,13 @@ pub(super) fn assess_json_relocation_recovery(
     committed: bool,
 ) -> Result<JsonRelocationRecoveryAssessment> {
     if committed {
-        let desired_matches = match desired {
-            RecoveryFileObservation::Regular(bytes, _) => {
-                installed_json_hash(bytes, desired_managed_keys)? == Some(desired_managed_hash)
-            }
-            RecoveryFileObservation::Missing | RecoveryFileObservation::Other(_) => false,
-        };
+        let desired_matches = desired_managed_keys.is_empty()
+            || match desired {
+                RecoveryFileObservation::Regular(bytes, _) => {
+                    installed_json_hash(bytes, desired_managed_keys)? == Some(desired_managed_hash)
+                }
+                RecoveryFileObservation::Missing | RecoveryFileObservation::Other(_) => false,
+            };
         if !desired_matches {
             return Ok(JsonRelocationRecoveryAssessment::Blocked);
         }
@@ -172,14 +173,18 @@ pub(super) fn assess_json_relocation_recovery(
         };
     }
 
-    let desired_assessment = assess_json_merge_recovery(
-        desired,
-        &RecoveryFileObservation::Missing,
-        None,
-        None,
-        desired_managed_hash,
-        desired_managed_keys,
-    )?;
+    let desired_assessment = if desired_managed_keys.is_empty() {
+        JsonRecoveryAssessment::NotStarted
+    } else {
+        assess_json_merge_recovery(
+            desired,
+            &RecoveryFileObservation::Missing,
+            None,
+            None,
+            desired_managed_hash,
+            desired_managed_keys,
+        )?
+    };
     if desired_assessment == JsonRecoveryAssessment::Blocked {
         return Ok(JsonRelocationRecoveryAssessment::Blocked);
     }
@@ -198,7 +203,8 @@ pub(super) fn assess_json_relocation_recovery(
             return Ok(JsonRelocationRecoveryAssessment::Blocked);
         }
         Some(assessment)
-    } else if matches!(previous, RecoveryFileObservation::Missing)
+    } else if (previous_managed_keys.is_empty()
+        || matches!(previous, RecoveryFileObservation::Missing))
         && matches!(rollback, RecoveryFileObservation::Missing)
         && previous_original_hash.is_none()
         && previous_mode.is_none()

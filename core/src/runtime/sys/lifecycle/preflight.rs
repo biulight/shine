@@ -39,13 +39,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                     .iter()
                     .find(|entry| entry.os_id == request.os_id && entry.item_id == item.id)
                     .and_then(|entry| entry.receipt.as_ref());
-                let changes = match request.action {
-                    SysManagedAction::Apply => !self
-                        .sys_managed_up_to_date(&request.os_id, item, previous)
-                        .await
-                        .unwrap_or(false),
-                    SysManagedAction::Remove => previous.is_some(),
-                };
+                let changes = !self
+                    .sys_managed_up_to_date(&request.os_id, item, previous)
+                    .await
+                    .unwrap_or(false);
                 if changes
                     && (item.requires_admin || previous.is_some_and(SystemReceipt::requires_admin))
                 {

@@ -6,7 +6,9 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
     pub async fn plan_managed_sys(&self, request: SysManagedPlanRequest) -> Result<PlanV1> {
         validate_sys_request(&request)?;
         let sys_manifest_path = format!("sys/{}/shine.toml", request.os_id);
-        let loaded = if self.presets().get(&sys_manifest_path).is_some() {
+        let loaded = if request.operation != LifecycleOperation::Uninstall
+            && self.presets().get(&sys_manifest_path).is_some()
+        {
             Some(self.load_sys_preset(&request.os_id).await?)
         } else {
             None
@@ -70,17 +72,7 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                         .as_ref()
                         .is_none_or(|target| entry.item_id == *target)
             }) {
-                let item = loaded
-                    .as_ref()
-                    .and_then(|loaded| {
-                        loaded
-                            .manifest
-                            .items
-                            .iter()
-                            .find(|item| item.id == entry.item_id)
-                    })
-                    .cloned();
-                candidates.push((item, Some(entry.clone())));
+                candidates.push((None, Some(entry.clone())));
             }
         } else if let Some(loaded) = &loaded {
             for item in manifest.selected_managed_items(

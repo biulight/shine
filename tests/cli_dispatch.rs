@@ -4671,6 +4671,29 @@ fn sys_file_claims_protect_other_items_with_identical_bytes_and_transaction_path
 }
 
 #[test]
+fn sys_uninstall_uses_recorded_file_after_required_inputs_or_mode_change() {
+    for changed_mode in [false, true] {
+        let f = sys_managed_fixture("~/second", "");
+        let dest = f.0.join("home/shared");
+        fs::write(&dest, b"original").unwrap();
+        f.run_expect_code(&["sys", "apply", "one", "--yes"], 0);
+        for os in ["macos", "windows", "ubuntu"] {
+            let meta = f.0.join("state/presets/sys").join(os).join("shine.toml");
+            let data = if changed_mode {
+                "version=2\n[[items]]\nid='one'\nlabel='One'\npermissions={schema_version=1}\ndetect={kind='command',command='unused'}\ninstall={kind='package',provider='homebrew',package='unused'}\n".to_owned()
+            } else {
+                fs::read_to_string(&meta).unwrap().replacen("permissions={schema_version=1}","required_env=['MISSING_INPUT']\npermissions={schema_version=1,environment=[{name='MISSING_INPUT',sensitivity='plain'}]}",1)
+            };
+            fs::write(meta, data).unwrap();
+        }
+        f.run_expect_code(&["sys", "uninstall", "one", "--dry-run"], 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"same bytes");
+        f.run_expect_code(&["sys", "uninstall", "one", "--yes"], 0);
+        assert_eq!(fs::read(dest).unwrap(), b"original");
+    }
+}
+
+#[test]
 fn sys_bulk_apply_reviews_only_enabled_items() {
     let f = sys_managed_fixture("~/second", "required_env=['MISSING_SECOND']");
     for flags in ["--dry-run", "--yes"] {
@@ -6515,6 +6538,99 @@ fn app_personal_only_receipt_preserves_absence_on_reinstall_and_upgrade() {
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(dest).unwrap()).unwrap(),
+        serde_json::json!({"a":1})
+    );
+}
+
+#[test]
+fn personal_json_preview_and_relocation_skip_unused_template() {
+    for keep_old_file in [false, true] {
+        let f = Fixture::new();
+        configure_app_json_keys(&f, &["a"]);
+        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+        let old = f.0.join("home/demo/data");
+        fs::write(&old, br#"{"a":1,"b":9}"#).unwrap();
+        configure_app_json_keys(&f, &["b"]);
+        f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+        let personal = b"{   \"b\": 9 }";
+        if keep_old_file {
+            fs::write(&old, personal).unwrap();
+        } else {
+            fs::remove_file(&old).unwrap();
+        }
+        let preset = f.0.join("state/presets/app/demo");
+        let meta = preset.join("shine.toml");
+        let data = format!(
+            "{}transforms=['template']\n",
+            fs::read_to_string(&meta).unwrap()
+        );
+        fs::write(&meta, &data).unwrap();
+        fs::write(preset.join("data"), br#"{"b":"@@UNCONFIGURED_SETTING@@"}"#).unwrap();
+        let info = f.run_expect_code(&["app", "info", "demo"], 0);
+        assert!(String::from_utf8_lossy(&info.stdout).contains("up to date"));
+        f.run_expect_code(
+            &["install", "app/demo", "--replace-managed", "--dry-run"],
+            0,
+        );
+        fs::write(&meta, data.replace("~/demo", "~/moved")).unwrap();
+        f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+        let target = f.0.join("home/moved/data");
+        let saved: shine_core::install::AppManifest =
+            toml::from_str(&fs::read_to_string(f.0.join("state/app-manifest.toml")).unwrap())
+                .unwrap();
+        assert!(saved.entries[0].destination.ends_with("moved/data"));
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read(&old).ok().as_deref(),
+            keep_old_file.then_some(personal.as_slice())
+        );
+        f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn app_json_relocation_only_writes_the_side_with_owned_keys() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let old = f.0.join("home/demo/data");
+    fs::write(&old, br#"{"a":1,"b":9}"#).unwrap();
+    configure_app_json_keys(&f, &["a", "b"]);
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    let meta = f.0.join("state/presets/app/demo/shine.toml");
+    configure_app_json_keys(&f, &["b"]);
+    fs::write(
+        &meta,
+        fs::read_to_string(&meta)
+            .unwrap()
+            .replace("~/demo", "~/second"),
+    )
+    .unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&old).unwrap()).unwrap(),
+        serde_json::json!({"b":9})
+    );
+    let personal = f.0.join("home/second/data");
+    assert!(!personal.exists());
+    fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    fs::write(&personal, b"personal bytes").unwrap();
+    configure_app_json_keys(&f, &["a", "b"]);
+    fs::write(
+        &meta,
+        fs::read_to_string(&meta)
+            .unwrap()
+            .replace("~/demo", "~/third"),
+    )
+    .unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(personal).unwrap(), b"personal bytes");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(f.0.join("home/third/data")).unwrap()
+        )
+        .unwrap(),
         serde_json::json!({"a":1})
     );
 }

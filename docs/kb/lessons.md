@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-01 — Match resource work to the installed ownership
+
+A missing personal-only App target was recreated as an empty object on relocation. Preview could
+also fail on an unused template variable. Check which keys each side owns before rendering content,
+staging rollback bytes, or creating a destination. For file-backed DNS, include the resolver file
+in Sys ownership checks and recognize the exact two-file intermediate state during migration.
+
 ## 2026-12-01 — Check the transition before releasing an App receipt
 
 Check both paths of a recorded Copy backup during uninstall and stale pruning. A missing destination
