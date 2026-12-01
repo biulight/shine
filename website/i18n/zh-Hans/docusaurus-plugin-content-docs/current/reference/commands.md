@@ -132,7 +132,7 @@ App 或 Shell 卸载未完成时，即使部分删除已成功，也会返回非
 shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
-shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--yes]
+shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
 shine state migrate [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
@@ -176,6 +176,7 @@ Shine 的安装记录一致，并非实时系统检查。请处理来源缺失�
 | 选项 | 作用 |
 | --- | --- |
 | `--pull` | 检查或升级前，先更新符合条件的 Git 预设来源 |
+| `--review-keys` | 在终端重新选择所选 App 预设仍声明的个人 JSON 键，已是最新状态时也可使用。与 `--yes` 分开使用。 |
 | `--prune-stale` | 允许删除预设中已不存在且未被修改的受管 App 文件 |
 | `trust grant --development` | 授权所显示本地来源中未来的代码修改 |
 

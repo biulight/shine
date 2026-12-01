@@ -63,6 +63,7 @@ fn request(config: &Config, domain: &str) -> LifecyclePlanRequest {
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions,
         }),
         "sys" => LifecyclePlanRequest::Sys(SysManagedPlanRequest {
@@ -79,6 +80,7 @@ async fn reviews(config: &Config, domains: &[&str]) -> Vec<ReviewedLifecyclePlan
         config,
         domains.iter().map(|domain| request(config, domain)),
         true,
+        false,
         false,
     )
     .await

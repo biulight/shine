@@ -342,15 +342,9 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     assert_eq!(fs::read(state.join("trust.toml")).unwrap(), trust);
 }
 
-// Drain concurrently: a complete review can fill the PTY before the child exits.
 #[cfg(unix)]
-fn output_with_terminal(
-    mut command: Command,
-    terminal_stdout: bool,
-) -> (std::process::Output, Vec<u8>) {
-    use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd};
-
+fn test_pty() -> (fs::File, fs::File) {
+    use std::os::fd::FromRawFd;
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty initializes both descriptors; defaults are sufficient.
     assert_eq!(
@@ -372,8 +366,21 @@ fn output_with_terminal(
         );
     }
     // SAFETY: each descriptor returned by openpty is owned exactly once.
-    let mut master = unsafe { fs::File::from_raw_fd(master) };
+    let master = unsafe { fs::File::from_raw_fd(master) };
     let slave = unsafe { fs::File::from_raw_fd(slave) };
+    (master, slave)
+}
+
+// Drain concurrently: a complete review can fill the PTY before the child exits.
+#[cfg(unix)]
+fn output_with_terminal(
+    mut command: Command,
+    terminal_stdout: bool,
+) -> (std::process::Output, Vec<u8>) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let (mut master, slave) = test_pty();
     // Keep unread macOS PTY data alive until after the child exits.
     let keep_alive = slave.try_clone().unwrap();
     if terminal_stdout {
@@ -5972,26 +5979,393 @@ fn configure_app_json_keys(f: &Fixture, keys: &[&str]) {
 }
 
 #[test]
-fn app_json_expansion_leaves_existing_user_keys_outside_the_receipt() {
+fn app_json_expansion_remembers_personal_keys_even_when_values_match() {
+    for (existing, force) in [(18, false), (14, true)] {
+        let f = Fixture::new();
+        configure_app_json_keys(&f, &["a"]);
+        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+        let dest = f.0.join("home/demo/data");
+        configure_app_json_keys(&f, &["a", "b"]);
+        fs::write(
+            f.0.join("state/presets/app/demo/data"),
+            br#"{"a":2,"b":14}"#,
+        )
+        .unwrap();
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&dest).unwrap()).unwrap();
+        let original = serde_json::json!({"a":if force { 9 } else { 1 }, "b":existing, "private":"test-secret"});
+        fs::write(&dest, original.to_string()).unwrap();
+        let args = if force {
+            vec!["install", "app/demo", "--replace-managed", "--yes"]
+        } else {
+            vec!["upgrade", "app/demo", "--yes"]
+        };
+        let out = f.run_expect_code(&args, 0);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("keep personal setting b"),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("test-secret"));
+        assert_eq!(
+            read(),
+            serde_json::json!({"a":2,"b":existing,"private":"test-secret"})
+        );
+        let info = f.run_expect_code(&["app", "info", "demo"], 0);
+        let info = String::from_utf8_lossy(&info.stdout);
+        assert!(
+            info.contains("up to date") && info.contains("Personal (kept on uninstall): b"),
+            "{info}"
+        );
+        assert!(info.contains("shine upgrade app/demo --review-keys"));
+        let no_terminal = f.run_expect_code(&["upgrade", "app/demo", "--review-keys"], 1);
+        assert!(
+            String::from_utf8_lossy(&no_terminal.stderr)
+                .contains("requires an interactive terminal")
+        );
+        let retry = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+        assert!(!String::from_utf8_lossy(&retry.stdout).contains("keep personal setting"));
+        // Absence after opting out is also personal.
+        let mut edited = read();
+        edited.as_object_mut().unwrap().remove("b");
+        fs::write(&dest, edited.to_string()).unwrap();
+        f.run_expect_code(&["install", "app/demo", "--replace-managed", "--yes"], 0);
+        assert!(read().get("b").is_none());
+        edited["b"] = existing.into();
+        fs::write(&dest, edited.to_string()).unwrap();
+        f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+        let expected = serde_json::json!({"b":existing,"private":"test-secret"});
+        assert_eq!(read(), expected);
+    }
+}
+
+#[cfg(unix)]
+fn run_json_review(
+    fixture: &Fixture,
+    args: &[&str],
+    mut answer: impl FnMut(&str) -> Option<&'static [u8]>,
+) -> (std::process::ExitStatus, String, bool) {
+    use std::io::{Read, Write};
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::time::{Duration, Instant};
+
+    let (mut master, slave) = test_pty();
+    let mut cmd = fixture.command();
+    cmd.args(args);
+    cmd.env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap());
+    // dialoguer reads from the controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        assert_eq!(
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+            0
+        );
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut transcript = Vec::new();
+    let mut approved = false;
+    let status = loop {
+        match master.read_to_end(&mut transcript) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("PTY read failed: {e}"),
+        }
+        let output = String::from_utf8_lossy(&transcript);
+        if let Some(input) = answer(&output) {
+            master.write_all(input).unwrap();
+        } else if !approved && output.contains("Apply this Plan?") {
+            master.write_all(b"y").unwrap();
+            approved = true;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("JSON key prompt timed out: {output}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    (
+        status,
+        String::from_utf8_lossy(&transcript).into_owned(),
+        approved,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn app_json_upgrade_terminal_keeps_adopts_or_cancels_before_applying() {
+    for (key, saved, current, selection, expected) in [
+        ("fontSize", false, 18, b"\r".as_slice(), Some(18)),
+        ("fontSize", false, 18, b"j\r", Some(14)),
+        ("fontSize", false, 18, b"jj\r", None),
+        ("API_TOKEN", false, 18, b"jj\r", None),
+        ("fontSize", true, 18, b"j\r", Some(14)),
+        ("fontSize", true, 14, b"j\r", Some(14)),
+        ("fontSize", true, 18, b"\r", Some(18)),
+        ("fontSize", true, 18, b"jj\r", None),
+        // An application edits its setting after display, before an explicit adoption.
+        ("fontSize", true, 18, b"j\r", None),
+    ] {
+        let f = Fixture::new();
+        configure_app_json_keys(&f, &["a"]);
+        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+        configure_app_json_keys(&f, &["a", key]);
+        fs::write(
+            f.0.join("state/presets/app/demo/data"),
+            serde_json::json!({"a":2,(key):14}).to_string(),
+        )
+        .unwrap();
+        let destination = f.0.join("home/demo/data");
+        fs::write(
+            &destination,
+            serde_json::json!({"a":1,(key):current}).to_string(),
+        )
+        .unwrap();
+        let global = saved && current == 14;
+        if global {
+            // A formerly personal key no longer declared by the preset must not be offered.
+            configure_app_json_keys(&f, &["a", key, "retired"]);
+            fs::write(
+                f.0.join("state/presets/app/demo/data"),
+                serde_json::json!({"a":2,(key):14,"retired":0}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                &destination,
+                serde_json::json!({"a":1,(key):current,"retired":1}).to_string(),
+            )
+            .unwrap();
+        }
+        if saved {
+            f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+            if global {
+                configure_app_json_keys(&f, &["a", key]);
+                fs::write(
+                    f.0.join("state/presets/app/demo/data"),
+                    serde_json::json!({"a":2,(key):14}).to_string(),
+                )
+                .unwrap();
+                fs::write(
+                    &destination,
+                    serde_json::json!({"a":2,(key):current}).to_string(),
+                )
+                .unwrap();
+            }
+            let quiet = f.run_expect_code(&["upgrade", "app/demo"], 0);
+            assert!(String::from_utf8_lossy(&quiet.stdout).contains("Nothing to upgrade."));
+        }
+        let receipt = f.0.join("state/app-manifest.toml");
+        let previous = fs::read(&receipt).unwrap();
+        let previous_mtime = fs::metadata(&receipt).unwrap().modified().unwrap();
+        let edit_during_review = expected.is_none() && selection == b"j\r";
+        let mut args = vec!["upgrade"];
+        if !global {
+            args.push("app/demo");
+        }
+        if saved {
+            args.push("--review-keys");
+        }
+        let mut chosen = false;
+        let (status, transcript, approved) = run_json_review(&f, &args, |output| {
+            if !chosen && output.contains("Cancel this upgrade") {
+                assert!(output.contains("How should Shine handle"));
+                assert_eq!(
+                    output.contains("was previously kept as a personal setting"),
+                    saved
+                );
+                if key == "API_TOKEN" {
+                    assert!(!output.contains("18") && !output.contains("14"), "{output}");
+                } else if current == 14 {
+                    assert!(
+                        output.contains("Your current value and the preset value are both 14.")
+                    );
+                } else {
+                    assert!(output.contains("Your current value is 18. The preset suggests 14."));
+                }
+                if edit_during_review {
+                    fs::write(
+                        &destination,
+                        serde_json::json!({"a":2,(key):19}).to_string(),
+                    )
+                    .unwrap();
+                }
+                chosen = true;
+                return Some(selection);
+            }
+            None
+        });
+        assert!(chosen, "{}", transcript);
+        assert_eq!(status.success(), expected.is_some(), "{}", transcript);
+        let read = || {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&destination).unwrap()).unwrap()
+        };
+        if let Some(size) = expected {
+            assert_eq!(approved, !saved || selection == b"j\r");
+            assert_eq!(read(), serde_json::json!({"a":2,(key):size}));
+            if saved && selection == b"\r" {
+                assert_eq!(
+                    fs::metadata(&receipt).unwrap().modified().unwrap(),
+                    previous_mtime
+                );
+            }
+            f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+            assert_eq!(
+                read().get(key).and_then(|v| v.as_i64()),
+                (selection == b"\r").then_some(current)
+            );
+        } else {
+            if edit_during_review {
+                assert!(transcript.contains("changed during JSON ownership review"));
+            }
+            assert!(!approved);
+            assert_eq!(fs::read(&receipt).unwrap(), previous);
+            assert_eq!(
+                read(),
+                serde_json::json!({"a":if saved { 2 } else { 1 },(key):if edit_during_review {19} else {current}})
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn app_json_multi_file_review_groups_choices_and_cancels_the_whole_upgrade() {
+    let f = Fixture::new();
+    let preset = f.0.join("state/presets/app/demo");
+    let destination = f.0.join("home/demo");
+    fs::create_dir_all(&preset).unwrap();
+    let definitions = [
+        (
+            "appearance.json",
+            "['theme', 'fontSize', 'lineHeight']",
+            r#"{"theme":2,"fontSize":14,"lineHeight":1.5}"#,
+            r#"{"theme":1,"fontSize":18,"lineHeight":1.5}"#,
+        ),
+        (
+            "editor.json",
+            "['theme', 'API_TOKEN', 'tabSize']",
+            r#"{"theme":2,"API_TOKEN":735192,"tabSize":2}"#,
+            r#"{"theme":1,"API_TOKEN":319527,"tabSize":4}"#,
+        ),
+    ];
+    let configure = |expanded: bool| {
+        let mut metadata = "metadata_schema_version=2\ndest='~/demo'\n".to_owned();
+        for (file, keys, new, _) in definitions {
+            let managed = if expanded { keys } else { "['theme']" };
+            metadata.push_str(&format!(
+                "[[files]]\nsource='{file}'\ninstall_mode='json-merge'\nmanaged_keys={managed}\n"
+            ));
+            fs::write(
+                preset.join(file),
+                if expanded { new } else { r#"{"theme":1}"# },
+            )
+            .unwrap();
+        }
+        fs::write(preset.join("shine.toml"), metadata).unwrap();
+    };
+    configure(false);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    for (file, _, _, personal) in definitions {
+        fs::write(destination.join(file), personal).unwrap();
+    }
+    configure(true);
+    let manifest = f.0.join("state/app-manifest.toml");
+    let previous = fs::read(&manifest).unwrap();
+    let pages = [
+        "appearance.json / fontSize",
+        "appearance.json / lineHeight",
+        "editor.json / API_TOKEN",
+        "editor.json / tabSize",
+    ];
+    for cancel in [true, false] {
+        let mut answered = 0;
+        let (status, output, approved) = run_json_review(&f, &["upgrade", "app/demo"], |output| {
+            let page = pages.get(answered)?;
+            let header = format!("[{}/4] {page}", answered + 1);
+            let (_, menu) = output.split_once(&header)?;
+            if !menu.contains("Cancel this upgrade") {
+                return None;
+            }
+            answered += 1;
+            match answered {
+                1 => Some(b"\r"),
+                3 if cancel => Some(b"jj\r"),
+                _ => Some(b"j\r"),
+            }
+        });
+        assert!(
+            !output.contains("735192") && !output.contains("319527"),
+            "{output}"
+        );
+        assert!(
+            output.contains("4 settings you've already configured across 2 files"),
+            "{output}"
+        );
+        assert_eq!(status.success(), !cancel, "{output}");
+        assert_eq!(approved, !cancel);
+        if cancel {
+            assert_eq!(answered, 3);
+            assert_eq!(fs::read(&manifest).unwrap(), previous);
+            for (file, _, _, personal) in definitions {
+                assert_eq!(
+                    fs::read_to_string(destination.join(file)).unwrap(),
+                    personal
+                );
+            }
+        } else {
+            assert_eq!(answered, 4);
+            let (summary, _) = output.split_once("Apply this Plan?").unwrap();
+            let (_, summary) = summary.split_once("Settings kept on uninstall").unwrap();
+            let (kept, managed) = summary
+                .split_once("Settings Shine will manage and remove on uninstall")
+                .unwrap();
+            assert!(kept.contains("appearance.json / fontSize  Keep 18"));
+            assert!(managed.contains(
+                "appearance.json / lineHeight  Keep 1.5 and transfer ownership to Shine"
+            ));
+            assert!(managed.contains("editor.json / API_TOKEN  Use the preset setting"));
+            assert!(managed.contains("editor.json / tabSize  Change 4 to 2"));
+        }
+    }
+}
+
+#[test]
+fn app_json_only_personal_keys_uninstall_leaves_exact_file() {
     let f = Fixture::new();
     configure_app_json_keys(&f, &["a"]);
     f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    configure_app_json_keys(&f, &["b"]);
     let dest = f.0.join("home/demo/data");
-    let manifest = f.0.join("state/app-manifest.toml");
-    let receipt = fs::read(&manifest).unwrap();
-    configure_app_json_keys(&f, &["b", "a"]);
-    for existing in [br#"{"a":1,"b":999}"#.as_slice(), br#"{"a":1,"b":2}"#] {
-        fs::write(&dest, existing).unwrap();
-        for args in [
-            vec!["upgrade", "app/demo", "--yes"],
-            vec!["install", "app/demo", "--replace-managed", "--yes"],
-        ] {
-            let output = f.run_expect_code(&args, 1);
-            assert!(String::from_utf8_lossy(&output.stderr).contains("newly managed JSON key"));
-            assert_eq!(fs::read(&dest).unwrap(), existing);
-            assert_eq!(fs::read(&manifest).unwrap(), receipt);
-        }
-    }
+    fs::write(&dest, br#"{"a":1,"b":null}"#).unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    let receipt: shine_core::install::AppManifest =
+        toml::from_str(&fs::read_to_string(f.0.join("state/app-manifest.toml")).unwrap()).unwrap();
+    assert_eq!(receipt.schema_version, 3);
+    let edited = b"{   \"b\": null }";
+    fs::write(&dest, edited).unwrap();
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(dest).unwrap(), edited);
+}
+
+#[test]
+fn app_json_expansion_installs_absent_keys() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    configure_app_json_keys(&f, &["a", "b"]);
+    let dest = f.0.join("home/demo/data");
     fs::write(&dest, br#"{"a":1,"user":true}"#).unwrap();
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&dest).unwrap()).unwrap();
@@ -9688,6 +10062,7 @@ fn failed_json_removal_does_not_announce_or_delete_empty_app_manifest() {
             content_hash: 1,
             install_strategy: AppInstallStrategy::JsonMerge {
                 managed_keys: vec!["key".into()],
+                personal_keys: Default::default(),
             },
             uses_env: false,
             requires_admin: false,

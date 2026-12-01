@@ -262,6 +262,7 @@ async fn run_managed_for_os_with_reporter(
                 [plan],
                 yes,
                 matches!(output_mode, ManagedOutputMode::Upgrade { verbose: true }),
+                false,
             )
             .await?
         } else {

@@ -167,7 +167,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 file,
                 &content,
                 destination,
-                Some(entry),
+                Some((entry, None)),
                 false,
                 request.force,
             )

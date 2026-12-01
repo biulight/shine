@@ -127,7 +127,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     );
                     return Ok(false);
                 }
-                if let crate::install::AppInstallStrategy::JsonMerge { managed_keys } =
+                if let crate::install::AppInstallStrategy::JsonMerge { managed_keys, .. } =
                     &entry.install_strategy
                 {
                     let current = current
@@ -236,10 +236,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             file.install_strategy,
             crate::install::AppInstallStrategy::JsonMerge { .. }
         ) && file.generator.is_none()
+            && !file.requires_admin
             && matches!(action, PlanActionV1::Create | PlanActionV1::Update)
             && entry.is_none_or(|entry| {
                 entry.destination == destination
-                    && entry.install_strategy == file.install_strategy
+                    && !entry.install_strategy.is_copy()
                     && !entry.requires_admin
             });
         let json_destination_regular = if json_action_candidate && current.is_some() {

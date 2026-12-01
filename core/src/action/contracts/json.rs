@@ -13,15 +13,19 @@ pub(super) fn validate(
                     original_mode,
                     original_hash,
                     previous_receipt_hash,
-                    managed_keys,
+                    previous_strategy,
+                    managed_keys, personal_keys,
                     ..
                 },
                 RollbackSupportV1::RestoreJsonKeysIfUnchanged,
             ) if !destination.as_os_str().is_empty()
                 && *rollback == managed_file_rollback_path(destination)
                 && (original_hash.is_some() || original_mode.is_none())
-                && (previous_receipt_hash.is_none() || original_hash.is_some())
-                && valid_managed_json_keys(managed_keys) =>
+                && (previous_receipt_hash.is_none() || original_hash.is_some() || previous_strategy.is_some())
+                && previous_strategy.as_ref().is_none_or(|previous| matches!(previous,
+                    crate::install::AppInstallStrategy::JsonMerge { managed_keys, personal_keys }
+                        if previous_receipt_hash.is_some() && valid_ownership(managed_keys, personal_keys)))
+                && valid_ownership(managed_keys, personal_keys) =>
             {
                 Ok(())
             }
@@ -37,7 +41,7 @@ pub(super) fn validate(
                     previous_present,
                     previous_mode,
                     previous_original_hash,
-                    previous_managed_keys,
+                    previous_managed_keys, previous_personal_keys, personal_keys,
                     desired_managed_keys,
                     ..
                 },
@@ -49,8 +53,8 @@ pub(super) fn validate(
                 && previous_rollback != desired_destination
                 && *previous_present == previous_original_hash.is_some()
                 && (*previous_present || previous_mode.is_none())
-                && valid_managed_json_keys(previous_managed_keys)
-                && valid_managed_json_keys(desired_managed_keys) =>
+                && valid_ownership(previous_managed_keys, previous_personal_keys)
+                && valid_ownership(desired_managed_keys, personal_keys) =>
             {
                 Ok(())
             }
@@ -62,13 +66,13 @@ pub(super) fn validate(
                 ActionKindV1::RemoveManagedJson {
                     destination,
                     rollback,
-                    managed_keys,
+                    managed_keys, personal_keys,
                     ..
                 },
                 RollbackSupportV1::RestoreRemovedJsonKeysIfUnchanged,
             ) if !destination.as_os_str().is_empty()
                 && *rollback == managed_file_rollback_path(destination)
-                && valid_managed_json_keys(managed_keys) =>
+                && valid_ownership(managed_keys, personal_keys) =>
             {
                 Ok(())
             }
@@ -160,4 +164,9 @@ pub(super) fn permissions(
             uncomputable_codes.insert("action_resource_permissions_uncomputable".to_string());
         }
     }
+}
+
+fn valid_ownership(managed: &[String], personal: &BTreeSet<String>) -> bool {
+    let declared: Vec<_> = managed.iter().chain(personal).cloned().collect();
+    valid_managed_json_keys(&declared)
 }

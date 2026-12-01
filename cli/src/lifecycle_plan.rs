@@ -1,3 +1,4 @@
+mod json_keys;
 mod prepared;
 pub(crate) use prepared::{
     PreparedAppUpgrade, PreparedShellUpgrade, PreparedSysManaged, PreparedSysUpgrade,
@@ -155,6 +156,7 @@ impl LifecyclePlanRequest {
 
 #[derive(Debug)]
 pub(crate) struct ReviewedLifecyclePlan {
+    pub(crate) converged_upgrade: bool,
     request: LifecyclePlanRequest,
     approved: shine_core::frontend::ApprovedOperation,
 }
@@ -174,6 +176,7 @@ pub(crate) async fn review_plans(
         config,
         requests,
         yes,
+        false,
         if crate::presentation::security_plan_verbose() {
             PlanRenderMode::Detailed
         } else {
@@ -193,6 +196,7 @@ pub(crate) async fn review_bootstrap_plans(
         config,
         requests,
         yes,
+        false,
         if verbose {
             PlanRenderMode::Detailed
         } else {
@@ -207,11 +211,13 @@ pub(crate) async fn review_upgrade_plans(
     requests: impl IntoIterator<Item = LifecyclePlanRequest>,
     yes: bool,
     verbose: bool,
+    review_keys: bool,
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     review_plans_with_render_mode(
         config,
         requests,
         yes,
+        review_keys,
         if verbose {
             if crate::presentation::full_upgrade_plan() {
                 PlanRenderMode::Detailed
@@ -231,6 +237,7 @@ pub(crate) async fn finish_converged_upgrade(
     config: &Config,
     requests: Vec<LifecyclePlanRequest>,
     verbose: bool,
+    review_keys: bool,
 ) -> Result<bool> {
     let service = crate::core_runtime::frontend_from_config(config).await?;
     let mut planned = Vec::new();
@@ -242,6 +249,18 @@ pub(crate) async fn finish_converged_upgrade(
         planned.push((request, report.plan));
     }
     if !planned.iter().all(|(_, plan)| plan.is_converged_upgrade()) {
+        return Ok(false);
+    }
+    if review_keys
+        && (!planned
+            .iter()
+            .any(|(request, _)| matches!(request, LifecyclePlanRequest::App(_)))
+            || planned.iter().any(|(_, plan)| {
+                plan.steps
+                    .iter()
+                    .any(|step| json_keys::offers_choice(step, true))
+            }))
+    {
         return Ok(false);
     }
     if verbose {
@@ -271,6 +290,7 @@ async fn review_plans_with_render_mode(
     config: &Config,
     requests: impl IntoIterator<Item = LifecyclePlanRequest>,
     yes: bool,
+    review_keys: bool,
     render_mode: PlanRenderMode,
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     let code_confirmation =
@@ -280,15 +300,16 @@ async fn review_plans_with_render_mode(
     let mut runtime = runtime_for_requests(config, &requests).await?;
     let mut planned = Vec::new();
     let mut human_reviews = Vec::new();
+    let mut key_summaries = Vec::new();
     let mut needs_confirmation = false;
     let mut blocked = false;
     let mut blocked_diagnostics = std::collections::BTreeSet::new();
-    for request in requests {
+    for mut request in requests {
         runtime = request.configure_runtime(runtime);
         let mut trusted = shine_core::frontend::FrontendService::new(runtime)
             .with_configuration_revision(Some(config_digest.clone()))
             .into_trusted();
-        let human_review = if code_confirmation {
+        let mut human_review = if code_confirmation {
             trusted
                 .review_with_code_confirmation(request.service_request())
                 .await
@@ -296,9 +317,58 @@ async fn review_plans_with_render_mode(
             trusted.review(request.service_request()).await
         }
         .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
-        let plan = human_review.report().plan.clone();
-        human_reviews.push(human_review);
         runtime = trusted.into_runtime();
+        let initial = &human_review.report().plan;
+        let key_review = if code_confirmation
+            && initial.is_ready()
+            && let LifecyclePlanRequest::App(app) = &request
+            && app.operation == shine_core::lifecycle::LifecycleOperation::Upgrade
+        {
+            json_keys::choose(&runtime, initial, review_keys, app.target.is_none()).await?
+        } else {
+            json_keys::KeyReview::default()
+        };
+        let choices = &key_review.adoptions;
+        if !choices.is_empty()
+            && let LifecyclePlanRequest::App(app) = &mut request
+        {
+            let mut trusted = shine_core::frontend::FrontendService::new(runtime)
+                .with_configuration_revision(Some(config_digest.clone()))
+                .into_trusted();
+            // Adopting a saved key can add rollback and hook observations to a formerly
+            // converged plan. Check the original request against the same inputs first.
+            if review_keys {
+                let original = trusted
+                    .review_with_code_confirmation(shine_core::frontend::ReviewRequest::App(
+                        app.clone(),
+                    ))
+                    .await
+                    .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+                if original.report().plan != *initial {
+                    bail!(
+                        "App settings changed during JSON ownership review. Review the upgrade again."
+                    );
+                }
+            }
+            app.adopt_json_keys.extend(choices.keys().cloned());
+            let selected = trusted
+                .review_with_code_confirmation(request.service_request())
+                .await
+                .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            if !json_keys::matches_selection(&selected.report().plan, choices)
+                || selected.report().plan.inputs.preset != initial.inputs.preset
+                || (!review_keys && selected.report().plan.inputs != initial.inputs)
+            {
+                bail!(
+                    "App settings changed during JSON ownership review. Review the upgrade again."
+                );
+            }
+            runtime = trusted.into_runtime();
+            human_review = selected;
+        }
+        let plan = human_review.report().plan.clone();
+        key_summaries.push(key_review.into_summary(&plan));
+        human_reviews.push(human_review);
         blocked |= !plan.is_ready();
         blocked_diagnostics.extend(
             plan.steps
@@ -359,7 +429,8 @@ async fn review_plans_with_render_mode(
             .flatten()
             .collect(),
     };
-    for (_, plan) in &planned {
+    for ((_, plan), summary) in planned.iter().zip(key_summaries) {
+        rendered.extend(summary);
         rendered.extend(crate::code_analysis::plan_lines(
             plan.code_analysis.iter().map(|binding| &binding.scope),
             matches!(
@@ -416,8 +487,9 @@ async fn review_plans_with_render_mode(
     planned
         .into_iter()
         .zip(human_reviews)
-        .map(|((request, _), human_review)| {
+        .map(|((request, plan), human_review)| {
             Ok(ReviewedLifecyclePlan {
+                converged_upgrade: plan.is_converged_upgrade(),
                 request,
                 approved: if yes {
                     human_review.approve_for_automation()
@@ -656,7 +728,7 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     } else if diagnostics.contains("app_relocation_unsupported") {
         "This static App move has no supported relocation action. Uninstall the old installation before installing at the new destination."
     } else if diagnostics.contains("app_strategy_json_key_occupied") {
-        "A newly managed JSON key already exists in the destination. Keep the previous key list, or save and remove the existing setting before retrying."
+        "A newly declared JSON setting requires ownership review. Review the App install or upgrade before refreshing."
     } else if diagnostics.contains("app_strategy_backup_requires_restore") {
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
     } else if diagnostics.contains("app_strategy_unowned_json") {
@@ -825,6 +897,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
                 force: false,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             &config,
@@ -873,6 +946,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: PlanningInputVersions::default(),
         })
     }
@@ -1555,6 +1629,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: PlanningInputVersions::default(),
         });
         let before = plan.fingerprint().unwrap();

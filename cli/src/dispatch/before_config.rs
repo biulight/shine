@@ -16,6 +16,13 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     // normal route's diagnostics and approval gates.
     // Explicit --pull retains its separately authorized synchronization behavior.
     if let Commands::Upgrade(command) = &cli.command
+        && command.review_keys
+        && !(std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    {
+        anyhow::bail!("--review-keys requires an interactive terminal");
+    }
+    if let Commands::Upgrade(command) = &cli.command
         && !command.pull
     {
         let config = Config::load_read_only().await?;
@@ -24,6 +31,7 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
             command.target.as_deref(),
             command.prune_stale,
             command.verbose,
+            command.review_keys,
         )
         .await
         .unwrap_or(false)

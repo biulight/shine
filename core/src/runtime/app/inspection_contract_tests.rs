@@ -417,6 +417,7 @@ async fn json_inspection_tracks_managed_keys_without_claiming_unrelated_values()
             &destination,
             AppInstallStrategy::JsonMerge {
                 managed_keys: keys.clone(),
+                personal_keys: Default::default(),
             },
             managed_json_hash(desired, &keys).unwrap(),
             Some(current),

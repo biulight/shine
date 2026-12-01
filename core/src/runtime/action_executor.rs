@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub const APP_OPERATION_JOURNAL_FILE: &str = "app-operation-journal.toml";
-const APP_OPERATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
+const APP_OPERATION_JOURNAL_SCHEMA_VERSION: u32 = 2;
 
 pub struct AppOperationExecutionV1 {
     pub operation_id: String,
@@ -83,7 +83,7 @@ impl AppOperationJournalV1 {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.schema_version != APP_OPERATION_JOURNAL_SCHEMA_VERSION {
+        if !(1..=APP_OPERATION_JOURNAL_SCHEMA_VERSION).contains(&self.schema_version) {
             bail!(
                 "app operation journal schema version {} is newer than this Shine supports ({APP_OPERATION_JOURNAL_SCHEMA_VERSION})",
                 self.schema_version

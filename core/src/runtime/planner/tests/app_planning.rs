@@ -1122,7 +1122,10 @@ async fn stale_app_hashing_preserves_destination_admission_and_prune_semantics()
                     crate::install::hash_content(b"managed")
                 },
                 install_strategy: if json {
-                    crate::install::AppInstallStrategy::JsonMerge { managed_keys: keys }
+                    crate::install::AppInstallStrategy::JsonMerge {
+                        managed_keys: keys,
+                        personal_keys: Default::default(),
+                    }
                 } else {
                     crate::install::AppInstallStrategy::Copy
                 },

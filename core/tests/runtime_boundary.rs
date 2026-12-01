@@ -50,6 +50,7 @@ async fn security_planners_require_only_observation_capabilities() {
                 force: false,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: input_versions.clone(),
             })
             .await

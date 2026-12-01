@@ -270,6 +270,8 @@ impl DeclarativeActionV1 {
             target: target.into(),
             resource: resource.into(),
             kind: ActionKindV1::MergeManagedJson {
+                personal_keys: spec.personal_keys,
+                previous_strategy: spec.previous_strategy,
                 destination: spec.destination,
                 rollback,
                 original_mode: spec.original_mode,
@@ -294,6 +296,7 @@ impl DeclarativeActionV1 {
             target: target.into(),
             resource: resource.into(),
             kind: ActionKindV1::RemoveManagedJson {
+                personal_keys: spec.personal_keys,
                 destination: spec.destination,
                 rollback,
                 original_mode: spec.original_mode,
@@ -319,6 +322,8 @@ impl DeclarativeActionV1 {
             target: target.into(),
             resource: resource.into(),
             kind: ActionKindV1::RelocateManagedJson {
+                personal_keys: spec.personal_keys,
+                previous_personal_keys: spec.previous_personal_keys,
                 previous_destination: spec.previous_destination,
                 previous_rollback,
                 desired_destination: spec.desired_destination,
@@ -681,6 +686,8 @@ pub struct ForcedManagedFileRemoveSpecV1 {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedJsonMergeSpecV1 {
+    pub personal_keys: BTreeSet<String>,
+    pub previous_strategy: Option<crate::install::AppInstallStrategy>,
     pub destination: PathBuf,
     pub original_mode: Option<u32>,
     pub original_hash: Option<u64>,
@@ -691,6 +698,8 @@ pub struct ManagedJsonMergeSpecV1 {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedJsonRelocationSpecV1 {
+    pub personal_keys: BTreeSet<String>,
+    pub previous_personal_keys: BTreeSet<String>,
     pub previous_destination: PathBuf,
     pub desired_destination: PathBuf,
     pub previous_present: bool,
@@ -706,6 +715,7 @@ pub struct ManagedJsonRelocationSpecV1 {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedJsonRemoveSpecV1 {
+    pub personal_keys: BTreeSet<String>,
     pub destination: PathBuf,
     pub original_mode: Option<u32>,
     pub original_hash: u64,
@@ -806,6 +816,10 @@ pub enum ActionKindV1 {
         requires_admin: bool,
     },
     MergeManagedJson {
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        personal_keys: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_strategy: Option<crate::install::AppInstallStrategy>,
         destination: PathBuf,
         rollback: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -818,6 +832,10 @@ pub enum ActionKindV1 {
         managed_keys: Vec<String>,
     },
     RelocateManagedJson {
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        personal_keys: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        previous_personal_keys: BTreeSet<String>,
         previous_destination: PathBuf,
         previous_rollback: PathBuf,
         desired_destination: PathBuf,
@@ -837,6 +855,8 @@ pub enum ActionKindV1 {
         desired_uses_env: bool,
     },
     RemoveManagedJson {
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        personal_keys: BTreeSet<String>,
         destination: PathBuf,
         rollback: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]

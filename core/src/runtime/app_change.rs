@@ -3,8 +3,112 @@
 use super::AppFile;
 use crate::install::{AppEntry, AppInstallStrategy};
 use crate::lifecycle::LifecycleOperation;
-use crate::plan::PlanStepKindV1;
+use crate::plan::{AppJsonKeysV1, PlanStepKindV1, PlanV1};
+use std::collections::BTreeSet;
 use std::path::Path;
+
+pub(super) fn json_key_review(
+    declared: &AppInstallStrategy,
+    entry: &AppEntry,
+    destination: &Path,
+    current: Option<&[u8]>,
+    adopt: &BTreeSet<String>,
+) -> anyhow::Result<Option<AppJsonKeysV1>> {
+    let (
+        AppInstallStrategy::JsonMerge {
+            managed_keys: declared,
+            ..
+        },
+        AppInstallStrategy::JsonMerge {
+            managed_keys: owned,
+            personal_keys: saved,
+        },
+    ) = (declared, &entry.install_strategy)
+    else {
+        return Ok(None);
+    };
+    let mut review = AppJsonKeysV1 {
+        destination_sha256: None,
+        personal: saved.clone(),
+        newly_personal: BTreeSet::new(),
+        adopted: BTreeSet::new(),
+    };
+    let installed = if destination == entry.destination
+        && declared
+            .iter()
+            .any(|k| !owned.contains(k) && !saved.contains(k))
+    {
+        current
+            .map(|b| {
+                super::managed_json::parse_json_object(
+                    b,
+                    "json-merge: destination must be a JSON object",
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    for key in declared {
+        if saved.contains(key)
+            || (!owned.contains(key) && installed.as_ref().is_some_and(|v| v.contains_key(key)))
+        {
+            if adopt.contains(key) {
+                review.personal.remove(key);
+                review.adopted.insert(key.clone());
+            } else {
+                review.personal.insert(key.clone());
+                if !saved.contains(key) {
+                    review.newly_personal.insert(key.clone());
+                }
+            }
+        }
+    }
+    if !review.newly_personal.is_empty() || !review.adopted.is_empty() {
+        review.destination_sha256 = current.map(crate::digest::sha256_hex);
+    }
+    Ok((!review.personal.is_empty() || !review.adopted.is_empty()).then_some(review))
+}
+
+impl AppJsonKeysV1 {
+    pub(super) fn validate_destination(&self, current: Option<&[u8]>) -> anyhow::Result<()> {
+        if (!self.adopted.is_empty() || !self.newly_personal.is_empty())
+            && current.map(crate::digest::sha256_hex) != self.destination_sha256
+        {
+            anyhow::bail!("JSON settings changed after ownership review; review the plan again");
+        }
+        Ok(())
+    }
+}
+
+impl AppFile {
+    pub(super) fn apply_json_review(&mut self, review: &AppJsonKeysV1) {
+        if let AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &mut self.install_strategy
+        {
+            managed_keys.retain(|key| !review.personal.contains(key));
+            personal_keys.clone_from(&review.personal);
+        }
+    }
+
+    pub(super) fn reviewed_json_keys<'a>(
+        &self,
+        plan: &'a PlanV1,
+        target: &str,
+    ) -> Option<&'a AppJsonKeysV1> {
+        let resource = self.source_rel.to_string_lossy();
+        plan.steps
+            .iter()
+            .find(|s| {
+                s.target == target
+                    && s.resource.as_deref() == Some(resource.as_ref())
+                    && s.json_keys.is_some()
+            })
+            .and_then(|s| s.json_keys.as_deref())
+    }
+}
 
 /// The installed receipt defines which parts of this destination Shine can replace.
 pub(super) fn strategy_conflict(
@@ -12,6 +116,7 @@ pub(super) fn strategy_conflict(
     desired: &AppInstallStrategy,
     destination: &Path,
     current: Option<&[u8]>,
+    adopted: Option<&BTreeSet<String>>,
 ) -> Option<&'static str> {
     if entry.destination != destination {
         return None;
@@ -22,21 +127,28 @@ pub(super) fn strategy_conflict(
         {
             Some("app_strategy_backup_requires_restore")
         }
-        (AppInstallStrategy::JsonMerge { managed_keys }, AppInstallStrategy::Copy) => current
+        (AppInstallStrategy::JsonMerge { managed_keys, .. }, AppInstallStrategy::Copy) => current
             .filter(|bytes| {
                 !super::managed_json::parse_json_object(bytes, "expected installed JSON object")
                     .is_ok_and(|object| object.keys().all(|key| managed_keys.contains(key)))
             })
             .map(|_| "app_strategy_unowned_json"),
         (
-            AppInstallStrategy::JsonMerge { managed_keys: old },
-            AppInstallStrategy::JsonMerge { managed_keys: new },
+            AppInstallStrategy::JsonMerge {
+                managed_keys: old, ..
+            },
+            AppInstallStrategy::JsonMerge {
+                managed_keys: new, ..
+            },
         ) if new.iter().any(|key| !old.contains(key)) => current
             .filter(|bytes| {
                 !super::managed_json::parse_json_object(bytes, "expected installed JSON object")
                     .is_ok_and(|object| {
-                        new.iter()
-                            .all(|key| old.contains(key) || !object.contains_key(key))
+                        new.iter().all(|key| {
+                            old.contains(key)
+                                || adopted.is_some_and(|keys| keys.contains(key))
+                                || !object.contains_key(key)
+                        })
                     })
             })
             .map(|_| "app_strategy_json_key_occupied"),

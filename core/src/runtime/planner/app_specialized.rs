@@ -102,6 +102,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 &file.install_strategy,
                 destination,
                 current.as_deref(),
+                None,
             ) {
                 steps.push(
                     PlanStepV1::new(

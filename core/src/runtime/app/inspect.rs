@@ -177,17 +177,49 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     }
 }
 
+impl AppFile {
+    /// Render a local diff against the effective merge, preserving excluded personal settings.
+    pub fn expected_diff_content<'a>(
+        &self,
+        current: Option<&'a [u8]>,
+        desired: &'a [u8],
+    ) -> Result<std::borrow::Cow<'a, [u8]>> {
+        use std::borrow::Cow;
+        if let AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &self.install_strategy
+            && !personal_keys.is_empty()
+        {
+            if let Some(current) = current
+                && installed_json_hash(current, managed_keys)?
+                    == Some(managed_json_hash(desired, managed_keys)?)
+            {
+                return Ok(Cow::Borrowed(current));
+            }
+            return Ok(Cow::Owned(
+                super::super::managed_json::merge_managed_json_bytes(
+                    current,
+                    desired,
+                    managed_keys,
+                )?,
+            ));
+        }
+        Ok(Cow::Borrowed(desired))
+    }
+}
+
 fn strategy_label(strategy: &AppInstallStrategy) -> String {
     match strategy {
         AppInstallStrategy::Copy => "copy".into(),
-        AppInstallStrategy::JsonMerge { managed_keys } => {
+        AppInstallStrategy::JsonMerge { managed_keys, .. } => {
             format!("json-merge ({})", managed_keys.join(", "))
         }
     }
 }
 
 fn project_app_inspection(
-    assessment: AssessedAppFile,
+    mut assessment: AssessedAppFile,
     source_path: PathBuf,
     entry: Option<AppEntry>,
     occupied: bool,
@@ -195,6 +227,17 @@ fn project_app_inspection(
     installed_categories: &BTreeSet<String>,
     mode: AppInspectionMode,
 ) -> Result<AppFileInspection> {
+    if let Some(entry) = &entry
+        && let Some(review) = super::super::app_change::json_key_review(
+            &assessment.file.install_strategy,
+            entry,
+            &assessment.destination,
+            current_content.as_deref(),
+            &Default::default(),
+        )?
+    {
+        assessment.file.apply_json_review(&review);
+    }
     let manual_generator = assessment
         .file
         .generator

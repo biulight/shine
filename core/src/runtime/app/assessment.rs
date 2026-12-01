@@ -74,8 +74,14 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 }
                 let raw = if let Some(generator) = &file.generator {
                     let generator = generator.selected(&self.context.env);
+                    let explicit = match policy {
+                        AppAssessmentPolicy::Upgrade(plan) => file
+                            .reviewed_json_keys(plan, &format!("app/{}", category.name))
+                            .is_some_and(|review| !review.adopted.is_empty()),
+                        _ => true,
+                    };
                     let triggered = self.context.env.contains_key(&generator.when_env)
-                        && (!matches!(policy, AppAssessmentPolicy::Upgrade(_)) || generator.auto);
+                        && (explicit || generator.auto);
                     if preserve_errors && triggered {
                         let binding = self.generator_analysis(
                             category,
@@ -128,7 +134,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                                 category: category.name.clone(),
                                 source: file.source_rel.display().to_string(),
                                 generator: generator.clone(),
-                                explicit: !matches!(policy, AppAssessmentPolicy::Upgrade(_)),
+                                explicit,
                             },
                             observer,
                         )

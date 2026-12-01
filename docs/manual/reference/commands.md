@@ -141,7 +141,7 @@ completed removals are not undone. Review the remaining conflicts before retryin
 shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
-shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--yes]
+shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
 shine state migrate [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
@@ -191,6 +191,7 @@ can still require updated configuration or shell integration. Review the plan be
 | Option | Effect |
 | --- | --- |
 | `--pull` | Update eligible Git-managed Preset sources before checking or upgrading |
+| `--review-keys` | Interactively revisit personal JSON keys still declared by the selected App presets, including up-to-date ones. Use separately from `--yes`. |
 | `--prune-stale` | Allow removal of unchanged managed App files no longer present in the Preset |
 | `trust grant --development` | Authorize future code edits from the displayed local source |
 

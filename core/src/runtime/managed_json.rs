@@ -94,7 +94,7 @@ pub(crate) fn installed_json_hash(bytes: &[u8], managed_keys: &[String]) -> Resu
         .iter()
         .filter_map(|key| current.get(key).cloned().map(|value| (key.clone(), value)))
         .collect::<JsonMap<_, _>>();
-    if managed.is_empty() {
+    if managed.is_empty() && !managed_keys.is_empty() {
         Ok(None)
     } else {
         Ok(Some(hash_content(&serialize_json_object(&managed)?)))

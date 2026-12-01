@@ -433,9 +433,12 @@ async fn app_diff_output(_config: &Config, item: &AppInfoFile) -> Result<String>
         None => &[],
     };
 
+    let expected = item
+        .file
+        .expected_diff_content(item.current_content.as_deref(), expected)?;
     Ok(render_diff_or_note(
         current,
-        expected,
+        &expected,
         &current_path.to_string_lossy(),
         &format!(
             "expected: app/{}/{}",

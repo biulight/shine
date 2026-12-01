@@ -824,7 +824,10 @@ retained files from receipt cleanup and offers no force override.
 
 `planner/app_actions.rs` remains the approved factory entry. It validates approval before reading
 Host state, resolves each static file from the captured snapshot and initial manifest, then evaluates
-direct JSON relocation, Copy relocation, JSON merge or Copy branches in that order. Pure JSON
+direct JSON relocation, Copy relocation, JSON merge or Copy branches in that order. JSON
+ownership decisions are carried on the reviewed file step. The CLI re-reviews explicit adoptions
+before approval. Execution uses the effective managed subset and saves personal exceptions in the
+same receipt. Merge, removal and relocation journals distinguish the relevant ownership sets. Pure JSON
 subset operations come from `runtime/managed_json.rs`, shared by App hashing adapters, planners and
 executors/recovery. Its extraction changes no bytes, hashes, parsing/error order or missing/partial
 subset semantics. Host reads/writes, exact approval, journal publication and receipt transitions

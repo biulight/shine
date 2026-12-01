@@ -168,6 +168,36 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .await?;
         }
 
+        for (target, resource, key) in &request.adopt_json_keys {
+            // A retried category upgrade may already have committed this particular file.
+            let declared = categories
+                .iter()
+                .find(|category| Some(category.name.as_str()) == target.strip_prefix("app/"))
+                .and_then(|category| {
+                    category
+                        .files
+                        .iter()
+                        .find(|file| file.source_rel == Path::new(resource))
+                });
+            let source = format!("{target}/{resource}");
+            let already_managed = declared
+                .is_some_and(|file| file.install_strategy.owns_json_key(key))
+                && manifest
+                    .find_by_source(&source)
+                    .is_some_and(|entry| entry.install_strategy.owns_json_key(key));
+            if !already_managed
+                && !steps.iter().any(|s| {
+                    s.target == *target
+                        && s.resource.as_ref() == Some(resource)
+                        && s.action == PlanActionV1::Update
+                        && s.json_keys
+                            .as_ref()
+                            .is_some_and(|r| r.adopted.contains(key))
+                })
+            {
+                bail!("selected JSON setting is not available for adoption in this plan");
+            }
+        }
         Ok(PreparedAppPlan {
             plan: finish_plan(self, request.operation, state, permissions, steps)?,
             installed_categories,
@@ -343,7 +373,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
                 continue;
             }
-            let current = read_optional(self.host(), &entry.destination).await?;
+            let current = if entry.install_strategy.has_only_personal_keys() {
+                None
+            } else {
+                read_optional(self.host(), &entry.destination).await?
+            };
             let hash = match current.as_deref() {
                 Some(bytes) => installed_strategy_hash(&entry.install_strategy, bytes),
                 None => Ok(None),

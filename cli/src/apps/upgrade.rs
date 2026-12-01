@@ -58,6 +58,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result(
         prune_stale,
         verbose,
         true,
+        false,
         sep,
     )
     .await
@@ -69,6 +70,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
     prune_stale: bool,
     verbose: bool,
     yes: bool,
+    review_keys: bool,
     sep: &mut crate::output::SectionSeparator,
 ) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
     let mut renderer = TerminalRenderer::stdio_with_separator(sep);
@@ -78,6 +80,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
         prune_stale,
         verbose,
         yes,
+        review_keys,
         &mut renderer,
     )
     .await
@@ -89,6 +92,7 @@ async fn handle_upgrade_installed_target_with_reporter(
     prune_stale: bool,
     verbose: bool,
     yes: bool,
+    review_keys: bool,
     reporter: &mut dyn LifecycleReporter,
 ) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
     let reviewed = crate::lifecycle_plan::review_upgrade_plans(
@@ -100,17 +104,25 @@ async fn handle_upgrade_installed_target_with_reporter(
                 force: false,
                 purge: false,
                 prune_stale,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             config,
         )],
         yes,
         verbose,
+        review_keys,
     )
     .await?
     .into_iter()
     .next()
     .expect("one reviewed App Plan");
+    if review_keys && reviewed.converged_upgrade {
+        return Ok((
+            AppUpgradeReport::default(),
+            LifecycleResultV1::new(LifecycleOperation::Upgrade, false),
+        ));
+    }
     let prepared = crate::lifecycle_plan::PreparedAppUpgrade::prepare(config, reviewed).await?;
     handle_upgrade_installed_target_with_prepared_reporter(
         config,
@@ -333,6 +345,7 @@ mod tests {
             false,
             true,
             true,
+            false,
             &mut reporter,
         )
         .await

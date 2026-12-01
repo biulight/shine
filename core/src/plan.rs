@@ -251,7 +251,21 @@ pub enum PlanStepKindV1 {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct AppJsonKeysV1 {
+    /// Identity of the installed file observed for a new ownership decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_sha256: Option<String>,
+    /// Settings excluded from writes, hashes and uninstall.
+    pub personal: BTreeSet<String>,
+    /// Newly encountered personal settings that the CLI can offer to adopt.
+    pub newly_personal: BTreeSet<String>,
+    pub adopted: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct PlanStepV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_keys: Option<Box<AppJsonKeysV1>>,
     pub target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
@@ -274,6 +288,7 @@ impl PlanStepV1 {
             resource: resource.map(Into::into),
             action,
             kind: None,
+            json_keys: None,
             diagnostic_codes: Vec::new(),
         }
     }

@@ -513,7 +513,10 @@ fn install_strategy(file: &FileToml, context: &str) -> Result<AppInstallStrategy
             {
                 bail!("{context}: managed_keys must contain unique non-empty top-level JSON keys");
             }
-            Ok(AppInstallStrategy::JsonMerge { managed_keys: keys })
+            Ok(AppInstallStrategy::JsonMerge {
+                managed_keys: keys,
+                personal_keys: Default::default(),
+            })
         }
     }
 }
@@ -980,6 +983,7 @@ generator={script='gen.ts',runtime='bun',env=[{source='URL',target='INPUT',sensi
                 force: false,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: crate::runtime::PlanningInputVersions::default(),
             })
             .await

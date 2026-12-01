@@ -258,6 +258,7 @@ fn app_request(operation: LifecycleOperation, target: Option<&str>) -> AppPlanRe
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     }
 }
@@ -527,6 +528,7 @@ generator = { script = 'gen.sh', env = [{ source = 'ENABLE', sensitivity = 'plai
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     (runtime, request, previous, desired, backup)

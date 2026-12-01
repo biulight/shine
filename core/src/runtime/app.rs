@@ -412,7 +412,7 @@ fn plan_preserves_app_file(plan: &PlanV1, target: &str, resource: &str) -> bool 
     })
 }
 
-struct ApprovedAppInstall<'a> {
+pub(super) struct ApprovedAppInstall<'a> {
     plan: &'a PlanV1,
     approval: &'a PlanApprovalV1,
     action_irs: Vec<ActionIrV1>,
@@ -441,13 +441,14 @@ where
     /// Execute the complete App install lifecycle from one immutable preset
     /// snapshot. Generators are assessed once before the first mutation and
     /// their result is reused for installation, receipt hashing and hooks.
+    #[cfg(test)]
     pub(crate) async fn install_apps(
         &self,
         request: AppLifecycleRequest,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
-        self.install_apps_inner(request, None, observer, interaction)
+        self.install_apps_inner(request, None, None, observer, interaction)
             .await
     }
 
@@ -462,6 +463,7 @@ where
     ) -> Result<AppLifecycleReport> {
         self.install_apps_inner(
             request,
+            Some(plan),
             Some(ApprovedAppInstall {
                 plan,
                 approval,
@@ -507,6 +509,53 @@ where
         .await
     }
 
+    async fn prepare_generated_json_adoption(
+        &self,
+        approved: &mut ApprovedAppInstall<'_>,
+        assessment: &AssessedAppFile,
+        manifest: &AppManifest,
+        content: &[u8],
+    ) -> Result<()> {
+        let file = &assessment.file;
+        if file.generator.is_none() {
+            return Ok(());
+        }
+        let target = format!("app/{}", assessment.category.name);
+        if !file
+            .reviewed_json_keys(approved.plan, &target)
+            .is_some_and(|review| !review.adopted.is_empty() || !review.newly_personal.is_empty())
+        {
+            return Ok(());
+        }
+        let Some(spec) = self
+            .app_json_merge_spec(
+                approved.plan,
+                manifest,
+                &assessment.category,
+                file,
+                desired_app_hash(file, content)?,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let resource = file.source_rel.display().to_string();
+        let action = crate::action::DeclarativeActionV1::merge_managed_json(
+            format!("merge-json:{target}/{resource}"),
+            &target,
+            &resource,
+            spec,
+        );
+        approved.action_irs.push(ActionIrV1::new(
+            format!(
+                "app-json:{}:{target}/{resource}",
+                approved.plan.fingerprint()?.as_hex()
+            ),
+            vec![action],
+        ));
+        Ok(())
+    }
+
     async fn installed_app_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         match self.host.read(path).await {
             Ok(bytes) => Ok(Some(bytes)),
@@ -527,10 +576,12 @@ where
         file: &AppFile,
         content: &[u8],
         destination: &Path,
-        previous: Option<&AppEntry>,
+        previous: Option<(&AppEntry, Option<&crate::plan::AppJsonKeysV1>)>,
         dry_run: bool,
         force: bool,
     ) -> Result<InstallOutcome> {
+        let review = previous.and_then(|(_, review)| review);
+        let previous = previous.map(|(entry, _)| entry);
         let transition = previous.filter(|entry| entry.install_strategy != file.install_strategy);
         // Validate new key claims against the same object used to build the merge.
         let current = if transition.is_some() || (!dry_run && !file.install_strategy.is_copy()) {
@@ -538,12 +589,16 @@ where
         } else {
             None
         };
+        if let Some(review) = review {
+            review.validate_destination(current.as_deref())?;
+        }
         if let Some(entry) = transition {
             if let Some(code) = super::app_change::strategy_conflict(
                 entry,
                 &file.install_strategy,
                 destination,
                 current.as_deref(),
+                review.map(|r| &r.adopted),
             ) {
                 bail!("App installation strategy conflicts with the installed receipt ({code})");
             }
@@ -580,7 +635,7 @@ where
                 .await
             }
             AppInstallStrategy::JsonMerge { .. } if dry_run => Ok(InstallOutcome::DryRun),
-            AppInstallStrategy::JsonMerge { managed_keys } => {
+            AppInstallStrategy::JsonMerge { managed_keys, .. } => {
                 install_json_merge(
                     &self.host,
                     content,
@@ -601,6 +656,9 @@ where
     ) -> Result<UninstallOutcome> {
         if let Some(code) = entry.removal_conflict() {
             bail!("cannot remove this App receipt and restore its backup ({code})");
+        }
+        if entry.install_strategy.has_only_personal_keys() {
+            return Ok(UninstallOutcome::NotFound);
         }
         if dry_run {
             if let Some(code) =
@@ -629,7 +687,7 @@ where
             AppInstallStrategy::Copy => {
                 uninstall_entry_with_host(&self.host, entry, dry_run, force).await
             }
-            AppInstallStrategy::JsonMerge { managed_keys } => {
+            AppInstallStrategy::JsonMerge { managed_keys, .. } => {
                 uninstall_json_merge(&self.host, entry, dry_run, force, managed_keys).await
             }
         }
@@ -727,7 +785,9 @@ fn app_upgrade_file_report(
 pub(crate) fn desired_app_hash(file: &AppFile, content: &[u8]) -> Result<u64> {
     match &file.install_strategy {
         AppInstallStrategy::Copy => Ok(hash_content(content)),
-        AppInstallStrategy::JsonMerge { managed_keys } => managed_json_hash(content, managed_keys),
+        AppInstallStrategy::JsonMerge { managed_keys, .. } => {
+            managed_json_hash(content, managed_keys)
+        }
     }
 }
 
@@ -737,7 +797,7 @@ pub(in crate::runtime) fn installed_strategy_hash(
 ) -> Result<Option<u64>> {
     match strategy {
         AppInstallStrategy::Copy => Ok(Some(hash_content(content))),
-        AppInstallStrategy::JsonMerge { managed_keys } => {
+        AppInstallStrategy::JsonMerge { managed_keys, .. } => {
             installed_json_hash(content, managed_keys)
         }
     }
@@ -1123,7 +1183,9 @@ async fn save_manifest(
     shine_dir: &std::path::Path,
     manifest: &AppManifest,
 ) -> Result<()> {
-    let content = toml::to_string_pretty(manifest).context("failed to serialize app manifest")?;
+    let content = manifest
+        .to_receipt_toml()
+        .context("failed to serialize app manifest")?;
     host.write_atomic(&shine_dir.join("app-manifest.toml"), content.as_bytes())
         .await
         .map_err(|error| error.into_anyhow("failed to write app manifest"))
@@ -1388,9 +1450,9 @@ mod manifest_reader_tests {
             let loaded = load_manifest(&host, root).await;
             assert_eq!(host.operations(), vec![HostOperation::Read(path.clone())]);
             match input {
-                Some("schema_version = 3\n") => assert_eq!(
+                Some("schema_version = 4\n") => assert_eq!(
                     loaded.unwrap_err().to_string(),
-                    "app manifest schema version 3 is newer than this Shine supports (2)"
+                    "app manifest schema version 4 is newer than this Shine supports (3)"
                 ),
                 Some("schema_version = -1\n" | "[") => {
                     let error = loaded.unwrap_err();
@@ -1400,11 +1462,8 @@ mod manifest_reader_tests {
                 }
                 _ => {
                     let manifest = loaded.unwrap();
-                    assert_eq!(
-                        manifest.schema_version,
-                        crate::install::manifest::APP_MANIFEST_SCHEMA_VERSION
-                    );
                     let parsed: AppManifest = toml::from_str(input.unwrap_or("")).unwrap();
+                    assert_eq!(manifest.schema_version, parsed.schema_version.max(2));
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }

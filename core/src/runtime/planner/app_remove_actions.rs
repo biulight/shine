@@ -8,6 +8,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         category: &str,
         entry: &AppEntry,
     ) -> Result<bool> {
+        // A split-ownership receipt fully describes a key-only removal even when metadata changed.
+        if let crate::install::AppInstallStrategy::JsonMerge { personal_keys, .. } =
+            &entry.install_strategy
+            && !personal_keys.is_empty()
+        {
+            return Ok(!entry.requires_admin && entry.backup.is_none());
+        }
         Ok(self.parse_app_category(category)?.is_some_and(|category| {
             category
                 .files
@@ -124,6 +131,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         operation: &str,
         force: bool,
     ) -> Result<Option<ActionIrV1>> {
+        if entry.install_strategy.has_only_personal_keys() {
+            return Ok(None);
+        }
         let metadata = match self.host().metadata(&entry.destination).await {
             Ok(metadata) if metadata.kind == FileKind::File => metadata,
             Ok(_) => return Ok(None),
@@ -137,8 +147,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         };
         let target = format!("app/{category}");
         let action_identity = format!("{target}/{resource}");
-        if let crate::install::AppInstallStrategy::JsonMerge { managed_keys } =
-            &entry.install_strategy
+        if let crate::install::AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &entry.install_strategy
         {
             if entry.requires_admin || entry.backup.is_some() {
                 return Ok(None);
@@ -158,6 +170,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 target,
                 resource,
                 ManagedJsonRemoveSpecV1 {
+                    personal_keys: personal_keys.clone(),
                     destination: entry.destination.clone(),
                     original_mode: metadata.unix_mode,
                     original_hash: crate::install::hash_content(&current),

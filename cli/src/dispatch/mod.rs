@@ -154,6 +154,7 @@ async fn run_command(cli: Cli) -> Result<()> {
                 cmd.verbose,
                 cmd.prune_stale,
                 cmd.yes,
+                cmd.review_keys,
             )
             .await
         }

@@ -13,9 +13,10 @@ struct PreparedInstall {
     admin_authorized: bool,
 }
 impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> {
-    pub(in super::super) async fn install_apps_inner(
+    pub(in crate::runtime) async fn install_apps_inner(
         &self,
         request: AppLifecycleRequest,
+        plan: Option<&PlanV1>,
         mut approved: Option<ApprovedAppInstall<'_>>,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
@@ -26,7 +27,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             assessed,
             admin_authorized,
         } = self
-            .prepare_app_install(&request, approved.as_ref(), observer, interaction)
+            .prepare_app_install(&request, plan, observer, interaction)
             .await?;
         for assessment in assessed {
             self.install_app_file(
@@ -52,7 +53,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
     async fn prepare_app_install(
         &self,
         request: &AppLifecycleRequest,
-        approved: Option<&ApprovedAppInstall<'_>>,
+        plan: Option<&PlanV1>,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<PreparedInstall> {
@@ -98,13 +99,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         // Preserve steps have no execution authority, including generator code.
         // Remove their files before assessment, not merely before the final write.
         let mut execution_categories = categories.clone();
-        if let Some(approved) = approved {
+        if let Some(plan) = plan {
             for category in &mut execution_categories {
                 let target = format!("app/{}", category.name);
                 let mut selected = Vec::new();
-                for file in std::mem::take(&mut category.files) {
+                for mut file in std::mem::take(&mut category.files) {
                     let resource = file.source_rel.display().to_string();
-                    if !plan_preserves_app_file(approved.plan, &target, &resource) {
+                    if !plan_preserves_app_file(plan, &target, &resource) {
+                        if let Some(review) = file.reviewed_json_keys(plan, &target) {
+                            file.apply_json_review(review);
+                        }
                         selected.push(file);
                         continue;
                     }
@@ -252,6 +256,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         };
         let previous = manifest.find_by_dest(&assessment.destination).cloned();
         let resource = source.display().to_string();
+        if let Some(approved) = approved.as_mut() {
+            self.prepare_generated_json_adoption(approved, &assessment, manifest, content)
+                .await?;
+        }
         let action_index = approved.as_ref().and_then(|approved| {
                 approved.action_irs.iter().position(|ir| {
                     matches!(ir.actions.as_slice(), [action] if action.target == target && action.resource == resource)
@@ -311,7 +319,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 &assessment.file,
                 content,
                 &assessment.destination,
-                previous.as_ref(),
+                previous.as_ref().map(|entry| {
+                    (
+                        entry,
+                        approved
+                            .as_ref()
+                            .and_then(|a| assessment.file.reviewed_json_keys(a.plan, &target)),
+                    )
+                }),
                 request.dry_run,
                 request.force,
             )

@@ -22,11 +22,14 @@ where
                 force: request.force,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
         let rows = self.secret_report_rows(&plan, true)?;
-        let mut report = self.install_apps(request, observer, interaction).await?;
+        let mut report = self
+            .install_apps_inner(request, Some(&plan), None, observer, interaction)
+            .await?;
         for row in &rows {
             report.lifecycle.push(self.secret_report_outcome(row));
         }
@@ -55,6 +58,7 @@ where
                 force: request.force,
                 purge: request.purge,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;

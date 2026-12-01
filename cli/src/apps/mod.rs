@@ -12,7 +12,7 @@ pub use build::{handle_build_approved, handle_unbuild_approved};
 #[doc(hidden)]
 pub use info::handle_list_with_presets_note;
 pub use info::{handle_info, handle_list};
-pub(crate) use info::{print_categories, print_info, print_info_note};
+pub(crate) use info::{print_categories, print_info, print_info_note, reviewable_personal_keys};
 pub use install::handle_install_approved;
 pub use metadata::{
     AppCategory, AppDestinationRoot, AppFile, AppGenerator, AppHook, AppListMode,
@@ -333,6 +333,7 @@ mod tests {
             prune_stale,
             false,
             true,
+            false,
             &mut sep,
         )
         .await?;

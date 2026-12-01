@@ -97,6 +97,7 @@ async fn inventory(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -
                 purge: true,
                 force: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: Default::default(),
             })
             .await?,

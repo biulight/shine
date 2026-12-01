@@ -48,6 +48,7 @@ where
                     previous_receipt_hash,
                     desired_managed_hash,
                     managed_keys,
+                    ..
                 },
                 RollbackSupportV1::RestoreJsonKeysIfUnchanged,
             ) => (
@@ -115,6 +116,19 @@ where
                 None
             }
         };
+        if let Some(review) = plan
+            .steps
+            .iter()
+            .find(|s| s.target == action.target && s.resource.as_deref() == Some(&action.resource))
+            .and_then(|s| s.json_keys.as_deref())
+        {
+            review.validate_destination(original.as_deref())?;
+            if managed_keys.iter().any(|key| review.personal.contains(key))
+                || !review.adopted.iter().all(|key| managed_keys.contains(key))
+            {
+                bail!("managed JSON action disagrees with reviewed ownership");
+            }
+        }
         let merged = merge_managed_json_bytes(original.as_deref(), source, &managed_keys)?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;

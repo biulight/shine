@@ -293,7 +293,10 @@ async fn save_previous_json_receipt(
                 &managed_keys,
             )
             .unwrap(),
-            install_strategy: crate::install::AppInstallStrategy::JsonMerge { managed_keys },
+            install_strategy: crate::install::AppInstallStrategy::JsonMerge {
+                managed_keys,
+                personal_keys: Default::default(),
+            },
             uses_env: false,
             requires_admin: false,
         }],
@@ -301,6 +304,80 @@ async fn save_previous_json_receipt(
     .save(runtime.host(), &runtime.context().shine_dir)
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_json_key_choice_restores_only_the_reviewed_subset_and_can_retry() {
+    for (adopt, generated) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut metadata = "dest = '~/.config/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'settings.json'\ninstall_mode='json-merge'\nmanaged_keys=['proxy','size']\n".to_owned();
+        if generated {
+            metadata.push_str("generator={script='generate.sh',when_env='DISABLED',env=[{source='DISABLED',sensitivity='plain'}]}\n");
+        }
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("app/demo/shine.toml", metadata.into_bytes())
+            .file("app/demo/generate.sh", b"# fallback only".to_vec())
+            .file(
+                "app/demo/settings.json",
+                br#"{"proxy":"next","size":14}"#.to_vec(),
+            )
+            .build();
+        let runtime = runtime(snapshot);
+        let destination = runtime
+            .context()
+            .home_dir
+            .join(".config/demo/settings.json");
+        let current = br#"{"proxy":"previous","size":18}"#;
+        runtime.host().put_file(&destination, current.to_vec());
+        save_previous_json_receipt(&runtime, &destination).await;
+        let mut request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+        let keep_plan = runtime.plan_apps(request.clone()).await.unwrap();
+        let keep = PlanApprovalV1::for_reviewed_plan(&keep_plan).unwrap();
+        if adopt {
+            request.adopt_json_keys.insert((
+                "app/demo".into(),
+                "settings.json".into(),
+                "size".into(),
+            ));
+        }
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert_eq!(keep.validate(&plan).is_err(), adopt);
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let receipt = runtime.context().shine_dir.join("app-manifest.toml");
+        runtime.host().fail_write_after(&receipt, 0);
+        assert_upgrade_fails(&runtime, request.clone(), &approval).await;
+        let edited =
+            serde_json::json!({"proxy":"next","size":if adopt {14} else {21},"other":"personal"});
+        runtime
+            .host()
+            .put_file(&destination, serde_json::to_vec(&edited).unwrap());
+        let recovery = runtime.plan_app_operation_recovery().await.unwrap();
+        assert!(recovery.is_ready());
+        approve_and_recover_app(&runtime, &recovery).await;
+        let restored: serde_json::Value =
+            serde_json::from_slice(&runtime.host().read(&destination).await.unwrap()).unwrap();
+        assert_eq!(
+            restored,
+            serde_json::json!({"proxy":"previous","size":if adopt {18} else {21},"other":"personal"})
+        );
+        let retry = runtime.plan_apps(request.clone()).await.unwrap();
+        assert!(approval.validate(&retry).is_err());
+        runtime
+            .upgrade_apps_approved(
+                request,
+                &PlanApprovalV1::for_reviewed_plan(&retry).unwrap(),
+                AppApprovedUpgradeOptions::default(),
+                &mut crate::runtime::NullObserver,
+                &mut Interaction,
+            )
+            .await
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&runtime.host().read(&destination).await.unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"proxy":"next","size":if adopt {14} else {21},"other":"personal"})
+        );
+    }
 }
 
 #[tokio::test]
@@ -863,6 +940,7 @@ async fn app_upgrade_update_completion_keeps_receipt_before_commit_and_recovers_
                     br#"{"managed":2}"#.as_slice(),
                     AppInstallStrategy::JsonMerge {
                         managed_keys: vec!["managed".into()],
+                        personal_keys: Default::default(),
                     },
                 )
             } else {
@@ -874,7 +952,7 @@ async fn app_upgrade_update_completion_keeps_receipt_before_commit_and_recovers_
             };
             let hash = |bytes: &[u8]| match &strategy {
                 AppInstallStrategy::Copy => hash_content(bytes),
-                AppInstallStrategy::JsonMerge { managed_keys } => {
+                AppInstallStrategy::JsonMerge { managed_keys, .. } => {
                     crate::runtime::managed_json::managed_json_hash(bytes, managed_keys).unwrap()
                 }
             };

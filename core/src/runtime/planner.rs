@@ -92,6 +92,8 @@ impl PlanningInputVersions {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPlanRequest {
+    /// Explicitly adopt these (App target, source, top-level key) selections.
+    pub adopt_json_keys: BTreeSet<(String, String, String)>,
     pub operation: LifecycleOperation,
     pub target: Option<String>,
     pub force: bool,

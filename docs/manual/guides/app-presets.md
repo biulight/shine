@@ -59,6 +59,22 @@ Some presets convert JSONC or supported JSON5 to JSON, fill `@@VAR_NAME@@` from 
 only selected JSON keys. Updates compare the installed result with the processed configuration;
 settings outside managed JSON keys are preserved.
 
+When `shine upgrade app/<CATEGORY>` first encounters an existing setting newly declared by the
+preset, you can keep your value, adopt the preset value, or cancel the upgrade. For example, press
+Enter to keep your font size of 18 while the theme updates. Choosing the suggested 14 gives Shine
+ownership of the key. Uninstall keeps personal keys and removes adopted keys, even if their values
+were identical when you chose. For multiple settings, choose each one by file and review the
+combined choices before applying. Cancelling at any setting discards all choices from this upgrade.
+
+Shine remembers your choice. An unattended upgrade with `--yes` reports new personal settings
+and keeps them. Reinstalling with `--replace-managed` also preserves personal keys.
+Use `shine app info <CATEGORY>` to see ownership. To reconsider personal keys that the preset
+still declares, run an interactive upgrade, even if the category is already up to date:
+
+```bash
+shine upgrade app/<CATEGORY> --review-keys
+```
+
 ### Refresh generated configuration {#generated-files-and-surge-uri-subscriptions}
 
 Some presets generate files from inputs such as subscription URLs. Ordinary `list`, `info`, and
@@ -160,9 +176,7 @@ approval: missing or changed backups may need manual repair, and these moves are
 `shine app recover`.
 
 If a static file changes both destination and install mode, uninstall the old installation before
-installing at the new path. When a JSON merge preset adds a managed key that already exists in
-your file, keep the previous key list if you want to manage the setting yourself. To let the
-preset manage it, save the setting elsewhere, remove the key from the destination, and retry.
+installing at the new path.
 
 If a preset switches from merging JSON keys to copying the whole file, Shine stops when the
 destination contains settings outside its managed keys. Keep JSON merge if the application still
@@ -186,8 +200,9 @@ delete recovery state manually. Automation can use `shine app recover --yes` aft
 
 ### Use an older Shine version {#upgrade-and-downgrade}
 
-Shine 2.8 and later save App installation records that 2.7.x and earlier cannot read. Before
-switching to an older version:
+Shine 2.8 and later save App installation records that 2.7.x and earlier cannot read. Once you
+keep a JSON setting personal, use a version that understands that choice to manage or uninstall
+the App. Before switching to an older version:
 
 1. Back up configuration you want to keep. Use the newer binary to resolve protected files and
    pending recovery, then preview and complete App uninstall.

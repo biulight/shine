@@ -55,7 +55,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         explicit_file: bool,
     ) -> Result<Vec<SelectedRefreshFile>> {
         let mut selected = Vec::new();
-        for file in candidates {
+        for mut file in candidates {
             let destination = self.app_destination(category, &file)?;
             let latest = manifest.find_by_source(&file.logical_source(&category.name));
             if explicit_file && latest.is_some_and(|entry| entry.destination != destination) {
@@ -83,6 +83,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 continue;
             };
+            if let AppInstallStrategy::JsonMerge { personal_keys, .. } = &entry.install_strategy
+                && let AppInstallStrategy::JsonMerge {
+                    managed_keys,
+                    personal_keys: retained,
+                } = &mut file.install_strategy
+            {
+                retained.clone_from(personal_keys);
+                managed_keys.retain(|key| !retained.contains(key));
+            }
             selected.push(SelectedRefreshFile {
                 file,
                 destination,

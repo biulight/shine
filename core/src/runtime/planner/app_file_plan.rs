@@ -63,6 +63,96 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             AppFileAssessment::Ready(observed) => observed,
         };
+        let mut file = file.clone();
+        let resource = file.source_rel.display().to_string();
+        let target = &observed.target;
+        let adopt = inputs
+            .request
+            .adopt_json_keys
+            .iter()
+            .filter(|(t, r, _)| t == target && r == &resource)
+            .map(|(_, _, k)| k.clone())
+            .collect();
+        let review = observed
+            .entry
+            .map(|entry| {
+                super::super::app_change::json_key_review(
+                    &file.install_strategy,
+                    entry,
+                    &destination,
+                    observed.current.as_deref(),
+                    &adopt,
+                )
+            })
+            .transpose()?
+            .flatten();
+        if let Some(review) = &review {
+            file.apply_json_review(review);
+        }
+        if let Some(diagnostic) = inputs
+            .manifest
+            .find_by_dest(&destination)
+            .and_then(|entry| {
+                strategy_conflict(
+                    entry,
+                    &file.install_strategy,
+                    &destination,
+                    observed.current.as_deref(),
+                    review.as_ref().map(|r| &r.adopted),
+                )
+            })
+        {
+            steps.push(
+                PlanStepV1::new(target, Some(resource), PlanActionV1::Blocked)
+                    .with_diagnostic_code(diagnostic),
+            );
+            return Ok(false);
+        }
+        if file.generator.is_some()
+            && review
+                .as_ref()
+                .is_some_and(|r| !r.newly_personal.is_empty() || !r.adopted.is_empty())
+            && !file.requires_admin
+            && observed.entry.is_some_and(|e| {
+                e.destination == destination && !e.requires_admin && e.backup.is_none()
+            })
+        {
+            if observed.current.is_some()
+                && self
+                    .host()
+                    .metadata(&destination)
+                    .await
+                    .map_err(|e| e.into_anyhow("observing JSON ownership destination"))?
+                    .kind
+                    != FileKind::File
+            {
+                steps.push(
+                    PlanStepV1::new(target, Some(resource), PlanActionV1::Blocked)
+                        .with_diagnostic_code("app_json_destination_not_regular"),
+                );
+                return Ok(false);
+            }
+            let rollback = crate::action::managed_file_rollback_path(&destination);
+            capture_path_state(
+                self.host(),
+                state,
+                format!("update-rollback:{}", observed.source),
+                &rollback,
+            )
+            .await?;
+            if inputs.manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await?
+            {
+                steps.push(
+                    PlanStepV1::new(target, Some(resource), PlanActionV1::Blocked)
+                        .with_diagnostic_code("app_update_rollback_occupied"),
+                );
+                return Ok(false);
+            }
+            add_app_journal_permissions(self.context(), permissions);
+            add_app_update_permissions(self.context(), permissions, &destination, &rollback);
+        }
+        let target = target.clone();
+        let file = &file;
         let mut planning = AppFilePlanning {
             state,
             permissions,
@@ -78,13 +168,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     "missing",
                 )?;
             } else {
-                return self
+                let changed = self
                     .plan_generated_app_file(file, generator, inputs, observed, &mut planning)
-                    .await;
+                    .await?;
+                attach_json_review(steps, &target, &resource, review);
+                return Ok(changed);
             }
         }
-        self.plan_static_app_file(file, inputs, observed, &mut planning)
-            .await
+        let changed = self
+            .plan_static_app_file(file, inputs, observed, &mut planning)
+            .await?;
+        attach_json_review(steps, &target, &resource, review);
+        Ok(changed)
     }
 
     async fn observe_app_file<'a>(
@@ -228,7 +323,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if matches!(
             request.operation,
             LifecycleOperation::Update | LifecycleOperation::Upgrade
-        ) && file
+        ) && !request.adopt_json_keys.iter().any(|(target, resource, _)| {
+            target == &format!("app/{}", category.name) && Path::new(resource) == file.source_rel
+        }) && file
             .generator
             .as_ref()
             .is_some_and(|generator| !generator.selected(&self.context().env).auto)
@@ -236,19 +333,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             return Ok(AppFileAssessment::Stop {
                 action: PlanActionV1::None,
                 diagnostic: "app_manual_refresh_required",
-            });
-        }
-        if let Some(diagnostic) = direct.and_then(|owner| {
-            strategy_conflict(
-                owner,
-                &file.install_strategy,
-                &destination,
-                current.as_deref(),
-            )
-        }) {
-            return Ok(AppFileAssessment::Stop {
-                action: PlanActionV1::Blocked,
-                diagnostic,
             });
         }
         Ok(AppFileAssessment::Ready(ObservedAppFile {
@@ -261,5 +345,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             occupied,
             user_modified,
         }))
+    }
+}
+
+fn attach_json_review(
+    steps: &mut [PlanStepV1],
+    target: &str,
+    resource: &str,
+    review: Option<crate::plan::AppJsonKeysV1>,
+) {
+    if let Some(step) = steps
+        .iter_mut()
+        .rev()
+        .find(|s| s.target == target && s.resource.as_deref() == Some(resource))
+    {
+        step.json_keys = review.map(Box::new);
     }
 }

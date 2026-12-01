@@ -188,7 +188,9 @@ bugs. Check this list before changing the modules named in each entry.
 - **App strategy changes preserve the installed ownership boundary.** At the same destination,
   whole-file copy may replace a merged JSON object only when every remaining key belongs to the
   installed receipt. A copy receipt with a backup must restore it before switching to JSON merge.
-  Expanding the managed set may claim only absent keys. Key order has no ownership meaning,
+  Expanding the managed set claims absent keys or keys explicitly adopted in the approved Plan.
+  Record declined occupied keys in the same receipt, exclude them from subset hashes and removal,
+  and retain their personal status even if their value changes or disappears. Key order has no ownership meaning,
   including in older receipts and journals. Initial adoption of matching JSON keys writes a receipt.
   A strategy change needs a receipt update even when the desired bytes already match. Refresh
   compares installed bytes using the recorded strategy. Refresh and artifact apply/remove check
@@ -804,7 +806,7 @@ bugs. Check this list before changing the modules named in each entry.
   paths. A freshly reviewed recovery Plan requests Administrator only when its exact safe state
   changes one of those paths; receipt-only repair and journal cleanup do not. CLI recovery obtains
   authorization after Plan approval and before mutation.
-- **App JSON merge owns declared keys, never the whole object.** Install/update and ordinary or
+- **App JSON merge owns the managed keys in its receipt.** Install/update and ordinary or
   forced removal bind the exact pre-operation JSON file as same-directory rollback material, but
   recovery reads it only to restore declared unique top-level keys into the current object. It must
   preserve every current unrelated value. Creation at an absent path removes the whole file only

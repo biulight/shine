@@ -77,6 +77,7 @@ pub(super) fn matching_app_receipt(
                     && entry.requires_admin == *desired_requires_admin
             }
             ActionKindV1::RelocateManagedJson {
+                personal_keys,
                 desired_destination,
                 desired_managed_hash,
                 desired_managed_keys,
@@ -89,11 +90,13 @@ pub(super) fn matching_app_receipt(
                     && entry.install_strategy
                         == AppInstallStrategy::JsonMerge {
                             managed_keys: desired_managed_keys.clone(),
+                            personal_keys: personal_keys.clone(),
                         }
                     && entry.uses_env == *desired_uses_env
                     && !entry.requires_admin
             }
             ActionKindV1::MergeManagedJson {
+                personal_keys,
                 destination,
                 desired_managed_hash,
                 managed_keys,
@@ -105,6 +108,7 @@ pub(super) fn matching_app_receipt(
                     && entry.install_strategy
                         == AppInstallStrategy::JsonMerge {
                             managed_keys: managed_keys.clone(),
+                            personal_keys: personal_keys.clone(),
                         }
                     && !entry.requires_admin
             }
@@ -156,6 +160,7 @@ pub(super) fn matching_previous_app_receipt(
         });
     }
     if let ActionKindV1::RelocateManagedJson {
+        previous_personal_keys,
         previous_destination,
         previous_receipt_hash,
         previous_managed_keys,
@@ -170,12 +175,15 @@ pub(super) fn matching_previous_app_receipt(
                 && entry.install_strategy
                     == AppInstallStrategy::JsonMerge {
                         managed_keys: previous_managed_keys.clone(),
+                        personal_keys: previous_personal_keys.clone(),
                     }
                 && entry.uses_env == *previous_uses_env
                 && !entry.requires_admin
         });
     }
     if let ActionKindV1::MergeManagedJson {
+        previous_strategy,
+        personal_keys,
         destination,
         previous_receipt_hash: Some(previous_receipt_hash),
         managed_keys,
@@ -187,13 +195,17 @@ pub(super) fn matching_previous_app_receipt(
                 && entry.content_hash == *previous_receipt_hash
                 && entry.backup.is_none()
                 && entry.install_strategy
-                    == AppInstallStrategy::JsonMerge {
-                        managed_keys: managed_keys.clone(),
-                    }
+                    == previous_strategy
+                        .clone()
+                        .unwrap_or_else(|| AppInstallStrategy::JsonMerge {
+                            managed_keys: managed_keys.clone(),
+                            personal_keys: personal_keys.clone(),
+                        })
                 && !entry.requires_admin
         });
     }
     if let ActionKindV1::RemoveManagedJson {
+        personal_keys,
         destination,
         receipt_managed_hash,
         managed_keys,
@@ -208,6 +220,7 @@ pub(super) fn matching_previous_app_receipt(
                 && entry.install_strategy
                     == AppInstallStrategy::JsonMerge {
                         managed_keys: managed_keys.clone(),
+                        personal_keys: personal_keys.clone(),
                     }
                 && entry.uses_env == *uses_env
                 && !entry.requires_admin
@@ -326,6 +339,7 @@ pub(super) fn previous_removed_app_receipt(
             requires_admin,
         ),
         ActionKindV1::RemoveManagedJson {
+            personal_keys,
             destination,
             receipt_managed_hash,
             managed_keys,
@@ -339,6 +353,7 @@ pub(super) fn previous_removed_app_receipt(
                 content_hash: *receipt_managed_hash,
                 install_strategy: AppInstallStrategy::JsonMerge {
                     managed_keys: managed_keys.clone(),
+                    personal_keys: personal_keys.clone(),
                 },
                 uses_env: *uses_env,
                 requires_admin: false,
@@ -598,9 +613,9 @@ mod manifest_reader_tests {
             let loaded = load_app_manifest_receipts(&host, root).await;
             assert_eq!(host.operations(), vec![HostOperation::Read(path.clone())]);
             match input {
-                Some("schema_version = 3\n") => assert_eq!(
+                Some("schema_version = 4\n") => assert_eq!(
                     loaded.unwrap_err().to_string(),
-                    "app manifest schema version 3 is newer than this Shine supports (2)"
+                    "app manifest schema version 4 is newer than this Shine supports (3)"
                 ),
                 Some("schema_version = -1\n" | "[") => {
                     let error = loaded.unwrap_err();
@@ -611,11 +626,8 @@ mod manifest_reader_tests {
                 _ => {
                     let (manifest, raw) = loaded.unwrap();
                     assert_eq!(raw.as_deref(), input.map(str::as_bytes));
-                    assert_eq!(
-                        manifest.schema_version,
-                        crate::install::manifest::APP_MANIFEST_SCHEMA_VERSION
-                    );
                     let parsed: AppManifest = toml::from_str(input.unwrap_or("")).unwrap();
+                    assert_eq!(manifest.schema_version, parsed.schema_version.max(2));
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }

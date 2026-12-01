@@ -51,6 +51,7 @@ async fn handle_uninstall_with_reporter(
         force,
         purge: true,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     let reviewed = if dry_run {
@@ -272,7 +273,7 @@ fn uninstall_impact_lines(
 ) -> Vec<String> {
     use shine_core::install::AppInstallStrategy;
     match &file.uninstall_strategy {
-        Some(AppInstallStrategy::JsonMerge { managed_keys }) => vec![format!(
+        Some(AppInstallStrategy::JsonMerge { managed_keys, .. }) => vec![format!(
             "    Would remove {} receipt-owned JSON keys and the installation receipt; unrelated keys remain.",
             managed_keys.len()
         )],
@@ -446,6 +447,7 @@ mod tests {
                 install_strategy: if mode == 2 {
                     AppInstallStrategy::JsonMerge {
                         managed_keys: vec!["managed".into()],
+                        personal_keys: Default::default(),
                     }
                 } else {
                     AppInstallStrategy::Copy
@@ -892,6 +894,7 @@ mod tests {
                     install_strategy: if json_merge {
                         AppInstallStrategy::JsonMerge {
                             managed_keys: vec!["managed".into()],
+                            personal_keys: Default::default(),
                         }
                     } else {
                         AppInstallStrategy::Copy

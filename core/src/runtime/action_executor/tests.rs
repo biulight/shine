@@ -170,6 +170,8 @@ fn json_merge_action_ir(
             "app/demo",
             "config",
             ManagedJsonMergeSpecV1 {
+                personal_keys: Default::default(),
+                previous_strategy: None,
                 destination,
                 original_mode: original.map(|_| 0o100644),
                 original_hash: original.map(hash_content),
@@ -194,6 +196,7 @@ fn json_remove_action_ir(
             "app/demo",
             "config",
             ManagedJsonRemoveSpecV1 {
+                personal_keys: Default::default(),
                 destination,
                 original_mode: Some(0o100644),
                 original_hash: hash_content(current),
@@ -460,6 +463,7 @@ async fn save_json_receipt(runtime: &CoreRuntime<InMemoryHost>, source: &[u8]) {
             content_hash: managed_json_hash(source, &json_keys()).unwrap(),
             install_strategy: AppInstallStrategy::JsonMerge {
                 managed_keys: json_keys(),
+                personal_keys: Default::default(),
             },
             uses_env: false,
             requires_admin: false,

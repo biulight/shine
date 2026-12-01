@@ -165,7 +165,8 @@ async fn explicit_refresh_checks_the_copy_receipt_before_adopting_json_keys() {
     assert_eq!(
         entry.install_strategy,
         AppInstallStrategy::JsonMerge {
-            managed_keys: vec!["key".into()]
+            managed_keys: vec!["key".into()],
+            personal_keys: Default::default()
         }
     );
     assert_eq!(
@@ -644,6 +645,7 @@ async fn refresh_waiting_on_lock_never_recovers_an_interrupted_operation_implici
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: Default::default(),
     };
     let approval =

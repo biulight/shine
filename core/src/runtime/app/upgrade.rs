@@ -220,6 +220,15 @@ where
                     .await?;
             }
         }
+        for category in &mut categories {
+            for file in &mut category.files {
+                if let Some(review) =
+                    file.reviewed_json_keys(&prepared.plan, &format!("app/{}", category.name))
+                {
+                    file.apply_json_review(review);
+                }
+            }
+        }
         validate_app_destinations(self, &categories)?;
         let assessments = self
             .assess_app_files(
@@ -283,6 +292,10 @@ where
             .generator
             .as_ref()
             .is_some_and(|generator| !generator.auto)
+            && !assessment
+                .file
+                .reviewed_json_keys(approved.plan, &format!("app/{category_name}"))
+                .is_some_and(|r| !r.adopted.is_empty())
         {
             report.skipped += 1;
             report.lifecycle.push(
@@ -381,6 +394,8 @@ where
         }
         let target = format!("app/{category_name}");
         let resource = assessment.file.source_rel.display().to_string();
+        self.prepare_generated_json_adoption(approved, &assessment, manifest, content)
+            .await?;
         let action_index = approved.action_irs.iter().position(|ir| {
                 matches!(ir.actions.as_slice(), [action] if action.target == target && action.resource == resource)
             });
@@ -454,7 +469,12 @@ where
                 &assessment.file,
                 content,
                 &desired_destination,
-                (!relocated).then_some(&entry),
+                (!relocated).then(|| {
+                    (
+                        &entry,
+                        assessment.file.reviewed_json_keys(approved.plan, &target),
+                    )
+                }),
                 false,
                 false,
             )
@@ -725,6 +745,8 @@ where
             };
             journal_execution = Some(execution);
             outcome
+        } else if approved_remove && entry.install_strategy.has_only_personal_keys() {
+            UninstallOutcome::NotFound
         } else if approved_remove {
             match self.host.metadata(&entry.destination).await {
                 Err(error) if error.is_not_found() && entry.backup.is_none() => {

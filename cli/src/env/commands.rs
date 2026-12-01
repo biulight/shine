@@ -111,7 +111,7 @@ pub async fn handle_list(config: &Config, reveal: bool) -> Result<()> {
     Ok(())
 }
 
-fn is_sensitive_env_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     [
         "SECRET",

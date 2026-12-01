@@ -515,6 +515,7 @@ async fn approved_app_upgrade_journals_key_owned_json_relocation() {
             .unwrap(),
             install_strategy: crate::install::AppInstallStrategy::JsonMerge {
                 managed_keys: managed_keys.clone(),
+                personal_keys: Default::default(),
             },
             uses_env: false,
             requires_admin: false,
@@ -2011,7 +2012,10 @@ async fn approved_app_upgrade_prune_journals_stale_json_keys() {
                 &managed_keys,
             )
             .unwrap(),
-            install_strategy: crate::install::AppInstallStrategy::JsonMerge { managed_keys },
+            install_strategy: crate::install::AppInstallStrategy::JsonMerge {
+                managed_keys,
+                personal_keys: Default::default(),
+            },
             uses_env: false,
             requires_admin: false,
         }],

@@ -70,7 +70,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         );
                         continue;
                     }
-                    let current = read_optional(self.host(), &entry.destination).await?;
+                    let current = if entry.install_strategy.has_only_personal_keys() {
+                        None
+                    } else {
+                        read_optional(self.host(), &entry.destination).await?
+                    };
                     let current_matches_receipt = current.as_deref().is_none_or(|bytes| {
                         installed_strategy_hash(&entry.install_strategy, bytes)
                             .ok()

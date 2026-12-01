@@ -756,6 +756,7 @@ mod tests {
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: crate::runtime::PlanningInputVersions::default(),
         }
     }

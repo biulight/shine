@@ -19,6 +19,7 @@ pub async fn handle_config_upgrade(
     verbose: bool,
     prune_stale: bool,
     yes: bool,
+    review_keys: bool,
 ) -> Result<()> {
     let (canonical, compatibility) =
         crate::preset_migration::prepare_upgrade_target(config, target).await?;
@@ -30,8 +31,16 @@ pub async fn handle_config_upgrade(
         );
     }
     if let (Some(target), Some(canonical)) = (target, canonical) {
-        return handle_config_target_upgrade(config, target, &canonical, verbose, prune_stale, yes)
-            .await;
+        return handle_config_target_upgrade(
+            config,
+            target,
+            &canonical,
+            verbose,
+            prune_stale,
+            yes,
+            review_keys,
+        )
+        .await;
     }
     if verbose {
         println!("{}", colors::bold("Upgrading installed configs"));
@@ -49,8 +58,13 @@ pub async fn handle_config_upgrade(
         upgrade_plan_requests(config, None, prune_stale).await?,
         yes,
         verbose,
+        review_keys,
     )
     .await?;
+    if review_keys && reviewed.iter().all(|plan| plan.converged_upgrade) {
+        println!("{}", colors::dim("Nothing to upgrade."));
+        return Ok(());
+    }
     let prepared = crate::lifecycle_plan::prepare_upgrade_plans(config, reviewed).await?;
 
     let (shell_report, shell_lifecycle) =
@@ -137,6 +151,7 @@ pub(crate) async fn finish_converged_upgrade(
     target: Option<&str>,
     prune_stale: bool,
     verbose: bool,
+    review_keys: bool,
 ) -> Result<bool> {
     let (canonical, compatibility) =
         crate::preset_migration::prepare_upgrade_target(config, target).await?;
@@ -147,6 +162,7 @@ pub(crate) async fn finish_converged_upgrade(
         config,
         upgrade_plan_requests(config, canonical.as_deref(), prune_stale).await?,
         verbose,
+        review_keys,
     )
     .await
 }
@@ -180,6 +196,7 @@ async fn upgrade_plan_requests(
                 force: false,
                 purge: false,
                 prune_stale,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             config,
@@ -239,6 +256,7 @@ async fn target_upgrade_request(
                 force: false,
                 purge: false,
                 prune_stale,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             config,
@@ -268,6 +286,7 @@ async fn handle_config_target_upgrade(
     verbose: bool,
     prune_stale: bool,
     yes: bool,
+    review_keys: bool,
 ) -> Result<()> {
     if target.trim().is_empty() {
         bail!("upgrade target must not be empty");
@@ -294,6 +313,11 @@ async fn handle_config_target_upgrade(
         failed,
         restart_hints,
     } = match request {
+        _ if review_keys
+            && !matches!(request, crate::lifecycle_plan::LifecyclePlanRequest::App(_)) =>
+        {
+            bail!("`--review-keys` applies only to App settings");
+        }
         crate::lifecycle_plan::LifecyclePlanRequest::Sys(request) => {
             let (report, lifecycle) =
                 Box::pin(sys::handle_upgrade_managed_target_with_result_approved(
@@ -314,6 +338,7 @@ async fn handle_config_target_upgrade(
                     prune_stale,
                     verbose,
                     yes,
+                    review_keys,
                     &mut sep,
                 ))
                 .await?;

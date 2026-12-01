@@ -346,6 +346,7 @@ async fn handle_upgrade_installed_target_with_reporter(
         )],
         yes,
         verbose,
+        false,
     )
     .await?
     .into_iter()

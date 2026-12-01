@@ -148,6 +148,44 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
         colors::symbol(symbol),
         escape_controls(&path_display::format(source))
     );
+    if let Some(entry) = &inspection.manifest_entry
+        && let shine_core::install::AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &entry.install_strategy
+    {
+        let names = |keys: Vec<&String>| {
+            keys.into_iter()
+                .map(|k| escape_controls(k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !managed_keys.is_empty() {
+            println!(
+                "{detail_indent}Shine manages: {}",
+                names(managed_keys.iter().collect())
+            );
+        }
+        if !personal_keys.is_empty() {
+            println!(
+                "{detail_indent}Personal (kept on uninstall): {}",
+                names(personal_keys.iter().collect())
+            );
+        }
+        if let shine_core::install::AppInstallStrategy::JsonMerge {
+            personal_keys: next,
+            ..
+        } = &inspection.file.install_strategy
+        {
+            let new = next.difference(personal_keys).collect::<Vec<_>>();
+            if !new.is_empty() {
+                println!(
+                    "{detail_indent}Personal (choose on upgrade): {}",
+                    names(new)
+                );
+            }
+        }
+    }
     if let Some(description) = &inspection.file.description {
         println!(
             "{detail_indent}{}",
@@ -178,6 +216,27 @@ fn app_info_status(status: FileStatus) -> (&'static str, &'static str) {
         FileStatus::Partial => ("missing managed keys", "~"),
         FileStatus::UserModified => ("user modified", "~"),
         FileStatus::Missing => ("missing on disk", "!"),
+    }
+}
+
+pub(crate) fn reviewable_personal_keys(file: &AppFileInspection) -> Vec<&String> {
+    use shine_core::install::AppInstallStrategy::JsonMerge;
+    let Some(JsonMerge { personal_keys, .. }) =
+        file.manifest_entry.as_ref().map(|e| &e.install_strategy)
+    else {
+        return Vec::new();
+    };
+    let declared = file
+        .category
+        .files
+        .iter()
+        .find(|declared| declared.source_rel == file.file.source_rel);
+    match declared.map(|f| &f.install_strategy) {
+        Some(JsonMerge { managed_keys, .. }) => managed_keys
+            .iter()
+            .filter(|key| personal_keys.contains(*key))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -235,6 +294,15 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
             format!("Run generators to check output with `{command}`.")
         };
         println!("  {}", colors::dim(&hint));
+    }
+
+    if !controls
+        && files
+            .iter()
+            .any(|file| !reviewable_personal_keys(file).is_empty())
+    {
+        let target = crate::shell_quote::command_arg(&format!("app/{category}"));
+        println!("  To review personal settings: shine upgrade {target} --review-keys");
     }
 
     // Install operates on the entire category, including any conflicting file.

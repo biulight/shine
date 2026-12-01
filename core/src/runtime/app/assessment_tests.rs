@@ -253,6 +253,7 @@ async fn approved_upgrade_preserves_modified_generator_output_before_assessment(
         force: false,
         purge: false,
         prune_stale: true,
+        adopt_json_keys: Default::default(),
         input_versions: Default::default(),
     };
     let plan = runtime.plan_apps(req.clone()).await.unwrap();
@@ -321,6 +322,7 @@ async fn generator_failure_preserves_install_and_upgrade_report_semantics_and_re
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
@@ -402,6 +404,7 @@ async fn assessment_policies_keep_preview_fallback_and_manual_generator_executio
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: Default::default(),
         })
         .await

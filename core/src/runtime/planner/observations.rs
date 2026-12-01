@@ -71,6 +71,9 @@ pub(super) fn add_sys_bootstrap_install_permissions<H>(
 }
 
 pub(super) fn validate_app_request(request: &AppPlanRequest) -> Result<()> {
+    if !request.adopt_json_keys.is_empty() && request.operation != LifecycleOperation::Upgrade {
+        bail!("JSON key adoption requires an App upgrade");
+    }
     if request.purge && request.operation != LifecycleOperation::Uninstall {
         bail!("App purge is valid only for uninstall Plans");
     }
