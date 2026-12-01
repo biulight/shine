@@ -55,8 +55,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     self.host(),
                     self.context(),
                     &source_commands,
-                    !projected.is_empty(),
-                    false,
+                    crate::runtime::shell::ShellProfileEdit::Refresh,
                 )
                 .await?
                 {
@@ -69,8 +68,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 self.host(),
                 self.context(),
                 &[],
-                !manifest.entries.is_empty(),
-                true,
+                crate::runtime::shell::ShellProfileEdit::Remove,
             )
             .await?
             .into_iter()

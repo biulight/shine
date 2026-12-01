@@ -1,42 +1,21 @@
 //! Optional Git merge adapter with the existing bounded process and fallback rules.
-use super::files::MergeInputs;
 use super::three_way::conflict_marker_merge;
 use super::*;
+use crate::runtime::{ProcessIo, ProcessRequest};
 
 pub(super) enum ProfileMerge {
     Clean(Vec<u8>),
     Conflict(Vec<u8>),
 }
 
-pub(super) async fn merge_sys_profile(
-    host: &impl ProcessHost,
-    inputs: &MergeInputs<'_>,
-) -> Result<ProfileMerge> {
-    if inputs.allow_git_merge
-        && let Some(result) = try_git_merge_file(
-            host,
-            inputs.active_path,
-            inputs.base_path,
-            inputs.template_path,
-        )
-        .await?
-    {
-        return Ok(result);
+pub(super) fn merge_normalized(base: &[u8], active: &[u8], template: &[u8]) -> ProfileMerge {
+    match fallback_three_way_merge(base, active, template) {
+        Some(merged) => ProfileMerge::Clean(merged),
+        None => ProfileMerge::Conflict(conflict_marker_merge(base, active, template)),
     }
-
-    Ok(
-        match fallback_three_way_merge(inputs.base, inputs.active, inputs.template) {
-            Some(merged) => ProfileMerge::Clean(merged),
-            None => ProfileMerge::Conflict(conflict_marker_merge(
-                inputs.base,
-                inputs.active,
-                inputs.template,
-            )),
-        },
-    )
 }
 
-async fn try_git_merge_file(
+pub(super) async fn try_git_merge_file(
     host: &impl ProcessHost,
     active_path: &Path,
     base_path: &Path,

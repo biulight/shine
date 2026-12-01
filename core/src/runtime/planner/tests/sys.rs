@@ -2690,3 +2690,110 @@ async fn sys_profile_reorders_unchanged_phases_and_recovers_their_prior_order() 
         }
     }
 }
+
+#[tokio::test]
+async fn composed_sys_profile_checks_app_claims_even_with_current_startup_blocks() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    runtime
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    request.enabled = false;
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    seed_static_copy_app(&runtime, b"managed", None).await;
+    let mut app = app_manifest(&runtime).await;
+    let dir = runtime.context().home_dir.join(".shine/profile");
+    // The current pre phase remains untouched when disabling a post-only integration.
+    app.entries[0].destination = dir.join("ubuntu-sys.pre.sh");
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .plan_sys_profile(request.clone())
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    for name in [
+        "ubuntu-sys.post.sh",
+        "ubuntu-sys.post.base.sh",
+        "ubuntu-sys.pre.new.sh",
+        "ubuntu-sys.post.merge.sh",
+    ] {
+        let path = dir.join(name);
+        if name.contains(".new.") || name.contains(".merge.") {
+            runtime.host().put_file(&path, b"app contents".to_vec());
+        }
+        app.entries[0].destination = path.clone();
+        app.save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let since = runtime.host().operations().len();
+        let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        assert_plan_diagnostic(&plan, "app_sys_file_ownership_conflict");
+        assert!(
+            runtime
+                .set_sys_profile_approved(request.clone(), &approval)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn occupied_sys_profile_rollback_blocks_before_phase_publication() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    let setup = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    runtime
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&setup).unwrap(),
+        )
+        .await
+        .unwrap();
+    request.enabled = false;
+    let path = runtime.context().home_dir.join(".bashrc");
+    let startup = String::from_utf8(runtime.host().read(&path).await.unwrap()).unwrap();
+    let post = startup.find("# >>> shine ubuntu sys post >>>").unwrap();
+    runtime
+        .host()
+        .put_file(path, startup.as_bytes()[post..].to_vec());
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let startup = runtime.context().home_dir.join(".bashrc");
+    let rollback = crate::action::managed_file_rollback_path(&startup);
+    runtime
+        .host()
+        .put_file(&rollback, b"personal backup".to_vec());
+    let since = runtime.host().operations().len();
+    let blocked = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    assert_plan_diagnostic(&blocked, "sys_profile_rollback_occupied");
+    assert!(
+        runtime
+            .set_sys_profile_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+}

@@ -271,12 +271,13 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
 ) -> Result<()> {
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     for phase in ["pre", "post"] {
-        for suffix in ["", ".base", ".new", ".merge"] {
-            let path = runtime
-                .context()
-                .home_dir
-                .join(".shine/profile")
-                .join(format!("{os_id}-sys.{phase}{suffix}.{ext}"));
+        let paths = crate::runtime::sys_profile::profile_phase_paths(
+            &runtime.context().home_dir.join(".shine/profile"),
+            os_id,
+            phase,
+            ext,
+        );
+        for (suffix, path) in ["", ".base", ".new", ".merge"].into_iter().zip(paths) {
             capture_path_state(
                 runtime.host(),
                 state,

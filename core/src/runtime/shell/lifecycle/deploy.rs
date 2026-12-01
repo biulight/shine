@@ -598,12 +598,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 ),
             }
         } else {
-            self.install_shell_profile(
-                &self.context().shell_config_paths,
-                profile_force,
-                &source_commands,
-            )
-            .await?
+            self.install_shell_profile(profile_force, &source_commands)
+                .await?
         };
         Ok(AppliedShellDelivery {
             targets: ShellDeploymentTargets {

@@ -284,28 +284,49 @@ pub(crate) fn shell_sentinel_block(content: &str) -> Result<Option<&str>> {
 impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn install_shell_profile(
         &self,
-        config_paths: &[PathBuf],
         force: bool,
         source_commands: &[String],
     ) -> Result<ShellConfigUpdate> {
-        let profile_updated = self.write_shell_profile(source_commands).await?;
-        let mut updated_path = None;
-        for path in config_paths {
-            if self
-                .append_shell_config(path, force)
+        use super::shell::{ShellProfileEdit, prepare_shell_profile_files};
+        let edit = if force {
+            ShellProfileEdit::ForceRefresh
+        } else {
+            ShellProfileEdit::Refresh
+        };
+        let files =
+            prepare_shell_profile_files(self.host(), self.context(), source_commands, edit).await?;
+        let paths = files
+            .iter()
+            .map(|file| &file.destination)
+            .collect::<Vec<_>>();
+        if !paths.is_empty()
+            && self
+                .app_file_claims()
+                .await?
+                .overlaps(self.host(), &paths)
+                .await?
+        {
+            anyhow::bail!("Shell profile overlaps an App-managed file or transaction path");
+        }
+        let mut update = ShellConfigUpdate {
+            profile_updated: false,
+            config_status: PathUpdateStatus::AlreadyConfigured,
+        };
+        for file in files {
+            let bytes = file
+                .desired
+                .context("Shell profile refresh requires desired content")?;
+            self.host
+                .write_atomic(&file.destination, &bytes)
                 .await
-                .with_context(|| format!("updating shell config {}", path.display()))?
-            {
-                updated_path.get_or_insert_with(|| path.clone());
+                .map_err(|error| error.into_anyhow("writing Shell profile"))?;
+            if file.ownership == crate::action::ShellProfileFileOwnershipV1::WholeFile {
+                update.profile_updated = true;
+            } else if update.config_status == PathUpdateStatus::AlreadyConfigured {
+                update.config_status = PathUpdateStatus::Updated(file.destination);
             }
         }
-        Ok(ShellConfigUpdate {
-            profile_updated,
-            config_status: updated_path.map_or(
-                PathUpdateStatus::AlreadyConfigured,
-                PathUpdateStatus::Updated,
-            ),
-        })
+        Ok(update)
     }
 
     pub(in crate::runtime) async fn write_shell_profile(
@@ -331,29 +352,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .write_atomic(&path, desired.as_bytes())
             .await
             .map_err(|error| error.into_anyhow("writing managed shell profile"))?;
-        Ok(true)
-    }
-
-    async fn append_shell_config(&self, path: &Path, force: bool) -> Result<bool> {
-        let existing = match self.host.read(path).await {
-            Ok(bytes) => String::from_utf8(bytes).context("shell config is not UTF-8")?,
-            Err(error) if error.is_not_found() => String::new(),
-            Err(error) => return Err(error.into_anyhow("reading shell config")),
-        };
-        let profile = managed_shell_profile_path(&self.context.shine_dir, self.context.shell);
-        let snippet = shell_config_snippet(self.context.shell, &profile, &self.context.home_dir);
-        if let Some(block) = shell_sentinel_block(&existing)?
-            && !force
-            && block == snippet.trim_end_matches('\n')
-        {
-            return Ok(false);
-        }
-        let cleaned = remove_shell_sentinel(&existing);
-        let desired = format!("{cleaned}\n{snippet}");
-        self.host
-            .write_atomic(path, desired.as_bytes())
-            .await
-            .map_err(|error| error.into_anyhow("writing shell config"))?;
         Ok(true)
     }
 

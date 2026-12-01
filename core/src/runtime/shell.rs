@@ -403,11 +403,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     }
 
     pub async fn install_shell_completion(&self, force: bool) -> Result<ShellCompletionReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         let source_commands = self.installed_shell_source_commands(None).await?;
-        let profile = self
-            .install_shell_profile(&self.context().shell_config_paths, force, &source_commands)
-            .await?;
+        let profile = self.install_shell_profile(force, &source_commands).await?;
         Ok(ShellCompletionReport {
             source_commands,
             profile,
@@ -1321,16 +1320,60 @@ impl<H> CoreRuntime<H> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ShellProfileEdit {
+    ManagedOnly,
+    Refresh,
+    ForceRefresh,
+    Remove,
+}
+
+async fn read_shell_profile_file(
+    host: &impl FileSystemObservationHost,
+    path: &Path,
+    inspect_link_for_removal: bool,
+) -> Result<Option<(Vec<u8>, Option<u32>)>> {
+    let metadata = match host.metadata(path).await {
+        Ok(metadata) if metadata.kind == FileKind::File => metadata,
+        Ok(metadata) if metadata.kind == FileKind::Symlink && inspect_link_for_removal => {
+            // An unrelated dotfile link must not block cleanup of independently owned files.
+            let bytes = match host.read(path).await {
+                Ok(bytes) => bytes,
+                Err(error) if error.is_not_found() => return Ok(None),
+                Err(error) => return Err(error.into_anyhow("inspecting linked Shell profile")),
+            };
+            let text = std::str::from_utf8(&bytes).context("linked Shell profile is not UTF-8")?;
+            if super::profile::shell_sentinel_block(text)?.is_some() {
+                bail!(
+                    "Shell loader in linked startup file {} needs manual review",
+                    path.display()
+                );
+            }
+            return Ok(None);
+        }
+        Ok(_) => bail!(
+            "Shell profile {} is not a regular file; inspect it before retrying",
+            path.display()
+        ),
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error.into_anyhow("inspecting Shell profile")),
+    };
+    let bytes = host
+        .read(path)
+        .await
+        .map_err(|error| error.into_anyhow("reading Shell profile"))?;
+    Ok(Some((bytes, metadata.unix_mode)))
+}
+
 pub(super) async fn prepare_shell_profile_files(
     host: &impl FileSystemObservationHost,
     context: &super::RuntimeContext,
     source_commands: &[String],
-    has_installed_commands: bool,
-    remove_all: bool,
+    edit: ShellProfileEdit,
 ) -> Result<Vec<ShellProfilePreparedFile>> {
     let mut files = Vec::new();
     let managed_profile = super::managed_shell_profile_path(&context.shine_dir, context.shell);
-    let desired_profile = (!remove_all).then(|| {
+    let desired_profile = (edit != ShellProfileEdit::Remove).then(|| {
         super::profile::managed_profile_snippet(
             context.shell,
             &context.bin_dir,
@@ -1339,17 +1382,10 @@ pub(super) async fn prepare_shell_profile_files(
         )
         .into_bytes()
     });
-    let current_profile = match host.read(&managed_profile).await {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.is_not_found() => None,
-        Err(error) => return Err(error.into_anyhow("reading managed Shell profile")),
-    };
-    if current_profile != desired_profile {
-        let mode = host
-            .metadata(&managed_profile)
-            .await
-            .ok()
-            .and_then(|metadata| metadata.unix_mode)
+    let current_profile = read_shell_profile_file(host, &managed_profile, false).await?;
+    if current_profile.as_ref().map(|(bytes, _)| bytes) != desired_profile.as_ref() {
+        let mode = current_profile
+            .and_then(|(_, mode)| mode)
             .or_else(|| cfg!(unix).then_some(0o644));
         files.push(ShellProfilePreparedFile {
             destination: managed_profile.clone(),
@@ -1361,24 +1397,21 @@ pub(super) async fn prepare_shell_profile_files(
         });
     }
 
-    if remove_all || has_installed_commands {
+    if edit != ShellProfileEdit::ManagedOnly {
         let profile = managed_profile.clone();
         let snippet =
             super::profile::shell_config_snippet(context.shell, &profile, &context.home_dir);
         for path in &context.shell_config_paths {
-            let existing = match host.read(path).await {
-                Ok(bytes) => {
-                    String::from_utf8(bytes).context("Shell configuration is not UTF-8")?
-                }
-                Err(error) if error.is_not_found() => String::new(),
-                Err(error) => {
-                    return Err(error.into_anyhow("reading Shell configuration"));
-                }
-            };
+            let (bytes, mode) =
+                read_shell_profile_file(host, path, edit == ShellProfileEdit::Remove)
+                    .await?
+                    .unwrap_or_default();
+            let existing = String::from_utf8(bytes)
+                .with_context(|| format!("Shell configuration {} is not UTF-8", path.display()))?;
             let previous_block = super::profile::shell_sentinel_block(&existing)?;
             let previous_block_hash =
                 previous_block.map(|block| crate::install::hash_content(block.as_bytes()));
-            let desired = if remove_all {
+            let desired = if edit == ShellProfileEdit::Remove {
                 let Some(cleaned) = super::profile::detach_shell_loader(&existing, &snippet)
                     .with_context(|| format!("checking Shell loader in {path:?}"))?
                 else {
@@ -1386,7 +1419,14 @@ pub(super) async fn prepare_shell_profile_files(
                 };
                 cleaned
             } else {
-                if previous_block == Some(snippet.trim_end_matches('\n')) {
+                if edit != ShellProfileEdit::ForceRefresh
+                    && previous_block.is_some_and(|block| {
+                        crate::install::eol_eq(
+                            block.as_bytes(),
+                            snippet.trim_end_matches('\n').as_bytes(),
+                        )
+                    })
+                {
                     continue;
                 }
                 let cleaned = super::profile::remove_shell_sentinel(&existing);
@@ -1394,12 +1434,7 @@ pub(super) async fn prepare_shell_profile_files(
             };
             let desired_block_hash = super::profile::shell_sentinel_block(&desired)?
                 .map(|block| crate::install::hash_content(block.as_bytes()));
-            let mode = host
-                .metadata(path)
-                .await
-                .ok()
-                .and_then(|metadata| metadata.unix_mode)
-                .or_else(|| cfg!(unix).then_some(0o644));
+            let mode = mode.or_else(|| cfg!(unix).then_some(0o644));
             files.push(ShellProfilePreparedFile {
                 destination: path.clone(),
                 desired: Some(desired.into_bytes()),
@@ -1434,8 +1469,13 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             self.host(),
             self.context(),
             &source_commands,
-            !manifest_after.entries.is_empty(),
-            remove_all,
+            if remove_all {
+                ShellProfileEdit::Remove
+            } else if manifest_after.entries.is_empty() {
+                ShellProfileEdit::ManagedOnly
+            } else {
+                ShellProfileEdit::Refresh
+            },
         )
         .await?;
         if files.is_empty() {

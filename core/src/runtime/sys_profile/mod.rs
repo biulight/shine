@@ -8,9 +8,8 @@ use crate::action::{
 };
 use crate::install::{eol_eq, normalize_eol};
 use crate::runtime::{
-    CoreRuntime, FileSystemHost, LoadedSysPreset, PresetSnapshot, ProcessHost, ProcessIo,
-    ProcessRequest, SYS_PROFILE_PHASES, ShellType, SysItemMode, SysItemOutcome, SysItemStatus,
-    SysProfilePhase, SysRunEntry,
+    CoreRuntime, FileSystemHost, LoadedSysPreset, PresetSnapshot, ProcessHost, SYS_PROFILE_PHASES,
+    ShellType, SysItemMode, SysItemOutcome, SysItemStatus, SysProfilePhase, SysRunEntry,
 };
 use crate::trust::TrustCapabilityV1;
 
@@ -20,9 +19,11 @@ mod files;
 mod merge;
 mod reconcile;
 mod three_way;
+use files::{
+    PreparedPhase, prepare_composed_files, publish_profile_files, publish_profile_with_loaders,
+};
 #[cfg(test)]
-use files::{ProfilePhaseInstall, install_sys_profile_phase_with_template, sys_profile_file_path};
-use files::{install_sys_profile_files_with_templates, install_sys_profile_loader_with_templates};
+use files::{ProfilePhaseInstall, install_sys_profile_phase_with_template};
 pub(super) use three_way::fallback_three_way_merge;
 
 pub(crate) use blocks::{restore_sys_owned_blocks, sys_owned_blocks_hash, validate_sys_markers};
@@ -30,6 +31,7 @@ pub(crate) use blocks::{restore_sys_owned_blocks, sys_owned_blocks_hash, validat
 pub use blocks::detach_sys_loader;
 use blocks::update_sys_shell_profiles;
 use compose::ComposedSysProfiles;
+pub(in crate::runtime) use files::profile_phase_paths;
 
 #[derive(Clone)]
 struct SysProfileRuntimeConfig {
@@ -85,7 +87,7 @@ impl<H> CoreRuntime<H> {
     }
 }
 
-impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
+impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     fn sys_profile_config(&self, external_code_trusted: bool) -> SysProfileRuntimeConfig {
         SysProfileRuntimeConfig {
             home_dir: self.context().home_dir.clone(),
@@ -98,6 +100,101 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         }
     }
 
+    fn sys_profile_code_trusted(
+        &self,
+        os_id: &str,
+        loaded: &LoadedSysPreset,
+        enabled_items: &std::collections::BTreeSet<String>,
+    ) -> Result<bool> {
+        for item in loaded
+            .manifest
+            .items
+            .iter()
+            .filter(|item| enabled_items.contains(&item.id))
+        {
+            if !self.sys_capability_trusted(os_id, item, TrustCapabilityV1::SysProfileCode)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn prepare_profile_phases(
+        &self,
+        os_id: &str,
+        loaded: &LoadedSysPreset,
+        enabled: &std::collections::BTreeSet<String>,
+        shell: &str,
+        force: bool,
+        merge_file: impl AsyncFn(&Path, &Path, &Path) -> Result<Option<merge::ProfileMerge>>,
+    ) -> Result<(SysProfileRuntimeConfig, Vec<PreparedPhase>)> {
+        let config =
+            self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled)?);
+        let templates =
+            compose::compose_sys_profiles(&config, os_id, loaded, enabled, shell).await?;
+        let phases = prepare_composed_files(
+            self.host(),
+            &config,
+            os_id,
+            force,
+            &templates,
+            &loaded.root,
+            merge_file,
+        )
+        .await?;
+        Ok((config, phases))
+    }
+
+    pub(in crate::runtime) async fn planned_sys_profile_conflict(
+        &self,
+        os_id: &str,
+        loaded: &LoadedSysPreset,
+        enabled: &std::collections::BTreeSet<String>,
+        shell: &str,
+        force: bool,
+        transactional: bool,
+    ) -> Result<Option<&'static str>> {
+        let app = self.app_file_claims().await?;
+        if !transactional && app.is_empty() {
+            return Ok(None);
+        }
+        // Composition is needed during review only if it can affect an App claim.
+        // In particular, an unrelated bootstrap Plan need not render profile fragments.
+        let mut phases = Vec::new();
+        if !app.is_empty() {
+            let dir = self.context().home_dir.join(".shine/profile");
+            let ext = if os_id == "windows" { "ps1" } else { "sh" };
+            let candidates: Vec<_> = SYS_PROFILE_PHASES
+                .into_iter()
+                .flat_map(|phase| profile_phase_paths(&dir, os_id, phase.as_str(), ext))
+                .collect();
+            if app.overlaps(self.host(), &candidates).await? {
+                let (_, prepared) = self
+                    .prepare_profile_phases(
+                        os_id,
+                        loaded,
+                        enabled,
+                        shell,
+                        force,
+                        async |_, _, _| Ok(None),
+                    )
+                    .await?;
+                phases = prepared;
+            }
+        }
+        let changes = planned_sys_profile_block_changes(
+            self.host(),
+            &self.context().home_dir,
+            self.context().shell,
+            os_id,
+        )
+        .await?;
+        self.profile_file_conflict(&app, &phases, &changes, transactional)
+            .await
+    }
+}
+
+impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn install_composed_sys_profile(
         &self,
         os_id: &str,
@@ -106,24 +203,30 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         sys_shell: &str,
         force_profile: bool,
     ) -> Result<SysItemOutcome> {
-        let config =
-            self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled_items)?);
-        let templates =
-            compose::compose_sys_profiles(&config, os_id, loaded, enabled_items, sys_shell).await?;
-        anyhow::ensure!(
-            !self.sys_startup_conflict(os_id, false).await?,
-            "App and Sys claim overlapping startup paths"
-        );
-        install_sys_profile_loader_with_templates(
+        let (config, phases) = self
+            .prepare_profile_phases(
+                os_id,
+                loaded,
+                enabled_items,
+                sys_shell,
+                force_profile,
+                async |a, b, t| merge::try_git_merge_file(self.host(), a, b, t).await,
+            )
+            .await?;
+        let changes = planned_sys_profile_block_changes(
             self.host(),
-            &config,
+            &config.home_dir,
+            config.shell_type,
             os_id,
-            &loaded.root,
-            sys_shell,
-            force_profile,
-            Some(&templates),
         )
-        .await
+        .await?;
+        if let Some(reason) = self
+            .profile_file_conflict(&self.app_file_claims().await?, &phases, &changes, false)
+            .await?
+        {
+            bail!("Sys profile blocked: {reason}");
+        }
+        publish_profile_with_loaders(self.host(), &config, os_id, sys_shell, phases).await
     }
 
     pub async fn init_sys_profile_approved(
@@ -173,25 +276,6 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         compose::compose_sys_profiles(&config, os_id, loaded, enabled_items, sys_shell)
             .await
             .map(|_| ())
-    }
-
-    fn sys_profile_code_trusted(
-        &self,
-        os_id: &str,
-        loaded: &LoadedSysPreset,
-        enabled_items: &std::collections::BTreeSet<String>,
-    ) -> Result<bool> {
-        for item in loaded
-            .manifest
-            .items
-            .iter()
-            .filter(|item| enabled_items.contains(&item.id))
-        {
-            if !self.sys_capability_trusted(os_id, item, TrustCapabilityV1::SysProfileCode)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -318,10 +402,11 @@ where
         plan: &crate::plan::PlanV1,
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysItemOutcome> {
-        let config =
-            self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled)?);
-        let templates =
-            compose::compose_sys_profiles(&config, os_id, loaded, enabled, sys_shell).await?;
+        let (config, phases) = self
+            .prepare_profile_phases(os_id, loaded, enabled, sys_shell, false, async |a, b, t| {
+                merge::try_git_merge_file(self.host(), a, b, t).await
+            })
+            .await?;
         let changes = planned_sys_profile_block_changes(
             self.host(),
             &config.home_dir,
@@ -329,31 +414,13 @@ where
             os_id,
         )
         .await?;
-        // The user-editable active/base/new/merge profile set retains its
-        // existing explicit, non-transactional three-way-merge classification.
-        if !changes.is_empty() {
-            let paths = changes
-                .iter()
-                .flat_map(|change| [&change.file.destination, &change.file.rollback])
-                .collect::<Vec<_>>();
-            anyhow::ensure!(
-                !self
-                    .app_file_claims()
-                    .await?
-                    .overlaps(self.host(), &paths)
-                    .await?,
-                "App and Sys claim overlapping startup file or transaction paths"
-            );
+        if let Some(reason) = self
+            .profile_file_conflict(&self.app_file_claims().await?, &phases, &changes, true)
+            .await?
+        {
+            bail!("Sys profile blocked: {reason}");
         }
-        let file_update = install_sys_profile_files_with_templates(
-            self.host(),
-            &config,
-            os_id,
-            &loaded.root,
-            false,
-            Some(&templates),
-        )
-        .await?;
+        let file_update = publish_profile_files(self.host(), phases).await?;
         let previous_entry = previous_manifest
             .entries
             .iter()
@@ -550,30 +617,35 @@ async fn sys_profile_block_change(
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
-    pub(in crate::runtime) async fn sys_startup_conflict(
+    async fn profile_file_conflict(
         &self,
-        os_id: &str,
+        app: &super::file_claims::FileClaims,
+        phases: &[PreparedPhase],
+        changes: &[PlannedSysProfileBlockChange],
         transactional: bool,
-    ) -> Result<bool> {
-        let files = startup_files(&self.context().home_dir, self.context().shell, os_id);
-        if files.is_empty() {
-            return Ok(false);
-        }
-        let app = self.app_file_claims().await?;
-        for (destination, shell, install) in files {
-            let mut paths = vec![destination.clone()];
+    ) -> Result<Option<&'static str>> {
+        let mut paths: Vec<_> = phases.iter().flat_map(PreparedPhase::paths).collect();
+        for change in changes {
+            paths.push(&change.file.destination);
             if transactional {
-                paths.push(managed_file_rollback_path(&destination));
-            }
-            if app.overlaps(self.host(), &paths).await?
-                && sys_profile_block_change(self.host(), destination, shell, install, os_id)
-                    .await?
-                    .is_some()
-            {
-                return Ok(true);
+                paths.push(&change.file.rollback);
             }
         }
-        Ok(false)
+        if app.overlaps(self.host(), &paths).await? {
+            return Ok(Some("app_sys_file_ownership_conflict"));
+        }
+        if transactional {
+            for change in changes {
+                match self.host().metadata(&change.file.rollback).await {
+                    Ok(_) => return Ok(Some("sys_profile_rollback_occupied")),
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) => {
+                        return Err(error.into_anyhow("inspecting Sys profile rollback path"));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -728,7 +800,7 @@ mod tests {
         let update = run_phase(&profile_dir, &script_dir).await;
         assert!(update.updated, "fresh install should write the loader file");
 
-        let active_path = sys_profile_file_path(&profile_dir, "ubuntu", SysProfilePhase::Pre, "sh");
+        let [active_path, ..] = profile_phase_paths(&profile_dir, "ubuntu", "pre", "sh");
         (profile_dir, script_dir, active_path)
     }
 

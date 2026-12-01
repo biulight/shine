@@ -193,6 +193,19 @@ mod tests {
     }
 
     #[test]
+    fn linewise_removal_preserves_blank_lines_and_final_newline() {
+        for (content, expected) in [
+            ("no sentinel here\n", "no sentinel here\n"),
+            ("before\n\nSTART\nbody\nEND\nafter\n", "before\n\nafter\n"),
+            ("before\r\nafter\r\n", "before\nafter\n"),
+            ("before\nSTART\nbody\nEND\nafter\n", "before\nafter\n"),
+            ("before\nSTART\nbody\nEND\nafter", "before\nafter"),
+        ] {
+            assert_eq!(remove_block_linewise(content, &SENTINEL), expected);
+        }
+    }
+
+    #[test]
     fn trim_outer_blank_lines_is_idempotent() {
         let once = trim_outer_blank_lines("\n\nfoo\n\n");
         let twice = trim_outer_blank_lines(&once);

@@ -1224,6 +1224,9 @@ Approved managed operations, bootstrap, independent initialization, profile chan
 before fresh approval validation, retaining it through shared manifest persistence and cleanup.
 Managed execution, profile switches, initialization, bootstrap and Sys recovery take the App lifecycle lock before the Sys lock. Each domain checks the other's
 file receipts and outstanding transaction paths before acting on the same directory entry.
+Sys prepares both phases' writes and removals before publishing either. Ownership checks include
+active files, merge bases and conflict artifacts that the operation will change. An explicit
+profile switch also requires every rollback path it will use to be absent at preview and apply.
 Profile synchronization uses the Sys lock. Managed-file roundtrip tests enter through
 `plan_managed_sys` and `run_managed_sys_approved`; the former test-only standalone mutation path
 has been removed (ADR 0133). The privileged transaction lock is acquired afterward; a manifest

@@ -146,39 +146,34 @@ pub(crate) fn desired_sys_profile_content(
     shell_name: Option<&str>,
     install: bool,
 ) -> Result<String> {
-    let owned = sys_block_ranges(content, os_id)?;
+    let (bom, text) = content
+        .strip_prefix('\u{feff}')
+        .map_or(("", content), |text| ("\u{feff}", text));
+    let owned = sys_block_ranges(text, os_id)?;
     if !install {
-        let mut updated = content.to_owned();
-        for range in owned.into_iter().rev() {
-            updated.replace_range(range, "");
-        }
-        return Ok(updated);
+        return Ok(format!("{bom}{}", without_sys_blocks(text, owned, false)));
     }
-    let content_without_bom = content.replace('\u{feff}', "");
-    let had_utf8_bom = content.contains('\u{feff}');
-    let bom_was_at_start = content.starts_with('\u{feff}');
     let pre_block = sys_shell_profile_block(os_id, SysProfilePhase::Pre, shell_name);
     let post_block = sys_shell_profile_block(os_id, SysProfilePhase::Post, shell_name);
     let block_matches = |actual: &str, expected: &str| {
         eol_eq(
-            actual.trim_end_matches(['\r', '\n']).as_bytes(),
+            actual
+                .trim_start_matches('\u{feff}')
+                .trim_end_matches(['\r', '\n'])
+                .as_bytes(),
             expected.trim_end_matches(['\r', '\n']).as_bytes(),
         )
     };
     if let [pre, post] = owned.as_slice()
-        && block_matches(&content[pre.clone()], &pre_block)
-        && block_matches(&content[post.clone()], &post_block)
-        && (!had_utf8_bom || bom_was_at_start)
+        && block_matches(&text[pre.clone()], &pre_block)
+        && block_matches(&text[post.clone()], &post_block)
     {
         return Ok(content.to_string());
     }
-    let mut updated = remove_all_sys_blocks(&content_without_bom, os_id);
-    updated = trim_outer_blank_lines(&updated);
+    let mut updated = without_sys_blocks(text, owned, true);
     updated = insert_shell_profile_block(&updated, &pre_block, ShellProfileBlockPosition::Start);
     updated = insert_shell_profile_block(&updated, &post_block, ShellProfileBlockPosition::End);
-    if had_utf8_bom {
-        updated.insert(0, '\u{feff}');
-    }
+    updated.insert_str(0, bom);
     Ok(updated)
 }
 
@@ -215,7 +210,11 @@ fn sys_block_ranges(content: &str, os_id: &str) -> Result<Vec<std::ops::Range<us
                 seen[index] = true;
                 open = Some((
                     end,
-                    offset + raw.len() - raw.trim_start_matches('\u{feff}').len(),
+                    if offset == 0 {
+                        raw.len() - raw.trim_start_matches('\u{feff}').len()
+                    } else {
+                        offset
+                    },
                 ));
             } else if line == end {
                 let Some((expected, from)) = open.take() else {
@@ -240,7 +239,12 @@ pub(crate) fn sys_owned_blocks_hash(
     let identity = if ordered {
         blocks
             .iter()
-            .map(|range| content[range.clone()].trim_end_matches(['\r', '\n']))
+            .map(|range| {
+                // Existing ordered journals exclude a BOM prefix on an opening marker.
+                content[range.clone()]
+                    .trim_start_matches('\u{feff}')
+                    .trim_end_matches(['\r', '\n'])
+            })
             .collect::<Vec<_>>()
             .join("\n")
     } else {
@@ -263,14 +267,18 @@ pub(crate) fn restore_sys_owned_blocks(
     previous: &str,
     os_id: &str,
 ) -> Result<String> {
-    let had_utf8_bom = current.starts_with('\u{feff}');
-    let current = current.replace('\u{feff}', "");
-    let mut restored = trim_outer_blank_lines(&remove_all_sys_blocks(&current, os_id));
+    let (bom, text) = current
+        .strip_prefix('\u{feff}')
+        .map_or(("", current), |text| ("\u{feff}", text));
+    let mut restored = without_sys_blocks(text, sys_block_ranges(text, os_id)?, true);
     let blocks = sys_block_ranges(previous, os_id)?;
     for (index, range) in blocks.iter().enumerate() {
         let block = &previous[range.clone()];
         let first = index == 0
-            && (blocks.len() > 1 || block.starts_with(sys_sentinel(os_id, SysProfilePhase::Pre).0));
+            && (blocks.len() > 1
+                || block
+                    .trim_start_matches('\u{feff}')
+                    .starts_with(sys_sentinel(os_id, SysProfilePhase::Pre).0));
         let position = if first {
             ShellProfileBlockPosition::Start
         } else {
@@ -278,18 +286,24 @@ pub(crate) fn restore_sys_owned_blocks(
         };
         restored = insert_shell_profile_block(&restored, block, position);
     }
-    if had_utf8_bom {
-        restored.insert(0, '\u{feff}');
-    }
+    restored.insert_str(0, bom);
     Ok(restored)
 }
 
-fn remove_all_sys_blocks(content: &str, os_id: &str) -> String {
-    let mut updated = remove_sentinel_block(content, legacy_sys_sentinel(os_id));
-    for phase in SYS_PROFILE_PHASES {
-        updated = remove_sentinel_block(&updated, sys_sentinel(os_id, phase));
+// insert_block separates the loader and adjacent commands by one blank line.
+// When replacing loaders, consume at most that separator at the file edges.
+fn without_sys_blocks(content: &str, blocks: Vec<std::ops::Range<usize>>, replace: bool) -> String {
+    let mut result = content.to_owned();
+    for mut range in blocks.into_iter().rev() {
+        if replace && range.end == result.len() && result[..range.start].ends_with("\n\n") {
+            range.start -= 1;
+        }
+        if replace && range.start == 0 && result[range.end..].starts_with('\n') {
+            range.end += 1;
+        }
+        result.replace_range(range, "");
     }
-    updated
+    result
 }
 
 async fn remove_sys_shell_profile_blocks(
@@ -482,16 +496,8 @@ fn insert_shell_profile_block(
     crate::sentinel::insert_block(content, desired_block, at)
 }
 
-fn trim_outer_blank_lines(content: &str) -> String {
-    crate::sentinel::trim_outer_blank_lines(content)
-}
-
 fn extract_sentinel_block<'a>(content: &'a str, sentinel: (&str, &str)) -> Option<&'a str> {
     crate::sentinel::extract_block_with_newline(content, &to_shared_sentinel(sentinel))
-}
-
-fn remove_sentinel_block(content: &str, sentinel: (&str, &str)) -> String {
-    crate::sentinel::remove_block_linewise(content, &to_shared_sentinel(sentinel))
 }
 
 fn sys_loader_display(os_id: &str) -> String {
@@ -513,24 +519,6 @@ mod tests {
     }
 
     const SENTINEL: (&str, &str) = ("START", "END");
-
-    #[test]
-    fn removing_sentinel_lines_preserves_blank_lines_and_final_newline() {
-        // Sys removal normalizes CRLF even without markers and retains the preceding blank line.
-        for (content, expected) in [
-            ("no sentinel here\n", "no sentinel here\n"),
-            ("before\n\nSTART\nbody\nEND\nafter\n", "before\n\nafter\n"),
-            ("before\r\nafter\r\n", "before\nafter\n"),
-            ("before\nSTART\nbody\nEND\nafter\n", "before\nafter\n"),
-            ("before\nSTART\nbody\nEND\nafter", "before\nafter"),
-        ] {
-            assert_eq!(
-                remove_sentinel_block(content, SENTINEL),
-                expected,
-                "{content:?}"
-            );
-        }
-    }
 
     #[test]
     fn extract_sentinel_block_requires_both_markers() {
@@ -572,11 +560,6 @@ mod tests {
     }
 
     #[test]
-    fn trim_outer_blank_lines_removes_all_leading_and_trailing_newlines() {
-        assert_eq!(trim_outer_blank_lines("\n\n\nfoo\nbar\n\n"), "foo\nbar");
-    }
-
-    #[test]
     fn sys_profile_order_uses_complete_marker_lines_and_reads_legacy_identities() {
         let pre = sys_shell_profile_block("ubuntu", SysProfilePhase::Pre, Some("bash"));
         let post = sys_shell_profile_block("ubuntu", SysProfilePhase::Post, Some("bash"));
@@ -591,6 +574,16 @@ mod tests {
         );
 
         let forward = format!("{pre}{post}");
+        let marked = format!("personal\n\u{feff}{pre}{post}");
+        assert_eq!(
+            sys_owned_blocks_hash(&marked, "ubuntu", true).unwrap(),
+            sys_owned_blocks_hash(&forward, "ubuntu", true).unwrap()
+        );
+        assert_eq!(
+            desired_sys_profile_content(&marked, "ubuntu", Some("bash"), true).unwrap(),
+            marked
+        );
+
         let reversed = format!("{post}{pre}");
         let legacy = Some(crate::install::hash_content(
             format!("{pre}\n{post}").as_bytes(),
@@ -704,6 +697,20 @@ mod tests {
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"\n\npersonal\n\n\n");
         tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[test]
+    fn sys_profile_keeps_personal_feff_on_enable_and_recovery() {
+        for prefix in ["", "\u{feff}"] {
+            let original = format!("{prefix}export EXAMPLE='a\u{feff}b'\r\n");
+            let installed = desired_sys_profile_content(&original, "macos", None, true).unwrap();
+            assert_eq!(installed.starts_with('\u{feff}'), !prefix.is_empty());
+            assert!(installed.contains("export EXAMPLE='a\u{feff}b'\r\n"));
+            let later = installed.replace("EXAMPLE=", "LATER=");
+            let restored = restore_sys_owned_blocks(&later, &original, "macos").unwrap();
+            assert!(restored.contains("LATER='a\u{feff}b'"));
+            assert_eq!(restored.starts_with('\u{feff}'), !prefix.is_empty());
+        }
     }
 
     #[tokio::test]

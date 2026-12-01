@@ -11410,3 +11410,27 @@ fn sys_profile_trust_list_resolves_the_explicit_os_in_the_target() {
     );
     assert!(!stdout.contains("capability missing"), "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn completions_install_preserves_dotfile_symlinks_before_writing() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
+    let tracked = fixture.0.join("tracked.zshrc");
+    let startup = fixture.0.join("home/.zshrc");
+    fs::write(&tracked, "# personal\n").unwrap();
+    std::os::unix::fs::symlink(&tracked, &startup).unwrap();
+    let output = fixture
+        .command()
+        .env("SHELL", "/bin/zsh")
+        .args(["completions", "install"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+    assert_eq!(fs::read_link(startup).unwrap(), tracked);
+    assert_eq!(fs::read(&tracked).unwrap(), b"# personal\n");
+    assert!(!state.join("shell/profile.sh").exists());
+}

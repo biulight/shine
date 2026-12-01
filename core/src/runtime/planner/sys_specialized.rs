@@ -240,9 +240,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .with_diagnostic_code("sys_profile_block_transaction")
                 .with_diagnostic_code("sys_profile_merge_recovery_unsupported");
         }
-        if self.sys_startup_conflict(&request.os_id, true).await? {
+        if !external_code_blocked
+            && let Some(reason) = self
+                .planned_sys_profile_conflict(
+                    &request.os_id,
+                    &loaded,
+                    &enabled,
+                    sys_shell,
+                    false,
+                    true,
+                )
+                .await?
+        {
             profile_step.action = PlanActionV1::Blocked;
-            profile_step = profile_step.with_diagnostic_code("app_sys_file_ownership_conflict");
+            profile_step = profile_step.with_diagnostic_code(reason);
         }
         let mut plan = finish_specialized_plan(
             self,
@@ -430,14 +441,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if !selected.is_empty() {
             // Composition preserves integrations outside this batch. Their PATH-only
             // changes need not affect permissions or executable-code boundaries.
-            state.public(
-                "profile-enabled-items",
-                serde_json::to_vec(&self.enabled_sys_profile_items(
-                    &loaded.manifest,
-                    &run_manifest.entries,
-                    &request.os_id,
-                ))?,
-            )?;
+            let mut enabled = self.enabled_sys_profile_items(
+                &loaded.manifest,
+                &run_manifest.entries,
+                &request.os_id,
+            );
+            state.public("profile-enabled-items", serde_json::to_vec(&enabled)?)?;
+            enabled.extend(
+                selected
+                    .iter()
+                    .filter(|item| !item.shell.is_empty())
+                    .map(|item| item.id.clone()),
+            );
             let mut profile_permissions = PermissionAccumulator::default();
             add_shine_write_permission(
                 self.context(),
@@ -470,9 +485,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 profile = profile.with_diagnostic_code("sys_external_code_not_allowed");
                 profile.action = PlanActionV1::Blocked;
             }
-            if self.sys_startup_conflict(&request.os_id, false).await? {
+            if profile.action != PlanActionV1::Blocked
+                && let Some(reason) = self
+                    .planned_sys_profile_conflict(
+                        &request.os_id,
+                        &loaded,
+                        &enabled,
+                        &request.sys_shell,
+                        request.force_profile,
+                        false,
+                    )
+                    .await?
+            {
                 profile.action = PlanActionV1::Blocked;
-                profile = profile.with_diagnostic_code("app_sys_file_ownership_conflict");
+                profile = profile.with_diagnostic_code(reason);
             }
             profile = profile.with_diagnostic_code("sys_bootstrap_profile_recovery_unsupported");
             permission_scopes.push(profile_permissions.scope(Some("sys/profile".to_string())));
@@ -613,9 +639,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if blocked {
             step = step.with_diagnostic_code("sys_external_code_not_allowed");
         }
-        if self.sys_startup_conflict(&request.os_id, false).await? {
+        if !blocked
+            && let Some(reason) = self
+                .planned_sys_profile_conflict(
+                    &request.os_id,
+                    &loaded,
+                    &enabled,
+                    shell,
+                    request.force_profile,
+                    false,
+                )
+                .await?
+        {
             step.action = PlanActionV1::Blocked;
-            step = step.with_diagnostic_code("app_sys_file_ownership_conflict");
+            step = step.with_diagnostic_code(reason);
         }
         let mut steps = vec![step];
         steps.extend(enabled.iter().map(|item| {

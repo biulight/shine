@@ -765,3 +765,78 @@ async fn shell_install_rejects_ambiguous_loader_before_touching_personal_command
     );
     assert_eq!(runtime.host().read(path).await.unwrap(), original);
 }
+
+#[tokio::test]
+async fn completion_refuses_app_owned_startup_before_writing_either_profile() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = &runtime.context().shell_config_paths[0];
+    seed_static_copy_app(&runtime, b"app", None).await;
+    let mut app = app_manifest(&runtime).await;
+    app.entries[0].destination = path.clone();
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    runtime.host().put_file(path, b"owned by App\n".to_vec());
+    let since = runtime.host().operations().len();
+    let error = runtime.install_shell_completion(false).await.unwrap_err();
+    assert!(error.to_string().contains("App"), "{error:#}");
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+}
+
+#[tokio::test]
+async fn completion_checks_all_startup_markers_before_refreshing_managed_profile() {
+    let mut runtime = runtime(shell_launcher_snapshot());
+    let bad = runtime.context().home_dir.join("second.rc");
+    runtime
+        .context_mut_for_test()
+        .shell_config_paths
+        .push(bad.clone());
+    runtime
+        .host()
+        .put_file(&bad, b"# >>> shine >>>\npersonal\n".to_vec());
+    let since = runtime.host().operations().len();
+    assert!(runtime.install_shell_completion(false).await.is_err());
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+}
+
+#[tokio::test]
+async fn completion_and_profile_reconciliation_keep_an_equivalent_crlf_loader_in_place() {
+    let runtime = runtime(shell_launcher_snapshot());
+    runtime.install_shell_completion(false).await.unwrap();
+    let path = &runtime.context().shell_config_paths[0];
+    let loader = String::from_utf8(runtime.host().read(path).await.unwrap()).unwrap();
+    let personal = format!("before\r\n{}after\r\n", loader.replace('\n', "\r\n"));
+    runtime.host().put_file(path, personal.as_bytes().to_vec());
+    let report = runtime.install_shell_completion(false).await.unwrap();
+    assert_eq!(
+        report.profile.config_status,
+        crate::runtime::PathUpdateStatus::AlreadyConfigured
+    );
+    let changes = crate::runtime::shell::prepare_shell_profile_files(
+        runtime.host(),
+        runtime.context(),
+        &[],
+        crate::runtime::shell::ShellProfileEdit::Refresh,
+    )
+    .await
+    .unwrap();
+    assert!(changes.is_empty());
+    assert_eq!(
+        runtime.host().read(path).await.unwrap(),
+        personal.as_bytes()
+    );
+}
