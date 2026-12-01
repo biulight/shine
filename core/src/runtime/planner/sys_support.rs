@@ -265,9 +265,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     runtime: &CoreRuntime<H>,
     os_id: &str,
     sys_shell: &str,
-    force_profile: bool,
     state: &mut StateCapture,
-    permissions: &mut PermissionAccumulator,
 ) -> Result<()> {
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     for phase in ["pre", "post"] {
@@ -285,23 +283,8 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
                 &path,
             )
             .await?;
-            add_shine_write_permission(
-                runtime.context(),
-                permissions,
-                &path,
-                FilesystemPurposeV1::Installation,
-                "sys/profile",
-            );
             if matches!(suffix, ".new" | ".merge") {
                 crate::runtime::sys_profile::validate_profile_artifact_kind(&path, kind)?;
-                permissions.implicit_for(
-                    PermissionV1::Filesystem {
-                        access: FilesystemAccessV1::Remove,
-                        path: review_path(runtime.context(), &path),
-                    },
-                    FilesystemPurposeV1::Installation,
-                    "sys/profile",
-                );
             } else {
                 crate::runtime::sys_profile::validate_profile_input_kind(&path, kind)?;
             }
@@ -330,12 +313,51 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
             },
         )
         .await?;
+    }
+    Ok(())
+}
+
+pub(super) fn add_sys_profile_refresh_permissions(
+    context: &crate::runtime::RuntimeContext,
+    os_id: &str,
+    force_profile: bool,
+    permissions: &mut PermissionAccumulator,
+) {
+    let ext = if os_id == "windows" { "ps1" } else { "sh" };
+    for phase in ["pre", "post"] {
+        let paths = crate::runtime::sys_profile::profile_phase_paths(
+            &context.home_dir.join(".shine/profile"),
+            os_id,
+            phase,
+            ext,
+        );
+        for (suffix, path) in ["", ".base", ".new", ".merge"].into_iter().zip(paths) {
+            add_shine_write_permission(
+                context,
+                permissions,
+                &path,
+                FilesystemPurposeV1::Installation,
+                "sys/profile",
+            );
+            if matches!(suffix, ".new" | ".merge") {
+                permissions.implicit_for(
+                    PermissionV1::Filesystem {
+                        access: FilesystemAccessV1::Remove,
+                        path: review_path(context, &path),
+                    },
+                    FilesystemPurposeV1::Installation,
+                    "sys/profile",
+                );
+            }
+        }
+    }
+    for path in &sys_profile_block_paths(context, os_id) {
         add_shine_write_permission(
-            runtime.context(),
+            context,
             permissions,
             path,
             FilesystemPurposeV1::UserTarget,
-            &review_path(runtime.context(), path),
+            &review_path(context, path),
         );
     }
     permissions.implicit(PermissionV1::Command {
@@ -344,14 +366,13 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     if force_profile {
         // Unique backup names must not enter the review fingerprint.
         add_shine_write_permission(
-            runtime.context(),
+            context,
             permissions,
-            &runtime.context().home_dir.join(".shine/profile"),
+            &context.home_dir.join(".shine/profile"),
             FilesystemPurposeV1::Recovery,
             "sys/profile",
         );
     }
-    Ok(())
 }
 
 pub fn sys_profile_block_paths(

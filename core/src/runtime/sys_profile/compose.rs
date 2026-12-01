@@ -23,8 +23,7 @@ pub(super) async fn compose_sys_profiles(
     enabled_items: &BTreeSet<String>,
     sys_shell: &str,
 ) -> Result<ComposedSysProfiles> {
-    let shell = SysShellKind::from_runtime(sys_shell)
-        .with_context(|| format!("unsupported shell for composed sys profile: {sys_shell}"))?;
+    let shell = SysShellKind::for_profile(sys_shell)?;
     let mut pre = read_base_profile(config, os_id, SysProfilePhase::Pre).await?;
     let mut post = read_base_profile(config, os_id, SysProfilePhase::Post).await?;
 

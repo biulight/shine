@@ -140,12 +140,13 @@ enum ProfileEffect {
 }
 
 impl PreparedPhase {
-    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+    pub(super) fn effects(&self) -> impl Iterator<Item = (&Path, crate::plan::FilesystemAccessV1)> {
+        use crate::plan::FilesystemAccessV1::{Remove, Write};
         self.effects.iter().map(|effect| match effect {
             ProfileEffect::Write(p, _)
             | ProfileEffect::WriteBase(p, _)
-            | ProfileEffect::Artifact(p, _)
-            | ProfileEffect::Remove(p) => p.as_path(),
+            | ProfileEffect::Artifact(p, _) => (p.as_path(), Write),
+            ProfileEffect::Remove(p) => (p.as_path(), Remove),
         })
     }
 

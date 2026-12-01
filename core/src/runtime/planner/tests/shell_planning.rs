@@ -753,7 +753,7 @@ async fn foreign_shell_launcher_blocks_without_mutation() {
 async fn shell_install_rejects_ambiguous_loader_before_touching_personal_commands() {
     let runtime = runtime(shell_launcher_snapshot());
     let path = &runtime.context().shell_config_paths[0];
-    let original = b"# documentation: # >>> shine >>>\nmy_command\n# >>> shine >>>\nold_loader\n# <<< shine <<<\n";
+    let original = b"# >>> shine >>>\nmy_command\n# >>> shine >>>\nold_loader\n# <<< shine <<<\n";
     runtime.host().put_file(path, original.to_vec());
     let error = runtime
         .plan_shells(shell_install_request())
@@ -1126,4 +1126,36 @@ async fn targeted_cache_pruning_leaves_unrelated_directories_alone() {
         .unwrap();
     assert!(runtime.host().metadata(&sibling).await.is_ok());
     assert!(runtime.host().metadata(&root.join("demo")).await.is_err());
+}
+
+#[tokio::test]
+async fn completion_and_install_preserve_another_configurations_loader() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let context = runtime.context();
+    let startup = &context.shell_config_paths[0];
+    let other = crate::runtime::managed_shell_profile_path(
+        &context.home_dir.join("other-shine"),
+        context.shell,
+    );
+    let loader =
+        crate::runtime::profile::shell_config_snippet(context.shell, &other, &context.home_dir);
+    runtime.host().put_file(startup, loader.as_bytes().to_vec());
+    for force in [false, true] {
+        assert!(runtime.install_shell_completion(force).await.is_err());
+    }
+    assert!(runtime.plan_shells(shell_install_request()).await.is_err());
+    assert_eq!(
+        runtime.host().read(startup).await.unwrap(),
+        loader.as_bytes()
+    );
+    assert!(
+        runtime
+            .host()
+            .metadata(&crate::runtime::managed_shell_profile_path(
+                &context.shine_dir,
+                context.shell
+            ))
+            .await
+            .is_err()
+    );
 }

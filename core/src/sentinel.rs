@@ -65,6 +65,15 @@ pub(crate) fn block_removal_range(
 ) -> Option<std::ops::Range<usize>> {
     let start = content.find(sentinel.start)?;
     let end_marker = start + content[start..].find(sentinel.end)? + sentinel.end.len();
+    Some(expand_removal_range(content, start..end_marker))
+}
+
+pub(crate) fn expand_removal_range(
+    content: &str,
+    range: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let start = range.start;
+    let end_marker = range.end;
     let end = if content[end_marker..].starts_with("\r\n") {
         end_marker + 2
     } else if content[end_marker..].starts_with('\n') {
@@ -77,7 +86,7 @@ pub(crate) fn block_removal_range(
     } else {
         start
     };
-    Some(block_start..end)
+    block_start..end
 }
 
 /// Line-based block removal (`sys::profile`'s semantics).

@@ -169,6 +169,11 @@ pub enum SysShellKind {
 }
 
 impl SysShellKind {
+    pub(in crate::runtime) fn for_profile(value: &str) -> anyhow::Result<Self> {
+        Self::from_runtime(value)
+            .ok_or_else(|| anyhow::anyhow!("unsupported shell for composed sys profile: {value}"))
+    }
+
     pub(in crate::runtime) fn from_runtime(value: &str) -> Option<Self> {
         match value {
             "bash" => Some(Self::Bash),

@@ -432,50 +432,26 @@ pub fn detach_sys_loader(
     os_id: &str,
     shell_name: Option<&str>,
 ) -> Result<Option<String>> {
-    let legacy = legacy_sys_sentinel(os_id);
-    anyhow::ensure!(
-        !content.contains(legacy.0) && !content.contains(legacy.1),
-        "legacy Sys loader needs manual review"
-    );
-    let mut output = content.to_owned();
-    for phase in SYS_PROFILE_PHASES {
-        let (start, end) = sys_sentinel(os_id, phase);
-        if !output.contains(start) && !output.contains(end) {
-            continue;
-        }
-        anyhow::ensure!(
-            output.matches(start).count() == 1 && output.matches(end).count() == 1,
-            "ambiguous Sys loader"
-        );
-        let first = output.find(start).unwrap();
-        let last = output.find(end).unwrap() + end.len();
-        anyhow::ensure!(
-            first < last
-                && (first == 0
-                    || output[..first].ends_with('\n')
-                    || &output[..first] == "\u{feff}"),
-            "modified Sys loader"
-        );
-        let expected = sys_shell_profile_block(os_id, phase, shell_name);
-        anyhow::ensure!(
-            eol_eq(
-                &output.as_bytes()[first..last],
-                expected.trim_end_matches('\n').as_bytes()
-            ),
-            "modified Sys loader"
-        );
-        let tail = &output[last..];
-        let newline = if tail.starts_with("\r\n") {
-            2
-        } else if tail.starts_with('\n') {
-            1
-        } else {
-            anyhow::ensure!(tail.is_empty(), "modified Sys loader");
-            0
-        };
-        output.replace_range(first..last + newline, "");
+    let ranges = sys_block_ranges(content, os_id)?;
+    if ranges.is_empty() {
+        return Ok(None);
     }
-    Ok((output != content).then_some(output))
+    let expected =
+        SYS_PROFILE_PHASES.map(|phase| sys_shell_profile_block(os_id, phase, shell_name));
+    for range in &ranges {
+        let block = content[range.clone()].trim_end_matches(['\r', '\n']);
+        anyhow::ensure!(
+            !block.starts_with(legacy_sys_sentinel(os_id).0),
+            "legacy Sys loader needs manual review"
+        );
+        anyhow::ensure!(
+            expected
+                .iter()
+                .any(|loader| eol_eq(block.as_bytes(), loader.trim_end_matches('\n').as_bytes())),
+            "modified Sys loader"
+        );
+    }
+    Ok(Some(without_sys_blocks(content, ranges, false)))
 }
 
 fn sys_shell_profile_block(
@@ -668,6 +644,20 @@ mod tests {
             )
             .build(),
         }
+    }
+
+    #[test]
+    fn sys_loader_detach_ignores_markers_in_personal_commands() {
+        let quote = "printf '%s' '# >>> shine macos sys pre >>>' '# >>> shine macos sys >>>'\r\n";
+        let block = sys_shell_profile_block("macos", SysProfilePhase::Pre, None);
+        assert_eq!(detach_sys_loader(quote, "macos", None).unwrap(), None);
+        assert_eq!(
+            detach_sys_loader(&format!("{quote}{block}{quote}"), "macos", None)
+                .unwrap()
+                .unwrap(),
+            quote.repeat(2)
+        );
+        assert!(detach_sys_loader(&format!("{block}{block}"), "macos", None).is_err());
     }
 
     #[test]

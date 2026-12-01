@@ -200,20 +200,18 @@ fn powershell_path_expr(value: &str) -> String {
     }
 }
 
-fn sentinel() -> crate::sentinel::Sentinel<'static> {
-    crate::sentinel::Sentinel {
-        start: SHELL_SENTINEL_START,
-        end: SHELL_SENTINEL_END,
+pub(super) fn remove_shell_sentinel(content: &str) -> Result<String> {
+    let mut result = content.to_owned();
+    if let Some(range) = shell_sentinel_range(content)? {
+        result.replace_range(crate::sentinel::expand_removal_range(content, range), "");
     }
-}
-
-pub(super) fn remove_shell_sentinel(content: &str) -> String {
-    crate::sentinel::remove_block_bytewise(content, &sentinel())
+    Ok(result)
 }
 
 /// Reinsert a detached block only where a surviving boundary identifies its position.
 pub(super) fn restore_detached_shell_loader(current: &str, original: &str) -> Option<String> {
-    let range = crate::sentinel::block_removal_range(original, &sentinel())?;
+    let range =
+        crate::sentinel::expand_removal_range(original, shell_sentinel_range(original).ok()??);
     let before = &original[..range.start];
     let after = &original[range.end..];
     let block = &original[range];
@@ -259,28 +257,41 @@ pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Optio
         block.replace("\r\n", "\n") == expected.trim_end_matches('\n'),
         "Shell loader differs from this configuration; inspect the startup file before retrying"
     );
-    Ok(Some(remove_shell_sentinel(content)))
+    Ok(Some(remove_shell_sentinel(content)?))
 }
 
 pub(crate) fn shell_sentinel_block(content: &str) -> Result<Option<&str>> {
-    if !content.contains(SHELL_SENTINEL_START) && !content.contains(SHELL_SENTINEL_END) {
-        return Ok(None);
+    Ok(shell_sentinel_range(content)?.map(|range| &content[range]))
+}
+
+pub(super) fn shell_sentinel_range(content: &str) -> Result<Option<std::ops::Range<usize>>> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut offset = content.len() - text.len();
+    let mut start = None;
+    let mut block = None;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.lines().next().unwrap_or_default();
+        if line.contains('\r')
+            && line
+                .split('\r')
+                .any(|part| matches!(part, SHELL_SENTINEL_START | SHELL_SENTINEL_END))
+        {
+            anyhow::bail!("unsupported line ending in Shine Shell loader");
+        }
+        if line == SHELL_SENTINEL_START {
+            anyhow::ensure!(
+                start.is_none() && block.is_none(),
+                "ambiguous Shine Shell loader"
+            );
+            start = Some(offset);
+        } else if line == SHELL_SENTINEL_END {
+            let from = start.take().context("incomplete Shine Shell loader")?;
+            block = Some(from..offset + line.len());
+        }
+        offset += raw.len();
     }
-    let block = crate::sentinel::find_block(content, &sentinel())
-        .context("incomplete Shine Shell loader")?;
-    let (before, after) = content
-        .split_once(block)
-        .expect("block is a slice of content");
-    anyhow::ensure!(
-        content.matches(SHELL_SENTINEL_START).count() == 1
-            && content.matches(SHELL_SENTINEL_END).count() == 1
-            && (before.is_empty() || before == "\u{feff}" || before.ends_with('\n'))
-            && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
-            && block.lines().next() == Some(SHELL_SENTINEL_START)
-            && block.lines().last() == Some(SHELL_SENTINEL_END),
-        "ambiguous Shine Shell loader; inspect the startup file before retrying"
-    );
-    Ok(Some(block))
+    anyhow::ensure!(start.is_none(), "incomplete Shine Shell loader");
+    Ok(block)
 }
 
 impl<H: FileSystemHost> CoreRuntime<H> {
@@ -569,6 +580,24 @@ mod tests {
     }
 
     #[test]
+    fn shell_loader_edits_ignore_quoted_markers_and_keep_ambiguous_blocks_blocked() {
+        let quote = "printf '%s' '# >>> shine >>>' '# <<< shine <<<'\r\n";
+        let block = "# >>> shine >>>\nsource demo\n# <<< shine <<<\n";
+        let text = format!("{quote}{block}{quote}");
+        assert_eq!(detach_shell_loader(quote, block).unwrap(), None);
+        assert_eq!(
+            detach_shell_loader(&text, block).unwrap().unwrap(),
+            quote.repeat(2)
+        );
+        for bad in [
+            format!("{text}{block}"),
+            format!("{quote}{SHELL_SENTINEL_END}"),
+        ] {
+            assert!(detach_shell_loader(&bad, block).is_err());
+        }
+    }
+
+    #[test]
     fn removing_sentinel_preserves_surrounding_text_and_line_endings() {
         for (input, expected) in [
             (
@@ -581,7 +610,7 @@ mod tests {
             ),
             ("no sentinel here\n", "no sentinel here\n"),
         ] {
-            assert_eq!(remove_shell_sentinel(input), expected, "{input:?}");
+            assert_eq!(remove_shell_sentinel(input).unwrap(), expected, "{input:?}");
         }
     }
 

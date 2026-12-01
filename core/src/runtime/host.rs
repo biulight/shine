@@ -120,9 +120,9 @@ pub trait FileSystemHost: FileSystemObservationHost {
         &'a self,
         path: &'a Path,
         bytes: &'a [u8],
-        _previous: &'a Path,
+        previous: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
-        self.write_atomic(path, bytes)
+        self.replace_profile_like(path, bytes, previous)
     }
 
     /// Publish profile bytes with source-profile security. May replace an existing destination.
@@ -1328,6 +1328,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn staged_shell_profile_inherits_private_mode_before_final_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shine-profile-mode-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let rollback = dir.join("profile.rollback");
+        let destination = dir.join("profile");
+        tokio::fs::write(&rollback, b"old").await.unwrap();
+        tokio::fs::set_permissions(&rollback, std::fs::Permissions::from_mode(0o400))
+            .await
+            .unwrap();
+        RealHost
+            .write_profile_like(&destination, b"new", &rollback)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::metadata(&destination)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
 
     #[tokio::test]
     async fn empty_directory_cleanup_preserves_a_child_added_after_inspection() {

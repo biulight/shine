@@ -46,12 +46,11 @@ async fn handle_profile_state(
             .iter()
             .any(|step| step.action == shine_core::plan::PlanActionV1::Update);
         crate::lifecycle_plan::print_sys_profile_preview(&plan)?;
-        let action = if enabled {
-            "would enable"
-        } else if changes {
-            "would disable"
-        } else {
-            "already disabled"
+        let action = match (enabled, changes) {
+            (true, true) => "would enable",
+            (true, false) => "already enabled",
+            (false, true) => "would disable",
+            (false, false) => "already disabled",
         };
         println!(
             "{} sys/{item_id}: {action} shell integration for {sys_shell}",

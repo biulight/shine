@@ -93,9 +93,11 @@ impl<H> CoreRuntime<H> {
     }
 }
 
-pub(in crate::runtime) enum ProfileWriteMode {
-    Toggle,
-    Refresh { force: bool },
+#[derive(Default)]
+pub(in crate::runtime) struct ProfileWriteReview {
+    pub phase_effects: Vec<(PathBuf, crate::plan::FilesystemAccessV1)>,
+    pub startup_changes: Vec<PathBuf>,
+    pub conflict: Option<&'static str>,
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
@@ -156,17 +158,15 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         Ok((config, phases))
     }
 
-    pub(in crate::runtime) async fn planned_sys_profile_conflict(
+    pub(in crate::runtime) async fn refresh_sys_profile_conflict(
         &self,
         os_id: &str,
         loaded: &LoadedSysPreset,
         enabled: &std::collections::BTreeSet<String>,
         shell: &str,
-        mode: ProfileWriteMode,
+        force: bool,
         manifest: &crate::runtime::SysRunManifest,
     ) -> Result<Option<&'static str>> {
-        let transactional = matches!(mode, ProfileWriteMode::Toggle);
-        let force = matches!(mode, ProfileWriteMode::Refresh { force: true });
         let owners = ProfileClaims::recorded(self, manifest).await?;
         // Composition is needed during review only if it can affect a recorded file claim.
         // In particular, an unrelated bootstrap Plan need not render profile fragments.
@@ -199,8 +199,46 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             os_id,
         )
         .await?;
-        self.profile_file_conflict(&owners, &phases, &changes, transactional)
+        self.profile_file_conflict(&owners, &phases, &changes, false)
             .await
+    }
+
+    pub(in crate::runtime) async fn review_profile_toggle(
+        &self,
+        os_id: &str,
+        loaded: &LoadedSysPreset,
+        enabled: &std::collections::BTreeSet<String>,
+        shell: &str,
+        manifest: &crate::runtime::SysRunManifest,
+    ) -> Result<ProfileWriteReview> {
+        let (_, phases) = self
+            .prepare_profile_phases(os_id, loaded, enabled, shell, false, async |_, _, _| {
+                Ok(None)
+            })
+            .await?;
+        let changes = planned_sys_profile_block_changes(
+            self.host(),
+            &self.context().home_dir,
+            self.context().shell,
+            os_id,
+        )
+        .await?;
+        let owners = ProfileClaims::recorded(self, manifest).await?;
+        let conflict = self
+            .profile_file_conflict(&owners, &phases, &changes, true)
+            .await?;
+        Ok(ProfileWriteReview {
+            phase_effects: phases
+                .iter()
+                .flat_map(PreparedPhase::effects)
+                .map(|(p, access)| (p.to_owned(), access))
+                .collect(),
+            startup_changes: changes
+                .into_iter()
+                .map(|change| change.file.destination)
+                .collect(),
+            conflict,
+        })
     }
 }
 
@@ -359,13 +397,6 @@ where
                 }),
             });
         }
-        if !self.sys_capability_trusted(&request.os_id, item, TrustCapabilityV1::SysProfileCode)? {
-            bail!(
-                "sys item `{}` profile code requires scoped external-code trust; run `shine trust grant sys/{}` after review",
-                request.item_id,
-                request.item_id
-            );
-        }
         if request.enabled && !self.sys_item_is_present(item).await? {
             bail!(
                 "sys item `{}` is not currently detected; run `shine sys bootstrap {}` first",
@@ -394,6 +425,15 @@ where
         }
         let enabled =
             compose::enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
+        if enabled.is_empty() {
+            for requirement in self.sys_base_profile_requirements(&request.os_id)? {
+                anyhow::ensure!(
+                    self.trust_decision(&requirement).is_trusted(),
+                    "external base profile requires trust: {}",
+                    requirement.target
+                );
+            }
+        }
         let shell: &'static str = self.context().shell.into();
         let outcome = self
             .install_composed_sys_profile_transactional(
@@ -635,10 +675,8 @@ async fn sys_profile_block_change(
         previous_owned_hash = blocks::positioned_sys_blocks_hash(previous_content, os_id)?;
         desired_owned_hash = blocks::positioned_sys_blocks_hash(&desired_content, os_id)?;
     }
-    let desired = (!desired_content.trim().is_empty()).then(|| desired_content.into_bytes());
-    if previous_bytes.as_deref() == desired.as_deref() {
-        return Ok(None);
-    }
+    // Detaching a loader edits an existing user startup file, even if zero bytes remain.
+    let desired = Some(desired_content.into_bytes());
     let previous_identity = previous_bytes.as_ref().map(|bytes| ShellFileIdentityV1 {
         content_hash: crate::install::hash_content(bytes),
         unix_mode: previous_mode,
@@ -670,7 +708,11 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         changes: &[PlannedSysProfileBlockChange],
         transactional: bool,
     ) -> Result<Option<&'static str>> {
-        let mut paths: Vec<_> = phases.iter().flat_map(PreparedPhase::paths).collect();
+        let mut paths: Vec<_> = phases
+            .iter()
+            .flat_map(PreparedPhase::effects)
+            .map(|(p, _)| p)
+            .collect();
         for change in changes {
             paths.push(&change.file.destination);
             if transactional {

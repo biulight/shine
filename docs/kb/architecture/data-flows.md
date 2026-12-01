@@ -1263,7 +1263,10 @@ restores every startup file, and records completion before discarding any exact 
 Sys pre and post surround user commands. Moving intact blocks across user lines preserves their
 bytes and records a position-sensitive identity; rollback keeps the backup if later edits make
 the old insertion points ambiguous. A repeated profile toggle with no state or file change
-leaves the receipt and its timestamp untouched.
+leaves the receipt and its timestamp untouched. Its Plan grants file and journal access for the
+prepared effects only. Disabling an integration reviews the code that remains enabled. With no
+remaining integration, external base delivery uses the snapshot-bound `sys/profile/<os>` identity.
+Bootstrap preview checks whether the selected shell supports composition before reporting readiness.
 
 Profile active/base/new/merge file reconciliation retains the established three-way merge and is
 marked non-transactional in its Plan. Bootstrap profile composition, package/provider calls, and

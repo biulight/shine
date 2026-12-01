@@ -998,16 +998,13 @@ bugs. Check this list before changing the modules named in each entry.
 
 - **Sentinel blocks are the only thing shine writes to user shell configs**
   (`# >>> shine >>>` … `# <<< shine <<<`, Core Shell profile handling; sys uses per-phase sentinels
-  like `# >>> shine <os> sys pre >>>`). Both delegate to the shared primitives in
-  `core/src/sentinel.rs` (`find_block`/`extract_block_with_newline`/`remove_block_bytewise`/
-  `remove_block_linewise`/`insert_block`/`trim_outer_blank_lines`).
-- **Two sentinel removal styles exist and must not be unified without golden-output proof.**
-  `sentinel::remove_block_bytewise` (shells' semantics) consumes one preceding blank line and
-  never rewrites line endings; `sentinel::remove_block_linewise` (sys' semantics) never consumes
-  a preceding blank line but normalizes CRLF to LF unconditionally (via `str::lines`), even when
-  the sentinel isn't present. Canonicalizing them without characterization tests proving neither
-  caller depends on the difference risks a silent formatting regression in a file shine doesn't
-  own.
+  like `# >>> shine <os> sys pre >>>`). Only complete marker lines delimit an owned block.
+  Personal commands and comments may quote markers. An incomplete or duplicate block blocks the edit.
+  A current Shell loader identifies the configuration it sources. Completion and lifecycle refreshes
+  preserve a different configuration's loader. Legacy inline PATH blocks can still be migrated.
+- **Preserve bytes outside owned blocks.** Shell consumes at most its preceding LF separator.
+  Detaching Sys blocks preserves surrounding whitespace and the startup file itself, even when empty.
+  The legacy hash reader retains its original marker extraction for older journals.
 - **Line-ending differences must not register as changes on the sys path.** Preset templates are
   pinned LF (repo `.gitattributes`: `presets/** text eol=lf`), so the rust-embed'd template is
   byte-deterministic across build hosts. Core Sys reconciliation (`runtime/sys_profile/`) compares
@@ -1026,7 +1023,7 @@ bugs. Check this list before changing the modules named in each entry.
 - **Shell sentinel recovery preserves current profile permissions.** Restoring the owned block
   retains unrelated user edits and current Unix mode; when the destination is absent, use the
   recorded previous mode. Atomic replacement stages existing private files with their mode before
-  writing bytes, rather than exposing them until a later chmod.
+  writing bytes, including when the original has already moved to rollback.
 - **PowerShell profiles: preserve a leading BOM** when rewriting the file
   (`core/src/runtime/sys_profile/blocks.rs`, commit `81244f8`), and update **both** `Documents/PowerShell/` and
   `Documents/WindowsPowerShell/` profile files so pwsh and Windows PowerShell stay in sync.

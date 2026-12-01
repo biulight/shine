@@ -1410,17 +1410,28 @@ pub(super) async fn prepare_shell_profile_files(
                 };
                 cleaned
             } else {
-                if edit != ShellProfileEdit::ForceRefresh
-                    && previous_block.is_some_and(|block| {
-                        crate::install::eol_eq(
-                            block.as_bytes(),
-                            snippet.trim_end_matches('\n').as_bytes(),
-                        )
-                    })
-                {
-                    continue;
+                if let Some(block) = previous_block {
+                    if crate::install::eol_eq(
+                        block.as_bytes(),
+                        snippet.trim_end_matches('\n').as_bytes(),
+                    ) {
+                        if edit != ShellProfileEdit::ForceRefresh {
+                            continue;
+                        }
+                    } else if block
+                        .lines()
+                        .nth(1)
+                        .is_some_and(|line| line.starts_with("source ") || line.starts_with(". "))
+                    {
+                        // A generated loader identifies a specific configuration. Older inline
+                        // PATH/wrapper blocks can still be migrated by the existing refresh.
+                        bail!(
+                            "Shell loader in {} differs from this configuration; inspect the startup file before retrying",
+                            path.display()
+                        );
+                    }
                 }
-                let cleaned = super::profile::remove_shell_sentinel(&existing);
+                let cleaned = super::profile::remove_shell_sentinel(&existing)?;
                 let split =
                     super::sys_profile::trailing_sys_post_start(&cleaned)?.unwrap_or(cleaned.len());
                 let (before, after) = cleaned.split_at(split);

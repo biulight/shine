@@ -810,7 +810,7 @@ async fn restored_shell_sentinel(
         .read(&file.destination)
         .await
         .map_err(|error| error.into_anyhow("reading current Shell profile"))?;
-    let current = String::from_utf8(current).context("Shell profile is not UTF-8")?;
+    let mut current = String::from_utf8(current).context("Shell profile is not UTF-8")?;
     if super::profile::shell_sentinel_block(&current)?.map(|block| hash_content(block.as_bytes()))
         != file.desired_block_hash
     {
@@ -835,19 +835,22 @@ async fn restored_shell_sentinel(
         } else {
             match (
                 super::profile::shell_sentinel_block(&original)?,
-                super::profile::shell_sentinel_block(&current)?,
+                super::profile::shell_sentinel_range(&current)?,
             ) {
-                (Some(old), Some(new)) => current.replacen(new, old, 1),
+                (Some(old), Some(range)) => {
+                    current.replace_range(range, old);
+                    current
+                }
                 (Some(_), None) => {
                     return Ok(super::profile::restore_detached_shell_loader(
                         &current, &original,
                     ));
                 }
-                (None, _) => super::profile::remove_shell_sentinel(&current),
+                (None, _) => super::profile::remove_shell_sentinel(&current)?,
             }
         }
     } else {
-        super::profile::remove_shell_sentinel(&current)
+        super::profile::remove_shell_sentinel(&current)?
     };
     Ok(Some(restored))
 }
@@ -1604,7 +1607,7 @@ mod tests {
         let destination = dir.join("profile");
         let rollback = dir.join("rollback");
         let previous = b"original user content\n# >>> shine >>>\nsource old\n# <<< shine <<<\n";
-        let current = b"new user edit\n# >>> shine >>>\nsource new\n# <<< shine <<<\n";
+        let current = b"new user edit\nprintf '%s' '# >>> shine >>>\nsource new\n# <<< shine <<<'\n# >>> shine >>>\nsource new\n# <<< shine <<<\n";
         for (path, contents) in [
             (&destination, current.as_slice()),
             (&rollback, previous.as_slice()),
@@ -1643,9 +1646,10 @@ mod tests {
             .await
             .unwrap();
         let restored = std::fs::read_to_string(&destination).unwrap();
-        assert!(restored.contains("new user edit"));
-        assert!(restored.contains("source old"));
-        assert!(!restored.contains("source new"));
+        assert_eq!(
+            restored,
+            "new user edit\nprintf '%s' '# >>> shine >>>\nsource new\n# <<< shine <<<'\n# >>> shine >>>\nsource old\n# <<< shine <<<\n"
+        );
         assert_eq!(
             std::fs::metadata(&destination)
                 .unwrap()

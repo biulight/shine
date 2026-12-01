@@ -3164,6 +3164,19 @@ async fn profile_enable_reports_receipt_only_change_and_preserves_noop_timestamp
     let path = runtime.context().shine_dir.join("sys-manifest.toml");
     let before = runtime.host().read(&path).await.unwrap();
     runtime.context_mut_for_test().captured_unix_time += 1;
+    let noop = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    assert!(
+        noop.steps
+            .iter()
+            .all(|step| step.action == PlanActionV1::None)
+    );
+    assert!(!noop.permissions.required.iter().any(|p| matches!(
+        p,
+        PermissionV1::Filesystem {
+            access: FilesystemAccessV1::Write | FilesystemAccessV1::Remove,
+            ..
+        }
+    )));
     let since = runtime.host().operations().len();
     assert_eq!(
         apply(&runtime).await,
@@ -3171,4 +3184,112 @@ async fn profile_enable_reports_receipt_only_change_and_preserves_noop_timestamp
     );
     assert_eq!(runtime.host().read(&path).await.unwrap(), before);
     assert!(!runtime.host().operations()[since..].contains(&HostOperation::Write(path)));
+}
+
+#[tokio::test]
+async fn disabling_revoked_integration_checks_only_remaining_profile_code() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    let metadata = String::from_utf8_lossy(runtime.presets().get("sys/ubuntu/shine.toml").unwrap())
+        .replace("path = '$HOME/.tool/bin'", "fragment = 'profile/tool.sh'");
+    let mut context = runtime.context().clone();
+    context.is_external_presets = true;
+    let snapshot = |with_base| {
+        let mut builder = PresetSnapshot::builder(PresetSourceKind::External)
+            .base_root(&context.presets_dir)
+            .file("sys/ubuntu/shine.toml", metadata.as_bytes().to_vec())
+            .file("sys/ubuntu/profile/tool.sh", b"# revoked".to_vec());
+        if with_base {
+            builder = builder.file(
+                "sys/ubuntu/profile/base.pre.sh",
+                b"# external base".to_vec(),
+            );
+        }
+        builder.build()
+    };
+    let mut installed = CoreRuntime::new(runtime.host().clone(), context.clone(), snapshot(false));
+    let requirements = installed
+        .external_code_requirements_for_os("sys/tool", "ubuntu")
+        .await
+        .unwrap()
+        .requirements;
+    installed.context_mut_for_test().trust_grants = requirements
+        .iter()
+        .map(crate::trust::TrustGrantV1::for_reviewed_requirement)
+        .collect();
+    let plan = installed.plan_sys_profile(request.clone()).await.unwrap();
+    installed
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    let profile = context.home_dir.join(".shine/profile/ubuntu-sys.post.sh");
+    assert!(
+        String::from_utf8(installed.host().read(&profile).await.unwrap())
+            .unwrap()
+            .contains("# revoked")
+    );
+    request.enabled = false;
+    // Both fresh runtimes share the installed files and receipt, with no grant.
+    for with_base in [true, false] {
+        let next = CoreRuntime::new(runtime.host().clone(), context.clone(), snapshot(with_base));
+        let plan = next.plan_sys_profile(request.clone()).await.unwrap();
+        assert!(
+            !plan
+                .code_boundaries
+                .iter()
+                .any(|b| b.target == "sys/tool" && b.entry_kind == CodeEntryKindV2::SysProfileCode)
+        );
+        if with_base {
+            assert_plan_diagnostic(&plan, "sys_external_code_not_allowed");
+            assert!(
+                plan.code_boundaries
+                    .iter()
+                    .any(|b| b.target == "sys/profile/ubuntu")
+            );
+        } else {
+            let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+            next.set_sys_profile_approved(request.clone(), &approval)
+                .await
+                .unwrap();
+            let manifest = next.inspect_sys_run_manifest().await.unwrap();
+            assert!(!manifest.entries[0].profile_enabled);
+            assert!(
+                next.host()
+                    .read(&context.home_dir.join(".shine/profile/ubuntu-sys.post.sh"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_shells_keeps_empty_and_whitespace_only_startup_files() {
+    for remaining in ["", " \n\t\r\n"] {
+        let (mut runtime, request) = profile_toggle_fixture();
+        let path = runtime.context().home_dir.join(".bashrc");
+        let original = format!(
+            "# >>> shine ubuntu sys pre >>>\nloader\n# <<< shine ubuntu sys pre <<<\n{remaining}"
+        );
+        runtime
+            .host()
+            .put_file_with_mode(&path, original.into_bytes(), 0o100600);
+        runtime.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
+        let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        runtime
+            .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.host().read(&path).await.unwrap(),
+            remaining.as_bytes()
+        );
+        assert_eq!(
+            runtime.host().metadata(&path).await.unwrap().unix_mode,
+            Some(0o100600)
+        );
+    }
 }

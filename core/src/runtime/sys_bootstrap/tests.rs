@@ -599,3 +599,28 @@ async fn bootstrap_preview_rejects_pending_journal_without_running_installers() 
     assert!(runtime.host().process_requests().is_empty());
     assert_eq!(interaction.admin_calls, 0);
 }
+
+#[tokio::test]
+async fn bootstrap_preview_rejects_unsupported_composition_shell_before_installation() {
+    let runtime = runtime(false);
+    let err = runtime
+        .preview_sys_bootstrap(
+            SysBootstrapBatchRequest {
+                sys_shell: "fish".into(),
+                dry_run: true,
+                ..request()
+            },
+            &mut Interaction {
+                allow: false,
+                admin_calls: 0,
+            },
+            &mut NullObserver,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported shell for composed sys profile: fish")
+    );
+    assert!(runtime.host().process_requests().is_empty());
+}

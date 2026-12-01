@@ -8068,6 +8068,31 @@ fn sys_profile_reports_attention_and_noop_without_changing_exit_policy() {
         String::from_utf8_lossy(&again.stdout).contains("shell integration already enabled"),
         "{again:?}"
     );
+    for (action, state) in [
+        ("enable", "already enabled"),
+        ("disable", "already disabled"),
+    ] {
+        if action == "disable" {
+            assert!(
+                run(&["sys", "profile", "disable", "tool", "--yes"])
+                    .status
+                    .success()
+            );
+        }
+        let preview = run(&["sys", "profile", action, "tool", "--dry-run"]);
+        assert!(preview.status.success(), "{preview:?}");
+        let text = String::from_utf8(preview.stdout).unwrap();
+        assert!(text.contains(state), "{text}");
+        assert!(
+            !text.contains("shine.rollback") && !text.contains("sys-operation-journal.toml"),
+            "{text}"
+        );
+    }
+    assert!(
+        run(&["sys", "profile", "enable", "tool", "--yes"])
+            .status
+            .success()
+    );
     // Make the active profile diverge from its merge base at the integration itself.
     let active = profile.join("macos-sys.post.sh");
     let original = fs::read_to_string(&active).unwrap();
