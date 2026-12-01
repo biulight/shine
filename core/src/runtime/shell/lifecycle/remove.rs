@@ -155,6 +155,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .prepare_shell_rendered_removals(&selection, request, approval.is_some())
             .await?;
         let RemovedShellTrees {
+            cache_dirs,
             cache_removals,
             snapshot_removals,
         } = self
@@ -182,6 +183,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             legacy_launcher_removals,
             legacy_targets,
             rendered_removals,
+            cache_dirs,
             cache_removals,
             snapshot_removals,
             profile_reconciliations,
@@ -201,6 +203,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             legacy_launcher_removals,
             legacy_targets,
             rendered_removals,
+            cache_dirs,
             cache_removals,
             snapshot_removals,
             profile_reconciliations,
@@ -334,7 +337,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 self.remove_shell_snapshot_tree(category).await?;
             }
             if request.purge && !self.context().is_external_presets {
-                self.remove_empty_shell_roots(&categories_removed).await?;
+                self.remove_empty_shell_roots(&categories_removed, cache_dirs, &cache.removed)
+                    .await?;
             }
         } else if approval.is_some() && !request.dry_run {
             cache.removed.extend(
@@ -343,7 +347,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .flat_map(|removal| removal.files.iter().map(|(path, _)| path.clone())),
             );
             if request.purge && !self.context().is_external_presets {
-                self.remove_empty_shell_roots(&categories_removed).await?;
+                self.remove_empty_shell_roots(&categories_removed, cache_dirs, &cache.removed)
+                    .await?;
             }
         }
         let profile = if approval.is_some() || request.dry_run {
@@ -481,6 +486,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             whole_shell,
         } = selection;
         let whole_shell = *whole_shell;
+        let mut cache_dirs = BTreeSet::new();
         let mut cache_removals = Vec::new();
         let mut snapshot_removals = Vec::new();
         if approved && !request.dry_run {
@@ -503,9 +509,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     let root = self.context().presets_dir.join("shell");
                     let mut files = Vec::new();
                     if let Some(tree) =
-                        crate::runtime::shell_action_executor::collect_shell_tree_for_action(
+                        crate::runtime::shell_action_executor::collect_shell_tree_with_dirs(
                             self.host(),
                             &root,
+                            |dir| {
+                                cache_dirs.insert(dir.to_owned());
+                            },
                         )
                         .await?
                     {
@@ -609,6 +618,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         Ok(RemovedShellTrees {
+            cache_dirs,
             cache_removals,
             snapshot_removals,
         })

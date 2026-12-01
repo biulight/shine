@@ -20,6 +20,13 @@ fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
     if plan.steps.iter().any(|step| {
         step.diagnostic_codes
             .iter()
+            .any(|code| code == "shell_profile_recovery_required")
+    }) {
+        bail!("File reserved by an interrupted Shell operation; run 'shine shell recover'");
+    }
+    if plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
             .any(|code| code == "app_sys_file_ownership_conflict")
     }) {
         bail!("App and Sys claim overlapping file or transaction paths");
@@ -616,11 +623,59 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapBatchReport> {
+        let (report, plan) = self
+            .review_sys_bootstrap_preview(
+                request,
+                PlanningInputVersions::default(),
+                interaction,
+                observer,
+            )
+            .await?;
+        if let Some(plan) = plan
+            && !plan.is_ready()
+        {
+            let reasons = plan
+                .steps
+                .iter()
+                .filter(|s| s.action == PlanActionV1::Blocked)
+                .flat_map(|s| &s.diagnostic_codes)
+                .chain(&plan.permissions.uncomputable_codes)
+                .collect::<Vec<_>>();
+            bail!("Sys bootstrap Plan is blocked: {reasons:?}");
+        }
+        Ok(report)
+    }
+
+    /// Resolve the selection once so a frontend can display the commands and any plan blockers.
+    pub async fn review_sys_bootstrap_preview(
+        &self,
+        request: SysBootstrapBatchRequest,
+        input_versions: PlanningInputVersions,
+        interaction: &mut impl RuntimeInteraction,
+        observer: &mut impl RuntimeObserver,
+    ) -> Result<(SysBootstrapBatchReport, Option<PlanV1>)> {
         if !request.dry_run {
             bail!("Sys bootstrap mutation requires snapshot-bound approval");
         }
-        self.run_sys_bootstrap_batch(request, interaction, observer)
-            .await
+        let os_id = request.os_id.clone();
+        let sys_shell = request.sys_shell.clone();
+        let force_profile = request.force_profile;
+        let report = self
+            .run_sys_bootstrap_batch(request, interaction, observer)
+            .await?;
+        if report.selection.item_ids.is_empty() {
+            return Ok((report, None));
+        }
+        let plan = self
+            .plan_sys_bootstrap(SysBootstrapPlanRequest {
+                os_id,
+                sys_shell,
+                force_profile,
+                item_ids: report.selection.item_ids.clone(),
+                input_versions,
+            })
+            .await?;
+        Ok((report, Some(plan)))
     }
 }
 

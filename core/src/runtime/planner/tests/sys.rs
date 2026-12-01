@@ -2947,3 +2947,228 @@ async fn sys_receipt_protects_shell_profile_on_completion_install_and_uninstall(
     );
     assert_eq!(runtime.host().read(&profile).await.unwrap(), b"managed");
 }
+
+#[tokio::test]
+async fn pending_shell_profile_reserves_files_for_app_and_sys_until_recovery() {
+    let runtime = runtime(shell_launcher_snapshot());
+    runtime.install_shell_completion(false).await.unwrap();
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+    runtime
+        .host()
+        .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
+    assert!(
+        runtime
+            .uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+
+    let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
+    let mut sys = String::from("version=2\n");
+    for (name, path) in [
+        ("hit", ".zshrc"),
+        ("rollback", ".zshrc.shine.rollback"),
+        ("free", "unrelated"),
+    ] {
+        builder = builder.file(format!("app/{name}/shine.toml"), format!("dest='~/'\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='{path}'\n").into_bytes())
+            .file(format!("app/{name}/data"), b"data".to_vec());
+        sys.push_str(&format!("[[items]]\nid='{name}'\nlabel='test'\nmode='managed'\ndriver='managed-file'\npermissions={{schema_version=1}}\n[items.config]\nsource='data'\ntarget='~/{path}'\n"));
+    }
+    let other = CoreRuntime::new(
+        runtime.host().clone(),
+        runtime.context().clone(),
+        builder
+            .file("sys/macos/shine.toml", sys.into_bytes())
+            .file("sys/macos/data", b"data".to_vec())
+            .build(),
+    );
+    for name in ["hit", "rollback", "free"] {
+        let app = other
+            .plan_apps(app_request(LifecycleOperation::Install, Some(name)))
+            .await
+            .unwrap();
+        let sys = other
+            .plan_managed_sys(managed_request(
+                LifecycleOperation::Install,
+                "macos",
+                Some(name),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(app.is_ready(), name == "free", "{name}: {app:?}");
+        assert_eq!(sys.is_ready(), name == "free", "{name}: {sys:?}");
+        if name != "free" {
+            assert_plan_diagnostic(&app, "shell_profile_recovery_required");
+            assert_plan_diagnostic(&sys, "shell_profile_recovery_required");
+        }
+    }
+    let init = SysInitPlanRequest {
+        os_id: "macos".into(),
+        force_profile: false,
+    };
+    let mut context = other.context().clone();
+    context.platform = RuntimePlatform::Macos;
+    context.shell = crate::runtime::ShellType::Zsh;
+    let mac = CoreRuntime::new(other.host().clone(), context, other.presets().clone());
+    assert!(!mac.plan_sys_init(init.clone()).await.unwrap().is_ready());
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    runtime
+        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .await
+        .unwrap();
+    assert!(mac.plan_sys_init(init).await.unwrap().is_ready());
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_linked_startup_file_before_install_or_admin() {
+    let (runtime, _) = profile_toggle_fixture();
+    let request = SysBootstrapPlanRequest {
+        os_id: "ubuntu".into(),
+        item_ids: vec!["tool".into()],
+        sys_shell: "bash".into(),
+        force_profile: false,
+        input_versions: Default::default(),
+    };
+    let plan = runtime.plan_sys_bootstrap(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let path = runtime.context().home_dir.join(".bashrc");
+    runtime
+        .host()
+        .symlink(&runtime.context().home_dir.join("personal"), &path)
+        .await
+        .unwrap();
+    let since = runtime.host().operations().len();
+    assert!(runtime.plan_sys_bootstrap(request.clone()).await.is_err());
+    assert!(
+        runtime
+            .run_sys_bootstrap_approved(
+                request,
+                &approval,
+                &mut Interaction,
+                &mut crate::runtime::NullObserver
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+}
+
+#[tokio::test]
+async fn position_only_profile_change_restores_original_layout_after_interruption() {
+    let (runtime, request) = profile_toggle_fixture();
+    let path = runtime.context().home_dir.join(".bashrc");
+    let review = async || {
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_sys_profile(request.clone()).await.unwrap())
+            .unwrap()
+    };
+    runtime
+        .set_sys_profile_approved(request.clone(), &review().await)
+        .await
+        .unwrap();
+    let current = String::from_utf8(runtime.host().read(&path).await.unwrap())
+        .unwrap()
+        .replace('\n', "\r\n");
+    let misplaced = format!("\u{feff}# first\r\n{current}# last\r\n");
+    runtime
+        .host()
+        .put_file(&path, misplaced.as_bytes().to_vec());
+    runtime
+        .host()
+        .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0);
+    assert!(
+        runtime
+            .set_sys_profile_approved(request.clone(), &review().await)
+            .await
+            .is_err()
+    );
+    let moved = String::from_utf8(runtime.host().read(&path).await.unwrap()).unwrap();
+    assert!(
+        moved.starts_with("\u{feff}# >>> shine ubuntu sys pre >>>"),
+        "{moved:?}"
+    );
+    assert!(
+        moved
+            .trim_end()
+            .ends_with("# <<< shine ubuntu sys post <<<")
+    );
+    assert!(moved.contains("# first\r\n") && moved.contains("# last\r\n"));
+    let edited = moved.replace("# first\r\n", "# first\r\n# later edit\r\n");
+    runtime.host().put_file(&path, edited.as_bytes().to_vec());
+    let recovery = runtime.plan_sys_operation_recovery().await.unwrap();
+    assert!(!recovery.is_ready());
+    assert_eq!(runtime.host().read(&path).await.unwrap(), edited.as_bytes());
+    assert_eq!(
+        runtime
+            .host()
+            .read(&crate::action::managed_file_rollback_path(&path))
+            .await
+            .unwrap(),
+        misplaced.as_bytes()
+    );
+    runtime.host().put_file(&path, moved.into_bytes());
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(
+        runtime.host().read(&path).await.unwrap(),
+        misplaced.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn profile_enable_reports_receipt_only_change_and_preserves_noop_timestamp() {
+    let (mut runtime, request) = profile_toggle_fixture();
+    let metadata = runtime.presets().get("sys/ubuntu/shine.toml").unwrap();
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "sys/ubuntu/shine.toml",
+            String::from_utf8_lossy(metadata)
+                .replace("['bash', 'zsh']", "['zsh']")
+                .into_bytes(),
+        )
+        .build();
+    runtime = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+    let init = SysInitPlanRequest {
+        os_id: "ubuntu".into(),
+        force_profile: false,
+    };
+    let plan = runtime.plan_sys_init(init.clone()).await.unwrap();
+    runtime
+        .init_sys_profile_approved(init, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    let apply = async |runtime: &CoreRuntime<InMemoryHost>| {
+        let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        runtime
+            .set_sys_profile_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            )
+            .await
+            .unwrap()
+            .outcome
+            .unwrap()
+            .status
+    };
+    assert_eq!(
+        apply(&runtime).await,
+        crate::runtime::SysItemStatus::Updated
+    );
+    let path = runtime.context().shine_dir.join("sys-manifest.toml");
+    let before = runtime.host().read(&path).await.unwrap();
+    runtime.context_mut_for_test().captured_unix_time += 1;
+    let since = runtime.host().operations().len();
+    assert_eq!(
+        apply(&runtime).await,
+        crate::runtime::SysItemStatus::Skipped
+    );
+    assert_eq!(runtime.host().read(&path).await.unwrap(), before);
+    assert!(!runtime.host().operations()[since..].contains(&HostOperation::Write(path)));
+}

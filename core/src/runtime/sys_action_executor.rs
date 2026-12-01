@@ -679,12 +679,12 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
         let mut claims = super::sys::SysFileClaims::recorded(
             runtime.host(),
             manifest,
-            runtime.app_file_claims().await?,
+            runtime.foreign_claims_for_sys().await?,
         )
         .await?;
         for entry in files {
             claims.add_receipt(runtime.host(), entry).await?;
-            if claims.conflicts(&entry.os_id, &entry.item_id) {
+            if claims.conflict(&entry.os_id, &entry.item_id).is_some() {
                 return Ok(ReceiptBoundary::Conflict);
             }
         }

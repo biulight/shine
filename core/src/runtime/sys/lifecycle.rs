@@ -52,10 +52,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         let conflict = match &selected {
             ManagedSysSelection::Current(items) => items
                 .iter()
-                .any(|item| claims.conflicts(&request.os_id, &item.id)),
+                .any(|item| claims.conflict(&request.os_id, &item.id).is_some()),
             ManagedSysSelection::Removal(entries) => entries
                 .iter()
-                .any(|entry| claims.conflicts(&request.os_id, &entry.item_id)),
+                .any(|entry| claims.conflict(&request.os_id, &entry.item_id).is_some()),
         };
         if conflict {
             bail!("Managed items claim overlapping file or transaction paths");

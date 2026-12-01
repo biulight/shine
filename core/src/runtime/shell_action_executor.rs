@@ -295,6 +295,24 @@ impl ShellOperationJournalV1 {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) async fn pending_shell_profile_claims(
+        &self,
+    ) -> Result<super::file_claims::FileClaims> {
+        let mut paths = Vec::new();
+        if let Some((journal, _)) =
+            load_shell_operation_journal(self.host(), &self.context().shine_dir).await?
+        {
+            for action in journal.action_ir.actions {
+                if let ActionKindV1::ReconcileShellProfile { files, .. } = action.kind {
+                    for file in files {
+                        paths.extend([file.destination, file.rollback]);
+                    }
+                }
+            }
+        }
+        super::file_claims::FileClaims::from_paths(self.host(), paths).await
+    }
+
     pub(crate) async fn shell_operation_journal_bytes(&self) -> Result<Option<Vec<u8>>> {
         Ok(
             load_shell_operation_journal(self.host(), &self.context().shine_dir)
@@ -406,6 +424,14 @@ async fn collect_shell_tree(
     host: &impl FileSystemObservationHost,
     root: &Path,
 ) -> Result<Option<Vec<ShellTreeFileV1>>> {
+    collect_shell_tree_with_dirs(host, root, |_| {}).await
+}
+
+pub(in crate::runtime) async fn collect_shell_tree_with_dirs(
+    host: &impl FileSystemObservationHost,
+    root: &Path,
+    mut visit: impl FnMut(&Path),
+) -> Result<Option<Vec<ShellTreeFileV1>>> {
     let metadata = match host.metadata(root).await {
         Ok(metadata) => metadata,
         Err(error) if error.is_not_found() => return Ok(None),
@@ -417,6 +443,7 @@ async fn collect_shell_tree(
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
+        visit(&directory);
         for path in host
             .read_dir(&directory)
             .await

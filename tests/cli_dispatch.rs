@@ -1552,8 +1552,11 @@ fn sys_bootstrap_preview_encodes_data_without_executing_or_mutating_inputs() {
             command.args(["--preset", profile]);
         }
         let out = command.output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert!(out.stderr.is_empty(), "{out:?}");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("trust"),
+            "{out:?}"
+        );
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
         assert!(

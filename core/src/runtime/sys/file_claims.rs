@@ -2,13 +2,13 @@
 use super::*;
 use crate::runtime::FileSystemObservationHost;
 
-use crate::runtime::file_claims::{FileClaims, claim_key, managed_paths};
+use crate::runtime::file_claims::{ForeignFileClaims, claim_key, managed_paths};
 
 #[derive(Default)]
 pub(in crate::runtime) struct SysFileClaims {
-    app_claims: FileClaims,
+    foreign: ForeignFileClaims,
     owners: BTreeMap<PathBuf, (String, String)>,
-    conflicts: BTreeSet<(String, String)>,
+    conflicts: BTreeMap<(String, String), &'static str>,
 }
 
 impl SystemReceipt {
@@ -33,10 +33,10 @@ impl SysFileClaims {
     pub(in crate::runtime) async fn recorded(
         host: &impl FileSystemObservationHost,
         manifest: &SysRunManifest,
-        app_claims: FileClaims,
+        foreign: ForeignFileClaims,
     ) -> Result<Self> {
         let mut claims = Self {
-            app_claims,
+            foreign,
             ..Self::default()
         };
         for entry in &manifest.entries {
@@ -82,20 +82,28 @@ impl SysFileClaims {
     ) -> Result<()> {
         let owner = (os_id.to_owned(), item_id.to_owned());
         let key = claim_key(host, path).await?;
-        if self.app_claims.contains_key(&key) {
-            self.conflicts.insert(owner.clone());
+        if let Some(code) = self
+            .foreign
+            .conflict_key(&key, "sys_file_ownership_conflict")
+        {
+            self.conflicts.entry(owner.clone()).or_insert(code);
         }
         let other = self.owners.entry(key).or_insert_with(|| owner.clone());
         if other != &owner {
-            self.conflicts.insert(other.clone());
-            self.conflicts.insert(owner);
+            self.conflicts
+                .entry(other.clone())
+                .or_insert("sys_file_ownership_conflict");
+            self.conflicts
+                .entry(owner)
+                .or_insert("sys_file_ownership_conflict");
         }
         Ok(())
     }
 
-    pub(in crate::runtime) fn conflicts(&self, os_id: &str, item: &str) -> bool {
+    pub(in crate::runtime) fn conflict(&self, os_id: &str, item: &str) -> Option<&'static str> {
         self.conflicts
-            .contains(&(os_id.to_owned(), item.to_owned()))
+            .get(&(os_id.to_owned(), item.to_owned()))
+            .copied()
     }
 }
 
@@ -122,7 +130,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             return Ok(SysFileClaims::default());
         }
         let mut claims =
-            SysFileClaims::recorded(self.host(), manifest, self.app_file_claims().await?).await?;
+            SysFileClaims::recorded(self.host(), manifest, self.foreign_claims_for_sys().await?)
+                .await?;
         for item in proposed {
             if item.driver == SysDriverKind::SplitDns
                 && matches!(os_id, "macos" | "ubuntu")

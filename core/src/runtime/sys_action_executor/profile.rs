@@ -41,7 +41,11 @@ async fn profile_recovery(
     };
     let owned = match current
         .map(|text| {
-            crate::runtime::sys_profile::sys_owned_blocks_hash(text, os_id, file.ordered_blocks)
+            if file.position_only {
+                crate::runtime::sys_profile::positioned_sys_blocks_hash(text, os_id)
+            } else {
+                crate::runtime::sys_profile::sys_owned_blocks_hash(text, os_id, file.ordered_blocks)
+            }
         })
         .transpose()
     {
@@ -94,7 +98,10 @@ async fn profile_recovery(
             },
         );
     };
-    if state == SysJournalStateV1::RestoringProfile && owned == file.previous_owned_hash {
+    if state == SysJournalStateV1::RestoringProfile
+        && owned == file.previous_owned_hash
+        && (!file.position_only || previous.as_deref() == Some(current.as_bytes()))
+    {
         return Ok(restore_mode
             .filter(|desired| Some(*desired) != mode)
             .map_or(Keep, RestoreMode));
@@ -102,10 +109,19 @@ async fn profile_recovery(
     if owned != file.desired_owned_hash {
         return Ok(Blocked);
     }
-    if exact(&destination, file.desired.as_ref())
-        && let Some(original) = previous
-    {
+    let can_restore_backup = if file.position_only {
+        file.desired
+            .as_ref()
+            .is_some_and(|desired| desired.content_hash == hash_content(current.as_bytes()))
+    } else {
+        exact(&destination, file.desired.as_ref())
+    };
+    if can_restore_backup && let Some(original) = previous {
         return Ok(Write(original, restore_mode));
+    }
+    if file.position_only {
+        // The edited file no longer identifies the previous insertion boundaries.
+        return Ok(Blocked);
     }
     let original = previous
         .as_deref()

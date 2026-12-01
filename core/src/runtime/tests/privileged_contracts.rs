@@ -104,6 +104,12 @@ impl FileSystemHost for LockedHost {
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
         self.inner.remove_file(path)
     }
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        self.inner.remove_dir_if_empty(path)
+    }
     fn remove_dir_all<'a>(
         &'a self,
         path: &'a Path,

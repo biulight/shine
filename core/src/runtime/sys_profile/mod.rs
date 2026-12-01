@@ -27,9 +27,13 @@ use files::{
 use files::{ProfilePhaseInstall, install_sys_profile_phase_with_template};
 pub(super) use three_way::fallback_three_way_merge;
 
-pub(crate) use blocks::{restore_sys_owned_blocks, sys_owned_blocks_hash, validate_sys_markers};
+pub(crate) use blocks::{
+    positioned_sys_blocks_hash, restore_sys_owned_blocks, sys_owned_blocks_hash,
+    validate_sys_markers,
+};
 
 pub use blocks::detach_sys_loader;
+pub(in crate::runtime) use blocks::trailing_sys_post_start;
 use blocks::update_sys_shell_profiles;
 use compose::ComposedSysProfiles;
 pub(in crate::runtime) use files::{profile_phase_paths, validate_profile_artifact_kind};
@@ -164,9 +168,6 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let transactional = matches!(mode, ProfileWriteMode::Toggle);
         let force = matches!(mode, ProfileWriteMode::Refresh { force: true });
         let owners = ProfileClaims::recorded(self, manifest).await?;
-        if !transactional && owners.is_empty() {
-            return Ok(None);
-        }
         // Composition is needed during review only if it can affect a recorded file claim.
         // In particular, an unrelated bootstrap Plan need not render profile fragments.
         let mut phases = Vec::new();
@@ -295,9 +296,10 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     ) -> Result<()> {
         let config =
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled_items)?);
-        compose::compose_sys_profiles(&config, os_id, loaded, enabled_items, sys_shell)
-            .await
-            .map(|_| ())
+        compose::compose_sys_profiles(&config, os_id, loaded, enabled_items, sys_shell).await?;
+        planned_sys_profile_block_changes(self.host(), &config.home_dir, config.shell_type, os_id)
+            .await?;
+        Ok(())
     }
 }
 
@@ -453,23 +455,33 @@ where
             .iter()
             .find(|entry| entry.os_id == os_id && entry.item_id == item_id && !entry.managed)
             .cloned();
-        let desired_entry = manifest
+        let entry = manifest
             .entries
             .iter_mut()
-            .find(|entry| entry.os_id == os_id && entry.item_id == item_id && !entry.managed)
-            .map(|entry| {
+            .find(|entry| entry.os_id == os_id && entry.item_id == item_id && !entry.managed);
+        let receipt_changed = entry.as_deref() != previous_entry.as_ref();
+        let updated = receipt_changed || file_update.updated || !changes.is_empty();
+        let desired_entry = entry.map(|entry| {
+            if updated {
                 entry.updated_at = self.context().captured_unix_time.to_string();
-                entry.clone()
-            });
+            }
+            entry.clone()
+        });
         if changes.is_empty() {
-            super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, manifest)
+            if previous_entry != desired_entry {
+                super::sys::save_manifest_with_host(
+                    self.host(),
+                    &self.context().shine_dir,
+                    manifest,
+                )
                 .await?;
+            }
             return Ok(SysItemOutcome {
                 item_id: "profile".to_string(),
                 label: "profile".to_string(),
                 status: if file_update.needs_action {
                     SysItemStatus::NeedsAction
-                } else if file_update.updated {
+                } else if updated {
                     SysItemStatus::Updated
                 } else {
                     SysItemStatus::Skipped
@@ -616,7 +628,13 @@ async fn sys_profile_block_change(
     if previous_content == desired_content {
         return Ok(None);
     }
-    let desired_owned_hash = blocks::sys_owned_blocks_hash(&desired_content, os_id, true)?;
+    let mut previous_owned_hash = blocks::sys_owned_blocks_hash(previous_content, os_id, true)?;
+    let mut desired_owned_hash = blocks::sys_owned_blocks_hash(&desired_content, os_id, true)?;
+    let position_only = previous_owned_hash.is_some() && previous_owned_hash == desired_owned_hash;
+    if position_only {
+        previous_owned_hash = blocks::positioned_sys_blocks_hash(previous_content, os_id)?;
+        desired_owned_hash = blocks::positioned_sys_blocks_hash(&desired_content, os_id)?;
+    }
     let desired = (!desired_content.trim().is_empty()).then(|| desired_content.into_bytes());
     if previous_bytes.as_deref() == desired.as_deref() {
         return Ok(None);
@@ -636,7 +654,8 @@ async fn sys_profile_block_change(
             previous: previous_identity,
             desired: desired_identity,
             ordered_blocks: true,
-            previous_owned_hash: blocks::sys_owned_blocks_hash(previous_content, os_id, true)?,
+            position_only,
+            previous_owned_hash,
             desired_owned_hash,
         },
         desired,

@@ -1087,6 +1087,9 @@ pub struct SysProfileBlockFileV1 {
     /// Older journals fingerprinted blocks in a fixed phase order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ordered_blocks: bool,
+    /// Moving unchanged loaders across user lines requires an exact rollback layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub position_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_owned_hash: Option<u64>,
 }

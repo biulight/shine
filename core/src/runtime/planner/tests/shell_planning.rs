@@ -1085,3 +1085,45 @@ async fn shell_profile_rollback_occupancy_blocks_only_a_planned_change() {
     assert!(format!("{error:#}").contains("rollback"));
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"personal");
 }
+
+#[tokio::test]
+async fn shell_uninstall_reviews_only_the_profile_it_will_change() {
+    let runtime = runtime(shell_launcher_snapshot());
+    runtime.install_shell_completion(false).await.unwrap();
+    let startup = &runtime.context().shell_config_paths[0];
+    runtime.host().put_file(startup, b"# personal\n".to_vec());
+    let mut request = shell_uninstall_request();
+    request.target = None;
+    let plan = runtime.plan_shells(request).await.unwrap();
+    assert!(plan.is_ready());
+    for file in [
+        startup.clone(),
+        crate::action::managed_file_rollback_path(startup),
+    ] {
+        let label = review_path(runtime.context(), &file);
+        assert!(
+            !plan
+                .permissions
+                .required
+                .iter()
+                .any(|p| matches!(p,PermissionV1::Filesystem {path,..} if path == &label))
+        );
+    }
+}
+
+#[tokio::test]
+async fn targeted_cache_pruning_leaves_unrelated_directories_alone() {
+    let runtime = installed_shell_runtime().await;
+    let root = runtime.context().presets_dir.join("shell");
+    let sibling = root.join("personal/empty");
+    runtime.host().create_dir_all(&sibling).await.unwrap();
+    let mut remove = shell_uninstall_request();
+    remove.purge = true;
+    let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+    runtime
+        .uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    assert!(runtime.host().metadata(&sibling).await.is_ok());
+    assert!(runtime.host().metadata(&root.join("demo")).await.is_err());
+}

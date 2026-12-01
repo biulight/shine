@@ -151,6 +151,14 @@ pub trait FileSystemHost: FileSystemObservationHost {
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>>;
 
+    /// Optional cache cleanup. Hosts without an atomic empty-directory removal leave it in place.
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn remove_dir_all<'a>(
         &'a self,
         path: &'a Path,
@@ -597,6 +605,25 @@ impl FileSystemHost for RealHost {
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
         Box::pin(async move { tokio::fs::remove_file(path).await.map_err(HostError::io) })
+    }
+
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            match tokio::fs::remove_dir(path).await {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    Ok(())
+                }
+                result => result.map_err(HostError::io),
+            }
+        })
     }
 
     fn remove_dir_all<'a>(
@@ -1301,6 +1328,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn empty_directory_cleanup_preserves_a_child_added_after_inspection() {
+        let dir = std::env::temp_dir().join(format!("shine-prune-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        assert!(RealHost.read_dir(&dir).await.unwrap().is_empty());
+        let child = dir.join("personal");
+        tokio::fs::write(&child, b"keep").await.unwrap();
+        RealHost.remove_dir_if_empty(&dir).await.unwrap();
+        assert_eq!(tokio::fs::read(&child).await.unwrap(), b"keep");
+        tokio::fs::remove_file(child).await.unwrap();
+        RealHost.remove_dir_if_empty(&dir).await.unwrap();
+        assert!(!dir.exists());
+        RealHost.remove_dir_if_empty(&dir).await.unwrap();
+    }
 
     fn shell_probe(script: &str, paths: &[&Path]) -> ProcessRequest {
         let mut args = vec!["-c".into(), script.into(), "probe".into()];

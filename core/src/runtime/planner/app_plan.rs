@@ -9,7 +9,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         sources: &AppPlanSources<'_>,
     ) -> Result<Option<PlanStepV1>> {
         use crate::runtime::file_claims::{AppClaim, AppPathClaims, app_managed_paths};
-        let sys = self.sys_managed_file_claims().await?;
+        let foreign = self.foreign_claims_for_app().await?;
         let mut claims = AppPathClaims::recorded(sources.manifest);
         for entry in &sources.secrets.entries {
             for path in AppClaim::secret_paths(&entry.target) {
@@ -20,8 +20,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                                   resource: &str,
                                   paths: Vec<AppClaim>|
                -> Result<Option<PlanStepV1>> {
-            let diagnostic = if sys.overlaps(self.host(), &paths).await? {
-                "app_sys_file_ownership_conflict"
+            let diagnostic = if let Some(reason) = foreign.conflict(self.host(), &paths).await? {
+                reason
             } else if let Some(code) = claims.conflict(self.host(), &paths).await? {
                 code
             } else {

@@ -659,7 +659,7 @@ async fn shell_missing_preset_is_preserved_and_can_be_uninstalled() {
 }
 
 #[tokio::test]
-async fn targeted_shell_uninstall_preserves_shared_category_state_and_updates_profile() {
+async fn targeted_shell_uninstall_preserves_shared_category_state_and_creates_missing_profile() {
     if !RuntimePlatform::current().is_unix() {
         return;
     }
@@ -720,7 +720,7 @@ async fn targeted_shell_uninstall_preserves_shared_category_state_and_updates_pr
     assert!(
         plan.steps
             .iter()
-            .any(|step| { step.target == "shell/profile" && step.action == PlanActionV1::Update })
+            .any(|step| { step.target == "shell/profile" && step.action == PlanActionV1::Create })
     );
     assert!(!plan.steps.iter().any(|step| {
         step.resource.as_deref() == Some("shared-category-state")

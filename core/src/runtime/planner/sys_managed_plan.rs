@@ -111,10 +111,10 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 .or_else(|| entry.as_ref().map(|entry| entry.item_id.as_str()))
                 .unwrap_or("unknown");
             let target = format!("sys/{item_id}");
-            if claims.conflicts(&request.os_id, item_id) {
+            if let Some(code) = claims.conflict(&request.os_id, item_id) {
                 steps.push(
                     PlanStepV1::new(&target, None::<String>, PlanActionV1::Blocked)
-                        .with_diagnostic_code("sys_file_ownership_conflict"),
+                        .with_diagnostic_code(code),
                 );
                 continue;
             }

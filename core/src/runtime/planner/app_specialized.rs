@@ -78,7 +78,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         );
         let mut steps = Vec::new();
         let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
-        let sys = self.sys_managed_file_claims().await?;
+        let foreign = self.foreign_claims_for_app().await?;
         for SelectedRefreshFile {
             file,
             destination,
@@ -89,8 +89,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 destination,
                 entry.backup.as_deref(),
             );
-            let conflict = if sys.overlaps(self.host(), &paths).await? {
-                Some("app_sys_file_ownership_conflict")
+            let conflict = if let Some(reason) = foreign.conflict(self.host(), &paths).await? {
+                Some(reason)
             } else {
                 claims.conflict(self.host(), &paths).await?
             };

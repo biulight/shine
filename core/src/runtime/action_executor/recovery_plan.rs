@@ -33,7 +33,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         };
 
         let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
-        let sys = self.sys_managed_file_claims().await?;
+        let foreign = self.foreign_claims_for_app().await?;
         for action in &journal.action_ir.actions {
             let action_state = journal.action_state(&action.action_id)?;
             let receipt_conflict = if is_app_removal_action(&action.kind) {
@@ -48,7 +48,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
             if receipt_conflict
                 || claims.conflict(self.host(), &paths).await?.is_some()
-                || sys.overlaps(self.host(), &paths).await?
+                || foreign.conflict(self.host(), &paths).await?.is_some()
             {
                 planning.blocked = true;
                 planning.steps.push(

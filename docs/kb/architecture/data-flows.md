@@ -1260,6 +1260,10 @@ rollback from cleanup. Committed cleanup permits already-removed rollback files,
 owned blocks, remaining rollback material, or receipts block recovery (ADR 0168).
 During explicit profile rollback, Core persists the previous receipt, records rollback intent,
 restores every startup file, and records completion before discarding any exact backup (ADR 0178).
+Sys pre and post surround user commands. Moving intact blocks across user lines preserves their
+bytes and records a position-sensitive identity; rollback keeps the backup if later edits make
+the old insertion points ambiguous. A repeated profile toggle with no state or file change
+leaves the receipt and its timestamp untouched.
 
 Profile active/base/new/merge file reconciliation retains the established three-way merge and is
 marked non-transactional in its Plan. Bootstrap profile composition, package/provider calls, and

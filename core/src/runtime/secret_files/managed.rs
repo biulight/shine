@@ -707,13 +707,14 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         // journal write) after creation leaves an indistinguishable replacement.
         let applied_matches = current == journal.applied;
         let foreign_owner = self
-            .sys_managed_file_claims()
+            .foreign_claims_for_app()
             .await?
-            .overlaps(
+            .conflict(
                 self.host(),
                 &[journal.target.clone(), journal.rollback.clone()],
             )
-            .await?;
+            .await?
+            .is_some();
         let safe = !foreign_owner
             && if committed {
                 desired_matches

@@ -308,7 +308,7 @@ bugs. Check this list before changing the modules named in each entry.
   and current managed Sys items do not contribute operation permissions. Their observations and
   author statements remain bound; generators, hooks, shared transactions, and blocked Sys items
   retain independent requirements. Changes after review still invalidate approval.
-- **Shell profile upgrade permissions follow observed file changes.** A Shell Preset update alone
+- **Shell profile lifecycle permissions follow observed file changes.** A Shell Preset update alone
   does not imply a startup-file or managed-profile rewrite. Upgrade planning compares those files
   using the same read-only preparation as execution, binds the full source-command manifest and
   observed paths, and grants profile write/recovery permissions only for paths that can change.
@@ -599,8 +599,9 @@ bugs. Check this list before changing the modules named in each entry.
   privileged Host operations and self-install fallback share the native UID check. Windows
   drivers own their elevation prompts.
 - **Bootstrap preparation precedes every installer and administrator prompt.** Validate persistent
-  state, preflight all selected items and compose selected profile inputs first. Keep fixed provider
-  invocation/preview policy separate from Host execution; optional version probes belong only to
+  state, preflight all selected items, compose profile inputs and inspect startup files before running
+  installers. A dry-run checks the Plan for the resolved selection. Keep fixed provider invocation
+  and preview policy separate from Host execution; optional version probes belong only to
   execution-time detection. Stop after the first failed item without widening the selection, and
   retain existing successful-item profile/receipt persistence (ADR 0128).
 
@@ -664,7 +665,8 @@ bugs. Check this list before changing the modules named in each entry.
   profile changes, managed operations and recovery share the Sys lock. Internal helpers reuse the
   outer guard. Shell install, upgrade, uninstall, recovery and completion take the App lock before
   the Shell lock. They check profile writes against App and Sys receipts and pending file transactions.
-  Journaled changes also check their rollback paths. Install and uninstall bind the desired profile
+  App and Sys also reserve the destination and rollback entries of pending Shell profile actions.
+  Journaled changes check their rollback paths. Install and uninstall bind the desired profile
   bytes, including source commands retained from other categories. Uninstall preview checks the
   same Plan readiness as apply. Completion checks the Shell journal before refreshing any file.
   Sys initialization, bootstrap, profile switches, managed execution and recovery take the App lock

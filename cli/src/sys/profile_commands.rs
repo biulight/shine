@@ -45,7 +45,7 @@ async fn handle_profile_state(
             .steps
             .iter()
             .any(|step| step.action == shine_core::plan::PlanActionV1::Update);
-        crate::lifecycle_plan::print_sys_profile_preview(request, plan)?;
+        crate::lifecycle_plan::print_sys_profile_preview(&plan)?;
         let action = if enabled {
             "would enable"
         } else if changes {
@@ -178,10 +178,7 @@ pub async fn handle_profile_init(
         "An interrupted refresh may leave some files updated. Review and rerun sys init to finish; sys recover cannot undo this refresh."
     );
     if dry_run {
-        crate::lifecycle_plan::print_sys_profile_preview(
-            crate::lifecycle_plan::LifecyclePlanRequest::SysInit(request),
-            plan,
-        )?;
+        crate::lifecycle_plan::print_sys_profile_preview(&plan)?;
         println!("[dry-run] No initialization code executed or profiles changed.");
         return Ok(());
     }

@@ -1082,3 +1082,31 @@ async fn sys_init_rejects_nonfile_phase_inputs_during_review() {
         );
     }
 }
+
+#[tokio::test]
+async fn shell_completion_keeps_existing_sys_post_last() {
+    let mut runtime = runtime(snapshot(
+        PresetSourceKind::Embedded,
+        Some("pre"),
+        Some("post"),
+    ));
+    let rc = runtime.context().home_dir.join(".bashrc");
+    runtime.context_mut_for_test().shell_config_paths = vec![rc.clone()];
+    runtime.host().put_file(&rc, b"# personal\n".to_vec());
+    apply(&runtime).await;
+    runtime.install_shell_completion(false).await.unwrap();
+    let contents = String::from_utf8(runtime.host().read(&rc).await.unwrap()).unwrap();
+    assert!(
+        contents.find("# >>> shine >>>").unwrap()
+            < contents.find("# >>> shine ubuntu sys post >>>").unwrap()
+    );
+    assert!(
+        contents
+            .trim_end()
+            .ends_with("# <<< shine ubuntu sys post <<<")
+    );
+    assert_eq!(
+        apply(&runtime).await.status,
+        crate::runtime::SysItemStatus::Skipped
+    );
+}

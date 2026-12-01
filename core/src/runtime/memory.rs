@@ -427,6 +427,28 @@ impl FileSystemHost for InMemoryHost {
         })
     }
 
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().expect("in-memory host lock");
+            match state.nodes.get(path) {
+                None => return Ok(()),
+                Some(MemoryNode::Directory) => {}
+                _ => return Err(HostError::io(std::io::ErrorKind::NotADirectory.into())),
+            }
+            if !state.nodes.keys().any(|entry| entry.parent() == Some(path)) {
+                state.nodes.remove(path);
+                state.modes.remove(path);
+                state
+                    .operations
+                    .push(HostOperation::RemoveDirectory(path.to_owned()));
+            }
+            Ok(())
+        })
+    }
+
     fn remove_dir_all<'a>(
         &'a self,
         path: &'a Path,

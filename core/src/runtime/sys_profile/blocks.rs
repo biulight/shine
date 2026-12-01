@@ -168,13 +168,49 @@ pub(crate) fn desired_sys_profile_content(
         && block_matches(&text[pre.clone()], &pre_block)
         && block_matches(&text[post.clone()], &post_block)
     {
-        return Ok(content.to_string());
+        // Preserve the exact loader bytes (including CRLF) while moving only a
+        // misplaced loader. Move post first so the original pre range stays valid.
+        let mut updated = text.to_owned();
+        if !text[post.end..].trim().is_empty() {
+            let block = &text[post.clone()];
+            let newline = if block.contains("\r\n") { "\r\n" } else { "\n" };
+            updated.replace_range(post.clone(), "");
+            if !updated.ends_with('\n') {
+                updated.push_str(newline);
+            }
+            updated.push_str(newline);
+            updated.push_str(block);
+        }
+        if !text[..pre.start].trim().is_empty() {
+            let block = &text[pre.clone()];
+            let newline = if block.contains("\r\n") { "\r\n" } else { "\n" };
+            updated.replace_range(pre.clone(), "");
+            updated.insert_str(0, newline);
+            updated.insert_str(0, block);
+        }
+        return Ok(format!("{bom}{updated}"));
     }
     let mut updated = without_sys_blocks(text, owned, true);
     updated = insert_shell_profile_block(&updated, &pre_block, ShellProfileBlockPosition::Start);
     updated = insert_shell_profile_block(&updated, &post_block, ShellProfileBlockPosition::End);
     updated.insert_str(0, bom);
     Ok(updated)
+}
+
+/// Keep a new Shell loader ahead of an existing trailing Sys post phase.
+pub(in crate::runtime) fn trailing_sys_post_start(content: &str) -> Result<Option<usize>> {
+    let last = content
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    for os in ["macos", "ubuntu", "arch", "windows"] {
+        if last == sys_sentinel(os, SysProfilePhase::Post).1 {
+            return Ok(sys_block_ranges(content, os)?
+                .last()
+                .map(|range| range.start));
+        }
+    }
+    Ok(None)
 }
 
 // A partial or overlapping block has no safe removal boundary.
@@ -230,6 +266,19 @@ fn sys_block_ranges(content: &str, os_id: &str) -> Result<Vec<std::ops::Range<us
     Ok(blocks)
 }
 
+fn ordered_block_identity(content: &str, blocks: &[std::ops::Range<usize>]) -> String {
+    blocks
+        .iter()
+        .map(|range| {
+            // Existing ordered journals exclude a BOM prefix on an opening marker.
+            content[range.clone()]
+                .trim_start_matches('\u{feff}')
+                .trim_end_matches(['\r', '\n'])
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn sys_owned_blocks_hash(
     content: &str,
     os_id: &str,
@@ -237,16 +286,7 @@ pub(crate) fn sys_owned_blocks_hash(
 ) -> Result<Option<u64>> {
     let blocks = sys_block_ranges(content, os_id)?;
     let identity = if ordered {
-        blocks
-            .iter()
-            .map(|range| {
-                // Existing ordered journals exclude a BOM prefix on an opening marker.
-                content[range.clone()]
-                    .trim_start_matches('\u{feff}')
-                    .trim_end_matches(['\r', '\n'])
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        ordered_block_identity(content, &blocks)
     } else {
         // Journals written before ordered identities used substring extraction in phase order.
         std::iter::once(legacy_sys_sentinel(os_id))
@@ -260,6 +300,21 @@ pub(crate) fn sys_owned_blocks_hash(
             .join("\n")
     };
     Ok((!identity.is_empty()).then(|| crate::install::hash_content(identity.as_bytes())))
+}
+
+// Position-only journal entries bind the two edges separately from user bytes.
+pub(crate) fn positioned_sys_blocks_hash(content: &str, os_id: &str) -> Result<Option<u64>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let ranges = sys_block_ranges(content, os_id)?;
+    let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+        return Ok(None);
+    };
+    let owned = ordered_block_identity(content, &ranges);
+    let leading = !content[..first.start].trim().is_empty();
+    let trailing = !content[last.end..].trim().is_empty();
+    Ok(Some(crate::install::hash_content(&serde_json::to_vec(&(
+        owned, leading, trailing,
+    ))?)))
 }
 
 pub(crate) fn restore_sys_owned_blocks(
@@ -567,7 +622,7 @@ mod tests {
             "echo '{}'\n",
             sys_sentinel("ubuntu", SysProfilePhase::Post).0
         );
-        let correct = format!("{personal}{pre}{post}");
+        let correct = format!("{pre}{personal}{post}");
         assert_eq!(
             desired_sys_profile_content(&correct, "ubuntu", Some("bash"), true).unwrap(),
             correct
@@ -581,7 +636,7 @@ mod tests {
         );
         assert_eq!(
             desired_sys_profile_content(&marked, "ubuntu", Some("bash"), true).unwrap(),
-            marked
+            format!("\u{feff}{pre}\npersonal\n{post}")
         );
 
         let reversed = format!("{post}{pre}");

@@ -427,8 +427,8 @@ async fn handle_init_for_os(
     let mut interaction = crate::presentation::TerminalInteraction;
     let mut observer = BatchBootstrapObserver::default();
     if dry_run {
-        let report = runtime
-            .preview_sys_bootstrap(
+        let (report, plan) = runtime
+            .review_sys_bootstrap_preview(
                 shine_core::runtime::SysBootstrapBatchRequest {
                     os_id: os_id.to_string(),
                     requested: requested.to_vec(),
@@ -438,6 +438,7 @@ async fn handle_init_for_os(
                     dry_run: true,
                     force_profile,
                 },
+                crate::lifecycle_plan::planning_input_versions(config),
                 &mut interaction,
                 &mut observer,
             )
@@ -451,6 +452,9 @@ async fn handle_init_for_os(
             &report.previews,
         )
         .await?;
+        if let Some(plan) = plan {
+            crate::lifecycle_plan::ensure_preview_ready(&plan)?;
+        }
         return Ok(());
     }
 

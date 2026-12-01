@@ -1233,39 +1233,27 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn remove_empty_shell_roots(
         &self,
         categories: &BTreeSet<String>,
+        mut directories: BTreeSet<PathBuf>,
+        removed: &[PathBuf],
     ) -> Result<()> {
-        let shell_root = self.context().presets_dir.join("shell");
-        for category in categories {
-            let path = shell_root.join(category);
-            if super::shell_action_executor::collect_shell_tree_for_action(self.host(), &path)
-                .await?
-                .is_some_and(|files| files.is_empty())
-            {
-                self.host()
-                    .remove_dir_all(&path)
-                    .await
-                    .map_err(|error| error.into_anyhow("removing empty Shell category"))?;
-            }
+        let root = self.context().presets_dir.join("shell");
+        directories.extend(categories.iter().map(|name| root.join(name)));
+        for file in removed {
+            directories.extend(
+                file.ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.starts_with(&root))
+                    .map(Path::to_owned),
+            );
         }
-        if super::shell_action_executor::collect_shell_tree_for_action(self.host(), &shell_root)
-            .await?
-            .is_some_and(|files| files.is_empty())
-        {
+        directories.insert(root);
+        directories.insert(self.context().bin_dir.clone());
+        // Children sort after their ancestors. A concurrent insertion makes removal a no-op.
+        for dir in directories.into_iter().rev() {
             self.host()
-                .remove_dir_all(&shell_root)
+                .remove_dir_if_empty(&dir)
                 .await
-                .map_err(|error| error.into_anyhow("removing empty Shell preset root"))?;
-        }
-        let bin_dir = &self.context().bin_dir;
-        match self.host().read_dir(bin_dir).await {
-            Ok(entries) if entries.is_empty() => self
-                .host()
-                .remove_dir_all(bin_dir)
-                .await
-                .map_err(|error| error.into_anyhow("removing empty Shell root"))?,
-            Ok(_) => {}
-            Err(error) if error.is_not_found() => {}
-            Err(error) => return Err(error.into_anyhow("inspecting empty Shell root")),
+                .map_err(|error| error.into_anyhow("removing empty Shell directory"))?;
         }
         Ok(())
     }
@@ -1433,7 +1421,10 @@ pub(super) async fn prepare_shell_profile_files(
                     continue;
                 }
                 let cleaned = super::profile::remove_shell_sentinel(&existing);
-                format!("{cleaned}\n{snippet}")
+                let split =
+                    super::sys_profile::trailing_sys_post_start(&cleaned)?.unwrap_or(cleaned.len());
+                let (before, after) = cleaned.split_at(split);
+                format!("{before}\n{snippet}{after}")
             };
             let desired_block_hash = super::profile::shell_sentinel_block(&desired)?
                 .map(|block| crate::install::hash_content(block.as_bytes()));

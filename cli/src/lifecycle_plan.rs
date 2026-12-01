@@ -486,7 +486,8 @@ async fn review_plans_with_render_mode(
     }
 
     if blocked {
-        bail!(blocked_plan_error(&planned, &blocked_diagnostics));
+        let plans = planned.iter().map(|(_, plan)| plan).collect::<Vec<_>>();
+        bail!(blocked_plan_error(&plans, &blocked_diagnostics));
     }
 
     if needs_confirmation && !yes {
@@ -576,7 +577,7 @@ async fn active_development_trust_targets<H>(
 }
 
 fn blocked_plan_error(
-    planned: &[(LifecyclePlanRequest, PlanV1)],
+    plans: &[&PlanV1],
     diagnostics: &std::collections::BTreeSet<String>,
 ) -> String {
     let message = blocked_plan_message(diagnostics);
@@ -585,7 +586,7 @@ fn blocked_plan_error(
     }
 
     let mut reasons = Vec::new();
-    if planned.iter().any(|(_, plan)| {
+    if plans.iter().any(|plan| {
         plan.code_analysis
             .iter()
             .any(|binding| !binding.scope.report.allowed)
@@ -607,9 +608,9 @@ fn blocked_plan_error(
     if diagnostics.contains("shell_foreign_launcher_conflict") {
         reasons.push("a Shell launcher has an ownership conflict; inspect the blocked target and resolve the conflict before retrying (existing files were preserved)".to_string());
     }
-    let legacy_overlay_metadata_targets = planned
+    let legacy_overlay_metadata_targets = plans
         .iter()
-        .flat_map(|(_, plan)| &plan.steps)
+        .flat_map(|plan| &plan.steps)
         .filter(|step| {
             step.diagnostic_codes
                 .iter()
@@ -623,9 +624,9 @@ fn blocked_plan_error(
             "{target}: legacy v1 overlay metadata contains a recursive artifact hook that is incompatible with Shine 2. Remove or migrate only `{target}/shine.toml`; retain overlay payload files such as `merge.yaml` and `rules/`. `shine state migrate` does not modify Preset overlays"
         ));
     }
-    let legacy_metadata_targets = planned
+    let legacy_metadata_targets = plans
         .iter()
-        .flat_map(|(_, plan)| &plan.steps)
+        .flat_map(|plan| &plan.steps)
         .filter(|step| {
             step.diagnostic_codes
                 .iter()
@@ -639,9 +640,9 @@ fn blocked_plan_error(
             "{target}: legacy v1 App metadata contains a recursive artifact hook that is incompatible with Shine 2. Migrate `{target}/shine.toml` to metadata schema v2 and remove the recursive hook; `shine state migrate` does not modify Preset metadata"
         ));
     }
-    let external_app_and_shell_targets = planned
+    let external_app_and_shell_targets = plans
         .iter()
-        .flat_map(|(_, plan)| &plan.steps)
+        .flat_map(|plan| &plan.steps)
         .filter(|step| {
             step.diagnostic_codes.iter().any(|code| {
                 matches!(
@@ -664,9 +665,9 @@ fn blocked_plan_error(
             },
         );
 
-    let missing = planned
+    let missing = plans
         .iter()
-        .flat_map(|(_, plan)| plan.permissions.missing_declarations.iter())
+        .flat_map(|plan| plan.permissions.missing_declarations.iter())
         .map(permission_name)
         .collect::<std::collections::BTreeSet<_>>();
     for (target, development) in external_app_and_shell_targets {
@@ -703,9 +704,9 @@ fn blocked_plan_error(
         ));
     }
 
-    let uncomputable = planned
+    let uncomputable = plans
         .iter()
-        .flat_map(|(_, plan)| plan.permissions.uncomputable_codes.iter())
+        .flat_map(|plan| plan.permissions.uncomputable_codes.iter())
         .filter(|code| !code.ends_with("_permission_declaration_missing"))
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
@@ -729,7 +730,9 @@ fn blocked_plan_error(
 fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'static str {
     if diagnostics.contains("app_recovery_required") {
         "security Plan is blocked by an interrupted App operation; run `shine app recover` to review and resolve it"
-    } else if diagnostics.contains("shell_recovery_required") {
+    } else if diagnostics.contains("shell_recovery_required")
+        || diagnostics.contains("shell_profile_recovery_required")
+    {
         "security Plan is blocked by an interrupted Shell operation; run `shine shell recover` to review and resolve it"
     } else if diagnostics.contains("sys_recovery_required") {
         "security Plan is blocked by an interrupted Sys operation; run `shine sys recover` to review and resolve it"
@@ -880,7 +883,7 @@ async fn active_config_digest(config: &Config) -> Result<String> {
     }
 }
 
-fn planning_input_versions(config: &Config) -> PlanningInputVersions {
+pub(crate) fn planning_input_versions(config: &Config) -> PlanningInputVersions {
     let mut versions = PlanningInputVersions::default();
     for (name, value) in &config.env {
         let identity = format!("config-sha256:{}", hex_digest(value.as_bytes()));
@@ -892,17 +895,21 @@ fn planning_input_versions(config: &Config) -> PlanningInputVersions {
     versions
 }
 
-pub(crate) fn print_sys_profile_preview(request: LifecyclePlanRequest, plan: PlanV1) -> Result<()> {
-    for line in render_plan_lines(&plan, "preview")? {
+pub(crate) fn print_sys_profile_preview(plan: &PlanV1) -> Result<()> {
+    for line in render_plan_lines(plan, "preview")? {
         println!("{line}");
     }
+    ensure_preview_ready(plan)
+}
+
+pub(crate) fn ensure_preview_ready(plan: &PlanV1) -> Result<()> {
     if !plan.is_ready() {
         let diagnostics = plan
             .steps
             .iter()
             .flat_map(|step| step.diagnostic_codes.iter().cloned())
             .collect();
-        bail!("{}", blocked_plan_error(&[(request, plan)], &diagnostics));
+        bail!("{}", blocked_plan_error(&[plan], &diagnostics));
     }
     Ok(())
 }
@@ -2659,11 +2666,10 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             &PermissionSetV1::default(),
             std::iter::empty::<String>(),
         );
-        let planned = vec![(app_upgrade_request(Some("clash-verge")), plan)];
         let diagnostics =
             std::collections::BTreeSet::from(["app_legacy_overlay_metadata".to_string()]);
 
-        let error = blocked_plan_error(&planned, &diagnostics);
+        let error = blocked_plan_error(&[&plan], &diagnostics);
 
         assert!(error.contains("legacy v1 overlay metadata"));
         assert!(error.contains("app/clash-verge/shine.toml"));
@@ -2685,11 +2691,10 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             &PermissionSetV1::default(),
             std::iter::empty::<String>(),
         );
-        let planned = vec![(app_upgrade_request(Some("surge")), plan)];
         let diagnostics =
             std::collections::BTreeSet::from(["app_external_code_not_allowed".to_string()]);
 
-        let error = blocked_plan_error(&planned, &diagnostics);
+        let error = blocked_plan_error(&[&plan], &diagnostics);
 
         assert!(error.contains("`shine trust inspect app/surge` to review the current scope"));
         assert!(error.contains("then `shine trust grant app/surge` if you accept it"));
@@ -2712,11 +2717,10 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             &PermissionSetV1::default(),
             std::iter::empty::<String>(),
         );
-        let planned = vec![(shell_upgrade_request(Some("proxy")), plan)];
         let diagnostics =
             std::collections::BTreeSet::from(["shell_external_code_not_allowed".to_string()]);
 
-        let error = blocked_plan_error(&planned, &diagnostics);
+        let error = blocked_plan_error(&[&plan], &diagnostics);
 
         assert!(
             error

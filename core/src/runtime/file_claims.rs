@@ -226,6 +226,20 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) async fn foreign_claims_for_app(&self) -> Result<ForeignFileClaims> {
+        Ok(ForeignFileClaims {
+            other: self.sys_managed_file_claims().await?,
+            shell: self.pending_shell_profile_claims().await?,
+        })
+    }
+
+    pub(super) async fn foreign_claims_for_sys(&self) -> Result<ForeignFileClaims> {
+        Ok(ForeignFileClaims {
+            other: self.app_file_claims().await?,
+            shell: self.pending_shell_profile_claims().await?,
+        })
+    }
+
     pub(super) async fn app_file_claims(&self) -> Result<FileClaims> {
         let manifest =
             crate::install::AppManifest::load(self.host(), &self.context().shine_dir).await?;
@@ -257,8 +271,43 @@ fn sys_receipt_paths(manifest: &super::SysRunManifest) -> impl Iterator<Item = P
         .flat_map(|receipt| receipt.file_claim_paths())
 }
 
+#[derive(Default)]
+pub(super) struct ForeignFileClaims {
+    other: FileClaims,
+    shell: FileClaims,
+}
+impl ForeignFileClaims {
+    pub(super) fn conflict_key(
+        &self,
+        key: &Path,
+        other_code: &'static str,
+    ) -> Option<&'static str> {
+        if self.shell.contains_key(key) {
+            Some("shell_profile_recovery_required")
+        } else {
+            self.other.contains_key(key).then_some(other_code)
+        }
+    }
+
+    pub(super) async fn conflict(
+        &self,
+        host: &impl FileSystemObservationHost,
+        paths: &[impl AsRef<Path>],
+    ) -> Result<Option<&'static str>> {
+        if !self.shell.is_empty() || !self.other.is_empty() {
+            for path in paths {
+                let key = claim_key(host, path.as_ref()).await?;
+                if let Some(code) = self.conflict_key(&key, "app_sys_file_ownership_conflict") {
+                    return Ok(Some(code));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub(super) struct ProfileClaims {
-    app: FileClaims,
+    foreign: ForeignFileClaims,
     sys: FileClaims,
 }
 
@@ -268,14 +317,14 @@ impl ProfileClaims {
         manifest: &super::SysRunManifest,
     ) -> Result<Self> {
         Ok(Self {
-            app: runtime.app_file_claims().await?,
+            foreign: runtime.foreign_claims_for_sys().await?,
             sys: FileClaims::from_paths(runtime.host(), sys_receipt_paths(manifest).collect())
                 .await?,
         })
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.app.is_empty() && self.sys.is_empty()
+        self.foreign.other.is_empty() && self.foreign.shell.is_empty() && self.sys.is_empty()
     }
 
     pub(super) async fn conflict(
@@ -283,8 +332,8 @@ impl ProfileClaims {
         host: &impl FileSystemObservationHost,
         paths: &[impl AsRef<Path>],
     ) -> Result<Option<&'static str>> {
-        if self.app.overlaps(host, paths).await? {
-            Ok(Some("app_sys_file_ownership_conflict"))
+        if let Some(reason) = self.foreign.conflict(host, paths).await? {
+            Ok(Some(reason))
         } else if self.sys.overlaps(host, paths).await? {
             Ok(Some("sys_file_ownership_conflict"))
         } else {
