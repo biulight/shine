@@ -125,8 +125,7 @@ pub trait FileSystemHost: FileSystemObservationHost {
         self.write_atomic(path, bytes)
     }
 
-    /// Replace a generated artifact with source-profile security; unlike recovery delivery,
-    /// this may replace an existing destination. Unix callers prepare its mode before writing.
+    /// Publish profile bytes with source-profile security. May replace an existing destination.
     fn replace_profile_like<'a>(
         &'a self,
         path: &'a Path,
@@ -549,7 +548,7 @@ impl FileSystemHost for RealHost {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     fn replace_profile_like<'a>(
         &'a self,
         path: &'a Path,

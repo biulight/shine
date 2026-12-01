@@ -944,6 +944,53 @@ async fn interrupted_dns_move_recovers_when_both_exact_resolvers_are_present() {
 }
 
 #[tokio::test]
+async fn committed_dns_move_requires_the_new_resolver_before_cleanup() {
+    let mut runtime = split_dns_runtime("macos");
+    let req = managed_request(LifecycleOperation::Install, "macos", Some("split-dns"));
+    let old = Path::new("/etc/resolver/corp.test");
+    let new = Path::new("/etc/resolver/next.test");
+    let journal = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    for domain in ["corp.test", "next.test"] {
+        runtime
+            .context_mut_for_test()
+            .env
+            .insert("PRIVATE_DNS_DOMAIN".into(), domain.into());
+        let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
+        if domain == "next.test" {
+            runtime.host().fail_remove_after(&journal, 0);
+        }
+        let result = runtime
+            .run_managed_sys_approved(
+                req.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &mut Interaction,
+                &mut crate::runtime::NullObserver,
+            )
+            .await;
+        if domain == "next.test" {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+    }
+    let receipt = runtime.inspect_sys_run_manifest().await.unwrap();
+    // macOS resolver bytes depend on the item and servers; the domain selects its path.
+    let bytes = runtime.host().read(new).await.unwrap();
+    runtime.host().rename(new, old).await.unwrap();
+    let blocked = runtime.plan_sys_operation_recovery().await.unwrap();
+    assert!(!blocked.is_ready());
+    assert!(runtime.host().read(&journal).await.is_ok());
+    runtime.host().rename(old, new).await.unwrap();
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.host().read(new).await.unwrap(), bytes);
+    assert!(runtime.host().read(old).await.is_err());
+    assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), receipt);
+}
+
+#[tokio::test]
 async fn split_dns_recovery_checks_resource_bytes_for_unrecognized_os() {
     let (runtime, resource) = interrupted_split_dns_install().await;
     // Model an admitted journal, not a newly supported installation platform.
@@ -1897,6 +1944,9 @@ async fn same_second_profile_switch_keeps_receipt_and_recovers_at_commit_boundar
         for failure in [
             "none",
             "receipt",
+            "staged-removal",
+            "rollback-cleanup",
+            "rollback-marker",
             "commit-marker",
             "cleanup",
             "receipt-conflict",
@@ -1950,14 +2000,20 @@ path = '$HOME/.tool/bin'
                 .host()
                 .put_file(&zshrc, b"# personal zsh\n".to_vec());
             runtime.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
+            let mut original_bash = runtime.host().read(&bashrc).await.unwrap();
+            original_bash.extend_from_slice(b"\n\nalias mine=true\r\n");
+            runtime
+                .host()
+                .put_file_with_mode(&bashrc, original_bash.clone(), 0o100640);
             let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
             let journal = runtime
                 .context()
                 .shine_dir
                 .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
             match failure {
-                "receipt" | "receipt-conflict" | "owned-conflict" | "lost-rollback"
-                | "invalid-journal" => runtime
+                "staged-removal" => runtime.host().fail_write_after(&bashrc, 0),
+                "rollback-marker" | "rollback-cleanup" | "receipt" | "receipt-conflict"
+                | "owned-conflict" | "lost-rollback" | "invalid-journal" => runtime
                     .host()
                     .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0),
                 "commit-marker" => runtime.host().fail_write_after(&journal, 2),
@@ -2035,6 +2091,38 @@ path = '$HOME/.tool/bin'
                     continue;
                 }
                 assert!(recovery.is_ready(), "{os}/{failure}: {recovery:#?}");
+                if failure == "staged-removal" {
+                    assert!(runtime.host().read(&bashrc).await.is_err());
+                }
+                let recovery = if matches!(failure, "rollback-cleanup" | "rollback-marker") {
+                    if failure == "rollback-marker" {
+                        runtime.host().fail_write_after(&journal, 1);
+                    } else {
+                        // One backup is cleaned before the second removal fails.
+                        runtime.host().fail_remove_after(
+                            crate::action::managed_file_rollback_path(&bashrc),
+                            0,
+                        );
+                    }
+                    assert!(
+                        runtime
+                            .recover_sys_operation_approved(
+                                &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap()
+                            )
+                            .await
+                            .is_err()
+                    );
+                    let mut bytes = runtime.host().read(&zshrc).await.unwrap();
+                    bytes.extend_from_slice(b"# after rollback\n");
+                    runtime.host().put_file(&zshrc, bytes);
+                    assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Sys, true)
+                        .await;
+                    let retry = runtime.plan_sys_operation_recovery().await.unwrap();
+                    assert!(retry.is_ready());
+                    retry
+                } else {
+                    recovery
+                };
                 runtime
                     .recover_sys_operation_approved(
                         &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap(),
@@ -2063,6 +2151,23 @@ path = '$HOME/.tool/bin'
                 !committed,
                 "{os}/{failure}"
             );
+            if failure == "staged-removal" {
+                assert_eq!(bash.as_bytes(), original_bash);
+                assert_eq!(
+                    runtime.host().metadata(&bashrc).await.unwrap().unix_mode,
+                    Some(0o100640)
+                );
+            }
+            if matches!(failure, "rollback-cleanup" | "rollback-marker") {
+                assert!(zsh.contains("# after rollback"));
+                assert!(
+                    runtime
+                        .host()
+                        .metadata(&crate::action::managed_file_rollback_path(&bashrc))
+                        .await
+                        .is_err()
+                );
+            }
             assert!(zsh.contains("# personal zsh"));
             if failure != "none" {
                 assert!(zsh.contains("# later user edit"));

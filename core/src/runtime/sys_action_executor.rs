@@ -83,6 +83,8 @@ enum SysJournalStateV1 {
     Prepared,
     Applied,
     ReceiptCommitted,
+    RestoringProfile,
+    ProfileRestored,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,30 +128,34 @@ impl SysOperationJournalV1 {
         let [action] = self.action_ir.actions.as_slice() else {
             bail!("a Sys operation journal must contain exactly one action");
         };
+        let profile = matches!(&action.kind, ActionKindV1::ReconcileSysProfileBlocks { os_id, .. }
+            if action.target == "sys/profile" && self.receipt.previous.iter().chain(&self.receipt.desired)
+                .all(|entry| !entry.managed && &entry.os_id == os_id));
+        if matches!(
+            self.state,
+            SysJournalStateV1::RestoringProfile | SysJournalStateV1::ProfileRestored
+        ) && !profile
+        {
+            bail!("profile rollback marker requires a Sys profile action");
+        }
         if self.receipt.previous.is_none() && self.receipt.desired.is_none() {
             bail!("a Sys operation journal requires a receipt transition");
         }
-        if self.receipt.previous == self.receipt.desired {
-            // Repairing/switching loaders may leave an existing bootstrap receipt unchanged.
-            // Only this typed action may use the exact unchanged receipt and commit marker.
-            let unchanged_profile = matches!(&action.kind,
-                ActionKindV1::ReconcileSysProfileBlocks { os_id, .. }
-                    if action.target == "sys/profile" && self.receipt.previous.as_deref()
-                        .is_some_and(|entry| !entry.managed && entry.os_id == *os_id));
-            if !unchanged_profile {
-                bail!(
-                    "a Sys operation journal requires distinct receipt states outside profile reconciliation"
-                );
-            }
+        if self.receipt.previous == self.receipt.desired && !profile {
+            bail!(
+                "a Sys operation journal requires distinct receipt states outside profile reconciliation"
+            );
         }
-        let matches_target = matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. })
-            && action.target == "sys/profile"
-            || self
-                .receipt
-                .previous
-                .as_deref()
-                .or(self.receipt.desired.as_deref())
-                .is_some_and(|entry| action.target == format!("sys/{}", entry.item_id));
+        let matches_target =
+            if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
+                profile
+            } else {
+                self.receipt
+                    .previous
+                    .as_deref()
+                    .or(self.receipt.desired.as_deref())
+                    .is_some_and(|entry| action.target == format!("sys/{}", entry.item_id))
+            };
         if !matches_target {
             bail!("Sys action target does not match its receipt transition");
         }
@@ -194,7 +200,10 @@ where
         let total = journal.action_ir.actions.len() as u64;
         let (prepared_actions, applied_actions, receipt_committed_actions) = match journal.state {
             SysJournalStateV1::Prepared => (total, 0, 0),
-            SysJournalStateV1::Applied => (0, total, 0),
+            // The action remains in progress until its final journal cleanup.
+            SysJournalStateV1::Applied
+            | SysJournalStateV1::RestoringProfile
+            | SysJournalStateV1::ProfileRestored => (0, total, 0),
             SysJournalStateV1::ReceiptCommitted => (0, 0, total),
         };
         Ok(Some(super::JournalInspection {
@@ -217,8 +226,8 @@ where
         let receipt_state = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
         let action = &journal.action_ir.actions[0];
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
-        let assessment = assess_sys_action(self.host(), &action.kind, committed).await?;
-        let receipt_conflict = !receipt_state.allows_recovery(committed);
+        let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
+        let receipt_conflict = !receipt_state.allows_recovery(journal.state);
         let blocked = receipt_conflict || !assessment.allows_recovery(committed);
 
         let manifest_bytes = read_missing_marker(
@@ -251,6 +260,20 @@ where
                 path: review_path(self.context(), &path),
             });
         }
+        if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. })
+            && !matches!(
+                journal.state,
+                SysJournalStateV1::ReceiptCommitted | SysJournalStateV1::ProfileRestored
+            )
+        {
+            required.insert(PermissionV1::Filesystem {
+                access: FilesystemAccessV1::Write,
+                path: review_path(
+                    self.context(),
+                    &self.context().shine_dir.join(SYS_OPERATION_JOURNAL_FILE),
+                ),
+            });
+        }
         let steps = vec![
             PlanStepV1::new(
                 &action.target,
@@ -263,7 +286,10 @@ where
                 }),
                 if blocked {
                     PlanActionV1::Blocked
-                } else if journal.state == SysJournalStateV1::ReceiptCommitted {
+                } else if matches!(
+                    journal.state,
+                    SysJournalStateV1::ReceiptCommitted | SysJournalStateV1::ProfileRestored
+                ) {
                     PlanActionV1::None
                 } else {
                     PlanActionV1::Update
@@ -405,7 +431,8 @@ where
         if !matches!(
             receipt_boundary(self.host(), &manifest, &receipt).await?,
             ReceiptBoundary::Previous | ReceiptBoundary::Unchanged
-        ) || assess_sys_profile_blocks(self.host(), &action.kind).await?
+        ) || assess_sys_profile_blocks(self.host(), &action.kind, SysJournalStateV1::Prepared)
+            .await?
             != SysRecoveryAssessment::Unchanged
         {
             bail!("Sys profile state changed after Plan approval");
@@ -470,17 +497,17 @@ where
             bail!("Sys recovery Plan is blocked");
         }
         let _guard = self.host().acquire_privileged_operation().await?;
-        let (journal, _) = load_sys_operation_journal(self.host(), &self.context().shine_dir)
+        let (mut journal, _) = load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .context("no interrupted Sys operation is available for recovery")?;
         let action = &journal.action_ir.actions[0];
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let boundary = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
-        if !boundary.allows_recovery(committed) {
+        if !boundary.allows_recovery(journal.state) {
             bail!("Sys receipt state changed after recovery approval");
         }
-        let assessment = assess_sys_action(self.host(), &action.kind, committed).await?;
+        let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
         if !assessment.allows_recovery(committed) {
             bail!("Sys resource changed before recovery; journal preserved");
         }
@@ -494,7 +521,26 @@ where
                 save_manifest_with_host(self.host(), &self.context().shine_dir, &previous_manifest)
                     .await?;
             }
-            if assessment != SysRecoveryAssessment::Unchanged {
+            if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
+                // A retry may accept restored blocks only after a reviewed rollback began.
+                // Keep exact backups until restoration of every file is durable.
+                if journal.state != SysJournalStateV1::ProfileRestored {
+                    if journal.state != SysJournalStateV1::RestoringProfile {
+                        journal.state = SysJournalStateV1::RestoringProfile;
+                        save_sys_operation_journal(
+                            self.host(),
+                            &self.context().shine_dir,
+                            &journal,
+                        )
+                        .await?;
+                    }
+                    recover_sys_profile_blocks(self.host(), &action.kind).await?;
+                    journal.state = SysJournalStateV1::ProfileRestored;
+                    save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal)
+                        .await?;
+                }
+                cleanup_sys_action(self.host(), &action.kind).await?;
+            } else if assessment != SysRecoveryAssessment::Unchanged {
                 recover_sys_action(self.host(), &action.kind).await?;
             }
             rolled_back_actions.push(action.action_id.clone());
@@ -542,8 +588,14 @@ enum ReceiptBoundary {
 }
 
 impl ReceiptBoundary {
-    fn allows_recovery(self, committed: bool) -> bool {
-        self != Self::Conflict && !(committed && self == Self::Previous)
+    fn allows_recovery(self, state: SysJournalStateV1) -> bool {
+        match state {
+            SysJournalStateV1::ReceiptCommitted => matches!(self, Self::Desired | Self::Unchanged),
+            SysJournalStateV1::RestoringProfile | SysJournalStateV1::ProfileRestored => {
+                matches!(self, Self::Previous | Self::Unchanged)
+            }
+            _ => self != Self::Conflict,
+        }
     }
 }
 

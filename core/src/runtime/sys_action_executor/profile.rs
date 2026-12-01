@@ -1,73 +1,138 @@
-//! Sys profile; resource rules remain domain-owned.
+//! Sys profile rollback preserves unowned content and retains evidence through cleanup.
 use super::*;
+use crate::action::{ShellFileIdentityV1, SysProfileBlockFileV1};
+
+enum ProfileRecovery {
+    Keep,
+    Write(Vec<u8>),
+    Remove,
+    RestoreMode,
+    Blocked,
+}
+
+fn exact(file: &ObservedFile, identity: Option<&ShellFileIdentityV1>) -> bool {
+    match (file, identity) {
+        (ObservedFile::Missing, None) => true,
+        (ObservedFile::Regular(bytes, mode), Some(id)) => {
+            hash_content(bytes) == id.content_hash && mode_matches(*mode, id.unix_mode)
+        }
+        _ => false,
+    }
+}
+
+async fn profile_recovery(
+    host: &impl FileSystemObservationHost,
+    os_id: &str,
+    file: &SysProfileBlockFileV1,
+    state: SysJournalStateV1,
+) -> Result<ProfileRecovery> {
+    use ProfileRecovery::*;
+    let destination = observe_file(host, &file.destination).await?;
+    let rollback = observe_file(host, &file.rollback).await?;
+    let no_backup = matches!(rollback, ObservedFile::Missing);
+    let exact_backup = exact(&rollback, file.previous.as_ref());
+    let (current, mode) = match &destination {
+        ObservedFile::Regular(bytes, mode) => match std::str::from_utf8(bytes) {
+            Ok(text) => (Some(text), *mode),
+            Err(_) => return Ok(Blocked),
+        },
+        ObservedFile::Missing => (None, None),
+        ObservedFile::Other => return Ok(Blocked),
+    };
+    let owned =
+        current.and_then(|text| crate::runtime::sys_profile::sys_owned_blocks_hash(text, os_id));
+    if matches!(
+        state,
+        SysJournalStateV1::ReceiptCommitted | SysJournalStateV1::ProfileRestored
+    ) {
+        let (target, target_owned) = if state == SysJournalStateV1::ReceiptCommitted {
+            (&file.desired, file.desired_owned_hash)
+        } else {
+            (&file.previous, file.previous_owned_hash)
+        };
+        return Ok(
+            if (no_backup || exact_backup)
+                && (current.is_some() || target.is_none())
+                && owned == target_owned
+            {
+                Keep
+            } else {
+                Blocked
+            },
+        );
+    }
+    if no_backup && exact(&destination, file.previous.as_ref()) {
+        return Ok(Keep);
+    }
+    if !exact_backup {
+        return Ok(Blocked);
+    }
+    let previous = match rollback {
+        ObservedFile::Regular(bytes, _) => Some(bytes),
+        _ => None,
+    };
+    let Some(current) = current else {
+        // The rename finished but the replacement has not been written. The backup
+        // contains the user's entire profile, including all bytes outside Shine's blocks.
+        return Ok(
+            if state == SysJournalStateV1::Applied && file.desired.is_some() {
+                Blocked
+            } else {
+                previous.map_or(Blocked, Write)
+            },
+        );
+    };
+    if state == SysJournalStateV1::RestoringProfile && owned == file.previous_owned_hash {
+        return Ok(
+            if file
+                .previous
+                .as_ref()
+                .is_some_and(|id| !mode_matches(mode, id.unix_mode))
+            {
+                RestoreMode
+            } else {
+                Keep
+            },
+        );
+    }
+    if owned != file.desired_owned_hash {
+        return Ok(Blocked);
+    }
+    if exact(&destination, file.desired.as_ref())
+        && let Some(original) = previous
+    {
+        return Ok(Write(original));
+    }
+    let original = previous
+        .as_deref()
+        .map(std::str::from_utf8)
+        .transpose()?
+        .unwrap_or_default();
+    let restored = crate::runtime::sys_profile::restore_sys_owned_blocks(current, original, os_id);
+    Ok(if restored.is_empty() && file.previous.is_none() {
+        Remove
+    } else {
+        Write(restored.into_bytes())
+    })
+}
 
 pub(super) async fn assess_sys_profile_blocks(
     host: &impl FileSystemObservationHost,
     kind: &ActionKindV1,
-) -> Result<SysRecoveryAssessment> {
-    assess_profile_blocks(host, kind, false).await
-}
-
-pub(super) async fn assess_committed_sys_profile_blocks(
-    host: &impl FileSystemObservationHost,
-    kind: &ActionKindV1,
-) -> Result<SysRecoveryAssessment> {
-    assess_profile_blocks(host, kind, true).await
-}
-
-async fn assess_profile_blocks(
-    host: &impl FileSystemObservationHost,
-    kind: &ActionKindV1,
-    committed: bool,
+    state: SysJournalStateV1,
 ) -> Result<SysRecoveryAssessment> {
     let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = kind else {
         bail!("expected Sys profile block action");
     };
-    let mut needs_rollback = false;
+    let mut assessment = SysRecoveryAssessment::Unchanged;
     for file in files {
-        let destination = observe_file(host, &file.destination).await?;
-        let rollback = observe_file(host, &file.rollback).await?;
-        let pristine_destination = match (&file.previous, &destination) {
-            (None, ObservedFile::Missing) => true,
-            (Some(identity), ObservedFile::Regular(bytes, mode)) => {
-                hash_content(bytes) == identity.content_hash
-                    && mode_matches(*mode, identity.unix_mode)
-            }
-            _ => false,
-        };
-        if !committed && pristine_destination && matches!(rollback, ObservedFile::Missing) {
-            continue;
-        }
-        let rollback_matches = match (&file.previous, &rollback) {
-            // Cleanup may have removed some/all exact rollback files after the commit marker.
-            (_, ObservedFile::Missing) if committed => true,
-            (None, ObservedFile::Missing) => true,
-            (Some(identity), ObservedFile::Regular(bytes, mode)) => {
-                hash_content(bytes) == identity.content_hash
-                    && mode_matches(*mode, identity.unix_mode)
-            }
-            _ => false,
-        };
-        let destination_owned_hash = match &destination {
-            ObservedFile::Missing => None,
-            ObservedFile::Regular(bytes, _) => {
-                std::str::from_utf8(bytes).ok().and_then(|content| {
-                    crate::runtime::sys_profile::sys_owned_blocks_hash(content, os_id)
-                })
-            }
-            ObservedFile::Other => return Ok(SysRecoveryAssessment::Blocked),
-        };
-        if rollback_matches && destination_owned_hash == file.desired_owned_hash {
-            needs_rollback = true;
-        } else {
-            return Ok(SysRecoveryAssessment::Blocked);
+        match profile_recovery(host, os_id, file, state).await? {
+            ProfileRecovery::Keep => {}
+            ProfileRecovery::Blocked => return Ok(SysRecoveryAssessment::Blocked),
+            _ => assessment = SysRecoveryAssessment::Rollback,
         }
     }
-    Ok(if needs_rollback {
-        SysRecoveryAssessment::Rollback
-    } else {
-        SysRecoveryAssessment::Unchanged
-    })
+    Ok(assessment)
 }
 
 pub(super) async fn apply_sys_profile_blocks(
@@ -85,7 +150,12 @@ pub(super) async fn apply_sys_profile_blocks(
                 .map_err(|error| error.into_anyhow("staging Sys profile block rollback"))?;
         }
         if let Some(desired) = desired {
-            host.write_atomic(&file.destination, desired)
+            let write = if file.previous.is_some() {
+                host.replace_profile_like(&file.destination, desired, &file.rollback)
+            } else {
+                host.write_atomic(&file.destination, desired)
+            };
+            write
                 .await
                 .map_err(|error| error.into_anyhow("writing Sys profile blocks"))?;
             if let Some(mode) = file
@@ -104,62 +174,37 @@ pub(super) async fn apply_sys_profile_blocks(
 }
 
 pub(super) async fn recover_sys_profile_blocks(
-    host: &(impl FileSystemHost + PrivilegedFileSystemHost),
+    host: &impl FileSystemHost,
     kind: &ActionKindV1,
 ) -> Result<()> {
     let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = kind else {
         bail!("expected Sys profile block action");
     };
     for file in files.iter().rev() {
-        let current = match host.read(&file.destination).await {
-            Ok(bytes) => String::from_utf8(bytes).context("Sys profile is not UTF-8")?,
-            Err(error) if error.is_not_found() => String::new(),
-            Err(error) => return Err(error.into_anyhow("reading interrupted Sys profile")),
-        };
-        let current_owned = crate::runtime::sys_profile::sys_owned_blocks_hash(&current, os_id);
-        if current_owned != file.desired_owned_hash {
-            if file.previous_owned_hash == current_owned {
-                continue;
-            }
-            bail!("Sys profile owned blocks changed after the interrupted operation");
-        }
-        let previous = match &file.previous {
-            Some(identity) => {
-                let bytes = host
-                    .read(&file.rollback)
+        match profile_recovery(host, os_id, file, SysJournalStateV1::RestoringProfile).await? {
+            ProfileRecovery::Keep => continue,
+            ProfileRecovery::Blocked => bail!("Sys profile changed during recovery"),
+            ProfileRecovery::Remove => {
+                host.remove_file(&file.destination)
                     .await
-                    .map_err(|error| error.into_anyhow("reading Sys profile rollback"))?;
-                if hash_content(&bytes) != identity.content_hash {
-                    bail!("Sys profile rollback material changed");
-                }
-                String::from_utf8(bytes).context("Sys profile rollback is not UTF-8")?
+                    .map_err(|error| error.into_anyhow("removing created Sys profile"))?;
             }
-            None => String::new(),
-        };
-        let restored =
-            crate::runtime::sys_profile::restore_sys_owned_blocks(&current, &previous, os_id);
-        if restored.trim().is_empty() && file.previous.is_none() {
-            match host.remove_file(&file.destination).await {
-                Ok(()) => {}
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into_anyhow("removing created Sys profile")),
+            ProfileRecovery::Write(bytes) => {
+                let template = if file.previous.is_some() {
+                    &file.rollback
+                } else {
+                    &file.destination
+                };
+                host.replace_profile_like(&file.destination, &bytes, template)
+                    .await
+                    .map_err(|error| error.into_anyhow("restoring Sys profile"))?;
             }
-        } else {
-            host.write_atomic(&file.destination, restored.as_bytes())
+            ProfileRecovery::RestoreMode => {}
+        }
+        if let Some(mode) = file.previous.as_ref().and_then(|id| id.unix_mode) {
+            host.set_mode(&file.destination, mode)
                 .await
-                .map_err(|error| error.into_anyhow("restoring Sys profile owned blocks"))?;
-            if let Some(mode) = file
-                .previous
-                .as_ref()
-                .and_then(|identity| identity.unix_mode)
-            {
-                host.set_mode(&file.destination, mode)
-                    .await
-                    .map_err(|error| error.into_anyhow("restoring Sys profile mode"))?;
-            }
-        }
-        if let Some(previous) = &file.previous {
-            remove_exact(host, &file.rollback, previous.content_hash, false).await?;
+                .map_err(|error| error.into_anyhow("restoring Sys profile mode"))?;
         }
     }
     Ok(())

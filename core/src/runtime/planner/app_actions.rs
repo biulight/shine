@@ -68,7 +68,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 let file = &file;
                 let source = file.logical_source(&category.name);
                 let destination = self.app_destination(&category, file)?;
-                let desired = self.static_app_content(&category.name, file, None)?;
+                let desired = self.static_app_content(&category.name, file)?;
                 let action_identity = format!("{target}/{resource}");
                 let desired_hash = desired_app_hash(file, &desired)?;
                 let direct = manifest.find_by_source(&source);

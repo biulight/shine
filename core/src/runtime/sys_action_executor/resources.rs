@@ -6,7 +6,7 @@ pub(super) async fn preflight_sys_action(
     kind: &ActionKindV1,
     desired_content: Option<&[u8]>,
 ) -> Result<()> {
-    let assessment = assess_sys_action(host, kind, false).await?;
+    let assessment = assess_sys_action(host, kind, SysJournalStateV1::Prepared).await?;
     if assessment != SysRecoveryAssessment::Unchanged {
         bail!("Sys resource changed after Plan approval or transaction material is occupied");
     }
@@ -39,8 +39,9 @@ pub(super) async fn preflight_sys_action(
 pub(super) async fn assess_sys_action(
     host: &(impl FileSystemObservationHost + SplitDnsObservationHost),
     kind: &ActionKindV1,
-    committed: bool,
+    state: SysJournalStateV1,
 ) -> Result<SysRecoveryAssessment> {
+    let committed = state == SysJournalStateV1::ReceiptCommitted;
     use FileState::Missing;
     let file = |hash: &u64| FileState::Regular(*hash, None);
     match SysAction::from_kind(kind)? {
@@ -187,12 +188,11 @@ pub(super) async fn assess_sys_action(
             .await
         }
         SysAction::ReconcileSysSplitDns { previous, desired } => {
-            assess_split_dns(host, previous.as_ref(), desired.as_ref()).await
+            assess_split_dns(host, previous.as_ref(), desired.as_ref(), committed).await
         }
-        SysAction::ReconcileSysProfileBlocks { .. } if committed => {
-            profile::assess_committed_sys_profile_blocks(host, kind).await
+        SysAction::ReconcileSysProfileBlocks { .. } => {
+            assess_sys_profile_blocks(host, kind, state).await
         }
-        SysAction::ReconcileSysProfileBlocks { .. } => assess_sys_profile_blocks(host, kind).await,
     }
 }
 
@@ -423,7 +423,9 @@ pub(super) async fn recover_sys_action(
         SysAction::ReconcileSysSplitDns { previous, desired } => {
             recover_split_dns_transition(host, previous.as_ref(), desired.as_ref()).await
         }
-        SysAction::ReconcileSysProfileBlocks { .. } => recover_sys_profile_blocks(host, kind).await,
+        SysAction::ReconcileSysProfileBlocks { .. } => {
+            bail!("Sys profile rollback requires its journal markers")
+        }
     }
 }
 

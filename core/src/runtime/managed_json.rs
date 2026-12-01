@@ -26,6 +26,29 @@ pub(crate) fn merge_managed_json_bytes(
     serialize_json_object(&root)
 }
 
+/// Bytes written at each location by a static JSON relocation. None leaves that path alone.
+pub struct AppJsonRelocationContent {
+    pub previous: Option<Vec<u8>>,
+    pub desired: Option<Vec<u8>>,
+}
+
+impl AppJsonRelocationContent {
+    pub(crate) fn from_keys(
+        current: Option<&[u8]>,
+        source: &[u8],
+        previous_keys: &[String],
+        desired_keys: &[String],
+    ) -> Result<Self> {
+        let previous = current
+            .map(|bytes| remove_managed_json_bytes(bytes, previous_keys))
+            .transpose()?;
+        let desired = (!desired_keys.is_empty())
+            .then(|| merge_managed_json_bytes(None, source, desired_keys))
+            .transpose()?;
+        Ok(Self { previous, desired })
+    }
+}
+
 pub(crate) fn remove_managed_json_bytes(
     current: &[u8],
     managed_keys: &[String],

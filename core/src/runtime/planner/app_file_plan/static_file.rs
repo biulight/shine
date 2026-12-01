@@ -40,7 +40,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 permissions,
             )?;
         }
-        let desired = self.static_app_content(&category.name, file, None)?;
+        let desired = self.static_app_content(&category.name, file)?;
         let desired_hash = desired_app_hash(file, &desired)?;
         let action = match entry {
             None if occupied => PlanActionV1::Update,

@@ -192,7 +192,7 @@ bugs. Check this list before changing the modules named in each entry.
   the reviewed strategy has keys to install, including after relocation. Moving only personal choices
   updates the receipt without rewriting either path or requiring template inputs. If the old
   location also has managed keys, remove those keys and preserve its personal content. The new
-  location still needs no template inputs or file. A copy receipt with a backup must restore
+  location still needs no template inputs or file. Inspection resolves occupied personal keys before rendering a static template. Relocation diffs use the old receipt at the source and the reviewed keys at the new location. A copy receipt with a backup must restore
   it before switching to JSON merge.
   Expanding the managed set claims absent keys or keys explicitly adopted in the approved Plan.
   Record declined occupied keys in the same receipt, exclude them from subset hashes and removal,
@@ -943,12 +943,15 @@ bugs. Check this list before changing the modules named in each entry.
   same exact non-managed receipt: its positive journal commit marker, never receipt equality,
   decides rollback versus cleanup (ADR 0168). Committed profile cleanup permits missing rollback
   files but still verifies desired owned blocks and any remaining rollback material.
+  Profile rollback retains the full staged file through restoration. A durable restoration marker
+  permits retrying cleanup after one or more backups have been removed (ADR 0178).
   Managed-file recovery recognizes the complete path layout after each rename. An intact
   pre-operation layout needs no file writes, even when original and desired bytes match.
   After the commit marker the final destinations and persistent backup must match, whether
   or not cleanup already removed the rollback file.
   File-backed DNS resources share the managed-file destination, backup and rollback ownership checks.
-  An interrupted DNS move may leave both exact rules present. Restore the previous rule before removing the new one.
+  An interrupted DNS move may leave both exact rules present. Restore the previous rule before
+  removing the new one. After receipt commit, cleanup requires the desired resolver layout.
   Apply, removal and recovery check those claims. Bulk apply selects installed managed items for the current OS.
   Apply preview and execution report malformed manifests. Removal uses the recorded resource
   and privilege even if its preset changes mode or loses inputs. A bootstrap or profile selection

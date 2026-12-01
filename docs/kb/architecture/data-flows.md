@@ -1249,6 +1249,8 @@ can retain the exact previous receipt, including within the same captured second
 operation admits an unchanged non-managed receipt; the durable commit marker still distinguishes
 rollback from cleanup. Committed cleanup permits already-removed rollback files, while changed
 owned blocks, remaining rollback material, or receipts block recovery (ADR 0168).
+During explicit profile rollback, Core persists the previous receipt, records rollback intent,
+restores every startup file, and records completion before discarding any exact backup (ADR 0178).
 
 Profile active/base/new/merge file reconciliation retains the established three-way merge and is
 marked non-transactional in its Plan. Bootstrap profile composition, package/provider calls, and

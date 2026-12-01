@@ -5,6 +5,7 @@ pub(super) async fn assess_split_dns(
     host: &impl SplitDnsObservationHost,
     previous: Option<&SysSplitDnsStateV1>,
     desired: Option<&SysSplitDnsStateV1>,
+    committed: bool,
 ) -> Result<SysRecoveryAssessment> {
     previous.or(desired).context("split DNS transition state")?;
     let previous_state = match previous {
@@ -15,6 +16,24 @@ pub(super) async fn assess_split_dns(
         Some(state) => observe_dns_match(host, state).await?,
         None => None,
     };
+    if committed
+        && previous
+            .into_iter()
+            .chain(desired)
+            .all(|s| matches!(s.os_id.as_str(), "macos" | "ubuntu"))
+    {
+        let same_resource = previous
+            .zip(desired)
+            .is_some_and(|(old, new)| old.os_id == new.os_id && old.resource == new.resource);
+        return Ok(
+            if (same_resource || previous_state.is_none()) && desired_state == desired.map(|_| true)
+            {
+                SysRecoveryAssessment::Unchanged
+            } else {
+                SysRecoveryAssessment::Blocked
+            },
+        );
+    }
     if let (Some(old), Some(new)) = (previous, desired)
         && (old.resource != new.resource || old.os_id != new.os_id)
     {
@@ -72,7 +91,7 @@ pub(super) async fn recover_split_dns_transition(
         && file_dns_move(old, new)
     {
         // Restore the old rule first so an interruption leaves at least one exact rule.
-        match assess_split_dns(host, previous, desired).await? {
+        match assess_split_dns(host, previous, desired, false).await? {
             SysRecoveryAssessment::Unchanged => return Ok(()),
             SysRecoveryAssessment::Rollback => {
                 host.apply_split_dns(&split_dns_request(old)).await?

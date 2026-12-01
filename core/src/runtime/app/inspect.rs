@@ -86,7 +86,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let store = self.observed_secret_store().await?;
         let installed_categories = manifest.installed_categories(&store);
         let mut files = Vec::new();
-        for assessment in assessments {
+        for mut assessment in assessments {
             let source = assessment.file.logical_source(&assessment.category.name);
             let occupied = manifest
                 .reserved_destination(&assessment.destination)
@@ -103,6 +103,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 },
                 None => None,
             };
+            if let Some(entry) = entry
+                && let Some(review) = super::super::app_change::json_key_review(
+                    &assessment.file.install_strategy,
+                    entry,
+                    &assessment.destination,
+                    current_content.as_deref(),
+                    &Default::default(),
+                )?
+            {
+                assessment.file.apply_json_review(&review);
+            }
+            if assessment.file.generator.is_none()
+                && matches!(assessment.content, AppContentAssessment::NotEvaluated)
+            {
+                assessment.content = AppContentAssessment::Ready(
+                    self.static_app_content(&assessment.category.name, &assessment.file)?,
+                );
+            }
             let source_path = self.preset_source_path(
                 "app",
                 &assessment.category.name,
@@ -178,6 +196,40 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
 }
 
 impl AppFile {
+    pub fn expected_json_relocation(
+        &self,
+        entry: &AppEntry,
+        destination: &Path,
+        current: Option<&[u8]>,
+        desired: &[u8],
+    ) -> Result<Option<crate::runtime::AppJsonRelocationContent>> {
+        use super::super::app_change::{StaticAppRelocation, static_app_relocation};
+        if static_app_relocation(LifecycleOperation::Upgrade, false, self, entry, destination)
+            != Some(StaticAppRelocation::Json)
+        {
+            return Ok(None);
+        }
+        let (
+            AppInstallStrategy::JsonMerge {
+                managed_keys: previous_keys,
+                ..
+            },
+            AppInstallStrategy::JsonMerge {
+                managed_keys: desired_keys,
+                ..
+            },
+        ) = (&entry.install_strategy, &self.install_strategy)
+        else {
+            unreachable!("verified JSON relocation")
+        };
+        Ok(Some(crate::runtime::AppJsonRelocationContent::from_keys(
+            current.filter(|_| !previous_keys.is_empty()),
+            desired,
+            previous_keys,
+            desired_keys,
+        )?))
+    }
+
     /// Render a local diff against the effective merge, preserving excluded personal settings.
     pub fn expected_diff_content<'a>(
         &self,
@@ -219,7 +271,7 @@ fn strategy_label(strategy: &AppInstallStrategy) -> String {
 }
 
 fn project_app_inspection(
-    mut assessment: AssessedAppFile,
+    assessment: AssessedAppFile,
     source_path: PathBuf,
     entry: Option<AppEntry>,
     occupied: bool,
@@ -227,17 +279,6 @@ fn project_app_inspection(
     installed_categories: &BTreeSet<String>,
     mode: AppInspectionMode,
 ) -> Result<AppFileInspection> {
-    if let Some(entry) = &entry
-        && let Some(review) = super::super::app_change::json_key_review(
-            &assessment.file.install_strategy,
-            entry,
-            &assessment.destination,
-            current_content.as_deref(),
-            &Default::default(),
-        )?
-    {
-        assessment.file.apply_json_review(&review);
-    }
     let manual_generator = assessment
         .file
         .generator

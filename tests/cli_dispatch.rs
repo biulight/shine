@@ -6633,6 +6633,39 @@ fn personal_json_preview_and_relocation_skip_unused_template() {
 }
 
 #[test]
+fn newly_personal_json_preview_skips_unneeded_template_before_upgrade() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = f.0.join("home/demo/data");
+    let current = br#"{"a":1,"b":9}"#;
+    fs::write(&dest, current).unwrap();
+    configure_app_json_keys(&f, &["b"]);
+    let meta = f.0.join("state/presets/app/demo/shine.toml");
+    fs::write(
+        &meta,
+        fs::read_to_string(&meta).unwrap() + "transforms=['template']\n",
+    )
+    .unwrap();
+    fs::write(
+        meta.with_file_name("data"),
+        br#"{"b":"@@UNCONFIGURED_SETTING@@"}"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["app", "info", "demo"],
+        vec!["update", "app/demo"],
+        vec!["update", "app/demo", "--run-generators"],
+    ] {
+        f.run_expect_code(&args, 0);
+        assert_eq!(fs::read(&dest).unwrap(), current);
+    }
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    let object: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+    assert_eq!(object["b"], 9);
+}
+
+#[test]
 fn app_json_relocation_only_writes_the_side_with_owned_keys() {
     let f = Fixture::new();
     configure_app_json_keys(&f, &["a"]);
@@ -6657,7 +6690,13 @@ fn app_json_relocation_only_writes_the_side_with_owned_keys() {
     )
     .unwrap();
     f.run_expect_code(&["app", "info", "demo"], 0);
-    f.run_expect_code(&["update", "app/demo"], 0);
+    let preview = f.run_expect_code(&["update", "app/demo", "--diff"], 0);
+    let diff = String::from_utf8(preview.stdout).unwrap();
+    assert!(diff.contains("-  \"a\": 1,"), "{diff}");
+    assert!(
+        diff.contains("No file written at") && diff.contains("second"),
+        "{diff}"
+    );
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(&old).unwrap()).unwrap(),
@@ -6675,6 +6714,12 @@ fn app_json_relocation_only_writes_the_side_with_owned_keys() {
             .replace("~/demo", "~/third"),
     )
     .unwrap();
+    let preview = f.run_expect_code(&["update", "app/demo", "--diff"], 0);
+    let diff = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        diff.contains("Old file unchanged") && diff.contains("+  \"a\": 1"),
+        "{diff}"
+    );
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     assert_eq!(fs::read(personal).unwrap(), b"personal bytes");
     assert_eq!(

@@ -460,6 +460,52 @@ async fn assessment_policies_keep_preview_fallback_and_manual_generator_executio
 }
 
 #[tokio::test]
+async fn unrelated_static_template_error_precedes_later_generator_in_evaluated_inspection() {
+    let original = generated_runtime(PresetSourceKind::Embedded, true);
+    let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
+    for (path, content) in original.presets().files() {
+        let bytes = if path == "app/demo/shine.toml" {
+            std::str::from_utf8(content)
+                .unwrap()
+                .replacen(
+                    "[[files]]",
+                    "[[files]]\nsource='aaa'\ntransforms=['template']\n[[files]]",
+                    1,
+                )
+                .into_bytes()
+        } else {
+            content.clone()
+        };
+        builder = builder.file(path, bytes);
+    }
+    let runtime = CoreRuntime::new(
+        original.host().clone(),
+        original.context().clone(),
+        builder
+            .file("app/demo/aaa", b"@@MISSING@@".to_vec())
+            .build(),
+    );
+    let err = runtime
+        .inspect_apps_with_options(
+            AppInspectionOptions {
+                categories: vec!["demo".into()],
+                run_generators: true,
+            },
+            &mut NullObserver,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("MISSING"));
+    assert!(
+        !runtime
+            .host()
+            .operations()
+            .iter()
+            .any(|op| matches!(op, HostOperation::Run { .. }))
+    );
+}
+
+#[tokio::test]
 async fn evaluated_inspection_assesses_selected_files_once_before_installed_reads() {
     let original = generated_runtime(PresetSourceKind::Embedded, true);
     let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);

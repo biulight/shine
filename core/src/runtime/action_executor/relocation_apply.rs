@@ -1,6 +1,7 @@
 //! App relocation apply.
 
 use super::*;
+use crate::runtime::AppJsonRelocationContent;
 
 impl<H> CoreRuntime<H>
 where
@@ -311,16 +312,18 @@ where
             }
             None
         };
-        let previous_without_managed = previous
-            .as_deref()
-            .map(|bytes| remove_managed_json_bytes(bytes, &previous_managed_keys))
-            .transpose()?;
-        let desired = (!desired_managed_keys.is_empty())
-            .then(|| merge_managed_json_bytes(None, source, &desired_managed_keys))
-            .transpose()?;
+        let AppJsonRelocationContent {
+            previous: previous_without_managed,
+            desired,
+        } = AppJsonRelocationContent::from_keys(
+            previous.as_deref(),
+            source,
+            &previous_managed_keys,
+            &desired_managed_keys,
+        )?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
-        if previous.is_some() {
+        if let Some(previous_without_managed) = previous_without_managed {
             move_app_managed_path(
                 self.host(),
                 &previous_destination,
@@ -332,9 +335,7 @@ where
             write_app_managed_path(
                 self.host(),
                 &previous_destination,
-                previous_without_managed
-                    .as_deref()
-                    .expect("previous JSON relocation content prepared above"),
+                &previous_without_managed,
                 false,
                 "failed to remove managed keys from the previous JSON destination",
             )

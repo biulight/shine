@@ -7,19 +7,26 @@ pub(super) enum StaticAssessmentMode {
     InstallPreview,
 }
 
+// Only a static JSON merge that might relinquish all declared keys needs the
+// installed object before rendering. Other transform failures keep their ordering.
+fn needs_ownership_observation(file: &AppFile, entry: Option<&AppEntry>) -> bool {
+    file.generator.is_none()
+        && matches!(
+            (&file.install_strategy, entry.map(|e| &e.install_strategy)),
+            (AppInstallStrategy::JsonMerge { managed_keys: declared, .. },
+             Some(AppInstallStrategy::JsonMerge { managed_keys: owned, .. }))
+             if declared.iter().all(|key| !owned.contains(key))
+        )
+}
+
 impl<H> CoreRuntime<H> {
     /// A merge with no owned keys needs only an empty object, even when retiring old keys.
     pub(in crate::runtime) fn static_app_content(
         &self,
         category: &str,
         file: &AppFile,
-        unreviewed_entry: Option<&AppEntry>,
     ) -> Result<Vec<u8>> {
-        if file.install_strategy.has_only_personal_keys()
-            || (file.generator.is_none()
-                && unreviewed_entry
-                    .is_some_and(|entry| file.declares_only_saved_personal_keys(entry)))
-        {
+        if file.install_strategy.has_only_personal_keys() {
             return Ok(b"{}".to_vec());
         }
         crate::install::transforms::apply(
@@ -41,19 +48,22 @@ impl<H> CoreRuntime<H> {
             for file in &category.files {
                 let destination = self.app_destination(category, file)?;
                 let entry = manifest.find_by_source(&file.logical_source(&category.name));
-                let defer_generator = mode == StaticAssessmentMode::Inspect
-                    || entry.is_some_and(|entry| {
-                        entry.install_strategy.has_only_personal_keys()
-                            && file.declares_only_saved_personal_keys(entry)
-                    });
-                let content = if file.generator.is_some() && defer_generator {
+                let defer_generator = entry.is_some_and(|entry| {
+                    entry.install_strategy.has_only_personal_keys()
+                        && file.declares_only_saved_personal_keys(entry)
+                });
+                let defer = match mode {
+                    StaticAssessmentMode::Inspect => {
+                        file.generator.is_some() || needs_ownership_observation(file, entry)
+                    }
+                    StaticAssessmentMode::InstallPreview => {
+                        file.generator.is_some() && defer_generator
+                    }
+                };
+                let content = if defer {
                     AppContentAssessment::NotEvaluated
                 } else {
-                    AppContentAssessment::Ready(self.static_app_content(
-                        &category.name,
-                        file,
-                        entry,
-                    )?)
+                    AppContentAssessment::Ready(self.static_app_content(&category.name, file)?)
                 };
                 assessed.push(AssessedAppFile {
                     category: category.clone(),
@@ -89,9 +99,10 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 self.check_analysis_command()?;
                 let destination = self.app_destination(category, file)?;
                 let entry = manifest.find_by_source(&file.logical_source(&category.name));
-                if file.generator.is_some()
-                    && !preserve_errors
-                    && entry.is_some_and(|entry| file.has_unchanged_personal_ownership(entry))
+                if (preserve_errors && needs_ownership_observation(file, entry))
+                    || (file.generator.is_some()
+                        && !preserve_errors
+                        && entry.is_some_and(|entry| file.has_unchanged_personal_ownership(entry)))
                 {
                     assessed.push(AssessedAppFile {
                         category: category.clone(),
@@ -211,11 +222,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                             format!("transform failed: {}", file.transforms.join(", "))
                         })?
                 } else {
-                    self.static_app_content(
-                        &category.name,
-                        file,
-                        entry.filter(|_| preserve_errors),
-                    )?
+                    self.static_app_content(&category.name, file)?
                 };
                 assessed.push(AssessedAppFile {
                     category: category.clone(),
