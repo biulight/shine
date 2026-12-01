@@ -580,7 +580,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 changed |= restored_shared_receipts.contains(&action.action_id);
                 for file in files.iter().rev() {
-                    match assess_shell_profile_file_recovery(self.host(), file, committed).await? {
+                    match assess_shell_profile_file_recovery(
+                        self.host(),
+                        file,
+                        committed,
+                        journal.applied.contains(&action.action_id),
+                    )
+                    .await?
+                    {
                         ShellProfileFileRecoveryAssessment::Stable => {}
                         ShellProfileFileRecoveryAssessment::RestoreWholeMoved => {
                             self.host()

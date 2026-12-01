@@ -88,13 +88,26 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut files = Vec::new();
         for mut assessment in assessments {
             let source = assessment.file.logical_source(&assessment.category.name);
-            let occupied = manifest
+            let entry = manifest.find_by_source(&source);
+            let relocating = entry.is_some_and(|entry| entry.destination != assessment.destination);
+            let exists = relocating
+                && match self.host.metadata(&assessment.destination).await {
+                    Ok(_) => true,
+                    Err(error) if error.is_not_found() => false,
+                    Err(error) => {
+                        return Err(error.into_anyhow("observing App relocation destination"));
+                    }
+                };
+            let occupied = super::super::app_change::occupied_relocation(
+                entry,
+                &assessment.destination,
+                exists,
+            ) || manifest
                 .reserved_destination(&assessment.destination)
                 .is_some()
                 || manifest
                     .find_by_dest(&assessment.destination)
                     .is_some_and(|entry| !entry.matches_source(&source));
-            let entry = manifest.find_by_source(&source);
             let current_content = match entry.filter(|_| !occupied) {
                 Some(entry) => match self.host.read(&entry.destination).await {
                     Ok(bytes) => Some(bytes),
@@ -237,12 +250,10 @@ impl AppFile {
         desired: &'a [u8],
     ) -> Result<std::borrow::Cow<'a, [u8]>> {
         use std::borrow::Cow;
-        if let AppInstallStrategy::JsonMerge {
-            managed_keys,
-            personal_keys,
-        } = &self.install_strategy
-            && !personal_keys.is_empty()
-        {
+        if self.install_strategy.has_only_personal_keys() {
+            return Ok(Cow::Borrowed(current.unwrap_or_default()));
+        }
+        if let AppInstallStrategy::JsonMerge { managed_keys, .. } = &self.install_strategy {
             if let Some(current) = current
                 && installed_json_hash(current, managed_keys)?
                     == Some(managed_json_hash(desired, managed_keys)?)
@@ -287,6 +298,16 @@ fn project_app_inspection(
     let mut changes = Vec::new();
     let status = if occupied {
         InspectionFileStatus::DestinationConflict
+    } else if entry
+        .as_ref()
+        .is_some_and(|entry| entry.destination != assessment.destination)
+        && super::super::app_change::app_file_modified(
+            entry.as_ref(),
+            current_content.as_deref(),
+            &assessment.destination,
+        )
+    {
+        InspectionFileStatus::UserModified
     } else if let Some(entry) = entry
         .as_ref()
         .filter(|entry| assessment.file.has_unchanged_personal_ownership(entry))

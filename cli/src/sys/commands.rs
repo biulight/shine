@@ -538,6 +538,18 @@ struct BatchBootstrapObserver {
     logs: super::log_output::InstallerOutput,
 }
 
+impl BatchBootstrapObserver {
+    fn finish_outcome(&mut self, outcome: &SysItemOutcome, profile: bool) {
+        self.logs
+            .finish(&mut std::io::stdout().lock())
+            .expect("finishing installer output");
+        for line in bootstrap_outcome_lines(outcome, self.label_width.max(14), profile) {
+            println!("{line}");
+        }
+        self.separate_next_install = true;
+    }
+}
+
 impl shine_core::runtime::RuntimeObserver for BatchBootstrapObserver {
     fn emit(&mut self, event: shine_core::runtime::RuntimeEvent) {
         match event {
@@ -611,13 +623,10 @@ impl shine_core::runtime::RuntimeObserver for BatchBootstrapObserver {
                 let _ = std::io::stdout().flush();
             }
             shine_core::runtime::RuntimeEvent::SysBootstrapOutcome(outcome) => {
-                self.logs
-                    .finish(&mut std::io::stdout().lock())
-                    .expect("finishing installer output");
-                for line in bootstrap_outcome_lines(&outcome, self.label_width.max(14)) {
-                    println!("{line}");
-                }
-                self.separate_next_install = true;
+                self.finish_outcome(&outcome, false);
+            }
+            shine_core::runtime::RuntimeEvent::SysBootstrapProfileOutcome(outcome) => {
+                self.finish_outcome(&outcome, true);
             }
             _ => {}
         }

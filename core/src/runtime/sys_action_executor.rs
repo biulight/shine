@@ -167,6 +167,24 @@ impl SysOperationJournalV1 {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn pending_sys_file_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        if let Some((journal, _)) =
+            load_sys_operation_journal(self.host(), &self.context().shine_dir).await?
+        {
+            for entry in journal
+                .receipt
+                .previous
+                .iter()
+                .chain(&journal.receipt.desired)
+            {
+                if let Some(receipt) = &entry.receipt {
+                    paths.extend(receipt.file_claim_paths());
+                }
+            }
+        }
+        Ok(paths)
+    }
     pub(crate) async fn sys_operation_journal_bytes(&self) -> Result<Option<Vec<u8>>> {
         Ok(
             load_sys_operation_journal(self.host(), &self.context().shine_dir)
@@ -223,7 +241,7 @@ where
         journal_bytes: Vec<u8>,
     ) -> Result<PlanV1> {
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let receipt_state = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
+        let receipt_state = receipt_boundary(self, &manifest, &journal.receipt).await?;
         let action = &journal.action_ir.actions[0];
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
         let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
@@ -371,7 +389,7 @@ where
             bail!("an interrupted Sys operation must be recovered before starting another one");
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        if receipt_boundary(self.host(), &manifest, &receipt).await? != ReceiptBoundary::Previous {
+        if receipt_boundary(self, &manifest, &receipt).await? != ReceiptBoundary::Previous {
             bail!("Sys action requires its exact previous receipt boundary");
         }
         preflight_sys_action(self.host(), &action_kind, desired_content).await?;
@@ -429,7 +447,7 @@ where
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         if !matches!(
-            receipt_boundary(self.host(), &manifest, &receipt).await?,
+            receipt_boundary(self, &manifest, &receipt).await?,
             ReceiptBoundary::Previous | ReceiptBoundary::Unchanged
         ) || assess_sys_profile_blocks(self.host(), &action.kind, SysJournalStateV1::Prepared)
             .await?
@@ -475,7 +493,7 @@ where
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         if !matches!(
-            receipt_boundary(self.host(), &manifest, &journal.receipt).await?,
+            receipt_boundary(self, &manifest, &journal.receipt).await?,
             ReceiptBoundary::Desired | ReceiptBoundary::Unchanged
         ) {
             bail!("Sys operation cannot commit before its desired receipt boundary is durable");
@@ -490,6 +508,7 @@ where
         &self,
         approval: &PlanApprovalV1,
     ) -> Result<SysRecoveryReportV1> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let plan = self.plan_sys_operation_recovery().await?;
         approval.validate(&plan)?;
@@ -502,7 +521,7 @@ where
             .context("no interrupted Sys operation is available for recovery")?;
         let action = &journal.action_ir.actions[0];
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let boundary = receipt_boundary(self.host(), &manifest, &journal.receipt).await?;
+        let boundary = receipt_boundary(self, &manifest, &journal.receipt).await?;
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
         if !boundary.allows_recovery(journal.state) {
             bail!("Sys receipt state changed after recovery approval");
@@ -599,8 +618,8 @@ impl ReceiptBoundary {
     }
 }
 
-async fn receipt_boundary(
-    host: &impl FileSystemObservationHost,
+async fn receipt_boundary<H: FileSystemObservationHost>(
+    runtime: &CoreRuntime<H>,
     manifest: &SysRunManifest,
     transition: &SysReceiptTransitionV1,
 ) -> Result<ReceiptBoundary> {
@@ -615,9 +634,14 @@ async fn receipt_boundary(
         });
     let mut files = owned_files.peekable();
     if files.peek().is_some() {
-        let mut claims = super::sys::SysFileClaims::recorded(host, manifest).await?;
+        let mut claims = super::sys::SysFileClaims::recorded(
+            runtime.host(),
+            manifest,
+            runtime.app_file_claims().await?,
+        )
+        .await?;
         for entry in files {
-            claims.add_receipt(host, entry).await?;
+            claims.add_receipt(runtime.host(), entry).await?;
             if claims.conflicts(&entry.os_id, &entry.item_id) {
                 return Ok(ReceiptBoundary::Conflict);
             }

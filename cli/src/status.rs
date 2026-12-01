@@ -183,7 +183,7 @@ fn app_action_status_text(
 
 fn app_status_presentation(status: FileStatus) -> (&'static str, &'static str) {
     match status {
-        FileStatus::DestinationConflict => ("!", "destination managed by another source"),
+        FileStatus::DestinationConflict => ("!", "destination occupied"),
         FileStatus::Missing => ("!", "destination missing"),
         FileStatus::UserModified => ("~", "user modified"),
         FileStatus::UpdateAvail => ("↑", "update available"),

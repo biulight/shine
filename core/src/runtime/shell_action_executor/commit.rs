@@ -59,7 +59,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     );
                     let mut blocked_file = None;
                     for (index, file) in files.iter().enumerate() {
-                        if assess_shell_profile_file_recovery(self.host(), file, true).await?
+                        if assess_shell_profile_file_recovery(self.host(), file, true, true).await?
                             == ShellProfileFileRecoveryAssessment::Blocked
                         {
                             blocked_file = Some(index);
@@ -418,9 +418,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     );
                     let mut blocked = false;
                     for file in files {
-                        blocked |= assess_shell_profile_file_recovery(self.host(), file, true)
-                            .await?
-                            == ShellProfileFileRecoveryAssessment::Blocked;
+                        blocked |=
+                            assess_shell_profile_file_recovery(self.host(), file, true, true)
+                                .await?
+                                == ShellProfileFileRecoveryAssessment::Blocked;
                     }
                     if !journal.receipt_committed.contains(&action.action_id)
                         || !receipts_match

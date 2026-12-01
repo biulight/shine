@@ -753,8 +753,10 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "A newly declared JSON setting requires ownership review. Review the App install or upgrade before refreshing."
     } else if diagnostics.contains("app_strategy_backup_requires_restore") {
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
+    } else if diagnostics.contains("app_sys_file_ownership_conflict") {
+        "App and Sys claim overlapping file or transaction paths. Review the destinations and installation records before retrying."
     } else if diagnostics.contains("sys_file_ownership_conflict") {
-        "Managed Sys items claim overlapping file or transaction paths. Review their destinations and installation records before retrying."
+        "Managed items claim overlapping file or transaction paths. Review their destinations and installation records before retrying."
     } else if diagnostics.contains("app_strategy_unowned_json") {
         "The installed receipt covers only selected JSON keys. Preserve the other settings before switching this destination to whole-file copy."
     } else if diagnostics.contains("app_json_receipt_with_backup") {

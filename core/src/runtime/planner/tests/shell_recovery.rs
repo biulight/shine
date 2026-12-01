@@ -835,6 +835,52 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
 }
 
 #[tokio::test]
+async fn shell_uninstall_recovers_complete_staged_startup_file() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = runtime.context().shell_config_paths[0].clone();
+    runtime
+        .host()
+        .put_file(&path, b"alias personal=true\n".to_vec());
+    let install = shell_install_request();
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
+            .unwrap();
+    runtime
+        .install_shells_approved(install, &approval)
+        .await
+        .unwrap();
+    let mut before = runtime.host().read(&path).await.unwrap();
+    before.extend_from_slice(b"\n# personal tail\r\n");
+    runtime
+        .host()
+        .put_file_with_mode(&path, before.clone(), 0o100640);
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(remove.clone()).await.unwrap())
+            .unwrap();
+    runtime.host().fail_write_after(&path, 0);
+    assert!(
+        runtime
+            .uninstall_shells_approved(remove, &approval)
+            .await
+            .is_err()
+    );
+    assert!(runtime.host().read(&path).await.is_err());
+    let backup = crate::action::managed_file_rollback_path(&path);
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), before);
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(recovery.is_ready(), "{recovery:?}");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(runtime.host().read(&path).await.unwrap(), before);
+    assert_eq!(
+        runtime.host().metadata(&path).await.unwrap().unix_mode,
+        Some(0o100640)
+    );
+    assert!(runtime.host().read(&backup).await.is_err());
+}
+
+#[tokio::test]
 async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
     let runtime = runtime(shell_launcher_snapshot());
     let config = runtime.context().shell_config_paths[0].clone();

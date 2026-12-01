@@ -206,7 +206,7 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
 
 fn app_info_status(status: FileStatus) -> (&'static str, &'static str) {
     match status {
-        FileStatus::DestinationConflict => ("destination managed by another source", "!"),
+        FileStatus::DestinationConflict => ("destination occupied", "!"),
         FileStatus::NotInstalled => ("not installed", "✗"),
         FileStatus::UpToDate => ("up to date", "✓"),
         FileStatus::UpdateAvail => ("update available", "↑"),
@@ -271,9 +271,9 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
         .collect::<Vec<_>>();
     if conflicts > 0 {
         let label = if conflicts == 1 {
-            "destination managed by another source"
+            "destination occupied"
         } else {
-            "destinations managed by other sources"
+            "destinations occupied"
         };
         summary.push(format!("{conflicts} {label}"));
     }

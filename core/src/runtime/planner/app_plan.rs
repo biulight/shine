@@ -3,6 +3,89 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    async fn app_sys_conflict(
+        &self,
+        request: &AppPlanRequest,
+        sources: &AppPlanSources<'_>,
+    ) -> Result<Option<PlanStepV1>> {
+        use crate::runtime::file_claims::managed_paths;
+        use crate::runtime::secret_files::managed::rollback_path;
+        let sys = self.sys_managed_file_claims().await?;
+        if sys.is_empty() {
+            return Ok(None);
+        }
+        let conflict = |category: &str, resource: &str| {
+            Some(
+                PlanStepV1::new(
+                    format!("app/{category}"),
+                    Some(resource),
+                    PlanActionV1::Blocked,
+                )
+                .with_diagnostic_code("app_sys_file_ownership_conflict"),
+            )
+        };
+        for entry in sources
+            .manifest
+            .entries
+            .iter()
+            .filter(|e| e.in_category(request.target.as_deref()))
+        {
+            if sys
+                .overlaps(
+                    self.host(),
+                    managed_paths(&entry.destination, entry.backup.as_deref()),
+                )
+                .await?
+            {
+                let (category, resource) =
+                    app_source_parts(&entry.source).unwrap_or(("unknown", "file"));
+                return Ok(conflict(category, resource));
+            }
+        }
+        for entry in sources
+            .secrets
+            .entries
+            .iter()
+            .filter(|e| request.target.as_ref().is_none_or(|t| t == &e.category))
+        {
+            if sys
+                .overlaps(
+                    self.host(),
+                    vec![entry.target.clone(), rollback_path(&entry.target)],
+                )
+                .await?
+            {
+                return Ok(conflict(&entry.category, "secret-file"));
+            }
+        }
+        for category in sources.categories {
+            for file in &category.files {
+                let dest = self.app_destination(category, file)?;
+                let creates_backup = request.operation == LifecycleOperation::Install
+                    && file.install_strategy.is_copy()
+                    && sources.manifest.find_by_dest(&dest).is_none()
+                    && path_exists(self.host(), &dest).await?;
+                let backup = creates_backup.then(|| crate::install::backup_path(&dest));
+                if sys
+                    .overlaps(self.host(), managed_paths(&dest, backup.as_deref()))
+                    .await?
+                {
+                    return Ok(conflict(&category.name, &file.source_rel.to_string_lossy()));
+                }
+            }
+            for file in &category.secret_files {
+                let dest = self.secret_destination(category, &file.target)?;
+                if sys
+                    .overlaps(self.host(), vec![rollback_path(&dest), dest])
+                    .await?
+                {
+                    return Ok(conflict(&category.name, "secret-file"));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn capture_app_journals(&self, state: &mut StateCapture) -> Result<bool> {
         let ordinary = self.app_operation_journal_bytes().await?;
         let private = self.secret_journal().await?;
@@ -113,6 +196,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             manifest: &manifest,
             secrets: &secrets,
         };
+        if let Some(step) = self.app_sys_conflict(&request, &sources).await? {
+            steps.push(step);
+            return Ok(PreparedAppPlan {
+                plan: finish_plan(self, request.operation, state, permissions, steps)?,
+                installed_categories,
+            });
+        }
         let remaining_secrets = self
             .plan_app_secrets(&request, &sources, &mut state, &mut permissions, &mut steps)
             .await?;

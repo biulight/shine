@@ -105,7 +105,8 @@ impl EventProjector {
                 Some(format!("sys/{item_id}")),
                 None,
             ),
-            RuntimeEvent::SysBootstrapOutcome(outcome) => (
+            RuntimeEvent::SysBootstrapOutcome(outcome)
+            | RuntimeEvent::SysBootstrapProfileOutcome(outcome) => (
                 Kind::BootstrapItemFinished,
                 Some(format!("sys/{}", outcome.item_id)),
                 Some(outcome.status.into()),

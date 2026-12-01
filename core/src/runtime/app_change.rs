@@ -7,6 +7,32 @@ use crate::plan::{AppJsonKeysV1, PlanStepKindV1, PlanV1};
 use std::collections::BTreeSet;
 use std::path::Path;
 
+pub(super) fn occupied_relocation(
+    entry: Option<&AppEntry>,
+    destination: &Path,
+    exists: bool,
+) -> bool {
+    exists && entry.is_some_and(|entry| entry.destination != destination)
+}
+
+pub(super) fn app_file_modified(
+    entry: Option<&AppEntry>,
+    current: Option<&[u8]>,
+    destination: &Path,
+) -> bool {
+    let (Some(entry), Some(bytes)) = (entry, current) else {
+        return false;
+    };
+    if entry.install_strategy.has_only_personal_keys() {
+        return false;
+    }
+    match super::app::installed_strategy_hash(&entry.install_strategy, bytes) {
+        Ok(Some(hash)) => hash != entry.content_hash,
+        Ok(None) => entry.destination != destination,
+        Err(_) => true,
+    }
+}
+
 pub(super) fn json_key_review(
     declared: &AppInstallStrategy,
     entry: &AppEntry,

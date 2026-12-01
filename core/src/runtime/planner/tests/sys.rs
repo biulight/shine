@@ -539,9 +539,10 @@ path = '$HOME/.tool/bin'
     );
     let interrupted = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
     assert!(interrupted.contains("shine ubuntu sys pre"));
-    runtime.host().put_file(
+    runtime.host().put_file_with_mode(
         &profile,
         format!("{interrupted}\nuser-after-interruption\n").into_bytes(),
+        0o100600,
     );
 
     let recovery_plan = runtime.plan_sys_operation_recovery().await.unwrap();
@@ -556,6 +557,10 @@ path = '$HOME/.tool/bin'
     let restored = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
     assert!(restored.contains("before"));
     assert!(restored.contains("user-after-interruption"));
+    assert_eq!(
+        runtime.host().metadata(&profile).await.unwrap().unix_mode,
+        Some(0o100600)
+    );
     assert!(!restored.contains("shine ubuntu sys pre"));
     assert!(
         SysRunManifest::load(runtime.host(), &runtime.context().shine_dir)
@@ -1734,6 +1739,41 @@ async fn run_reviewed_sys_file(
 }
 
 #[tokio::test]
+async fn waiting_sys_install_rechecks_app_ownership_before_any_effect() {
+    let runtime = runtime(managed_file_snapshot("demo/config.toml"));
+    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
+    runtime.host().put_file(&destination, b"managed".to_vec());
+    let request = managed_request(LifecycleOperation::Install, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let guard = runtime.acquire_app_lifecycle_operation().await.unwrap();
+    let mut interaction = Interaction;
+    let mut observer = crate::runtime::NullObserver;
+    let pending =
+        runtime.run_managed_sys_approved(request, &approval, &mut interaction, &mut observer);
+    tokio::pin!(pending);
+    assert!(
+        crate::runtime::tests::poll_once(pending.as_mut())
+            .await
+            .is_pending()
+    );
+    seed_static_copy_app(&runtime, b"managed", None).await;
+    let since = runtime.host().operations().len();
+    drop(guard);
+    let error = pending.await.unwrap_err();
+    assert!(error.is::<crate::plan::PlanApprovalError>(), "{error:#}");
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+    assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
 async fn prepared_sys_file_with_identical_original_preserves_it_before_backup() {
     let runtime = runtime(managed_file_snapshot("managed.txt"));
     let dest = runtime.context().home_dir.join(".config/managed.txt");
@@ -2114,7 +2154,7 @@ path = '$HOME/.tool/bin'
                     );
                     let mut bytes = runtime.host().read(&zshrc).await.unwrap();
                     bytes.extend_from_slice(b"# after rollback\n");
-                    runtime.host().put_file(&zshrc, bytes);
+                    runtime.host().put_file_with_mode(&zshrc, bytes, 0o100600);
                     assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Sys, true)
                         .await;
                     let retry = runtime.plan_sys_operation_recovery().await.unwrap();
@@ -2160,6 +2200,10 @@ path = '$HOME/.tool/bin'
             }
             if matches!(failure, "rollback-cleanup" | "rollback-marker") {
                 assert!(zsh.contains("# after rollback"));
+                assert_eq!(
+                    runtime.host().metadata(&zshrc).await.unwrap().unix_mode,
+                    Some(0o100600)
+                );
                 assert!(
                     runtime
                         .host()

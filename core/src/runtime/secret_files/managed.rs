@@ -640,7 +640,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         Ok(changed)
     }
 
-    async fn secret_recovery_facts(&self) -> Result<Option<RecoveryFacts>> {
+    async fn pending_secret_journal(&self) -> Result<Option<Journal>> {
         let Some(bytes) = self.secret_journal().await? else {
             return Ok(None);
         };
@@ -652,6 +652,21 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 && journal.rollback == rollback_path(&journal.target),
             "invalid secret recovery contract"
         );
+        Ok(Some(journal))
+    }
+
+    pub(in crate::runtime) async fn pending_secret_file_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .pending_secret_journal()
+            .await?
+            .map(|j| vec![j.target, j.rollback])
+            .unwrap_or_default())
+    }
+
+    async fn secret_recovery_facts(&self) -> Result<Option<RecoveryFacts>> {
+        let Some(journal) = self.pending_secret_journal().await? else {
+            return Ok(None);
+        };
         let store = self.observed_secret_store().await?;
         let receipt = store.entries.iter().find(|e| e.target == journal.target);
         let committed = receipt == journal.desired.as_ref()
@@ -691,18 +706,27 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         // A missing observation is not evidence of ownership. A crash (or failed
         // journal write) after creation leaves an indistinguishable replacement.
         let applied_matches = current == journal.applied;
-        let safe = if committed {
-            desired_matches
-                && applied_matches
-                && (rollback.is_none() || rollback == journal.protected)
-        } else if rollback.is_none() {
-            current == journal.before
-                || current == journal.protected
-                || (journal.before.is_none() && desired_matches && applied_matches)
-        } else {
-            rollback == journal.protected
-                && (current.is_none() || (desired_matches && applied_matches))
-        };
+        let foreign_owner = self
+            .sys_managed_file_claims()
+            .await?
+            .overlaps(
+                self.host(),
+                vec![journal.target.clone(), journal.rollback.clone()],
+            )
+            .await?;
+        let safe = !foreign_owner
+            && if committed {
+                desired_matches
+                    && applied_matches
+                    && (rollback.is_none() || rollback == journal.protected)
+            } else if rollback.is_none() {
+                current == journal.before
+                    || current == journal.protected
+                    || (journal.before.is_none() && desired_matches && applied_matches)
+            } else {
+                rollback == journal.protected
+                    && (current.is_none() || (desired_matches && applied_matches))
+            };
         let mut state = SnapshotDigestV1::builder("state:app-secret-recovery-v2");
         state.add_observation(
             "facts",

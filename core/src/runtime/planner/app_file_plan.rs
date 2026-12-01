@@ -309,7 +309,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let destination_unowned =
             entry.is_none() && destination_exists && !stale_destination_released;
         let occupied_relocation =
-            entry.is_some_and(|entry| entry.destination != destination) && destination_exists;
+            super::super::app_change::occupied_relocation(entry, &destination, destination_exists);
         let occupied = destination_owned_by_other
             || (destination_unowned && request.operation != LifecycleOperation::Install)
             || occupied_relocation;
@@ -324,13 +324,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             Some(entry) => read_optional(self.host(), &entry.destination).await?,
             None => read_optional(self.host(), &destination).await?,
         };
-        let user_modified = match (entry, current.as_deref()) {
-            (Some(entry), Some(_)) if entry.install_strategy.has_only_personal_keys() => false,
-            (Some(entry), Some(bytes)) => installed_strategy_hash(&entry.install_strategy, bytes)
-                .map(|hash| hash.is_some_and(|hash| hash != entry.content_hash))
-                .unwrap_or(true),
-            _ => false,
-        };
+        let user_modified =
+            super::super::app_change::app_file_modified(entry, current.as_deref(), &destination);
         if user_modified && !request.force {
             return Ok(AppFileAssessment::Stop {
                 action: PlanActionV1::Preserve,

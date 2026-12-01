@@ -77,12 +77,33 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             "app_refresh_permission_declaration_missing",
         );
         let mut steps = Vec::new();
+        let sys = self.sys_managed_file_claims().await?;
         for SelectedRefreshFile {
             file,
             destination,
             entry,
         } in &selected
         {
+            if sys
+                .overlaps(
+                    self.host(),
+                    crate::runtime::file_claims::managed_paths(
+                        destination,
+                        entry.backup.as_deref(),
+                    ),
+                )
+                .await?
+            {
+                steps.push(
+                    PlanStepV1::new(
+                        format!("app/{}", category.name),
+                        Some(file.source_rel.display().to_string()),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code("app_sys_file_ownership_conflict"),
+                );
+                continue;
+            }
             if file.keeps_personal_file(entry, destination) {
                 steps.push(PlanStepV1::new(
                     format!("app/{}", request.category),

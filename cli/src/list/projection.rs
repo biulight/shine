@@ -228,7 +228,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
                 installed_max
             };
             let (sym, mut status_text) = match status {
-                FileStatus::DestinationConflict => ("!", "destination managed by another source"),
+                FileStatus::DestinationConflict => ("!", "destination occupied"),
                 FileStatus::Missing => ("!", "destination missing"),
                 FileStatus::UserModified => ("~", "user modified"),
                 FileStatus::Partial => ("~", "partial install"),

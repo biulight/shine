@@ -164,7 +164,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             }
         }
 
-        if outcomes
+        let profile = if outcomes
             .iter()
             .any(|outcome| outcome.status != SysItemStatus::Failed)
         {
@@ -194,13 +194,16 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     request.force_profile,
                 )
                 .await?;
-            observer.emit(RuntimeEvent::SysBootstrapOutcome(profile.clone()));
-            outcomes.push(profile);
-        }
+            observer.emit(RuntimeEvent::SysBootstrapProfileOutcome(profile.clone()));
+            Some(profile)
+        } else {
+            None
+        };
 
-        for outcome in outcomes.iter().filter(|outcome| {
-            outcome.item_id != "profile" && outcome.status != SysItemStatus::Failed
-        }) {
+        for outcome in outcomes
+            .iter()
+            .filter(|outcome| outcome.status != SysItemStatus::Failed)
+        {
             let item = loaded
                 .manifest
                 .items
@@ -223,6 +226,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     .map(|_| SystemReceipt::script()),
             });
         }
+        outcomes.extend(profile);
         super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, &run_manifest)
             .await?;
         Ok(SysBootstrapBatchReport {

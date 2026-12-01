@@ -2,7 +2,7 @@
 
 ## 2026-12-01 — Preserve the complete profile across the first rename
 
-A missing startup file can mean its original is staged and the edited replacement has yet to be published. Merging only the original Shine blocks into an empty string loses personal commands. Restore the staged bytes in this case and retain the backup until all file restorations are durable. Exercise both a failed replacement write and a failed removal during recovery cleanup.
+A missing startup file can mean its original is staged and the edited replacement has yet to be published. Merging only the original Shine blocks into an empty string loses personal commands. Restore the staged bytes in this case and retain the backup until all file restorations are durable. Exercise both a failed replacement write and a failed removal during recovery cleanup. For Shell sentinel recovery, distinguish a staged rename from a user deletion after the action was applied. For Sys profile rollback, retain tighter permissions on an edited replacement, including when recovery resumes after restoring the bytes.
 
 ## 2026-12-01 — Match resource work to the installed ownership
 

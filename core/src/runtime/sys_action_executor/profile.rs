@@ -4,9 +4,9 @@ use crate::action::{ShellFileIdentityV1, SysProfileBlockFileV1};
 
 enum ProfileRecovery {
     Keep,
-    Write(Vec<u8>),
+    Write(Vec<u8>, Option<u32>),
     Remove,
-    RestoreMode,
+    RestoreMode(u32),
     Blocked,
 }
 
@@ -71,6 +71,11 @@ async fn profile_recovery(
         ObservedFile::Regular(bytes, _) => Some(bytes),
         _ => None,
     };
+    let restore_mode = file
+        .previous
+        .as_ref()
+        .and_then(|id| id.unix_mode)
+        .map(|original| mode.map_or(original, |current| current & original));
     let Some(current) = current else {
         // The rename finished but the replacement has not been written. The backup
         // contains the user's entire profile, including all bytes outside Shine's blocks.
@@ -78,22 +83,14 @@ async fn profile_recovery(
             if state == SysJournalStateV1::Applied && file.desired.is_some() {
                 Blocked
             } else {
-                previous.map_or(Blocked, Write)
+                previous.map_or(Blocked, |bytes| Write(bytes, restore_mode))
             },
         );
     };
     if state == SysJournalStateV1::RestoringProfile && owned == file.previous_owned_hash {
-        return Ok(
-            if file
-                .previous
-                .as_ref()
-                .is_some_and(|id| !mode_matches(mode, id.unix_mode))
-            {
-                RestoreMode
-            } else {
-                Keep
-            },
-        );
+        return Ok(restore_mode
+            .filter(|desired| Some(*desired) != mode)
+            .map_or(Keep, RestoreMode));
     }
     if owned != file.desired_owned_hash {
         return Ok(Blocked);
@@ -101,7 +98,7 @@ async fn profile_recovery(
     if exact(&destination, file.desired.as_ref())
         && let Some(original) = previous
     {
-        return Ok(Write(original));
+        return Ok(Write(original, restore_mode));
     }
     let original = previous
         .as_deref()
@@ -112,7 +109,7 @@ async fn profile_recovery(
     Ok(if restored.is_empty() && file.previous.is_none() {
         Remove
     } else {
-        Write(restored.into_bytes())
+        Write(restored.into_bytes(), restore_mode.or(mode))
     })
 }
 
@@ -181,27 +178,30 @@ pub(super) async fn recover_sys_profile_blocks(
         bail!("expected Sys profile block action");
     };
     for file in files.iter().rev() {
-        match profile_recovery(host, os_id, file, SysJournalStateV1::RestoringProfile).await? {
-            ProfileRecovery::Keep => continue,
-            ProfileRecovery::Blocked => bail!("Sys profile changed during recovery"),
-            ProfileRecovery::Remove => {
-                host.remove_file(&file.destination)
-                    .await
-                    .map_err(|error| error.into_anyhow("removing created Sys profile"))?;
-            }
-            ProfileRecovery::Write(bytes) => {
-                let template = if file.previous.is_some() {
-                    &file.rollback
-                } else {
-                    &file.destination
-                };
-                host.replace_profile_like(&file.destination, &bytes, template)
-                    .await
-                    .map_err(|error| error.into_anyhow("restoring Sys profile"))?;
-            }
-            ProfileRecovery::RestoreMode => {}
-        }
-        if let Some(mode) = file.previous.as_ref().and_then(|id| id.unix_mode) {
+        let mode =
+            match profile_recovery(host, os_id, file, SysJournalStateV1::RestoringProfile).await? {
+                ProfileRecovery::Keep => continue,
+                ProfileRecovery::Blocked => bail!("Sys profile changed during recovery"),
+                ProfileRecovery::Remove => {
+                    host.remove_file(&file.destination)
+                        .await
+                        .map_err(|error| error.into_anyhow("removing created Sys profile"))?;
+                    continue;
+                }
+                ProfileRecovery::Write(bytes, mode) => {
+                    let template = if file.previous.is_some() {
+                        &file.rollback
+                    } else {
+                        &file.destination
+                    };
+                    host.replace_profile_like(&file.destination, &bytes, template)
+                        .await
+                        .map_err(|error| error.into_anyhow("restoring Sys profile"))?;
+                    mode
+                }
+                ProfileRecovery::RestoreMode(mode) => Some(mode),
+            };
+        if let Some(mode) = mode {
             host.set_mode(&file.destination, mode)
                 .await
                 .map_err(|error| error.into_anyhow("restoring Sys profile mode"))?;

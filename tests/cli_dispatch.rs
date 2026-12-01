@@ -4645,6 +4645,73 @@ fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
 }
 
 #[test]
+fn app_and_sys_exclude_each_others_destinations_backups_and_rollbacks() {
+    for sys_first in [true, false] {
+        for suffix in ["", ".shine.bak", ".shine.rollback"] {
+            let app_name = format!("data{}", if sys_first { suffix } else { "" });
+            let target = format!("~/demo/data{}", if sys_first { "" } else { suffix });
+            let f = sys_managed_fixture(&target, "");
+            let preset = write_app_fixture(&f, "demo", "demo", &[&app_name]);
+            fs::write(preset.with_file_name(&app_name), b"same bytes").unwrap();
+            let dir = f.0.join("home/demo");
+            fs::create_dir_all(&dir).unwrap();
+            let dest = dir.join("data");
+            fs::write(&dest, b"original").unwrap();
+            let app = ["install", "app/demo", "--yes"];
+            let sys = ["sys", "apply", "two", "--yes"];
+            let (first, second) = if sys_first {
+                (&sys[..], &app[..])
+            } else {
+                (&app[..], &sys[..])
+            };
+            f.run_expect_code(first, 0);
+            let state = f.0.join("state").join(if sys_first {
+                "sys-manifest.toml"
+            } else {
+                "app-manifest.toml"
+            });
+            let receipt = fs::read(&state).unwrap();
+            let out = f.run_expect_code(second, 1);
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("overlapping"),
+                "{out:?}"
+            );
+            assert_eq!(fs::read(&state).unwrap(), receipt);
+            assert_eq!(fs::read(&dest).unwrap(), b"same bytes");
+            assert_eq!(fs::read(dir.join("data.shine.bak")).unwrap(), b"original");
+            if sys_first {
+                f.run_expect_code(&["sys", "uninstall", "two", "--yes"], 0);
+            } else {
+                f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+            }
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+        }
+    }
+}
+
+#[test]
+fn bootstrap_records_an_item_named_profile() {
+    let f = Fixture::new();
+    fs::write(f.0.join("home/installed"), b"yes").unwrap();
+    for os in ["macos", "ubuntu", "windows"] {
+        let dir = f.0.join("state/presets/sys").join(os);
+        fs::create_dir_all(&dir).unwrap();
+        let provider = if os == "windows" {
+            "winget"
+        } else {
+            "homebrew"
+        };
+        fs::write(dir.join("shine.toml"),format!("version=2\n[[items]]\nid='profile'\nlabel='Named item'\npermissions={{schema_version=1}}\ndetect={{kind='path',path='$HOME/installed'}}\ninstall={{kind='package',provider='{provider}',package='unused'}}\n")).unwrap();
+    }
+    f.run_expect_code(&["sys", "bootstrap", "profile", "--yes"], 0);
+    let receipt: shine_core::runtime::SysRunManifest =
+        toml::from_str(&fs::read_to_string(f.0.join("state/sys-manifest.toml")).unwrap()).unwrap();
+    assert_eq!(receipt.entries.len(), 1);
+    assert_eq!(receipt.entries[0].item_id, "profile");
+    assert_eq!(receipt.entries[0].label, "Named item");
+}
+
+#[test]
 fn sys_file_claims_protect_other_items_with_identical_bytes_and_transaction_paths() {
     for target in ["~/shared", "~/shared.shine.bak", "~/shared.shine.rollback"] {
         let f = sys_managed_fixture(target, "");
@@ -6666,6 +6733,64 @@ fn newly_personal_json_preview_skips_unneeded_template_before_upgrade() {
 }
 
 #[test]
+fn json_merge_diff_uses_only_owned_keys_without_saved_exceptions() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = f.0.join("home/demo/data");
+    fs::write(&dest, b"{\n  \"a\": 1,\n  \"mine\": true\n}\n").unwrap();
+    fs::write(
+        f.0.join("state/presets/app/demo/data"),
+        br#"{"a":2,"extra":true}"#,
+    )
+    .unwrap();
+    let out = f.run_expect_code(&["update", "app/demo", "--diff"], 0);
+    let diff = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        diff.contains("+  \"a\": 2") && !diff.contains("extra") && !diff.contains("-  \"mine\""),
+        "{diff}"
+    );
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(dest).unwrap()).unwrap(),
+        serde_json::json!({"a":2,"mine":true})
+    );
+}
+
+#[test]
+fn app_move_preview_matches_occupied_and_modified_upgrade_decisions() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let meta = f.0.join("state/presets/app/demo/shine.toml");
+    fs::write(
+        &meta,
+        fs::read_to_string(&meta)
+            .unwrap()
+            .replace("~/demo", "~/next"),
+    )
+    .unwrap();
+    let old = f.0.join("home/demo/data");
+    let new = f.0.join("home/next/data");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::write(&new, b"occupied").unwrap();
+    let preview = |reason: &str| {
+        let out = f.run_expect_code(&["update", "app/demo", "--diff"], 0);
+        let diff = String::from_utf8(out.stdout).unwrap();
+        assert!(diff.contains(reason) && !diff.contains("+++ "), "{diff}");
+    };
+    preview("destination occupied");
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 1);
+    assert_eq!(fs::read(&new).unwrap(), b"occupied");
+    fs::remove_file(&new).unwrap();
+    fs::write(&old, br#"{"a":99}"#).unwrap();
+    preview("user modified");
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(old).unwrap(), br#"{"a":99}"#);
+    assert!(!new.exists());
+}
+
+#[test]
 fn app_json_relocation_only_writes_the_side_with_owned_keys() {
     let f = Fixture::new();
     configure_app_json_keys(&f, &["a"]);
@@ -7103,10 +7228,7 @@ fn app_inspection_reports_foreign_ownership_without_showing_the_other_receipt() 
         vec!["update", "app/b"],
     ] {
         let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
-        assert!(
-            stdout.contains("destination managed by another source"),
-            "{stdout}"
-        );
+        assert!(stdout.contains("destination occupied"), "{stdout}");
         assert!(
             !stdout.contains("Manifest hash") && !stdout.contains("foreign-content-marker"),
             "{stdout}"

@@ -42,7 +42,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             ManagedSysSelection::Removal(_) => &[],
         };
         let claims = self
-            .sys_file_claims(&request.os_id, &manifest, items.iter())
+            .sys_file_claims(
+                &request.os_id,
+                &manifest,
+                items.iter(),
+                request.target.as_deref(),
+            )
             .await?;
         let conflict = match &selected {
             ManagedSysSelection::Current(items) => items
@@ -53,7 +58,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 .any(|entry| claims.conflicts(&request.os_id, &entry.item_id)),
         };
         if conflict {
-            bail!("Managed Sys items claim overlapping file or transaction paths");
+            bail!("Managed items claim overlapping file or transaction paths");
         }
         let mut state = ManagedSysState {
             manifest,

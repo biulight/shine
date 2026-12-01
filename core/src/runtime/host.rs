@@ -380,6 +380,7 @@ pub enum RuntimeEvent {
         source: super::SelectionSource,
     },
     SysBootstrapOutcome(super::SysItemOutcome),
+    SysBootstrapProfileOutcome(super::SysItemOutcome),
     SysBootstrapItemStart {
         item_id: String,
         label: String,

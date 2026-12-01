@@ -382,7 +382,7 @@ fn fallback_app_label(category: &AppCategory, file: &AppFile) -> String {
 
 fn status_parts(status: FileStatus) -> (&'static str, &'static str) {
     match status {
-        FileStatus::DestinationConflict => ("destination managed by another source", "!"),
+        FileStatus::DestinationConflict => ("destination occupied", "!"),
         FileStatus::Missing => ("destination missing", "!"),
         FileStatus::UserModified => ("user modified", "~"),
         FileStatus::UpdateAvail => ("update available", "↑"),
@@ -436,6 +436,9 @@ async fn app_diff_output(_config: &Config, item: &AppInfoFile) -> Result<String>
     };
 
     let current_path = app_current_path(item);
+    if item.status == FileStatus::UserModified && current_path != item.destination {
+        return Ok("Relocation skipped because the installed file was modified.\n".into());
+    }
     let current: &[u8] = match &item.current_content {
         Some(bytes) => bytes,
         None => &[],

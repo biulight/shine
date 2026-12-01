@@ -20,6 +20,7 @@ mod launcher;
 mod lint;
 mod managed_json;
 pub use managed_json::AppJsonRelocationContent;
+mod file_claims;
 mod memory;
 mod metadata_diagnostic;
 mod operation_lock;

@@ -38,7 +38,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     let assessment = if receipt_conflict {
                         ShellProfileFileRecoveryAssessment::Blocked
                     } else {
-                        assess_shell_profile_file_recovery(self.host(), file, committed).await?
+                        assess_shell_profile_file_recovery(
+                            self.host(),
+                            file,
+                            committed,
+                            journal.applied.contains(&action.action_id),
+                        )
+                        .await?
                     };
                     any_blocked |= assessment == ShellProfileFileRecoveryAssessment::Blocked;
                     any_restore |= matches!(

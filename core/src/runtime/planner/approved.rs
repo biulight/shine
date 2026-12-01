@@ -2,6 +2,17 @@
 
 use super::*;
 
+fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
+    if plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
+            .any(|code| code == "app_sys_file_ownership_conflict")
+    }) {
+        bail!("App and Sys claim overlapping file or transaction paths");
+    }
+    Ok(())
+}
+
 impl<H> CoreRuntime<H>
 where
     H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost,
@@ -26,6 +37,7 @@ where
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
+        ensure_app_preview_file_ownership(&plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
         let mut report = self
             .install_apps_inner(request, Some(&plan), None, observer, interaction)
@@ -62,6 +74,7 @@ where
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
+        ensure_app_preview_file_ownership(&plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
         let mut report = self.uninstall_apps(request, observer, interaction).await?;
         self.reconcile_empty_app_manifest(&plan, &mut report, true)
@@ -466,6 +479,7 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysManagedReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let plan = self.plan_managed_sys(request.clone()).await?;
         approval.validate(&plan)?;

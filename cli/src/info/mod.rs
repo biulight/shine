@@ -339,13 +339,7 @@ pub(crate) async fn render_update_target(
                 let mut files = diffs
                     .app_files
                     .iter()
-                    .filter(|file| {
-                        &file.category.name == category
-                            && matches!(
-                                file.status,
-                                FileStatus::UpdateAvail | FileStatus::DestinationConflict
-                            )
-                    })
+                    .filter(|file| &file.category.name == category && app_update_visible(file))
                     .collect::<Vec<_>>();
                 files.sort_by_key(|file| file.file.source_rel.clone());
                 for file in files {
@@ -359,10 +353,7 @@ pub(crate) async fn render_update_target(
                 if let Some(file) = diffs.app_files.iter().find(|file| {
                     &file.category.name == category
                         && &file.file.source_rel == source
-                        && matches!(
-                            file.status,
-                            FileStatus::UpdateAvail | FileStatus::DestinationConflict
-                        )
+                        && app_update_visible(file)
                 }) {
                     print_app_update_row(config, file);
                     render::print_app_update_diff(config, file).await?;
@@ -461,10 +452,28 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
     }
 }
 
+fn app_update_visible(file: &collect::AppInfoFile) -> bool {
+    matches!(
+        file.status,
+        FileStatus::UpdateAvail | FileStatus::DestinationConflict
+    ) || (file.status == FileStatus::UserModified
+        && file
+            .manifest_entry
+            .as_ref()
+            .is_some_and(|entry| entry.destination != file.destination))
+}
+
 fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
+    if file.status == FileStatus::UserModified {
+        println!(
+            "  !  {}  user modified; relocation skipped",
+            escape_controls(&app_file_label(file))
+        );
+        return;
+    }
     if file.status == FileStatus::DestinationConflict {
         println!(
-            "  !  {}  destination managed by another source",
+            "  !  {}  destination occupied",
             escape_controls(&app_file_label(file))
         );
         return;

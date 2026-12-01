@@ -100,6 +100,7 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                     .iter()
                     .filter(|_| request.operation != LifecycleOperation::Uninstall)
                     .filter_map(|(item, _)| item.as_ref()),
+                request.target.as_deref(),
             )
             .await?;
         let mut changes_resource = false;

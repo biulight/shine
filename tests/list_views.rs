@@ -3585,11 +3585,11 @@ fn app_info_reports_stale_destination_ownership_before_suggesting_replacement() 
     success(&output);
     let text = stdout(&output);
     assert!(
-        text.contains("  !  renamed.txt  [destination managed by another source]  → manual.txt\n"),
+        text.contains("  !  renamed.txt  [destination occupied]  → manual.txt\n"),
         "{text}"
     );
     assert!(
-        text.contains("  1 user modified · 1 destination managed by another source\n"),
+        text.contains("  1 user modified · 1 destination occupied\n"),
         "{text}"
     );
     assert!(!text.contains("shine install"), "{text}");

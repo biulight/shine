@@ -634,10 +634,7 @@ pub(super) async fn status(
             missing,
         );
         for (status, label) in [
-            (
-                FileStatus::DestinationConflict,
-                "destination managed by another source",
-            ),
+            (FileStatus::DestinationConflict, "destination occupied"),
             (FileStatus::GeneratorNotEvaluated, "generator not evaluated"),
             (
                 FileStatus::GeneratorEvaluationFailed,
