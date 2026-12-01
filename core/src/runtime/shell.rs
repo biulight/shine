@@ -1418,13 +1418,13 @@ pub(super) async fn prepare_shell_profile_files(
                         if edit != ShellProfileEdit::ForceRefresh {
                             continue;
                         }
-                    } else if block
-                        .lines()
-                        .nth(1)
-                        .is_some_and(|line| line.starts_with("source ") || line.starts_with(". "))
-                    {
-                        // A generated loader identifies a specific configuration. Older inline
-                        // PATH/wrapper blocks can still be migrated by the existing refresh.
+                    } else if !super::profile::is_legacy_inline_loader(
+                        block,
+                        context.shell,
+                        &context.bin_dir,
+                        &context.home_dir,
+                        source_commands,
+                    ) {
                         bail!(
                             "Shell loader in {} differs from this configuration; inspect the startup file before retrying",
                             path.display()

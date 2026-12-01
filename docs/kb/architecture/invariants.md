@@ -1001,7 +1001,7 @@ bugs. Check this list before changing the modules named in each entry.
   like `# >>> shine <os> sys pre >>>`). Only complete marker lines delimit an owned block.
   Personal commands and comments may quote markers. An incomplete or duplicate block blocks the edit.
   A current Shell loader identifies the configuration it sources. Completion and lifecycle refreshes
-  preserve a different configuration's loader. Legacy inline PATH blocks can still be migrated.
+  preserve a different configuration's loader. Automatic legacy migration requires a complete generated inline body.
 - **Preserve bytes outside owned blocks.** Shell consumes at most its preceding LF separator.
   Detaching Sys blocks preserves surrounding whitespace and the startup file itself, even when empty.
   The legacy hash reader retains its original marker extraction for older journals.
@@ -1011,8 +1011,7 @@ bugs. Check this list before changing the modules named in each entry.
   content line-ending-agnostically via `install::eol_eq`/`normalize_eol`: a pure CRLF↔LF difference
   (e.g. a Windows editor
   re-saving an installed loader file or profile) reports **no update** and leaves the user's file
-  bytes untouched. When on-disk endings differ, the three-way merge skips `git merge-file` (which
-  would see spurious per-line diffs) and uses the pure-Rust fallback over normalized bytes.
+  bytes untouched. Sys merges the composed snapshot with the normalized base and active bytes in memory.
   Genuine content changes still write LF. The two sentinel *removal* styles above are unchanged —
   only the comparison layer normalizes.
   The pure-Rust merge uses `similar::Algorithm::RawMyers` to retain pre-3.2 edit boundaries;

@@ -610,8 +610,25 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .map(|category| format!("app/{category}"))
                     .collect()
             };
+            let foreign = self.foreign_claims_for_app().await?;
             for target in cache_targets {
                 let root = self.context().presets_dir.join(&target);
+                let files = self
+                    .presets()
+                    .iter_files()
+                    .map(|(logical, _)| self.context().presets_dir.join(logical))
+                    .filter(|file| file.starts_with(&root))
+                    .collect::<Vec<_>>();
+                if let Some(reason) = foreign
+                    .cache_removal_conflict(self.host(), &root, request.purge, &files)
+                    .await?
+                {
+                    steps.push(
+                        PlanStepV1::new(target, Some("preset-cache"), PlanActionV1::Blocked)
+                            .with_diagnostic_code(reason),
+                    );
+                    continue;
+                }
                 let exists = path_exists(self.host(), &root).await?;
                 capture_tree_state(self.host(), state, format!("cache:{target}"), &root).await?;
                 if exists {

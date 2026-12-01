@@ -111,7 +111,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/sys_bootstrap/{detection,execution}.rs` | Captured-context presence probes and bounded installer execution/result classification respectively |
 | `core/src/runtime/sys_dpkg.rs` | Shared observation-only dpkg status interpretation for bootstrap planning and detection |
 | `core/src/runtime/sys_profile/` | Sys profile facade, composition and phase-sentinel/BOM handling in `compose.rs` and `blocks.rs` |
-| `core/src/runtime/sys_profile/{files,reconcile,merge,three_way}.rs` | Profile observations and EOL normalization, ordered writes, bounded Git adapter and pure fallback merge respectively |
+| `core/src/runtime/sys_profile/{files,reconcile,three_way,owner}.rs` | Profile observations and EOL normalization, ordered writes, in-memory three-way merge and account-wide profile ownership respectively |
 | `core/src/runtime/validation.rs` | Stable V1 diagnostics/report facade and ordered all-platform validation orchestration |
 | `core/src/runtime/validation/{source,permissions,destinations,sys}.rs` | Observation-only scope capture; target-local permission diagnostics; portable destination paths; snapshot-only Sys references and metadata |
 | `core/src/runtime/metadata_diagnostic.rs` | Typed metadata error origins mapped to stable validation codes; message prose is not a classifier |

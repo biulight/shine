@@ -3293,3 +3293,241 @@ async fn switching_shells_keeps_empty_and_whitespace_only_startup_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn disabling_with_a_missing_base_preserves_unresolved_sections_on_retry() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    let apply = async |request: SysProfilePlanRequest| {
+        let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        runtime
+            .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap()
+            .outcome
+            .unwrap()
+    };
+    apply(request.clone()).await;
+    let dir = runtime.context().home_dir.join(".shine/profile");
+    let active = dir.join("ubuntu-sys.post.sh");
+    let base = dir.join("ubuntu-sys.post.base.sh");
+    let original = runtime.host().read(&active).await.unwrap();
+    runtime.host().remove_file(&base).await.unwrap();
+    request.enabled = false;
+    for _ in 0..2 {
+        let preview = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        assert!(preview.is_ready());
+        assert_plan_diagnostic(&preview, "sys_profile_merge_needs_action");
+        assert_eq!(
+            apply(request.clone()).await.status,
+            crate::runtime::SysItemStatus::NeedsAction
+        );
+        assert_eq!(runtime.host().read(&active).await.unwrap(), original);
+        assert!(runtime.host().metadata(&base).await.is_err());
+        assert!(
+            runtime
+                .host()
+                .read(&dir.join("ubuntu-sys.post.new.sh"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn configs_sharing_home_cannot_refresh_or_take_over_each_others_sys_profile() {
+    let (first, request) = profile_toggle_fixture();
+    let mut context = first.context().clone();
+    context.shine_dir = context.home_dir.join("another-config");
+    let other = CoreRuntime::new(first.host().clone(), context, first.presets().clone());
+    let init = SysInitPlanRequest {
+        os_id: "ubuntu".into(),
+        force_profile: true,
+    };
+    let old = first.plan_sys_init(init.clone()).await.unwrap();
+    let plan = other.plan_sys_profile(request.clone()).await.unwrap();
+    other
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    let profile = first
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.post.sh");
+    let before = first.host().read(&profile).await.unwrap();
+    let receipt = other.inspect_sys_run_manifest().await.unwrap();
+    assert!(other.owns_account_sys_loaders("ubuntu").await.unwrap());
+    assert!(!first.owns_account_sys_loaders("ubuntu").await.unwrap());
+    assert!(
+        first
+            .host()
+            .operations()
+            .contains(&HostOperation::AcquireOperationLock(
+                first.context().home_dir.join(".shine/sys-profile.lock")
+            ))
+    );
+    assert!(
+        first
+            .init_sys_profile_approved(
+                init.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&old).unwrap()
+            )
+            .await
+            .is_err()
+    );
+    assert_plan_diagnostic(
+        &first.plan_sys_init(init).await.unwrap(),
+        "sys_profile_configuration_conflict",
+    );
+    assert_plan_diagnostic(
+        &first.plan_sys_profile(request).await.unwrap(),
+        "sys_profile_configuration_conflict",
+    );
+    // A second config can also have a bootstrap receipt from a previous run.
+    receipt
+        .save(first.host(), &first.context().shine_dir)
+        .await
+        .unwrap();
+    let disable = SysProfilePlanRequest {
+        os_id: "ubuntu".into(),
+        item_id: "tool".into(),
+        enabled: false,
+    };
+    let blocked = first.plan_sys_profile(disable).await.unwrap();
+    assert!(!blocked.is_ready());
+    assert_plan_diagnostic(&blocked, "sys_profile_configuration_conflict");
+    assert_eq!(first.host().read(&profile).await.unwrap(), before);
+    assert_eq!(
+        other.inspect_sys_run_manifest().await.unwrap().entries,
+        receipt.entries
+    );
+}
+
+#[tokio::test]
+async fn app_cache_purge_preflights_nested_sys_files_before_removal() {
+    let (runtime, _) = profile_toggle_fixture();
+    let mut request = app_request(LifecycleOperation::Uninstall, None);
+    request.purge = true;
+    let file = runtime.context().presets_dir.join("app/demo/extra/config");
+    runtime.host().put_file(&file, b"sys owned".to_vec());
+    let previous = runtime.plan_apps(request.clone()).await.unwrap();
+    assert!(previous.is_ready());
+    record_sys_file_owner(&runtime, &file).await;
+    let blocked = runtime.plan_apps(request.clone()).await.unwrap();
+    assert_plan_diagnostic(&blocked, "app_sys_file_ownership_conflict");
+    assert!(!blocked.is_ready());
+    assert!(
+        runtime
+            .uninstall_apps_approved(
+                request,
+                &PlanApprovalV1::for_reviewed_plan(&previous).unwrap(),
+                &mut crate::runtime::NullObserver,
+                &mut Interaction
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"sys owned");
+}
+
+#[tokio::test]
+async fn removed_bootstrap_item_can_still_be_disabled_by_receipt() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    runtime
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "sys/ubuntu/shine.toml",
+            b"version = 2\nitems = []\n".to_vec(),
+        )
+        .build();
+    for snapshot in [
+        snapshot,
+        PresetSnapshot::builder(PresetSourceKind::Embedded).build(),
+    ] {
+        request.enabled = true;
+        let retired = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+        assert!(retired.plan_sys_profile(request.clone()).await.is_err());
+        request.enabled = false;
+        let plan = retired.plan_sys_profile(request.clone()).await.unwrap();
+        assert!(plan.is_ready() && plan.code_boundaries.iter().all(|b| b.target != "sys/tool"));
+        retired
+            .set_sys_profile_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!retired.inspect_sys_run_manifest().await.unwrap().entries[0].profile_enabled);
+        let active = retired
+            .context()
+            .home_dir
+            .join(".shine/profile/ubuntu-sys.post.sh");
+        assert!(retired.host().read(&active).await.unwrap().is_empty());
+        request.enabled = true;
+        let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        runtime
+            .set_sys_profile_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn composed_profile_plans_do_not_require_git() {
+    let (runtime, _) = profile_toggle_fixture();
+    let init = runtime
+        .plan_sys_init(SysInitPlanRequest {
+            os_id: "ubuntu".into(),
+            force_profile: false,
+        })
+        .await
+        .unwrap();
+    let bootstrap = runtime
+        .plan_sys_bootstrap(SysBootstrapPlanRequest {
+            os_id: "ubuntu".into(),
+            item_ids: vec!["tool".into()],
+            sys_shell: "bash".into(),
+            force_profile: false,
+            input_versions: Default::default(),
+        })
+        .await
+        .unwrap();
+    for plan in [init, bootstrap] {
+        assert!(plan.is_ready());
+        assert!(!plan.permissions.required.contains(&PermissionV1::Command {
+            program: "git".into()
+        }));
+    }
+}
+
+#[tokio::test]
+async fn legacy_profile_with_an_unrecognized_section_requires_ownership_review() {
+    let (runtime, request) = profile_toggle_fixture();
+    let active = runtime
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.post.sh");
+    runtime
+        .host()
+        .put_file(&active, b"# shine sys/old\n# generated\n".to_vec());
+    assert!(!runtime.owns_account_sys_loaders("ubuntu").await.unwrap());
+    let plan = runtime.plan_sys_profile(request).await.unwrap();
+    assert_plan_diagnostic(&plan, "sys_profile_configuration_conflict");
+    assert_eq!(
+        runtime.host().read(&active).await.unwrap(),
+        b"# shine sys/old\n# generated\n"
+    );
+}

@@ -606,6 +606,7 @@ where
     ) -> Result<SysProfileStateReport> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
+        let _account_guard = self.lock_account_sys_profile().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;
         self.set_sys_profile_state_with_approval(request, &plan, approval)
@@ -692,6 +693,7 @@ where
     ) -> Result<SysBootstrapBatchReport> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
+        let _account_guard = self.lock_account_sys_profile().await?;
         approval.validate(&self.plan_sys_bootstrap(request.clone()).await?)?;
         // Empty exact IDs mean no work. The batch selector interprets an empty
         // request as implicit profile selection, which must never happen after review.

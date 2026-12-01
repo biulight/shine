@@ -259,7 +259,13 @@ where
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
         let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
         let receipt_conflict = !receipt_state.allows_recovery(journal.state);
-        let blocked = receipt_conflict || !assessment.allows_recovery(committed);
+        let foreign_profile =
+            if let ActionKindV1::ReconcileSysProfileBlocks { os_id, .. } = &action.kind {
+                self.recorded_profile_owner_matches(os_id).await? == Some(false)
+            } else {
+                false
+            };
+        let blocked = foreign_profile || receipt_conflict || !assessment.allows_recovery(committed);
 
         let manifest_bytes = read_missing_marker(
             self.host(),
@@ -326,7 +332,9 @@ where
                     PlanActionV1::Update
                 },
             )
-            .with_diagnostic_code(if receipt_conflict {
+            .with_diagnostic_code(if foreign_profile {
+                "sys_profile_configuration_conflict"
+            } else if receipt_conflict {
                 "sys_recovery_receipt_conflict"
             } else if blocked {
                 "sys_recovery_resource_changed"
@@ -531,7 +539,21 @@ where
     ) -> Result<SysRecoveryReportV1> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
-        let plan = self.plan_sys_operation_recovery().await?;
+        let (journal, journal_bytes) =
+            load_sys_operation_journal(self.host(), &self.context().shine_dir)
+                .await?
+                .context("no interrupted Sys operation is available for recovery")?;
+        let _account_guard = if matches!(
+            journal.action_ir.actions[0].kind,
+            ActionKindV1::ReconcileSysProfileBlocks { .. }
+        ) {
+            Some(self.lock_account_sys_profile().await?)
+        } else {
+            None
+        };
+        let plan = self
+            .plan_sys_operation_recovery_from_journal(journal, journal_bytes)
+            .await?;
         approval.validate(&plan)?;
         if !plan.is_ready() {
             bail!("Sys recovery Plan is blocked");

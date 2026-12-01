@@ -85,6 +85,33 @@ pub(super) fn managed_profile_snippet(
     format!("{body}\n")
 }
 
+pub(super) fn is_legacy_inline_loader(
+    block: &str,
+    shell: ShellType,
+    bin_dir: &Path,
+    home: &Path,
+    commands: &[String],
+) -> bool {
+    let normalized = block.replace("\r\n", "\n");
+    let Some(body) = normalized
+        .strip_prefix(&format!("{SHELL_SENTINEL_START}\n"))
+        .and_then(|s| s.strip_suffix(&format!("\n{SHELL_SENTINEL_END}")))
+    else {
+        return false;
+    };
+    let default_bin = home.join(".shine/bin");
+    [bin_dir, &default_bin].into_iter().any(|bin| {
+        [commands, &[]].into_iter().any(|commands| {
+            let generated = managed_profile_snippet(shell, bin, home, commands);
+            let generated = generated.trim_end_matches('\n');
+            body == generated
+                || completion_registration_snippet(shell)
+                    .and_then(|suffix| generated.strip_suffix(suffix))
+                    == Some(body)
+        })
+    })
+}
+
 fn completion_registration_snippet(shell: ShellType) -> Option<&'static str> {
     match shell {
         ShellType::Bash => {
@@ -675,5 +702,36 @@ mod tests {
             assert_eq!(output.stdout, b"profile-ok");
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_inline_tests {
+    use super::*;
+    #[test]
+    fn only_complete_generated_legacy_bodies_are_replaceable() {
+        let home = Path::new("/home/person");
+        let bin = home.join(".shine/bin");
+        let test = |body: &str| {
+            let block = format!("{SHELL_SENTINEL_START}\n{body}\n{SHELL_SENTINEL_END}");
+            is_legacy_inline_loader(
+                &block.replace('\n', "\r\n"),
+                ShellType::Bash,
+                &bin,
+                home,
+                &[],
+            )
+        };
+        let generated = managed_profile_snippet(ShellType::Bash, &bin, home, &[]);
+        assert!(test(generated.trim_end()));
+        for body in [
+            "\nsource other",
+            "# personal\nsource other",
+            "  . other",
+            "export PERSONAL=1",
+        ] {
+            assert!(!test(body));
+        }
+        assert!(!test(&format!("{generated}source other")));
     }
 }

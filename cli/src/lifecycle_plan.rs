@@ -768,6 +768,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App paths alias the same file or transaction path. Review the preset destinations and installation records."
     } else if diagnostics.contains("shell_profile_rollback_occupied") {
         "A Shell profile needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
+    } else if diagnostics.contains("sys_profile_configuration_conflict") {
+        "Another configuration owns this account's Sys profile. Use the recorded configuration. For a legacy profile without an owner record, review the existing profile and startup loaders before changing configurations."
     } else if diagnostics.contains("sys_profile_rollback_occupied") {
         "A Sys startup file needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
     } else if diagnostics.contains("sys_shell_profile_ownership_conflict") {
@@ -1502,8 +1504,8 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
 
   Profile configuration
     ~  bash
-      command: git
       filesystem write: ~/.bashrc, ~/.zshrc
+      Installation state and recovery files · write (1 path)
       Shell integration · remove/write (8 paths)
 
   Shared changes

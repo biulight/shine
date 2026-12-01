@@ -266,7 +266,26 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     os_id: &str,
     sys_shell: &str,
     state: &mut StateCapture,
-) -> Result<()> {
+    permissions: &mut PermissionAccumulator,
+) -> Result<bool> {
+    let owner_path = runtime.sys_profile_owner_path(os_id);
+    let claim_owner =
+        capture_path_state(runtime.host(), state, "profile-owner".into(), &owner_path)
+            .await?
+            .is_none();
+    if claim_owner {
+        state.public(
+            "profile-owner-configuration",
+            serde_json::to_vec(&runtime.account_config_identity().await?)?,
+        )?;
+        add_shine_write_permission(
+            runtime.context(),
+            permissions,
+            &owner_path,
+            FilesystemPurposeV1::Maintenance,
+            "sys/profile",
+        );
+    }
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     for phase in ["pre", "post"] {
         let paths = crate::runtime::sys_profile::profile_phase_paths(
@@ -314,7 +333,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
         )
         .await?;
     }
-    Ok(())
+    Ok(claim_owner)
 }
 
 pub(super) fn add_sys_profile_refresh_permissions(
@@ -360,9 +379,6 @@ pub(super) fn add_sys_profile_refresh_permissions(
             &review_path(context, path),
         );
     }
-    permissions.implicit(PermissionV1::Command {
-        program: "git".to_string(),
-    });
     if force_profile {
         // Unique backup names must not enter the review fingerprint.
         add_shine_write_permission(

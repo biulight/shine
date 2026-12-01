@@ -1015,7 +1015,10 @@ rewrite the receipt merely to refresh metadata. Bootstrap execution, profile ena
 composed-profile sync remain outside the structured managed-resource result. Explicit profile
 mutation has its own `sys-profile-enable` or `sys-profile-disable` security Plan: it binds live
 detection for enable, the run manifest, desired enabled set, generated profile files, and shell
-configuration state before writing either the profile or receipt.
+configuration state before writing either the profile or receipt. A recorded bootstrap item can be
+disabled after its integration is removed from the preset. Profile writers revalidate the approved
+plan under the account's Sys profile lock. Each OS records its owning configuration alongside the
+phase files. Self-uninstall detaches loaders only for that owner and retains the profile files.
 
 Managed Sys presentation also flows through the CLI reporter. Item ownership is rendered before
 the interaction adapter requests administrator authorization, preserving prompt context without
@@ -1381,10 +1384,9 @@ integrations in stable manifest order. Core reconciles the two generated files b
 block module updates the existing pre/post sentinels. Composition
 happens once after item execution, and render failure leaves the last installed profile intact.
 `sys_profile/files.rs` reads phase inputs and normalizes comparisons; `reconcile.rs` retains the
-ordered active/base writes and pending-artifact cleanup. `merge.rs` owns bounded Git invocation;
-`three_way.rs` owns the pure fallback algorithm. Non-LF inputs and composed templates bypass Git.
-Git exit 0 commits its clean output, exit 1 retains its conflict output for review, and other exits
-or a missing Git executable use the fallback. Other spawn errors stop before profile writes.
+ordered active/base writes and pending-artifact cleanup. The planner and executor both use
+the in-memory three-way merge on the composed snapshot. Without a base, an extra generated
+section in the active file requires manual reconciliation. The preview reports the same outcome.
 Conflicts write only `.new` and `.merge`, preserving active/base bytes. A later write failure can
 leave an earlier phase/file write applied; this remains ordered reconciliation, not a transaction
 (ADR 0124).

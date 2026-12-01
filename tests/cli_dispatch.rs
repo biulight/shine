@@ -8099,6 +8099,16 @@ fn sys_profile_reports_attention_and_noop_without_changing_exit_policy() {
     assert!(original.contains(".tool/bin"), "{original}");
     fs::write(&active, original.replace(".tool/bin", ".custom/bin")).unwrap();
     let user_edit = fs::read(&active).unwrap();
+    let preview = run(&["sys", "profile", "disable", "tool", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        text.lines().last().unwrap().contains("needs action"),
+        "{text}"
+    );
+    assert!(!text.contains("would disable"), "{text}");
+    assert_eq!(fs::read(&active).unwrap(), user_edit);
+    assert!(!profile.join("macos-sys.post.new.sh").exists());
     let conflict = run(&["sys", "profile", "disable", "tool", "--yes"]);
     assert!(conflict.status.success(), "{conflict:?}");
     let text = String::from_utf8_lossy(&conflict.stdout);

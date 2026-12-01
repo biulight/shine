@@ -6,30 +6,6 @@ use crate::runtime::sys_profile::ProfileWriteReview;
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn plan_sys_profile(&self, request: SysProfilePlanRequest) -> Result<PlanV1> {
         validate_sys_profile_request(&request)?;
-        let loaded = self.load_sys_preset(&request.os_id).await?;
-        let item = loaded
-            .manifest
-            .items
-            .iter()
-            .find(|item| item.id == request.item_id)
-            .with_context(|| {
-                format!(
-                    "unknown sys item `{}` for {}",
-                    request.item_id, request.os_id
-                )
-            })?;
-        if item.mode != SysItemMode::Init {
-            bail!(
-                "managed sys item `{}` has no bootstrap shell integration",
-                request.item_id
-            );
-        }
-        if item.shell.is_empty() {
-            bail!(
-                "sys item `{}` declares no shell integration",
-                request.item_id
-            );
-        }
         let operation = if request.enabled {
             PlanOperationV1::SysProfileEnable
         } else {
@@ -63,6 +39,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let existing = manifest.entries.iter().find(|entry| {
             entry.os_id == request.os_id && entry.item_id == request.item_id && !entry.managed
         });
+        let loaded = self
+            .load_toggle_preset(&request, existing.is_some())
+            .await?;
+        let item = crate::runtime::sys_profile::toggle_item(&loaded, &request, existing.is_some())?;
         capture_manifest_selection(
             &mut state,
             "manifest:sys-profile",
@@ -86,6 +66,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             );
         }
         let detected = if request.enabled {
+            let item = item.context("missing profile item to enable")?;
             let detection = item
                 .detect
                 .as_ref()
@@ -130,7 +111,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
         }
         let sys_shell: &'static str = self.context().shell.into();
-        capture_sys_profile_state(self, &request.os_id, sys_shell, &mut state).await?;
+        let claim_owner = capture_sys_profile_state(
+            self,
+            &request.os_id,
+            sys_shell,
+            &mut state,
+            &mut permissions,
+        )
+        .await?;
         // With no retained item, the base is the only code delivered by the toggle.
         let base_requirements = if enabled.is_empty() {
             self.sys_base_profile_requirements(&request.os_id)?
@@ -149,7 +137,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             self.review_profile_toggle(&request.os_id, &loaded, &enabled, sys_shell, &manifest)
                 .await?
         };
-        let files_change = !writes.startup_changes.is_empty() || !writes.phase_effects.is_empty();
+
+        let files_change =
+            claim_owner || !writes.startup_changes.is_empty() || !writes.phase_effects.is_empty();
         if state_changes || files_change {
             add_shine_write_permission(
                 self.context(),
@@ -243,6 +233,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         );
         if external_code_blocked {
             profile_step = profile_step.with_diagnostic_code("sys_external_code_not_allowed");
+        }
+        if writes.needs_action {
+            profile_step = profile_step.with_diagnostic_code("sys_profile_merge_needs_action");
         }
         if let Some(reason) = writes.conflict {
             profile_step = profile_step.with_diagnostic_code(reason);
@@ -456,7 +449,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 FilesystemPurposeV1::Maintenance,
                 "installation state",
             );
-            capture_sys_profile_state(self, &request.os_id, &request.sys_shell, &mut state).await?;
+            capture_sys_profile_state(
+                self,
+                &request.os_id,
+                &request.sys_shell,
+                &mut state,
+                &mut profile_permissions,
+            )
+            .await?;
+
             add_sys_profile_refresh_permissions(
                 self.context(),
                 &request.os_id,
@@ -600,7 +601,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 "sys_profile_permission_declaration_missing",
             );
         }
-        capture_sys_profile_state(self, &request.os_id, shell, &mut state).await?;
+        capture_sys_profile_state(self, &request.os_id, shell, &mut state, &mut permissions)
+            .await?;
+
         add_sys_profile_refresh_permissions(
             self.context(),
             &request.os_id,

@@ -41,17 +41,8 @@ async fn handle_profile_state(
     if dry_run {
         let runtime = crate::core_runtime::from_config(config).await?;
         let plan = runtime.plan_sys_profile(plan_request).await?;
-        let changes = plan
-            .steps
-            .iter()
-            .any(|step| step.action == shine_core::plan::PlanActionV1::Update);
         crate::lifecycle_plan::print_sys_profile_preview(&plan)?;
-        let action = match (enabled, changes) {
-            (true, true) => "would enable",
-            (true, false) => "already enabled",
-            (false, true) => "would disable",
-            (false, false) => "already disabled",
-        };
+        let action = profile_preview_action(&plan, enabled);
         println!(
             "{} sys/{item_id}: {action} shell integration for {sys_shell}",
             colors::dim("[dry-run]")
@@ -82,6 +73,26 @@ async fn handle_profile_state(
         .expect("Core profile mutation returns an outcome");
     println!("{}", profile_outcome_text(item_id, enabled, &outcome));
     Ok(())
+}
+
+fn profile_preview_action(plan: &shine_core::plan::PlanV1, enabled: bool) -> &'static str {
+    if plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
+            .any(|code| code == "sys_profile_merge_needs_action")
+    }) {
+        return "needs action to reconcile";
+    }
+    let changes = plan
+        .steps
+        .iter()
+        .any(|step| step.action == shine_core::plan::PlanActionV1::Update);
+    match (enabled, changes) {
+        (true, true) => "would enable",
+        (true, false) => "already enabled",
+        (false, true) => "would disable",
+        (false, false) => "already disabled",
+    }
 }
 
 fn profile_outcome_text(item_id: &str, enabled: bool, outcome: &super::SysItemOutcome) -> String {

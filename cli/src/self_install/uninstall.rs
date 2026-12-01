@@ -235,10 +235,10 @@ impl Cleanup {
         {
             env::broker::load_store(config).await?;
         }
-        // Sys startup loaders always address the default account directory.
+        let owns_sys_profile = runtime.owns_account_sys_loaders(os).await?;
         for path in shine_core::runtime::sys_profile_block_paths(runtime.context(), os)
             .into_iter()
-            .filter(|_| config.shine_dir() == config.home_dir.join(".shine"))
+            .filter(|_| owns_sys_profile)
         {
             if std::fs::symlink_metadata(&path)
                 .is_ok_and(|meta| crate::env::workspace::file_groups::platform::is_link(&meta))
@@ -485,6 +485,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
                     .await?,
             );
         }
+        let _account_guard = runtime.lock_account_sys_profile().await?;
         let mut config_guards = Vec::new();
         for (path, _, _) in &cleanup.config_edits {
             config_guards.push(crate::config::env_write::lock_target(path).await?);

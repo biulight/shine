@@ -17,7 +17,7 @@ use crate::trust::TrustCapabilityV1;
 mod blocks;
 mod compose;
 mod files;
-mod merge;
+mod owner;
 mod reconcile;
 mod three_way;
 use files::{
@@ -25,7 +25,6 @@ use files::{
 };
 #[cfg(test)]
 use files::{ProfilePhaseInstall, install_sys_profile_phase_with_template};
-pub(super) use three_way::fallback_three_way_merge;
 
 pub(crate) use blocks::{
     positioned_sys_blocks_hash, restore_sys_owned_blocks, sys_owned_blocks_hash,
@@ -82,7 +81,57 @@ pub struct SysProfileStateReport {
     pub outcome: Option<SysItemOutcome>,
 }
 
+pub(in crate::runtime) fn toggle_item<'a>(
+    loaded: &'a LoadedSysPreset,
+    request: &crate::runtime::SysProfilePlanRequest,
+    recorded: bool,
+) -> Result<Option<&'a crate::runtime::SysItem>> {
+    if !request.enabled && recorded {
+        return Ok(None);
+    }
+    let item = loaded
+        .manifest
+        .items
+        .iter()
+        .find(|item| item.id == request.item_id)
+        .with_context(|| {
+            format!(
+                "unknown sys item `{}` for {}",
+                request.item_id, request.os_id
+            )
+        })?;
+    if item.mode != SysItemMode::Init {
+        bail!(
+            "managed sys item `{}` has no bootstrap shell integration",
+            request.item_id
+        );
+    }
+    if item.shell.is_empty() {
+        bail!(
+            "sys item `{}` declares no shell integration",
+            request.item_id
+        );
+    }
+    Ok(Some(item))
+}
+
 impl<H> CoreRuntime<H> {
+    pub(in crate::runtime) async fn load_toggle_preset(
+        &self,
+        request: &crate::runtime::SysProfilePlanRequest,
+        recorded: bool,
+    ) -> Result<LoadedSysPreset> {
+        if !request.enabled && recorded {
+            return Ok(self
+                .load_optional_sys_preset(&request.os_id)?
+                .unwrap_or_else(|| LoadedSysPreset {
+                    manifest: Default::default(),
+                    root: self.context().presets_dir.join("sys").join(&request.os_id),
+                }));
+        }
+        self.load_sys_preset(&request.os_id).await
+    }
+
     pub(in crate::runtime) fn enabled_sys_profile_items(
         &self,
         manifest: &crate::runtime::SysManifest,
@@ -98,6 +147,7 @@ pub(in crate::runtime) struct ProfileWriteReview {
     pub phase_effects: Vec<(PathBuf, crate::plan::FilesystemAccessV1)>,
     pub startup_changes: Vec<PathBuf>,
     pub conflict: Option<&'static str>,
+    pub needs_action: bool,
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
@@ -139,22 +189,12 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         enabled: &std::collections::BTreeSet<String>,
         shell: &str,
         force: bool,
-        merge_file: impl AsyncFn(&Path, &Path, &Path) -> Result<Option<merge::ProfileMerge>>,
     ) -> Result<(SysProfileRuntimeConfig, Vec<PreparedPhase>)> {
         let config =
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled)?);
         let templates =
             compose::compose_sys_profiles(&config, os_id, loaded, enabled, shell).await?;
-        let phases = prepare_composed_files(
-            self.host(),
-            &config,
-            os_id,
-            force,
-            &templates,
-            &loaded.root,
-            merge_file,
-        )
-        .await?;
+        let phases = prepare_composed_files(self.host(), &config, os_id, force, &templates).await?;
         Ok((config, phases))
     }
 
@@ -180,14 +220,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 .collect();
             if owners.conflict(self.host(), &candidates).await?.is_some() {
                 let (_, prepared) = self
-                    .prepare_profile_phases(
-                        os_id,
-                        loaded,
-                        enabled,
-                        shell,
-                        force,
-                        async |_, _, _| Ok(None),
-                    )
+                    .prepare_profile_phases(os_id, loaded, enabled, shell, force)
                     .await?;
                 phases = prepared;
             }
@@ -199,7 +232,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             os_id,
         )
         .await?;
-        self.profile_file_conflict(&owners, &phases, &changes, false)
+        self.profile_file_conflict(os_id, &owners, &phases, &changes, false)
             .await
     }
 
@@ -211,10 +244,9 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         shell: &str,
         manifest: &crate::runtime::SysRunManifest,
     ) -> Result<ProfileWriteReview> {
+        let owners = ProfileClaims::recorded(self, manifest).await?;
         let (_, phases) = self
-            .prepare_profile_phases(os_id, loaded, enabled, shell, false, async |_, _, _| {
-                Ok(None)
-            })
+            .prepare_profile_phases(os_id, loaded, enabled, shell, false)
             .await?;
         let changes = planned_sys_profile_block_changes(
             self.host(),
@@ -223,11 +255,11 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             os_id,
         )
         .await?;
-        let owners = ProfileClaims::recorded(self, manifest).await?;
         let conflict = self
-            .profile_file_conflict(&owners, &phases, &changes, true)
+            .profile_file_conflict(os_id, &owners, &phases, &changes, true)
             .await?;
         Ok(ProfileWriteReview {
+            needs_action: phases.iter().any(|p| p.needs_action),
             phase_effects: phases
                 .iter()
                 .flat_map(PreparedPhase::effects)
@@ -252,14 +284,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         force_profile: bool,
     ) -> Result<SysItemOutcome> {
         let (config, phases) = self
-            .prepare_profile_phases(
-                os_id,
-                loaded,
-                enabled_items,
-                sys_shell,
-                force_profile,
-                async |a, b, t| merge::try_git_merge_file(self.host(), a, b, t).await,
-            )
+            .prepare_profile_phases(os_id, loaded, enabled_items, sys_shell, force_profile)
             .await?;
         let changes = planned_sys_profile_block_changes(
             self.host(),
@@ -270,6 +295,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         .await?;
         if let Some(reason) = self
             .profile_file_conflict(
+                os_id,
                 &ProfileClaims::recorded(self, &self.inspect_sys_run_manifest().await?).await?,
                 &phases,
                 &changes,
@@ -279,7 +305,8 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         {
             bail!("Sys profile blocked: {reason}");
         }
-        publish_profile_with_loaders(
+        let claimed = self.claim_sys_profile(os_id).await?;
+        let mut outcome = publish_profile_with_loaders(
             self.host(),
             &config,
             os_id,
@@ -287,7 +314,12 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             phases,
             force_profile,
         )
-        .await
+        .await?;
+        if claimed && outcome.status == SysItemStatus::Skipped {
+            outcome.status = SysItemStatus::Updated;
+            outcome.detail = "recorded Sys profile ownership".into();
+        }
+        Ok(outcome)
     }
 
     pub async fn init_sys_profile_approved(
@@ -297,6 +329,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     ) -> Result<SysItemOutcome> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _guard = self.acquire_sys_lifecycle_operation().await?;
+        let _account_guard = self.lock_account_sys_profile().await?;
         approval.validate(&self.plan_sys_init(request.clone()).await?)?;
         for requirement in self.sys_base_profile_requirements(&request.os_id)? {
             if !self.trust_decision(&requirement).is_trusted() {
@@ -354,39 +387,17 @@ where
         plan: &crate::plan::PlanV1,
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysProfileStateReport> {
-        let loaded = self.load_sys_preset(&request.os_id).await?;
-        let item = loaded
-            .manifest
-            .items
-            .iter()
-            .find(|item| item.id == request.item_id)
-            .with_context(|| {
-                format!(
-                    "unknown sys item `{}` for {}",
-                    request.item_id, request.os_id
-                )
-            })?;
-        if item.mode != SysItemMode::Init {
-            bail!(
-                "managed sys item `{}` has no bootstrap shell integration",
-                request.item_id
-            );
-        }
-        if item.shell.is_empty() {
-            bail!(
-                "sys item `{}` declares no shell integration",
-                request.item_id
-            );
-        }
         let mut manifest =
             super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
-        if !request.enabled
-            && !manifest
-                .entries
-                .iter()
-                .any(|e| e.os_id == request.os_id && e.item_id == request.item_id)
-        {
+        let recorded = manifest
+            .entries
+            .iter()
+            .any(|e| e.os_id == request.os_id && e.item_id == request.item_id);
+        let loaded = self.load_toggle_preset(&request, recorded).await?;
+        let item = toggle_item(&loaded, &request, recorded)?;
+        if !request.enabled && !recorded {
+            let item = item.context("missing unrecorded profile item")?;
             return Ok(SysProfileStateReport {
                 outcome: Some(SysItemOutcome {
                     item_id: item.id.clone(),
@@ -397,7 +408,10 @@ where
                 }),
             });
         }
-        if request.enabled && !self.sys_item_is_present(item).await? {
+        if let Some(item) = item
+            && request.enabled
+            && !self.sys_item_is_present(item).await?
+        {
             bail!(
                 "sys item `{}` is not currently detected; run `shine sys bootstrap {}` first",
                 request.item_id,
@@ -408,9 +422,10 @@ where
         let existing = manifest.entries.iter_mut().find(|entry| {
             entry.os_id == request.os_id && entry.item_id == request.item_id && !entry.managed
         });
-        match existing {
-            Some(entry) => entry.profile_enabled = request.enabled,
-            None if request.enabled => manifest.upsert(SysRunEntry {
+        if let Some(entry) = existing {
+            entry.profile_enabled = request.enabled;
+        } else if let Some(item) = item {
+            manifest.upsert(SysRunEntry {
                 os_id: request.os_id.clone(),
                 item_id: item.id.clone(),
                 label: item.label.clone(),
@@ -420,8 +435,7 @@ where
                 managed: false,
                 profile_enabled: true,
                 receipt: None,
-            }),
-            None => {}
+            });
         }
         let enabled =
             compose::enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
@@ -467,9 +481,7 @@ where
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysItemOutcome> {
         let (config, phases) = self
-            .prepare_profile_phases(os_id, loaded, enabled, sys_shell, false, async |a, b, t| {
-                merge::try_git_merge_file(self.host(), a, b, t).await
-            })
+            .prepare_profile_phases(os_id, loaded, enabled, sys_shell, false)
             .await?;
         let changes = planned_sys_profile_block_changes(
             self.host(),
@@ -480,6 +492,7 @@ where
         .await?;
         if let Some(reason) = self
             .profile_file_conflict(
+                os_id,
                 &ProfileClaims::recorded(self, previous_manifest).await?,
                 &phases,
                 &changes,
@@ -489,6 +502,7 @@ where
         {
             bail!("Sys profile blocked: {reason}");
         }
+        let claimed = self.claim_sys_profile(os_id).await?;
         let file_update = publish_profile_files(self.host(), phases).await?;
         let previous_entry = previous_manifest
             .entries
@@ -500,7 +514,7 @@ where
             .iter_mut()
             .find(|entry| entry.os_id == os_id && entry.item_id == item_id && !entry.managed);
         let receipt_changed = entry.as_deref() != previous_entry.as_ref();
-        let updated = receipt_changed || file_update.updated || !changes.is_empty();
+        let updated = claimed || receipt_changed || file_update.updated || !changes.is_empty();
         let desired_entry = entry.map(|entry| {
             if updated {
                 entry.updated_at = self.context().captured_unix_time.to_string();
@@ -703,6 +717,7 @@ async fn sys_profile_block_change(
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     async fn profile_file_conflict(
         &self,
+        os_id: &str,
         owners: &ProfileClaims,
         phases: &[PreparedPhase],
         changes: &[PlannedSysProfileBlockChange],
@@ -720,6 +735,9 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             }
         }
         if let Some(reason) = owners.conflict(self.host(), &paths).await? {
+            return Ok(Some(reason));
+        }
+        if let Some(reason) = self.profile_owner_conflict(os_id, owners).await? {
             return Ok(Some(reason));
         }
         if transactional {
@@ -898,11 +916,10 @@ mod tests {
             ProfilePhaseInstall {
                 profile_dir,
                 os_id: "ubuntu",
-                script_dir,
                 phase: SysProfilePhase::Pre,
                 ext: "sh",
                 force_profile: false,
-                template_override: None,
+                template: &fs::read(script_dir.join("profile.pre.sh")).await.unwrap(),
             },
         )
         .await

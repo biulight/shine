@@ -105,7 +105,10 @@ pub(super) fn is_initial_user_profile_edit(template: &[u8], active: &[u8]) -> bo
 
 fn is_initial_user_profile_change(template_lines: &[String], change: &ProfileChange) -> bool {
     if change.old_start == change.old_end {
-        return true;
+        return !change
+            .new_lines
+            .iter()
+            .any(|line| line.starts_with("# shine sys/"));
     }
 
     let old_lines = &template_lines[change.old_start..change.old_end];

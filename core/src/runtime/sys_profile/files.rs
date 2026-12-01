@@ -1,5 +1,4 @@
 //! Prepare both profile phases before publishing their ordered file changes.
-use super::merge::ProfileMerge;
 use super::reconcile::{
     profile_backup_path, read_optional_profile, remove_if_exists, write_if_changed,
     write_profile_artifact,
@@ -9,7 +8,7 @@ use super::*;
 use crate::runtime::{FileKind, FileSystemObservationHost};
 
 pub(super) async fn publish_profile_with_loaders(
-    host: &(impl FileSystemHost + ProcessHost),
+    host: &impl FileSystemHost,
     config: &SysProfileRuntimeConfig,
     os_id: &str,
     sys_shell: &str,
@@ -53,8 +52,6 @@ pub(super) async fn prepare_composed_files(
     os_id: &str,
     force: bool,
     templates: &ComposedSysProfiles,
-    script_dir: &Path,
-    merge_file: impl AsyncFn(&Path, &Path, &Path) -> Result<Option<ProfileMerge>>,
 ) -> Result<Vec<PreparedPhase>> {
     let dir = config.home_dir.join(".shine/profile");
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
@@ -69,13 +66,11 @@ pub(super) async fn prepare_composed_files(
                 ProfilePhaseInstall {
                     profile_dir: &dir,
                     os_id,
-                    script_dir,
                     phase,
                     ext,
                     force_profile: force,
-                    template_override: Some(template),
+                    template,
                 },
-                &merge_file,
             )
             .await?,
         );
@@ -106,29 +101,25 @@ pub(super) async fn publish_profile_files(
 pub(super) struct ProfilePhaseInstall<'a> {
     pub(super) profile_dir: &'a Path,
     pub(super) os_id: &'a str,
-    pub(super) script_dir: &'a Path,
     pub(super) phase: SysProfilePhase,
     pub(super) ext: &'a str,
     pub(super) force_profile: bool,
-    pub(super) template_override: Option<&'a [u8]>,
+    pub(super) template: &'a [u8],
 }
 
 #[cfg(test)]
 pub(super) async fn install_sys_profile_phase_with_template(
-    host: &(impl FileSystemHost + ProcessHost),
+    host: &impl FileSystemHost,
     request: ProfilePhaseInstall<'_>,
 ) -> Result<SysProfileFileUpdate> {
-    let prepared = prepare_phase(host, request, async |active, base, template| {
-        super::merge::try_git_merge_file(host, active, base, template).await
-    })
-    .await?;
+    let prepared = prepare_phase(host, request).await?;
     prepared.publish(host).await
 }
 
 pub(super) struct PreparedPhase {
     active: PathBuf,
     effects: Vec<ProfileEffect>,
-    needs_action: bool,
+    pub(super) needs_action: bool,
     detail: String,
 }
 
@@ -183,29 +174,15 @@ impl PreparedPhase {
 async fn prepare_phase(
     host: &impl FileSystemObservationHost,
     request: ProfilePhaseInstall<'_>,
-    merge_file: impl AsyncFn(&Path, &Path, &Path) -> Result<Option<ProfileMerge>>,
 ) -> Result<PreparedPhase> {
     let ProfilePhaseInstall {
         profile_dir,
         os_id,
-        script_dir,
         phase,
         ext,
         force_profile,
-        template_override,
+        template: template_raw,
     } = request;
-    let template_path = script_dir.join(format!("profile.{}.{ext}", phase.as_str()));
-    let disk_template;
-    let template_raw = match template_override {
-        Some(template) => template,
-        None => {
-            disk_template = host
-                .read(&template_path)
-                .await
-                .map_err(|e| e.into_anyhow("reading sys profile template"))?;
-            &disk_template
-        }
-    };
     let [active, base, new, merge_path] =
         profile_phase_paths(profile_dir, os_id, phase.as_str(), ext);
     let active_raw = read_optional_profile(host, &active).await?;
@@ -273,26 +250,17 @@ async fn prepare_phase(
                 detail = format!("{path} updated");
             }
             (Some(user), Some(old)) => {
-                let git_result = if template_override.is_none()
-                    && Some(user) == active_raw.as_deref()
-                    && Some(old) == base_raw.as_deref()
-                    && template == template_raw
-                {
-                    merge_file(&active, &base, &template_path).await?
-                } else {
-                    None
-                };
-                match git_result
-                    .unwrap_or_else(|| super::merge::merge_normalized(old, user, &template))
-                {
-                    ProfileMerge::Clean(merged) => {
+                match super::three_way::fallback_three_way_merge(old, user, &template) {
+                    Some(merged) => {
                         desired_active = Some(merged);
                         write_base = true;
                         detail = format!("{path} merged");
                     }
-                    ProfileMerge::Conflict(merged) => {
+                    None => {
                         new_template = true;
-                        conflict = Some(merged);
+                        conflict = Some(super::three_way::conflict_marker_merge(
+                            old, user, &template,
+                        ));
                         detail = format!(
                             "merge conflict for {path}; review {} and {}",
                             new.display(),

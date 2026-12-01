@@ -147,6 +147,10 @@ impl FileClaims {
         Ok(Self(keys))
     }
 
+    fn within(&self, root: &Path) -> bool {
+        self.0.iter().any(|path| path.starts_with(root))
+    }
+
     pub(super) fn contains_key(&self, key: &Path) -> bool {
         self.0.contains(key)
     }
@@ -277,6 +281,24 @@ pub(super) struct ForeignFileClaims {
     shell: FileClaims,
 }
 impl ForeignFileClaims {
+    pub(super) async fn cache_removal_conflict(
+        &self,
+        host: &impl FileSystemObservationHost,
+        root: &Path,
+        purge: bool,
+        files: &[PathBuf],
+    ) -> Result<Option<&'static str>> {
+        if purge && (!self.other.is_empty() || !self.shell.is_empty()) {
+            let root = claim_key(host, root).await?;
+            if self.shell.within(&root) {
+                return Ok(Some("shell_profile_recovery_required"));
+            }
+            if self.other.within(&root) {
+                return Ok(Some("app_sys_file_ownership_conflict"));
+            }
+        }
+        self.conflict(host, files).await
+    }
     pub(super) fn conflict_key(
         &self,
         key: &Path,
