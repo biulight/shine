@@ -17,13 +17,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             secrets: store,
         } = *sources;
         state.bytes("secret-manifest", Some(&serde_json::to_vec(&store)?))?;
-        state.bytes(
-            "secret-journal",
-            self.secret_journal()
-                .await?
-                .as_deref()
-                .map(|v| v.as_slice()),
-        )?;
         let mut active = BTreeSet::new();
         for category in categories {
             for file in &category.secret_files {

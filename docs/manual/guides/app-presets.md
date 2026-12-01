@@ -156,6 +156,12 @@ Shine leaves both locations untouched. For a generated-file move, also check the
 approval: missing or changed backups may need manual repair, and these moves are not covered by
 `shine app recover`.
 
+If a preset switches from merging JSON keys to copying the whole file, Shine stops when the
+destination contains settings outside its managed keys. Keep JSON merge if the application still
+needs those settings. If you choose whole-file replacement, save those settings elsewhere and
+remove them from the destination before retrying. For a switch from copy to JSON merge with an
+existing installation backup, uninstall the category to restore the original file, then reinstall.
+
 ### Recover an interrupted App operation
 
 An interrupted operation may block further changes; read-only commands remain available. Run:

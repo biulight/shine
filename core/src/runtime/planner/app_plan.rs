@@ -3,6 +3,14 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) async fn capture_app_journals(&self, state: &mut StateCapture) -> Result<bool> {
+        let ordinary = self.app_operation_journal_bytes().await?;
+        let private = self.secret_journal().await?;
+        state.bytes("journal:app-operation", ordinary.as_deref())?;
+        state.bytes("secret-journal", private.as_deref().map(Vec::as_slice))?;
+        Ok(ordinary.is_some() || private.is_some())
+    }
+
     pub async fn plan_apps(&self, request: AppPlanRequest) -> Result<PlanV1> {
         let initial = self.plan_apps_prepared(request.clone()).await?;
         if self.prepare_code_analysis(&initial.code_analysis).await? {
@@ -46,13 +54,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             request.prune_stale,
         )?;
         capture_context(&mut state, self.context())?;
-        let interrupted_operation =
-            if let Some(journal_bytes) = self.app_operation_journal_bytes().await? {
-                state.bytes("journal:app-operation", Some(&journal_bytes))?;
-                true
-            } else {
-                false
-            };
+        let interrupted_operation = self.capture_app_journals(&mut state).await?;
         let (manifest, manifest_bytes) =
             load_app_manifest(self.host(), &self.context().shine_dir).await?;
         capture_manifest_selection(
@@ -79,7 +81,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .filter(|entry| entry.in_category(request.target.as_deref()))
         {
-            if let Some(diagnostic) = manifest.receipt_conflict(entry) {
+            let removal_conflict = (request.operation == LifecycleOperation::Uninstall)
+                .then(|| entry.removal_conflict())
+                .flatten();
+            if let Some(diagnostic) = manifest.receipt_conflict(entry).or(removal_conflict) {
                 steps.push(
                     PlanStepV1::new(
                         format!(
@@ -112,7 +117,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .plan_app_secrets(&request, &sources, &mut state, &mut permissions, &mut steps)
             .await?;
 
-        if interrupted_operation || self.secret_journal().await?.is_some() {
+        if interrupted_operation {
             steps.push(
                 PlanStepV1::new(
                     request

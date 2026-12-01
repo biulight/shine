@@ -6,6 +6,32 @@ use crate::lifecycle::LifecycleOperation;
 use crate::plan::PlanStepKindV1;
 use std::path::Path;
 
+/// The installed receipt defines which parts of this destination Shine can replace.
+pub(super) fn strategy_conflict(
+    entry: &AppEntry,
+    desired: &AppInstallStrategy,
+    destination: &Path,
+    current: Option<&[u8]>,
+) -> Option<&'static str> {
+    if entry.destination != destination {
+        return None;
+    }
+    match (&entry.install_strategy, desired) {
+        (AppInstallStrategy::Copy, AppInstallStrategy::JsonMerge { .. })
+            if entry.backup.is_some() =>
+        {
+            Some("app_strategy_backup_requires_restore")
+        }
+        (AppInstallStrategy::JsonMerge { managed_keys }, AppInstallStrategy::Copy) => current
+            .filter(|bytes| {
+                !super::managed_json::parse_json_object(bytes, "expected installed JSON object")
+                    .is_ok_and(|object| object.keys().all(|key| managed_keys.contains(key)))
+            })
+            .map(|_| "app_strategy_unowned_json"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum StaticAppRelocation {
     File,

@@ -29,6 +29,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         );
                         continue;
                     }
+                    if let Some(code) = entry.removal_conflict() {
+                        steps.push(
+                            PlanStepV1::new(
+                                format!("app/{category}"),
+                                Some(resource),
+                                PlanActionV1::Blocked,
+                            )
+                            .with_diagnostic_code(code),
+                        );
+                        continue;
+                    }
                     capture_path_state(
                         self.host(),
                         state,

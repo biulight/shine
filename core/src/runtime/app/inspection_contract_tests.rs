@@ -368,7 +368,14 @@ async fn inspection_uses_the_recorded_strategy_to_detect_local_changes() {
     let dest = seed_copy(&runtime, "settings.json", "dest", old, Some(old)).await;
     assert_update(
         &inspect(&runtime).await,
-        &[InspectionChange::ContentChanged],
+        &[
+            InspectionChange::DeploymentChanged {
+                field: "install strategy",
+                from: "copy".into(),
+                to: "json-merge (managed)".into(),
+            },
+            InspectionChange::ContentChanged,
+        ],
     );
     runtime
         .host()

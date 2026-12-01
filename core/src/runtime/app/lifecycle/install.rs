@@ -311,7 +311,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 &assessment.file,
                 content,
                 &assessment.destination,
-                previous.is_some(),
+                previous.as_ref(),
                 request.dry_run,
                 request.force,
             )
@@ -360,6 +360,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                     ],
                     None,
                     AppFileOutcome::BackedUp(backup),
+                )
+            }
+            Ok(InstallOutcome::AlreadyManaged)
+                if previous.as_ref().is_some_and(|entry| {
+                    entry.install_strategy != assessment.file.install_strategy
+                }) =>
+            {
+                let hash = desired_app_hash(&assessment.file, content)?;
+                let backup = previous.and_then(|entry| entry.backup);
+                manifest.upsert(app_entry(&assessment, hash, backup.clone()));
+                changed.insert(assessment.category.name.clone());
+                (
+                    vec![LifecycleEffect::ReceiptWritten],
+                    backup,
+                    AppFileOutcome::Installed,
                 )
             }
             Ok(InstallOutcome::AlreadyManaged) => (

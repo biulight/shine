@@ -54,8 +54,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .collect::<Vec<_>>(),
         )?;
 
-        if let Some(journal_bytes) = self.app_operation_journal_bytes().await? {
-            state.bytes("journal:app-operation", Some(&journal_bytes))?;
+        if self.capture_app_journals(&mut state).await? {
             return finish_specialized_plan(
                 self,
                 PlanOperationV1::AppRefresh,
@@ -97,6 +96,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 destination,
             )
             .await?;
+            let current = read_optional(self.host(), destination).await?;
+            if let Some(code) = strategy_conflict(
+                entry,
+                &file.install_strategy,
+                destination,
+                current.as_deref(),
+            ) {
+                steps.push(
+                    PlanStepV1::new(
+                        format!("app/{}", request.category),
+                        Some(resource),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code(code),
+                );
+                continue;
+            }
             add_app_typed_permissions(
                 self.context(),
                 &mut permissions,
@@ -156,12 +172,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 continue;
             }
 
-            let current = read_optional(self.host(), destination).await?;
             let user_modified = current.as_deref().is_some_and(|bytes| {
-                installed_strategy_hash(&file.install_strategy, bytes)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|hash| hash != entry.content_hash)
+                installed_strategy_hash(&entry.install_strategy, bytes)
+                    .map(|hash| hash.is_some_and(|hash| hash != entry.content_hash))
+                    .unwrap_or(true)
             });
             let action = if user_modified && !request.force {
                 PlanActionV1::Preserve
@@ -246,8 +260,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         capture_context(&mut state, self.context())?;
         state.public("category", &request.category)?;
         state.public("script", script.replace('\\', "/"))?;
-        if let Some(journal_bytes) = self.app_operation_journal_bytes().await? {
-            state.bytes("journal:app-operation", Some(&journal_bytes))?;
+        if self.capture_app_journals(&mut state).await? {
             return finish_specialized_plan(
                 self,
                 operation,

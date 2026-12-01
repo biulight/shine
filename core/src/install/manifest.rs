@@ -86,6 +86,12 @@ pub(crate) fn claim_key(path: &Path) -> PathBuf {
 }
 
 impl AppEntry {
+    /// Older releases could carry a whole-file backup into a key-owned receipt.
+    pub(crate) fn removal_conflict(&self) -> Option<&'static str> {
+        (!self.install_strategy.is_copy() && self.backup.is_some())
+            .then_some("app_json_receipt_with_backup")
+    }
+
     pub(crate) fn claimed_paths(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.destination.as_path()).chain(self.backup.as_deref())
     }

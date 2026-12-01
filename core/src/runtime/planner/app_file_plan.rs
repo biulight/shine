@@ -126,6 +126,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     diagnostic: "app_relocation_requires_upgrade",
                 });
             }
+            if let Some(diagnostic) = entry.removal_conflict() {
+                return Ok(AppFileAssessment::Stop {
+                    action: PlanActionV1::Blocked,
+                    diagnostic,
+                });
+            }
             capture_path_state(
                 self.host(),
                 state,
@@ -219,6 +225,32 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             });
         }
 
+        if matches!(
+            request.operation,
+            LifecycleOperation::Update | LifecycleOperation::Upgrade
+        ) && file
+            .generator
+            .as_ref()
+            .is_some_and(|generator| !generator.selected(&self.context().env).auto)
+        {
+            return Ok(AppFileAssessment::Stop {
+                action: PlanActionV1::None,
+                diagnostic: "app_manual_refresh_required",
+            });
+        }
+        if let Some(diagnostic) = direct.and_then(|owner| {
+            strategy_conflict(
+                owner,
+                &file.install_strategy,
+                &destination,
+                current.as_deref(),
+            )
+        }) {
+            return Ok(AppFileAssessment::Stop {
+                action: PlanActionV1::Blocked,
+                diagnostic,
+            });
+        }
         Ok(AppFileAssessment::Ready(ObservedAppFile {
             source,
             target: format!("app/{}", category.name),

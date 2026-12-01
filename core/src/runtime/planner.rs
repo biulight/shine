@@ -7,7 +7,7 @@
 use super::app::{
     SelectedRefreshFile, desired_app_hash, installed_strategy_hash, select_refresh_files,
 };
-use super::app_change::{StaticAppRelocation, static_app_relocation};
+use super::app_change::{StaticAppRelocation, static_app_relocation, strategy_conflict};
 use super::command_detection::{command_candidates, observe_command_candidate};
 use super::launcher::{
     prepare_launcher_resources, prepared_launcher_resource_is_exact,

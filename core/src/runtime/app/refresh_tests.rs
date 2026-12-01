@@ -38,6 +38,10 @@ impl RuntimeInteraction for Interaction {
     }
 }
 async fn runtime(admin: bool) -> CoreRuntime<InMemoryHost> {
+    runtime_with_mode(admin, "").await
+}
+
+async fn runtime_with_mode(admin: bool, mode: &str) -> CoreRuntime<InMemoryHost> {
     let root = std::env::temp_dir().join("shine-refresh-phases");
     let mut context = RuntimeContext::isolated(
         root.join("home"),
@@ -48,10 +52,10 @@ async fn runtime(admin: bool) -> CoreRuntime<InMemoryHost> {
     );
     context.env.insert("ENABLE".into(), "1".into());
     let mut metadata = String::from(
-        "metadata_schema_version = 2\ndest = '~/.config/demo'\npost_upgrade = { script = 'hook.sh' }\n[permissions]\nschema_version = 2\nopaque_code = 'unrestricted'\nenvironment = [{ name = 'ENABLE', sensitivity = 'plain' }]\n",
+        "metadata_schema_version = 2\ndest = '~/.config/demo'\npost_upgrade = { script = 'hook.sh' }\n[artifact]\nscript='hook.sh'\nteardown='hook.sh'\n[permissions]\nschema_version = 2\nopaque_code = 'unrestricted'\nenvironment = [{ name = 'ENABLE', sensitivity = 'plain' }]\n",
     );
     for source in ["first", "second"] {
-        metadata.push_str(&format!("[[files]]\nsource = '{source}'\nrequires_admin = {admin}\ngenerator = {{ script = 'generate.sh', when_env = 'ENABLE', env = [{{ source = 'ENABLE', sensitivity = 'plain' }}], auto = false }}\n"));
+        metadata.push_str(&format!("[[files]]\nsource = '{source}'\nrequires_admin = {admin}\n{mode}\ngenerator = {{ script = 'generate.sh', when_env = 'ENABLE', env = [{{ source = 'ENABLE', sensitivity = 'plain' }}], auto = false }}\n"));
     }
     let runtime = CoreRuntime::new(
         InMemoryHost::new(),
@@ -100,6 +104,139 @@ async fn refresh(
     runtime
         .refresh_app_generators_approved(request(), approval, &mut NullObserver, interaction)
         .await
+}
+
+#[tokio::test]
+async fn explicit_refresh_checks_the_copy_receipt_before_adopting_json_keys() {
+    let rt = runtime_with_mode(false, "install_mode='json-merge'\nmanaged_keys=['key']").await;
+    let req = AppRefreshPlanRequest {
+        file: Some("first".into()),
+        ..request()
+    };
+    let mut manifest = AppManifest::load(rt.host(), &rt.context().shine_dir)
+        .await
+        .unwrap();
+    let entry = &mut manifest.entries[0];
+    let dest = entry.destination.clone();
+    let existing = br#"{"key":1,"other":true}"#;
+    entry.content_hash = hash_content(existing);
+    manifest
+        .save(rt.host(), &rt.context().shine_dir)
+        .await
+        .unwrap();
+    rt.host()
+        .put_file(&dest, br#"{"key":1,"other":false}"#.to_vec());
+    let edited = rt.plan_app_refresh(req.clone()).await.unwrap();
+    assert!(edited.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
+            .any(|code| code == "app_user_modified")
+    }));
+    rt.host().put_file(&dest, existing.to_vec());
+    let plan = rt.plan_app_refresh(req.clone()).await.unwrap();
+    assert!(plan.is_ready(), "{plan:#?}");
+    assert!(!plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
+            .any(|code| code == "app_user_modified")
+    }));
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    queue_successful_output(rt.host(), br#"{"key":1}"#);
+    queue_successful_output(rt.host(), b"");
+    let report = rt
+        .refresh_app_generators_approved(
+            req,
+            &approval,
+            &mut NullObserver,
+            &mut Interaction::new(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.files[0].status, LifecycleStatus::Changed);
+    assert_eq!(
+        report.lifecycle.outcomes[0].effects,
+        [LifecycleEffect::ReceiptWritten]
+    );
+    assert_eq!(rt.host().read(&dest).await.unwrap(), existing);
+    let receipt = AppManifest::load(rt.host(), &rt.context().shine_dir)
+        .await
+        .unwrap();
+    let entry = receipt.find_by_dest(&dest).unwrap();
+    assert_eq!(
+        entry.install_strategy,
+        AppInstallStrategy::JsonMerge {
+            managed_keys: vec!["key".into()]
+        }
+    );
+    assert_eq!(
+        installed_strategy_hash(&entry.install_strategy, existing).unwrap(),
+        Some(entry.content_hash)
+    );
+}
+
+#[tokio::test]
+async fn private_app_journal_invalidates_refresh_and_both_artifact_approvals() {
+    use crate::runtime::secret_files::{
+        SecretFileObservation, SecretObservation, managed::JOURNAL,
+    };
+    use crate::runtime::{AppArtifactAction, AppArtifactPlanRequest};
+
+    struct Interrupted;
+    impl SecretFileObservation for Interrupted {
+        fn observe(&self, _: &Path) -> Result<Option<SecretObservation>> {
+            unreachable!("specialized plans do not observe secret targets")
+        }
+        fn state(&self, name: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            assert_eq!(name, JOURNAL);
+            Ok(Some(zeroize::Zeroizing::new(
+                b"private journal contents".to_vec(),
+            )))
+        }
+    }
+
+    let rt = runtime(false).await;
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&rt.plan_app_refresh(request()).await.unwrap()).unwrap();
+    let mut artifacts = Vec::new();
+    for action in [AppArtifactAction::Apply, AppArtifactAction::Remove] {
+        let req = AppArtifactPlanRequest {
+            category: "demo".into(),
+            action,
+            input_versions: Default::default(),
+        };
+        let plan = rt.plan_app_artifact(req.clone()).await.unwrap();
+        artifacts.push((req, PlanApprovalV1::for_reviewed_plan(&plan).unwrap()));
+    }
+    let rt = rt.with_secret_file_observer(std::sync::Arc::new(Interrupted));
+    let since = rt.host().operations().len();
+    let assert_blocked = |plan: PlanV1| {
+        assert!(!plan.is_ready());
+        assert!(plan.steps.iter().any(|step| {
+            step.diagnostic_codes
+                .iter()
+                .any(|code| code == "app_recovery_required")
+        }));
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains("private journal contents")
+        );
+    };
+    assert_blocked(rt.plan_app_refresh(request()).await.unwrap());
+    assert!(
+        refresh(&rt, &approval, &mut Interaction::new(true))
+            .await
+            .is_err()
+    );
+    for (req, approval) in artifacts {
+        assert_blocked(rt.plan_app_artifact(req.clone()).await.unwrap());
+        assert!(
+            rt.run_app_artifact_approved(req, &approval, &mut NullObserver)
+                .await
+                .is_err()
+        );
+    }
+    assert_only_reads_and_locks(&rt.host().operations()[since..]);
 }
 
 async fn expect_pending<F: Future>(future: F) -> Pin<Box<F>> {

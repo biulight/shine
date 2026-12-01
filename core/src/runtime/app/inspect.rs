@@ -177,6 +177,15 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     }
 }
 
+fn strategy_label(strategy: &AppInstallStrategy) -> String {
+    match strategy {
+        AppInstallStrategy::Copy => "copy".into(),
+        AppInstallStrategy::JsonMerge { managed_keys } => {
+            format!("json-merge ({})", managed_keys.join(", "))
+        }
+    }
+}
+
 fn project_app_inspection(
     assessment: AssessedAppFile,
     source_path: PathBuf,
@@ -215,8 +224,25 @@ fn project_app_inspection(
                     .bytes()
                     .map(|content| desired_app_hash(&assessment.file, content))
                     .transpose()?;
-                if desired.is_some_and(|hash| hash != entry.content_hash) {
+                let desired_strategy = &assessment.file.install_strategy;
+                let current_for_comparison = if &entry.install_strategy != desired_strategy {
+                    changes.push(InspectionChange::DeploymentChanged {
+                        field: "install strategy",
+                        from: strategy_label(&entry.install_strategy),
+                        to: strategy_label(desired_strategy),
+                    });
+                    current_content.as_deref().and_then(|bytes| {
+                        installed_strategy_hash(desired_strategy, bytes)
+                            .ok()
+                            .flatten()
+                    })
+                } else {
+                    Some(entry.content_hash)
+                };
+                if desired.is_some() && desired != current_for_comparison {
                     changes.push(InspectionChange::ContentChanged);
+                }
+                if !changes.is_empty() {
                     InspectionFileStatus::UpdateAvail
                 } else {
                     InspectionFileStatus::UpToDate

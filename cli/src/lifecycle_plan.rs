@@ -651,6 +651,12 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App recovery is blocked because App ownership receipts conflict with the interrupted operation; managed paths and the operation journal were preserved"
     } else if diagnostics.contains("app_recovery_opaque_action") {
         "App recovery is blocked because the interrupted operation contains an action that cannot be rolled back automatically; no changes were made"
+    } else if diagnostics.contains("app_strategy_backup_requires_restore") {
+        "Uninstall the App to restore its original backup before installing the JSON merge preset."
+    } else if diagnostics.contains("app_strategy_unowned_json") {
+        "The installed receipt covers only selected JSON keys. Preserve the other settings before switching this destination to whole-file copy."
+    } else if diagnostics.contains("app_json_receipt_with_backup") {
+        "The installed JSON merge receipt also claims a whole-file backup. Inspect the original backup and destination before repairing the receipt."
     } else if diagnostics.contains("app_backup_occupied") {
         "security Plan is blocked because the App backup path already exists or is reserved by another resource; check the preset destinations and installation receipts"
     } else if diagnostics.contains("app_backup_source_not_regular") {

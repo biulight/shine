@@ -47,8 +47,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 destination,
                 entry,
             } = selected;
+            let receipt_only = matches!(result, Ok(RefreshChange::ReceiptUpdated));
             let file_outcome = match result {
-                Ok(RefreshChange::Installed) => {
+                Ok(RefreshChange::Installed | RefreshChange::ReceiptUpdated) => {
                     changed.insert(request.category.clone());
                     AppFileOutcome::Installed
                 }
@@ -58,6 +59,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             };
             let status = file_outcome.status();
             let effects = match status {
+                LifecycleStatus::Changed if receipt_only => vec![LifecycleEffect::ReceiptWritten],
                 LifecycleStatus::Changed => {
                     vec![
                         LifecycleEffect::ResourceWritten,
@@ -149,25 +151,33 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         let content =
             crate::install::transforms::apply(&file.transforms, &bytes, &self.context.env)?;
         let desired_hash = desired_app_hash(file, &content)?;
-        let current_hash = match self.host.read(destination).await {
-            Ok(bytes) => installed_strategy_hash(&file.install_strategy, &bytes)?,
-            Err(error) if error.is_not_found() => None,
-            Err(error) => {
-                return Err(error.into_anyhow("reading generated App destination"));
-            }
-        };
-        if current_hash == Some(entry.content_hash) && desired_hash == entry.content_hash {
+        let current_hash = self.installed_app_hash(entry).await?;
+        let strategy_changed = file.install_strategy != entry.install_strategy;
+        if !strategy_changed
+            && current_hash == Some(entry.content_hash)
+            && desired_hash == entry.content_hash
+        {
             return Ok(RefreshChange::Unchanged);
         }
         if current_hash.is_some_and(|hash| hash != entry.content_hash) && !request.force {
             return Ok(RefreshChange::UserModified);
         }
         let outcome = self
-            .install_app_content(file, &content, destination, true, false, true)
+            .install_app_content(
+                file,
+                &content,
+                destination,
+                Some(entry),
+                false,
+                request.force,
+            )
             .await?;
-        let hash = match outcome {
+        let (hash, change) = match outcome {
             InstallOutcome::Installed { hash }
-            | InstallOutcome::BackedUpAndInstalled { hash, .. } => hash,
+            | InstallOutcome::BackedUpAndInstalled { hash, .. } => (hash, RefreshChange::Installed),
+            InstallOutcome::AlreadyManaged if strategy_changed => {
+                (desired_hash, RefreshChange::ReceiptUpdated)
+            }
             InstallOutcome::AlreadyManaged => return Ok(RefreshChange::Unchanged),
             InstallOutcome::DryRun => unreachable!("refresh is never dry-run"),
         };
@@ -180,6 +190,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             uses_env: true,
             requires_admin: file.requires_admin,
         });
-        Ok(RefreshChange::Installed)
+        Ok(change)
     }
 }

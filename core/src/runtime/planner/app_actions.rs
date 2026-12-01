@@ -264,6 +264,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     ) || direct.is_some_and(|entry| {
                         entry.destination != destination
                             || entry.install_strategy != file.install_strategy
+                            || entry.backup.is_some()
                             || entry.requires_admin
                             || desired_hash == entry.content_hash
                     }) || (direct.is_none() && request.operation != LifecycleOperation::Install)

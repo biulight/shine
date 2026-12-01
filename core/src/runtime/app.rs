@@ -507,15 +507,51 @@ where
         .await
     }
 
+    async fn installed_app_bytes(&self, entry: &AppEntry) -> Result<Option<Vec<u8>>> {
+        match self.host.read(&entry.destination).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error.into_anyhow("reading installed App file")),
+        }
+    }
+
+    async fn installed_app_hash(&self, entry: &AppEntry) -> Result<Option<u64>> {
+        match self.installed_app_bytes(entry).await? {
+            Some(bytes) => installed_strategy_hash(&entry.install_strategy, &bytes),
+            None => Ok(None),
+        }
+    }
+
     async fn install_app_content(
         &self,
         file: &AppFile,
         content: &[u8],
         destination: &Path,
-        is_managed: bool,
+        previous: Option<&AppEntry>,
         dry_run: bool,
         force: bool,
     ) -> Result<InstallOutcome> {
+        if let Some(entry) =
+            previous.filter(|entry| entry.install_strategy != file.install_strategy)
+        {
+            let current = self.installed_app_bytes(entry).await?;
+            if let Some(code) = super::app_change::strategy_conflict(
+                entry,
+                &file.install_strategy,
+                destination,
+                current.as_deref(),
+            ) {
+                bail!("App installation strategy conflicts with the installed receipt ({code})");
+            }
+            if !force
+                && let Some(bytes) = current
+                && installed_strategy_hash(&entry.install_strategy, &bytes)?
+                    .is_some_and(|hash| hash != entry.content_hash)
+            {
+                bail!("installed App file changed during strategy transition");
+            }
+        }
+        let is_managed = previous.is_some();
         match &file.install_strategy {
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(
@@ -551,6 +587,9 @@ where
         dry_run: bool,
         force: bool,
     ) -> Result<UninstallOutcome> {
+        if let Some(code) = entry.removal_conflict() {
+            bail!("cannot remove this App receipt and restore its backup ({code})");
+        }
         if dry_run {
             let current = match self.host.read(&entry.destination).await {
                 Ok(bytes) => Some(bytes),

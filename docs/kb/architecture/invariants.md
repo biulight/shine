@@ -185,6 +185,13 @@ bugs. Check this list before changing the modules named in each entry.
   failures. Preview installs have their own count rather than being called skipped. This changes
   neither Core execution, approval, receipt persistence nor recovery.
 
+- **App strategy changes preserve the installed ownership boundary.** At the same destination,
+  whole-file copy may replace a merged JSON object only when every remaining key belongs to the
+  installed receipt. A copy receipt with a backup must restore it before switching to JSON merge.
+  A strategy change needs a receipt update even when the desired bytes already match. Refresh
+  compares installed bytes using the recorded strategy. Refresh and artifact apply/remove check
+  both App operation journals again under the lifecycle lock before running code.
+
 - **Protected uninstall is incomplete in the CLI.** App and Shell report preserved/conflicting
   resources and failures explicitly, including partial completion, and actual commands return
   nonzero. A successfully generated dry-run remains zero and never describes its effects as

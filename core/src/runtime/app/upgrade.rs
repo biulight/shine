@@ -356,16 +356,13 @@ where
             );
             return Ok(());
         }
-        let current_hash = match self.host.read(&entry.destination).await {
-            Ok(bytes) => installed_strategy_hash(&entry.install_strategy, &bytes)?,
-            Err(error) if error.is_not_found() => None,
-            Err(error) => return Err(error.into_anyhow("reading installed App file")),
-        };
+        let current_hash = self.installed_app_hash(&entry).await?;
         if current_hash.is_some_and(|hash| hash != entry.content_hash) {
             record_modified(report);
             return Ok(());
         }
         if !relocated
+            && entry.install_strategy == assessment.file.install_strategy
             && current_hash == Some(entry.content_hash)
             && desired_hash == entry.content_hash
         {
@@ -454,12 +451,13 @@ where
                 &assessment.file,
                 content,
                 &desired_destination,
-                !relocated,
+                (!relocated).then_some(&entry),
                 false,
-                true,
+                false,
             )
             .await
         };
+        let resource_written = !matches!(installed, Ok(InstallOutcome::AlreadyManaged));
         let hash = match installed {
             Ok(InstallOutcome::Installed { hash })
             | Ok(InstallOutcome::BackedUpAndInstalled { hash, .. }) => hash,
@@ -536,10 +534,11 @@ where
         if let Some(hint) = &assessment.file.restart_hint {
             report.restart_hints.insert(hint.clone());
         }
-        let mut effects = vec![
-            LifecycleEffect::ResourceWritten,
-            LifecycleEffect::ReceiptWritten,
-        ];
+        let mut effects = Vec::new();
+        if resource_written {
+            effects.push(LifecycleEffect::ResourceWritten);
+        }
+        effects.push(LifecycleEffect::ReceiptWritten);
         if relocated {
             effects.push(LifecycleEffect::ResourceRemoved);
         }
@@ -603,7 +602,7 @@ where
                     &assessment.file,
                     content,
                     &assessment.destination,
-                    false,
+                    None,
                     false,
                     true,
                 )

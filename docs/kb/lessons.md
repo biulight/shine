@@ -9,6 +9,10 @@ categories for teardown. Use the recorded install strategy to distinguish local 
 introduced by the next preset. Include stale removal when deciding which post-upgrade hooks need
 review, then dispatch reviewed hooks only after their category actually changed.
 
+Compare an installed hash only under the strategy that produced it. Compare desired ownership
+separately so matching bytes can still change what uninstall removes. Check private and ordinary
+journals through the same planner gate for generator refresh and artifact operations.
+
 ## 2026-12-01 — Derive App upgrade decisions from the receipts that authorize them
 
 A category remains installed while either its ordinary or private secret receipt survives. Capture

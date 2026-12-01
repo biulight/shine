@@ -57,6 +57,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             .ok()
                             .flatten()
                     }) == Some(entry.content_hash)
+                    && entry.install_strategy == file.install_strategy
                     && desired_hash == entry.content_hash =>
             {
                 PlanActionV1::None
@@ -210,7 +211,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             false
         };
         let update_action_candidate = action == PlanActionV1::Update
-            && entry.is_some_and(|entry| entry.destination == destination)
+            && entry.is_some_and(|entry| {
+                entry.destination == destination && entry.install_strategy.is_copy()
+            })
             && current.as_deref().is_some_and(|bytes| {
                 entry.is_some_and(|entry| crate::install::hash_content(bytes) == entry.content_hash)
             })
@@ -264,7 +267,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             );
             return Ok(false);
         }
-        let update_rollback = (update_action_candidate || json_action_candidate)
+        // Older JSON receipts may carry a persistent backup the typed merge cannot represent.
+        let journaled_json =
+            json_action_candidate && entry.is_none_or(|entry| entry.backup.is_none());
+        let update_rollback = (update_action_candidate || journaled_json)
             .then(|| crate::action::managed_file_rollback_path(&destination));
         if let Some(rollback) = &update_rollback {
             capture_path_state(
