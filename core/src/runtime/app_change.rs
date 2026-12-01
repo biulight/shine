@@ -28,6 +28,18 @@ pub(super) fn strategy_conflict(
                     .is_ok_and(|object| object.keys().all(|key| managed_keys.contains(key)))
             })
             .map(|_| "app_strategy_unowned_json"),
+        (
+            AppInstallStrategy::JsonMerge { managed_keys: old },
+            AppInstallStrategy::JsonMerge { managed_keys: new },
+        ) if new.iter().any(|key| !old.contains(key)) => current
+            .filter(|bytes| {
+                !super::managed_json::parse_json_object(bytes, "expected installed JSON object")
+                    .is_ok_and(|object| {
+                        new.iter()
+                            .all(|key| old.contains(key) || !object.contains_key(key))
+                    })
+            })
+            .map(|_| "app_strategy_json_key_occupied"),
         _ => None,
     }
 }

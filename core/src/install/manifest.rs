@@ -27,7 +27,7 @@ impl Default for AppManifest {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, Default)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum AppInstallStrategy {
     #[default]
@@ -35,6 +35,35 @@ pub enum AppInstallStrategy {
     JsonMerge {
         managed_keys: Vec<String>,
     },
+}
+
+// Key order has no effect on JSON ownership. Preserve the on-disk order
+// for old receipts and journals while comparing their strategies by membership.
+impl PartialEq for AppInstallStrategy {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Copy, Self::Copy) => true,
+            (
+                Self::JsonMerge { managed_keys: left },
+                Self::JsonMerge {
+                    managed_keys: right,
+                },
+            ) => {
+                if left == right {
+                    return true;
+                }
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut left: Vec<_> = left.iter().collect();
+                let mut right: Vec<_> = right.iter().collect();
+                left.sort_unstable();
+                right.sort_unstable();
+                left == right
+            }
+            _ => false,
+        }
+    }
 }
 
 impl AppInstallStrategy {

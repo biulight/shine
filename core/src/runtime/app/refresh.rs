@@ -175,7 +175,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         let (hash, change) = match outcome {
             InstallOutcome::Installed { hash }
             | InstallOutcome::BackedUpAndInstalled { hash, .. } => (hash, RefreshChange::Installed),
-            InstallOutcome::AlreadyManaged if strategy_changed => {
+            InstallOutcome::AlreadyManaged
+                if strategy_changed || desired_hash != entry.content_hash =>
+            {
                 (desired_hash, RefreshChange::ReceiptUpdated)
             }
             InstallOutcome::AlreadyManaged => return Ok(RefreshChange::Unchanged),

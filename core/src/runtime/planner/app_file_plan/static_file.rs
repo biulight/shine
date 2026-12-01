@@ -86,6 +86,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 })
                 .flatten()
         });
+        if entry.is_some_and(|entry| entry.destination != destination) && relocation.is_none() {
+            steps.push(
+                PlanStepV1::new(
+                    &target,
+                    Some(file.source_rel.display().to_string()),
+                    PlanActionV1::Blocked,
+                )
+                .with_diagnostic_code("app_relocation_unsupported"),
+            );
+            return Ok(false);
+        }
         let relocation_entry = entry.filter(|_| relocation.is_some());
         let relocation_rollback = if let Some(entry) = relocation_entry {
             if current.is_none() && entry.backup.is_some() {

@@ -507,8 +507,8 @@ where
         .await
     }
 
-    async fn installed_app_bytes(&self, entry: &AppEntry) -> Result<Option<Vec<u8>>> {
-        match self.host.read(&entry.destination).await {
+    async fn installed_app_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        match self.host.read(path).await {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.is_not_found() => Ok(None),
             Err(error) => Err(error.into_anyhow("reading installed App file")),
@@ -516,7 +516,7 @@ where
     }
 
     async fn installed_app_hash(&self, entry: &AppEntry) -> Result<Option<u64>> {
-        match self.installed_app_bytes(entry).await? {
+        match self.installed_app_bytes(&entry.destination).await? {
             Some(bytes) => installed_strategy_hash(&entry.install_strategy, &bytes),
             None => Ok(None),
         }
@@ -531,10 +531,14 @@ where
         dry_run: bool,
         force: bool,
     ) -> Result<InstallOutcome> {
-        if let Some(entry) =
-            previous.filter(|entry| entry.install_strategy != file.install_strategy)
-        {
-            let current = self.installed_app_bytes(entry).await?;
+        let transition = previous.filter(|entry| entry.install_strategy != file.install_strategy);
+        // Validate new key claims against the same object used to build the merge.
+        let current = if transition.is_some() || (!dry_run && !file.install_strategy.is_copy()) {
+            self.installed_app_bytes(destination).await?
+        } else {
+            None
+        };
+        if let Some(entry) = transition {
             if let Some(code) = super::app_change::strategy_conflict(
                 entry,
                 &file.install_strategy,
@@ -544,8 +548,8 @@ where
                 bail!("App installation strategy conflicts with the installed receipt ({code})");
             }
             if !force
-                && let Some(bytes) = current
-                && installed_strategy_hash(&entry.install_strategy, &bytes)?
+                && let Some(bytes) = current.as_deref()
+                && installed_strategy_hash(&entry.install_strategy, bytes)?
                     .is_some_and(|hash| hash != entry.content_hash)
             {
                 bail!("installed App file changed during strategy transition");
@@ -575,8 +579,16 @@ where
                 )
                 .await
             }
+            AppInstallStrategy::JsonMerge { .. } if dry_run => Ok(InstallOutcome::DryRun),
             AppInstallStrategy::JsonMerge { managed_keys } => {
-                install_json_merge(&self.host, content, destination, dry_run, managed_keys).await
+                install_json_merge(
+                    &self.host,
+                    content,
+                    destination,
+                    current.as_deref(),
+                    managed_keys,
+                )
+                .await
             }
         }
     }
@@ -591,6 +603,11 @@ where
             bail!("cannot remove this App receipt and restore its backup ({code})");
         }
         if dry_run {
+            if let Some(code) =
+                crate::install::file_ops::backup_restore_conflict(&self.host, entry).await?
+            {
+                bail!("cannot preview restoration of the recorded backup ({code})");
+            }
             let current = match self.host.read(&entry.destination).await {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.is_not_found() => None,
@@ -770,23 +787,19 @@ async fn install_json_merge(
     host: &impl FileSystemHost,
     source: &[u8],
     destination: &Path,
-    dry_run: bool,
+    current: Option<&[u8]>,
     managed_keys: &[String],
 ) -> Result<InstallOutcome> {
-    if dry_run {
-        return Ok(InstallOutcome::DryRun);
-    }
     let managed = managed_json_payload(source, managed_keys)?;
     let hash = hash_content(&serialize_json_object(&managed)?);
-    let mut destination_object = match host.read(destination).await {
-        Ok(existing) => {
-            if installed_json_hash(&existing, managed_keys)? == Some(hash) {
+    let mut destination_object = match current {
+        Some(existing) => {
+            if installed_json_hash(existing, managed_keys)? == Some(hash) {
                 return Ok(InstallOutcome::AlreadyManaged);
             }
-            parse_json_object(&existing, "json-merge: destination must be a JSON object")?
+            parse_json_object(existing, "json-merge: destination must be a JSON object")?
         }
-        Err(error) if error.is_not_found() => JsonMap::new(),
-        Err(error) => return Err(error.into_anyhow("reading App JSON destination")),
+        None => JsonMap::new(),
     };
     for (key, value) in managed {
         destination_object.insert(key, value);

@@ -362,26 +362,25 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                     AppFileOutcome::BackedUp(backup),
                 )
             }
-            Ok(InstallOutcome::AlreadyManaged)
-                if previous.as_ref().is_some_and(|entry| {
-                    entry.install_strategy != assessment.file.install_strategy
-                }) =>
-            {
+            Ok(InstallOutcome::AlreadyManaged) => {
                 let hash = desired_app_hash(&assessment.file, content)?;
+                let receipt_needed = previous.as_ref().is_none_or(|entry| {
+                    entry.content_hash != hash
+                        || entry.install_strategy != assessment.file.install_strategy
+                });
                 let backup = previous.and_then(|entry| entry.backup);
-                manifest.upsert(app_entry(&assessment, hash, backup.clone()));
-                changed.insert(assessment.category.name.clone());
-                (
-                    vec![LifecycleEffect::ReceiptWritten],
-                    backup,
-                    AppFileOutcome::Installed,
-                )
+                if receipt_needed {
+                    manifest.upsert(app_entry(&assessment, hash, backup.clone()));
+                    changed.insert(assessment.category.name.clone());
+                    (
+                        vec![LifecycleEffect::ReceiptWritten],
+                        backup,
+                        AppFileOutcome::Installed,
+                    )
+                } else {
+                    (Vec::new(), backup, AppFileOutcome::Unchanged)
+                }
             }
-            Ok(InstallOutcome::AlreadyManaged) => (
-                Vec::new(),
-                previous.and_then(|entry| entry.backup),
-                AppFileOutcome::Unchanged,
-            ),
             Ok(InstallOutcome::DryRun) => (
                 vec![
                     LifecycleEffect::ResourceWritePreviewed,

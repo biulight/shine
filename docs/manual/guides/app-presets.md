@@ -132,7 +132,10 @@ shine app uninstall starship
 
 Uninstall preserves files modified after installation and reports a conflict. It restores the
 original backup when one was created. `--force` permits deleting modified managed content; preview
-that removal with `--dry-run` first.
+that removal with `--dry-run` first. When an installation owns a backup, uninstall and
+`--prune-stale` require both the installed file and its backup to be regular files. If the
+installed file is missing, reinstall it from the original preset and retry. If the backup is
+missing, recover the original backup at its recorded path first.
 
 Uninstall also deletes the category's entire Shine cache, including extra files stored there.
 Without a category, it clears all App caches. Keep personal files outside these caches; external
@@ -155,6 +158,11 @@ When an update moves a managed file, the old file must be unchanged and the new 
 Shine leaves both locations untouched. For a generated-file move, also check the old backup before
 approval: missing or changed backups may need manual repair, and these moves are not covered by
 `shine app recover`.
+
+If a static file changes both destination and install mode, uninstall the old installation before
+installing at the new path. When a JSON merge preset adds a managed key that already exists in
+your file, keep the previous key list if you want to manage the setting yourself. To let the
+preset manage it, save the setting elsewhere, remove the key from the destination, and retry.
 
 If a preset switches from merging JSON keys to copying the whole file, Shine stops when the
 destination contains settings outside its managed keys. Keep JSON merge if the application still

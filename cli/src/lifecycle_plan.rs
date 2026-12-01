@@ -651,6 +651,12 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App recovery is blocked because App ownership receipts conflict with the interrupted operation; managed paths and the operation journal were preserved"
     } else if diagnostics.contains("app_recovery_opaque_action") {
         "App recovery is blocked because the interrupted operation contains an action that cannot be rolled back automatically; no changes were made"
+    } else if diagnostics.contains("app_backup_restore_unavailable") {
+        "Backup restoration requires the installed file and its recorded backup. Recover the missing file at its recorded path, then retry."
+    } else if diagnostics.contains("app_relocation_unsupported") {
+        "This static App move has no supported relocation action. Uninstall the old installation before installing at the new destination."
+    } else if diagnostics.contains("app_strategy_json_key_occupied") {
+        "A newly managed JSON key already exists in the destination. Keep the previous key list, or save and remove the existing setting before retrying."
     } else if diagnostics.contains("app_strategy_backup_requires_restore") {
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
     } else if diagnostics.contains("app_strategy_unowned_json") {

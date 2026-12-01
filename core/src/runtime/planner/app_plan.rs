@@ -329,6 +329,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
                 .await?;
             }
+            if entry.install_strategy.is_copy()
+                && let Some(code) =
+                    crate::install::file_ops::backup_restore_conflict(self.host(), entry).await?
+            {
+                steps.push(
+                    PlanStepV1::new(
+                        format!("app/{category}"),
+                        Some(resource),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code(code),
+                );
+                continue;
+            }
             let current = read_optional(self.host(), &entry.destination).await?;
             let hash = match current.as_deref() {
                 Some(bytes) => installed_strategy_hash(&entry.install_strategy, bytes),
@@ -357,30 +371,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .map_err(|error| {
                         error.into_anyhow("observing managed App removal destination")
                     })?;
-                if metadata.kind != FileKind::File {
-                    None
-                } else if let Some(backup) = &entry.backup {
-                    if *backup != crate::install::backup_path(&entry.destination) {
-                        None
-                    } else {
-                        match self.host().metadata(backup).await {
-                            Ok(metadata) if metadata.kind == FileKind::File => Some(
-                                crate::action::managed_file_rollback_path(&entry.destination),
-                            ),
-                            Ok(_) => None,
-                            Err(error) if error.is_not_found() => None,
-                            Err(error) => {
-                                return Err(error.into_anyhow(
-                                    "observing managed App removal persistent backup",
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    Some(crate::action::managed_file_rollback_path(
-                        &entry.destination,
-                    ))
-                }
+                (metadata.kind == FileKind::File
+                    && entry.backup.as_ref().is_none_or(|backup| {
+                        *backup == crate::install::backup_path(&entry.destination)
+                    }))
+                .then(|| crate::action::managed_file_rollback_path(&entry.destination))
             } else {
                 None
             };

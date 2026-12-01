@@ -5883,6 +5883,167 @@ fn configure_app_strategy(f: &Fixture, json: bool) {
 }
 
 #[test]
+fn app_backup_removal_requires_both_paths_and_preserves_the_receipt_for_retry() {
+    for prune in [false, true] {
+        for missing_backup in [false, true] {
+            let f = Fixture::new();
+            let dest = f.0.join("home/demo/data");
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(&dest, b"original").unwrap();
+            configure_app_strategy(&f, false);
+            f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+            let backup = dest.with_file_name("data.shine.bak");
+            let manifest = f.0.join("state/app-manifest.toml");
+            let receipt = fs::read(&manifest).unwrap();
+            let (missing, remaining) = if missing_backup {
+                (&backup, &dest)
+            } else {
+                (&dest, &backup)
+            };
+            let bytes = fs::read(missing).unwrap();
+            let preserved = fs::read(remaining).unwrap();
+            fs::remove_file(missing).unwrap();
+            let args = if prune {
+                write_app_fixture(&f, "demo", "demo", &["other"]);
+                ["upgrade", "app/demo", "--prune-stale", "--yes"]
+            } else {
+                ["uninstall", "app/demo", "--force", "--yes"]
+            };
+            let blocked = f.run_expect_code(&args, 1);
+            assert!(
+                String::from_utf8_lossy(&blocked.stderr).contains("Backup restoration requires"),
+                "{blocked:?}"
+            );
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+            assert_eq!(fs::read(remaining).unwrap(), preserved);
+            assert!(!missing.exists());
+            fs::write(missing, bytes).unwrap();
+            f.run_expect_code(&args, 0);
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            assert!(!backup.exists());
+        }
+    }
+}
+
+#[test]
+fn app_static_move_with_strategy_change_stops_before_writing_either_path() {
+    for old_json in [false, true] {
+        let f = Fixture::new();
+        configure_app_strategy(&f, old_json);
+        let dest = f.0.join("home/demo/data");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, br#"{"user":true}"#).unwrap();
+        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+        let manifest = f.0.join("state/app-manifest.toml");
+        let receipt = fs::read(&manifest).unwrap();
+        let contents = fs::read(&dest).unwrap();
+        configure_app_strategy(&f, !old_json);
+        let meta = f.0.join("state/presets/app/demo/shine.toml");
+        fs::write(
+            &meta,
+            fs::read_to_string(&meta)
+                .unwrap()
+                .replace("~/demo", "~/new"),
+        )
+        .unwrap();
+        let output = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 1);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("relocation action"));
+        assert_eq!(fs::read(&manifest).unwrap(), receipt);
+        assert_eq!(fs::read(&dest).unwrap(), contents);
+        assert!(!f.0.join("home/new/data").exists());
+        if !old_json {
+            assert_eq!(
+                fs::read(dest.with_file_name("data.shine.bak")).unwrap(),
+                br#"{"user":true}"#
+            );
+        }
+    }
+}
+
+fn configure_app_json_keys(f: &Fixture, keys: &[&str]) {
+    let meta = write_app_fixture(f, "demo", "demo", &["data"]);
+    let base = fs::read_to_string(&meta).unwrap();
+    fs::write(
+        &meta,
+        format!("{base}install_mode='json-merge'\nmanaged_keys={keys:?}\n"),
+    )
+    .unwrap();
+    fs::write(meta.with_file_name("data"), br#"{"a":1,"b":2}"#).unwrap();
+}
+
+#[test]
+fn app_json_expansion_leaves_existing_user_keys_outside_the_receipt() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = f.0.join("home/demo/data");
+    let manifest = f.0.join("state/app-manifest.toml");
+    let receipt = fs::read(&manifest).unwrap();
+    configure_app_json_keys(&f, &["b", "a"]);
+    for existing in [br#"{"a":1,"b":999}"#.as_slice(), br#"{"a":1,"b":2}"#] {
+        fs::write(&dest, existing).unwrap();
+        for args in [
+            vec!["upgrade", "app/demo", "--yes"],
+            vec!["install", "app/demo", "--replace-managed", "--yes"],
+        ] {
+            let output = f.run_expect_code(&args, 1);
+            assert!(String::from_utf8_lossy(&output.stderr).contains("newly managed JSON key"));
+            assert_eq!(fs::read(&dest).unwrap(), existing);
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+        }
+    }
+    fs::write(&dest, br#"{"a":1,"user":true}"#).unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&dest).unwrap()).unwrap();
+    assert_eq!(read(), serde_json::json!({"a":1,"b":2,"user":true}));
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    assert_eq!(read(), serde_json::json!({"user":true}));
+}
+
+#[test]
+fn app_json_fallback_adopts_matching_keys_on_first_install() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    let preset = f.0.join("state/presets/app/demo");
+    let meta = preset.join("shine.toml");
+    let base = fs::read_to_string(&meta).unwrap();
+    fs::write(meta, format!("{base}generator={{script='unused.sh',when_env='UNCONFIGURED',env=[{{source='UNCONFIGURED',sensitivity='plain'}}]}}\n")).unwrap();
+    fs::write(preset.join("unused.sh"), "# unused").unwrap();
+    let dest = f.0.join("home/demo/data");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let existing = br#"{"a":1,"user":true}"#;
+    fs::write(&dest, existing).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let manifest = f.0.join("state/app-manifest.toml");
+    let receipt = fs::read_to_string(&manifest).unwrap();
+    assert!(receipt.contains("app/demo/data"), "{receipt}");
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read_to_string(manifest).unwrap(), receipt);
+    assert_eq!(fs::read(&dest).unwrap(), existing);
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(dest).unwrap()).unwrap(),
+        serde_json::json!({"user":true})
+    );
+}
+
+#[test]
+fn app_json_key_reordering_preserves_existing_receipt_and_converges() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["b", "a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let manifest = f.0.join("state/app-manifest.toml");
+    let receipt = fs::read(&manifest).unwrap();
+    configure_app_json_keys(&f, &["a", "b"]);
+    let output = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Nothing to upgrade"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), receipt);
+}
+
+#[test]
 fn app_strategy_switch_to_copy_preserves_unowned_json_even_with_replace_managed() {
     let f = Fixture::new();
     configure_app_strategy(&f, true);

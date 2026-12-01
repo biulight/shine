@@ -447,6 +447,9 @@ where
             };
             Ok(InstallOutcome::Installed { hash: desired_hash })
         } else {
+            if relocated && assessment.file.generator.is_none() {
+                bail!("static App relocation requires an approved relocation action");
+            }
             self.install_app_content(
                 &assessment.file,
                 content,
@@ -724,7 +727,9 @@ where
             outcome
         } else if approved_remove {
             match self.host.metadata(&entry.destination).await {
-                Err(error) if error.is_not_found() => UninstallOutcome::NotFound,
+                Err(error) if error.is_not_found() && entry.backup.is_none() => {
+                    UninstallOutcome::NotFound
+                }
                 Ok(_) => {
                     bail!("stale App removal destination changed after Plan approval")
                 }

@@ -1,5 +1,5 @@
 use super::manifest::{AppEntry, hash_content};
-use crate::runtime::{FileSystemHost, HostError};
+use crate::runtime::{FileKind, FileSystemHost, FileSystemObservationHost, HostError};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +74,28 @@ pub async fn install_bytes_with_host<H: FileSystemHost>(
     Ok(InstallOutcome::Installed { hash })
 }
 
+/// Restore-only removal has no journal action. Keep both paths claimed until
+/// the reviewed removal can exchange a regular managed file for its backup.
+pub(crate) async fn backup_restore_conflict(
+    host: &impl FileSystemObservationHost,
+    entry: &AppEntry,
+) -> Result<Option<&'static str>> {
+    let Some(backup) = &entry.backup else {
+        return Ok(None);
+    };
+    for path in [&entry.destination, backup] {
+        match host.metadata(path).await {
+            Ok(meta) if meta.kind == FileKind::File => {}
+            Ok(_) => return Ok(Some("app_backup_restore_unavailable")),
+            Err(error) if error.is_not_found() => {
+                return Ok(Some("app_backup_restore_unavailable"));
+            }
+            Err(error) => return Err(error.into_anyhow("inspecting backup restoration paths")),
+        }
+    }
+    Ok(None)
+}
+
 pub async fn uninstall_entry_with_host<H: FileSystemHost>(
     host: &H,
     entry: &AppEntry,
@@ -83,7 +105,10 @@ pub async fn uninstall_entry_with_host<H: FileSystemHost>(
     if dry_run {
         return Ok(UninstallOutcome::DryRun);
     }
-    if !path_exists(host, &entry.destination).await? {
+    if let Some(code) = backup_restore_conflict(host, entry).await? {
+        anyhow::bail!("cannot restore the recorded backup ({code})");
+    }
+    if entry.backup.is_none() && !path_exists(host, &entry.destination).await? {
         return Ok(UninstallOutcome::NotFound);
     }
 
@@ -96,12 +121,7 @@ pub async fn uninstall_entry_with_host<H: FileSystemHost>(
         return Ok(UninstallOutcome::UserModified);
     }
 
-    host.remove_file(&entry.destination)
-        .await
-        .map_err(|error| host_context(error, "removing managed resource"))?;
-    if let Some(backup) = &entry.backup
-        && path_exists(host, backup).await?
-    {
+    if let Some(backup) = &entry.backup {
         host.rename(backup, &entry.destination)
             .await
             .map_err(|error| host_context(error, "restoring managed backup"))?;
@@ -116,6 +136,9 @@ pub async fn uninstall_entry_with_host<H: FileSystemHost>(
         });
     }
 
+    host.remove_file(&entry.destination)
+        .await
+        .map_err(|error| host_context(error, "removing managed resource"))?;
     Ok(if user_modified {
         UninstallOutcome::ForceRemoved
     } else {

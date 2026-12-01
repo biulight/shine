@@ -188,6 +188,8 @@ bugs. Check this list before changing the modules named in each entry.
 - **App strategy changes preserve the installed ownership boundary.** At the same destination,
   whole-file copy may replace a merged JSON object only when every remaining key belongs to the
   installed receipt. A copy receipt with a backup must restore it before switching to JSON merge.
+  Expanding the managed set may claim only absent keys. Key order has no ownership meaning,
+  including in older receipts and journals. Initial adoption of matching JSON keys writes a receipt.
   A strategy change needs a receipt update even when the desired bytes already match. Refresh
   compares installed bytes using the recorded strategy. Refresh and artifact apply/remove check
   both App operation journals again under the lifecycle lock before running code.
@@ -775,7 +777,7 @@ bugs. Check this list before changing the modules named in each entry.
   exact target/resource. Planning must bind destination, optional persistent backup, canonical
   rollback material, manifest and journal effects with removal permissions even though the outer
   lifecycle operation is Upgrade. User-modified stale state is preserved, forced removal is not
-  inferred, and a missing destination performs receipt-only cleanup without administrator access.
+  inferred. A missing destination permits receipt-only cleanup only when the receipt has no backup.
   Receipt absence still requires the positive journal commit marker before rollback material may
   be discarded.
 - **App static Copy relocation is one receipt replacement, not create plus remove.** An approved
@@ -786,7 +788,7 @@ bugs. Check this list before changing the modules named in each entry.
   restores the exact old path/backup state; after it is durable, recovery preserves the final paths
   and removes only exact rollback material. The new receipt never inherits the old backup path. A
   missing old destination is eligible only without a persistent backup; JSON relocation does not
-  inherit this whole-file proof.
+  inherit this whole-file proof. Static moves without an applicable relocation action block before mutation.
 - **Generated App relocation still binds Core's known effects.** An upgrade Plan captures the old
   destination and exact canonical regular-file backup, declares removal/restoration and both
   privilege identities, and includes new-file rollback removal. Missing or unsupported backup

@@ -47,10 +47,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         &entry.destination,
                     )
                     .await?;
-                    let current = read_optional(self.host(), &entry.destination).await?;
-                    if current.is_some()
-                        && let Some(backup) = &entry.backup
-                    {
+                    if let Some(backup) = &entry.backup {
                         capture_path_state(
                             self.host(),
                             state,
@@ -59,6 +56,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                         .await?;
                     }
+                    if let Some(code) =
+                        crate::install::file_ops::backup_restore_conflict(self.host(), entry)
+                            .await?
+                    {
+                        steps.push(
+                            PlanStepV1::new(
+                                format!("app/{category}"),
+                                Some(resource),
+                                PlanActionV1::Blocked,
+                            )
+                            .with_diagnostic_code(code),
+                        );
+                        continue;
+                    }
+                    let current = read_optional(self.host(), &entry.destination).await?;
                     let current_matches_receipt = current.as_deref().is_none_or(|bytes| {
                         installed_strategy_hash(&entry.install_strategy, bytes)
                             .ok()
@@ -68,23 +80,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     let removal_supported = current.is_none()
                         || match &entry.install_strategy {
                             crate::install::AppInstallStrategy::Copy => {
-                                if let Some(backup) = &entry.backup {
-                                    if *backup != crate::install::backup_path(&entry.destination) {
-                                        false
-                                    } else {
-                                        match self.host().metadata(backup).await {
-                                            Ok(metadata) => metadata.kind == FileKind::File,
-                                            Err(error) if error.is_not_found() => false,
-                                            Err(error) => {
-                                                return Err(error.into_anyhow(
-                                                    "observing stale App persistent backup",
-                                                ));
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    true
-                                }
+                                entry.backup.as_ref().is_none_or(|backup| {
+                                    *backup == crate::install::backup_path(&entry.destination)
+                                })
                             }
                             crate::install::AppInstallStrategy::JsonMerge { .. } => {
                                 !entry.requires_admin && entry.backup.is_none()
@@ -106,81 +104,43 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                                 entry,
                                 LifecycleOperation::Uninstall,
                             );
-                            let remove_rollback = match &entry.install_strategy {
-                                crate::install::AppInstallStrategy::JsonMerge { .. }
-                                    if entry.backup.is_none() =>
-                                {
-                                    Some(crate::action::managed_file_rollback_path(
-                                        &entry.destination,
-                                    ))
-                                }
-                                crate::install::AppInstallStrategy::Copy => {
-                                    if let Some(backup) = &entry.backup {
-                                        if *backup
-                                            != crate::install::backup_path(&entry.destination)
-                                        {
-                                            None
-                                        } else {
-                                            match self.host().metadata(backup).await {
-                                                Ok(metadata) if metadata.kind == FileKind::File => {
-                                                    Some(crate::action::managed_file_rollback_path(
-                                                        &entry.destination,
-                                                    ))
-                                                }
-                                                Ok(_) => None,
-                                                Err(error) if error.is_not_found() => None,
-                                                Err(error) => {
-                                                    return Err(error.into_anyhow(
-                                                        "observing stale App persistent backup",
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        Some(crate::action::managed_file_rollback_path(
-                                            &entry.destination,
-                                        ))
-                                    }
-                                }
-                                crate::install::AppInstallStrategy::JsonMerge { .. } => None,
-                            };
-                            if let Some(rollback) = remove_rollback {
-                                capture_path_state(
-                                    self.host(),
-                                    state,
-                                    format!("stale-remove-rollback:{}", entry.source),
-                                    &rollback,
-                                )
-                                .await?;
-                                if manifest.claims_path(&rollback)
-                                    || path_exists(self.host(), &rollback).await?
-                                {
-                                    steps.push(
-                                        PlanStepV1::new(
-                                            format!("app/{category}"),
-                                            Some(resource),
-                                            PlanActionV1::Blocked,
-                                        )
-                                        .with_diagnostic_code("app_remove_rollback_occupied"),
-                                    );
-                                    continue;
-                                }
-                                add_app_journal_permissions(self.context(), permissions);
-                                add_app_update_permissions(
-                                    self.context(),
-                                    permissions,
-                                    &entry.destination,
-                                    &rollback,
+                            let rollback =
+                                crate::action::managed_file_rollback_path(&entry.destination);
+                            capture_path_state(
+                                self.host(),
+                                state,
+                                format!("stale-remove-rollback:{}", entry.source),
+                                &rollback,
+                            )
+                            .await?;
+                            if manifest.claims_path(&rollback)
+                                || path_exists(self.host(), &rollback).await?
+                            {
+                                steps.push(
+                                    PlanStepV1::new(
+                                        format!("app/{category}"),
+                                        Some(resource),
+                                        PlanActionV1::Blocked,
+                                    )
+                                    .with_diagnostic_code("app_remove_rollback_occupied"),
                                 );
-                                if matches!(
-                                    entry.install_strategy,
-                                    crate::install::AppInstallStrategy::JsonMerge { .. }
-                                ) {
-                                    permissions.implicit(PermissionV1::Filesystem {
-                                        access: FilesystemAccessV1::Write,
-                                        path: review_path(self.context(), &entry.destination),
-                                    });
-                                }
+                                continue;
+                            }
+                            add_app_journal_permissions(self.context(), permissions);
+                            add_app_update_permissions(
+                                self.context(),
+                                permissions,
+                                &entry.destination,
+                                &rollback,
+                            );
+                            if matches!(
+                                entry.install_strategy,
+                                crate::install::AppInstallStrategy::JsonMerge { .. }
+                            ) {
+                                permissions.implicit(PermissionV1::Filesystem {
+                                    access: FilesystemAccessV1::Write,
+                                    path: review_path(self.context(), &entry.destination),
+                                });
                             }
                         }
                     }

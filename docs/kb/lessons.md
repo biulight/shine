@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## 2026-12-01 — Check the transition before releasing an App receipt
+
+Check both paths of a recorded Copy backup during uninstall and stale pruning. A missing destination
+can still own a backup. In a fallback restore, replace the managed file with the backup so a failed
+move leaves the managed bytes available for retry. Static moves need an applicable relocation action
+covering the old path. For JSON merge, compare old and new key sets and check new claims before writing.
+Matching bytes can require a first receipt even when the generator uses its static fallback.
+
 ## 2026-12-01 — Keep App ownership and lifecycle decisions consistent across commands
 
 An alternate spelling of a claimed destination can address the same file on macOS and Windows.
