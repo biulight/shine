@@ -605,7 +605,7 @@ async fn observe_shell_file(
 
 fn shell_profile_block_hash(bytes: &[u8]) -> Result<Option<u64>> {
     let content = std::str::from_utf8(bytes).context("Shell profile is not UTF-8")?;
-    Ok(super::profile::shell_sentinel_block(content).map(|block| hash_content(block.as_bytes())))
+    Ok(super::profile::shell_sentinel_block(content)?.map(|block| hash_content(block.as_bytes())))
 }
 
 async fn observe_shell_profile_block_hash(
@@ -784,7 +784,7 @@ async fn restored_shell_sentinel(
         .await
         .map_err(|error| error.into_anyhow("reading current Shell profile"))?;
     let current = String::from_utf8(current).context("Shell profile is not UTF-8")?;
-    if super::profile::shell_sentinel_block(&current).map(|block| hash_content(block.as_bytes()))
+    if super::profile::shell_sentinel_block(&current)?.map(|block| hash_content(block.as_bytes()))
         != file.desired_block_hash
     {
         bail!("Shell profile sentinel changed before restoration");
@@ -807,8 +807,8 @@ async fn restored_shell_sentinel(
             original
         } else {
             match (
-                super::profile::shell_sentinel_block(&original),
-                super::profile::shell_sentinel_block(&current),
+                super::profile::shell_sentinel_block(&original)?,
+                super::profile::shell_sentinel_block(&current)?,
             ) {
                 (Some(old), Some(new)) => current.replacen(new, old, 1),
                 (Some(_), None) => {

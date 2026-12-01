@@ -4668,6 +4668,31 @@ fn app_install_rejects_another_apps_parent_directory_alias_before_backup() {
 }
 
 #[test]
+fn app_install_reserves_the_rollback_sibling_in_both_install_orders() {
+    for (first, second) in [
+        ("data", "data.shine.rollback"),
+        ("data.shine.rollback", "data"),
+    ] {
+        let f = Fixture::new();
+        write_app_fixture(&f, "one", "demo", &[first]);
+        write_app_fixture(&f, "two", "demo", &[second]);
+        f.run_expect_code(&["install", "app/one", "--yes"], 0);
+        let manifest = f.0.join("state/app-manifest.toml");
+        let before = fs::read(&manifest).unwrap();
+        for flag in ["--dry-run", "--yes"] {
+            let rejected = f.run_expect_code(&["install", "app/two", flag], 1);
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr).contains("rollback"),
+                "{rejected:?}"
+            );
+        }
+        assert_eq!(fs::read(manifest).unwrap(), before);
+        assert!(!f.0.join("home/demo").join(second).exists());
+        f.run_expect_code(&["uninstall", "app/one", "--yes"], 0);
+    }
+}
+
+#[test]
 fn app_and_sys_exclude_each_others_destinations_backups_and_rollbacks() {
     for sys_first in [true, false] {
         for suffix in ["", ".shine.bak", ".shine.rollback"] {
@@ -8001,6 +8026,14 @@ fn sys_profile_reports_attention_and_noop_without_changing_exit_policy() {
             .output()
             .unwrap()
     };
+    let startup = fixture.0.join("home/.zshrc");
+    let malformed = b"# >>> shine macos sys pre >>>\n# personal\n";
+    fs::write(&startup, malformed).unwrap();
+    let blocked = run(&["sys", "profile", "enable", "tool", "--dry-run"]);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("incomplete Sys profile block"));
+    assert_eq!(fs::read(&startup).unwrap(), malformed);
+    fs::remove_file(startup).unwrap();
     let denied = run(&["sys", "profile", "enable", "tool"]);
     assert!(!denied.status.success(), "{denied:?}");
     assert!(

@@ -71,6 +71,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         )?;
 
         let mut permissions = PermissionAccumulator::default();
+        if !request.enabled && existing.is_none() {
+            return finish_specialized_plan(
+                self,
+                operation,
+                state,
+                permissions,
+                vec![PlanStepV1::new(
+                    format!("sys/{}", request.item_id),
+                    Some("profile-state"),
+                    PlanActionV1::None,
+                )],
+            );
+        }
         let detected = if request.enabled {
             let detection = item
                 .detect
@@ -226,6 +239,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             profile_step = profile_step
                 .with_diagnostic_code("sys_profile_block_transaction")
                 .with_diagnostic_code("sys_profile_merge_recovery_unsupported");
+        }
+        if self.sys_startup_conflict(&request.os_id, true).await? {
+            profile_step.action = PlanActionV1::Blocked;
+            profile_step = profile_step.with_diagnostic_code("app_sys_file_ownership_conflict");
         }
         let mut plan = finish_specialized_plan(
             self,
@@ -453,6 +470,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 profile = profile.with_diagnostic_code("sys_external_code_not_allowed");
                 profile.action = PlanActionV1::Blocked;
             }
+            if self.sys_startup_conflict(&request.os_id, false).await? {
+                profile.action = PlanActionV1::Blocked;
+                profile = profile.with_diagnostic_code("app_sys_file_ownership_conflict");
+            }
             profile = profile.with_diagnostic_code("sys_bootstrap_profile_recovery_unsupported");
             permission_scopes.push(profile_permissions.scope(Some("sys/profile".to_string())));
             permissions.merge(profile_permissions);
@@ -591,6 +612,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         .with_diagnostic_code("sys_bootstrap_profile_recovery_unsupported");
         if blocked {
             step = step.with_diagnostic_code("sys_external_code_not_allowed");
+        }
+        if self.sys_startup_conflict(&request.os_id, false).await? {
+            step.action = PlanActionV1::Blocked;
+            step = step.with_diagnostic_code("app_sys_file_ownership_conflict");
         }
         let mut steps = vec![step];
         steps.extend(enabled.iter().map(|item| {

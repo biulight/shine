@@ -248,7 +248,13 @@ where
         journal_bytes: Vec<u8>,
     ) -> Result<PlanV1> {
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let receipt_state = receipt_boundary(self, &manifest, &journal.receipt).await?;
+        let receipt_state = receipt_boundary(
+            self,
+            &manifest,
+            &journal.receipt,
+            &journal.action_ir.actions[0].kind,
+        )
+        .await?;
         let action = &journal.action_ir.actions[0];
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
         let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
@@ -396,7 +402,9 @@ where
             bail!("an interrupted Sys operation must be recovered before starting another one");
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        if receipt_boundary(self, &manifest, &receipt).await? != ReceiptBoundary::Previous {
+        if receipt_boundary(self, &manifest, &receipt, &action.kind).await?
+            != ReceiptBoundary::Previous
+        {
             bail!("Sys action requires its exact previous receipt boundary");
         }
         preflight_sys_action(self.host(), &action_kind, desired_content).await?;
@@ -454,7 +462,7 @@ where
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         if !matches!(
-            receipt_boundary(self, &manifest, &receipt).await?,
+            receipt_boundary(self, &manifest, &receipt, &action.kind).await?,
             ReceiptBoundary::Previous | ReceiptBoundary::Unchanged
         ) || assess_sys_profile_blocks(self.host(), &action.kind, SysJournalStateV1::Prepared)
             .await?
@@ -500,7 +508,13 @@ where
         }
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         if !matches!(
-            receipt_boundary(self, &manifest, &journal.receipt).await?,
+            receipt_boundary(
+                self,
+                &manifest,
+                &journal.receipt,
+                &journal.action_ir.actions[0].kind
+            )
+            .await?,
             ReceiptBoundary::Desired | ReceiptBoundary::Unchanged
         ) {
             bail!("Sys operation cannot commit before its desired receipt boundary is durable");
@@ -528,7 +542,13 @@ where
             .context("no interrupted Sys operation is available for recovery")?;
         let action = &journal.action_ir.actions[0];
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let boundary = receipt_boundary(self, &manifest, &journal.receipt).await?;
+        let boundary = receipt_boundary(
+            self,
+            &manifest,
+            &journal.receipt,
+            &journal.action_ir.actions[0].kind,
+        )
+        .await?;
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
         if !boundary.allows_recovery(journal.state) {
             bail!("Sys receipt state changed after recovery approval");
@@ -629,7 +649,22 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
     runtime: &CoreRuntime<H>,
     manifest: &SysRunManifest,
     transition: &SysReceiptTransitionV1,
+    kind: &ActionKindV1,
 ) -> Result<ReceiptBoundary> {
+    if let ActionKindV1::ReconcileSysProfileBlocks { files, .. } = kind {
+        let paths = files
+            .iter()
+            .flat_map(|file| [&file.destination, &file.rollback])
+            .collect::<Vec<_>>();
+        if runtime
+            .app_file_claims()
+            .await?
+            .overlaps(runtime.host(), &paths)
+            .await?
+        {
+            return Ok(ReceiptBoundary::Conflict);
+        }
+    }
     let owned_files = [&transition.previous, &transition.desired]
         .into_iter()
         .filter_map(|side| side.as_deref())

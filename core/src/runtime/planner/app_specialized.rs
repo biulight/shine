@@ -77,7 +77,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             "app_refresh_permission_declaration_missing",
         );
         let mut steps = Vec::new();
-        let mut aliases = crate::runtime::file_claims::AppPathAliases::recorded(&manifest);
+        let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
         let sys = self.sys_managed_file_claims().await?;
         for SelectedRefreshFile {
             file,
@@ -85,14 +85,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             entry,
         } in &selected
         {
-            let paths =
-                crate::runtime::file_claims::managed_paths(destination, entry.backup.as_deref());
+            let paths = crate::runtime::file_claims::app_managed_paths(
+                destination,
+                entry.backup.as_deref(),
+            );
             let conflict = if sys.overlaps(self.host(), &paths).await? {
                 Some("app_sys_file_ownership_conflict")
-            } else if aliases.overlaps(self.host(), &paths).await? {
-                Some("app_path_alias_conflict")
             } else {
-                None
+                claims.conflict(self.host(), &paths).await?
             };
             if let Some(code) = conflict {
                 steps.push(

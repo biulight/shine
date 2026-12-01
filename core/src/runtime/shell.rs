@@ -1375,8 +1375,9 @@ pub(super) async fn prepare_shell_profile_files(
                     return Err(error.into_anyhow("reading Shell configuration"));
                 }
             };
-            let previous_block_hash = super::profile::shell_sentinel_block(&existing)
-                .map(|block| crate::install::hash_content(block.as_bytes()));
+            let previous_block = super::profile::shell_sentinel_block(&existing)?;
+            let previous_block_hash =
+                previous_block.map(|block| crate::install::hash_content(block.as_bytes()));
             let desired = if remove_all {
                 let Some(cleaned) = super::profile::detach_shell_loader(&existing, &snippet)
                     .with_context(|| format!("checking Shell loader in {path:?}"))?
@@ -1385,15 +1386,13 @@ pub(super) async fn prepare_shell_profile_files(
                 };
                 cleaned
             } else {
-                if super::profile::shell_sentinel_block(&existing)
-                    == Some(snippet.trim_end_matches('\n'))
-                {
+                if previous_block == Some(snippet.trim_end_matches('\n')) {
                     continue;
                 }
                 let cleaned = super::profile::remove_shell_sentinel(&existing);
                 format!("{cleaned}\n{snippet}")
             };
-            let desired_block_hash = super::profile::shell_sentinel_block(&desired)
+            let desired_block_hash = super::profile::shell_sentinel_block(&desired)?
                 .map(|block| crate::install::hash_content(block.as_bytes()));
             let mode = host
                 .metadata(path)

@@ -1222,7 +1222,7 @@ invocation, then executes or sources the atomically refreshed file under `render
 
 Approved managed operations, bootstrap, independent initialization, profile changes, and recovery acquire `sys-lifecycle.lock`
 before fresh approval validation, retaining it through shared manifest persistence and cleanup.
-Managed execution, transactional profile switches and recovery first take the App lifecycle lock. Each domain checks the other's
+Managed execution, profile switches, initialization, bootstrap and Sys recovery take the App lifecycle lock before the Sys lock. Each domain checks the other's
 file receipts and outstanding transaction paths before acting on the same directory entry.
 Profile synchronization uses the Sys lock. Managed-file roundtrip tests enter through
 `plan_managed_sys` and `run_managed_sys_approved`; the former test-only standalone mutation path
@@ -1244,7 +1244,9 @@ recovery.
 A pending journal blocks later mutating Sys Plans. `shine sys recover` captures the journal,
 manifest, resource, and rollback observations in a fresh `sys-recovery` Plan, revalidates approval
 under the operation lock, and restores only fingerprint-matching previous state before receipt
-commit. After commit it keeps the desired resource and cleans exact rollback. Explicit
+commit. After commit it keeps the desired resource and cleans exact rollback.
+Disabling an item without a bootstrap receipt completes without profile writes. Profile
+previews use the approval planner, including detection, ownership and recovery diagnostics. Explicit
 `sys profile enable/disable` also journals its shell rc changes, but owns only per-phase Shine
 sentinel blocks; recovery preserves unrelated current file content. Profile repair/shell switching
 can retain the exact previous receipt, including within the same captured second. Only that typed

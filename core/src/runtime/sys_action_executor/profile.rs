@@ -39,13 +39,15 @@ async fn profile_recovery(
         ObservedFile::Missing => (None, None),
         ObservedFile::Other => return Ok(Blocked),
     };
-    if current
-        .is_some_and(|text| crate::runtime::sys_profile::validate_sys_markers(text, os_id).is_err())
+    let owned = match current
+        .map(|text| {
+            crate::runtime::sys_profile::sys_owned_blocks_hash(text, os_id, file.ordered_blocks)
+        })
+        .transpose()
     {
-        return Ok(Blocked);
-    }
-    let owned =
-        current.and_then(|text| crate::runtime::sys_profile::sys_owned_blocks_hash(text, os_id));
+        Ok(value) => value.flatten(),
+        Err(_) => return Ok(Blocked),
+    };
     if matches!(
         state,
         SysJournalStateV1::ReceiptCommitted | SysJournalStateV1::ProfileRestored
@@ -110,10 +112,11 @@ async fn profile_recovery(
         .map(std::str::from_utf8)
         .transpose()?
         .unwrap_or_default();
-    if crate::runtime::sys_profile::validate_sys_markers(original, os_id).is_err() {
+    let Ok(restored) =
+        crate::runtime::sys_profile::restore_sys_owned_blocks(current, original, os_id)
+    else {
         return Ok(Blocked);
-    }
-    let restored = crate::runtime::sys_profile::restore_sys_owned_blocks(current, original, os_id);
+    };
     Ok(if restored.is_empty() && file.previous.is_none() {
         Remove
     } else {

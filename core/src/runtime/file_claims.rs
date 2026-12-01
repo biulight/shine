@@ -27,67 +27,108 @@ pub(super) async fn claim_key(
     Ok(crate::install::manifest::claim_key(path))
 }
 
-pub(super) fn managed_paths(destination: &Path, backup: Option<&Path>) -> Vec<PathBuf> {
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum AppClaim {
+    File(PathBuf),
+    Rollback(PathBuf),
+}
+
+impl AsRef<Path> for AppClaim {
+    fn as_ref(&self) -> &Path {
+        match self {
+            Self::File(p) | Self::Rollback(p) => p,
+        }
+    }
+}
+
+pub(super) fn app_managed_paths(destination: &Path, backup: Option<&Path>) -> Vec<AppClaim> {
     let mut paths = vec![
-        destination.to_owned(),
-        managed_file_rollback_path(destination),
+        AppClaim::File(destination.to_owned()),
+        AppClaim::Rollback(managed_file_rollback_path(destination)),
     ];
-    paths.extend(backup.map(Path::to_owned));
+    paths.extend(backup.map(|p| AppClaim::File(p.to_owned())));
     paths
 }
 
-// Ordinary receipt rules decide whether the same spelling may be reused (e.g. stale
-// ownership transfer). A distinct spelling of the same entry cannot use that exception.
-#[derive(Default)]
-pub(super) struct AppPathAliases(BTreeMap<PathBuf, BTreeSet<PathBuf>>);
+pub(super) fn managed_paths(destination: &Path, backup: Option<&Path>) -> Vec<PathBuf> {
+    app_managed_paths(destination, backup)
+        .into_iter()
+        .map(AppClaim::into_path)
+        .collect()
+}
 
-impl AppPathAliases {
+impl AppClaim {
+    pub(super) fn into_path(self) -> PathBuf {
+        match self {
+            Self::File(p) | Self::Rollback(p) => p,
+        }
+    }
+
+    pub(super) fn secret_paths(target: &Path) -> Vec<Self> {
+        vec![
+            Self::File(target.to_owned()),
+            Self::Rollback(super::secret_files::managed::rollback_path(target)),
+        ]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AppPathClaims(BTreeMap<PathBuf, BTreeSet<AppClaim>>);
+
+impl AppPathClaims {
     // Only equal entry names can alias via their parents. Keep unrelated receipt paths
     // observation-free, including receipts on currently unavailable filesystems.
-    fn spellings(&mut self, path: &Path) -> &mut BTreeSet<PathBuf> {
+    fn spellings(&mut self, path: &Path) -> &mut BTreeSet<AppClaim> {
         let name = Path::new(path.file_name().unwrap_or_default());
         self.0
             .entry(crate::install::manifest::claim_key(name))
             .or_default()
     }
 
-    pub(super) fn record(&mut self, path: PathBuf) {
-        self.spellings(&path).insert(path);
+    pub(super) fn record(&mut self, claim: AppClaim) {
+        self.spellings(claim.as_ref()).insert(claim);
     }
 
     pub(super) fn recorded(manifest: &crate::install::AppManifest) -> Self {
-        let mut aliases = Self::default();
+        let mut claims = Self::default();
         for entry in &manifest.entries {
-            for path in managed_paths(&entry.destination, entry.backup.as_deref()) {
-                aliases.record(path);
+            for claim in app_managed_paths(&entry.destination, entry.backup.as_deref()) {
+                claims.record(claim);
             }
         }
-        aliases
+        claims
     }
 
-    pub(super) async fn overlaps(
+    pub(super) async fn conflict(
         &mut self,
         host: &impl FileSystemObservationHost,
-        paths: &[PathBuf],
-    ) -> Result<bool> {
-        for path in paths {
+        claims: &[AppClaim],
+    ) -> Result<Option<&'static str>> {
+        for claim in claims {
+            let path = claim.as_ref();
             let spellings = self.spellings(path);
             let lexical = crate::install::manifest::claim_key(path);
-            let mut others = spellings
-                .iter()
-                .filter(|other| crate::install::manifest::claim_key(other) != lexical)
-                .peekable();
-            if others.peek().is_some() {
-                let key = claim_key(host, path).await?;
-                for other in others {
-                    if claim_key(host, other).await? == key {
-                        return Ok(true);
+            let mut physical = None;
+            for other in spellings.iter() {
+                if crate::install::manifest::claim_key(other.as_ref()) == lexical {
+                    if matches!(claim, AppClaim::Rollback(_))
+                        != matches!(other, AppClaim::Rollback(_))
+                    {
+                        return Ok(Some("app_rollback_ownership_conflict"));
+                    }
+                } else {
+                    let key = match &physical {
+                        Some(key) => key,
+                        None => physical.insert(claim_key(host, path).await?),
+                    };
+                    if claim_key(host, other.as_ref()).await? == *key {
+                        return Ok(Some("app_path_alias_conflict"));
                     }
                 }
             }
-            spellings.insert(path.clone());
+            spellings.insert(claim.clone());
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -115,11 +156,11 @@ impl FileClaims {
     pub(super) async fn overlaps(
         &self,
         host: &impl FileSystemObservationHost,
-        paths: &[PathBuf],
+        paths: &[impl AsRef<Path>],
     ) -> Result<bool> {
         if !self.is_empty() {
             for path in paths {
-                if self.contains_key(&claim_key(host, path).await?) {
+                if self.contains_key(&claim_key(host, path.as_ref()).await?) {
                     return Ok(true);
                 }
             }
@@ -128,13 +169,13 @@ impl FileClaims {
     }
 }
 
-pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<PathBuf> {
+pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
     use ActionKindV1::*;
     match kind {
         CreateManagedFile { destination, .. }
         | RemoveManagedFile { destination, .. }
         | MergeManagedJson { destination, .. }
-        | RemoveManagedJson { destination, .. } => managed_paths(destination, None),
+        | RemoveManagedJson { destination, .. } => app_managed_paths(destination, None),
         CreateManagedFileWithBackup {
             destination,
             backup,
@@ -144,17 +185,17 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<PathBuf> {
             destination,
             backup,
             ..
-        } => managed_paths(destination, Some(backup)),
+        } => app_managed_paths(destination, Some(backup)),
         UpdateManagedFile {
             destination,
             previous_backup,
             ..
-        } => managed_paths(destination, previous_backup.as_deref()),
+        } => app_managed_paths(destination, previous_backup.as_deref()),
         ForceRemoveManagedFile {
             destination,
             persistent_backup,
             ..
-        } => managed_paths(
+        } => app_managed_paths(
             destination,
             persistent_backup.as_ref().map(|b| b.path.as_path()),
         ),
@@ -164,11 +205,11 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<PathBuf> {
             previous_backup,
             ..
         } => {
-            let mut paths = managed_paths(
+            let mut paths = app_managed_paths(
                 previous_destination,
                 previous_backup.as_ref().map(|b| b.path.as_path()),
             );
-            paths.extend(managed_paths(desired_destination, None));
+            paths.extend(app_managed_paths(desired_destination, None));
             paths
         }
         RelocateManagedJson {
@@ -176,8 +217,8 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<PathBuf> {
             desired_destination,
             ..
         } => {
-            let mut paths = managed_paths(previous_destination, None);
-            paths.extend(managed_paths(desired_destination, None));
+            let mut paths = app_managed_paths(previous_destination, None);
+            paths.extend(app_managed_paths(desired_destination, None));
             paths
         }
         _ => Vec::new(),

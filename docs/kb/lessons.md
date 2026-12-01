@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## 2026-12-02 — Match file claims and identities to the operation
+
+Two identical paths can still conflict when one is an installation target and the other is a
+rollback sibling. Check declared paths, receipts and pending transactions before preparing
+writes. For Shell loaders, use the same standalone marker-pair validation for installation and
+removal. For Sys loaders, reversing two unchanged phases changes startup behavior and must
+change the owned-block identity.
+
 ## 2026-12-01 — Check profile boundaries before preparing changes
 
 An unmatched Sys opening marker makes every following line look owned to a line-based remover.

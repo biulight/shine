@@ -115,8 +115,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .chain(self.context().shell_config_paths.iter())
                 .enumerate()
             {
-                capture_path_state(self.host(), state, format!("shell-profile:{index}"), path)
-                    .await?;
+                capture_path_state_checked(
+                    self.host(),
+                    state,
+                    format!("shell-profile:{index}"),
+                    path,
+                    |bytes| {
+                        if request.operation == LifecycleOperation::Install
+                            && path != &managed_profile
+                        {
+                            let text =
+                                std::str::from_utf8(bytes).context("Shell profile is not UTF-8")?;
+                            crate::runtime::profile::shell_sentinel_block(text)
+                                .with_context(|| format!("checking Shell loader in {path:?}"))?;
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
                 capture_path_state(
                     self.host(),
                     state,

@@ -6,6 +6,13 @@ fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
     if plan.steps.iter().any(|step| {
         step.diagnostic_codes
             .iter()
+            .any(|code| code == "app_rollback_ownership_conflict")
+    }) {
+        bail!("App destination overlaps a reserved rollback path");
+    }
+    if plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
             .any(|code| code == "app_path_alias_conflict")
     }) {
         bail!("App paths alias the same file or transaction path");
@@ -522,7 +529,25 @@ where
         if !request.dry_run {
             bail!("Sys profile mutation requires snapshot-bound approval");
         }
-        self.set_sys_profile_state(request).await
+        let plan = self
+            .plan_sys_profile(SysProfilePlanRequest {
+                os_id: request.os_id,
+                item_id: request.item_id,
+                enabled: request.enabled,
+            })
+            .await?;
+        if !plan.is_ready() {
+            let reasons = plan
+                .steps
+                .iter()
+                .filter(|s| s.action == PlanActionV1::Blocked)
+                .flat_map(|s| &s.diagnostic_codes)
+                .chain(&plan.permissions.uncomputable_codes)
+                .cloned()
+                .collect::<Vec<_>>();
+            bail!("Sys profile Plan is blocked: {reasons:?}");
+        }
+        Ok(SysProfileStateReport { outcome: None })
     }
 }
 
@@ -539,16 +564,8 @@ where
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;
-        self.set_sys_profile_state_with_approval(
-            SysProfileStateRequest {
-                os_id: request.os_id,
-                item_id: request.item_id,
-                enabled: request.enabled,
-                dry_run: false,
-            },
-            Some((&plan, approval)),
-        )
-        .await
+        self.set_sys_profile_state_with_approval(request, &plan, approval)
+            .await
     }
 }
 
@@ -581,6 +598,7 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapBatchReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         approval.validate(&self.plan_sys_bootstrap(request.clone()).await?)?;
         // Empty exact IDs mean no work. The batch selector interprets an empty

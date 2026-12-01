@@ -37,55 +37,47 @@ async fn handle_profile_state(
         item_id: item_id.to_string(),
         enabled,
     };
-    let (runtime, reviewed) = if dry_run {
-        (crate::core_runtime::from_config(config).await?, None)
-    } else {
-        let reviewed = crate::lifecycle_plan::review_plans(
-            config,
-            [crate::lifecycle_plan::LifecyclePlanRequest::sys_profile(
-                plan_request.clone(),
-            )],
-            yes,
-        )
-        .await?
-        .into_iter()
-        .next()
-        .expect("one reviewed Sys profile Plan");
-        let runtime = crate::lifecycle_plan::prepare_runtime(config, &reviewed).await?;
-        (runtime, Some(reviewed))
-    };
-    let report = if let Some(reviewed) = reviewed {
-        match crate::lifecycle_plan::execute_reviewed(
-            config,
-            runtime,
-            reviewed,
-            shine_core::frontend::ExecutionOptions::default(),
-            &mut shine_core::runtime::NullObserver,
-            &mut crate::presentation::TerminalInteraction,
-        )
-        .await?
-        {
-            shine_core::frontend::OperationDetails::SysProfile(report) => *report,
-            _ => unreachable!("reviewed operation result type"),
-        }
-    } else {
-        runtime
-            .preview_sys_profile(shine_core::runtime::SysProfileStateRequest {
-                os_id,
-                item_id: item_id.to_string(),
-                enabled,
-                dry_run,
-            })
-            .await?
-    };
-    let action = if enabled { "enable" } else { "disable" };
+    let request = crate::lifecycle_plan::LifecyclePlanRequest::sys_profile(plan_request.clone());
     if dry_run {
+        let runtime = crate::core_runtime::from_config(config).await?;
+        let plan = runtime.plan_sys_profile(plan_request).await?;
+        let changes = plan
+            .steps
+            .iter()
+            .any(|step| step.action == shine_core::plan::PlanActionV1::Update);
+        crate::lifecycle_plan::print_sys_profile_preview(request, plan)?;
+        let action = if enabled {
+            "would enable"
+        } else if changes {
+            "would disable"
+        } else {
+            "already disabled"
+        };
         println!(
-            "{} sys/{item_id}: would {action} shell integration for {sys_shell}",
+            "{} sys/{item_id}: {action} shell integration for {sys_shell}",
             colors::dim("[dry-run]")
         );
         return Ok(());
     }
+    let reviewed = crate::lifecycle_plan::review_plans(config, [request], yes)
+        .await?
+        .into_iter()
+        .next()
+        .expect("one reviewed Sys profile Plan");
+    let runtime = crate::lifecycle_plan::prepare_runtime(config, &reviewed).await?;
+    let report = match crate::lifecycle_plan::execute_reviewed(
+        config,
+        runtime,
+        reviewed,
+        shine_core::frontend::ExecutionOptions::default(),
+        &mut shine_core::runtime::NullObserver,
+        &mut crate::presentation::TerminalInteraction,
+    )
+    .await?
+    {
+        shine_core::frontend::OperationDetails::SysProfile(report) => *report,
+        _ => unreachable!("reviewed operation result type"),
+    };
     let outcome = report
         .outcome
         .expect("Core profile mutation returns an outcome");

@@ -748,3 +748,20 @@ async fn foreign_shell_launcher_blocks_without_mutation() {
     }));
     assert_ne!(plan.fingerprint().unwrap(), forced.fingerprint().unwrap());
 }
+
+#[tokio::test]
+async fn shell_install_rejects_ambiguous_loader_before_touching_personal_commands() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = &runtime.context().shell_config_paths[0];
+    let original = b"# documentation: # >>> shine >>>\nmy_command\n# >>> shine >>>\nold_loader\n# <<< shine <<<\n";
+    runtime.host().put_file(path, original.to_vec());
+    let error = runtime
+        .plan_shells(shell_install_request())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ambiguous Shine Shell loader"),
+        "{error:#}"
+    );
+    assert_eq!(runtime.host().read(path).await.unwrap(), original);
+}

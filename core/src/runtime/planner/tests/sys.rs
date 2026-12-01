@@ -483,8 +483,7 @@ path = '$HOME/.tool/bin'
     );
 }
 
-#[tokio::test]
-async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edits() {
+fn profile_toggle_fixture() -> (CoreRuntime<InMemoryHost>, SysProfilePlanRequest) {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(
             "sys/ubuntu/shine.toml",
@@ -505,7 +504,6 @@ path = '$HOME/.tool/bin'
         .build();
     let mut runtime = runtime(snapshot);
     runtime.context_mut_for_test().shell = crate::runtime::ShellType::Bash;
-    let profile = runtime.context().home_dir.join(".bashrc");
     runtime.host().put_file(
         runtime.context().home_dir.join(".tool-present"),
         b"present".to_vec(),
@@ -515,6 +513,13 @@ path = '$HOME/.tool/bin'
         item_id: "tool".to_string(),
         enabled: true,
     };
+    (runtime, request)
+}
+
+#[tokio::test]
+async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edits() {
+    let (runtime, request) = profile_toggle_fixture();
+    let profile = runtime.context().home_dir.join(".bashrc");
     runtime.host().put_file(
         &profile,
         b"# >>> shine ubuntu sys pre >>>\nuser command\n".to_vec(),
@@ -2513,6 +2518,175 @@ async fn sys_profile_force_backup_permission_is_scoped_to_force_delivery() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sys_profile_rechecks_app_startup_claim_before_any_profile_write() {
+    for (operation, rollback) in [
+        (PlanOperationV1::SysProfileEnable, false),
+        (PlanOperationV1::SysProfileEnable, true),
+        (PlanOperationV1::SysBootstrap, false),
+        (PlanOperationV1::SysInit, false),
+    ] {
+        let mut runtime = profile_binding_fixture(false);
+        runtime.context_mut_for_test().shell = crate::runtime::ShellType::Bash;
+        let path = runtime.context().home_dir.join(".bashrc");
+        runtime.host().put_file(&path, b"# personal\n".to_vec());
+        let plan = profile_binding_plan(&runtime, operation, false).await;
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let (app_path, _) = seed_static_copy_app(&runtime, b"managed", None).await;
+        let mut app = app_manifest(&runtime).await;
+        assert_eq!(app.entries[0].destination, app_path);
+        app.entries[0].destination = if rollback {
+            crate::action::managed_file_rollback_path(&path)
+        } else {
+            path.clone()
+        };
+        app.save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let since = runtime.host().operations().len();
+        let blocked = profile_binding_plan(&runtime, operation, false).await;
+        assert_plan_diagnostic(&blocked, "app_sys_file_ownership_conflict");
+        let err = profile_binding_apply(&runtime, operation, &approval)
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::plan::PlanApprovalError>());
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+        assert_eq!(runtime.host().read(&path).await.unwrap(), b"# personal\n");
+    }
+}
+
+#[tokio::test]
+async fn interrupted_app_creation_blocks_sys_profile_before_app_receipt_exists() {
+    let (runtime, request) = profile_toggle_fixture();
+    let snap = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file("app/demo/shine.toml", b"dest='~/'\n[permissions]\nschema_version=1\n[[files]]\nsource='rc'\ntarget='.bashrc'\n".to_vec())
+        .file("app/demo/rc", b"# app startup\n".to_vec()).build();
+    let app = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snap);
+    let install = app_request(LifecycleOperation::Install, Some("demo"));
+    let plan = app.plan_apps(install.clone()).await.unwrap();
+    app.host()
+        .fail_write_after(app.context().shine_dir.join("app-manifest.toml"), 0);
+    assert!(
+        app.install_apps_approved(
+            install,
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction
+        )
+        .await
+        .is_err()
+    );
+    assert!(app_manifest(&app).await.entries.is_empty());
+    assert!(app.app_operation_journal_bytes().await.unwrap().is_some());
+    let blocked = runtime.plan_sys_profile(request).await.unwrap();
+    assert_plan_diagnostic(&blocked, "app_sys_file_ownership_conflict");
+    let recovery = app.plan_app_operation_recovery().await.unwrap();
+    app.recover_app_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .host()
+            .read(&runtime.context().home_dir.join(".bashrc"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn disabling_unrecorded_sys_profile_is_a_receipt_free_noop() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    request.enabled = false;
+    let since = runtime.host().operations().len();
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    assert!(plan.steps.iter().all(|s| s.action == PlanActionV1::None));
+    let report = runtime
+        .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.outcome.unwrap().status,
+        crate::runtime::SysItemStatus::Skipped
+    );
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+}
+
+#[tokio::test]
+async fn sys_profile_reorders_unchanged_phases_and_recovers_their_prior_order() {
+    let (runtime, request) = profile_toggle_fixture();
+    let profile = runtime.context().home_dir.join(".bashrc");
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    runtime
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    let ordered = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
+    let post = ordered.find("# >>> shine ubuntu sys post >>>").unwrap();
+    let reversed = format!(
+        "{}\n# personal\n{}\n",
+        &ordered[post..],
+        ordered[..post].trim_end()
+    );
+    for fail in [false, true] {
+        runtime
+            .host()
+            .put_file(&profile, reversed.as_bytes().to_vec());
+        let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+        if fail {
+            runtime
+                .host()
+                .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0);
+        }
+        let result = runtime
+            .set_sys_profile_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            )
+            .await;
+        let updated = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
+        assert!(
+            updated.starts_with("# >>> shine ubuntu sys pre >>>"),
+            "{updated}"
+        );
+        if fail {
+            assert!(result.is_err());
+            let edited = updated.replace("# personal", "# personal\n# later edit");
+            runtime.host().put_file(&profile, edited.into_bytes());
+            recover_pending_sys_operation(&runtime).await;
+            let restored = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
+            assert!(
+                restored.starts_with("# >>> shine ubuntu sys post >>>"),
+                "{restored}"
+            );
+            assert!(restored.contains("# later edit"));
+            assert!(
+                restored
+                    .trim_end()
+                    .ends_with("# <<< shine ubuntu sys pre <<<")
+            );
+        } else {
+            result.unwrap();
         }
     }
 }

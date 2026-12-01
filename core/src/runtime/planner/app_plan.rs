@@ -8,23 +8,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         request: &AppPlanRequest,
         sources: &AppPlanSources<'_>,
     ) -> Result<Option<PlanStepV1>> {
-        use crate::runtime::file_claims::{AppPathAliases, managed_paths};
-        use crate::runtime::secret_files::managed::rollback_path;
+        use crate::runtime::file_claims::{AppClaim, AppPathClaims, app_managed_paths};
         let sys = self.sys_managed_file_claims().await?;
-        let mut aliases = AppPathAliases::recorded(sources.manifest);
+        let mut claims = AppPathClaims::recorded(sources.manifest);
         for entry in &sources.secrets.entries {
-            for path in [entry.target.clone(), rollback_path(&entry.target)] {
-                aliases.record(path);
+            for path in AppClaim::secret_paths(&entry.target) {
+                claims.record(path);
             }
         }
         let mut conflict = async |category: &str,
                                   resource: &str,
-                                  paths: Vec<PathBuf>|
+                                  paths: Vec<AppClaim>|
                -> Result<Option<PlanStepV1>> {
             let diagnostic = if sys.overlaps(self.host(), &paths).await? {
                 "app_sys_file_ownership_conflict"
-            } else if aliases.overlaps(self.host(), &paths).await? {
-                "app_path_alias_conflict"
+            } else if let Some(code) = claims.conflict(self.host(), &paths).await? {
+                code
             } else {
                 return Ok(None);
             };
@@ -48,7 +47,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             if let Some(step) = conflict(
                 category,
                 resource,
-                managed_paths(&entry.destination, entry.backup.as_deref()),
+                app_managed_paths(&entry.destination, entry.backup.as_deref()),
             )
             .await?
             {
@@ -64,7 +63,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             if let Some(step) = conflict(
                 &entry.category,
                 "secret-file",
-                vec![entry.target.clone(), rollback_path(&entry.target)],
+                AppClaim::secret_paths(&entry.target),
             )
             .await?
             {
@@ -82,7 +81,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 if let Some(step) = conflict(
                     &category.name,
                     &file.source_rel.to_string_lossy(),
-                    managed_paths(&dest, backup.as_deref()),
+                    app_managed_paths(&dest, backup.as_deref()),
                 )
                 .await?
                 {
@@ -91,12 +90,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             for file in &category.secret_files {
                 let dest = self.secret_destination(category, &file.target)?;
-                if let Some(step) = conflict(
-                    &category.name,
-                    "secret-file",
-                    vec![rollback_path(&dest), dest],
-                )
-                .await?
+                if let Some(step) =
+                    conflict(&category.name, "secret-file", AppClaim::secret_paths(&dest)).await?
                 {
                     return Ok(Some(step));
                 }

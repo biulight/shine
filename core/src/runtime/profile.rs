@@ -250,10 +250,22 @@ pub(super) fn restore_detached_shell_loader(current: &str, original: &str) -> Op
 /// A sentinel also occurs in other installations. Only the exact loader for this
 /// configuration can be detached from a user-owned startup file.
 pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Option<String>> {
+    let Some(block) = shell_sentinel_block(content)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        block.replace("\r\n", "\n") == expected.trim_end_matches('\n'),
+        "Shell loader differs from this configuration; inspect the startup file before retrying"
+    );
+    Ok(Some(remove_shell_sentinel(content)))
+}
+
+pub(crate) fn shell_sentinel_block(content: &str) -> Result<Option<&str>> {
     if !content.contains(SHELL_SENTINEL_START) && !content.contains(SHELL_SENTINEL_END) {
         return Ok(None);
     }
-    let block = shell_sentinel_block(content).context("incomplete Shine Shell loader")?;
+    let block = crate::sentinel::find_block(content, &sentinel())
+        .context("incomplete Shine Shell loader")?;
     let (before, after) = content
         .split_once(block)
         .expect("block is a slice of content");
@@ -262,14 +274,11 @@ pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Optio
             && content.matches(SHELL_SENTINEL_END).count() == 1
             && (before.is_empty() || before == "\u{feff}" || before.ends_with('\n'))
             && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
-            && block.replace("\r\n", "\n") == expected.trim_end_matches('\n'),
-        "Shell loader differs from this configuration; inspect the startup file before retrying"
+            && block.lines().next() == Some(SHELL_SENTINEL_START)
+            && block.lines().last() == Some(SHELL_SENTINEL_END),
+        "ambiguous Shine Shell loader; inspect the startup file before retrying"
     );
-    Ok(Some(remove_shell_sentinel(content)))
-}
-
-pub(crate) fn shell_sentinel_block(content: &str) -> Option<&str> {
-    crate::sentinel::find_block(content, &sentinel())
+    Ok(Some(block))
 }
 
 impl<H: FileSystemHost> CoreRuntime<H> {
@@ -333,7 +342,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         };
         let profile = managed_shell_profile_path(&self.context.shine_dir, self.context.shell);
         let snippet = shell_config_snippet(self.context.shell, &profile, &self.context.home_dir);
-        if let Some(block) = shell_sentinel_block(&existing)
+        if let Some(block) = shell_sentinel_block(&existing)?
             && !force
             && block == snippet.trim_end_matches('\n')
         {

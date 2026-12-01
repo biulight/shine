@@ -753,6 +753,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "A newly declared JSON setting requires ownership review. Review the App install or upgrade before refreshing."
     } else if diagnostics.contains("app_strategy_backup_requires_restore") {
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
+    } else if diagnostics.contains("app_rollback_ownership_conflict") {
+        "An App destination overlaps a reserved rollback path. Review the preset destinations and installation records."
     } else if diagnostics.contains("app_path_alias_conflict") {
         "App paths alias the same file or transaction path. Review the preset destinations and installation records."
     } else if diagnostics.contains("app_sys_file_ownership_conflict") {
@@ -874,6 +876,19 @@ fn planning_input_versions(config: &Config) -> PlanningInputVersions {
         }
     }
     versions
+}
+
+pub(crate) fn print_sys_profile_preview(request: LifecyclePlanRequest, plan: PlanV1) -> Result<()> {
+    print_sys_init_preview(&plan)?;
+    if !plan.is_ready() {
+        let diagnostics = plan
+            .steps
+            .iter()
+            .flat_map(|step| step.diagnostic_codes.iter().cloned())
+            .collect();
+        bail!("{}", blocked_plan_error(&[(request, plan)], &diagnostics));
+    }
+    Ok(())
 }
 
 pub(crate) fn print_sys_init_preview(plan: &PlanV1) -> Result<()> {

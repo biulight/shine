@@ -1084,6 +1084,9 @@ pub struct SysProfileBlockFileV1 {
     pub desired: Option<ShellFileIdentityV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_owned_hash: Option<u64>,
+    /// Older journals fingerprinted blocks in a fixed phase order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered_blocks: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_owned_hash: Option<u64>,
 }

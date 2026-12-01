@@ -110,6 +110,10 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled_items)?);
         let templates =
             compose::compose_sys_profiles(&config, os_id, loaded, enabled_items, sys_shell).await?;
+        anyhow::ensure!(
+            !self.sys_startup_conflict(os_id, false).await?,
+            "App and Sys claim overlapping startup paths"
+        );
         install_sys_profile_loader_with_templates(
             self.host(),
             &config,
@@ -127,6 +131,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         request: crate::runtime::SysInitPlanRequest,
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysItemOutcome> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _guard = self.acquire_sys_lifecycle_operation().await?;
         approval.validate(&self.plan_sys_init(request.clone()).await?)?;
         for requirement in self.sys_base_profile_requirements(&request.os_id)? {
@@ -197,18 +202,11 @@ where
         + crate::runtime::PrivilegedFileSystemHost
         + crate::runtime::SplitDnsHost,
 {
-    pub(crate) async fn set_sys_profile_state(
-        &self,
-        request: SysProfileStateRequest,
-    ) -> Result<SysProfileStateReport> {
-        self.set_sys_profile_state_with_approval(request, None)
-            .await
-    }
-
     pub(crate) async fn set_sys_profile_state_with_approval(
         &self,
-        request: SysProfileStateRequest,
-        approval: Option<(&crate::plan::PlanV1, &crate::plan::PlanApprovalV1)>,
+        request: crate::runtime::SysProfilePlanRequest,
+        plan: &crate::plan::PlanV1,
+        approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysProfileStateReport> {
         let loaded = self.load_sys_preset(&request.os_id).await?;
         let item = loaded
@@ -237,6 +235,22 @@ where
         let mut manifest =
             super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
+        if !request.enabled
+            && !manifest
+                .entries
+                .iter()
+                .any(|e| e.os_id == request.os_id && e.item_id == request.item_id)
+        {
+            return Ok(SysProfileStateReport {
+                outcome: Some(SysItemOutcome {
+                    item_id: item.id.clone(),
+                    label: item.label.clone(),
+                    status: SysItemStatus::Skipped,
+                    detail: "no recorded shell integration".into(),
+                    logs: Vec::new(),
+                }),
+            });
+        }
         if !self.sys_capability_trusted(&request.os_id, item, TrustCapabilityV1::SysProfileCode)? {
             bail!(
                 "sys item `{}` profile code requires scoped external-code trust; run `shine trust grant sys/{}` after review",
@@ -272,12 +286,9 @@ where
         }
         let enabled =
             compose::enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
-        if request.dry_run {
-            return Ok(SysProfileStateReport { outcome: None });
-        }
         let shell: &'static str = self.context().shell.into();
-        let outcome = if let Some((plan, approval)) = approval {
-            self.install_composed_sys_profile_transactional(
+        let outcome = self
+            .install_composed_sys_profile_transactional(
                 &request.os_id,
                 &loaded,
                 &enabled,
@@ -288,15 +299,7 @@ where
                 plan,
                 approval,
             )
-            .await?
-        } else {
-            let outcome = self
-                .install_composed_sys_profile(&request.os_id, &loaded, &enabled, shell, false)
-                .await?;
-            super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, &manifest)
-                .await?;
-            outcome
-        };
+            .await?;
         Ok(SysProfileStateReport {
             outcome: Some(outcome),
         })
@@ -319,10 +322,29 @@ where
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled)?);
         let templates =
             compose::compose_sys_profiles(&config, os_id, loaded, enabled, sys_shell).await?;
-        let changes =
-            planned_sys_profile_block_changes(self.host(), &config, os_id, sys_shell).await?;
+        let changes = planned_sys_profile_block_changes(
+            self.host(),
+            &config.home_dir,
+            config.shell_type,
+            os_id,
+        )
+        .await?;
         // The user-editable active/base/new/merge profile set retains its
         // existing explicit, non-transactional three-way-merge classification.
+        if !changes.is_empty() {
+            let paths = changes
+                .iter()
+                .flat_map(|change| [&change.file.destination, &change.file.rollback])
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                !self
+                    .app_file_claims()
+                    .await?
+                    .overlaps(self.host(), &paths)
+                    .await?,
+                "App and Sys claim overlapping startup file or transaction paths"
+            );
+        }
         let file_update = install_sys_profile_files_with_templates(
             self.host(),
             &config,
@@ -417,101 +439,142 @@ struct PlannedSysProfileBlockChange {
     desired: Option<Vec<u8>>,
 }
 
-async fn planned_sys_profile_block_changes(
-    host: &impl FileSystemHost,
-    config: &SysProfileRuntimeConfig,
+fn startup_files(
+    home_dir: &Path,
+    shell_type: ShellType,
     os_id: &str,
-    sys_shell: &str,
-) -> Result<Vec<PlannedSysProfileBlockChange>> {
-    let plans = match os_id {
-        "macos" => vec![(config.home_dir.join(".zshrc"), None, true)],
-        "ubuntu" | "arch" if config.shell_type == ShellType::Bash => vec![
-            (config.home_dir.join(".bashrc"), Some("bash"), true),
-            (config.home_dir.join(".zshrc"), None, false),
+) -> Vec<(PathBuf, Option<&'static str>, bool)> {
+    match os_id {
+        "macos" => vec![(home_dir.join(".zshrc"), None, true)],
+        "ubuntu" | "arch" if shell_type == ShellType::Bash => vec![
+            (home_dir.join(".bashrc"), Some("bash"), true),
+            (home_dir.join(".zshrc"), None, false),
         ],
-        "ubuntu" | "arch" if config.shell_type == ShellType::Zsh => vec![
-            (config.home_dir.join(".zshrc"), Some("zsh"), true),
-            (config.home_dir.join(".bashrc"), None, false),
+        "ubuntu" | "arch" if shell_type == ShellType::Zsh => vec![
+            (home_dir.join(".zshrc"), Some("zsh"), true),
+            (home_dir.join(".bashrc"), None, false),
         ],
         "windows" => vec![
             (
-                config
-                    .home_dir
-                    .join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+                home_dir.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
                 None,
                 true,
             ),
             (
-                config
-                    .home_dir
-                    .join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
+                home_dir.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
                 None,
                 true,
             ),
         ],
-        _ => {
-            let _ = sys_shell;
-            Vec::new()
-        }
-    };
+        _ => Vec::new(),
+    }
+}
+
+async fn planned_sys_profile_block_changes(
+    host: &impl crate::runtime::FileSystemObservationHost,
+    home_dir: &Path,
+    shell_type: ShellType,
+    os_id: &str,
+) -> Result<Vec<PlannedSysProfileBlockChange>> {
+    let plans = startup_files(home_dir, shell_type, os_id);
     let mut changes = Vec::new();
     for (destination, shell_name, install) in plans {
-        let (previous_bytes, previous_mode) = match host.metadata(&destination).await {
-            Ok(metadata) if metadata.kind == crate::runtime::FileKind::File => (
-                Some(
-                    host.read(&destination)
-                        .await
-                        .map_err(|error| error.into_anyhow("reading Sys profile blocks"))?,
-                ),
-                metadata.unix_mode,
-            ),
-            Ok(_) => bail!(
-                "Sys profile path {} is not a regular file",
-                destination.display()
-            ),
-            Err(error) if error.is_not_found() => (None, None),
-            Err(error) => return Err(error.into_anyhow("inspecting Sys profile blocks")),
-        };
-        let previous_content = previous_bytes
-            .as_deref()
-            .map(std::str::from_utf8)
-            .transpose()
-            .context("Sys profile is not UTF-8")?
-            .unwrap_or_default();
-        let desired_content =
-            blocks::desired_sys_profile_content(previous_content, os_id, shell_name, install)?;
-        if previous_content == desired_content {
-            continue;
+        if let Some(change) =
+            sys_profile_block_change(host, destination, shell_name, install, os_id).await?
+        {
+            changes.push(change);
         }
-        let desired = (!desired_content.trim().is_empty()).then(|| desired_content.into_bytes());
-        if previous_bytes.as_deref() == desired.as_deref() {
-            continue;
-        }
-        let previous_identity = previous_bytes.as_ref().map(|bytes| ShellFileIdentityV1 {
-            content_hash: crate::install::hash_content(bytes),
-            unix_mode: previous_mode,
-        });
-        let desired_identity = desired.as_ref().map(|bytes| ShellFileIdentityV1 {
-            content_hash: crate::install::hash_content(bytes),
-            unix_mode: previous_mode.or(Some(0o644)),
-        });
-        changes.push(PlannedSysProfileBlockChange {
-            file: SysProfileBlockFileV1 {
-                rollback: managed_file_rollback_path(&destination),
-                destination,
-                previous: previous_identity,
-                desired: desired_identity,
-                previous_owned_hash: blocks::sys_owned_blocks_hash(previous_content, os_id),
-                desired_owned_hash: desired.as_deref().and_then(|bytes| {
-                    std::str::from_utf8(bytes)
-                        .ok()
-                        .and_then(|content| blocks::sys_owned_blocks_hash(content, os_id))
-                }),
-            },
-            desired,
-        });
     }
     Ok(changes)
+}
+
+async fn sys_profile_block_change(
+    host: &impl crate::runtime::FileSystemObservationHost,
+    destination: PathBuf,
+    shell_name: Option<&str>,
+    install: bool,
+    os_id: &str,
+) -> Result<Option<PlannedSysProfileBlockChange>> {
+    let (previous_bytes, previous_mode) = match host.metadata(&destination).await {
+        Ok(metadata) if metadata.kind == crate::runtime::FileKind::File => (
+            Some(
+                host.read(&destination)
+                    .await
+                    .map_err(|error| error.into_anyhow("reading Sys profile blocks"))?,
+            ),
+            metadata.unix_mode,
+        ),
+        Ok(_) => bail!(
+            "Sys profile path {} is not a regular file",
+            destination.display()
+        ),
+        Err(error) if error.is_not_found() => (None, None),
+        Err(error) => return Err(error.into_anyhow("inspecting Sys profile blocks")),
+    };
+    let previous_content = previous_bytes
+        .as_deref()
+        .map(std::str::from_utf8)
+        .transpose()
+        .context("Sys profile is not UTF-8")?
+        .unwrap_or_default();
+    let desired_content =
+        blocks::desired_sys_profile_content(previous_content, os_id, shell_name, install)?;
+    if previous_content == desired_content {
+        return Ok(None);
+    }
+    let desired_owned_hash = blocks::sys_owned_blocks_hash(&desired_content, os_id, true)?;
+    let desired = (!desired_content.trim().is_empty()).then(|| desired_content.into_bytes());
+    if previous_bytes.as_deref() == desired.as_deref() {
+        return Ok(None);
+    }
+    let previous_identity = previous_bytes.as_ref().map(|bytes| ShellFileIdentityV1 {
+        content_hash: crate::install::hash_content(bytes),
+        unix_mode: previous_mode,
+    });
+    let desired_identity = desired.as_ref().map(|bytes| ShellFileIdentityV1 {
+        content_hash: crate::install::hash_content(bytes),
+        unix_mode: previous_mode.or(Some(0o644)),
+    });
+    Ok(Some(PlannedSysProfileBlockChange {
+        file: SysProfileBlockFileV1 {
+            rollback: managed_file_rollback_path(&destination),
+            destination,
+            previous: previous_identity,
+            desired: desired_identity,
+            ordered_blocks: true,
+            previous_owned_hash: blocks::sys_owned_blocks_hash(previous_content, os_id, true)?,
+            desired_owned_hash,
+        },
+        desired,
+    }))
+}
+
+impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn sys_startup_conflict(
+        &self,
+        os_id: &str,
+        transactional: bool,
+    ) -> Result<bool> {
+        let files = startup_files(&self.context().home_dir, self.context().shell, os_id);
+        if files.is_empty() {
+            return Ok(false);
+        }
+        let app = self.app_file_claims().await?;
+        for (destination, shell, install) in files {
+            let mut paths = vec![destination.clone()];
+            if transactional {
+                paths.push(managed_file_rollback_path(&destination));
+            }
+            if app.overlaps(self.host(), &paths).await?
+                && sys_profile_block_change(self.host(), destination, shell, install, os_id)
+                    .await?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn require_external_code_permission(
