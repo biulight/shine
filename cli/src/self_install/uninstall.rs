@@ -5,13 +5,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use shine_core::{
-    lifecycle::LifecycleOperation,
+    lifecycle::{LifecycleOperation, LifecycleStatus},
     plan::{PlanActionV1, PlanV1},
-    runtime::{
-        AppPlanRequest, CoreRuntime, FileSystemHost, RealHost, ShellPlanRequest, SysRunManifest,
-    },
+    runtime::{CoreRuntime, FileSystemHost, RealHost, ShellPlanRequest, SysRunManifest},
 };
 use std::{
+    collections::BTreeSet,
     io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
@@ -82,27 +81,22 @@ fn has_work(plan: PlanV1, domain: &str) -> Result<bool> {
     Ok(plan.steps.iter().any(|s| {
         s.action != PlanActionV1::None
             && !(s.action == PlanActionV1::Preserve
-                && s.target == domain
+                && (s.target == domain
+                    || s.diagnostic_codes
+                        .iter()
+                        .any(|c| c.starts_with("app_cache_retained_for_")))
                 && s.resource.as_deref() == Some("preset-cache"))
     }))
 }
 
-async fn inventory(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -> Result<Work> {
+async fn inventory(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+    os: &str,
+    skipped: &BTreeSet<PathBuf>,
+) -> Result<Work> {
     check_recovery(config)?;
-    let app = has_work(
-        runtime
-            .plan_apps(AppPlanRequest {
-                operation: LifecycleOperation::Uninstall,
-                target: None,
-                purge: true,
-                force: false,
-                prune_stale: false,
-                adopt_json_keys: Default::default(),
-                input_versions: Default::default(),
-            })
-            .await?,
-        "app",
-    )?;
+    let app = has_work(runtime.inventory_app_uninstall(skipped).await?, "app")?;
     let shell = has_work(
         runtime
             .plan_shells(ShellPlanRequest {
@@ -137,9 +131,27 @@ async fn inventory(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -
     })
 }
 
-async fn run_domains(config: &Config, work: &Work, dry_run: bool, yes: bool) -> Result<()> {
+async fn run_domains(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+    work: &Work,
+    dry_run: bool,
+    yes: bool,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut skipped = BTreeSet::new();
     if work.app {
-        apps::handle_uninstall_approved(config, None, false, dry_run, yes).await?;
+        let result = apps::uninstall_reviewed(config, None, false, dry_run, yes).await?;
+        for outcome in result.outcomes {
+            if outcome.status == LifecycleStatus::Skipped
+                && outcome.resource.as_deref() == Some("purge")
+                && outcome
+                    .diagnostic_codes
+                    .iter()
+                    .any(|code| code.starts_with("app_cache_retained_for_"))
+            {
+                skipped.insert(runtime.context().presets_dir.join(outcome.target));
+            }
+        }
     }
     if work.shell {
         shells::handle_uninstall_approved(config, None, dry_run, yes).await?;
@@ -150,7 +162,7 @@ async fn run_domains(config: &Config, work: &Work, dry_run: bool, yes: bool) -> 
     for proxy in &work.proxies {
         env::proxy::review_self_removal(config, proxy, dry_run, yes).await?;
     }
-    Ok(())
+    Ok(skipped)
 }
 
 // A receipt, grant or fingerprint key is collectible only after its owner is idle.
@@ -403,7 +415,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     let config = Config::load_read_only().await?;
     let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     let os = sys::detect_os_id().await?;
-    let work = inventory(&config, &runtime, &os).await?;
+    let work = inventory(&config, &runtime, &os, &BTreeSet::new()).await?;
     let preview = Cleanup::capture(&config, &runtime, &os).await?;
     println!(
         "Shine uninstall · configuration {}",
@@ -436,7 +448,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             bail!("protected program requires manual removal before cleanup");
         }
     }
-    run_domains(&config, &work, true, false).await?;
+    run_domains(&config, &runtime, &work, true, false).await?;
     #[cfg(windows)]
     if current_tracked {
         println!(
@@ -455,14 +467,14 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             "legacy service is account-wide; verify and run shine clear serve separately"
         );
     }
-    run_domains(&config, &work, false, yes).await?;
+    let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
     if legacy {
         confirm_removal("Remove the displayed legacy service?", yes)?;
         legacy_serve::handle_uninstall().await?;
     }
     let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     ensure!(
-        !inventory(&config, &runtime, &os).await?.any(),
+        !inventory(&config, &runtime, &os, &skipped).await?.any(),
         "managed work remains; retry before removing the program"
     );
     ensure!(
@@ -497,7 +509,9 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         );
         let runtime = core_runtime::from_config_for_cleanup(&current_config).await?;
         ensure!(
-            !inventory(&current_config, &runtime, &os).await?.any()
+            !inventory(&current_config, &runtime, &os, &skipped)
+                .await?
+                .any()
                 && Cleanup::capture(&current_config, &runtime, &os).await? == cleanup,
             "installation changed during review; retry"
         );

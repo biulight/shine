@@ -92,6 +92,21 @@ pub(super) fn cache_cleanup_lines(
         return Vec::new();
     }
     let mut lines = Vec::new();
+    for code in &outcome.diagnostic_codes {
+        let reason = match code.as_str() {
+            "app_cache_retained_for_app" => {
+                "an App receipt covered this location at the start of uninstall"
+            }
+            "app_cache_retained_for_sys" => "a Sys file or transaction still needs this location",
+            "app_cache_retained_for_shell_recovery" => "a Shell operation needs recovery",
+            "app_cache_retained_for_overlay" => "it overlaps the configured preset overlay",
+            _ => continue,
+        };
+        lines.push(format!(
+            "  ·  Skipped {} preset cache cleanup because {reason}. Move files you need to keep outside the cache.",
+            crate::output::escape_controls(&outcome.target)
+        ));
+    }
     for (effect, text) in [
         (
             LifecycleEffect::CacheRemovePreviewed,

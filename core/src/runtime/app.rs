@@ -8,6 +8,7 @@ mod artifact;
 mod assessment;
 #[cfg(test)]
 mod assessment_tests;
+pub(super) mod cache;
 #[cfg(test)]
 mod execution_tests;
 mod generator;
@@ -488,10 +489,11 @@ where
     pub(crate) async fn uninstall_apps(
         &self,
         request: AppUninstallLifecycleRequest,
+        plan: &PlanV1,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
-        self.uninstall_apps_inner(request, None, observer, interaction)
+        self.uninstall_apps_inner(request, plan, None, observer, interaction)
             .await
     }
 
@@ -506,6 +508,7 @@ where
     ) -> Result<AppLifecycleReport> {
         self.uninstall_apps_inner(
             request,
+            plan,
             Some(ApprovedAppUninstall {
                 plan,
                 approval,
@@ -1079,14 +1082,13 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn reconcile_app_cache(
         &self,
         request: AppCacheRequest,
+        plan: Option<&PlanV1>,
     ) -> Result<LifecycleOutcomeV1> {
         let target = request.prefix.trim_end_matches('/');
         let mut changed = false;
-        for (logical, bytes) in self
-            .presets
-            .iter_files()
-            .filter(|(logical, _)| *logical == target || logical.starts_with(&format!("{target}/")))
-        {
+        for (logical, bytes) in self.presets.iter_files().filter(|(logical, _)| {
+            !request.purge && (*logical == target || logical.starts_with(&format!("{target}/")))
+        }) {
             let destination = self.context.presets_dir.join(logical);
             if request.remove {
                 match self.host.metadata(&destination).await {
@@ -1103,9 +1105,32 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     Err(error) => return Err(error.into_anyhow("inspecting app preset cache")),
                 }
             } else {
+                let overwrite = if let Some(plan) = plan {
+                    let relative = logical
+                        .strip_prefix(target)
+                        .unwrap_or(logical)
+                        .trim_start_matches('/');
+                    let resource = format!("preset-cache:{relative}");
+                    let step = plan
+                        .steps
+                        .iter()
+                        .find(|step| {
+                            step.target == target
+                                && step.resource.as_deref() == Some(resource.as_str())
+                        })
+                        .context("missing App cache plan step")?;
+                    match step.action {
+                        PlanActionV1::None => continue,
+                        PlanActionV1::Create => false,
+                        PlanActionV1::Update => true,
+                        _ => bail!("App cache write was not approved"),
+                    }
+                } else {
+                    request.overwrite
+                };
                 let current = self.host.read(&destination).await;
                 let differs = match current {
-                    Ok(_) if !request.overwrite => false,
+                    Ok(_) if !overwrite => false,
                     Ok(current) => current != *bytes,
                     Err(error) if error.is_not_found() => true,
                     Err(error) => return Err(error.into_anyhow("reading app preset cache")),
@@ -1416,6 +1441,18 @@ mod lifecycle_tests {
         runtime
             .host()
             .put_file(home_dir.join("other"), b"other".to_vec());
+        let plan = runtime
+            .plan_apps(crate::runtime::AppPlanRequest {
+                operation: LifecycleOperation::Uninstall,
+                target: Some("demo".into()),
+                force: false,
+                purge: false,
+                prune_stale: false,
+                adopt_json_keys: Default::default(),
+                input_versions: Default::default(),
+            })
+            .await
+            .unwrap();
         let removed = runtime
             .uninstall_apps(
                 AppUninstallLifecycleRequest {
@@ -1424,6 +1461,7 @@ mod lifecycle_tests {
                     force: false,
                     purge: false,
                 },
+                &plan,
                 &mut observer,
                 &mut interaction,
             )

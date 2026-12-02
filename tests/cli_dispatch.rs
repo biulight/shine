@@ -11210,6 +11210,74 @@ fn self_uninstall_hands_off_protected_program_before_cleanup() {
 
 #[cfg(unix)]
 #[test]
+fn self_uninstall_keeps_restored_cache_files_through_both_inventory_checks() {
+    for relative in [false, true] {
+        let fixture = Fixture::new();
+        let paths = uninstall_manager_path(&fixture);
+        let project = fixture.0.join("shine.config.toml");
+        fs::write(&project, "schema_version=2\npresets_dir='source'\n").unwrap();
+        let cat = fixture.0.join("source/app/demo");
+        fs::create_dir_all(&cat).unwrap();
+        fs::write(
+            cat.join("shine.toml"),
+            "dest='~/demo'\n[[files]]\nsource='config'\n",
+        )
+        .unwrap();
+        fs::write(cat.join("config"), "managed").unwrap();
+        let installed = fixture.0.join("home/demo/config");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "original").unwrap();
+        let state = fixture.0.join("state");
+        let config_dir = if relative {
+            std::path::Path::new("state")
+        } else {
+            state.as_path()
+        };
+        let run = |args: &[&str]| {
+            fixture
+                .command()
+                .env("PATH", &paths)
+                .env("SHINE_CONFIG_DIR", config_dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let copy = fixture.0.join("installed/shine");
+        let result = run(&["self", "install", "--dest", copy.to_str().unwrap()]);
+        assert!(result.status.success(), "{config_dir:?}: {result:?}");
+        let result = run(&["app", "install", "demo", "--yes"]);
+        assert!(result.status.success(), "{config_dir:?}: {result:?}");
+        // Recreate an older receipt whose target and sibling backup are inside the cache.
+        let root = state.join("presets/app");
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("other/extra"), "cache").unwrap();
+        let restored = root.join("demo/config");
+        fs::rename(installed.parent().unwrap(), restored.parent().unwrap()).unwrap();
+        let receipt = state.join("app-manifest.toml");
+        let text = fs::read_to_string(&receipt).unwrap();
+        assert!(text.contains(installed.to_str().unwrap()));
+        fs::write(
+            &receipt,
+            text.replace(installed.to_str().unwrap(), restored.to_str().unwrap()),
+        )
+        .unwrap();
+        fs::write(&project, "schema_version=2\n").unwrap();
+        let result = run(&["self", "uninstall", "--yes"]);
+        assert_eq!(fs::read(&restored).unwrap(), b"original");
+        assert!(!root.join("demo/config.shine.bak").exists());
+        assert!(!root.join("other").exists());
+        assert!(!receipt.exists());
+        assert!(
+            result.status.success(),
+            "{config_dir:?}, program remains={}: {result:?}",
+            copy.exists()
+        );
+        assert!(!copy.exists() && !state.join("self-installed.json").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn self_uninstall_reviews_owned_copy_and_stops_before_final_cleanup_on_conflict() {
     let fixture = Fixture::new();
     let paths = uninstall_manager_path(&fixture);

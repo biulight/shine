@@ -665,7 +665,12 @@ bugs. Check this list before changing the modules named in each entry.
   profile changes, managed operations and recovery share the Sys lock. Internal helpers reuse the
   outer guard. Shell install, upgrade, uninstall, recovery and completion take the App lock before
   the Shell lock. They check profile writes against App and Sys receipts and pending file transactions.
-  App and Sys also reserve the destination and rollback entries of pending Shell profile actions.
+  Shell cache transactions check both destination and rollback against App and Sys claims
+  during planning, preparation and recovery. App and Sys reserve both entries of pending Shell
+  profile and cache actions. App cache writes follow the reviewed per-file action. App cache
+  cleanup skips overlapping categories based on receipts, recovery paths and overlays at
+  review. Preview and execution keep that decision even after restoring backups and removing
+  receipts. New App targets and their sibling backups cannot enter disposable caches.
   Journaled changes check their rollback paths. Install and uninstall bind the desired profile
   bytes, including source commands retained from other categories. Uninstall preview checks the
   same Plan readiness as apply. Completion checks the Shell journal before refreshing any file.

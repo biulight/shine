@@ -83,14 +83,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 )
                 .with_diagnostic_code("app_external_preset_cache_preserved")
             } else {
-                self.reconcile_app_cache(AppCacheRequest {
-                    prefix: format!("app/{}", category.name),
-                    dry_run: request.dry_run,
-                    remove: false,
-                    purge: false,
-                    // Embedded cache refresh follows the current binary.
-                    overwrite: true,
-                })
+                self.reconcile_app_cache(
+                    AppCacheRequest {
+                        prefix: format!("app/{}", category.name),
+                        dry_run: request.dry_run,
+                        remove: false,
+                        purge: false,
+                        overwrite: request.force,
+                    },
+                    plan,
+                )
                 .await?
             };
             report.lifecycle.push(cache);

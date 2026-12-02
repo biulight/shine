@@ -217,13 +217,16 @@ where
             categories.append(&mut loaded);
             if !self.context.is_external_presets {
                 let _ = self
-                    .reconcile_app_cache(AppCacheRequest {
-                        prefix: format!("app/{category}"),
-                        dry_run: false,
-                        remove: false,
-                        purge: false,
-                        overwrite: true,
-                    })
+                    .reconcile_app_cache(
+                        AppCacheRequest {
+                            prefix: format!("app/{category}"),
+                            dry_run: false,
+                            remove: false,
+                            purge: false,
+                            overwrite: true,
+                        },
+                        Some(&prepared.plan),
+                    )
                     .await?;
             }
         }

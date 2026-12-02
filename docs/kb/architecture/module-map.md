@@ -90,6 +90,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/app/lifecycle/{install,remove}.rs` | App preparation, per-file apply/receipt commit and finalization; caller retains lifecycle lock and exact approval |
 | `core/src/runtime/app/refresh.rs` | Direct orchestration of explicit refresh; per-file continuation and final receipt-before-hook completion under the approved caller |
 | `core/src/runtime/app/refresh_selection.rs` | Shared pure generated-file selection and exact receipt admission for planning and execution; each caller retains fresh capture and error ordering |
+| `core/src/runtime/app/cache.rs` | Cache boundaries and per-category cleanup scopes for App planning |
 | `core/src/runtime/app/upgrade.rs` | Upgrade phases under the lifecycle lock; typed unjournaled/update/relocation completion retains transaction guards through receipt save and commit |
 | `core/src/runtime/shell_launch.rs` | Installed-receipt Live Bun preparation under the operation lock; typed launch description |
 | `core/src/runtime/app_metadata.rs` | App snapshot parsing and effective destinations, including legacy `shine-dest` compatibility and shared parent-component rejection |

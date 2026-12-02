@@ -17,10 +17,24 @@ pub async fn handle_uninstall_approved(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
-    let mut renderer = TerminalRenderer::stdio();
-    handle_uninstall_with_reporter(config, category, force, dry_run, yes, &mut renderer)
+    uninstall_reviewed(config, category, force, dry_run, yes)
         .await
-        .and_then(|result| crate::uninstall::check_completion(&result, dry_run))
+        .map(|_| ())
+}
+
+pub(crate) async fn uninstall_reviewed(
+    config: &Config,
+    category: Option<&str>,
+    force: bool,
+    dry_run: bool,
+    yes: bool,
+) -> Result<LifecycleResultV1> {
+    let mut renderer = TerminalRenderer::stdio();
+    let result =
+        handle_uninstall_with_reporter(config, category, force, dry_run, yes, &mut renderer)
+            .await?;
+    crate::uninstall::check_completion(&result, dry_run)?;
+    Ok(result)
 }
 
 #[cfg(test)]

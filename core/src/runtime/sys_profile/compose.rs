@@ -11,6 +11,8 @@ use crate::runtime::{
     LoadedSysPreset, SysManifest, SysProfilePhase, SysShellIntegration, SysShellKind,
 };
 
+pub(super) const SECTION_PREFIX: &str = "# shine sys/";
+
 pub(crate) struct ComposedSysProfiles {
     pub(crate) pre: Vec<u8>,
     pub(crate) post: Vec<u8>,
@@ -62,24 +64,50 @@ pub(super) async fn compose_sys_profiles(
     Ok(ComposedSysProfiles { pre, post })
 }
 
-pub(super) fn enabled_profile_items(
-    manifest: &SysManifest,
-    entries: &[crate::runtime::SysRunEntry],
-    os_id: &str,
-) -> BTreeSet<String> {
-    entries
-        .iter()
-        .filter(|entry| {
+impl<H: crate::runtime::FileSystemObservationHost> crate::runtime::CoreRuntime<H> {
+    pub(in crate::runtime) async fn enabled_profile_items(
+        &self,
+        manifest: &SysManifest,
+        entries: &[crate::runtime::SysRunEntry],
+        os_id: &str,
+        disabling: Option<&str>,
+    ) -> Result<BTreeSet<String>> {
+        let mut enabled = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        let mut plain = BTreeSet::new();
+        for entry in entries.iter().filter(|entry| {
             entry.os_id == os_id
                 && !entry.managed
                 && entry.profile_enabled
-                && manifest
-                    .items
-                    .iter()
-                    .any(|item| item.id == entry.item_id && !item.shell.is_empty())
-        })
-        .map(|entry| entry.item_id.clone())
-        .collect()
+                && disabling != Some(entry.item_id.as_str())
+        }) {
+            let item = manifest.items.iter().find(|item| {
+                item.id == entry.item_id && item.mode == crate::runtime::SysItemMode::Init
+            });
+            match item {
+                Some(item) if !item.shell.is_empty() => {
+                    enabled.insert(entry.item_id.clone());
+                }
+                Some(_) => {
+                    plain.insert(entry.item_id.clone());
+                }
+                None => {
+                    missing.insert(entry.item_id.clone());
+                }
+            }
+        }
+        // Legacy receipts default to enabled even for installers that never had an integration.
+        if !plain.is_empty() {
+            let sections = self.recorded_profile_sections(os_id).await?;
+            missing.extend(plain.intersection(&sections).cloned());
+        }
+        if !missing.is_empty() {
+            bail!(
+                "cannot rebuild enabled Sys integrations {missing:?}. Restore their preset definitions before refreshing the profile."
+            );
+        }
+        Ok(enabled)
+    }
 }
 
 async fn read_base_profile(
@@ -260,7 +288,7 @@ fn append_section(target: &mut Vec<u8>, item_id: &str, rendered: &str) {
     if !target.is_empty() {
         target.push(b'\n');
     }
-    target.extend_from_slice(format!("# shine sys/{item_id}\n").as_bytes());
+    target.extend_from_slice(format!("{SECTION_PREFIX}{item_id}\n").as_bytes());
     target.extend_from_slice(rendered.as_bytes());
     if !target.ends_with(b"\n") {
         target.push(b'\n');

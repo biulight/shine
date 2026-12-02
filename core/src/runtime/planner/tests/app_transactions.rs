@@ -51,28 +51,29 @@ async fn assert_no_app_journal(runtime: &CoreRuntime<InMemoryHost>) {
     assert!(error.is_not_found(), "{error:?}");
 }
 
+struct DenyAdmin;
+impl RuntimeInteraction for DenyAdmin {
+    fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
+        Ok(default)
+    }
+    fn authorize_admin<'a>(
+        &'a mut self,
+        _count: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn select_many(
+        &mut self,
+        _code: &'static str,
+        _choices: &[String],
+        defaults: &[String],
+    ) -> Result<Vec<String>> {
+        Ok(defaults.to_vec())
+    }
+}
+
 #[tokio::test]
 async fn whole_app_cleanup_retains_failed_receipts_until_approved_retry() {
-    struct DenyAdmin;
-    impl RuntimeInteraction for DenyAdmin {
-        fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
-            Ok(default)
-        }
-        fn authorize_admin<'a>(
-            &'a mut self,
-            _count: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-            Box::pin(async { Ok(false) })
-        }
-        fn select_many(
-            &mut self,
-            _code: &'static str,
-            _choices: &[String],
-            defaults: &[String],
-        ) -> Result<Vec<String>> {
-            Ok(defaults.to_vec())
-        }
-    }
     let runtime = runtime(privileged_static_copy_app_snapshot());
     let (destination, backup) =
         seed_privileged_static_copy_app(&runtime, b"managed", Some(b"original")).await;
@@ -2341,4 +2342,225 @@ async fn approved_forced_app_uninstall_journals_backup_restoration() {
     );
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
+}
+
+#[tokio::test]
+async fn app_cache_cleanup_respects_initial_receipts_and_continues_other_removals() {
+    for case in ["clean", "modified", "backup", "denied", "json"] {
+        let runtime = runtime(static_copy_app_snapshot(b"managed"));
+        let (outside, _) = seed_static_copy_app(&runtime, b"managed", None).await;
+        let root = runtime.context().presets_dir.join("app");
+        let file = root.join("demo/config.toml");
+        let backup = crate::install::backup_path(&file);
+        let extra = root.join("another/extra");
+        runtime.host().put_file(&extra, b"edited cache".to_vec());
+        let content = match case {
+            "modified" => b"personal".as_slice(),
+            "json" => br#"{"personal":1}"#,
+            _ => b"managed",
+        };
+        runtime.host().put_file(&file, content.to_vec());
+        let mut manifest = app_manifest(&runtime).await;
+        let mut entry = manifest.entries[0].clone();
+        entry.source = "app/demo/legacy".into();
+        entry.destination = file.clone();
+        entry.requires_admin = case == "denied";
+        if case == "backup" {
+            entry.backup = Some(backup.clone());
+            runtime.host().put_file(&backup, b"original".to_vec());
+        }
+        if case == "json" {
+            entry.install_strategy = crate::install::AppInstallStrategy::JsonMerge {
+                managed_keys: vec![],
+                personal_keys: BTreeSet::from(["personal".into()]),
+            };
+        }
+        manifest.entries.push(entry.clone());
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let cached = root.join("demo/extra");
+        runtime.host().put_file(&cached, b"same category".to_vec());
+        let mut request = app_request(LifecycleOperation::Uninstall, None);
+        request.purge = true;
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert!(plan.is_ready(), "{case}: {plan:?}");
+        assert_plan_diagnostic(&plan, "app_cache_retained_for_app");
+        let report = runtime
+            .uninstall_apps_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &mut crate::runtime::NullObserver,
+                &mut DenyAdmin,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.host().read(&outside).await.is_err(), "{case}");
+        assert!(runtime.host().read(&extra).await.is_err(), "{case}");
+        assert_eq!(
+            runtime.host().read(&cached).await.unwrap(),
+            b"same category"
+        );
+        match case {
+            "clean" => assert!(runtime.host().read(&file).await.is_err()),
+            "backup" => {
+                assert_eq!(runtime.host().read(&file).await.unwrap(), b"original");
+                assert!(runtime.host().read(&backup).await.is_err());
+            }
+            _ => assert_eq!(runtime.host().read(&file).await.unwrap(), content),
+        }
+        if matches!(case, "denied" | "modified") {
+            assert_eq!(app_manifest(&runtime).await.entries, vec![entry]);
+        } else {
+            assert!(app_manifest(&runtime).await.entries.is_empty());
+        }
+        assert!(report.lifecycle.outcomes.iter().any(|s| {
+            s.diagnostic_codes
+                .iter()
+                .any(|c| c == "app_cache_retained_for_app")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn self_uninstall_inventory_still_detects_new_categories_and_receipts() {
+    let runtime = runtime(static_copy_app_snapshot(b"managed"));
+    let root = runtime.context().presets_dir.join("app");
+    let skipped = BTreeSet::from([root.clone(), root.join("demo")]);
+    runtime
+        .host()
+        .put_file(root.join("demo/restored"), b"original".to_vec());
+    let next = runtime
+        .inventory_app_uninstall(&BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(next.steps.iter().any(|s| s.target == "app"
+        && s.action == PlanActionV1::Remove
+        && s.resource.as_deref() == Some("preset-cache")));
+    runtime
+        .host()
+        .put_file(root.join("new/extra"), b"cache".to_vec());
+    seed_static_copy_app(&runtime, b"managed", None).await;
+    let recheck = runtime.inventory_app_uninstall(&skipped).await.unwrap();
+    for (target, resource, action) in [
+        ("app/demo", "preset-cache", PlanActionV1::Preserve),
+        ("app/new", "preset-cache", PlanActionV1::Remove),
+        ("app/demo", "config.toml", PlanActionV1::Remove),
+    ] {
+        assert!(
+            recheck.steps.iter().any(|s| s.target == target
+                && s.resource.as_deref() == Some(resource)
+                && s.action == action),
+            "{recheck:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_and_relocated_app_targets_cannot_enter_cache_through_an_alias() {
+    let snap = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "app/demo/shine.toml",
+            b"dest='~/alias'\n[permissions]\nschema_version=1\n[[files]]\nsource='config.toml'\n"
+                .to_vec(),
+        )
+        .file("app/demo/config.toml", b"managed".to_vec())
+        .build();
+    let runtime = runtime(snap);
+    let root = runtime.context().presets_dir.join("app/another");
+    runtime.host().create_dir_all(&root).await.unwrap();
+    runtime
+        .host()
+        .symlink(&root, &runtime.context().home_dir.join("alias"))
+        .await
+        .unwrap();
+    for operation in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
+        if operation == LifecycleOperation::Upgrade {
+            seed_static_copy_app(&runtime, b"managed", None).await;
+        }
+        let blocked = runtime
+            .plan_apps(app_request(operation, Some("demo")))
+            .await
+            .unwrap();
+        assert!(!blocked.is_ready());
+        assert_plan_diagnostic(&blocked, "app_destination_inside_cache");
+    }
+}
+
+#[tokio::test]
+async fn app_cache_writes_follow_review_and_respect_sys_claims() {
+    let runtime = runtime(static_copy_app_snapshot(b"managed"));
+    let file = runtime.context().presets_dir.join("app/demo/config.toml");
+    runtime.host().put_file(&file, b"local".to_vec());
+    let mut request = app_request(LifecycleOperation::Install, Some("demo"));
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    assert!(plan.steps.iter().any(
+        |s| s.resource.as_deref() == Some("preset-cache:config.toml")
+            && s.action == PlanActionV1::None
+    ));
+    runtime
+        .install_apps_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"local");
+    request.force = true;
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    runtime
+        .install_apps_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"managed");
+    runtime.host().put_file(&file, b"sys".to_vec());
+    super::sys::record_sys_file_owner(&runtime, &file).await;
+    for request in [
+        request,
+        app_request(LifecycleOperation::Upgrade, Some("demo")),
+    ] {
+        let plan = runtime.plan_apps(request).await.unwrap();
+        assert!(!plan.is_ready());
+        assert_plan_diagnostic(&plan, "app_sys_file_ownership_conflict");
+    }
+}
+
+#[tokio::test]
+async fn app_cache_cleanup_keeps_nested_overlay_and_removes_unrelated_categories() {
+    let mut runtime = runtime(static_copy_app_snapshot(b"managed"));
+    let root = runtime.context().presets_dir.join("app");
+    let overlay = root.join("demo");
+    runtime.context_mut_for_test().overlay_dir = Some(overlay.clone());
+    let blocked = runtime
+        .plan_apps(app_request(LifecycleOperation::Install, Some("demo")))
+        .await
+        .unwrap();
+    assert_plan_diagnostic(&blocked, "app_cache_overlay_conflict");
+    let source = overlay.join("extra");
+    let other = root.join("other/extra");
+    runtime.host().put_file(&source, b"source".to_vec());
+    runtime.host().put_file(&other, b"cache".to_vec());
+    let mut request = app_request(LifecycleOperation::Uninstall, None);
+    request.purge = true;
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    assert_plan_diagnostic(&plan, "app_cache_retained_for_overlay");
+    runtime
+        .uninstall_apps_approved(
+            request,
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&source).await.unwrap(), b"source");
+    assert!(runtime.host().read(&other).await.is_err());
 }

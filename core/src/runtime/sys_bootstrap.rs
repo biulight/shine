@@ -110,8 +110,15 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 .expect("Core selection references a manifest item");
             self.preflight_sys_item(&request.os_id, &loaded.root, item)?;
         }
-        let mut enabled =
-            self.enabled_sys_profile_items(&loaded.manifest, &run_manifest.entries, &request.os_id);
+        let mut profile_enabled = self
+            .enabled_profile_items(
+                &loaded.manifest,
+                &run_manifest.entries,
+                &request.os_id,
+                None,
+            )
+            .await?;
+        let mut enabled = profile_enabled.clone();
         for item_id in &selection.item_ids {
             if loaded
                 .manifest
@@ -168,11 +175,6 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             .iter()
             .any(|outcome| outcome.status != SysItemStatus::Failed)
         {
-            let mut profile_enabled = self.enabled_sys_profile_items(
-                &loaded.manifest,
-                &run_manifest.entries,
-                &request.os_id,
-            );
             for outcome in &outcomes {
                 if outcome.status != SysItemStatus::Failed
                     && loaded

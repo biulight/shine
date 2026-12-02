@@ -81,7 +81,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .any(|(_, rollback)| destination == rollback)
             });
             if cache_conflict || !cache_mutations.is_empty() {
-                let blocked = cache_conflict || cache_rollback_occupied;
+                let paths = cache_mutations
+                    .iter()
+                    .flat_map(|(dest, rollback)| [dest, rollback])
+                    .collect::<Vec<_>>();
+                let foreign = self.shell_file_claim_conflict(&paths).await?.is_some();
+                let blocked = foreign || cache_conflict || cache_rollback_occupied;
                 if !blocked {
                     *typed_launcher_transaction = true;
                     for (destination, rollback) in &cache_mutations {
@@ -116,7 +121,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             PlanActionV1::Update
                         },
                     )
-                    .with_diagnostic_code(if cache_conflict {
+                    .with_diagnostic_code(if foreign {
+                        "shell_cache_ownership_conflict"
+                    } else if cache_conflict {
                         "shell_cache_destination_conflict"
                     } else if cache_rollback_occupied {
                         "shell_cache_rollback_occupied"

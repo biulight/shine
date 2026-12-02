@@ -21,6 +21,7 @@ pub use metadata::{
 pub use recovery::handle_recover_approved;
 pub use refresh::handle_refresh_approved;
 pub use uninstall::handle_uninstall_approved;
+pub(crate) use uninstall::uninstall_reviewed;
 pub use upgrade::AppUpgradeReport;
 #[cfg(all(test, unix))]
 pub(crate) use upgrade::handle_upgrade_installed_target_with_result;

@@ -7,6 +7,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &AppPlanRequest,
         sources: &AppPlanSources<'_>,
+        cache: &crate::runtime::app::cache::CacheClaims,
         state: &mut StateCapture,
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
@@ -39,8 +40,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 "app_permission_declaration_missing",
             );
             if !self.context().is_external_presets {
-                self.plan_app_cache_convergence(request, category, state, permissions, steps)
-                    .await?;
+                self.plan_app_cache_convergence(
+                    request,
+                    category,
+                    cache,
+                    state,
+                    permissions,
+                    steps,
+                )
+                .await?;
             }
             let mut category_changes = steps.iter().any(|s| {
                 s.target == format!("app/{}", category.name)

@@ -18,6 +18,7 @@ mod blocks;
 mod compose;
 mod files;
 mod owner;
+pub(in crate::runtime) use owner::PROFILE_OSES;
 mod reconcile;
 mod three_way;
 use files::{
@@ -130,15 +131,6 @@ impl<H> CoreRuntime<H> {
                 }));
         }
         self.load_sys_preset(&request.os_id).await
-    }
-
-    pub(in crate::runtime) fn enabled_sys_profile_items(
-        &self,
-        manifest: &crate::runtime::SysManifest,
-        entries: &[SysRunEntry],
-        os_id: &str,
-    ) -> std::collections::BTreeSet<String> {
-        compose::enabled_profile_items(manifest, entries, os_id)
     }
 }
 
@@ -343,8 +335,9 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         let manifest =
             crate::runtime::sys::load_manifest_with_host(self.host(), &self.context().shine_dir)
                 .await?;
-        let enabled =
-            self.enabled_sys_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
+        let enabled = self
+            .enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id, None)
+            .await?;
         let shell: &'static str = self.context().shell.into();
         // The shared installer authorizes integrations and composes both phases before writing.
         self.install_composed_sys_profile(
@@ -437,8 +430,9 @@ where
                 receipt: None,
             });
         }
-        let enabled =
-            compose::enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
+        let enabled = self
+            .enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id, None)
+            .await?;
         if enabled.is_empty() {
             for requirement in self.sys_base_profile_requirements(&request.os_id)? {
                 anyhow::ensure!(

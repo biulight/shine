@@ -339,7 +339,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .iter()
             .map(|file| &file.destination)
             .collect::<Vec<_>>();
-        if let Some(owner) = self.shell_profile_claim_conflict(&paths).await? {
+        if let Some(owner) = self.shell_file_claim_conflict(&paths).await? {
             anyhow::bail!("Shell profile overlaps a file or transaction path owned by {owner:?}");
         }
         let mut update = ShellConfigUpdate {

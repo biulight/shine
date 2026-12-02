@@ -83,12 +83,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             true
         };
 
-        let mut enabled =
-            self.enabled_sys_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
+        let mut enabled = self
+            .enabled_profile_items(
+                &loaded.manifest,
+                &manifest.entries,
+                &request.os_id,
+                (!request.enabled).then_some(request.item_id.as_str()),
+            )
+            .await?;
         if request.enabled {
             enabled.insert(request.item_id.clone());
-        } else {
-            enabled.remove(&request.item_id);
         }
         state.public("profile-enabled-items", serde_json::to_vec(&enabled)?)?;
         for enabled_item in loaded
@@ -429,11 +433,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             crate::runtime::SysShellKind::for_profile(&request.sys_shell)?;
             // Composition preserves integrations outside this batch. Their PATH-only
             // changes need not affect permissions or executable-code boundaries.
-            let mut enabled = self.enabled_sys_profile_items(
-                &loaded.manifest,
-                &run_manifest.entries,
-                &request.os_id,
-            );
+            let mut enabled = self
+                .enabled_profile_items(
+                    &loaded.manifest,
+                    &run_manifest.entries,
+                    &request.os_id,
+                    None,
+                )
+                .await?;
             state.public("profile-enabled-items", serde_json::to_vec(&enabled)?)?;
             enabled.extend(
                 selected
@@ -587,8 +594,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
         let (manifest, bytes) = load_sys_manifest(self.host(), &self.context().shine_dir).await?;
         state.bytes("manifest:sys-init", bytes.as_deref())?;
-        let enabled =
-            self.enabled_sys_profile_items(&loaded.manifest, &manifest.entries, &request.os_id);
+        let enabled = self
+            .enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id, None)
+            .await?;
         let mut permissions = PermissionAccumulator::default();
         for item in loaded
             .manifest

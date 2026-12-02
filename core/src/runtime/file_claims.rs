@@ -13,18 +13,26 @@ pub(super) async fn claim_key(
     host: &impl FileSystemObservationHost,
     path: &Path,
 ) -> Result<PathBuf> {
-    for parent in path.ancestors().skip(1) {
-        match host.canonicalize(parent).await {
-            Ok(directory) => {
-                return Ok(crate::install::manifest::claim_key(
-                    &directory.join(path.strip_prefix(parent)?),
-                ));
-            }
+    let resolved = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => directory_identity(host, parent).await?.join(name),
+        _ => path.to_owned(),
+    };
+    Ok(crate::install::manifest::claim_key(&resolved))
+}
+
+pub(super) async fn directory_identity(
+    host: &impl FileSystemObservationHost,
+    path: &Path,
+) -> Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match host.canonicalize(ancestor).await {
+            Ok(dir) if ancestor == path => return Ok(dir),
+            Ok(dir) => return Ok(dir.join(path.strip_prefix(ancestor)?)),
             Err(error) if error.is_not_found() => continue,
             Err(error) => return Err(error.into_anyhow("resolving managed file claim")),
         }
     }
-    Ok(crate::install::manifest::claim_key(path))
+    Ok(path.to_owned())
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -76,6 +84,37 @@ impl AppClaim {
 pub(super) struct AppPathClaims(BTreeMap<PathBuf, BTreeSet<AppClaim>>);
 
 impl AppPathClaims {
+    pub(super) async fn cache_overlap(
+        &self,
+        host: &impl FileSystemObservationHost,
+        files: &[PathBuf],
+        purge_root: Option<&Path>,
+    ) -> Result<bool> {
+        if let Some(root) = purge_root {
+            let spelling = crate::install::manifest::claim_key(root);
+            let root = claim_key(host, root).await?;
+            for claim in self.0.values().flatten() {
+                if crate::install::manifest::claim_key(claim.as_ref()).starts_with(&spelling)
+                    || claim_key(host, claim.as_ref()).await?.starts_with(&root)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        for file in files {
+            let name = Path::new(file.file_name().unwrap_or_default());
+            if let Some(claims) = self.0.get(&crate::install::manifest::claim_key(name)) {
+                let key = claim_key(host, file).await?;
+                for claim in claims {
+                    if claim_key(host, claim.as_ref()).await? == key {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     // Only equal entry names can alias via their parents. Keep unrelated receipt paths
     // observation-free, including receipts on currently unavailable filesystems.
     fn spellings(&mut self, path: &Path) -> &mut BTreeSet<AppClaim> {
@@ -142,6 +181,7 @@ impl FileClaims {
     ) -> Result<Self> {
         let mut keys = BTreeSet::new();
         for path in paths {
+            keys.insert(crate::install::manifest::claim_key(&path));
             keys.insert(claim_key(host, &path).await?);
         }
         Ok(Self(keys))
@@ -233,15 +273,31 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn foreign_claims_for_app(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
             other: self.sys_managed_file_claims().await?,
-            shell: self.pending_shell_profile_claims().await?,
+            shell: self.pending_shell_file_claims().await?,
         })
     }
 
     pub(super) async fn foreign_claims_for_sys(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
             other: self.app_file_claims().await?,
-            shell: self.pending_shell_profile_claims().await?,
+            shell: self.pending_shell_file_claims().await?,
         })
+    }
+
+    // Only Sys profile reconciliation may publish these account-wide records.
+    async fn reserve_profile_owners(&self, claims: &mut FileClaims) -> Result<()> {
+        for os in super::sys_profile::PROFILE_OSES {
+            claims
+                .0
+                .insert(claim_key(self.host(), &self.sys_profile_owner_path(os)).await?);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn foreign_claims_for_managed_sys(&self) -> Result<ForeignFileClaims> {
+        let mut claims = self.foreign_claims_for_sys().await?;
+        self.reserve_profile_owners(&mut claims.other).await?;
+        Ok(claims)
     }
 
     pub(super) async fn app_file_claims(&self) -> Result<FileClaims> {
@@ -263,7 +319,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let manifest = self.inspect_sys_run_manifest().await?;
         let mut paths = self.pending_sys_file_paths().await?;
         paths.extend(sys_receipt_paths(&manifest));
-        FileClaims::from_paths(self.host(), paths).await
+        let mut claims = FileClaims::from_paths(self.host(), paths).await?;
+        self.reserve_profile_owners(&mut claims).await?;
+        Ok(claims)
     }
 }
 
@@ -281,19 +339,19 @@ pub(super) struct ForeignFileClaims {
     shell: FileClaims,
 }
 impl ForeignFileClaims {
-    pub(super) async fn cache_removal_conflict(
+    pub(super) async fn cache_conflict(
         &self,
         host: &impl FileSystemObservationHost,
-        root: &Path,
-        purge: bool,
         files: &[PathBuf],
+        purge_root: Option<&Path>,
     ) -> Result<Option<&'static str>> {
-        if purge && (!self.other.is_empty() || !self.shell.is_empty()) {
+        if let Some(root) = purge_root {
+            let spelling = crate::install::manifest::claim_key(root);
             let root = claim_key(host, root).await?;
-            if self.shell.within(&root) {
+            if self.shell.within(&root) || self.shell.within(&spelling) {
                 return Ok(Some("shell_profile_recovery_required"));
             }
-            if self.other.within(&root) {
+            if self.other.within(&root) || self.other.within(&spelling) {
                 return Ok(Some("app_sys_file_ownership_conflict"));
             }
         }

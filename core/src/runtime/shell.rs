@@ -1454,12 +1454,12 @@ pub(super) async fn prepare_shell_profile_files(
 }
 
 #[derive(Debug)]
-pub(in crate::runtime) enum ShellProfileOwner {
+pub(in crate::runtime) enum ShellFileOwner {
     App,
     Sys,
 }
 
-impl ShellProfileOwner {
+impl ShellFileOwner {
     pub(in crate::runtime) fn diagnostic(&self) -> &'static str {
         match self {
             Self::App => "app_shell_profile_ownership_conflict",
@@ -1469,10 +1469,10 @@ impl ShellProfileOwner {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    pub(in crate::runtime) async fn shell_profile_claim_conflict(
+    pub(in crate::runtime) async fn shell_file_claim_conflict(
         &self,
         paths: &[impl AsRef<Path>],
-    ) -> Result<Option<ShellProfileOwner>> {
+    ) -> Result<Option<ShellFileOwner>> {
         if paths.is_empty() {
             return Ok(None);
         }
@@ -1482,7 +1482,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .overlaps(self.host(), paths)
             .await?
         {
-            return Ok(Some(ShellProfileOwner::App));
+            return Ok(Some(ShellFileOwner::App));
         }
         if self
             .sys_managed_file_claims()
@@ -1490,7 +1490,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .overlaps(self.host(), paths)
             .await?
         {
-            return Ok(Some(ShellProfileOwner::Sys));
+            return Ok(Some(ShellFileOwner::Sys));
         }
         Ok(None)
     }
@@ -1498,11 +1498,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn shell_profile_transaction_claim_conflict<'a>(
         &self,
         destinations: impl Iterator<Item = &'a PathBuf>,
-    ) -> Result<Option<ShellProfileOwner>> {
+    ) -> Result<Option<ShellFileOwner>> {
         let paths: Vec<_> = destinations
             .flat_map(|path| [path.clone(), managed_file_rollback_path(path)])
             .collect();
-        self.shell_profile_claim_conflict(&paths).await
+        self.shell_file_claim_conflict(&paths).await
     }
 
     pub(in crate::runtime) async fn shell_profile_files_for_manifest(

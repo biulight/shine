@@ -3416,13 +3416,13 @@ async fn app_cache_purge_preflights_nested_sys_files_before_removal() {
     let previous = runtime.plan_apps(request.clone()).await.unwrap();
     assert!(previous.is_ready());
     record_sys_file_owner(&runtime, &file).await;
-    let blocked = runtime.plan_apps(request.clone()).await.unwrap();
-    assert_plan_diagnostic(&blocked, "app_sys_file_ownership_conflict");
-    assert!(!blocked.is_ready());
+    let protected = runtime.plan_apps(request.clone()).await.unwrap();
+    assert_plan_diagnostic(&protected, "app_cache_retained_for_sys");
+    assert!(protected.is_ready());
     assert!(
         runtime
             .uninstall_apps_approved(
-                request,
+                request.clone(),
                 &PlanApprovalV1::for_reviewed_plan(&previous).unwrap(),
                 &mut crate::runtime::NullObserver,
                 &mut Interaction
@@ -3430,6 +3430,15 @@ async fn app_cache_purge_preflights_nested_sys_files_before_removal() {
             .await
             .is_err()
     );
+    runtime
+        .uninstall_apps_approved(
+            request,
+            &PlanApprovalV1::for_reviewed_plan(&protected).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
     assert_eq!(runtime.host().read(&file).await.unwrap(), b"sys owned");
 }
 
@@ -3529,5 +3538,175 @@ async fn legacy_profile_with_an_unrecognized_section_requires_ownership_review()
     assert_eq!(
         runtime.host().read(&active).await.unwrap(),
         b"# shine sys/old\n# generated\n"
+    );
+}
+
+#[tokio::test]
+async fn missing_catalog_cannot_silently_disable_another_enabled_integration() {
+    let (runtime, mut request) = profile_toggle_fixture();
+    let spec =
+        std::str::from_utf8(runtime.presets().get("sys/ubuntu/shine.toml").unwrap()).unwrap();
+    let other = spec
+        .strip_prefix("version = 2\n")
+        .unwrap()
+        .replace("'tool'", "'other'");
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "sys/ubuntu/shine.toml",
+            format!("{spec}\n{other}").into_bytes(),
+        )
+        .build();
+    let full = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+    for name in ["other", "tool"] {
+        request.item_id = name.into();
+        let plan = full.plan_sys_profile(request.clone()).await.unwrap();
+        full.set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    request.enabled = false;
+    let plan = full.plan_sys_profile(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let missing = CoreRuntime::new(
+        runtime.host().clone(),
+        runtime.context().clone(),
+        PresetSnapshot::builder(PresetSourceKind::Embedded).build(),
+    );
+    let since = runtime.host().operations().len();
+    for incomplete in [&runtime, &missing] {
+        let error = incomplete
+            .plan_sys_profile(request.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("other"));
+        assert!(
+            incomplete
+                .set_sys_profile_approved(request.clone(), &approval)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+    full.set_sys_profile_approved(request, &approval)
+        .await
+        .unwrap();
+    let bytes = runtime
+        .host()
+        .read(
+            &runtime
+                .context()
+                .home_dir
+                .join(".shine/profile/ubuntu-sys.post.sh"),
+        )
+        .await
+        .unwrap();
+    let active = String::from_utf8(bytes).unwrap();
+    assert!(active.contains("# shine sys/other") && !active.contains("# shine sys/tool"));
+}
+
+#[tokio::test]
+async fn sys_owner_records_are_reserved_for_profile_writers() {
+    let sys = managed_file_snapshot("managed.txt");
+    let metadata = std::str::from_utf8(sys.get("sys/test/shine.toml").unwrap())
+        .unwrap()
+        .replace(
+            "$HOME/.config/managed.txt",
+            "$HOME/.shine/profile/ubuntu-sys.owner.json",
+        );
+    let snapshot=PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file("sys/test/shine.toml",metadata.into_bytes())
+        .file("sys/test/managed.txt",b"data".to_vec())
+        .file("app/demo/shine.toml",b"dest='~/.shine/profile'\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='ubuntu-sys.owner.json'\n".to_vec())
+        .file("app/demo/data",b"data".to_vec()).build();
+    let runtime = runtime(snapshot);
+    let path = runtime.sys_profile_owner_path("ubuntu");
+    for exists in [false, true] {
+        if exists {
+            runtime.host().put_file(
+                &path,
+                serde_json::to_vec(&runtime.context().shine_dir).unwrap(),
+            );
+        }
+        let app = runtime
+            .plan_apps(app_request(LifecycleOperation::Install, Some("demo")))
+            .await
+            .unwrap();
+        let sys = runtime
+            .plan_managed_sys(managed_request(
+                LifecycleOperation::Install,
+                "test",
+                Some("managed"),
+            ))
+            .await
+            .unwrap();
+        assert!(!app.is_ready() && !sys.is_ready());
+        assert_plan_diagnostic(&app, "app_sys_file_ownership_conflict");
+        assert_plan_diagnostic(&sys, "sys_file_ownership_conflict");
+    }
+}
+
+#[tokio::test]
+async fn legacy_default_profile_recognizes_a_config_directory_alias() {
+    let (mut runtime, request) = profile_toggle_fixture();
+    let default = runtime.context().shine_dir.clone();
+    runtime.host().put_file(
+        default.join("profile/ubuntu-sys.pre.sh"),
+        b"# personal\n".to_vec(),
+    );
+    let alias = runtime.context().home_dir.join("alias");
+    runtime.host().symlink(&default, &alias).await.unwrap();
+    runtime.context_mut_for_test().shine_dir = alias;
+    assert!(runtime.owns_account_sys_loaders("ubuntu").await.unwrap());
+    assert!(runtime.plan_sys_profile(request).await.unwrap().is_ready());
+    runtime.context_mut_for_test().shine_dir = runtime.context().home_dir.join("different");
+    assert!(!runtime.owns_account_sys_loaders("ubuntu").await.unwrap());
+}
+
+#[tokio::test]
+async fn plain_legacy_receipt_only_blocks_when_a_generated_section_exists() {
+    let (runtime, _) = profile_toggle_fixture();
+    let metadata =
+        std::str::from_utf8(runtime.presets().get("sys/ubuntu/shine.toml").unwrap()).unwrap();
+    let plain = metadata.split("[[items.shell]]").next().unwrap();
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file("sys/ubuntu/shine.toml", plain.as_bytes().to_vec())
+        .build();
+    let runtime = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+    runtime.host().put_file(runtime.context().shine_dir.join("sys-manifest.toml"), b"[[entries]]\nos_id='ubuntu'\nitem_id='tool'\nlabel='Tool'\nstatus='installed'\nupdated_at='1'\n".to_vec());
+    let request = SysInitPlanRequest {
+        os_id: "ubuntu".into(),
+        force_profile: false,
+    };
+    assert!(
+        runtime
+            .plan_sys_init(request.clone())
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    runtime.host().put_file(
+        runtime
+            .context()
+            .home_dir
+            .join(".shine/profile/ubuntu-sys.post.base.sh"),
+        b"# shine sys/tool\n".to_vec(),
+    );
+    assert!(
+        runtime
+            .plan_sys_init(request)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("tool")
     );
 }

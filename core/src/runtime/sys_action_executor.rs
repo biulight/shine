@@ -701,7 +701,7 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
         let mut claims = super::sys::SysFileClaims::recorded(
             runtime.host(),
             manifest,
-            runtime.foreign_claims_for_sys().await?,
+            runtime.foreign_claims_for_managed_sys().await?,
         )
         .await?;
         for entry in files {

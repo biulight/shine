@@ -203,7 +203,7 @@ pub(in crate::runtime) fn trailing_sys_post_start(content: &str) -> Result<Optio
         .lines()
         .rfind(|line| !line.trim().is_empty())
         .unwrap_or_default();
-    for os in ["macos", "ubuntu", "arch", "windows"] {
+    for os in super::PROFILE_OSES {
         if last == sys_sentinel(os, SysProfilePhase::Post).1 {
             return Ok(sys_block_ranges(content, os)?
                 .last()

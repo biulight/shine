@@ -108,7 +108,7 @@ fn is_initial_user_profile_change(template_lines: &[String], change: &ProfileCha
         return !change
             .new_lines
             .iter()
-            .any(|line| line.starts_with("# shine sys/"));
+            .any(|line| line.starts_with(super::compose::SECTION_PREFIX));
     }
 
     let old_lines = &template_lines[change.old_start..change.old_end];

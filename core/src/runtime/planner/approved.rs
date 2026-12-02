@@ -3,6 +3,24 @@
 use super::*;
 
 fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
+    if plan
+        .steps
+        .iter()
+        .flat_map(|s| &s.diagnostic_codes)
+        .any(|code| code == "app_destination_inside_cache")
+    {
+        bail!(
+            "App destination is inside a disposable Shine cache. Change dest to a directory outside the App and Shell caches."
+        );
+    }
+    if plan
+        .steps
+        .iter()
+        .flat_map(|s| &s.diagnostic_codes)
+        .any(|code| code == "app_cache_ownership_conflict")
+    {
+        bail!("App cache changes overlap an App destination, backup or rollback path");
+    }
     if plan.steps.iter().any(|step| {
         step.diagnostic_codes
             .iter()
@@ -97,7 +115,9 @@ where
             .await?;
         ensure_app_preview_file_ownership(&plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
-        let mut report = self.uninstall_apps(request, observer, interaction).await?;
+        let mut report = self
+            .uninstall_apps(request, &plan, observer, interaction)
+            .await?;
         self.reconcile_empty_app_manifest(&plan, &mut report, true)
             .await?;
         for row in &rows {

@@ -1,16 +1,22 @@
 //! App plan.
 
 use super::*;
+use crate::runtime::app::cache::CacheClaims;
+use crate::runtime::file_claims::AppPathClaims;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     async fn app_file_conflict(
         &self,
         request: &AppPlanRequest,
         sources: &AppPlanSources<'_>,
+        cache: &mut CacheClaims,
     ) -> Result<Option<PlanStepV1>> {
-        use crate::runtime::file_claims::{AppClaim, AppPathClaims, app_managed_paths};
-        let foreign = self.foreign_claims_for_app().await?;
-        let mut claims = AppPathClaims::recorded(sources.manifest);
+        use crate::runtime::file_claims::{AppClaim, app_managed_paths};
+        let CacheClaims {
+            foreign,
+            own: claims,
+            ..
+        } = cache;
         for entry in &sources.secrets.entries {
             for path in AppClaim::secret_paths(&entry.target) {
                 claims.record(path);
@@ -78,6 +84,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     && sources.manifest.find_by_dest(&dest).is_none()
                     && path_exists(self.host(), &dest).await?;
                 let backup = creates_backup.then(|| crate::install::backup_path(&dest));
+                let previous = sources
+                    .manifest
+                    .find_by_source(&file.logical_source(&category.name));
+                if previous.is_none_or(|entry| entry.destination != dest)
+                    && self.inside_internal_cache(&dest).await?
+                {
+                    return Ok(Some(
+                        PlanStepV1::new(
+                            format!("app/{}", category.name),
+                            Some(file.source_rel.display().to_string()),
+                            PlanActionV1::Blocked,
+                        )
+                        .with_diagnostic_code("app_destination_inside_cache"),
+                    ));
+                }
                 if let Some(step) = conflict(
                     &category.name,
                     &file.source_rel.to_string_lossy(),
@@ -90,6 +111,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             for file in &category.secret_files {
                 let dest = self.secret_destination(category, &file.target)?;
+                if !sources
+                    .secrets
+                    .entries
+                    .iter()
+                    .any(|entry| entry.target == dest)
+                    && self.inside_internal_cache(&dest).await?
+                {
+                    return Ok(Some(
+                        PlanStepV1::new(
+                            format!("app/{}", category.name),
+                            Some("secret-file"),
+                            PlanActionV1::Blocked,
+                        )
+                        .with_diagnostic_code("app_destination_inside_cache"),
+                    ));
+                }
                 if let Some(step) =
                     conflict(&category.name, "secret-file", AppClaim::secret_paths(&dest)).await?
                 {
@@ -127,6 +164,35 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_apps_with_scope(
         &self,
         request: AppPlanRequest,
+    ) -> Result<PreparedAppPlan> {
+        self.plan_apps_with_retained_cache(request, BTreeSet::new())
+            .await
+    }
+
+    /// Read-only self-uninstall inventory. Mutation always replans without exclusions.
+    pub async fn inventory_app_uninstall(&self, skipped: &BTreeSet<PathBuf>) -> Result<PlanV1> {
+        let request = AppPlanRequest {
+            operation: LifecycleOperation::Uninstall,
+            target: None,
+            purge: true,
+            force: false,
+            prune_stale: false,
+            adopt_json_keys: Default::default(),
+            input_versions: Default::default(),
+        };
+        if skipped.is_empty() {
+            return self.plan_apps(request).await;
+        }
+        Ok(self
+            .plan_apps_with_retained_cache(request, skipped.clone())
+            .await?
+            .plan)
+    }
+
+    async fn plan_apps_with_retained_cache(
+        &self,
+        request: AppPlanRequest,
+        retained: BTreeSet<PathBuf>,
     ) -> Result<PreparedAppPlan> {
         validate_app_request(&request)?;
 
@@ -210,7 +276,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             manifest: &manifest,
             secrets: &secrets,
         };
-        if let Some(step) = self.app_file_conflict(&request, &sources).await? {
+        let mut cache = CacheClaims {
+            retained,
+            foreign: self.foreign_claims_for_app().await?,
+            own: AppPathClaims::recorded(&manifest),
+        };
+        if let Some(step) = self
+            .app_file_conflict(&request, &sources, &mut cache)
+            .await?
+        {
             steps.push(step);
             return Ok(PreparedAppPlan {
                 plan: finish_plan(self, request.operation, state, permissions, steps)?,
@@ -244,7 +318,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let removed_entries = self
                 .plan_app_uninstall(
                     &request,
-                    &manifest,
+                    &sources,
+                    &cache,
                     &mut state,
                     &mut permissions,
                     &mut steps,
@@ -268,8 +343,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 ));
             }
         } else {
-            self.plan_app_convergence(&request, &sources, &mut state, &mut permissions, &mut steps)
-                .await?;
+            self.plan_app_convergence(
+                &request,
+                &sources,
+                &cache,
+                &mut state,
+                &mut permissions,
+                &mut steps,
+            )
+            .await?;
         }
 
         for (target, resource, key) in &request.adopt_json_keys {
@@ -314,6 +396,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &AppPlanRequest,
         category: &AppCategory,
+        cache: &CacheClaims,
         state: &mut StateCapture,
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
@@ -336,7 +419,28 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 Some(_) => PlanActionV1::None,
             };
+            let relative = logical
+                .strip_prefix(&prefix)
+                .context("invalid App cache prefix")?;
+            let mut step = PlanStepV1::new(
+                format!("app/{}", category.name),
+                Some(format!("preset-cache:{relative}")),
+                action,
+            );
             if matches!(action, PlanActionV1::Create | PlanActionV1::Update) {
+                if self.overlaps_overlay(&destination).await? {
+                    step.action = PlanActionV1::Blocked;
+                    steps.push(step.with_diagnostic_code("app_cache_overlay_conflict"));
+                    continue;
+                }
+                if let Some(reason) = cache
+                    .conflict(self.host(), std::slice::from_ref(&destination), None)
+                    .await?
+                {
+                    step.action = PlanActionV1::Blocked;
+                    steps.push(step.with_diagnostic_code(reason));
+                    continue;
+                }
                 permissions.implicit_for(
                     PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Write,
@@ -346,14 +450,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     format!("app/{}", category.name),
                 );
             }
-            steps.push(PlanStepV1::new(
-                format!("app/{}", category.name),
-                Some(format!(
-                    "preset-cache:{}",
-                    logical.trim_start_matches(&prefix)
-                )),
-                action,
-            ));
+            steps.push(step);
         }
         Ok(())
     }
@@ -363,11 +460,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_uninstall(
         &self,
         request: &AppPlanRequest,
-        manifest: &AppManifest,
+        sources: &AppPlanSources<'_>,
+        claims: &CacheClaims,
         state: &mut StateCapture,
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
     ) -> Result<usize> {
+        let manifest = sources.manifest;
         let entries = manifest.effective_entries(request.target.as_deref());
         let receipt_categories = entries
             .iter()
@@ -610,21 +709,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .map(|category| format!("app/{category}"))
                     .collect()
             };
-            let foreign = self.foreign_claims_for_app().await?;
+            let mut scopes = Vec::new();
             for target in cache_targets {
+                scopes.extend(
+                    self.app_cache_cleanup_scopes(&target, request.purge, claims)
+                        .await?,
+                );
+            }
+            for (target, reason) in scopes {
                 let root = self.context().presets_dir.join(&target);
-                let files = self
-                    .presets()
-                    .iter_files()
-                    .map(|(logical, _)| self.context().presets_dir.join(logical))
-                    .filter(|file| file.starts_with(&root))
-                    .collect::<Vec<_>>();
-                if let Some(reason) = foreign
-                    .cache_removal_conflict(self.host(), &root, request.purge, &files)
-                    .await?
-                {
+                if let Some(reason) = reason {
                     steps.push(
-                        PlanStepV1::new(target, Some("preset-cache"), PlanActionV1::Blocked)
+                        PlanStepV1::new(target, Some("preset-cache"), PlanActionV1::Preserve)
                             .with_diagnostic_code(reason),
                     );
                     continue;

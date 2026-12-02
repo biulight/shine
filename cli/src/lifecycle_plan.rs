@@ -764,6 +764,14 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
     } else if diagnostics.contains("app_rollback_ownership_conflict") {
         "An App destination overlaps a reserved rollback path. Review the preset destinations and installation records."
+    } else if diagnostics.contains("shell_cache_ownership_conflict") {
+        "Shell cache changes overlap an App or Sys file or transaction path. Review those installation and recovery records before retrying."
+    } else if diagnostics.contains("app_cache_overlay_conflict") {
+        "App cache writes overlap the preset overlay. Move the overlay outside the cache before retrying."
+    } else if diagnostics.contains("app_destination_inside_cache") {
+        "App destination is inside a disposable Shine cache. Change dest to a directory outside the App and Shell caches."
+    } else if diagnostics.contains("app_cache_ownership_conflict") {
+        "App cache changes overlap an App destination, backup or rollback path. Review the installation with its original preset source."
     } else if diagnostics.contains("app_path_alias_conflict") {
         "App paths alias the same file or transaction path. Review the preset destinations and installation records."
     } else if diagnostics.contains("shell_profile_rollback_occupied") {

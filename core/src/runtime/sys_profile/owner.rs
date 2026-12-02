@@ -1,6 +1,9 @@
 //! The phase files and startup blocks are shared by configurations using the same home.
 use super::*;
+use crate::runtime::file_claims::directory_identity;
 use crate::runtime::{FileSystemObservationHost, PrivilegedOperationGuard};
+
+pub(in crate::runtime) const PROFILE_OSES: [&str; 4] = ["macos", "ubuntu", "arch", "windows"];
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(in crate::runtime) fn sys_profile_owner_path(&self, os: &str) -> PathBuf {
@@ -11,16 +14,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub(in crate::runtime) async fn account_config_identity(&self) -> Result<PathBuf> {
-        let path = &self.context().shine_dir;
-        for parent in path.ancestors() {
-            match self.host().canonicalize(parent).await {
-                Ok(dir) if parent == path => return Ok(dir),
-                Ok(dir) => return Ok(dir.join(path.strip_prefix(parent)?)),
-                Err(error) if error.is_not_found() => continue,
-                Err(error) => return Err(error.into_anyhow("resolving Sys profile configuration")),
-            }
-        }
-        Ok(path.clone())
+        directory_identity(self.host(), &self.context().shine_dir).await
+    }
+
+    async fn uses_default_profile_config(&self) -> Result<bool> {
+        let default = self.context().home_dir.join(".shine");
+        Ok(self.context().shine_dir == default
+            || self.account_config_identity().await?
+                == directory_identity(self.host(), &default).await?)
     }
 
     pub(in crate::runtime) async fn recorded_profile_owner_matches(
@@ -38,16 +39,40 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn owns_account_sys_loaders(&self, os: &str) -> Result<bool> {
-        if !matches!(os, "macos" | "arch" | "ubuntu" | "windows") {
+        if !PROFILE_OSES.contains(&os) {
             return Ok(false);
         }
         match self.recorded_profile_owner_matches(os).await? {
             Some(matches) => Ok(matches),
-            None if self.context().shine_dir == self.context().home_dir.join(".shine") => {
+            None if self.uses_default_profile_config().await? => {
                 self.legacy_profile_available(os).await
             }
             None => Ok(false),
         }
+    }
+
+    pub(super) async fn recorded_profile_sections(
+        &self,
+        os: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let dir = self.context().home_dir.join(".shine/profile");
+        let ext = if os == "windows" { "ps1" } else { "sh" };
+        let mut section_ids = std::collections::BTreeSet::new();
+        for phase in SYS_PROFILE_PHASES {
+            let [active, base, ..] = profile_phase_paths(&dir, os, phase.as_str(), ext);
+            for path in [active, base] {
+                if let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await? {
+                    section_ids.extend(bytes.split(|c| *c == b'\n').filter_map(|line| {
+                        line.strip_prefix(super::compose::SECTION_PREFIX.as_bytes())
+                            .map(|id| {
+                                String::from_utf8_lossy(id.strip_suffix(b"\r").unwrap_or(id))
+                                    .into_owned()
+                            })
+                    }));
+                }
+            }
+        }
+        Ok(section_ids)
     }
 
     async fn legacy_profile_available(&self, os: &str) -> Result<bool> {
@@ -56,23 +81,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         // custom configuration's ownership from the mere existence of its receipts.
         let dir = owner.parent().expect("profile directory");
         let ext = if os == "windows" { "ps1" } else { "sh" };
-        if self.context().shine_dir == self.context().home_dir.join(".shine") {
-            let mut section_ids = std::collections::BTreeSet::new();
-            for phase in SYS_PROFILE_PHASES {
-                let [active, base, ..] = profile_phase_paths(dir, os, phase.as_str(), ext);
-                for path in [active, base] {
-                    if let Some(bytes) =
-                        reconcile::read_optional_profile(self.host(), &path).await?
-                    {
-                        section_ids.extend(bytes.split(|c| *c == b'\n').filter_map(|line| {
-                            line.strip_prefix(b"# shine sys/").map(|id| {
-                                String::from_utf8_lossy(id.strip_suffix(b"\r").unwrap_or(id))
-                                    .into_owned()
-                            })
-                        }));
-                    }
-                }
-            }
+        if self.uses_default_profile_config().await? {
+            let section_ids = self.recorded_profile_sections(os).await?;
             if !section_ids.is_empty() {
                 let manifest = self.inspect_sys_run_manifest().await?;
                 return Ok(section_ids.iter().all(|id| {

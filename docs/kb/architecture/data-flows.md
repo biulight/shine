@@ -1016,9 +1016,12 @@ composed-profile sync remain outside the structured managed-resource result. Exp
 mutation has its own `sys-profile-enable` or `sys-profile-disable` security Plan: it binds live
 detection for enable, the run manifest, desired enabled set, generated profile files, and shell
 configuration state before writing either the profile or receipt. A recorded bootstrap item can be
-disabled after its integration is removed from the preset. Profile writers revalidate the approved
+disabled after its integration is removed from the preset. Composition requires definitions for
+all other enabled integrations. Profile writers revalidate the approved
 plan under the account's Sys profile lock. Each OS records its owning configuration alongside the
-phase files. Self-uninstall detaches loaders only for that owner and retains the profile files.
+phase files. App and managed Sys file operations reserve those records even before creation.
+Legacy adoption and loader removal compare resolved configuration directories. Self-uninstall
+detaches loaders only for that owner and retains the profile files.
 
 Managed Sys presentation also flows through the CLI reporter. Item ownership is rendered before
 the interaction adapter requests administrator authorization, preserving prompt context without
@@ -1838,4 +1841,5 @@ Linked Sys startup files are listed for manual inspection. A verified Unix progr
 the account cannot modify requires manual removal before domain cleanup. Apply uses each domain's approval, lock and recovery path.
 After all domains converge, it captures a new final review, acquires domain and config locks,
 rechecks that review, clears only the listed state and removes verified program copies last.
-A retry re-inventories the remaining resources. See [ADR 0165](../decisions/0165-self-uninstall.md).
+Both final inventories carry forward the exact cache scopes skipped by App removal.
+They still check other categories and all receipts. A retry starts with a fresh inventory. See [ADR 0165](../decisions/0165-self-uninstall.md).

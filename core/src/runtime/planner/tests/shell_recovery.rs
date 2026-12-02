@@ -1803,3 +1803,59 @@ async fn partial_shell_removal_recovery_retains_sibling_receipt_cache_and_profil
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn shell_cache_purge_without_launchers_protects_other_domains() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = runtime.context().presets_dir.join("shell/extra/data");
+    runtime.host().put_file(&path, b"managed".to_vec());
+    let mut request = shell_uninstall_request();
+    request.target = None;
+    request.purge = true;
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    seed_static_copy_app(&runtime, b"managed", None).await;
+    let mut manifest = app_manifest(&runtime).await;
+    manifest.entries[0].destination = path.clone();
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert_plan_diagnostic(
+        &runtime.plan_shells(request.clone()).await.unwrap(),
+        "shell_cache_ownership_conflict",
+    );
+    assert!(
+        runtime
+            .uninstall_shells_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.host().read(&path).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
+async fn pending_shell_cache_reserves_both_paths_and_rechecks_recovery() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let request = shell_install_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    install_with_failing_receipt(
+        &runtime,
+        request,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await;
+    let path = runtime.context().presets_dir.join("shell/demo/demo.sh");
+    let rollback = crate::action::managed_file_rollback_path(&path);
+    let foreign = runtime.foreign_claims_for_app().await.unwrap();
+    for file in [&path, &rollback] {
+        assert_eq!(
+            foreign.conflict(runtime.host(), &[file]).await.unwrap(),
+            Some("shell_profile_recovery_required")
+        );
+    }
+    super::sys::record_sys_file_owner(&runtime, &rollback).await;
+    let blocked = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&blocked, "shell_cache_ownership_conflict");
+    assert!(!blocked.is_ready());
+}

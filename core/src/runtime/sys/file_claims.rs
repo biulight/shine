@@ -129,9 +129,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if !uses_files {
             return Ok(SysFileClaims::default());
         }
-        let mut claims =
-            SysFileClaims::recorded(self.host(), manifest, self.foreign_claims_for_sys().await?)
-                .await?;
+        let mut claims = SysFileClaims::recorded(
+            self.host(),
+            manifest,
+            self.foreign_claims_for_managed_sys().await?,
+        )
+        .await?;
         for item in proposed {
             if item.driver == SysDriverKind::SplitDns
                 && matches!(os_id, "macos" | "ubuntu")

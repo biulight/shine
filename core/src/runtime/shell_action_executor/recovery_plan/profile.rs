@@ -21,7 +21,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .iter()
                     .flat_map(|file| [&file.destination, &file.rollback])
                     .collect::<Vec<_>>();
-                if let Some(owner) = self.shell_profile_claim_conflict(&paths).await? {
+                if let Some(owner) = self.shell_file_claim_conflict(&paths).await? {
                     return Ok((PlanActionV1::Blocked, owner.diagnostic(), true));
                 }
                 let receipt_conflict = shared_receipt_conflicts.contains(&action.action_id);

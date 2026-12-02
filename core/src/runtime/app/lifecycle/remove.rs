@@ -9,12 +9,12 @@ struct PreparedRemoval {
     state: RemovalState,
     selected: Vec<AppEntry>,
     categories: Vec<AppCategory>,
-    category_names: BTreeSet<String>,
 }
 impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(in super::super) async fn uninstall_apps_inner(
         &self,
         request: AppUninstallLifecycleRequest,
+        plan: &PlanV1,
         mut approved: Option<ApprovedAppUninstall<'_>>,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
@@ -23,7 +23,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             mut state,
             selected,
             categories,
-            category_names,
         } = self.prepare_app_removal(&request).await?;
         if request.target.is_some() && selected.is_empty() {
             return Ok(state.report);
@@ -48,8 +47,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         {
             save_manifest(&self.host, &self.context.shine_dir, &state.manifest).await?;
         }
-        self.finish_app_removal(&request, category_names, state.report)
-            .await
+        self.finish_app_removal(&request, plan, state.report).await
     }
 
     async fn prepare_app_removal(
@@ -79,7 +77,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             state: RemovalState { manifest, report },
             selected,
             categories,
-            category_names,
         })
     }
 
@@ -316,29 +313,51 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
     async fn finish_app_removal(
         &self,
         request: &AppUninstallLifecycleRequest,
-        category_names: BTreeSet<String>,
+        plan: &PlanV1,
         mut report: AppLifecycleReport,
     ) -> Result<AppLifecycleReport> {
         if !self.context.is_external_presets {
-            let cache_targets = if request.purge && request.target.is_none() {
-                vec!["app".to_string()]
-            } else if let Some(category) = &request.target {
-                vec![format!("app/{category}")]
-            } else {
-                category_names
-                    .into_iter()
-                    .map(|category| format!("app/{category}"))
-                    .collect()
-            };
-            for target in cache_targets {
+            // The initial receipts protect this entire uninstall, including restored originals.
+            for step in &plan.steps {
+                if step.resource.as_deref() != Some("preset-cache") {
+                    continue;
+                }
+                let Some(code) = step.diagnostic_codes.first() else {
+                    continue;
+                };
+                if step.action == PlanActionV1::Preserve
+                    && code.starts_with("app_cache_retained_for_")
+                {
+                    report.lifecycle.push(
+                        LifecycleOutcomeV1::new(
+                            &step.target,
+                            Some("purge"),
+                            LifecycleStatus::Skipped,
+                            [LifecycleEffect::UserResourcePreserved],
+                        )
+                        .with_diagnostic_code(code),
+                    );
+                    continue;
+                }
+                if step.action != PlanActionV1::Remove
+                    || !matches!(
+                        code.as_str(),
+                        "app_preset_cache_remove" | "app_preset_cache_purge"
+                    )
+                {
+                    continue;
+                }
                 let outcome = self
-                    .reconcile_app_cache(AppCacheRequest {
-                        prefix: target.clone(),
-                        dry_run: request.dry_run,
-                        remove: true,
-                        purge: request.purge,
-                        overwrite: false,
-                    })
+                    .reconcile_app_cache(
+                        AppCacheRequest {
+                            prefix: step.target.clone(),
+                            dry_run: request.dry_run,
+                            remove: true,
+                            purge: request.purge,
+                            overwrite: false,
+                        },
+                        None,
+                    )
                     .await?;
                 report.lifecycle.push(outcome);
             }

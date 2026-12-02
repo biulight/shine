@@ -294,15 +294,28 @@ impl ShellOperationJournalV1 {
     }
 }
 
+fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
+    match action {
+        ActionKindV1::ReplaceShellCache { files, .. } => files
+            .iter()
+            .flat_map(|f| [&f.destination, &f.rollback])
+            .collect(),
+        ActionKindV1::RemoveShellCache { files, .. } => files
+            .iter()
+            .flat_map(|f| [&f.destination, &f.rollback])
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    pub(super) async fn pending_shell_profile_claims(
-        &self,
-    ) -> Result<super::file_claims::FileClaims> {
+    pub(super) async fn pending_shell_file_claims(&self) -> Result<super::file_claims::FileClaims> {
         let mut paths = Vec::new();
         if let Some((journal, _)) =
             load_shell_operation_journal(self.host(), &self.context().shine_dir).await?
         {
             for action in journal.action_ir.actions {
+                paths.extend(shell_cache_paths(&action.kind).into_iter().cloned());
                 if let ActionKindV1::ReconcileShellProfile { files, .. } = action.kind {
                     for file in files {
                         paths.extend([file.destination, file.rollback]);
