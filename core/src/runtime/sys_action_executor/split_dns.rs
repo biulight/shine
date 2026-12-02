@@ -1,5 +1,6 @@
 //! Sys split dns; resource rules remain domain-owned.
 use super::*;
+use crate::runtime::sys::split_dns_uses_file;
 
 pub(super) async fn assess_split_dns(
     host: &impl SplitDnsObservationHost,
@@ -20,7 +21,7 @@ pub(super) async fn assess_split_dns(
         && previous
             .into_iter()
             .chain(desired)
-            .all(|s| matches!(s.os_id.as_str(), "macos" | "ubuntu"))
+            .all(|s| split_dns_uses_file(&s.os_id))
     {
         let same_resource = previous
             .zip(desired)
@@ -59,9 +60,7 @@ pub(super) async fn assess_split_dns(
 }
 
 fn file_dns_move(old: &SysSplitDnsStateV1, new: &SysSplitDnsStateV1) -> bool {
-    old.os_id == new.os_id
-        && matches!(old.os_id.as_str(), "macos" | "ubuntu")
-        && old.resource != new.resource
+    old.os_id == new.os_id && split_dns_uses_file(&old.os_id) && old.resource != new.resource
 }
 
 pub(super) async fn apply_split_dns_transition(

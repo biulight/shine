@@ -43,6 +43,15 @@ fn home_relative_path(path: &Path, home_dir: &Path) -> String {
     }
 }
 
+impl<H: super::FileSystemHost + super::PrivilegedFileSystemHost> super::CoreRuntime<H> {
+    pub async fn matches_managed_shell_profile(&self, bytes: &[u8]) -> Result<bool> {
+        let ctx = self.context();
+        let commands = self.installed_shell_source_commands(None).await?;
+        let generated = managed_profile_snippet(ctx.shell, &ctx.bin_dir, &ctx.home_dir, &commands);
+        Ok(crate::install::eol_eq(bytes, generated.as_bytes()))
+    }
+}
+
 pub(super) fn managed_profile_snippet(
     shell: ShellType,
     bin_dir: &Path,
@@ -287,6 +296,73 @@ pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Optio
     Ok(Some(remove_shell_sentinel(content)?))
 }
 
+/// Recognize a generated loader from any configuration without evaluating its source line.
+/// Parsing only supplies a candidate. The entire block must round-trip through the renderer.
+fn account_loader_path(line: &str, shell: ShellType, home: &Path) -> Option<PathBuf> {
+    let path = if shell == ShellType::PowerShell {
+        if let Some(relative) = line.strip_prefix(". (Join-Path $HOME '") {
+            home.join(relative.strip_suffix("')")?.replace("''", "'"))
+        } else {
+            PathBuf::from(
+                line.strip_prefix(". '")?
+                    .strip_suffix('\'')?
+                    .replace("''", "'"),
+            )
+        }
+    } else if let Some(relative) = line.strip_prefix("source \"$HOME/") {
+        let mut chars = relative.strip_suffix('"')?.chars();
+        let mut decoded = String::new();
+        while let Some(c) = chars.next() {
+            decoded.push(if c == '\\' { chars.next()? } else { c });
+        }
+        home.join(decoded)
+    } else {
+        PathBuf::from(
+            line.strip_prefix("source '")?
+                .strip_suffix('\'')?
+                .replace("'\\''", "'"),
+        )
+    };
+    (path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && path.ends_with(managed_shell_profile_path(Path::new(""), shell)))
+    .then_some(path)
+}
+
+pub fn detach_account_shell_loader(
+    content: &str,
+    shell: ShellType,
+    home: &Path,
+    bin: &Path,
+) -> Result<Option<String>> {
+    let Some(mut range) = shell_sentinel_range(content)? else {
+        return Ok(None);
+    };
+    let block = content[range.clone()].replace("\r\n", "\n");
+    let recognized = block
+        .lines()
+        .nth(1)
+        .and_then(|line| account_loader_path(line, shell, home))
+        .is_some_and(|path| {
+            shell_config_snippet(shell, &path, home).trim_end_matches('\n') == block
+        });
+    anyhow::ensure!(
+        recognized || is_legacy_inline_loader(&block, shell, bin, home, &[]),
+        "modified or unrecognized Shell loader"
+    );
+    let tail = &content[range.end..];
+    range.end += if tail.starts_with("\r\n") {
+        2
+    } else {
+        usize::from(tail.starts_with('\n'))
+    };
+    let mut result = content.to_owned();
+    result.replace_range(range, "");
+    Ok(Some(result))
+}
+
 pub(crate) fn shell_sentinel_block(content: &str) -> Result<Option<&str>> {
     Ok(shell_sentinel_range(content)?.map(|range| &content[range]))
 }
@@ -367,6 +443,36 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_detach_requires_a_round_trip_of_the_entire_shell_block() {
+        let home = std::env::temp_dir().join("user");
+        for shell in [
+            ShellType::Bash,
+            ShellType::Zsh,
+            ShellType::Fish,
+            ShellType::PowerShell,
+            ShellType::Elvish,
+        ] {
+            let path = managed_shell_profile_path(&home.join("old config's $file"), shell);
+            let block = shell_config_snippet(shell, &path, &home);
+            let detach = |s: &str| detach_account_shell_loader(s, shell, &home, &home.join("bin"));
+            assert_eq!(
+                detach(&format!("before\r\n\r\n{block}after"))
+                    .unwrap()
+                    .unwrap(),
+                "before\r\n\r\nafter"
+            );
+            assert!(
+                detach(&block.replace(
+                    SHELL_SENTINEL_END,
+                    &format!("personal\n{SHELL_SENTINEL_END}")
+                ))
+                .is_err()
+            );
+            assert!(detach(&format!("{block}{block}")).is_err());
+        }
+    }
 
     #[test]
     fn detach_shell_loader_requires_one_complete_owned_block() {

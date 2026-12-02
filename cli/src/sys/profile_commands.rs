@@ -142,6 +142,10 @@ pub async fn handle_profile_init(
     let plan = runtime.plan_sys_init(request.clone()).await?;
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     println!("Sys initialization target: {os_id}/{shell}");
+    println!(
+        "Refresh from {}. Previously generated integrations outside the enabled set will be removed from this account's profile.",
+        crate::output::escape_controls(&runtime.context().shine_dir.display().to_string())
+    );
     for phase in ["pre", "post"] {
         let path = format!("sys/{os_id}/profile/base.{phase}.{ext}");
         println!(

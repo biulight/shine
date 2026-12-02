@@ -74,6 +74,9 @@ async fn handle_uninstall_with_reporter(
         crate::core_runtime::from_config_for_cleanup(config).await?
     };
     let core_report = if let Some(reviewed) = reviewed {
+        if config.defer_shell_loaders {
+            crate::self_install::check_shell_removal(config, &runtime).await?;
+        }
         match crate::lifecycle_plan::execute_reviewed(
             config,
             runtime,

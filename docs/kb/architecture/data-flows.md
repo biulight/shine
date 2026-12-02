@@ -1026,8 +1026,10 @@ disabled after its integration is removed from the preset. Composition requires 
 all other enabled integrations. Profile writers revalidate the approved
 plan under the account's Sys profile lock. Each OS records its owning configuration alongside the
 phase files. App and managed Sys file operations reserve those records even before creation.
-Legacy adoption and loader removal compare resolved configuration directories. Self-uninstall
-detaches loaders only for that owner and retains the profile files.
+Explicit Sys init composes the selected configuration and updates ownership after a successful
+refresh. Implicit profile changes and journal recovery still check ownership. Self-uninstall
+defers startup edits to the final review and checks known programs independently of Sys ownership
+([ADR 0184](../decisions/0184-account-startup-cleanup.md)).
 
 Managed Sys presentation also flows through the CLI reporter. Item ownership is rendered before
 the interaction adapter requests administrator authorization, preserving prompt context without
@@ -1843,9 +1845,10 @@ normal cleanup and forced-abort residue retain ADR 0092 semantics. See [code ana
 Read-only dispatch loads the current configuration without starting initialization or update
 workers. Preview builds domain uninstall plans and inventories program receipts, service state
 and final cleanup candidates.
-Linked Sys startup files are listed for manual inspection. A verified Unix program in a directory
+Linked startup files are left for manual inspection. A verified Unix program in a directory
 the account cannot modify requires manual removal before domain cleanup. Apply uses each domain's approval, lock and recovery path.
-After all domains converge, it captures a new final review, acquires domain and config locks,
-rechecks that review, clears only the listed state and removes verified program copies last.
+Shell removal waits for final confirmation and a fresh check that shared scripts can be removed.
+Its domain plan excludes account startup files. Final cleanup rechecks the remaining inventory,
+programs and startup edits under the domain and config locks, then removes verified copies last.
 Both final inventories carry forward the exact cache scopes skipped by App removal.
 They still check other categories and all receipts. A retry starts with a fresh inventory. See [ADR 0165](../decisions/0165-self-uninstall.md).

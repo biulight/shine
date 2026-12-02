@@ -3335,7 +3335,7 @@ async fn disabling_with_a_missing_base_preserves_unresolved_sections_on_retry() 
 }
 
 #[tokio::test]
-async fn configs_sharing_home_cannot_refresh_or_take_over_each_others_sys_profile() {
+async fn configs_sharing_home_require_explicit_init_to_switch_sys_profile() {
     let (first, request) = profile_toggle_fixture();
     let mut context = first.context().clone();
     context.shine_dir = context.home_dir.join("another-config");
@@ -3359,8 +3359,20 @@ async fn configs_sharing_home_cannot_refresh_or_take_over_each_others_sys_profil
         .join(".shine/profile/ubuntu-sys.post.sh");
     let before = first.host().read(&profile).await.unwrap();
     let receipt = other.inspect_sys_run_manifest().await.unwrap();
-    assert!(other.owns_account_sys_loaders("ubuntu").await.unwrap());
-    assert!(!first.owns_account_sys_loaders("ubuntu").await.unwrap());
+    assert_eq!(
+        other
+            .recorded_profile_owner_matches("ubuntu")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        first
+            .recorded_profile_owner_matches("ubuntu")
+            .await
+            .unwrap(),
+        Some(false)
+    );
     assert!(
         first
             .host()
@@ -3378,13 +3390,65 @@ async fn configs_sharing_home_cannot_refresh_or_take_over_each_others_sys_profil
             .await
             .is_err()
     );
-    assert_plan_diagnostic(
-        &first.plan_sys_init(init).await.unwrap(),
-        "sys_profile_configuration_conflict",
-    );
+    let refresh = first.plan_sys_init(init.clone()).await.unwrap();
+    assert!(refresh.is_ready());
     assert_plan_diagnostic(
         &first.plan_sys_profile(request).await.unwrap(),
         "sys_profile_configuration_conflict",
+    );
+    // A fresh explicit review can replace the generated integration, not its receipt.
+    let mut init = init;
+    init.force_profile = false;
+    let startup = first.context().home_dir.join(".bashrc");
+    let mut personal = first.host().read(&startup).await.unwrap();
+    personal.extend_from_slice(b"echo personal\n");
+    first.host().put_file(&startup, personal);
+    let refresh = first.plan_sys_init(init.clone()).await.unwrap();
+    first
+        .init_sys_profile_approved(
+            init.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&refresh).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first
+            .recorded_profile_owner_matches("ubuntu")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert!(
+        !String::from_utf8(first.host().read(&profile).await.unwrap())
+            .unwrap()
+            .contains("sys/tool")
+    );
+    assert!(
+        String::from_utf8(first.host().read(&startup).await.unwrap())
+            .unwrap()
+            .contains("echo personal")
+    );
+    assert_eq!(
+        other.inspect_sys_run_manifest().await.unwrap().entries,
+        receipt.entries
+    );
+    // An old untagged profile can also be refreshed by a custom configuration.
+    first
+        .host()
+        .remove_file(&first.sys_profile_owner_path("ubuntu"))
+        .await
+        .unwrap();
+    let refresh = other.plan_sys_init(init.clone()).await.unwrap();
+    other
+        .init_sys_profile_approved(init, &PlanApprovalV1::for_reviewed_plan(&refresh).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        other
+            .recorded_profile_owner_matches("ubuntu")
+            .await
+            .unwrap(),
+        Some(true)
     );
     // A second config can also have a bootstrap receipt from a previous run.
     receipt
@@ -3532,7 +3596,6 @@ async fn legacy_profile_with_an_unrecognized_section_requires_ownership_review()
     runtime
         .host()
         .put_file(&active, b"# shine sys/old\n# generated\n".to_vec());
-    assert!(!runtime.owns_account_sys_loaders("ubuntu").await.unwrap());
     let plan = runtime.plan_sys_profile(request).await.unwrap();
     assert_plan_diagnostic(&plan, "sys_profile_configuration_conflict");
     assert_eq!(
@@ -3666,10 +3729,18 @@ async fn legacy_default_profile_recognizes_a_config_directory_alias() {
     let alias = runtime.context().home_dir.join("alias");
     runtime.host().symlink(&default, &alias).await.unwrap();
     runtime.context_mut_for_test().shine_dir = alias;
-    assert!(runtime.owns_account_sys_loaders("ubuntu").await.unwrap());
-    assert!(runtime.plan_sys_profile(request).await.unwrap().is_ready());
+    assert!(
+        runtime
+            .plan_sys_profile(request.clone())
+            .await
+            .unwrap()
+            .is_ready()
+    );
     runtime.context_mut_for_test().shine_dir = runtime.context().home_dir.join("different");
-    assert!(!runtime.owns_account_sys_loaders("ubuntu").await.unwrap());
+    assert_plan_diagnostic(
+        &runtime.plan_sys_profile(request).await.unwrap(),
+        "sys_profile_configuration_conflict",
+    );
 }
 
 #[tokio::test]

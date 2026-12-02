@@ -111,8 +111,8 @@ pub use preset_migration::{
 };
 pub use profile::{
     PathUpdateStatus, SHELL_SENTINEL_END, SHELL_SENTINEL_START, ShellConfigUpdate,
-    ShellProfileRemoval, managed_shell_profile_path, shell_source_command,
-    supports_completion_registration,
+    ShellProfileRemoval, detach_account_shell_loader, managed_shell_profile_path,
+    shell_source_command, supports_completion_registration,
 };
 pub use schema::{
     PRESET_SCHEMA_REFERENCE_VERSION, PresetSchemaReferenceV1, PresetSchemaReferenceV2,
@@ -150,7 +150,9 @@ pub use sys_model::{
     SysItem, SysItemMode, SysItemOutcome, SysManifest, SysPackageProvider, SysProfile,
     SysProfilePhase, SysShellIntegration, SysShellKind, SysUpdateRow, SysUpgradeReport,
 };
-pub use sys_profile::{SysProfileStateReport, SysProfileStateRequest, detach_sys_loader};
+pub use sys_profile::{
+    SysProfileStateReport, SysProfileStateRequest, detach_account_sys_loaders, detach_sys_loader,
+};
 pub use trust::ExternalCodeRequirementReport;
 pub use validation::{
     PRESET_VALIDATION_SCHEMA_VERSION, PresetCategoryValidation, PresetDiagnostic,

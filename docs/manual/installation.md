@@ -164,10 +164,18 @@ With the default account configuration, cleanup also includes the old HTTP servi
 cannot access the account's service manager, retry from a session that can. When using a custom
 configuration directory, review any reported old service with `shine clear serve` separately.
 
+Check which programs the preview will remove or retain. Shine checks the running program,
+`PATH` and known installation records. It cannot find every copy on disk. If another program
+remains, removal requires a package manager, or discovery is incomplete, Shine keeps shared
+startup blocks and the Shell installation they rely on.
+
+When removing the last known installation, Shine detaches recognizable Sys and Shell startup
+blocks even if they refer to an older configuration. It keeps personal commands, modified or
+ambiguous blocks, and other configuration directories. Review any retained blocks manually,
+including after removing the last program through its original installation channel.
+
 If unfinished operations or modified files block cleanup, follow the reported recovery or
-uninstall instructions, then retry. Review Shell startup settings that contain your edits or refer
-to another Shine configuration; they cannot be removed automatically. Earlier successful cleanup
-steps stay applied.
+uninstall instructions and retry. Earlier successful cleanup steps stay applied.
 
 Program removal comes last. Shine only removes unchanged copies it can confirm it installed.
 Review any changed or different-version copy separately.

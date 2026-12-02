@@ -11243,6 +11243,7 @@ fn self_uninstall_pending_recovery_never_approves_or_removes_state() {
 #[test]
 fn self_uninstall_preserves_a_shell_loader_owned_by_another_configuration() {
     let fixture = Fixture::new();
+    let paths = uninstall_manager_path(&fixture);
     let home = fixture.0.join("home");
     fs::create_dir_all(&home).unwrap();
     let profile = home.join(".bashrc");
@@ -11255,12 +11256,13 @@ fn self_uninstall_preserves_a_shell_loader_owned_by_another_configuration() {
         let result = fixture
             .command()
             .env("SHELL", "bash")
+            .env("PATH", &paths)
             .args(["self", "uninstall", flag])
             .output()
             .unwrap();
-        assert!(!result.status.success(), "{result:?}");
+        assert_eq!(result.status.success(), flag == "--dry-run", "{result:?}");
         assert!(
-            String::from_utf8_lossy(&result.stderr).contains("Shell loader"),
+            String::from_utf8_lossy(&result.stdout).contains("Retain shared startup"),
             "{result:?}"
         );
         assert_eq!(fs::read(&profile).unwrap(), original.as_bytes());
@@ -11323,8 +11325,7 @@ fn self_uninstall_preserves_linked_startup_file_and_cleans_owned_state() {
             );
         }
         assert!(
-            String::from_utf8_lossy(&result.stdout)
-                .contains(&format!("Retain linked startup file: {}", link.display())),
+            String::from_utf8_lossy(&result.stdout).contains("Retain shared startup"),
             "{result:?}"
         );
         assert_eq!(fs::read_link(&link).unwrap(), personal);
@@ -11809,4 +11810,89 @@ fn sys_init_blocked_preview_exits_with_the_ownership_reason() {
     assert!(String::from_utf8_lossy(&preview.stdout).contains("app_sys_file_ownership_conflict"));
     assert!(String::from_utf8_lossy(&preview.stderr).contains("App and Sys"));
     assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn self_uninstall_distinguishes_symlinks_from_surviving_programs() {
+    use std::os::unix::fs::symlink;
+    for survivor in [false, true] {
+        let f = Fixture::new();
+        uninstall_manager_path(&f);
+        let tools = f.0.join("tools");
+        let path = std::env::join_paths([tools.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
+        let home = f.0.join("home");
+        let state = f.0.join("state");
+        let exe = f.0.join("installed/shine");
+        let run = |binary: &std::path::Path, args: &[&str]| {
+            let out = f
+                .configure(Command::new(binary))
+                .env("SHELL", "/bin/zsh")
+                .env("PATH", &path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(
+            std::path::Path::new(env!("CARGO_BIN_EXE_shine")),
+            &["self", "install", "--dest", exe.to_str().unwrap()],
+        );
+        for os in ["macos", "ubuntu", "arch"] {
+            let preset = state.join("presets/sys").join(os);
+            fs::create_dir_all(&preset).unwrap();
+            fs::write(preset.join("shine.toml"), "version = 2\n").unwrap();
+        }
+        run(&exe, &["sys", "init", "--yes"]);
+        run(&exe, &["completions", "install"]);
+        let managed = state.join("shell/profile.sh");
+        let original_script = fs::read(&managed).unwrap();
+        let alias = tools.join("shine");
+        if survivor {
+            fs::hard_link(&exe, &alias).unwrap();
+            let blocked = f
+                .configure(Command::new(&exe))
+                .env("PATH", &path)
+                .args(["self", "uninstall", "--yes"])
+                .output()
+                .unwrap();
+            assert!(!blocked.status.success() && exe.is_file() && alias.is_file());
+            assert_eq!(fs::read(&managed).unwrap(), original_script);
+            fs::remove_file(&alias).unwrap();
+            // Discovery must not run the other program, even to ask for its version.
+            fs::write(&alias, "#!/bin/sh\ntouch \"$HOME/executed\"\n").unwrap();
+            fs::set_permissions(&alias, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        } else {
+            symlink(&exe, &alias).unwrap();
+        }
+        let rc = home.join(".bashrc");
+        let original = "before\r\n# >>> shine >>>\r\nsource \"$HOME/other/shell/profile.sh\"\r\n# <<< shine <<<\r\nafter\r\n";
+        fs::write(&rc, original).unwrap();
+        let zsh = home.join(".zshrc");
+        let before = fs::read(&zsh).unwrap();
+        assert!(String::from_utf8_lossy(&before).contains("sys pre >>>"));
+        let preview = run(&exe, &["self", "uninstall", "--dry-run"]);
+        assert_eq!(
+            preview.contains("Last known installation"),
+            !survivor,
+            "{preview}"
+        );
+        assert!(preview.contains("Known program (remove)"), "{preview}");
+        assert_eq!(fs::read(&zsh).unwrap(), before);
+        assert_eq!(fs::read_to_string(&rc).unwrap(), original);
+        run(&exe, &["self", "uninstall", "--yes"]);
+        assert!(!exe.exists());
+        if survivor {
+            assert!(alias.is_file() && !home.join("executed").exists());
+            assert_eq!(fs::read(&managed).unwrap(), original_script);
+            assert_eq!(fs::read(&zsh).unwrap(), before);
+            assert_eq!(fs::read_to_string(&rc).unwrap(), original);
+        } else {
+            assert!(!managed.exists());
+            assert!(!fs::read_to_string(&zsh).unwrap().contains("# >>> shine"));
+            assert_eq!(fs::read_to_string(&rc).unwrap(), "before\r\nafter\r\n");
+        }
+    }
 }

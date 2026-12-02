@@ -159,10 +159,10 @@ Shine 配置目录下的 `rendered/shell` 专用于 Shell 输出。
 - **受管操作中断：** Shine 提示需要恢复时，运行 `shine sys recover` 并审阅计划。只有相关状态
   未发生变化时，才会完成或回退原操作；修改过的资源和无关的 Shell 内容会保留。
 - **另一项系统操作仍在运行：** 等待它结束。如果 Shine 提示状态发生变化，请重新审阅计划后重试。
-- 多份 Shine 配置共用一个用户主目录时，请用同一份配置运行 `sys init`、`sys bootstrap` 和 `sys profile`。
-  如遇归属冲突，查看 `~/.shine/profile/<os>-sys.owner.json`，将 `SHINE_CONFIG_DIR` 设为其中记录的目录。
-  如果旧安装没有归属记录，且 Shine 无法确认归属，请先备份旧的阶段文件和 Shell 启动块，再将它们移开。
-  用准备保留的配置预览 `shine sys init`，应用后恢复个人改动。
+- 要切换当前账户的 Sys 启动配置，用 `SHINE_CONFIG_DIR` 选定配置目录，先运行
+  `shine sys init --dry-run` 预览，再运行 `shine sys init`。旧安装没有归属记录也可以刷新。
+  Shine 会合并个人修改，使用所选配置的基础脚本和已启用集成，去掉此前生成但本次未启用的集成。
+  已安装的软件和原配置的记录保持不变。后续用所选配置运行 `sys profile`。
 - **Shell 配置冲突：** 结果显示 `needs action` 时，检查输出指出的文件；当前配置会保留，其他文件
   可能已经更新。只有希望备份并替换冲突配置，而非保留和合并自己的修改时，才使用
   `shine sys init --force-profile`。

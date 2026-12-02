@@ -454,6 +454,20 @@ pub fn detach_sys_loader(
     Ok(Some(without_sys_blocks(content, ranges, false)))
 }
 
+/// Keep modified phases intact even when a different phase is safe to detach.
+pub fn detach_account_sys_loaders(content: &str, os: &str, shell: &str) -> Result<(String, bool)> {
+    let mut ranges = sys_block_ranges(content, os)?;
+    let total = ranges.len();
+    ranges.retain(|range| {
+        matches!(
+            detach_sys_loader(&content[range.clone()], os, Some(shell)),
+            Ok(Some(_))
+        )
+    });
+    let retained = ranges.len() != total;
+    Ok((without_sys_blocks(content, ranges, false), retained))
+}
+
 fn sys_shell_profile_block(
     os_id: &str,
     phase: SysProfilePhase,
@@ -658,6 +672,18 @@ mod tests {
             quote.repeat(2)
         );
         assert!(detach_sys_loader(&format!("{block}{block}"), "macos", None).is_err());
+    }
+
+    #[test]
+    fn account_cleanup_keeps_edited_phase_and_removes_intact_phase() {
+        let pre = sys_shell_profile_block("macos", SysProfilePhase::Pre, None)
+            .replace("source ", "echo ");
+        let post = sys_shell_profile_block("macos", SysProfilePhase::Post, None);
+        let personal = format!("{pre}user command\r\n");
+        assert_eq!(
+            detach_account_sys_loaders(&format!("{personal}{post}"), "macos", "zsh").unwrap(),
+            (personal, true)
+        );
     }
 
     #[test]

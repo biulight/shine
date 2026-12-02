@@ -182,6 +182,10 @@ pub struct SysManagedReport {
     pub lifecycle: LifecycleResultV1,
 }
 
+pub(super) fn split_dns_uses_file(os_id: &str) -> bool {
+    matches!(os_id, "macos" | "ubuntu")
+}
+
 pub(in crate::runtime) fn split_dns_receipt(
     request: &SplitDnsDomainRequest,
 ) -> Result<SplitDnsReceipt> {

@@ -177,12 +177,12 @@ approval. Use `shine sys info split-dns` for details and `shine sys status` for 
   relevant state has not changed. It preserves modified resources and unrelated shell content.
 - **Another system operation is running:** wait for it to finish. If Shine reports that the state
   changed, review the new plan before retrying.
-- If multiple Shine configurations share a home directory, use the same configuration for
-  `sys init`, `sys bootstrap`, and `sys profile`. If Shine reports a different owner, check
-  `~/.shine/profile/<os>-sys.owner.json` and set `SHINE_CONFIG_DIR` to the directory it names.
-  If an older installation has no owner record and Shine cannot establish ownership, save its
-  phase files and startup blocks before moving them aside. Preview `shine sys init` with the
-  configuration you intend to keep, then restore your personal edits.
+- To switch the account’s Sys profile, select the configuration with `SHINE_CONFIG_DIR`,
+  preview `shine sys init --dry-run`, then run `shine sys init`. This also works for older
+  profiles without an ownership record. Shine merges personal edits with the selected base
+  and enabled integrations. Previously generated integrations absent from this selection
+  drop out. Installed software and the previous configuration’s records remain unchanged.
+  Use the selected configuration for subsequent `sys profile` changes.
 - **Shell configuration conflicts:** if the result says `needs action`, inspect the reported
   files. Shine preserves the conflicting file, but other files may already have changed. Use
   `shine sys init --force-profile` only if you want to back up and replace the conflicting

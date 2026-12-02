@@ -85,17 +85,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .then_some("app_cache_retained_for_overlay")
             };
             if reason.is_none() {
-                let prefix = format!("{target}/");
-                let files = self
-                    .presets()
-                    .paths()
-                    .filter(|p| !purge && p.starts_with(&prefix))
-                    .map(|p| self.context().presets_dir.join(p))
-                    .collect::<Vec<_>>();
-                reason = match claims
-                    .conflict(self.host(), &files, purge.then_some(root.as_path()))
-                    .await?
-                {
+                let conflict = if purge {
+                    claims.conflict(self.host(), &[], Some(&root)).await?
+                } else {
+                    let prefix = format!("{target}/");
+                    let files = self
+                        .presets()
+                        .paths()
+                        .filter(|p| p.starts_with(&prefix))
+                        .map(|p| self.context().presets_dir.join(p))
+                        .collect::<Vec<_>>();
+                    claims.conflict(self.host(), &files, None).await?
+                };
+                reason = match conflict {
                     Some("app_cache_ownership_conflict") => Some("app_cache_retained_for_app"),
                     Some("shell_profile_recovery_required") => {
                         Some("app_cache_retained_for_shell_recovery")

@@ -23,7 +23,7 @@ impl SystemReceipt {
     pub(in crate::runtime) fn claims_files(&self) -> bool {
         match self {
             Self::ManagedFile(_) => true,
-            Self::SplitDns(dns) => matches!(dns.os_id.as_str(), "macos" | "ubuntu"),
+            Self::SplitDns(dns) => split_dns_uses_file(&dns.os_id),
             Self::Script { .. } => false,
         }
     }
@@ -55,20 +55,6 @@ impl SysFileClaims {
                 self.add_path(host, &entry.os_id, &entry.item_id, &path)
                     .await?;
             }
-        }
-        Ok(())
-    }
-
-    async fn add(
-        &mut self,
-        host: &impl FileSystemObservationHost,
-        os_id: &str,
-        item_id: &str,
-        dest: &Path,
-        backup: Option<&Path>,
-    ) -> Result<()> {
-        for path in managed_paths(dest, backup) {
-            self.add_path(host, os_id, item_id, &path).await?;
         }
         Ok(())
     }
@@ -118,7 +104,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     ) -> Result<SysFileClaims> {
         let uses_files = proposed.clone().any(|item| {
             item.driver == SysDriverKind::ManagedFile
-                || (item.driver == SysDriverKind::SplitDns && matches!(os_id, "macos" | "ubuntu"))
+                || (item.driver == SysDriverKind::SplitDns && split_dns_uses_file(os_id))
         }) || manifest.entries.iter().any(|entry| {
             entry.os_id == os_id
                 && target.is_none_or(|id| entry.item_id == id)
@@ -138,7 +124,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         .await?;
         for item in proposed {
             if item.driver == SysDriverKind::SplitDns
-                && matches!(os_id, "macos" | "ubuntu")
+                && split_dns_uses_file(os_id)
                 && !item.required_env.iter().any(|key| {
                     self.context()
                         .env
@@ -173,15 +159,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             } else {
                 None
             };
-            claims
-                .add(
-                    self.host(),
-                    os_id,
-                    &item.id,
-                    &destination,
-                    backup.as_deref(),
-                )
-                .await?;
+            for path in managed_paths(&destination, backup.as_deref()) {
+                claims.add_path(self.host(), os_id, &item.id, &path).await?;
+            }
         }
         Ok(claims)
     }

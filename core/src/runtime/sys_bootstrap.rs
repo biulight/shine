@@ -193,7 +193,9 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     &loaded,
                     &profile_enabled,
                     &request.sys_shell,
-                    request.force_profile,
+                    crate::runtime::sys_profile::ProfileWrite::Bootstrap {
+                        force: request.force_profile,
+                    },
                 )
                 .await?;
             observer.emit(RuntimeEvent::SysBootstrapProfileOutcome(profile.clone()));

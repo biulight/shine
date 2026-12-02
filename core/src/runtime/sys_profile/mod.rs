@@ -17,6 +17,22 @@ use crate::trust::TrustCapabilityV1;
 mod blocks;
 mod compose;
 mod files;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ProfileWrite {
+    Init { force: bool },
+    Bootstrap { force: bool },
+    Toggle,
+}
+
+impl ProfileWrite {
+    fn force(self) -> bool {
+        matches!(
+            self,
+            Self::Init { force: true } | Self::Bootstrap { force: true }
+        )
+    }
+}
+
 mod owner;
 pub(in crate::runtime) use owner::PROFILE_OSES;
 mod reconcile;
@@ -32,9 +48,9 @@ pub(crate) use blocks::{
     validate_sys_markers,
 };
 
-pub use blocks::detach_sys_loader;
 pub(in crate::runtime) use blocks::trailing_sys_post_start;
 use blocks::update_sys_shell_profiles;
+pub use blocks::{detach_account_sys_loaders, detach_sys_loader};
 use compose::ComposedSysProfiles;
 pub(in crate::runtime) use files::{profile_phase_paths, validate_profile_artifact_kind};
 pub(in crate::runtime) use reconcile::validate_profile_input_kind;
@@ -196,7 +212,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         loaded: &LoadedSysPreset,
         enabled: &std::collections::BTreeSet<String>,
         shell: &str,
-        force: bool,
+        write: ProfileWrite,
         manifest: &crate::runtime::SysRunManifest,
     ) -> Result<Option<&'static str>> {
         let owners = ProfileClaims::recorded(self, manifest).await?;
@@ -212,7 +228,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 .collect();
             if owners.conflict(self.host(), &candidates).await?.is_some() {
                 let (_, prepared) = self
-                    .prepare_profile_phases(os_id, loaded, enabled, shell, force)
+                    .prepare_profile_phases(os_id, loaded, enabled, shell, write.force())
                     .await?;
                 phases = prepared;
             }
@@ -224,7 +240,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             os_id,
         )
         .await?;
-        self.profile_file_conflict(os_id, &owners, &phases, &changes, false)
+        self.profile_file_conflict(os_id, &owners, &phases, &changes, write)
             .await
     }
 
@@ -248,7 +264,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         )
         .await?;
         let conflict = self
-            .profile_file_conflict(os_id, &owners, &phases, &changes, true)
+            .profile_file_conflict(os_id, &owners, &phases, &changes, ProfileWrite::Toggle)
             .await?;
         Ok(ProfileWriteReview {
             needs_action: phases.iter().any(|p| p.needs_action),
@@ -273,8 +289,9 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         loaded: &LoadedSysPreset,
         enabled_items: &std::collections::BTreeSet<String>,
         sys_shell: &str,
-        force_profile: bool,
+        write: ProfileWrite,
     ) -> Result<SysItemOutcome> {
+        let force_profile = write.force();
         let (config, phases) = self
             .prepare_profile_phases(os_id, loaded, enabled_items, sys_shell, force_profile)
             .await?;
@@ -291,13 +308,12 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 &ProfileClaims::recorded(self, &self.inspect_sys_run_manifest().await?).await?,
                 &phases,
                 &changes,
-                false,
+                write,
             )
             .await?
         {
             bail!("Sys profile blocked: {reason}");
         }
-        let claimed = self.claim_sys_profile(os_id).await?;
         let mut outcome = publish_profile_with_loaders(
             self.host(),
             &config,
@@ -307,6 +323,8 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             force_profile,
         )
         .await?;
+        let claimed =
+            outcome.status != SysItemStatus::NeedsAction && self.claim_sys_profile(os_id).await?;
         if claimed && outcome.status == SysItemStatus::Skipped {
             outcome.status = SysItemStatus::Updated;
             outcome.detail = "recorded Sys profile ownership".into();
@@ -345,7 +363,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             &loaded,
             &enabled,
             shell,
-            request.force_profile,
+            ProfileWrite::Init { force: request.force_profile },
         )
         .await
         .context("Sys initialization refresh failed; some profile files may already have changed. Review and rerun sys init to reconcile")
@@ -490,7 +508,7 @@ where
                 &ProfileClaims::recorded(self, previous_manifest).await?,
                 &phases,
                 &changes,
-                true,
+                ProfileWrite::Toggle,
             )
             .await?
         {
@@ -715,8 +733,9 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         owners: &ProfileClaims,
         phases: &[PreparedPhase],
         changes: &[PlannedSysProfileBlockChange],
-        transactional: bool,
+        write: ProfileWrite,
     ) -> Result<Option<&'static str>> {
+        let transactional = write == ProfileWrite::Toggle;
         let mut paths: Vec<_> = phases
             .iter()
             .flat_map(PreparedPhase::effects)
@@ -731,7 +750,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         if let Some(reason) = owners.conflict(self.host(), &paths).await? {
             return Ok(Some(reason));
         }
-        if let Some(reason) = self.profile_owner_conflict(os_id, owners).await? {
+        if let Some(reason) = self.profile_owner_conflict(os_id, owners, write).await? {
             return Ok(Some(reason));
         }
         if transactional {
@@ -859,7 +878,13 @@ mod tests {
 
         let install_profile = async || {
             runtime
-                .install_composed_sys_profile("ubuntu", &loaded, &BTreeSet::new(), "zsh", false)
+                .install_composed_sys_profile(
+                    "ubuntu",
+                    &loaded,
+                    &BTreeSet::new(),
+                    "zsh",
+                    ProfileWrite::Init { force: false },
+                )
                 .await
                 .unwrap()
         };

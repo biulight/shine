@@ -108,6 +108,9 @@ pub struct Config {
     /// Whether the active project explicitly replaces the global age identity set.
     #[serde(skip)]
     project_overrides_age_identities: bool,
+    /// Self uninstall reviews account startup files together after domain cleanup.
+    #[serde(skip)]
+    pub(crate) defer_shell_loaders: bool,
     /// Directory used for shine runtime state.
     #[serde(skip)]
     shine_dir: PathBuf,
@@ -341,6 +344,7 @@ impl Config {
             is_project_config: false,
             save_state: None,
             project_overrides_age_identities: false,
+            defer_shell_loaders: false,
             shine_dir: dir.to_path_buf(),
             presets_dir: dir.join("presets"),
             bin_dir: dir.join("bin"),
@@ -597,6 +601,7 @@ impl Default for Config {
             is_project_config: false,
             save_state: None,
             project_overrides_age_identities: false,
+            defer_shell_loaders: false,
             shine_dir,
             home_dir,
             schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,

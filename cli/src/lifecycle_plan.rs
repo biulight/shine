@@ -783,7 +783,7 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     } else if diagnostics.contains("shell_profile_rollback_occupied") {
         "A Shell profile needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
     } else if diagnostics.contains("sys_profile_configuration_conflict") {
-        "Another configuration owns this account's Sys profile. Use the recorded configuration. For a legacy profile without an owner record, review the existing profile and startup loaders before changing configurations."
+        "Use the configuration that last refreshed this account's Sys profile, or review shine sys init --dry-run and run shine sys init with the configuration you want to use."
     } else if diagnostics.contains("sys_profile_rollback_occupied") {
         "A Sys startup file needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
     } else if diagnostics.contains("sys_shell_profile_ownership_conflict") {

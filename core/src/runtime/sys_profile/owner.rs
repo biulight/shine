@@ -24,31 +24,45 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 == directory_identity(self.host(), &default).await?)
     }
 
-    pub(in crate::runtime) async fn recorded_profile_owner_matches(
-        &self,
-        os: &str,
-    ) -> Result<Option<bool>> {
+    async fn recorded_profile_owner(&self, os: &str) -> Result<Option<PathBuf>> {
         let Some(bytes) =
             reconcile::read_optional_profile(self.host(), &self.sys_profile_owner_path(os)).await?
         else {
             return Ok(None);
         };
-        let recorded: PathBuf =
-            serde_json::from_slice(&bytes).context("reading Sys profile owner")?;
-        Ok(Some(recorded == self.account_config_identity().await?))
+        let dir: PathBuf = serde_json::from_slice(&bytes).context("reading Sys profile owner")?;
+        anyhow::ensure!(dir.is_absolute(), "invalid Sys profile owner");
+        Ok(Some(dir))
     }
 
-    pub async fn owns_account_sys_loaders(&self, os: &str) -> Result<bool> {
-        if !PROFILE_OSES.contains(&os) {
-            return Ok(false);
-        }
-        match self.recorded_profile_owner_matches(os).await? {
-            Some(matches) => Ok(matches),
-            None if self.uses_default_profile_config().await? => {
-                self.legacy_profile_available(os).await
+    pub(in crate::runtime) async fn recorded_profile_owner_matches(
+        &self,
+        os: &str,
+    ) -> Result<Option<bool>> {
+        let Some(dir) = self.recorded_profile_owner(os).await? else {
+            return Ok(None);
+        };
+        Ok(Some(dir == self.account_config_identity().await?))
+    }
+
+    /// Finish an interrupted profile transaction before replacing or detaching its loaders.
+    pub async fn check_previous_sys_profile_recovery(&self, os: &str) -> Result<()> {
+        let Some(dir) = self.recorded_profile_owner(os).await? else {
+            return Ok(());
+        };
+        for journal in [
+            crate::runtime::sys_action_executor::SYS_OPERATION_JOURNAL_FILE,
+            crate::runtime::shell_action_executor::SHELL_OPERATION_JOURNAL_FILE,
+        ] {
+            match self.host().metadata(&dir.join(journal)).await {
+                Err(e) if e.is_not_found() => (),
+                Err(e) => return Err(e.into_anyhow("checking previous profile recovery")),
+                Ok(_) => bail!(
+                    "pending {journal} in {dir:?}. Complete recovery using that configuration first"
+                ),
             }
-            None => Ok(false),
         }
+        Ok(())
     }
 
     pub(super) async fn recorded_profile_sections(
@@ -77,8 +91,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     async fn legacy_profile_available(&self, os: &str) -> Result<bool> {
         let owner = self.sys_profile_owner_path(os);
-        // Untagged installations used the default account directory. Never infer a
-        // custom configuration's ownership from the mere existence of its receipts.
+        // Legacy profiles do not record which configuration wrote them. For
+        // implicit writes only, keep the legacy default-configuration check.
         let dir = owner.parent().expect("profile directory");
         let ext = if os == "windows" { "ps1" } else { "sh" };
         if self.uses_default_profile_config().await? {
@@ -121,16 +135,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         os: &str,
         owners: &ProfileClaims,
+        write: ProfileWrite,
     ) -> Result<Option<&'static str>> {
-        match self.recorded_profile_owner_matches(os).await? {
-            Some(true) => Ok(None),
-            None if self.legacy_profile_available(os).await? => {
-                owners
-                    .conflict(self.host(), &[self.sys_profile_owner_path(os)])
-                    .await
-            }
-            _ => Ok(Some("sys_profile_configuration_conflict")),
+        let owner = self.recorded_profile_owner_matches(os).await?;
+        if owner == Some(true) {
+            return Ok(None);
         }
+        if matches!(write, ProfileWrite::Init { .. }) {
+            if owner == Some(false) {
+                self.check_previous_sys_profile_recovery(os).await?;
+            }
+        } else if owner.is_some() || !self.legacy_profile_available(os).await? {
+            return Ok(Some("sys_profile_configuration_conflict"));
+        }
+        owners
+            .conflict(self.host(), &[self.sys_profile_owner_path(os)])
+            .await
     }
 }
 
@@ -142,13 +162,8 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     }
 
     pub(super) async fn claim_sys_profile(&self, os: &str) -> Result<bool> {
-        match self.recorded_profile_owner_matches(os).await? {
-            Some(true) => return Ok(false),
-            Some(false) => bail!("Sys profile belongs to another configuration"),
-            None => anyhow::ensure!(
-                self.legacy_profile_available(os).await?,
-                "legacy Sys profile needs ownership review"
-            ),
+        if self.recorded_profile_owner_matches(os).await? == Some(true) {
+            return Ok(false);
         }
         self.host()
             .write_atomic(

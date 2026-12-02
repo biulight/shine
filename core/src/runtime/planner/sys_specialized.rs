@@ -493,7 +493,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         &loaded,
                         &enabled,
                         &request.sys_shell,
-                        request.force_profile,
+                        crate::runtime::sys_profile::ProfileWrite::Bootstrap {
+                            force: request.force_profile,
+                        },
                         &run_manifest,
                     )
                     .await?
@@ -648,7 +650,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     &loaded,
                     &enabled,
                     shell,
-                    request.force_profile,
+                    crate::runtime::sys_profile::ProfileWrite::Init {
+                        force: request.force_profile,
+                    },
                     &manifest,
                 )
                 .await?

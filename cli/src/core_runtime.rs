@@ -277,13 +277,14 @@ async fn context_from_config(
         overlay_dir: overlay_root,
         platform: RuntimePlatform::current(),
         shell: config.shell_type,
-        shell_config_paths: crate::shells::shell_config_paths_for_core(
-            &config.shell_type,
-            &config.home_dir,
-        )?
-        .iter()
-        .map(|path| absolute(path))
-        .collect::<Result<Vec<_>>>()?,
+        shell_config_paths: if config.defer_shell_loaders {
+            Vec::new()
+        } else {
+            crate::shells::shell_config_paths_for_core(&config.shell_type, &config.home_dir)?
+                .iter()
+                .map(|path| absolute(path))
+                .collect::<Result<Vec<_>>>()?
+        },
         external_shell_mode: config.external_shell_mode,
         is_external_presets,
         trust_grants: crate::trust::load_store(config).await?.grants,

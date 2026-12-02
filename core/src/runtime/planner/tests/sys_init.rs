@@ -1110,3 +1110,50 @@ async fn shell_completion_keeps_existing_sys_post_last() {
         crate::runtime::SysItemStatus::Skipped
     );
 }
+
+#[tokio::test]
+async fn sys_init_switch_rechecks_previous_journal_and_merges_personal_profile_edits() {
+    let a = runtime(snapshot(
+        PresetSourceKind::Embedded,
+        Some("export MODE=A\n# shared\n"),
+        None,
+    ));
+    apply(&a).await;
+    let mut ctx = a.context().clone();
+    ctx.shine_dir = ctx.home_dir.join("second-config");
+    let b = CoreRuntime::new(
+        a.host().clone(),
+        ctx,
+        snapshot(
+            PresetSourceKind::Embedded,
+            Some("export MODE=B\n# shared\n"),
+            None,
+        ),
+    );
+    let path = a
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.pre.sh");
+    let mut personal = a.host().read(&path).await.unwrap();
+    personal.extend_from_slice(b"echo mine\n");
+    a.host().put_file(&path, personal.clone());
+    let approval = approve_init(&b).await;
+    let journal = a.context().shine_dir.join("sys-operation-journal.toml");
+    a.host().put_file(&journal, b"pending".to_vec());
+    assert!(
+        b.init_sys_profile_approved(request(), &approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(a.host().read(&path).await.unwrap(), personal);
+    a.host().remove_file(&journal).await.unwrap();
+    apply(&b).await;
+    let merged = String::from_utf8(a.host().read(&path).await.unwrap()).unwrap();
+    assert!(
+        merged.contains("MODE=B") && merged.contains("echo mine") && !merged.contains("MODE=A")
+    );
+    assert_eq!(
+        b.recorded_profile_owner_matches("ubuntu").await.unwrap(),
+        Some(true)
+    );
+}

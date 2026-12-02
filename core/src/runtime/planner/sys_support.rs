@@ -269,10 +269,8 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     permissions: &mut PermissionAccumulator,
 ) -> Result<bool> {
     let owner_path = runtime.sys_profile_owner_path(os_id);
-    let claim_owner =
-        capture_path_state(runtime.host(), state, "profile-owner".into(), &owner_path)
-            .await?
-            .is_none();
+    capture_path_state(runtime.host(), state, "profile-owner".into(), &owner_path).await?;
+    let claim_owner = runtime.recorded_profile_owner_matches(os_id).await? != Some(true);
     if claim_owner {
         state.public(
             "profile-owner-configuration",

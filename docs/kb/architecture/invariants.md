@@ -1004,6 +1004,9 @@ bugs. Check this list before changing the modules named in each entry.
   complete run manifest, preserves the enabled set and reuses profile composition without
   detection or receipt writes. External base needs `sys/profile/<os>` authorization even when
   no item is enabled; every enabled integration retains its own check before publication.
+  Explicit init can switch the account profile to the reviewed configuration. Recovery and
+  implicit changes still check the recorded owner. Self-uninstall uses known program availability
+  to decide whether to detach exact startup blocks (ADR 0184).
   Delivery remains non-transactional and cannot be recovered as a managed Sys action (ADR 0172).
 
 - **Literal encoding does not select shell semantics.** Shared POSIX and PowerShell encoders retain
