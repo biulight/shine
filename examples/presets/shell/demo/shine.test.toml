@@ -17,7 +17,7 @@ ready = true
 plan_kinds = ["lifecycle-install"]
 diagnostic_codes = []
 step_diagnostic_codes = ["shell_profile_reconcile_transaction", "shell_snapshot_replace_transaction"]
-actions = ["create", "update"]
+actions = ["create"]
 missing_permissions = []
 permission_diagnostic_codes = []
 
@@ -35,6 +35,6 @@ ready = true
 plan_kinds = ["lifecycle-install"]
 diagnostic_codes = []
 step_diagnostic_codes = ["shell_profile_reconcile_transaction", "shell_snapshot_replace_transaction"]
-actions = ["create", "update"]
+actions = ["create"]
 missing_permissions = []
 permission_diagnostic_codes = []

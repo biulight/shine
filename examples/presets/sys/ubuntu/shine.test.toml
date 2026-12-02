@@ -10,7 +10,7 @@ ready = true
 plan_kinds = ["bootstrap", "managed-install"]
 diagnostic_codes = []
 step_diagnostic_codes = ["sys_bootstrap_profile_recovery_unsupported"]
-actions = ["create", "execute", "update"]
+actions = ["execute", "update"]
 missing_permissions = []
 permission_diagnostic_codes = []
 
@@ -28,6 +28,6 @@ ready = true
 plan_kinds = ["bootstrap", "managed-install"]
 diagnostic_codes = []
 step_diagnostic_codes = ["sys_bootstrap_profile_recovery_unsupported"]
-actions = ["create", "update"]
+actions = ["update"]
 missing_permissions = []
 permission_diagnostic_codes = []

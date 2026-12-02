@@ -6292,39 +6292,37 @@ fn run_json_review(
     mut answer: impl FnMut(&str) -> Option<&'static [u8]>,
 ) -> (std::process::ExitStatus, String, bool) {
     use std::io::{Read, Write};
-    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     let (mut master, slave) = test_pty();
     let mut cmd = fixture.command();
     cmd.args(args);
+    // Dialoguer reads from terminal stdin. Leave the PTY unassigned to the
+    // child's session, and keep the slave open to drain final output on macOS.
     cmd.env("TERM", "xterm")
         .env("NO_COLOR", "1")
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave.try_clone().unwrap());
-    // dialoguer reads from the controlling terminal.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-        assert_eq!(
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
-            0
-        );
-    }
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
     let mut child = cmd.spawn().unwrap();
+    drop(cmd);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut transcript = Vec::new();
     let mut approved = false;
     let status = loop {
+        let status = child.try_wait().unwrap();
         match master.read_to_end(&mut transcript) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => panic!("PTY read failed: {e}"),
+        }
+        if let Some(status) = status {
+            break status;
         }
         let output = String::from_utf8_lossy(&transcript);
         if let Some(input) = answer(&output) {
@@ -6335,9 +6333,6 @@ fn run_json_review(
                 .unwrap();
             approved = true;
         }
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
         if Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();
@@ -6345,6 +6340,7 @@ fn run_json_review(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    drop(slave);
     (
         status,
         String::from_utf8_lossy(&transcript).into_owned(),
@@ -6566,7 +6562,7 @@ fn app_json_multi_file_review_groups_choices_and_cancels_the_whole_upgrade() {
         assert_eq!(status.success(), !cancel, "{output}");
         assert_eq!(approved, !cancel);
         if cancel {
-            assert_eq!(answered, 3);
+            assert_eq!(answered, 3, "{output}");
             assert_eq!(fs::read(&manifest).unwrap(), previous);
             for (file, _, _, personal) in definitions {
                 assert_eq!(
@@ -11240,6 +11236,7 @@ fn self_uninstall_pending_recovery_never_approves_or_removes_state() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn self_uninstall_preserves_a_shell_loader_owned_by_another_configuration() {
     let fixture = Fixture::new();
