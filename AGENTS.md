@@ -24,6 +24,8 @@ installation and uninstall. The root package is `shine-cli` (sources in `cli/`);
   [invariants](docs/kb/architecture/invariants.md) and search [lessons](docs/kb/lessons.md) for the
   affected behavior. Check [ADRs](docs/kb/decisions/) before proposing a design; consult
   [data flows](docs/kb/architecture/data-flows.md) for changes spanning modules.
+- Match the scope of a fix to the demonstrated risk. A hypothetical workflow
+  alone does not justify expanding supported behavior or adding complexity.
 - Refactoring must reduce total maintenance cost while preserving behavior and safety boundaries.
   Prefer deletion and direct local code; fewer files, less duplication or more tests alone do not
   establish value. Count production, tests/support and docs separately, retain independent risk
