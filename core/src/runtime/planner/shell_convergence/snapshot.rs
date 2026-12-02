@@ -12,20 +12,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
         let untransformed_snapshot = self.context().is_external_presets
             && self.context().external_shell_mode == ExternalShellMode::Snapshot
-            && category.files.iter().all(|file| {
-                file.transforms.is_empty()
-                    && self
-                        .presets()
-                        .get(&format!(
-                            "shell/{}/{}",
-                            category.name,
-                            logical_path(&file.source_rel)
-                        ))
-                        .is_none_or(|bytes| !has_template_annotation(bytes))
-            });
+            && !self.shell_category_requires_rendering(category);
         let mut shared_snapshot_changes = false;
         if untransformed_snapshot {
             let expected = self.shell_snapshot_identities(&category.name);

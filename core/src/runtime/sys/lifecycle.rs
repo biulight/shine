@@ -52,12 +52,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         let conflict = match &selected {
             ManagedSysSelection::Current(items) => items
                 .iter()
-                .any(|item| claims.conflict(&request.os_id, &item.id).is_some()),
+                .find_map(|item| claims.conflict(&request.os_id, &item.id)),
             ManagedSysSelection::Removal(entries) => entries
                 .iter()
-                .any(|entry| claims.conflict(&request.os_id, &entry.item_id).is_some()),
+                .find_map(|entry| claims.conflict(&request.os_id, &entry.item_id)),
         };
-        if conflict {
+        if conflict == Some(crate::runtime::file_claims::SHELL_RESERVED) {
+            bail!("{}", crate::runtime::file_claims::SHELL_RESERVED_MESSAGE);
+        }
+        if conflict.is_some() {
             bail!("Managed items claim overlapping file or transaction paths");
         }
         let mut state = ManagedSysState {

@@ -17,6 +17,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::RemoveShellLauncher {
                     previous_receipt, ..
@@ -230,6 +231,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { receipt, resources } => {
                     if matching_shell_receipt(&manifest, &action.target, receipt)
@@ -485,6 +487,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { .. } => {}
                 ShellAction::UpdateShellLauncher { resources, .. } => {

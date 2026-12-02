@@ -36,7 +36,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 })
             })
             .collect::<BTreeSet<_>>();
-        self.plan_rendered_shell_removal(manifest, &selected_entries, &selected_keys, planning)
+        self.plan_rendered_shell_removal(manifest, &selected_keys, planning)
             .await?;
         self.plan_receipted_shell_removal(&selected_entries, planning)
             .await?;

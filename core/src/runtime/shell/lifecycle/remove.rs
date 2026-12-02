@@ -78,7 +78,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         selection: ShellRemovalSelection,
         request: &ShellUninstallRequest,
-        approval: Option<&PlanApprovalV1>,
     ) -> Result<PreparedShellRemoval> {
         let ShellRemovalSelection {
             manifest,
@@ -88,7 +87,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         } = &selection;
         let whole_shell = *whole_shell;
         let mut launcher_removals = Vec::new();
-        if approval.is_some() && !request.dry_run {
+        if !request.dry_run {
             for (category, command) in targets {
                 let target = format!("shell/{category}/{command}");
                 let Some(entry) = manifest.find(&target).cloned() else {
@@ -152,16 +151,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .map(|removal| removal.target.clone())
             .collect::<Vec<_>>();
         let rendered_removals = self
-            .prepare_shell_rendered_removals(&selection, request, approval.is_some())
+            .prepare_shell_rendered_removals(&selection, request)
             .await?;
         let RemovedShellTrees {
             cache_dirs,
             cache_removals,
             snapshot_removals,
         } = self
-            .prepare_shell_tree_removals(&selection, request, approval.is_some())
+            .prepare_shell_tree_removals(&selection, request)
             .await?;
-        let profile_reconciliations = if approval.is_some() || request.dry_run {
+        let profile_reconciliations = {
             let mut planned_manifest = manifest.clone();
             for (category, command) in targets {
                 planned_manifest.remove_target(category, command);
@@ -173,8 +172,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 &legacy_targets,
             )
             .await?
-        } else {
-            Vec::new()
         };
         Ok(PreparedShellRemoval {
             selection,
@@ -261,12 +258,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         .map(|resource| resource.destination().to_path_buf()),
                 );
                 (true, false)
-            } else if approval.is_some() && entry.is_some() {
-                let spec = shell_link_spec_from_manifest_entry(
-                    entry
-                        .as_ref()
-                        .context("planned Shell launcher receipt disappeared")?,
-                )?;
+            } else if !request.dry_run
+                && let Some(entry) = &entry
+            {
+                let spec = shell_link_spec_from_manifest_entry(entry)?;
                 links.skipped.extend(
                     prepare_launcher_resources(&self.context().bin_dir, &spec)
                         .into_iter()
@@ -306,41 +301,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         let mut cache = ShellCacheReport::default();
-        if approval.is_none() && !self.context().is_external_presets {
+        if request.dry_run && !self.context().is_external_presets {
             for category in &categories_removed {
-                let report = self
-                    .reconcile_shell_cache(ShellCacheRequest {
-                        prefix: format!("shell/{category}"),
-                        dry_run: request.dry_run,
-                        remove: true,
-                        overwrite: false,
-                        purge: request.purge,
-                    })
-                    .await?;
-                merge_shell_cache_report(&mut cache, report);
+                self.preview_shell_cache_removal(
+                    &format!("shell/{category}"),
+                    request.purge,
+                    &mut cache,
+                )
+                .await?;
             }
             if request.purge && whole_shell {
-                let report = self
-                    .reconcile_shell_cache(ShellCacheRequest {
-                        prefix: "shell".to_string(),
-                        dry_run: request.dry_run,
-                        remove: true,
-                        overwrite: false,
-                        purge: true,
-                    })
+                self.preview_shell_cache_removal("shell", true, &mut cache)
                     .await?;
-                merge_shell_cache_report(&mut cache, report);
             }
         }
-        if approval.is_none() && !request.dry_run {
-            for category in &categories_removed {
-                self.remove_shell_snapshot_tree(category).await?;
-            }
-            if request.purge && !self.context().is_external_presets {
-                self.remove_empty_shell_roots(&categories_removed, cache_dirs, &cache.removed)
-                    .await?;
-            }
-        } else if approval.is_some() && !request.dry_run {
+        if !request.dry_run {
             cache.removed.extend(
                 cache_removals
                     .iter()
@@ -351,7 +326,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .await?;
             }
         }
-        let profile = if approval.is_some() || request.dry_run {
+        let profile = {
             let mut changes = ShellProfileRemoval::default();
             for file in profile_reconciliations.iter().flat_map(|r| &r.files) {
                 if !whole_shell {
@@ -363,22 +338,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
             }
             (whole_shell || !changes.refreshed_paths.is_empty()).then_some(changes)
-        } else if whole_shell {
-            Some(
-                self.remove_shell_profile(&self.context().shell_config_paths)
-                    .await?,
-            )
-        } else {
-            let source_commands = manifest
-                .entries
-                .iter()
-                .filter(|entry| entry.needs_source)
-                .map(|entry| entry.command.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            self.write_shell_profile(&source_commands).await?;
-            None
         };
 
         Ok(AppliedShellRemoval {
@@ -389,59 +348,51 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             categories_removed,
         })
     }
+    async fn preview_shell_cache_removal(
+        &self,
+        prefix: &str,
+        purge: bool,
+        report: &mut ShellCacheReport,
+    ) -> Result<()> {
+        let subtree = format!("{prefix}/");
+        for logical in self
+            .presets()
+            .paths()
+            .filter(|path| *path == prefix || path.starts_with(&subtree))
+        {
+            let destination = self.context().presets_dir.join(logical);
+            match self.host().metadata(&destination).await {
+                Ok(_) => report.removed.push(destination),
+                Err(e) if e.is_not_found() => report.skipped.push(destination),
+                Err(e) => return Err(e.into_anyhow("inspecting Shell cache")),
+            }
+        }
+        if purge {
+            let root = self.context().presets_dir.join(prefix);
+            match self.host().metadata(&root).await {
+                Ok(_) => report.removed.push(root),
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into_anyhow("inspecting Shell cache root")),
+            }
+        }
+        Ok(())
+    }
+
     async fn prepare_shell_rendered_removals(
         &self,
         selection: &ShellRemovalSelection,
         request: &ShellUninstallRequest,
-        approved: bool,
     ) -> Result<Vec<ShellRenderedFileRemoval>> {
         let ShellRemovalSelection {
             manifest, targets, ..
         } = selection;
         let mut rendered_removals = Vec::new();
-        if approved && !request.dry_run {
-            let rendered_root = self.context().shine_dir.join("rendered/shell");
-            let selected_rendered_paths = manifest
-                .entries
-                .iter()
-                .filter(|entry| targets.contains(&(entry.category.clone(), entry.command.clone())))
-                .map(|entry| entry.rendered_path.clone())
-                .collect::<BTreeSet<_>>();
-            for destination in selected_rendered_paths {
-                if !destination.starts_with(&rendered_root) {
+        if !request.dry_run {
+            for (destination, consumers) in self.released_shell_outputs(manifest, |entry| {
+                targets.contains(&(entry.category.clone(), entry.command.clone()))
+            }) {
+                let (Some(metadata), _) = self.prepare_shell_output(&destination).await? else {
                     continue;
-                }
-                let consumers = manifest
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.rendered_path == destination)
-                    .collect::<Vec<_>>();
-                if consumers.iter().any(|entry| {
-                    !targets.contains(&(entry.category.clone(), entry.command.clone()))
-                }) {
-                    continue;
-                }
-                let rollback = managed_file_rollback_path(&destination);
-                match self.host().metadata(&rollback).await {
-                    Err(error) if error.is_not_found() => {}
-                    Ok(_) => bail!(
-                        "Shell rendered-file rollback path is occupied: {}",
-                        rollback.display()
-                    ),
-                    Err(error) => {
-                        return Err(error
-                            .into_anyhow("inspecting Shell rendered-file removal rollback path"));
-                    }
-                }
-                let metadata = match self.host().metadata(&destination).await {
-                    Err(error) if error.is_not_found() => continue,
-                    Ok(metadata) if metadata.kind == FileKind::File => metadata,
-                    Ok(_) => bail!("Shell rendered-file removal target is not a regular file"),
-                    Err(error) => {
-                        return Err(
-                            error.into_anyhow("inspecting Shell rendered-file removal target")
-                        );
-                    }
                 };
                 let previous = ShellFileIdentityV1 {
                     content_hash: crate::install::hash_content(
@@ -477,7 +428,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         selection: &ShellRemovalSelection,
         request: &ShellUninstallRequest,
-        approved: bool,
     ) -> Result<RemovedShellTrees> {
         let ShellRemovalSelection {
             manifest,
@@ -489,7 +439,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let mut cache_dirs = BTreeSet::new();
         let mut cache_removals = Vec::new();
         let mut snapshot_removals = Vec::new();
-        if approved && !request.dry_run {
+        if !request.dry_run {
             let receipt_removals_for = |category: Option<&str>| {
                 manifest
                     .entries

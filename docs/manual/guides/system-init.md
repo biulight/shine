@@ -161,7 +161,8 @@ complete the [private DNS setup](../built-in-presets/split-dns.md).
 
 Use `shine sys apply` without an item ID to reapply installed managed settings for the current OS.
 If Shine reports a file ownership conflict, give each item a distinct target, including space for
-its backup and rollback files.
+its backup and rollback files. Keep managed file targets outside `rendered/shell` in Shine’s
+configuration directory. This directory is reserved for Shell output.
 
 Review the plan before confirming. If administrator access is needed, Shine requests it after
 approval. Use `shine sys info split-dns` for details and `shine sys status` for saved results.

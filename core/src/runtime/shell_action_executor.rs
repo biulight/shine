@@ -309,6 +309,24 @@ fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    async fn validate_rendered_action(&self, action: &ActionKindV1) -> Result<()> {
+        if let ActionKindV1::ReplaceShellRenderedFile {
+            destination,
+            rollback,
+            ..
+        }
+        | ActionKindV1::RemoveShellRenderedFile {
+            destination,
+            rollback,
+            ..
+        } = action
+        {
+            self.validate_shell_output(destination, Some(rollback))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn pending_shell_file_claims(&self) -> Result<super::file_claims::FileClaims> {
         let mut paths = Vec::new();
         if let Some((journal, _)) =
@@ -323,7 +341,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        super::file_claims::FileClaims::from_paths(self.host(), paths).await
+        Ok(super::file_claims::FileClaims::from_paths(paths))
     }
 
     pub(crate) async fn shell_operation_journal_bytes(&self) -> Result<Option<Vec<u8>>> {

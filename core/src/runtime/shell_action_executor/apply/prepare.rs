@@ -133,17 +133,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         pending: &mut PreparedOperation,
     ) -> Result<()> {
         for rendered in resources {
-            let rollback = managed_file_rollback_path(&rendered.destination);
-            match self.host().metadata(&rollback).await {
-                Err(error) if error.is_not_found() => {}
-                Ok(_) => bail!(
-                    "Shell rendered-file rollback path is occupied: {}",
-                    rollback.display()
-                ),
-                Err(error) => {
-                    return Err(error.into_anyhow("revalidating Shell rendered-file rollback path"));
-                }
-            }
+            let (_, rollback) = self.prepare_shell_output(&rendered.destination).await?;
             let previous = observe_shell_file(self.host(), &rendered.destination).await?;
             let previous_identity = match previous {
                 ShellFileObservation::Missing => None,
@@ -196,19 +186,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         pending: &mut PreparedOperation,
     ) -> Result<()> {
         for removal in resources {
-            let rollback = managed_file_rollback_path(&removal.destination);
-            match self.host().metadata(&rollback).await {
-                Err(error) if error.is_not_found() => {}
-                Ok(_) => bail!(
-                    "Shell rendered-file rollback path is occupied: {}",
-                    rollback.display()
-                ),
-                Err(error) => {
-                    return Err(
-                        error.into_anyhow("revalidating Shell rendered-file removal rollback path")
-                    );
-                }
-            }
+            let (_, rollback) = self.prepare_shell_output(&removal.destination).await?;
             if !observe_shell_file(self.host(), &removal.destination)
                 .await?
                 .matches(&removal.previous)

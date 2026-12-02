@@ -1,6 +1,118 @@
 //! Rendered resource preparation and shared-destination consistency.
 use super::*;
 
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) fn released_shell_outputs<'a>(
+        &self,
+        manifest: &'a ShellManifest,
+        selected: impl Fn(&ShellManifestEntry) -> bool,
+    ) -> BTreeMap<PathBuf, Vec<&'a ShellManifestEntry>> {
+        let root = self
+            .context()
+            .shine_dir
+            .join(crate::runtime::file_claims::SHELL_OUTPUT);
+        let mut outputs = BTreeMap::<_, Vec<_>>::new();
+        for entry in &manifest.entries {
+            outputs
+                .entry(entry.rendered_path.clone())
+                .or_default()
+                .push(entry);
+        }
+        outputs.retain(|path, consumers| {
+            (path.starts_with(&root) || consumers.iter().any(|e| !e.transforms.is_empty()))
+                && consumers.iter().all(|entry| selected(entry))
+        });
+        outputs
+    }
+
+    // The selected state directory may itself be an alias. Never follow links below it.
+    pub(in crate::runtime) async fn validate_shell_output(
+        &self,
+        destination: &Path,
+        rollback: Option<&Path>,
+    ) -> Result<Option<crate::runtime::FileMetadata>> {
+        use crate::runtime::file_claims::{SHELL_OUTPUT, directory_identity};
+        use std::path::Component;
+
+        let state = &self.context().shine_dir;
+        let root = state.join(SHELL_OUTPUT);
+        let relative = destination
+            .strip_prefix(&root)
+            .context("Shell output must stay inside rendered/shell")?;
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            || rollback.is_some_and(|p| p != managed_file_rollback_path(destination))
+        {
+            bail!("invalid rendered/shell destination or rollback path");
+        }
+        let parent = destination
+            .parent()
+            .context("missing Shell output parent")?;
+        let mut dir = state.clone();
+        for component in parent.strip_prefix(state)?.components() {
+            dir.push(component);
+            match self.host().metadata(&dir).await {
+                Ok(m) if m.kind == FileKind::Directory => {}
+                Ok(m) if m.kind == FileKind::Symlink => {
+                    bail!("symbolic link in Shell output directory: {}", dir.display())
+                }
+                Ok(_) => bail!(
+                    "creating rendered script directory: expected a directory at {}",
+                    dir.display()
+                ),
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into_anyhow("inspecting Shell output directory")),
+            }
+        }
+        // Some directory redirects (e.g. junctions) can be reported as directories.
+        let expected = directory_identity(self.host(), state)
+            .await?
+            .join(parent.strip_prefix(state)?);
+        let physical = directory_identity(self.host(), parent).await?;
+        if crate::install::manifest::claim_key(&physical)
+            != crate::install::manifest::claim_key(&expected)
+        {
+            bail!("redirected rendered/shell directory: {}", parent.display());
+        }
+        let current = self.shell_output_metadata(destination).await?;
+        if let Some(rollback) = rollback {
+            self.shell_output_metadata(rollback).await?;
+        }
+        Ok(current)
+    }
+
+    // Preparation requires a free sibling. Commit and recovery may need an existing one.
+    pub(in crate::runtime) async fn prepare_shell_output(
+        &self,
+        destination: &Path,
+    ) -> Result<(Option<crate::runtime::FileMetadata>, PathBuf)> {
+        let current = self.validate_shell_output(destination, None).await?;
+        let rollback = managed_file_rollback_path(destination);
+        if self.shell_output_metadata(&rollback).await?.is_some() {
+            bail!(
+                "Shell rendered-file rollback path is occupied: {}",
+                rollback.display()
+            );
+        }
+        Ok((current, rollback))
+    }
+
+    // Only for entries in an already validated parent.
+    pub(in crate::runtime) async fn shell_output_metadata(
+        &self,
+        path: &Path,
+    ) -> Result<Option<crate::runtime::FileMetadata>> {
+        match self.host().metadata(path).await {
+            Ok(m) if m.kind == FileKind::File => Ok(Some(m)),
+            Ok(_) => bail!("non-regular rendered/shell path: {}", path.display()),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.into_anyhow("inspecting Shell output file")),
+        }
+    }
+}
+
 impl<H: FileSystemHost> CoreRuntime<H> {
     pub(super) async fn prepare_shell_rendered_replacements(
         &self,
@@ -60,22 +172,15 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                             format!("template substitution failed for {}", source.display())
                         })?;
                 let destination = self.shell_rendered_path(&category.name, &file.source_rel);
+                let existing = self.validate_shell_output(&destination, None).await?;
                 let unix_mode = source_mode.or_else(|| cfg!(unix).then_some(0o755));
-                let current = match self.host().metadata(&destination).await {
-                    Ok(metadata) if metadata.kind == FileKind::File => {
-                        let bytes = self.host().read(&destination).await.map_err(|error| {
-                            error.into_anyhow("reading current Shell rendered file")
-                        })?;
-                        bytes == rendered && metadata.unix_mode == unix_mode
+                if let Some(metadata) = existing {
+                    let bytes = self.host().read(&destination).await.map_err(|error| {
+                        error.into_anyhow("reading current Shell rendered file")
+                    })?;
+                    if bytes == rendered && metadata.unix_mode == unix_mode {
+                        continue;
                     }
-                    Ok(_) => false,
-                    Err(error) if error.is_not_found() => false,
-                    Err(error) => {
-                        return Err(error.into_anyhow("inspecting Shell rendered file"));
-                    }
-                };
-                if current {
-                    continue;
                 }
                 let target = format!("shell/{}/{}", category.name, file.command_name);
                 let desired_receipt = if self.context().is_external_presets {

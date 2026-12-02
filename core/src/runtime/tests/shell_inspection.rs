@@ -147,7 +147,10 @@ async fn shell_install_rejects_conflicting_members_before_staging() {
         .build();
     let runtime = CoreRuntime::new(InMemoryHost::new(), context, preset);
     let result = runtime
-        .install_shells(ShellLifecycleRequest::default())
+        .preview_install_shells(ShellLifecycleRequest {
+            dry_run: true,
+            ..Default::default()
+        })
         .await;
     assert!(
         result
@@ -163,6 +166,15 @@ async fn shell_install_rejects_conflicting_members_before_staging() {
             .iter()
             .all(|op| matches!(op, HostOperation::Read(_)))
     );
+    assert!(
+        super::install_reviewed_shell(&runtime, "demo")
+            .await
+            .is_err()
+    );
+    assert!(runtime.host().operations().iter().all(|op| matches!(
+        op,
+        HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+    )));
 }
 
 async fn installed_runtime(transformed: bool) -> CoreRuntime<InMemoryHost> {
@@ -180,12 +192,7 @@ async fn installed_runtime(transformed: bool) -> CoreRuntime<InMemoryHost> {
         context,
         snapshot(PresetSourceKind::Embedded, transformed),
     );
-    runtime
-        .install_shells(ShellLifecycleRequest {
-            target: Some("demo/run".into()),
-            dry_run: false,
-            force: false,
-        })
+    crate::runtime::tests::install_reviewed_shell(&runtime, "demo/run")
         .await
         .unwrap();
     runtime

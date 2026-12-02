@@ -219,6 +219,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
 
         let mut planning = ShellPlanning {
+            claims: Default::default(),
             state,
             permissions,
             steps,
@@ -250,6 +251,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             mut permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
         if typed_launcher_transaction {
             add_shell_journal_permissions(self.context(), &mut permissions);

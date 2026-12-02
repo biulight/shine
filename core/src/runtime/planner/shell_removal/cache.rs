@@ -12,6 +12,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            claims,
         } = planning;
         let prefix = format!("shell/{category}/");
         let mut paths = Vec::new();
@@ -68,7 +69,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
             }
         }
-        let foreign = self.shell_file_claim_conflict(&paths).await?.is_some();
+        let foreign = claims.conflict(self, &paths).await?.is_some();
         blocked |= foreign;
         if file_count > 0 && !blocked {
             *typed_launcher_transaction = true;

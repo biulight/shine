@@ -97,6 +97,9 @@ pub(super) fn cache_cleanup_lines(
             "app_cache_retained_for_app" => {
                 "an App receipt covered this location at the start of uninstall"
             }
+            "app_cache_retained_for_shell_output" => {
+                "this location overlaps the reserved Shell output directory"
+            }
             "app_cache_retained_for_sys" => "a Sys file or transaction still needs this location",
             "app_cache_retained_for_shell_recovery" => "a Shell operation needs recovery",
             "app_cache_retained_for_overlay" => "it overlaps the configured preset overlay",

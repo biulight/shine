@@ -671,6 +671,12 @@ bugs. Check this list before changing the modules named in each entry.
   cleanup skips overlapping categories based on receipts, recovery paths and overlays at
   review. Preview and execution keep that decision even after restoring backups and removing
   receipts. New App targets and their sibling backups cannot enter disposable caches.
+  App files, secret files and managed Sys targets must stay outside the Shell output directory,
+  including directory aliases. Shell validates rendered destinations and rollback siblings below
+  the selected state root without consulting other domains ([ADR 0182](../decisions/0182-shell-output-directory.md)).
+  Single-file ownership comparisons resolve recorded parents only for matching normalized names.
+  Recursive purge checks every name. Shell cache and profile checks lazily share App and Sys
+  records within one Plan only. Lock-bound replanning, execution and recovery read fresh records.
   Journaled changes check their rollback paths. Install and uninstall bind the desired profile
   bytes, including source commands retained from other categories. Uninstall preview checks the
   same Plan readiness as apply. Completion checks the Shell journal before refreshing any file.
@@ -894,7 +900,8 @@ bugs. Check this list before changing the modules named in each entry.
   launchers are never adopted merely because the operation is an upgrade.
 - **An external Shell snapshot is category-owned, and receipt presence is not its commit marker.**
   `ReplaceShellSnapshot` applies only to approved snapshot-mode selections whose selected commands
-  require no rendering. It binds the whole sorted category tree, deterministic sibling stage and
+  require no rendering. A current tree in this selection skips direct materialization even if
+  its contents subsequently change. The action binds the whole sorted category tree, deterministic sibling stage and
   rollback directories, and all selected command receipt transitions. The journal precedes staging;
   the old tree remains exact rollback material until the selected receipts and a positive
   per-action commit marker are durable. Before that marker, recovery must evaluate launcher actions

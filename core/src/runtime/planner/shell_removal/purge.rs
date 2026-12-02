@@ -55,6 +55,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            claims,
         } = planning;
         let root = self.context().presets_dir.join("shell");
         capture_tree_state(self.host(), state, "shell-cache:all".to_string(), &root).await?;
@@ -103,7 +104,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        let foreign = self.shell_file_claim_conflict(&paths).await?.is_some();
+        let foreign = claims.conflict(self, &paths).await?.is_some();
         blocked |= foreign;
         if file_count > 0 && !blocked {
             *typed_launcher_transaction = true;

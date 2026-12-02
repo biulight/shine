@@ -13,6 +13,22 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
 
+pub(super) async fn install_reviewed_shell(
+    runtime: &super::CoreRuntime<InMemoryHost>,
+    target: &str,
+) -> anyhow::Result<super::ShellLifecycleReport> {
+    let request = super::ShellPlanRequest {
+        operation: crate::lifecycle::LifecycleOperation::Install,
+        target: Some(target.into()),
+        force: false,
+        purge: false,
+        input_versions: Default::default(),
+    };
+    let plan = runtime.plan_shells(request.clone()).await?;
+    let approval = crate::plan::PlanApprovalV1::for_reviewed_plan(&plan)?;
+    runtime.install_shells_approved(request, &approval).await
+}
+
 /// Observe one poll with the current task's waker, even when the future is pending.
 pub(super) async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await

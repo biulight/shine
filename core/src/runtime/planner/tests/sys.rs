@@ -3710,3 +3710,33 @@ async fn plain_legacy_receipt_only_blocks_when_a_generated_section_exists() {
             .contains("tool")
     );
 }
+
+#[tokio::test]
+async fn managed_sys_cannot_install_or_relocate_into_shell_output_alias() {
+    let initial = runtime(managed_file_snapshot("original"));
+    let runtime = CoreRuntime::new(
+        initial.host().clone(),
+        initial.context().clone(),
+        managed_file_snapshot("alias/new"),
+    );
+    let output = runtime.context().shine_dir.join("rendered/shell");
+    runtime.host().create_dir_all(&output).await.unwrap();
+    runtime
+        .host()
+        .symlink(&output, &runtime.context().home_dir.join(".config/alias"))
+        .await
+        .unwrap();
+    for operation in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
+        if operation == LifecycleOperation::Upgrade {
+            run_reviewed_sys_file(&initial, LifecycleOperation::Install)
+                .await
+                .unwrap();
+        }
+        let plan = runtime
+            .plan_managed_sys(managed_request(operation, "test", Some("managed")))
+            .await
+            .unwrap();
+        assert_plan_diagnostic(&plan, "shell_output_reserved");
+        assert!(!plan.is_ready());
+    }
+}

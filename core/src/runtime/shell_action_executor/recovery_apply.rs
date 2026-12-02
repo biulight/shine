@@ -107,6 +107,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         for index in (0..journal.action_ir.actions.len()).rev() {
             let action = &journal.action_ir.actions[index].clone();
+            self.validate_rendered_action(&action.kind).await?;
             let mut recovery = RecoveryState {
                 manifest: &mut manifest,
                 journal: &mut journal,

@@ -100,6 +100,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     Some("shell_profile_recovery_required") => {
                         Some("app_cache_retained_for_shell_recovery")
                     }
+                    Some(crate::runtime::file_claims::SHELL_RESERVED) => {
+                        Some("app_cache_retained_for_shell_output")
+                    }
                     Some(_) => Some("app_cache_retained_for_sys"),
                     None => None,
                 };

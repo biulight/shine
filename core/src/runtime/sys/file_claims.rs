@@ -84,7 +84,8 @@ impl SysFileClaims {
         let key = claim_key(host, path).await?;
         if let Some(code) = self
             .foreign
-            .conflict_key(&key, "sys_file_ownership_conflict")
+            .conflict_key(host, path, &key, "sys_file_ownership_conflict")
+            .await?
         {
             self.conflicts.entry(owner.clone()).or_insert(code);
         }

@@ -1,5 +1,19 @@
 # Lessons Learned
 
+## 2026-12-02 — Select the snapshot write path before checking for changes
+
+Excluding only changed, journaled categories from direct materialization lets a second read
+turn a current snapshot into an unjournaled replacement. Select direct materialization by
+the commands' rendering requirements. An untransformed selection either skips the tree or
+journals its replacement.
+
+## 2026-12-02 — Resolve only claims that can overlap
+
+Resolving every App parent before comparing names lets an unrelated symlink loop block Shell
+uninstall. Filter single-file candidates by platform-normalized name, then resolve their parents.
+A recursive purge still needs every candidate. A Shell output belongs to the reserved directory
+under [ADR 0182](decisions/0182-shell-output-directory.md).
+
 ## 2026-12-02 — Match file claims and identities to the operation
 
 Two identical paths can still conflict when one is an installation target and the other is a

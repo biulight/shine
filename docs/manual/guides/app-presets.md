@@ -153,6 +153,9 @@ that removal with `--dry-run` first. When an installation owns a backup, uninsta
 installed file is missing, reinstall it from the original preset and retry. If the backup is
 missing, recover the original backup at its recorded path first.
 
+Shine reserves `rendered/shell` in its configuration directory for Shell output.
+Choose a different destination for App files, including secret files.
+
 Keep personal files and `dest` outside Shine’s App and Shell caches. Uninstall normally deletes
 the entire built-in category cache, including edited copies and extra files. Without a category,
 it clears all App caches. External preset sources and overlays are preserved.

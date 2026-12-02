@@ -15,7 +15,6 @@ use super::launcher::{
 };
 use super::managed_json::installed_json_hash;
 use super::review_path::{logical_path, review_path};
-use super::shell::has_template_annotation;
 use super::shell::shell_link_spec_from_manifest_entry;
 use super::{
     AppArtifactAction, AppArtifactRequest, AppCategory, AppFile, AppLifecycleReport,
@@ -370,6 +369,7 @@ impl PermissionAccumulator {
 }
 
 struct ShellPlanning {
+    claims: super::shell::ShellClaims,
     state: StateCapture,
     permissions: PermissionAccumulator,
     steps: Vec<PlanStepV1>,

@@ -344,13 +344,6 @@ fn empty_unlink_report() -> UnlinkReport {
     }
 }
 
-fn merge_shell_cache_report(target: &mut ShellCacheReport, report: ShellCacheReport) {
-    target.created.extend(report.created);
-    target.skipped.extend(report.skipped);
-    target.overwritten.extend(report.overwritten);
-    target.removed.extend(report.removed);
-}
-
 fn embedded_shell_cache_mode(logical: &str) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -455,36 +448,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         Ok(has_metadata)
     }
 
-    pub(crate) async fn install_shells(
-        &self,
-        request: ShellLifecycleRequest,
-    ) -> Result<ShellLifecycleReport> {
-        self.reconcile_shells(request, LifecycleOperation::Install, None)
-            .await
-    }
-
-    pub(crate) async fn install_shells_with_approval(
-        &self,
-        request: ShellLifecycleRequest,
-        approval: &PlanApprovalV1,
-    ) -> Result<ShellLifecycleReport> {
-        self.reconcile_shells(request, LifecycleOperation::Install, Some(approval))
-            .await
-    }
-
-    /// Complete Shell install lifecycle, including immutable target selection,
-    /// cache/snapshot materialization, transforms, launchers, receipt and the
-    /// managed/user profile executor.
-    async fn reconcile_shells(
-        &self,
-        request: ShellLifecycleRequest,
-        operation: LifecycleOperation,
-        approval: Option<&PlanApprovalV1>,
-    ) -> Result<ShellLifecycleReport> {
-        self.reconcile_shell_deployment(request, operation, approval)
-            .await
-    }
-
     /// Upgrade only commands recorded as installed. Category-targeted upgrade
     /// never widens into uninstalled siblings.
     pub(crate) async fn upgrade_shells(
@@ -575,14 +538,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 continue;
             }
             let run = self
-                .reconcile_shells(
+                .reconcile_shell_deployment(
                     ShellLifecycleRequest {
                         target: Some(target.clone()),
                         dry_run: false,
                         force: true,
                     },
                     LifecycleOperation::Upgrade,
-                    Some(approval),
+                    approval,
                 )
                 .await?;
             let canonical = format!("shell/{target}");
@@ -601,23 +564,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         report.updated_targets.sort();
         report.updated_categories = updated_categories.into_iter().collect();
         Ok(report)
-    }
-
-    /// Complete command/category/all Shell uninstall. Shared category state is
-    /// removed only after the last installed sibling is selected.
-    pub(crate) async fn uninstall_shells(
-        &self,
-        request: ShellUninstallRequest,
-    ) -> Result<ShellUninstallReport> {
-        self.uninstall_shells_with_approval(request, None).await
-    }
-
-    pub(crate) async fn uninstall_shells_with_approval(
-        &self,
-        request: ShellUninstallRequest,
-        approval: Option<&PlanApprovalV1>,
-    ) -> Result<ShellUninstallReport> {
-        self.reconcile_shell_removal(request, approval).await
     }
 
     fn shell_managed_roots(
@@ -703,7 +649,10 @@ pub(super) fn planned_shell_managed_roots(
 ) -> Vec<PathBuf> {
     let mut roots = vec![
         context.presets_dir.join("shell").join(category),
-        context.shine_dir.join("rendered/shell").join(category),
+        context
+            .shine_dir
+            .join(super::file_claims::SHELL_OUTPUT)
+            .join(category),
         context.shine_dir.join("installed/shell").join(category),
     ];
     if let Some(overlay) = &context.overlay_dir {
@@ -736,6 +685,23 @@ impl<H> CoreRuntime<H> {
                 })
             })
             .collect()
+    }
+
+    pub(in crate::runtime) fn shell_category_requires_rendering(
+        &self,
+        category: &ShellCategory,
+    ) -> bool {
+        category.files.iter().any(|file| {
+            !file.transforms.is_empty()
+                || self
+                    .presets()
+                    .get(&format!(
+                        "shell/{}/{}",
+                        category.name,
+                        shell_logical_path(&file.source_rel)
+                    ))
+                    .is_some_and(has_template_annotation)
+        })
     }
 
     pub(in crate::runtime) fn validate_shell_snapshot(
@@ -811,7 +777,7 @@ impl<H> CoreRuntime<H> {
     pub(super) fn shell_rendered_path(&self, category: &str, source_rel: &Path) -> PathBuf {
         self.context()
             .shine_dir
-            .join("rendered/shell")
+            .join(super::file_claims::SHELL_OUTPUT)
             .join(category)
             .join(source_rel)
     }
@@ -898,97 +864,28 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         Ok(source_transforms(file, &bytes))
     }
 
-    pub(in crate::runtime) async fn reconcile_shell_cache(
-        &self,
-        request: ShellCacheRequest,
-    ) -> Result<ShellCacheReport> {
-        let prefix = request.prefix.trim_end_matches('/');
-        let mut report = ShellCacheReport::default();
-        for (logical, bytes) in self
-            .presets()
-            .iter_files()
-            .filter(|(path, _)| *path == prefix || path.starts_with(&format!("{prefix}/")))
-        {
-            let destination = self.context().presets_dir.join(logical);
-            if request.remove {
-                match self.host().metadata(&destination).await {
-                    Ok(_) => {
-                        report.removed.push(destination.clone());
-                        if !request.dry_run {
-                            self.host()
-                                .remove_file(&destination)
-                                .await
-                                .map_err(|error| error.into_anyhow("removing Shell cache"))?;
-                        }
-                    }
-                    Err(error) if error.is_not_found() => report.skipped.push(destination),
-                    Err(error) => return Err(error.into_anyhow("inspecting Shell cache")),
-                }
-            } else {
-                let (exists, differs) = match self.host().read(&destination).await {
-                    Ok(current) => (true, current != *bytes),
-                    Err(error) if error.is_not_found() => (false, true),
-                    Err(error) => return Err(error.into_anyhow("reading Shell cache")),
-                };
-                if exists && !request.overwrite {
-                    report.skipped.push(destination);
-                    continue;
-                }
-                if differs {
-                    if exists {
-                        report.overwritten.push(destination.clone());
-                    } else {
-                        report.created.push(destination.clone());
-                    }
-                    if !request.dry_run {
-                        self.host()
-                            .write_atomic(&destination, bytes)
-                            .await
-                            .map_err(|error| error.into_anyhow("writing Shell cache"))?;
-                        if logical.ends_with(".sh") {
-                            self.host()
-                                .set_executable(&destination)
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("setting Shell cache executable mode")
-                                })?;
-                        }
-                    }
-                } else {
-                    report.skipped.push(destination);
-                }
-            }
-        }
-        if request.remove && request.purge {
-            let root = self.context().presets_dir.join(prefix);
-            match self.host().metadata(&root).await {
-                Ok(_) => {
-                    report.removed.push(root.clone());
-                    if !request.dry_run {
-                        self.host()
-                            .remove_dir_all(&root)
-                            .await
-                            .map_err(|error| error.into_anyhow("purging Shell cache"))?;
-                    }
-                }
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into_anyhow("inspecting Shell cache root")),
-            }
-        }
-        Ok(report)
-    }
-
-    pub(in crate::runtime) async fn materialize_shell_snapshots(
+    pub(in crate::runtime) async fn prepare_shell_snapshots(
         &self,
         categories: &[ShellCategory],
-    ) -> Result<usize> {
+    ) -> Result<(BTreeSet<String>, usize)> {
+        let mut transactional = BTreeSet::new();
         if !self.context().is_external_presets
             || self.context().external_shell_mode != ExternalShellMode::Snapshot
         {
-            return Ok(0);
+            return Ok((transactional, 0));
         }
-        let mut changed = 0;
+        // Only transformed categories need their sources materialized before rendering.
+        // A current untransformed tree must never fall through to direct replacement.
+        let mut transformed = Vec::new();
         for category in categories {
+            if self.shell_category_requires_rendering(category) {
+                transformed.push(category);
+            } else if !self.shell_snapshot_current(&category.name).await? {
+                transactional.insert(category.name.clone());
+            }
+        }
+        let mut changed = transactional.len();
+        for category in transformed {
             let destination = self
                 .context()
                 .shine_dir
@@ -1048,7 +945,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             }
             changed += 1;
         }
-        Ok(changed)
+        Ok((transactional, changed))
     }
 
     async fn update_shell_manifest_unlocked(
@@ -1169,10 +1066,8 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         if entry.transforms.is_empty() {
             return Ok(());
         }
-        let rendered_root = self.context().shine_dir.join("rendered");
-        if !entry.rendered_path.starts_with(&rendered_root) {
-            bail!("invalid live rendered path recorded for {target}");
-        }
+        self.validate_shell_output(&entry.rendered_path, None)
+            .await?;
         let source = self
             .host()
             .read(&entry.source_path)
@@ -1204,29 +1099,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .set_mode(&entry.rendered_path, mode)
             .await
             .map_err(|error| error.into_anyhow("setting live rendered shell mode"))?;
-        Ok(())
-    }
-
-    pub(in crate::runtime) async fn remove_shell_snapshot_tree(
-        &self,
-        category: &str,
-    ) -> Result<()> {
-        let path = self
-            .context()
-            .shine_dir
-            .join("installed/shell")
-            .join(category);
-        match self.host().metadata(&path).await {
-            Ok(_) => self
-                .host()
-                .remove_dir_all(&path)
-                .await
-                .map_err(|error| error.into_anyhow("removing managed Shell snapshot tree"))?,
-            Err(error) if error.is_not_found() => {}
-            Err(error) => {
-                return Err(error.into_anyhow("inspecting managed Shell snapshot tree"));
-            }
-        }
         Ok(())
     }
 
@@ -1468,41 +1340,54 @@ impl ShellFileOwner {
     }
 }
 
-impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    pub(in crate::runtime) async fn shell_file_claim_conflict(
-        &self,
+// Owned by one plan. Mutation and recovery use fresh observations.
+#[derive(Default)]
+pub(super) struct ShellClaims {
+    app: Option<super::file_claims::FileClaims>,
+    sys: Option<super::file_claims::FileClaims>,
+}
+
+impl ShellClaims {
+    pub(super) async fn conflict<H: FileSystemObservationHost>(
+        &mut self,
+        runtime: &CoreRuntime<H>,
         paths: &[impl AsRef<Path>],
     ) -> Result<Option<ShellFileOwner>> {
         if paths.is_empty() {
             return Ok(None);
         }
-        if self
-            .app_file_claims()
-            .await?
-            .overlaps(self.host(), paths)
-            .await?
-        {
+        let app = match &self.app {
+            Some(claims) => claims,
+            None => self.app.insert(runtime.app_file_claims().await?),
+        };
+        if app.overlaps(runtime.host(), paths).await? {
             return Ok(Some(ShellFileOwner::App));
         }
-        if self
-            .sys_managed_file_claims()
-            .await?
-            .overlaps(self.host(), paths)
-            .await?
-        {
+        let sys = match &self.sys {
+            Some(claims) => claims,
+            None => self.sys.insert(runtime.sys_managed_file_claims().await?),
+        };
+        if sys.overlaps(runtime.host(), paths).await? {
             return Ok(Some(ShellFileOwner::Sys));
         }
         Ok(None)
     }
+}
 
-    pub(in crate::runtime) async fn shell_profile_transaction_claim_conflict<'a>(
+pub(super) fn profile_transaction_paths<'a>(
+    destinations: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    destinations
+        .flat_map(|path| [path.clone(), managed_file_rollback_path(path)])
+        .collect()
+}
+
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn shell_file_claim_conflict(
         &self,
-        destinations: impl Iterator<Item = &'a PathBuf>,
+        paths: &[impl AsRef<Path>],
     ) -> Result<Option<ShellFileOwner>> {
-        let paths: Vec<_> = destinations
-            .flat_map(|path| [path.clone(), managed_file_rollback_path(path)])
-            .collect();
-        self.shell_file_claim_conflict(&paths).await
+        ShellClaims::default().conflict(self, paths).await
     }
 
     pub(in crate::runtime) async fn shell_profile_files_for_manifest(
@@ -1550,7 +1435,9 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         }
 
         if let Some(owner) = self
-            .shell_profile_transaction_claim_conflict(files.iter().map(|file| &file.destination))
+            .shell_file_claim_conflict(&profile_transaction_paths(
+                files.iter().map(|file| &file.destination),
+            ))
             .await?
         {
             bail!("Shell profile overlaps a file or transaction path owned by {owner:?}");
@@ -1601,64 +1488,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             receipt_removals,
             legacy_targets,
         }])
-    }
-
-    pub(in crate::runtime) async fn render_shell_templates(
-        &self,
-        scripts: &[ShellScriptTemplate],
-    ) -> Result<ShellTemplateReport> {
-        let mut report = ShellTemplateReport::default();
-        for script in scripts {
-            let content = match self.host().read(&script.source_path).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.is_not_found() => continue,
-                Err(error) => return Err(error.into_anyhow("reading shell template source")),
-            };
-            let transforms = if !script.transforms.is_empty() {
-                script.transforms.clone()
-            } else if has_template_annotation(&content) {
-                vec!["template".to_string()]
-            } else {
-                continue;
-            };
-            let rendered =
-                crate::install::apply_transforms(&transforms, &content, &self.context().env)
-                    .with_context(|| {
-                        format!(
-                            "template substitution failed for {}",
-                            script.source_path.display()
-                        )
-                    })?;
-            let changed = match self.host().read(&script.rendered_path).await {
-                Ok(current) => current != rendered,
-                Err(_) => true,
-            };
-            if let Some(parent) = script.rendered_path.parent() {
-                self.host()
-                    .create_dir_all(parent)
-                    .await
-                    .map_err(|error| error.into_anyhow("creating rendered script directory"))?;
-            }
-            self.host()
-                .write_atomic(&script.rendered_path, &rendered)
-                .await
-                .map_err(|error| error.into_anyhow("writing rendered shell script"))?;
-            let mode = self
-                .host()
-                .metadata(&script.source_path)
-                .await
-                .ok()
-                .and_then(|metadata| metadata.unix_mode)
-                .unwrap_or(0o755);
-            self.host()
-                .set_mode(&script.rendered_path, mode)
-                .await
-                .map_err(|error| error.into_anyhow("setting rendered shell script permissions"))?;
-            if changed {
-                report.updated.push(script.display_name.clone());
-            }
-        }
-        Ok(report)
     }
 }
 
@@ -1895,13 +1724,9 @@ mod tests {
     ) -> ShellUninstallReport {
         let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
         runtime
-            .uninstall_shells_with_approval(
-                ShellUninstallRequest {
-                    target: Some("legacy".into()),
-                    dry_run: false,
-                    purge: false,
-                },
-                Some(&approval),
+            .uninstall_shells_approved(
+                targeted_plan(LifecycleOperation::Uninstall, "legacy"),
+                &approval,
             )
             .await
             .unwrap()
@@ -1986,12 +1811,7 @@ content_hash = 1
             .file("shell/demo/run.ps1", b"Write-Output 'demo'\n".to_vec())
             .build();
         let runtime = CoreRuntime::new(host.clone(), context, snapshot);
-        runtime
-            .install_shells(ShellLifecycleRequest {
-                target: Some("demo/run".into()),
-                dry_run: false,
-                force: false,
-            })
+        crate::runtime::tests::install_reviewed_shell(&runtime, "demo/run")
             .await
             .unwrap();
         let mut manifest = ShellManifest::load(&host, &runtime.context().shine_dir)
@@ -2118,12 +1938,7 @@ content_hash = 1
         let launcher_path =
             command_path_for_name(&runtime.context().bin_dir, std::ffi::OsStr::new("tool"));
 
-        let installed = runtime
-            .install_shells(ShellLifecycleRequest {
-                target: Some("tools/tool".to_string()),
-                dry_run: false,
-                force: false,
-            })
+        let installed = crate::runtime::tests::install_reviewed_shell(&runtime, "tools/tool")
             .await
             .unwrap();
         assert_eq!(installed.source_commands, vec!["tool"]);
@@ -2140,12 +1955,17 @@ content_hash = 1
             vec!["tool"]
         );
 
+        let request = super::super::ShellPlanRequest {
+            operation: LifecycleOperation::Uninstall,
+            target: None,
+            force: false,
+            purge: true,
+            input_versions: Default::default(),
+        };
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         let removed = runtime
-            .uninstall_shells(ShellUninstallRequest {
-                target: None,
-                dry_run: false,
-                purge: true,
-            })
+            .uninstall_shells_approved(request, &approval)
             .await
             .unwrap();
         assert_eq!(

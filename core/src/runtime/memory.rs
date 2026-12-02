@@ -29,6 +29,8 @@ struct MemoryState {
     #[cfg(test)]
     write_failures: BTreeMap<PathBuf, usize>,
     #[cfg(test)]
+    edit_after_read: Option<(PathBuf, Vec<u8>)>,
+    #[cfg(test)]
     rename_failures: BTreeMap<(PathBuf, PathBuf), usize>,
     #[cfg(test)]
     remove_failures: BTreeMap<PathBuf, usize>,
@@ -73,6 +75,11 @@ impl InMemoryHost {
             .expect("in-memory host lock")
             .process_requests
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn edit_after_next_read(&self, path: &Path, bytes: &[u8]) {
+        self.state.lock().unwrap().edit_after_read = Some((path.to_owned(), bytes.to_vec()));
     }
 
     pub fn operations(&self) -> Vec<HostOperation> {
@@ -245,6 +252,13 @@ impl FileSystemObservationHost for InMemoryHost {
             state
                 .operations
                 .push(HostOperation::Read(path.to_path_buf()));
+            #[cfg(test)]
+            if let Some((_, bytes)) = state.edit_after_read.take_if(|(target, _)| target == path) {
+                let Some(MemoryNode::File(current)) = state.nodes.get_mut(path) else {
+                    panic!("edit_after_next_read requires an existing regular file");
+                };
+                return Ok(std::mem::replace(current, bytes));
+            }
             match state.nodes.get(path) {
                 Some(MemoryNode::File(bytes)) => Ok(bytes.clone()),
                 Some(MemoryNode::Symlink(target)) => match state.nodes.get(target) {

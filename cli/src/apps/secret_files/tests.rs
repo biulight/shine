@@ -1120,3 +1120,26 @@ async fn secret_and_ordinary_ownership_reject_case_alias_takeover() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_secret_target_cannot_enter_shell_output_through_an_alias() {
+    let (root, provider) = setup().await;
+    let output = root.join(".shine/rendered/shell");
+    fs::create_dir_all(&output).unwrap();
+    fs::create_dir_all(root.join("service")).unwrap();
+    std::os::unix::fs::symlink(&output, root.join("service/secrets")).unwrap();
+    let runtime = runtime(&root, provider, "password", true);
+    let plan = runtime
+        .plan_apps(request(LifecycleOperation::Install))
+        .await
+        .unwrap();
+    assert!(!plan.is_ready());
+    assert!(plan.steps.iter().any(|s| {
+        s.resource.as_deref() == Some("secret-file")
+            && s.diagnostic_codes
+                .iter()
+                .any(|code| code == "shell_output_reserved")
+    }));
+    fs::remove_dir_all(root).unwrap();
+}

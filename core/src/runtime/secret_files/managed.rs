@@ -350,6 +350,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 paths.push(self.secret_destination(category, &file.target)?);
             }
         }
+        crate::runtime::file_claims::ShellOutput::new(self.host(), &self.context().shine_dir)
+            .await?
+            .exclude(self.host(), &paths)
+            .await?;
         let locks = io.lock_paths(&paths)?;
         let mut pending = Vec::new();
         let mut total_plaintext = 0usize;

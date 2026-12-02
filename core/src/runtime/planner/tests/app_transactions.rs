@@ -2467,24 +2467,47 @@ async fn new_and_relocated_app_targets_cannot_enter_cache_through_an_alias() {
         )
         .file("app/demo/config.toml", b"managed".to_vec())
         .build();
-    let runtime = runtime(snap);
-    let root = runtime.context().presets_dir.join("app/another");
-    runtime.host().create_dir_all(&root).await.unwrap();
-    runtime
-        .host()
-        .symlink(&root, &runtime.context().home_dir.join("alias"))
-        .await
-        .unwrap();
-    for operation in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
-        if operation == LifecycleOperation::Upgrade {
-            seed_static_copy_app(&runtime, b"managed", None).await;
+    for rendered in [false, true] {
+        let runtime = runtime(snap.clone());
+        let root = if rendered {
+            runtime.context().shine_dir.join("rendered/shell/another")
+        } else {
+            runtime.context().presets_dir.join("app/another")
+        };
+        runtime.host().create_dir_all(&root).await.unwrap();
+        if rendered {
+            let foreign = runtime.foreign_claims_for_app().await.unwrap();
+            assert_eq!(
+                foreign
+                    .cache_conflict(runtime.host(), &[], Some(&root))
+                    .await
+                    .unwrap(),
+                Some("shell_output_reserved")
+            );
         }
-        let blocked = runtime
-            .plan_apps(app_request(operation, Some("demo")))
+        runtime
+            .host()
+            .symlink(&root, &runtime.context().home_dir.join("alias"))
             .await
             .unwrap();
-        assert!(!blocked.is_ready());
-        assert_plan_diagnostic(&blocked, "app_destination_inside_cache");
+        for operation in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
+            if operation == LifecycleOperation::Upgrade {
+                seed_static_copy_app(&runtime, b"managed", None).await;
+            }
+            let blocked = runtime
+                .plan_apps(app_request(operation, Some("demo")))
+                .await
+                .unwrap();
+            assert!(!blocked.is_ready());
+            assert_plan_diagnostic(
+                &blocked,
+                if rendered {
+                    "shell_output_reserved"
+                } else {
+                    "app_destination_inside_cache"
+                },
+            );
+        }
     }
 }
 

@@ -16,6 +16,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            claims,
         } = planning;
 
         let removing_receipts = request.operation == LifecycleOperation::Uninstall
@@ -87,10 +88,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             BTreeSet::new()
         };
 
-        if let Some(owner) = self
-            .shell_profile_transaction_claim_conflict(profile_changes.iter())
-            .await?
-        {
+        let paths = crate::runtime::shell::profile_transaction_paths(profile_changes.iter());
+        if let Some(owner) = claims.conflict(self, &paths).await? {
             steps.push(
                 PlanStepV1::new("shell/profile", None::<String>, PlanActionV1::Blocked)
                     .with_diagnostic_code(owner.diagnostic()),

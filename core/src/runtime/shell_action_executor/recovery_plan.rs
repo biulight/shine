@@ -28,6 +28,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut projected_previous_receipt_targets = BTreeSet::new();
         let mut shared_receipt_conflicts = BTreeSet::new();
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::RemoveShellRenderedFile { receipts, .. }
                 | ShellAction::RemoveShellCache { receipts, .. }

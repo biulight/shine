@@ -119,6 +119,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             prepared: prepared_action,
         } in &pending.steps
         {
+            self.validate_rendered_action(&action.kind).await?;
             match prepared_action {
                 PreparedShellAction::Cache { files } => {
                     for file in files {

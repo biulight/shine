@@ -3,6 +3,15 @@
 use super::*;
 
 fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
+    use crate::runtime::file_claims::{SHELL_RESERVED, SHELL_RESERVED_MESSAGE};
+    if plan
+        .steps
+        .iter()
+        .flat_map(|s| &s.diagnostic_codes)
+        .any(|code| code == SHELL_RESERVED)
+    {
+        bail!("{SHELL_RESERVED_MESSAGE}");
+    }
     if plan
         .steps
         .iter()
@@ -402,18 +411,6 @@ where
 }
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
-    pub async fn preview_install_shells(
-        &self,
-        request: ShellLifecycleRequest,
-    ) -> Result<ShellLifecycleReport> {
-        if !request.dry_run {
-            bail!("Shell install mutation requires snapshot-bound approval");
-        }
-        self.install_shells(request).await
-    }
-}
-
-impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub async fn preview_uninstall_shells(
         &self,
         request: ShellUninstallRequest,
@@ -455,7 +452,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             reasons.extend(plan.permissions.uncomputable_codes.iter().cloned());
             bail!("Shell uninstall preview is blocked: {}", reasons.join(", "));
         }
-        self.uninstall_shells(request).await
+        self.reconcile_shell_removal(request.target, request.purge, None)
+            .await
     }
 }
 
@@ -471,12 +469,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
-        self.install_shells_with_approval(
+        self.reconcile_shell_deployment(
             ShellLifecycleRequest {
                 target: request.target,
                 dry_run: false,
                 force: request.force,
             },
+            LifecycleOperation::Install,
             approval,
         )
         .await
@@ -495,15 +494,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
-        self.uninstall_shells_with_approval(
-            ShellUninstallRequest {
-                target: request.target,
-                dry_run: false,
-                purge: request.purge,
-            },
-            Some(approval),
-        )
-        .await
+        self.reconcile_shell_removal(request.target, request.purge, Some(approval))
+            .await
     }
 }
 

@@ -35,6 +35,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } = planning;
         let mut rendered_current = true;
         if !effective_transforms.is_empty() {
+            let existing = self.validate_shell_output(rendered, None).await?;
             let desired_rendered = match crate::install::apply_transforms(
                 effective_transforms,
                 desired_source,
@@ -59,34 +60,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .ok()
                 .and_then(|metadata| metadata.unix_mode)
                 .or_else(|| cfg!(unix).then_some(0o755));
-            let rendered_conflict = match self.host().metadata(rendered).await {
-                Ok(metadata) if metadata.kind == FileKind::File => {
-                    let current = self
-                        .host()
-                        .read(rendered)
-                        .await
-                        .map_err(|error| error.into_anyhow("reading Shell rendered output"))?;
-                    rendered_current =
-                        current == desired_rendered && metadata.unix_mode == desired_mode;
-                    false
-                }
-                Ok(_) => {
-                    rendered_current = false;
-                    true
-                }
-                Err(error) if error.is_not_found() => {
-                    rendered_current = false;
-                    false
-                }
-                Err(error) if error.is_not_directory() => {
-                    return Err(error.into_anyhow("creating rendered script directory"));
-                }
-                Err(error) => {
-                    return Err(error.into_anyhow("inspecting Shell rendered output"));
-                }
+            rendered_current = if let Some(metadata) = &existing {
+                let current = self
+                    .host()
+                    .read(rendered)
+                    .await
+                    .map_err(|error| error.into_anyhow("reading Shell rendered output"))?;
+                current == desired_rendered && metadata.unix_mode == desired_mode
+            } else {
+                false
             };
             if !rendered_current {
                 let rollback = managed_file_rollback_path(rendered);
+                let rollback_occupied = self.shell_output_metadata(&rollback).await?.is_some();
                 capture_path_state(
                     self.host(),
                     state,
@@ -101,8 +87,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     &rollback,
                 )
                 .await?;
-                let rollback_occupied = path_exists(self.host(), &rollback).await?;
-                if !rendered_conflict && !rollback_occupied {
+                if !rollback_occupied {
                     *typed_launcher_transaction = true;
                     for (access, path) in [
                         (FilesystemAccessV1::Write, rendered),
@@ -128,17 +113,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     PlanStepV1::new(
                         canonical,
                         Some("rendered-output"),
-                        if rendered_conflict || rollback_occupied {
+                        if rollback_occupied {
                             PlanActionV1::Blocked
-                        } else if path_exists(self.host(), rendered).await? {
+                        } else if existing.is_some() {
                             PlanActionV1::Update
                         } else {
                             PlanActionV1::Create
                         },
                     )
-                    .with_diagnostic_code(if rendered_conflict {
-                        "shell_rendered_destination_conflict"
-                    } else if rollback_occupied {
+                    .with_diagnostic_code(if rollback_occupied {
                         "shell_rendered_rollback_occupied"
                     } else {
                         "shell_rendered_replace_transaction"

@@ -12,6 +12,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            claims,
         } = planning;
 
         if !self.context().is_external_presets {
@@ -85,7 +86,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .iter()
                     .flat_map(|(dest, rollback)| [dest, rollback])
                     .collect::<Vec<_>>();
-                let foreign = self.shell_file_claim_conflict(&paths).await?.is_some();
+                let foreign = claims.conflict(self, &paths).await?.is_some();
                 let blocked = foreign || cache_conflict || cache_rollback_occupied;
                 if !blocked {
                     *typed_launcher_transaction = true;

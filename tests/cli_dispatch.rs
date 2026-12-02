@@ -5896,7 +5896,7 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         let fixture = Fixture::new();
         let state = fixture.0.join("state");
         let presets = state.join("presets");
-        let destination = state.join("rendered/demo.ts");
+        let destination = state.join("rendered/shell/demo/run.ts");
         let rollback = managed_file_rollback_path(&destination);
         fs::create_dir_all(&presets).unwrap();
         fs::create_dir_all(destination.parent().unwrap()).unwrap();

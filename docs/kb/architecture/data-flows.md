@@ -598,7 +598,10 @@ rendering use the same lock; any privileged transaction lock is acquired afterwa
 receipt updates also lock, while internal updates reuse the outer guard (ADR 0106).
 
 `shell/lifecycle` carries selected targets through typed preparation and application states, then
-produces pure reports. Preparation preserves legacy filesystem effects; it is not a read-only Plan.
+produces pure reports. Install preview stops after selection. Install and upgrade require
+approval before preparation, which can materialize legacy snapshots. Rendered replacements
+use the journaled delivery path. Uninstall without approval only previews removal. Cache
+preview reads metadata and cannot modify files.
 The split retains the original action, manifest, commit-marker and cleanup order. Manifest launcher
 reconstruction, Action IR validation and recovery conversion share the borrowed delivery rules in
 `action/shell_receipt`; persisted receipt fields and schema versions remain unchanged (ADR 0114).
@@ -683,7 +686,9 @@ also derives `RemoveShellRenderedFile`: the exact file moves to same-directory r
 receipt set is removed, and a positive marker separates receipt absence from committed deletion.
 Before that marker, recovery reconstructs missing receipts and restores only the exact old file;
 afterward it preserves absence and cleans exact rollback. Unselected consumers and unrelated
-rendered files are preserved. Invocation-time live rendering takes the same cross-process lock,
+rendered files are preserved. Planning, apply, commit, recovery and live rendering validate
+the `rendered/shell` boundary under the selected state directory. App and managed Sys reject
+destinations there, including aliases. Invocation-time live rendering takes the Shell lock,
 refuses a pending journal, and re-reads its receipt before atomically replacing last-known-good
 output.
 When the final selected receipts release embedded cache files or an external snapshot category,

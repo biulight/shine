@@ -1,11 +1,51 @@
 //! Directory-entry ownership shared by App and managed Sys lifecycles.
 use super::{CoreRuntime, FileSystemObservationHost};
 use crate::action::{ActionKindV1, managed_file_rollback_path};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+pub(super) const SHELL_OUTPUT: &str = "rendered/shell";
+pub(super) const SHELL_RESERVED: &str = "shell_output_reserved";
+pub(super) const SHELL_RESERVED_MESSAGE: &str =
+    "Shine's rendered/shell directory is reserved for Shell. Choose a different target path.";
+
+pub(super) struct ShellOutput {
+    spelling: PathBuf,
+    physical: PathBuf,
+}
+
+impl ShellOutput {
+    pub(super) async fn new(host: &impl FileSystemObservationHost, state: &Path) -> Result<Self> {
+        use crate::install::manifest::claim_key as normalize;
+        Ok(Self {
+            spelling: normalize(&state.join(SHELL_OUTPUT)),
+            physical: normalize(&directory_identity(host, state).await?.join(SHELL_OUTPUT)),
+        })
+    }
+
+    fn contains(&self, path: &Path, key: &Path) -> bool {
+        crate::install::manifest::claim_key(path).starts_with(&self.spelling)
+            || key.starts_with(&self.physical)
+    }
+
+    pub(super) async fn exclude(
+        &self,
+        host: &impl FileSystemObservationHost,
+        paths: &[impl AsRef<Path>],
+    ) -> Result<()> {
+        for path in paths {
+            let path = path.as_ref();
+            anyhow::ensure!(
+                !self.contains(path, &claim_key(host, path).await?),
+                "{SHELL_RESERVED_MESSAGE}"
+            );
+        }
+        Ok(())
+    }
+}
 
 // Resolve the parent, not the final entry: a rename acts on the directory entry.
 // Absent directories can still be reserved by a receipt or by another selected item.
@@ -14,7 +54,10 @@ pub(super) async fn claim_key(
     path: &Path,
 ) -> Result<PathBuf> {
     let resolved = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => directory_identity(host, parent).await?.join(name),
+        (Some(parent), Some(name)) => directory_identity(host, parent)
+            .await
+            .with_context(|| format!("resolving file claim for {}", path.display()))?
+            .join(name),
         _ => path.to_owned(),
     };
     Ok(crate::install::manifest::claim_key(&resolved))
@@ -80,6 +123,10 @@ impl AppClaim {
     }
 }
 
+fn entry_name(path: &Path) -> PathBuf {
+    crate::install::manifest::claim_key(Path::new(path.file_name().unwrap_or_default()))
+}
+
 #[derive(Default)]
 pub(super) struct AppPathClaims(BTreeMap<PathBuf, BTreeSet<AppClaim>>);
 
@@ -102,8 +149,7 @@ impl AppPathClaims {
             }
         }
         for file in files {
-            let name = Path::new(file.file_name().unwrap_or_default());
-            if let Some(claims) = self.0.get(&crate::install::manifest::claim_key(name)) {
+            if let Some(claims) = self.0.get(&entry_name(file)) {
                 let key = claim_key(host, file).await?;
                 for claim in claims {
                     if claim_key(host, claim.as_ref()).await? == key {
@@ -118,10 +164,7 @@ impl AppPathClaims {
     // Only equal entry names can alias via their parents. Keep unrelated receipt paths
     // observation-free, including receipts on currently unavailable filesystems.
     fn spellings(&mut self, path: &Path) -> &mut BTreeSet<AppClaim> {
-        let name = Path::new(path.file_name().unwrap_or_default());
-        self.0
-            .entry(crate::install::manifest::claim_key(name))
-            .or_default()
+        self.0.entry(entry_name(path)).or_default()
     }
 
     pub(super) fn record(&mut self, claim: AppClaim) {
@@ -172,28 +215,57 @@ impl AppPathClaims {
 }
 
 #[derive(Default)]
-pub(super) struct FileClaims(BTreeSet<PathBuf>);
+pub(super) struct FileClaims(BTreeMap<PathBuf, BTreeSet<PathBuf>>);
 
 impl FileClaims {
-    pub(super) async fn from_paths(
-        host: &impl FileSystemObservationHost,
-        paths: Vec<PathBuf>,
-    ) -> Result<Self> {
-        let mut keys = BTreeSet::new();
+    pub(super) fn from_paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut claims = Self::default();
         for path in paths {
-            keys.insert(crate::install::manifest::claim_key(&path));
-            keys.insert(claim_key(host, &path).await?);
+            claims.insert(path);
         }
-        Ok(Self(keys))
+        claims
     }
 
-    fn within(&self, root: &Path) -> bool {
-        self.0.iter().any(|path| path.starts_with(root))
+    fn insert(&mut self, path: PathBuf) {
+        self.0.entry(entry_name(&path)).or_default().insert(path);
     }
 
-    pub(super) fn contains_key(&self, key: &Path) -> bool {
-        self.0.contains(key)
+    // A recursive purge can touch any entry, including aliases outside the tree.
+    async fn within(
+        &self,
+        host: &impl FileSystemObservationHost,
+        roots: &[PathBuf],
+    ) -> Result<bool> {
+        for path in self.0.values().flatten() {
+            let spelling = crate::install::manifest::claim_key(path);
+            let physical = claim_key(host, path).await?;
+            if roots
+                .iter()
+                .any(|root| spelling.starts_with(root) || physical.starts_with(root))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
+
+    async fn contains_key(
+        &self,
+        host: &impl FileSystemObservationHost,
+        key: &Path,
+    ) -> Result<bool> {
+        if let Some(paths) = self.0.get(&entry_name(key)) {
+            for path in paths {
+                if crate::install::manifest::claim_key(path) == key
+                    || claim_key(host, path).await? == key
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -202,11 +274,14 @@ impl FileClaims {
         host: &impl FileSystemObservationHost,
         paths: &[impl AsRef<Path>],
     ) -> Result<bool> {
-        if !self.is_empty() {
-            for path in paths {
-                if self.contains_key(&claim_key(host, path.as_ref()).await?) {
-                    return Ok(true);
-                }
+        for path in paths {
+            let path = path.as_ref();
+            if self.0.contains_key(&entry_name(path))
+                && self
+                    .contains_key(host, &claim_key(host, path).await?)
+                    .await?
+            {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -272,6 +347,7 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn foreign_claims_for_app(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
+            output: Some(ShellOutput::new(self.host(), &self.context().shine_dir).await?),
             other: self.sys_managed_file_claims().await?,
             shell: self.pending_shell_file_claims().await?,
         })
@@ -279,24 +355,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     pub(super) async fn foreign_claims_for_sys(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
+            output: None,
             other: self.app_file_claims().await?,
             shell: self.pending_shell_file_claims().await?,
         })
     }
 
     // Only Sys profile reconciliation may publish these account-wide records.
-    async fn reserve_profile_owners(&self, claims: &mut FileClaims) -> Result<()> {
+    fn reserve_profile_owners(&self, claims: &mut FileClaims) {
         for os in super::sys_profile::PROFILE_OSES {
-            claims
-                .0
-                .insert(claim_key(self.host(), &self.sys_profile_owner_path(os)).await?);
+            claims.insert(self.sys_profile_owner_path(os));
         }
-        Ok(())
     }
 
     pub(super) async fn foreign_claims_for_managed_sys(&self) -> Result<ForeignFileClaims> {
         let mut claims = self.foreign_claims_for_sys().await?;
-        self.reserve_profile_owners(&mut claims.other).await?;
+        claims.output = Some(ShellOutput::new(self.host(), &self.context().shine_dir).await?);
+        self.reserve_profile_owners(&mut claims.other);
         Ok(claims)
     }
 
@@ -312,15 +387,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             paths.push(entry.target);
         }
         paths.extend(self.pending_secret_file_paths().await?);
-        FileClaims::from_paths(self.host(), paths).await
+        Ok(FileClaims::from_paths(paths))
     }
 
     pub(super) async fn sys_managed_file_claims(&self) -> Result<FileClaims> {
         let manifest = self.inspect_sys_run_manifest().await?;
         let mut paths = self.pending_sys_file_paths().await?;
         paths.extend(sys_receipt_paths(&manifest));
-        let mut claims = FileClaims::from_paths(self.host(), paths).await?;
-        self.reserve_profile_owners(&mut claims).await?;
+        let mut claims = FileClaims::from_paths(paths);
+        self.reserve_profile_owners(&mut claims);
         Ok(claims)
     }
 }
@@ -335,6 +410,7 @@ fn sys_receipt_paths(manifest: &super::SysRunManifest) -> impl Iterator<Item = P
 
 #[derive(Default)]
 pub(super) struct ForeignFileClaims {
+    output: Option<ShellOutput>,
     other: FileClaims,
     shell: FileClaims,
 }
@@ -348,24 +424,47 @@ impl ForeignFileClaims {
         if let Some(root) = purge_root {
             let spelling = crate::install::manifest::claim_key(root);
             let root = claim_key(host, root).await?;
-            if self.shell.within(&root) || self.shell.within(&spelling) {
+            let roots = [root, spelling];
+            if let Some(output) = &self.output
+                && roots.iter().any(|root| {
+                    [&output.spelling, &output.physical]
+                        .iter()
+                        .any(|dir| dir.starts_with(root) || root.starts_with(dir))
+                })
+            {
+                return Ok(Some(SHELL_RESERVED));
+            }
+            if self.shell.within(host, &roots).await? {
                 return Ok(Some("shell_profile_recovery_required"));
             }
-            if self.other.within(&root) || self.other.within(&spelling) {
+            if self.other.within(host, &roots).await? {
                 return Ok(Some("app_sys_file_ownership_conflict"));
             }
         }
         self.conflict(host, files).await
     }
-    pub(super) fn conflict_key(
+    pub(super) async fn conflict_key(
         &self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
         key: &Path,
         other_code: &'static str,
-    ) -> Option<&'static str> {
-        if self.shell.contains_key(key) {
-            Some("shell_profile_recovery_required")
+    ) -> Result<Option<&'static str>> {
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.contains(path, key))
+        {
+            return Ok(Some(SHELL_RESERVED));
+        }
+        if self.shell.contains_key(host, key).await? {
+            Ok(Some("shell_profile_recovery_required"))
         } else {
-            self.other.contains_key(key).then_some(other_code)
+            Ok(self
+                .other
+                .contains_key(host, key)
+                .await?
+                .then_some(other_code))
         }
     }
 
@@ -374,12 +473,21 @@ impl ForeignFileClaims {
         host: &impl FileSystemObservationHost,
         paths: &[impl AsRef<Path>],
     ) -> Result<Option<&'static str>> {
-        if !self.shell.is_empty() || !self.other.is_empty() {
-            for path in paths {
-                let key = claim_key(host, path.as_ref()).await?;
-                if let Some(code) = self.conflict_key(&key, "app_sys_file_ownership_conflict") {
-                    return Ok(Some(code));
-                }
+        for path in paths {
+            let path = path.as_ref();
+            let name = entry_name(path);
+            if self.output.is_none()
+                && !self.shell.0.contains_key(&name)
+                && !self.other.0.contains_key(&name)
+            {
+                continue;
+            }
+            let key = claim_key(host, path).await?;
+            if let Some(code) = self
+                .conflict_key(host, path, &key, "app_sys_file_ownership_conflict")
+                .await?
+            {
+                return Ok(Some(code));
             }
         }
         Ok(None)
@@ -398,8 +506,7 @@ impl ProfileClaims {
     ) -> Result<Self> {
         Ok(Self {
             foreign: runtime.foreign_claims_for_sys().await?,
-            sys: FileClaims::from_paths(runtime.host(), sys_receipt_paths(manifest).collect())
-                .await?,
+            sys: FileClaims::from_paths(sys_receipt_paths(manifest)),
         })
     }
 
