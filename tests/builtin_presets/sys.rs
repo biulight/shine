@@ -31,6 +31,10 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
         ),
         ("windows", RuntimePlatform::Windows, "powershell", vec![]),
     ] {
+        // Full previews resolve absolute detection paths using native path syntax.
+        if cfg!(windows) && platform != RuntimePlatform::Windows {
+            continue;
+        }
         let runtime = super::support::runtime(platform);
         let loaded = runtime.load_sys_preset(os).await.unwrap();
         for (profile, declared) in &loaded.manifest.profiles {

@@ -863,6 +863,8 @@ async fn split_dns_manifest_failure_removes_created_resource_on_explicit_recover
     );
 }
 
+// Managed-file declarations resolve these POSIX absolute paths using native path semantics.
+#[cfg(unix)]
 #[tokio::test]
 async fn file_backed_dns_and_managed_file_cannot_claim_each_others_paths() {
     for os in ["macos", "ubuntu"] {
@@ -915,7 +917,10 @@ target = '{resource}'
             assert!(!conflict.is_ready());
         }
     }
+}
 
+#[tokio::test]
+async fn file_backed_dns_recovery_preserves_a_managed_file_backup_claim() {
     let (runtime, resource) = interrupted_split_dns_install().await;
     let (_, _, mut foreign) = installed_managed_file_without_preset();
     let Some(SystemReceipt::ManagedFile(file)) = &mut foreign.receipt else {
