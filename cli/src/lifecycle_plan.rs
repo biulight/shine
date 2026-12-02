@@ -764,6 +764,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "Uninstall the App to restore its original backup before installing the JSON merge preset."
     } else if diagnostics.contains("app_rollback_ownership_conflict") {
         "An App destination overlaps a reserved rollback path. Review the preset destinations and installation records."
+    } else if diagnostics.contains("shine_state_reserved") {
+        "This path is reserved for Shine state. Choose a different target path."
     } else if diagnostics.contains("shell_output_reserved") {
         "Shine's rendered/shell directory is reserved for Shell. Choose a different target path."
     } else if diagnostics.contains("shell_cache_ownership_conflict") {
@@ -774,6 +776,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App destination is inside a disposable Shine cache. Change dest to a directory outside the App and Shell caches."
     } else if diagnostics.contains("app_cache_ownership_conflict") {
         "App cache changes overlap an App destination, backup or rollback path. Review the installation with its original preset source."
+    } else if diagnostics.contains("app_file_directory_conflict") {
+        "An App file, backup or rollback path is also required as a directory. Choose non-overlapping targets."
     } else if diagnostics.contains("app_path_alias_conflict") {
         "App paths alias the same file or transaction path. Review the preset destinations and installation records."
     } else if diagnostics.contains("shell_profile_rollback_occupied") {
@@ -912,6 +916,15 @@ pub(crate) fn print_sys_profile_preview(plan: &PlanV1) -> Result<()> {
         println!("{line}");
     }
     ensure_preview_ready(plan)
+}
+
+pub(crate) fn app_preview_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(blocked) = error.downcast_ref::<shine_core::runtime::BlockedAppPreview>()
+        && let Err(reason) = ensure_preview_ready(&blocked.0)
+    {
+        return reason;
+    }
+    error
 }
 
 pub(crate) fn ensure_preview_ready(plan: &PlanV1) -> Result<()> {

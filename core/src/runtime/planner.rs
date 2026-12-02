@@ -406,6 +406,7 @@ mod app_secrets;
 mod app_specialized;
 mod app_stale_plan;
 mod approved;
+pub use approved::BlockedAppPreview;
 mod code_boundaries;
 mod inputs;
 mod observations;

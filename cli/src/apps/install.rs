@@ -121,7 +121,8 @@ async fn handle_install_with_reporter(
                 &mut observer,
                 &mut interaction,
             )
-            .await?
+            .await
+            .map_err(crate::lifecycle_plan::app_preview_error)?
     };
     let mut installed = 0usize;
     let mut skipped = 0usize;

@@ -674,7 +674,14 @@ bugs. Check this list before changing the modules named in each entry.
   App files, secret files and managed Sys targets must stay outside the Shell output directory,
   including directory aliases. Shell validates rendered destinations and rollback siblings below
   the selected state root without consulting other domains ([ADR 0182](../decisions/0182-shell-output-directory.md)).
-  Single-file ownership comparisons resolve recorded parents only for matching normalized names.
+  Reserve Shine control files before creation and protect required directory ancestors
+  ([ADR 0183](../decisions/0183-reserved-control-files.md)). App previews reject blocked
+  file steps and use the reviewed-plan diagnostics. They can still report preserved steps and
+  preview generator fallbacks without trusting or executing external code.
+  Install and upgrade preflight reject file/ancestor collisions across App destinations,
+  backups and rollback paths in either declaration order.
+  For unselected App receipts, resolve a parent for hierarchy checks only when a file name
+  matches a required directory name. Exact ownership checks compare matching normalized entry names.
   Recursive purge checks every name. Shell cache and profile checks lazily share App and Sys
   records within one Plan only. Lock-bound replanning, execution and recovery read fresh records.
   Journaled changes check their rollback paths. Install and uninstall bind the desired profile

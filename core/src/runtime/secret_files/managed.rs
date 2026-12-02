@@ -350,7 +350,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 paths.push(self.secret_destination(category, &file.target)?);
             }
         }
-        crate::runtime::file_claims::ShellOutput::new(self.host(), &self.context().shine_dir)
+        crate::runtime::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
             .await?
             .exclude(self.host(), &paths)
             .await?;

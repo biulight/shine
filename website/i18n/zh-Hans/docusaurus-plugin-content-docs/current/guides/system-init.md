@@ -146,7 +146,8 @@ Shell 集成用于让终端找到工具，或启用提示符、历史搜索等�
 
 省略项目 ID 运行 `shine sys apply` 会重新应用当前操作系统已安装的受管设置。如果 Shine 提示文件归属冲突，
 请为每个项目指定独立的目标路径，同时避开其他项目的备份和回滚文件路径。
-Shine 配置目录下的 `rendered/shell` 是 Shell 输出专用目录，受管文件的目标路径必须在该目录之外。
+即使 Shine 自身的配置、安装记录、事务日志和锁文件尚未创建，也请避开这些路径。
+Shine 配置目录下的 `rendered/shell` 专用于 Shell 输出。
 
 执行前请审阅计划并确认；需要管理员权限时，Shine 会在确认后请求。使用
 `shine sys info split-dns` 查看详情，使用 `shine sys status` 查看已保存的结果。

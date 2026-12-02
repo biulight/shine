@@ -968,6 +968,40 @@ async fn backup_recovery_blocks_on_a_mismatched_ownership_receipt() {
 }
 
 #[tokio::test]
+async fn old_app_journal_cannot_authorize_removing_a_shine_lock() {
+    let runtime = runtime();
+    let state = &runtime.context().shine_dir;
+    let lock = state.join("app-lifecycle.lock");
+    let ir = ActionIrV1::new(
+        "old-install",
+        vec![DeclarativeActionV1::create_managed_file(
+            "create",
+            "app/demo",
+            "config",
+            lock.clone(),
+            hash_content(b""),
+            false,
+        )],
+    );
+    let (_, approval) = approved_install_plan(&runtime, &ir);
+    let journal = AppOperationJournalV1::new(ir, approval);
+    runtime.host().put_file(&lock, vec![]);
+    save_app_operation_journal(runtime.host(), state, &journal)
+        .await
+        .unwrap();
+    let before = read_journal(&runtime).await.unwrap();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &plan,
+        PlanActionV1::Blocked,
+        "app_recovery_receipt_conflict",
+    );
+    assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
+    assert_eq!(read_journal(&runtime).await.unwrap(), before);
+    assert!(runtime.host().read(&lock).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn future_journal_schema_fails_before_recovery_mutation() {
     let runtime = runtime();
     let content = b"managed-content";

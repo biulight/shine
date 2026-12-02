@@ -3,12 +3,18 @@
 use anyhow::{Context, Result, bail};
 use std::{fs::TryLockError, path::Path, time::Duration};
 
+pub(super) const APP_LOCK: &str = "app-lifecycle.lock";
+
+pub(super) const SYS_LOCK: &str = "sys-lifecycle.lock";
+
+pub(super) const SHELL_LOCK: &str = "shell-lifecycle.lock";
+
 impl<H: super::FileSystemHost> super::CoreRuntime<H> {
     pub(super) async fn acquire_shell_lifecycle_operation(
         &self,
     ) -> Result<super::PrivilegedOperationGuard> {
         self.host()
-            .acquire_operation_lock(&self.context().shine_dir.join("shell-lifecycle.lock"))
+            .acquire_operation_lock(&self.context().shine_dir.join(SHELL_LOCK))
             .await
     }
 
@@ -16,7 +22,7 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
         &self,
     ) -> Result<super::PrivilegedOperationGuard> {
         self.host()
-            .acquire_operation_lock(&self.context().shine_dir.join("sys-lifecycle.lock"))
+            .acquire_operation_lock(&self.context().shine_dir.join(SYS_LOCK))
             .await
     }
 
@@ -24,7 +30,7 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
         &self,
     ) -> Result<super::PrivilegedOperationGuard> {
         self.host()
-            .acquire_operation_lock(&self.context().shine_dir.join("app-lifecycle.lock"))
+            .acquire_operation_lock(&self.context().shine_dir.join(APP_LOCK))
             .await
     }
 }

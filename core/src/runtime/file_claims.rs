@@ -12,23 +12,84 @@ pub(super) const SHELL_RESERVED: &str = "shell_output_reserved";
 pub(super) const SHELL_RESERVED_MESSAGE: &str =
     "Shine's rendered/shell directory is reserved for Shell. Choose a different target path.";
 
-pub(super) struct ShellOutput {
+pub(super) const STATE_RESERVED: &str = "shine_state_reserved";
+pub(super) const STATE_RESERVED_MESSAGE: &str =
+    "This path is reserved for Shine state. Choose a different target path.";
+
+// Reserve these entries even before the first transaction creates them.
+const STATE_ENTRIES: &[&str] = &[
+    crate::install::manifest::MANIFEST_FILE,
+    super::shell::SHELL_MANIFEST_FILE,
+    super::sys::SYS_MANIFEST_FILE,
+    super::action_executor::APP_OPERATION_JOURNAL_FILE,
+    super::shell_action_executor::SHELL_OPERATION_JOURNAL_FILE,
+    super::sys_action_executor::SYS_OPERATION_JOURNAL_FILE,
+    super::secret_files::managed::STORE,
+    super::secret_files::managed::JOURNAL,
+    super::operation_lock::APP_LOCK,
+    super::operation_lock::SHELL_LOCK,
+    super::operation_lock::SYS_LOCK,
+    "config.toml",
+    "env.toml",
+    ".config.toml.shine.lock",
+    "shine.env.toml",
+    ".shine.env.toml.shine.lock",
+    "maintenance",
+    "update-check.json",
+    "app-secret-fingerprint.key",
+    "proxy-manifest.toml",
+    "proxy-lifecycle.lock",
+    "self-installed.json",
+    "self-install.lock",
+    "trust.toml",
+    "trust.lock",
+    "tasks.toml",
+    "tasks.lock",
+    "ssh-secret-broker.toml",
+    "ssh-secret-broker.lock",
+    "sys-profile.lock",
+];
+
+pub(super) struct ReservedPaths {
     spelling: PathBuf,
     physical: PathBuf,
 }
 
-impl ShellOutput {
+impl ReservedPaths {
     pub(super) async fn new(host: &impl FileSystemObservationHost, state: &Path) -> Result<Self> {
         use crate::install::manifest::claim_key as normalize;
         Ok(Self {
-            spelling: normalize(&state.join(SHELL_OUTPUT)),
-            physical: normalize(&directory_identity(host, state).await?.join(SHELL_OUTPUT)),
+            spelling: normalize(state),
+            physical: normalize(&directory_identity(host, state).await?),
         })
     }
 
-    fn contains(&self, path: &Path, key: &Path) -> bool {
-        crate::install::manifest::claim_key(path).starts_with(&self.spelling)
-            || key.starts_with(&self.physical)
+    fn conflict(&self, path: &Path, key: &Path) -> Option<&'static str> {
+        let spelling = crate::install::manifest::claim_key(path);
+        for root in [&self.spelling, &self.physical] {
+            for candidate in [spelling.as_path(), key] {
+                if root.starts_with(candidate) {
+                    return Some(STATE_RESERVED);
+                }
+                let Ok(relative) = candidate.strip_prefix(root) else {
+                    continue;
+                };
+                if relative.starts_with(SHELL_OUTPUT)
+                    || Path::new(SHELL_OUTPUT).starts_with(relative)
+                {
+                    return Some(SHELL_RESERVED);
+                }
+                if relative
+                    .iter()
+                    .next()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| STATE_ENTRIES.contains(&name))
+                {
+                    return Some(STATE_RESERVED);
+                }
+            }
+        }
+        None
     }
 
     pub(super) async fn exclude(
@@ -38,10 +99,16 @@ impl ShellOutput {
     ) -> Result<()> {
         for path in paths {
             let path = path.as_ref();
-            anyhow::ensure!(
-                !self.contains(path, &claim_key(host, path).await?),
-                "{SHELL_RESERVED_MESSAGE}"
-            );
+            if let Some(code) = self.conflict(path, &claim_key(host, path).await?) {
+                anyhow::bail!(
+                    "{}",
+                    if code == SHELL_RESERVED {
+                        SHELL_RESERVED_MESSAGE
+                    } else {
+                        STATE_RESERVED_MESSAGE
+                    }
+                );
+            }
         }
         Ok(())
     }
@@ -131,6 +198,42 @@ fn entry_name(path: &Path) -> PathBuf {
 pub(super) struct AppPathClaims(BTreeMap<PathBuf, BTreeSet<AppClaim>>);
 
 impl AppPathClaims {
+    // Selected paths include both declared and resolved spellings. For other
+    // receipts only resolve parents whose names can form a file/directory pair.
+    pub(super) async fn directory_conflict(
+        &self,
+        host: &impl FileSystemObservationHost,
+        files: &BTreeSet<PathBuf>,
+    ) -> Result<bool> {
+        let dirs: BTreeSet<_> = files.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+        if dirs.iter().any(|dir| files.contains(*dir)) {
+            return Ok(true);
+        }
+        let dir_names: BTreeSet<_> = dirs.iter().filter_map(|p| p.file_name()).collect();
+        let file_names: BTreeSet<_> = files.iter().filter_map(|p| p.file_name()).collect();
+        let overlaps = |path: &Path| {
+            dirs.contains(path) || path.ancestors().skip(1).any(|p| files.contains(p))
+        };
+        for claim in self.0.values().flatten() {
+            let path = crate::install::manifest::claim_key(claim.as_ref());
+            if files.contains(&path) {
+                continue;
+            }
+            let related = path
+                .file_name()
+                .is_some_and(|name| dir_names.contains(name))
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .filter_map(Path::file_name)
+                    .any(|name| file_names.contains(name));
+            if related && (overlaps(&path) || overlaps(&claim_key(host, claim.as_ref()).await?)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn cache_overlap(
         &self,
         host: &impl FileSystemObservationHost,
@@ -347,7 +450,7 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn foreign_claims_for_app(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
-            output: Some(ShellOutput::new(self.host(), &self.context().shine_dir).await?),
+            reserved: Some(ReservedPaths::new(self.host(), &self.context().shine_dir).await?),
             other: self.sys_managed_file_claims().await?,
             shell: self.pending_shell_file_claims().await?,
         })
@@ -355,7 +458,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     pub(super) async fn foreign_claims_for_sys(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
-            output: None,
+            reserved: None,
             other: self.app_file_claims().await?,
             shell: self.pending_shell_file_claims().await?,
         })
@@ -363,6 +466,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     // Only Sys profile reconciliation may publish these account-wide records.
     fn reserve_profile_owners(&self, claims: &mut FileClaims) {
+        claims.insert(self.context().home_dir.join(".shine/sys-profile.lock"));
         for os in super::sys_profile::PROFILE_OSES {
             claims.insert(self.sys_profile_owner_path(os));
         }
@@ -370,7 +474,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     pub(super) async fn foreign_claims_for_managed_sys(&self) -> Result<ForeignFileClaims> {
         let mut claims = self.foreign_claims_for_sys().await?;
-        claims.output = Some(ShellOutput::new(self.host(), &self.context().shine_dir).await?);
+        claims.reserved = Some(ReservedPaths::new(self.host(), &self.context().shine_dir).await?);
         self.reserve_profile_owners(&mut claims.other);
         Ok(claims)
     }
@@ -410,7 +514,7 @@ fn sys_receipt_paths(manifest: &super::SysRunManifest) -> impl Iterator<Item = P
 
 #[derive(Default)]
 pub(super) struct ForeignFileClaims {
-    output: Option<ShellOutput>,
+    reserved: Option<ReservedPaths>,
     other: FileClaims,
     shell: FileClaims,
 }
@@ -424,16 +528,14 @@ impl ForeignFileClaims {
         if let Some(root) = purge_root {
             let spelling = crate::install::manifest::claim_key(root);
             let root = claim_key(host, root).await?;
-            let roots = [root, spelling];
-            if let Some(output) = &self.output
-                && roots.iter().any(|root| {
-                    [&output.spelling, &output.physical]
-                        .iter()
-                        .any(|dir| dir.starts_with(root) || root.starts_with(dir))
-                })
+            if let Some(code) = self
+                .reserved
+                .as_ref()
+                .and_then(|r| r.conflict(&spelling, &root))
             {
-                return Ok(Some(SHELL_RESERVED));
+                return Ok(Some(code));
             }
+            let roots = [root, spelling];
             if self.shell.within(host, &roots).await? {
                 return Ok(Some("shell_profile_recovery_required"));
             }
@@ -450,12 +552,8 @@ impl ForeignFileClaims {
         key: &Path,
         other_code: &'static str,
     ) -> Result<Option<&'static str>> {
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|output| output.contains(path, key))
-        {
-            return Ok(Some(SHELL_RESERVED));
+        if let Some(code) = self.reserved.as_ref().and_then(|r| r.conflict(path, key)) {
+            return Ok(Some(code));
         }
         if self.shell.contains_key(host, key).await? {
             Ok(Some("shell_profile_recovery_required"))
@@ -476,7 +574,7 @@ impl ForeignFileClaims {
         for path in paths {
             let path = path.as_ref();
             let name = entry_name(path);
-            if self.output.is_none()
+            if self.reserved.is_none()
                 && !self.shell.0.contains_key(&name)
                 && !self.other.0.contains_key(&name)
             {

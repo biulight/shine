@@ -2,63 +2,38 @@
 
 use super::*;
 
-fn ensure_app_preview_file_ownership(plan: &PlanV1) -> Result<()> {
-    use crate::runtime::file_claims::{SHELL_RESERVED, SHELL_RESERVED_MESSAGE};
-    if plan
-        .steps
-        .iter()
-        .flat_map(|s| &s.diagnostic_codes)
-        .any(|code| code == SHELL_RESERVED)
-    {
-        bail!("{SHELL_RESERVED_MESSAGE}");
-    }
-    if plan
-        .steps
-        .iter()
-        .flat_map(|s| &s.diagnostic_codes)
-        .any(|code| code == "app_destination_inside_cache")
-    {
-        bail!(
-            "App destination is inside a disposable Shine cache. Change dest to a directory outside the App and Shell caches."
-        );
-    }
-    if plan
-        .steps
-        .iter()
-        .flat_map(|s| &s.diagnostic_codes)
-        .any(|code| code == "app_cache_ownership_conflict")
-    {
-        bail!("App cache changes overlap an App destination, backup or rollback path");
-    }
-    if plan.steps.iter().any(|step| {
-        step.diagnostic_codes
+/// Carries the original plan so frontends can explain a rejected preview
+/// using the same diagnostics as an approval request.
+#[derive(Debug)]
+pub struct BlockedAppPreview(pub Box<PlanV1>);
+
+impl std::fmt::Display for BlockedAppPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "App preview is blocked")?;
+        for step in self
+            .0
+            .steps
             .iter()
-            .any(|code| code == "app_rollback_ownership_conflict")
-    }) {
-        bail!("App destination overlaps a reserved rollback path");
+            .filter(|s| s.action == PlanActionV1::Blocked)
+        {
+            write!(f, " ({})", step.diagnostic_codes.join(", "))?;
+        }
+        Ok(())
     }
+}
+
+impl std::error::Error for BlockedAppPreview {}
+
+fn app_preview_plan(plan: PlanV1) -> Result<PlanV1> {
+    // Dry runs skip hooks and use generator fallbacks without executing code.
+    // Only a trust-only execution blocker is irrelevant to that read-only path.
     if plan.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .iter()
-            .any(|code| code == "app_path_alias_conflict")
+        step.action == PlanActionV1::Blocked
+            && step.diagnostic_codes != ["app_external_code_not_allowed"]
     }) {
-        bail!("App paths alias the same file or transaction path");
+        return Err(BlockedAppPreview(Box::new(plan)).into());
     }
-    if plan.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .iter()
-            .any(|code| code == "shell_profile_recovery_required")
-    }) {
-        bail!("File reserved by an interrupted Shell operation; run 'shine shell recover'");
-    }
-    if plan.steps.iter().any(|step| {
-        step.diagnostic_codes
-            .iter()
-            .any(|code| code == "app_sys_file_ownership_conflict")
-    }) {
-        bail!("App and Sys claim overlapping file or transaction paths");
-    }
-    Ok(())
+    Ok(plan)
 }
 
 impl<H> CoreRuntime<H>
@@ -85,7 +60,7 @@ where
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
-        ensure_app_preview_file_ownership(&plan)?;
+        let plan = app_preview_plan(plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
         let mut report = self
             .install_apps_inner(request, Some(&plan), None, observer, interaction)
@@ -122,7 +97,7 @@ where
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
-        ensure_app_preview_file_ownership(&plan)?;
+        let plan = app_preview_plan(plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
         let mut report = self
             .uninstall_apps(request, &plan, observer, interaction)

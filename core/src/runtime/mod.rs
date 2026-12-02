@@ -93,12 +93,12 @@ pub use pack::{
     pack_preset_path_with_root,
 };
 pub use path_text::{is_git_metadata_entry, is_relative_preset_path};
-pub use planner::sys_profile_block_paths;
 pub use planner::{
     AppApprovedUpgradeOptions, AppArtifactPlanRequest, AppPlanRequest, AppRefreshPlanRequest,
     OpaqueSecretVersion, PlanningInputVersions, ShellPlanRequest, SysBootstrapPlanRequest,
     SysInitPlanRequest, SysManagedPlanRequest, SysProfilePlanRequest,
 };
+pub use planner::{BlockedAppPreview, sys_profile_block_paths};
 pub use preset::{
     PresetFile, PresetFileOrigin, PresetSnapshot, PresetSourceKind, PresetValidationIssue,
     PresetValidationReport,

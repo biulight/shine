@@ -103,6 +103,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     Some(crate::runtime::file_claims::SHELL_RESERVED) => {
                         Some("app_cache_retained_for_shell_output")
                     }
+                    Some(crate::runtime::file_claims::STATE_RESERVED) => {
+                        Some("app_cache_retained_for_state")
+                    }
                     Some(_) => Some("app_cache_retained_for_sys"),
                     None => None,
                 };

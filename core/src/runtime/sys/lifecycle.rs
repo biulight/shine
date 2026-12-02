@@ -60,6 +60,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         if conflict == Some(crate::runtime::file_claims::SHELL_RESERVED) {
             bail!("{}", crate::runtime::file_claims::SHELL_RESERVED_MESSAGE);
         }
+        if conflict == Some(crate::runtime::file_claims::STATE_RESERVED) {
+            bail!("{}", crate::runtime::file_claims::STATE_RESERVED_MESSAGE);
+        }
         if conflict.is_some() {
             bail!("Managed items claim overlapping file or transaction paths");
         }

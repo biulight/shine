@@ -688,7 +688,8 @@ Before that marker, recovery reconstructs missing receipts and restores only the
 afterward it preserves absence and cleans exact rollback. Unselected consumers and unrelated
 rendered files are preserved. Planning, apply, commit, recovery and live rendering validate
 the `rendered/shell` boundary under the selected state directory. App and managed Sys reject
-destinations there, including aliases. Invocation-time live rendering takes the Shell lock,
+file targets there, at required ancestors and at reserved Shine control files, including aliases.
+Invocation-time live rendering takes the Shell lock,
 refuses a pending journal, and re-reads its receipt before atomically replacing last-known-good
 output.
 When the final selected receipts release embedded cache files or an external snapshot category,

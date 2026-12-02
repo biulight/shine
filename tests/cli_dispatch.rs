@@ -7733,6 +7733,186 @@ fn app_install_reports_file_failures_without_hiding_partial_success() {
 }
 
 #[test]
+fn app_preflight_rejects_file_directory_overlap_in_both_orders() {
+    for child in [
+        "prefs/child",
+        "prefs.shine.rollback/child",
+        "prefs.shine.bak/child",
+    ] {
+        for targets in [["prefs", child], [child, "prefs"]] {
+            let f = Fixture::new();
+            let meta = write_app_fixture(&f, "demo", "settings", &["one", "two"]);
+            let dest = f.0.join("home/settings");
+            fs::create_dir(&dest).unwrap();
+            if child.contains(".bak") {
+                fs::write(dest.join("prefs"), "original").unwrap();
+            }
+            let mut body = fs::read_to_string(&meta).unwrap();
+            for (source, target) in ["one", "two"].into_iter().zip(targets) {
+                body = body.replace(
+                    &format!("source='{source}'"),
+                    &format!("source='{source}'\ntarget='{target}'"),
+                );
+            }
+            fs::write(&meta, body).unwrap();
+            let before = upgrade_tree_state(&dest);
+            for flag in ["--dry-run", "--yes"] {
+                let out = f.run_expect_code(&["app", "install", "demo", flag], 1);
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("required as a directory"),
+                    "{out:?}"
+                );
+                assert_eq!(upgrade_tree_state(&dest), before);
+                assert!(!f.0.join("state/app-manifest.toml").exists());
+                assert!(!f.0.join("state/app-operation-journal.toml").exists());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_app_installs_cannot_share_a_rollback_directory_through_an_alias() {
+    for (first, second) in [
+        ("link/prefs", "real/prefs.shine.rollback/child"),
+        ("link/prefs.shine.rollback/child", "real/prefs"),
+    ] {
+        let f = Fixture::new();
+        let dest = f.0.join("home/settings");
+        fs::create_dir_all(dest.join("real")).unwrap();
+        std::os::unix::fs::symlink(dest.join("real"), dest.join("link")).unwrap();
+        for (category, target) in [("first", first), ("second", second)] {
+            let meta = write_app_fixture(&f, category, "settings", &["data"]);
+            let mut body = fs::read_to_string(&meta).unwrap();
+            body.push_str(&format!("target='{target}'\n"));
+            fs::write(meta, body).unwrap();
+        }
+        f.run_expect_code(&["app", "install", "first", "--yes"], 0);
+        let before = upgrade_tree_state(&dest);
+        let manifest = f.0.join("state/app-manifest.toml");
+        let receipt = fs::read(&manifest).unwrap();
+        for flag in ["--dry-run", "--yes"] {
+            let out = f.run_expect_code(&["app", "install", "second", flag], 1);
+            assert!(String::from_utf8_lossy(&out.stderr).contains("required as a directory"));
+            assert_eq!(upgrade_tree_state(&dest), before);
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+        }
+        f.run_expect_code(&["app", "uninstall", "first", "--yes"], 0);
+    }
+}
+
+#[test]
+fn app_upgrade_checks_new_directories_before_updating_existing_files() {
+    let f = Fixture::new();
+    let meta = write_app_fixture(&f, "demo", "settings", &["prefs"]);
+    f.run_expect_code(&["app", "install", "demo", "--yes"], 0);
+    let dest = f.0.join("home/settings");
+    let manifest = f.0.join("state/app-manifest.toml");
+    let receipt = fs::read(&manifest).unwrap();
+    let before = upgrade_tree_state(&dest);
+    fs::write(meta.with_file_name("prefs"), "changed").unwrap();
+    fs::write(meta.with_file_name("extra"), "extra").unwrap();
+    let mut body = fs::read_to_string(&meta).unwrap();
+    body.push_str("[[files]]\nsource='extra'\ntarget='prefs.shine.rollback/child'\n");
+    fs::write(&meta, &body).unwrap();
+    let out = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("required as a directory"));
+    assert_eq!(upgrade_tree_state(&dest), before);
+    assert_eq!(fs::read(manifest).unwrap(), receipt);
+    assert!(!f.0.join("state/app-operation-journal.toml").exists());
+
+    // A shared text prefix without a shared path component is fine.
+    fs::write(
+        &meta,
+        body.replace("rollback/child", "rollback-extra/child"),
+    )
+    .unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(dest.join("prefs")).unwrap(), b"changed");
+    assert_eq!(
+        fs::read(dest.join("prefs.shine.rollback-extra/child")).unwrap(),
+        b"extra"
+    );
+}
+
+#[test]
+fn app_install_preview_and_apply_reject_the_same_blocked_files() {
+    for (target, reason) in [
+        ("app-manifest.toml", "reserved for Shine state"),
+        ("shell-manifest.toml", "reserved for Shine state"),
+        ("app-operation-journal.toml", "reserved for Shine state"),
+        ("app-lifecycle.lock", "reserved for Shine state"),
+        ("trust.toml/child", "reserved for Shine state"),
+        ("rendered", "reserved for Shell"),
+        ("personal/directory", "regular file"),
+        ("personal/blocked", "required as a directory"),
+        ("personal/occupied", "backup path"),
+        ("personal/moved", "upgrade app/"),
+        ("personal/update", "rollback path"),
+    ] {
+        let fixture = Fixture::new();
+        let state = fixture.0.join("state");
+        let preset = state.join("presets/app/demo");
+        fs::create_dir_all(&preset).unwrap();
+        fs::create_dir_all(state.join("bin")).unwrap();
+        fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        })).unwrap()).unwrap();
+        fs::create_dir_all(state.join("personal")).unwrap();
+        fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
+        let dest = toml::Value::String(state.to_string_lossy().into_owned()).to_string();
+        let metadata = |name: &str| {
+            fs::write(preset.join("shine.toml"), format!(
+                "dest={dest}\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='{name}'\n"
+            )).unwrap();
+        };
+        let run = |flag: &str| {
+            fixture
+                .command()
+                .args(["app", "install", "demo", flag])
+                .output()
+                .unwrap()
+        };
+        metadata(target);
+        fs::write(preset.join("data"), "original").unwrap();
+        match target {
+            "app-lifecycle.lock" => fs::write(state.join(target), "").unwrap(),
+            "personal/directory" => fs::create_dir(state.join(target)).unwrap(),
+            "personal/blocked" => {
+                fs::create_dir(state.join("personal/blocked.shine.rollback")).unwrap()
+            }
+            "personal/occupied" => {
+                fs::write(state.join(target), "personal").unwrap();
+                fs::write(state.join(format!("{target}.shine.bak")), "backup").unwrap();
+            }
+            "personal/moved" | "personal/update" => {
+                let installed = run("--yes");
+                assert!(installed.status.success(), "{installed:?}");
+                if target == "personal/moved" {
+                    metadata("personal/new");
+                } else {
+                    fs::write(preset.join("data"), "changed").unwrap();
+                    fs::write(state.join(format!("{target}.shine.rollback")), "keep").unwrap();
+                }
+            }
+            _ => {}
+        }
+        let before = upgrade_tree_state(&fixture.0);
+        for flag in ["--dry-run", "--yes"] {
+            let output = run(flag);
+            assert!(!output.status.success(), "{target} {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(reason),
+                "{target} {output:?}"
+            );
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("would install"));
+            assert_eq!(upgrade_tree_state(&fixture.0), before, "{target}");
+        }
+    }
+}
+
+#[test]
 fn app_install_preview_and_unchanged_install_keep_distinct_counts() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");

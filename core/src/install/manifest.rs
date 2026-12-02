@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const MANIFEST_FILE: &str = "app-manifest.toml";
+pub(crate) const MANIFEST_FILE: &str = "app-manifest.toml";
 pub const APP_MANIFEST_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

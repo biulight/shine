@@ -4329,3 +4329,14 @@ When cutting a release, always diff against the latest stable `v*` tag
   must use same-path profile-like replacement; new files still use ordinary creation. Native tests
   exercise repeated conflict artifacts, force/clean updates, ACLs, named streams and failed
   publication, while keeping the recovery interface's create-only rule independent.
+
+## Lifecycle control files and previews
+
+- A receipt hash can match a control file that cleanup will later remove. Reserve control
+  paths before any receipt exists, including persistent locks whose identity must survive
+  atomic renames. Test recovery with a matching hash from an older journal.
+- A diagnostic allowlist let App previews report blocked steps as installable. Decide from
+  the step action and reuse approval diagnostics for the explanation. Compare preview and
+  apply on the same unchanged filesystem.
+- A missing rollback path can become a directory during the same install. Compare ancestors
+  and descendants before the first write, in both declaration orders.

@@ -22,25 +22,52 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 claims.record(path);
             }
         }
+        let mut files = (request.operation != LifecycleOperation::Uninstall).then(BTreeSet::new);
         let mut conflict = async |category: &str,
                                   resource: &str,
                                   paths: Vec<AppClaim>|
                -> Result<Option<PlanStepV1>> {
-            let diagnostic = if let Some(reason) = foreign.conflict(self.host(), &paths).await? {
-                reason
-            } else if let Some(code) = claims.conflict(self.host(), &paths).await? {
-                code
-            } else {
-                return Ok(None);
-            };
-            Ok(Some(
+            let blocked = |code| {
                 PlanStepV1::new(
                     format!("app/{category}"),
                     Some(resource),
                     PlanActionV1::Blocked,
                 )
-                .with_diagnostic_code(diagnostic),
-            ))
+                .with_diagnostic_code(code)
+            };
+            for claim in &paths {
+                let path = claim.as_ref();
+                let physical = crate::runtime::file_claims::claim_key(self.host(), path).await?;
+                if let Some(code) = foreign
+                    .conflict_key(
+                        self.host(),
+                        path,
+                        &physical,
+                        "app_sys_file_ownership_conflict",
+                    )
+                    .await?
+                {
+                    return Ok(Some(blocked(code)));
+                }
+                if let Some(files) = &mut files {
+                    // An existing directory may be reached by an unrelated
+                    // alias name that the receipt basename check cannot match.
+                    if matches!(claim, AppClaim::Rollback(_)) && !files.contains(&physical) {
+                        match self.host().metadata(path).await {
+                            Ok(meta) if meta.kind == FileKind::Directory => {
+                                return Ok(Some(blocked("app_file_directory_conflict")));
+                            }
+                            Err(e) if !e.is_not_found() => {
+                                return Err(e.into_anyhow("checking App rollback path"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    files.insert(crate::install::manifest::claim_key(path));
+                    files.insert(physical);
+                }
+            }
+            Ok(claims.conflict(self.host(), &paths).await?.map(blocked))
         };
         for entry in sources
             .manifest
@@ -133,6 +160,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     return Ok(Some(step));
                 }
             }
+        }
+        if let Some(files) = files
+            && claims.directory_conflict(self.host(), &files).await?
+        {
+            let target = request
+                .target
+                .as_ref()
+                .map_or_else(|| "app".to_owned(), |c| format!("app/{c}"));
+            return Ok(Some(
+                PlanStepV1::new(target, None::<String>, PlanActionV1::Blocked)
+                    .with_diagnostic_code("app_file_directory_conflict"),
+            ));
         }
         Ok(None)
     }

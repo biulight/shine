@@ -116,7 +116,8 @@ async fn handle_uninstall_with_reporter(
                 &mut observer,
                 &mut interaction,
             )
-            .await?
+            .await
+            .map_err(crate::lifecycle_plan::app_preview_error)?
     };
     if let Some(category) = category
         .filter(|_| core_report.files.is_empty() && core_report.lifecycle.outcomes.is_empty())

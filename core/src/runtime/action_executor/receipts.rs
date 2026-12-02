@@ -10,7 +10,7 @@ pub(super) async fn load_app_manifest_for_action(
     let (manifest, _) = load_app_manifest_receipts(host, shine_dir).await?;
     let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
     let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
-    crate::runtime::file_claims::ShellOutput::new(host, shine_dir)
+    crate::runtime::file_claims::ReservedPaths::new(host, shine_dir)
         .await?
         .exclude(host, &paths)
         .await?;

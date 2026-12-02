@@ -1123,23 +1123,26 @@ async fn secret_and_ordinary_ownership_reject_case_alias_takeover() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn app_secret_target_cannot_enter_shell_output_through_an_alias() {
-    let (root, provider) = setup().await;
-    let output = root.join(".shine/rendered/shell");
-    fs::create_dir_all(&output).unwrap();
-    fs::create_dir_all(root.join("service")).unwrap();
-    std::os::unix::fs::symlink(&output, root.join("service/secrets")).unwrap();
-    let runtime = runtime(&root, provider, "password", true);
-    let plan = runtime
-        .plan_apps(request(LifecycleOperation::Install))
-        .await
-        .unwrap();
-    assert!(!plan.is_ready());
-    assert!(plan.steps.iter().any(|s| {
-        s.resource.as_deref() == Some("secret-file")
-            && s.diagnostic_codes
-                .iter()
-                .any(|code| code == "shell_output_reserved")
-    }));
-    fs::remove_dir_all(root).unwrap();
+async fn app_secret_target_cannot_enter_reserved_paths_through_an_alias() {
+    for (dir, diagnostic) in [
+        (".shine/rendered/shell", "shell_output_reserved"),
+        (".shine/tasks.lock", "shine_state_reserved"),
+    ] {
+        let (root, provider) = setup().await;
+        let output = root.join(dir);
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir_all(root.join("service")).unwrap();
+        std::os::unix::fs::symlink(&output, root.join("service/secrets")).unwrap();
+        let runtime = runtime(&root, provider, "password", true);
+        let plan = runtime
+            .plan_apps(request(LifecycleOperation::Install))
+            .await
+            .unwrap();
+        assert!(!plan.is_ready());
+        assert!(plan.steps.iter().any(|s| {
+            s.resource.as_deref() == Some("secret-file")
+                && s.diagnostic_codes.iter().any(|code| code == diagnostic)
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
