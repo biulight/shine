@@ -1401,10 +1401,11 @@ section in the active file requires manual reconciliation. The preview reports t
 Conflicts write only `.new` and `.merge`, preserving active/base bytes. A later write failure can
 leave an earlier phase/file write applied; this remains ordered reconciliation, not a transaction
 (ADR 0124).
-Sentinel regressions enter `update_sys_shell_profiles` with explicit configuration and Host; phase
-EOL regressions call `install_sys_profile_phase_with_template` with observed templates. Removing
-ambient-Host test wrappers does not remove BOM/CRLF, legacy blocks or merge recovery behavior
-(ADR 0140).
+Init and bootstrap publish the startup-file changes that passed the file ownership check.
+Each write first rechecks the original file's presence, bytes and Unix mode where available.
+A mismatch stops publication and requires a fresh review. Files that needed no change at
+preparation stay outside the write set. Sentinel regressions exercise preparation and publication
+with an explicit Host, including BOM, CRLF and legacy blocks (ADR 0140).
 `sys profile enable/disable` changes only this activation state and generated profile content.
 
 Shine does not run update checks for bootstrap software. Homebrew, APT, pacman, Winget, mise, rustup, or

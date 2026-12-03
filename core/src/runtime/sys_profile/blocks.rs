@@ -1,144 +1,6 @@
-use anyhow::{Context, Result};
-use std::path::Path;
-
 use crate::install::eol_eq;
-use crate::runtime::{
-    FileSystemHost, SYS_PROFILE_PHASES, ShellProfileBlockPosition, ShellType, SysProfilePhase,
-};
-
-use super::{SysProfileRuntimeConfig, SysShellProfileUpdate};
-
-pub(super) async fn update_sys_shell_profiles(
-    host: &impl FileSystemHost,
-    config: &SysProfileRuntimeConfig,
-    os_id: &str,
-    sys_shell: &str,
-) -> Result<SysShellProfileUpdate> {
-    match os_id {
-        "macos" => update_macos_shell_profile(host, config, os_id).await,
-        "ubuntu" | "arch" => update_linux_shell_profile(host, config, os_id, sys_shell).await,
-        "windows" => update_windows_shell_profile(host, config, os_id).await,
-        _ => Ok(SysShellProfileUpdate {
-            updated: false,
-            unsupported_shell: true,
-            detail: format!("unsupported OS for sys profile: {os_id}"),
-        }),
-    }
-}
-
-async fn update_macos_shell_profile(
-    host: &impl FileSystemHost,
-    config: &SysProfileRuntimeConfig,
-    os_id: &str,
-) -> Result<SysShellProfileUpdate> {
-    let path = config.home_dir.join(".zshrc");
-    let updated = update_sys_shell_profile_blocks_with_host(host, &path, os_id, None).await?;
-    Ok(SysShellProfileUpdate {
-        updated,
-        unsupported_shell: false,
-        detail: format!("~/.zshrc -> {}", sys_loader_display(os_id)),
-    })
-}
-
-async fn update_linux_shell_profile(
-    host: &impl FileSystemHost,
-    config: &SysProfileRuntimeConfig,
-    os_id: &str,
-    sys_shell: &str,
-) -> Result<SysShellProfileUpdate> {
-    match config.shell_type {
-        ShellType::Bash => {
-            let mut updated = update_sys_shell_profile_blocks_with_host(
-                host,
-                &config.home_dir.join(".bashrc"),
-                os_id,
-                Some("bash"),
-            )
-            .await?;
-            updated |=
-                remove_sys_shell_profile_blocks(host, &config.home_dir.join(".zshrc"), os_id)
-                    .await?;
-            Ok(SysShellProfileUpdate {
-                updated,
-                unsupported_shell: false,
-                detail: format!("~/.bashrc -> {}", sys_loader_display(os_id)),
-            })
-        }
-        ShellType::Zsh => {
-            let mut updated = update_sys_shell_profile_blocks_with_host(
-                host,
-                &config.home_dir.join(".zshrc"),
-                os_id,
-                Some("zsh"),
-            )
-            .await?;
-            updated |=
-                remove_sys_shell_profile_blocks(host, &config.home_dir.join(".bashrc"), os_id)
-                    .await?;
-            Ok(SysShellProfileUpdate {
-                updated,
-                unsupported_shell: false,
-                detail: format!("~/.zshrc -> {}", sys_loader_display(os_id)),
-            })
-        }
-        _ => Ok(SysShellProfileUpdate {
-            updated: false,
-            unsupported_shell: true,
-            detail: format!("unsupported shell for sys profile: {sys_shell}"),
-        }),
-    }
-}
-
-async fn update_windows_shell_profile(
-    host: &impl FileSystemHost,
-    config: &SysProfileRuntimeConfig,
-    os_id: &str,
-) -> Result<SysShellProfileUpdate> {
-    let mut updated = false;
-    for path in [
-        config
-            .home_dir
-            .join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
-        config
-            .home_dir
-            .join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
-    ] {
-        updated |= update_sys_shell_profile_blocks_with_host(host, &path, os_id, None).await?;
-    }
-    Ok(SysShellProfileUpdate {
-        updated,
-        unsupported_shell: false,
-        detail: "PowerShell profiles".to_string(),
-    })
-}
-
-async fn update_sys_shell_profile_blocks_with_host(
-    host: &impl FileSystemHost,
-    path: &Path,
-    os_id: &str,
-    shell_name: Option<&str>,
-) -> Result<bool> {
-    if let Some(parent) = path.parent() {
-        host.create_dir_all(parent)
-            .await
-            .map_err(|error| error.into_anyhow("creating sys shell profile directory"))?;
-    }
-
-    let content = match host.read(path).await {
-        Ok(bytes) => {
-            String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?
-        }
-        Err(error) if error.is_not_found() => String::new(),
-        Err(error) => return Err(error.into_anyhow("reading sys shell profile")),
-    };
-    let updated = desired_sys_profile_content(&content, os_id, shell_name, true)?;
-    if updated == content {
-        return Ok(false);
-    }
-
-    super::reconcile::write_if_changed(host, path, updated.as_bytes()).await?;
-    Ok(true)
-}
+use crate::runtime::{SYS_PROFILE_PHASES, ShellProfileBlockPosition, SysProfilePhase};
+use anyhow::Result;
 
 pub(crate) fn desired_sys_profile_content(
     content: &str,
@@ -361,25 +223,6 @@ fn without_sys_blocks(content: &str, blocks: Vec<std::ops::Range<usize>>, replac
     result
 }
 
-async fn remove_sys_shell_profile_blocks(
-    host: &impl FileSystemHost,
-    path: &Path,
-    os_id: &str,
-) -> Result<bool> {
-    let bytes = match host.read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => return Ok(false),
-        Err(error) => return Err(error.into_anyhow("reading Sys shell profile")),
-    };
-    let content = String::from_utf8(bytes).context("Sys profile is not UTF-8")?;
-    let updated = desired_sys_profile_content(&content, os_id, None, false)?;
-    if updated == content {
-        return Ok(false);
-    }
-    super::reconcile::write_if_changed(host, path, updated.as_bytes()).await?;
-    Ok(true)
-}
-
 fn legacy_sys_sentinel(os_id: &str) -> (&'static str, &'static str) {
     match os_id {
         "macos" => ("# >>> shine macos sys >>>", "# <<< shine macos sys <<<"),
@@ -545,17 +388,12 @@ fn extract_sentinel_block<'a>(content: &'a str, sentinel: (&str, &str)) -> Optio
     crate::sentinel::extract_block_with_newline(content, &to_shared_sentinel(sentinel))
 }
 
-fn sys_loader_display(os_id: &str) -> String {
-    format!(
-        "~/.shine/profile/{os_id}-sys.{{pre,post}}.{}",
-        if os_id == "windows" { "ps1" } else { "sh" }
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::{files::publish_startup_changes, planned_sys_profile_block_changes};
     use super::*;
-    use crate::runtime::RealHost;
+    use crate::runtime::{RealHost, ShellType};
+    use std::path::Path;
 
     async fn make_temp_dir(label: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::new_v4()));
@@ -645,19 +483,9 @@ mod tests {
         );
     }
 
-    fn profile_config(home: &Path, shell: ShellType) -> SysProfileRuntimeConfig {
-        SysProfileRuntimeConfig {
-            home_dir: home.to_path_buf(),
-            presets_dir: home.join("presets"),
-            overlay_dir: None,
-            shell_type: shell,
-            is_external_presets: false,
-            external_code_trusted: false,
-            snapshot: crate::runtime::PresetSnapshot::builder(
-                crate::runtime::PresetSourceKind::Embedded,
-            )
-            .build(),
-        }
+    async fn apply_startup_changes(home: &Path, shell: ShellType, os: &str) -> Result<bool> {
+        let changes = planned_sys_profile_block_changes(&RealHost, home, shell, os).await?;
+        publish_startup_changes(&RealHost, changes).await
     }
 
     #[test]
@@ -721,20 +549,15 @@ mod tests {
     #[tokio::test]
     async fn switching_sys_shell_leaves_empty_unmanaged_startup_file_as_found() {
         let dir = make_temp_dir("shine-empty-startup").await;
-        let config = profile_config(&dir, ShellType::Zsh);
         let bashrc = dir.join(".bashrc");
         for previous in [None, Some(""), Some("\n  \r\n")] {
             if let Some(text) = previous {
                 tokio::fs::write(&bashrc, text).await.unwrap();
             }
-            let changes = super::super::planned_sys_profile_block_changes(
-                &RealHost,
-                &config.home_dir,
-                config.shell_type,
-                "ubuntu",
-            )
-            .await
-            .unwrap();
+            let changes =
+                planned_sys_profile_block_changes(&RealHost, &dir, ShellType::Zsh, "ubuntu")
+                    .await
+                    .unwrap();
             assert!(
                 changes
                     .iter()
@@ -762,7 +585,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            remove_sys_shell_profile_blocks(&RealHost, &path, "ubuntu")
+            apply_startup_changes(&dir, ShellType::Zsh, "ubuntu")
                 .await
                 .unwrap()
         );
@@ -792,7 +615,7 @@ mod tests {
         let input = format!("\u{feff}before\r\n{start}\r\nloader\r\n\u{feff}{end}\r\nafter\r\n");
         tokio::fs::write(&path, input).await.unwrap();
         assert!(
-            remove_sys_shell_profile_blocks(&RealHost, &path, "ubuntu")
+            apply_startup_changes(&dir, ShellType::Zsh, "ubuntu")
                 .await
                 .unwrap()
         );
@@ -816,12 +639,12 @@ mod tests {
             let input = format!("before\n{markers}\npersonal command\n");
             tokio::fs::write(&path, &input).await.unwrap();
             assert!(
-                update_sys_shell_profile_blocks_with_host(&RealHost, &path, "ubuntu", Some("bash"))
+                apply_startup_changes(&dir, ShellType::Bash, "ubuntu")
                     .await
                     .is_err()
             );
             assert!(
-                remove_sys_shell_profile_blocks(&RealHost, &path, "ubuntu")
+                apply_startup_changes(&dir, ShellType::Zsh, "ubuntu")
                     .await
                     .is_err()
             );
@@ -833,23 +656,22 @@ mod tests {
     #[tokio::test]
     async fn bash_profile_inserts_ordered_blocks_and_preserves_lf_and_crlf_on_reapply() {
         let dir = make_temp_dir("shine-sys-profile").await;
-        let config = profile_config(&dir, ShellType::Bash);
         let path = dir.join(".bashrc");
-        let apply = || update_sys_shell_profiles(&RealHost, &config, "ubuntu", "bash");
-        assert!(apply().await.unwrap().updated);
+        let apply = || apply_startup_changes(&dir, ShellType::Bash, "ubuntu");
+        assert!(apply().await.unwrap());
         let content = tokio::fs::read_to_string(&path).await.unwrap();
         assert!(
             content.find("shine ubuntu sys pre").unwrap()
                 < content.find("shine ubuntu sys post").unwrap()
         );
 
-        assert!(!apply().await.unwrap().updated);
+        assert!(!apply().await.unwrap());
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), content);
 
         // Simulate a Windows editor re-saving the same blocks with CRLF.
         let crlf = content.replace('\n', "\r\n");
         tokio::fs::write(&path, &crlf).await.unwrap();
-        assert!(!apply().await.unwrap().updated);
+        assert!(!apply().await.unwrap());
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), crlf);
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
@@ -857,7 +679,6 @@ mod tests {
     #[tokio::test]
     async fn update_sys_shell_profile_blocks_preserves_leading_bom() {
         let dir = make_temp_dir("shine-sys-profile").await;
-        let config = profile_config(&dir, ShellType::PowerShell);
         let path = dir.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1");
         tokio::fs::create_dir_all(path.parent().unwrap())
             .await
@@ -866,7 +687,7 @@ mod tests {
             .await
             .unwrap();
 
-        update_sys_shell_profiles(&RealHost, &config, "windows", "powershell")
+        apply_startup_changes(&dir, ShellType::PowerShell, "windows")
             .await
             .unwrap();
 
@@ -887,18 +708,17 @@ mod tests {
     #[tokio::test]
     async fn update_sys_shell_profile_blocks_migrates_legacy_sentinel() {
         let dir = make_temp_dir("shine-sys-profile").await;
-        let config = profile_config(&dir, ShellType::Bash);
         let path = dir.join(".bashrc");
         let (legacy_start, legacy_end) = legacy_sys_sentinel("ubuntu");
         tokio::fs::write(&path, format!("{legacy_start}\nold body\n{legacy_end}\n"))
             .await
             .unwrap();
 
-        let updated = update_sys_shell_profiles(&RealHost, &config, "ubuntu", "bash")
+        let updated = apply_startup_changes(&dir, ShellType::Bash, "ubuntu")
             .await
             .unwrap();
 
-        assert!(updated.updated);
+        assert!(updated);
         let content = tokio::fs::read_to_string(&path).await.unwrap();
         assert!(
             !content.contains(legacy_start),

@@ -9,25 +9,19 @@ use crate::runtime::{FileKind, FileSystemObservationHost};
 
 pub(super) async fn publish_profile_with_loaders(
     host: &impl FileSystemHost,
-    config: &SysProfileRuntimeConfig,
-    os_id: &str,
-    sys_shell: &str,
     phases: Vec<PreparedPhase>,
+    changes: Vec<PlannedSysProfileBlockChange>,
+    loader: String,
     force_profile: bool,
 ) -> Result<SysItemOutcome> {
     let update = publish_profile_files(host, phases).await?;
-    let shell_update = update_sys_shell_profiles(host, config, os_id, sys_shell).await?;
+    let loaders_updated = publish_startup_changes(host, changes).await?;
     let status = if update.needs_action {
         SysItemStatus::NeedsAction
-    } else if update.updated || shell_update.updated {
+    } else if update.updated || loaders_updated {
         SysItemStatus::Updated
     } else {
         SysItemStatus::Skipped
-    };
-    let loader = if shell_update.unsupported_shell {
-        format!("unsupported shell for sys profile: {sys_shell}")
-    } else {
-        shell_update.detail
     };
     let detail = if update.needs_action {
         update.detail
@@ -44,6 +38,37 @@ pub(super) async fn publish_profile_with_loaders(
         detail,
         logs: Vec::new(),
     })
+}
+
+pub(super) async fn publish_startup_changes(
+    host: &impl FileSystemHost,
+    changes: Vec<PlannedSysProfileBlockChange>,
+) -> Result<bool> {
+    let updated = !changes.is_empty();
+    for change in changes {
+        let path = &change.file.destination;
+        if change.previous_bytes.is_none()
+            && let Some(parent) = path.parent()
+        {
+            host.create_dir_all(parent)
+                .await
+                .map_err(|error| error.into_anyhow("creating sys shell profile directory"))?;
+        }
+        let (current, mode) = reconcile::read_profile_with_mode(host, path).await?;
+        anyhow::ensure!(
+            current == change.previous_bytes
+                && mode == change.file.previous.as_ref().and_then(|id| id.unix_mode),
+            "Sys startup file changed before publication: {}. Review and retry.",
+            path.display()
+        );
+        if current.is_some() {
+            host.write_profile_like(path, &change.desired, path).await
+        } else {
+            host.write_atomic(path, &change.desired).await
+        }
+        .map_err(|error| error.into_anyhow("writing Sys startup file"))?;
+    }
+    Ok(updated)
 }
 
 pub(super) async fn prepare_composed_files(

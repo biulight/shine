@@ -49,7 +49,6 @@ pub(crate) use blocks::{
 };
 
 pub(in crate::runtime) use blocks::trailing_sys_post_start;
-use blocks::update_sys_shell_profiles;
 pub use blocks::{detach_account_sys_loaders, detach_sys_loader};
 use compose::ComposedSysProfiles;
 pub(in crate::runtime) use files::{profile_phase_paths, validate_profile_artifact_kind};
@@ -316,10 +315,9 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         }
         let mut outcome = publish_profile_with_loaders(
             self.host(),
-            &config,
-            os_id,
-            sys_shell,
             phases,
+            changes,
+            startup_detail(os_id, config.shell_type, sys_shell),
             force_profile,
         )
         .await?;
@@ -562,7 +560,7 @@ where
             .collect::<Vec<_>>();
         let desired_contents = changes
             .into_iter()
-            .map(|change| change.desired)
+            .map(|change| Some(change.desired))
             .collect::<Vec<_>>();
         let action = DeclarativeActionV1::reconcile_sys_profile_blocks(
             format!("sys-profile:{os_id}:{item_id}"),
@@ -608,37 +606,43 @@ where
 
 struct PlannedSysProfileBlockChange {
     file: SysProfileBlockFileV1,
-    desired: Option<Vec<u8>>,
+    previous_bytes: Option<Vec<u8>>,
+    desired: Vec<u8>,
 }
 
 fn startup_files(
-    home_dir: &Path,
-    shell_type: ShellType,
-    os_id: &str,
-) -> Vec<(PathBuf, Option<&'static str>, bool)> {
-    match os_id {
-        "macos" => vec![(home_dir.join(".zshrc"), None, true)],
-        "ubuntu" | "arch" if shell_type == ShellType::Bash => vec![
-            (home_dir.join(".bashrc"), Some("bash"), true),
-            (home_dir.join(".zshrc"), None, false),
-        ],
-        "ubuntu" | "arch" if shell_type == ShellType::Zsh => vec![
-            (home_dir.join(".zshrc"), Some("zsh"), true),
-            (home_dir.join(".bashrc"), None, false),
-        ],
-        "windows" => vec![
+    shell: ShellType,
+    os: &str,
+) -> &'static [(&'static str, Option<&'static str>, bool)] {
+    match (os, shell) {
+        ("macos", _) => &[(".zshrc", None, true)],
+        ("ubuntu" | "arch", ShellType::Bash) => {
+            &[(".bashrc", Some("bash"), true), (".zshrc", None, false)]
+        }
+        ("ubuntu" | "arch", ShellType::Zsh) => {
+            &[(".zshrc", Some("zsh"), true), (".bashrc", None, false)]
+        }
+        ("windows", _) => &[
             (
-                home_dir.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+                "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
                 None,
                 true,
             ),
             (
-                home_dir.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
+                "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
                 None,
                 true,
             ),
         ],
-        _ => Vec::new(),
+        _ => &[],
+    }
+}
+
+fn startup_detail(os: &str, shell: ShellType, sys_shell: &str) -> String {
+    match startup_files(shell, os).first() {
+        None => format!("unsupported shell for sys profile: {sys_shell}"),
+        Some(_) if os == "windows" => "PowerShell profiles".into(),
+        Some((rc, _, _)) => format!("~/{rc} -> ~/.shine/profile/{os}-sys.{{pre,post}}.sh"),
     }
 }
 
@@ -648,9 +652,9 @@ async fn planned_sys_profile_block_changes(
     shell_type: ShellType,
     os_id: &str,
 ) -> Result<Vec<PlannedSysProfileBlockChange>> {
-    let plans = startup_files(home_dir, shell_type, os_id);
     let mut changes = Vec::new();
-    for (destination, shell_name, install) in plans {
+    for &(relative, shell_name, install) in startup_files(shell_type, os_id) {
+        let destination = home_dir.join(relative);
         if let Some(change) =
             sys_profile_block_change(host, destination, shell_name, install, os_id).await?
         {
@@ -667,22 +671,8 @@ async fn sys_profile_block_change(
     install: bool,
     os_id: &str,
 ) -> Result<Option<PlannedSysProfileBlockChange>> {
-    let (previous_bytes, previous_mode) = match host.metadata(&destination).await {
-        Ok(metadata) if metadata.kind == crate::runtime::FileKind::File => (
-            Some(
-                host.read(&destination)
-                    .await
-                    .map_err(|error| error.into_anyhow("reading Sys profile blocks"))?,
-            ),
-            metadata.unix_mode,
-        ),
-        Ok(_) => bail!(
-            "Sys profile path {} is not a regular file",
-            destination.display()
-        ),
-        Err(error) if error.is_not_found() => (None, None),
-        Err(error) => return Err(error.into_anyhow("inspecting Sys profile blocks")),
-    };
+    let (previous_bytes, previous_mode) =
+        reconcile::read_profile_with_mode(host, &destination).await?;
     let previous_content = previous_bytes
         .as_deref()
         .map(std::str::from_utf8)
@@ -702,26 +692,27 @@ async fn sys_profile_block_change(
         desired_owned_hash = blocks::positioned_sys_blocks_hash(&desired_content, os_id)?;
     }
     // Detaching a loader edits an existing user startup file, even if zero bytes remain.
-    let desired = Some(desired_content.into_bytes());
+    let desired = desired_content.into_bytes();
     let previous_identity = previous_bytes.as_ref().map(|bytes| ShellFileIdentityV1 {
         content_hash: crate::install::hash_content(bytes),
         unix_mode: previous_mode,
     });
-    let desired_identity = desired.as_ref().map(|bytes| ShellFileIdentityV1 {
-        content_hash: crate::install::hash_content(bytes),
+    let desired_identity = ShellFileIdentityV1 {
+        content_hash: crate::install::hash_content(&desired),
         unix_mode: previous_mode.or(Some(0o644)),
-    });
+    };
     Ok(Some(PlannedSysProfileBlockChange {
         file: SysProfileBlockFileV1 {
             rollback: managed_file_rollback_path(&destination),
             destination,
             previous: previous_identity,
-            desired: desired_identity,
+            desired: Some(desired_identity),
             ordered_blocks: true,
             position_only,
             previous_owned_hash,
             desired_owned_hash,
         },
+        previous_bytes,
         desired,
     }))
 }
@@ -829,15 +820,9 @@ pub(super) struct SysProfileFileUpdate {
     detail: String,
 }
 
-#[derive(Debug)]
-pub(super) struct SysShellProfileUpdate {
-    pub(super) updated: bool,
-    pub(super) unsupported_shell: bool,
-    pub(super) detail: String,
-}
-
 #[cfg(test)]
 mod tests {
+    use super::files::publish_startup_changes;
     use super::*;
     use crate::runtime::{
         FileSystemObservationHost, InMemoryHost, PresetSnapshot, PresetSourceKind, RuntimeContext,
@@ -845,6 +830,44 @@ mod tests {
     };
     use std::collections::BTreeSet;
     use tokio::fs;
+
+    #[tokio::test]
+    async fn startup_publication_rejects_late_creation_edits_and_permission_changes() {
+        let home = std::env::temp_dir().join("sys-startup-preimage");
+        let rc = home.join(".zshrc");
+        for (initial, later_mode, later_bytes) in [
+            (None, 0o100644, b"# appeared".as_slice()),
+            (
+                Some(b"# original".as_slice()),
+                0o100644,
+                b"# edited".as_slice(),
+            ),
+            (
+                Some(b"# original".as_slice()),
+                0o100600,
+                b"# original".as_slice(),
+            ),
+        ] {
+            let host = InMemoryHost::new();
+            if let Some(bytes) = initial {
+                host.put_file_with_mode(&rc, bytes.to_vec(), 0o100644);
+            }
+            let changes = planned_sys_profile_block_changes(&host, &home, ShellType::Zsh, "macos")
+                .await
+                .unwrap();
+            host.put_file_with_mode(&rc, later_bytes.to_vec(), later_mode);
+            let error = publish_startup_changes(&host, changes).await.unwrap_err();
+            assert!(
+                error.to_string().contains("changed before publication"),
+                "{error:#}"
+            );
+            assert_eq!(host.read(&rc).await.unwrap(), later_bytes);
+            assert_eq!(
+                host.metadata(&rc).await.unwrap().unix_mode,
+                Some(later_mode)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn in_memory_profile_composition_updates_loaders_and_shell_blocks_through_host() {
@@ -900,8 +923,16 @@ mod tests {
         assert!(zshrc.contains("shine ubuntu sys pre"));
         assert!(zshrc.contains("shine ubuntu sys post"));
 
+        // Preparation sees an inactive file with no loader. It gains a loader
+        // immediately after that read, while the approved change set is empty.
+        let inactive = home_dir.join(".bashrc");
+        host.put_file(&inactive, b"personal\n".to_vec());
+        let later = blocks::desired_sys_profile_content("personal\n", "ubuntu", Some("bash"), true)
+            .unwrap();
+        host.edit_after_next_read(&inactive, later.as_bytes());
         let second = install_profile().await;
         assert_eq!(second.status, SysItemStatus::Skipped);
+        assert_eq!(host.read(&inactive).await.unwrap(), later.as_bytes());
     }
 
     async fn make_temp_dir(label: &str) -> PathBuf {

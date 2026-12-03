@@ -118,9 +118,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     }
                 }
             }
-            for (path, _, _) in
-                super::startup_files(&self.context().home_dir, self.context().shell, os)
-            {
+            for &(relative, _, _) in super::startup_files(self.context().shell, os) {
+                let path = self.context().home_dir.join(relative);
                 if let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await?
                     && sys_owned_blocks_hash(std::str::from_utf8(&bytes)?, os, true)?.is_some()
                 {
