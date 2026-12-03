@@ -150,6 +150,16 @@ pub enum ShellType {
     Elvish,
 }
 
+impl ShellType {
+    pub const ALL: [Self; 5] = [
+        Self::Bash,
+        Self::Zsh,
+        Self::Fish,
+        Self::PowerShell,
+        Self::Elvish,
+    ];
+}
+
 impl FromStr for ShellType {
     type Err = anyhow::Error;
 

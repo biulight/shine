@@ -12,10 +12,9 @@ pub use env_write::{EnvWriteOptions, EnvWritePlan};
 mod load;
 mod save;
 
-use discovery::resolve_config_presets_path;
 pub(crate) use discovery::{
     PresetRoot, ReadOnlyRuntimePaths, discover_migration_paths, discover_runtime_paths_read_only,
-    find_project_config,
+    find_project_config, resolve_config_path,
 };
 use env_layer::deserialize_env_values;
 
@@ -517,7 +516,7 @@ impl Config {
 
     fn resolve_presets_overlay_dir(&mut self, config_dir: &Path) {
         if let Some(path) = self.presets_overlay_dir_override.as_deref() {
-            self.presets_overlay_dir_override = Some(resolve_config_presets_path(path, config_dir));
+            self.presets_overlay_dir_override = Some(resolve_config_path(path, config_dir));
         }
     }
 

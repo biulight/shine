@@ -11291,6 +11291,116 @@ fn uninstall_manager_path(fixture: &Fixture) -> std::ffi::OsString {
 
 #[cfg(unix)]
 #[test]
+fn self_uninstall_after_switching_shell_removes_only_a_generated_profile() {
+    for edited in [false, true] {
+        let fixture = Fixture::new();
+        uninstall_manager_path(&fixture);
+        let path =
+            std::env::join_paths([fixture.0.join("tools"), "/usr/bin".into(), "/bin".into()])
+                .unwrap();
+        let run = |exe: &std::path::Path, shell: &str, args: &[&str]| {
+            let output = fixture
+                .configure(Command::new(exe))
+                .env("PATH", &path)
+                .env("SHELL", shell)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let copy = fixture.0.join("installed/shine");
+        run(
+            env!("CARGO_BIN_EXE_shine").as_ref(),
+            "/bin/zsh",
+            &["self", "install", "--dest", copy.to_str().unwrap()],
+        );
+        run(&copy, "/bin/zsh", &["completions", "install"]);
+        let managed = fixture.0.join("state/shell/profile.sh");
+        let mut contents = fs::read_to_string(&managed).unwrap();
+        assert!(contents.contains("COMPLETE=zsh"));
+        if edited {
+            contents.push_str("# personal edit\n");
+            fs::write(&managed, &contents).unwrap();
+        }
+        let preview = run(&copy, "/bin/bash", &["self", "uninstall", "--dry-run"]);
+        assert!(preview.contains("Last known installation"), "{preview}");
+        assert_eq!(
+            preview.contains("Retain modified Shell script"),
+            edited,
+            "{preview}"
+        );
+        assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
+
+        run(&copy, "/bin/bash", &["self", "uninstall", "--yes"]);
+        assert!(!copy.exists());
+        if edited {
+            assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
+        } else {
+            assert!(!managed.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn self_uninstall_resolves_relative_destinations_in_each_config() {
+    let fixture = Fixture::new();
+    let path = uninstall_manager_path(&fixture);
+    let state = fixture.0.join("state");
+    let copy = state.join("program/shine");
+    let project = fixture.0.join("project");
+    let cwd = project.join("subdir");
+    fs::create_dir_all(&cwd).unwrap();
+    let run = |args: &[&str]| {
+        let output = fixture
+            .command()
+            .current_dir(&cwd)
+            .env("PATH", &path)
+            .env("SHINE_CONFIG_DIR", "../../state")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["self", "install", "--dest", copy.to_str().unwrap()]);
+    let global = state.join("config.toml");
+    let local = project.join("shine.config.toml");
+    let global_config = "# global\nschema_version=2\nself_install_dest='program/shine'\n";
+    let other_dest = "self_install_dest='program/shine'\n# project\n";
+    fs::write(&global, global_config).unwrap();
+    fs::write(&local, other_dest).unwrap();
+    let alias = project.join("program/shine");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&copy, &alias).unwrap();
+    let preview = run(&["self", "uninstall", "--dry-run"]);
+    let edits: Vec<_> = preview
+        .lines()
+        .filter_map(|line| line.strip_prefix("Clear the recorded self_install_dest in "))
+        .collect();
+    assert_eq!(edits, ["../../state/config.toml"], "{preview}");
+    assert_eq!(fs::read_to_string(&local).unwrap(), other_dest);
+    assert_eq!(fs::read_to_string(&global).unwrap(), global_config);
+
+    fs::write(
+        &local,
+        "self_install_dest='../state/program/shine'\n# project\n",
+    )
+    .unwrap();
+    let applied = run(&["self", "uninstall", "--yes"]);
+    assert!(applied.contains("Clear the recorded self_install_dest"));
+    assert_eq!(
+        fs::read_to_string(&global).unwrap(),
+        "# global\nschema_version=2\n"
+    );
+    assert_eq!(fs::read_to_string(&local).unwrap(), "# project\n");
+    assert_eq!(fs::read_link(&alias).unwrap(), copy);
+    assert!(!copy.exists() && !state.join("self-installed.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn self_uninstall_preserves_linked_startup_file_and_cleans_owned_state() {
     let fixture = Fixture::new();
     let paths = uninstall_manager_path(&fixture);

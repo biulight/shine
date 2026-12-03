@@ -64,7 +64,7 @@ pub(super) fn preliminary_shine_dir_from_env(default: &Path) -> PathBuf {
     default.to_owned()
 }
 
-pub(super) fn resolve_config_presets_path(path: &Path, config_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_config_path(path: &Path, config_dir: &Path) -> PathBuf {
     if let Some(s) = path.to_str()
         && s.starts_with('~')
     {
@@ -157,7 +157,7 @@ fn resolve_read_only_paths(
     let global_presets = global
         .as_ref()
         .and_then(|config| config.presets_dir.as_deref())
-        .map(|path| resolve_config_presets_path(path, global_dir));
+        .map(|path| resolve_config_path(path, global_dir));
     let (global_shine_dir, global_presets_dir, global_source) = resolve_runtime_config_dirs(
         default_shine_dir,
         default_presets_dir,
@@ -172,7 +172,7 @@ fn resolve_read_only_paths(
     let global_overlay = global
         .as_ref()
         .and_then(|config| config.presets_overlay_dir.as_deref())
-        .map(|path| resolve_config_presets_path(path, global_dir))
+        .map(|path| resolve_config_path(path, global_dir))
         .or_else(|| {
             managed_overlay_dir
                 .as_ref()
@@ -196,7 +196,7 @@ fn resolve_read_only_paths(
     let project_presets = project_config
         .presets_dir
         .as_deref()
-        .map(|path| resolve_config_presets_path(path, &project_root));
+        .map(|path| resolve_config_path(path, &project_root));
     let effective_presets = project_presets
         .clone()
         .or_else(|| global_is_external.then_some(global_presets_dir.clone()));
@@ -216,7 +216,7 @@ fn resolve_read_only_paths(
     let presets_overlay_dir = project_config
         .presets_overlay_dir
         .as_deref()
-        .map(|path| resolve_config_presets_path(path, &project_root))
+        .map(|path| resolve_config_path(path, &project_root))
         .or(global_overlay);
 
     ReadOnlyRuntimePaths {

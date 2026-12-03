@@ -254,13 +254,7 @@ impl Cleanup {
             }
             let sys_paths = shine_core::runtime::sys_profile_block_paths(runtime.context(), os);
             use shine_core::runtime::ShellType;
-            for shell in [
-                ShellType::Bash,
-                ShellType::Zsh,
-                ShellType::Fish,
-                ShellType::PowerShell,
-                ShellType::Elvish,
-            ] {
+            for shell in ShellType::ALL {
                 for path in shells::shell_config_paths_for_core(&shell, &config.home_dir)? {
                     if path
                         .ancestors()
@@ -362,10 +356,14 @@ impl Cleanup {
                 let mut doc: toml_edit::DocumentMut = std::str::from_utf8(&bytes)?
                     .parse()
                     .map_err(crate::config::config_parse_error)?;
-                if doc
+                if let Some(dest) = doc
                     .get("self_install_dest")
                     .and_then(toml_edit::Item::as_str)
-                    .is_some_and(|p| copies.iter().any(|c| c.path == Path::new(p)))
+                    && let Some(dir) = path.parent()
+                    && receipt::contains_destination(
+                        &copies,
+                        &crate::config::resolve_config_path(Path::new(dest), dir),
+                    )
                 {
                     doc.remove("self_install_dest");
                     config_edits.push((

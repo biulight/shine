@@ -9,7 +9,7 @@ use tokio::fs;
 
 use super::discovery::{
     PresetRoot, find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
-    resolve_config_presets_path, resolve_runtime_config_dirs,
+    resolve_config_path, resolve_runtime_config_dirs,
 };
 use super::env_layer::{deserialize_env_values, parse_env_descriptions};
 use super::{
@@ -137,21 +137,20 @@ impl Config {
 
         let project_presets = overrides
             .presets_dir
-            .map(|path| resolve_config_presets_path(&path, &project_config.root));
+            .map(|path| resolve_config_path(&path, &project_config.root));
         if let Some(path) = overrides.presets_overlay_dir {
             config.presets_overlay_dir_override =
-                Some(resolve_config_presets_path(&path, &project_config.root));
+                Some(resolve_config_path(&path, &project_config.root));
         }
         if let Some(mode) = overrides.external_shell_mode {
             config.external_shell_mode = mode;
         }
         if let Some(path) = overrides.app_default_dest_root {
             config.app_default_dest_root_override =
-                Some(resolve_config_presets_path(&path, &project_config.root));
+                Some(resolve_config_path(&path, &project_config.root));
         }
         if let Some(path) = overrides.self_install_dest {
-            config.self_install_dest =
-                Some(resolve_config_presets_path(&path, &project_config.root));
+            config.self_install_dest = Some(resolve_config_path(&path, &project_config.root));
         }
         if !overrides.gpg_recipients.is_empty() {
             config.gpg_recipients = overrides.gpg_recipients;
@@ -312,7 +311,7 @@ impl Config {
             .and_then(|config| config.presets_dir);
         let toml_presets = toml_presets
             .as_deref()
-            .map(|path| resolve_config_presets_path(path, &config_dir));
+            .map(|path| resolve_config_path(path, &config_dir));
 
         let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
             &default_shine_dir,
@@ -358,10 +357,10 @@ impl Config {
             config.resolve_managed_overlay_dir();
             if let Some(path) = config.app_default_dest_root_override.as_deref() {
                 config.app_default_dest_root_override =
-                    Some(resolve_config_presets_path(path, &config_dir));
+                    Some(resolve_config_path(path, &config_dir));
             }
             if let Some(path) = config.self_install_dest.as_deref() {
-                config.self_install_dest = Some(resolve_config_presets_path(path, &config_dir));
+                config.self_install_dest = Some(resolve_config_path(path, &config_dir));
             }
             // Recovery/settings-only loaders also preserve raw unrelated fields.
             config.save_state = Some(ConfigSaveState {

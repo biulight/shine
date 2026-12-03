@@ -85,6 +85,27 @@ pub(super) fn load(config: &Config) -> Result<Vec<CopyReceipt>> {
     load_dir(config.shine_dir())
 }
 
+/// Match the directory entry removed by self uninstall. A symlink at another
+/// destination may point at this binary but remains a separate entry.
+pub(super) fn contains_destination(copies: &[CopyReceipt], path: &Path) -> bool {
+    if copies.iter().any(|copy| copy.path == path) {
+        return true;
+    }
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    copies.iter().any(|copy| {
+        copy.path.file_name() == Some(name)
+            && copy
+                .path
+                .parent()
+                .is_some_and(|dir| dir.canonicalize().is_ok_and(|dir| dir == parent))
+    })
+}
+
 fn load_dir(dir: &Path) -> Result<Vec<CopyReceipt>> {
     let path = dir.join(FILE);
     let stat = match std::fs::symlink_metadata(&path) {

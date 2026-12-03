@@ -29,11 +29,17 @@ pub struct ShellProfileRemoval {
 }
 
 pub fn managed_shell_profile_path(shine_dir: &Path, shell: ShellType) -> PathBuf {
-    shine_dir.join("shell").join(match shell {
+    shine_dir
+        .join("shell")
+        .join(managed_profile_filename(shell))
+}
+
+fn managed_profile_filename(shell: ShellType) -> &'static str {
+    match shell {
         ShellType::Fish => "config.fish",
         ShellType::PowerShell => "profile.ps1",
-        _ => "profile.sh",
-    })
+        ShellType::Bash | ShellType::Zsh | ShellType::Elvish => "profile.sh",
+    }
 }
 
 fn home_relative_path(path: &Path, home_dir: &Path) -> String {
@@ -47,8 +53,15 @@ impl<H: super::FileSystemHost + super::PrivilegedFileSystemHost> super::CoreRunt
     pub async fn matches_managed_shell_profile(&self, bytes: &[u8]) -> Result<bool> {
         let ctx = self.context();
         let commands = self.installed_shell_source_commands(None).await?;
-        let generated = managed_profile_snippet(ctx.shell, &ctx.bin_dir, &ctx.home_dir, &commands);
-        Ok(crate::install::eol_eq(bytes, generated.as_bytes()))
+        // A shared profile may have been installed using another shell.
+        Ok(ShellType::ALL
+            .into_iter()
+            .filter(|shell| managed_profile_filename(*shell) == managed_profile_filename(ctx.shell))
+            .any(|shell| {
+                let generated =
+                    managed_profile_snippet(shell, &ctx.bin_dir, &ctx.home_dir, &commands);
+                crate::install::eol_eq(bytes, generated.as_bytes())
+            }))
     }
 }
 

@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-03 — Match self-uninstall candidates in their original context
+
+Bash and Zsh generate different completion code at the same managed profile path. Compare
+the complete file against the renderers for that filename using the installed command set.
+Resolve each recorded `self_install_dest` setting relative to its own configuration file.
+Compare directory entries so a separate symlink to the installed executable keeps its setting.
+
 ## 2026-12-02 — Select the snapshot write path before checking for changes
 
 Excluding only changed, journaled categories from direct materialization lets a second read
