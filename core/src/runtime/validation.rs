@@ -206,6 +206,11 @@ async fn validate_categories(
                 }
             }
         }
+        if category.kind == "shell" && !permission_error && diagnostic.is_none() {
+            diagnostic = super::shell::validate_declared_shell_sources(snapshot, &category.name)
+                .err()
+                .map(|error| error_diagnostic(&category.root, error, None));
+        }
         diagnostics.extend(diagnostic);
         if !has_metadata
             && !diagnostics

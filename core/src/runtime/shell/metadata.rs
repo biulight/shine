@@ -77,7 +77,7 @@ impl<H> CoreRuntime<H> {
             .and_then(|parsed| parsed.permission_defaults.as_ref());
         let mut files =
             if let Some(entries) = parsed.as_ref().and_then(|parsed| parsed.files.as_ref()) {
-                self.declared_shell_files(name, &prefix, &metadata_path, entries, defaults)?
+                self.declared_shell_files(name, &metadata_path, entries, defaults)?
             } else {
                 self.discovered_shell_files(&prefix, defaults)?
             };
@@ -104,7 +104,6 @@ impl<H> CoreRuntime<H> {
     fn declared_shell_files(
         &self,
         name: &str,
-        prefix: &str,
         metadata_path: &str,
         entries: &[ShellFileToml],
         defaults: Option<&PermissionDeclarationV1>,
@@ -152,16 +151,7 @@ impl<H> CoreRuntime<H> {
             if runtime != LinkRuntime::Bun && !env.is_empty() {
                 bail!("{metadata_path}: `env` is only valid when `runtime = \"bun\"`");
             }
-            let logical = format!("{prefix}{}", shell_logical_path(&source_rel));
-            let bytes = self.presets().get(&logical).ok_or_else(|| {
-                MetadataDiagnosticError::new(
-                    MetadataDiagnosticKind::MissingReference,
-                    format!(
-                        "shell/{name}/shine.toml references missing file: {}",
-                        source_rel.display()
-                    ),
-                )
-            })?;
+            let bytes = declared_source_bytes(self.presets(), name, &source_rel)?;
             let description = entry.description.clone().map_or_else(
                 || shell_description(bytes, runtime),
                 |description| vec![description],
@@ -241,10 +231,44 @@ pub(super) fn shell_platform_matches(
     Ok(matches)
 }
 
-pub(super) fn normalize_shell_metadata_source(
-    value: &str,
-    runtime: LinkRuntime,
-) -> Result<PathBuf> {
+fn declared_source_bytes<'a>(
+    snapshot: &'a crate::runtime::PresetSnapshot,
+    category: &str,
+    source: &Path,
+) -> Result<&'a [u8]> {
+    let logical = format!("shell/{category}/{}", shell_logical_path(source));
+    snapshot.get(&logical).ok_or_else(|| {
+        MetadataDiagnosticError::new(
+            MetadataDiagnosticKind::MissingReference,
+            format!(
+                "shell/{category}/shine.toml references missing file: {}",
+                source.display()
+            ),
+        )
+        .into()
+    })
+}
+
+pub(in crate::runtime) fn validate_declared_shell_sources(
+    snapshot: &crate::runtime::PresetSnapshot,
+    category: &str,
+) -> Result<()> {
+    let manifest = format!("shell/{category}/shine.toml");
+    if let Some(bytes) = snapshot.get(&manifest) {
+        let metadata: ShellCategoryToml =
+            toml::from_slice(bytes).with_context(|| format!("failed to parse {manifest}"))?;
+        for file in metadata.files.into_iter().flatten() {
+            declared_source_bytes(
+                snapshot,
+                category,
+                &normalize_shell_source_path(&file.source)?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::runtime) fn normalize_shell_source_path(value: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     if path.as_os_str().is_empty() || path.is_absolute() {
         bail!("source path must be a non-empty relative path");
@@ -257,6 +281,14 @@ pub(super) fn normalize_shell_metadata_source(
             _ => bail!("source path must be relative and must not contain '..'"),
         }
     }
+    Ok(normalized)
+}
+
+pub(super) fn normalize_shell_metadata_source(
+    value: &str,
+    runtime: LinkRuntime,
+) -> Result<PathBuf> {
+    let normalized = normalize_shell_source_path(value)?;
     if normalized.file_name().and_then(|value| value.to_str()) == Some("shine.toml") {
         bail!("source path must not point to shine.toml");
     }

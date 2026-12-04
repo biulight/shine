@@ -244,23 +244,31 @@ pub(super) async fn plan_preset_source_scope_with_analysis(
             message: format!("{target} failed static validation"),
             path: None,
         });
-        report.diagnostics.extend(
-            validation
-                .diagnostics
-                .iter()
-                .chain(
-                    validation
-                        .categories
-                        .iter()
-                        .flat_map(|category| &category.diagnostics),
-                )
-                .filter(|diagnostic| diagnostic.severity == PresetDiagnosticSeverity::Error)
-                .cloned()
-                .map(|mut diagnostic| {
-                    diagnostic.path = None;
-                    diagnostic
-                }),
-        );
+        // Local validation can quote source lines and metadata values. Build the shareable
+        // diagnostic from its stable code and the manifest's numeric syntax location only.
+        let location = scope
+            .snapshot
+            .get(&format!("{target}/shine.toml"))
+            .and_then(manifest_syntax_location);
+        for diagnostic in validation
+            .categories
+            .into_iter()
+            .flat_map(|c| c.diagnostics)
+            .filter(|d| d.severity == PresetDiagnosticSeverity::Error)
+        {
+            let message = match location {
+                Some((line, column)) => {
+                    format!("Invalid shine.toml at line {line}, column {column}.")
+                }
+                None => "Invalid preset metadata; run `shine preset validate` for details.".into(),
+            };
+            report.diagnostics.push(PresetDiagnostic {
+                severity: diagnostic.severity,
+                code: diagnostic.code,
+                message,
+                path: None,
+            });
+        }
         return report;
     }
     report.diagnostics.extend(
@@ -378,6 +386,15 @@ pub(super) async fn plan_preset_source_scope_with_analysis(
         }
     }
     report
+}
+
+fn manifest_syntax_location(bytes: &[u8]) -> Option<(usize, usize)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let error = toml::from_str::<toml::Table>(text).err()?;
+    let before = text.get(..error.span()?.start)?;
+    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+    let column = before.rsplit('\n').next()?.chars().count() + 1;
+    Some((line, column))
 }
 
 async fn build_sections(
@@ -646,6 +663,26 @@ schema_version = 1
             operation,
             HostOperation::Read(_) | HostOperation::InspectSplitDns { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn authoring_validation_errors_exclude_toml_source_lines() {
+        let host = InMemoryHost::new();
+        for kind in ["app", "shell", "sys"] {
+            let target = format!("{kind}/demo");
+            host.put_file(
+                format!("/repo/{target}/shine.toml"),
+                b"description = 'LOCAL_DRAFT_MARKER' trailing\n".to_vec(),
+            );
+            let report = linux_plan(&host, &target).await;
+            assert!(!report.valid);
+            assert_eq!(report.target.as_deref(), Some(target.as_str()));
+            assert_eq!(report.diagnostics[1].code, "invalid_metadata");
+            assert!(report.diagnostics[1].message.contains("line 1, column 36"));
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("LOCAL_DRAFT_MARKER"), "{json}");
+            assert!(!json.contains("/repo"));
+        }
     }
 
     #[tokio::test]

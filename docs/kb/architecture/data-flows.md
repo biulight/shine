@@ -468,7 +468,10 @@ migration reuse the same scope/report path; the split grants no mutation or proc
 
 `shine preset plan` is routed before runtime config initialization and background update checks.
 Core resolves exactly one category directory or manifest, captures one immutable external snapshot,
-and runs static validation against that snapshot. Only a valid category proceeds to planning.
+and runs static validation against that snapshot. Every explicitly declared Shell source must
+exist before packing or planning, including entries inactive in the simulated shell.
+Only a valid category proceeds to planning. On failure, the plan exposes diagnostic codes and
+available TOML syntax locations. Detailed parser messages belong to local validation.
 
 ```text
 category path + explicit platform
@@ -516,7 +519,9 @@ fresh `InMemoryHost` and isolated context, derives requested trust grants from t
 requirements, invokes the synthetic authoring Plan flow, and compares only declared structured
 expectations. Missing expectation fields are ignored; explicit lists compare as sorted sets. Opaque
 secret versions feed `PlanningInputVersions`; their text and all synthetic contents stay out of the
-report. Fixture parsing exposes no executable or real-host setup path.
+report. Invalid host observations fail their named case and later cases still run. Terminal
+analysis failures retain completed results and identify the unfinished cases.
+Fixture parsing exposes no executable or real-host setup path.
 
 ```text
 category + shine.test.toml → strict fixture schema → platform + bounded host observations

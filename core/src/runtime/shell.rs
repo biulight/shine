@@ -2,6 +2,7 @@ mod metadata;
 use metadata::{
     ShellCategoryToml, is_native_shell_script, normalize_shell_metadata_source, shell_logical_path,
 };
+pub(super) use metadata::{normalize_shell_source_path, validate_declared_shell_sources};
 mod cache;
 mod delivery;
 mod inspect;

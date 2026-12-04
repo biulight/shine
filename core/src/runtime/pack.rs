@@ -279,7 +279,9 @@ fn declared_executable_paths(kind: &str, bytes: &[u8]) -> BTreeSet<String> {
             };
             collect_permission_executables(&mut paths, manifest.permission_defaults.as_ref());
             for file in manifest.files {
-                insert_path(&mut paths, file.source);
+                if let Ok(source) = super::shell::normalize_shell_source_path(&file.source) {
+                    paths.insert(super::path_text::preset_path(&source));
+                }
                 collect_permission_executables(&mut paths, file.permissions.as_ref());
             }
         }
@@ -426,7 +428,7 @@ fn collect_permission_executables(
 }
 
 fn insert_path(paths: &mut BTreeSet<String>, path: String) {
-    paths.insert(path.replace('\\', "/"));
+    paths.insert(super::path_text::preset_path(Path::new(&path)).replace('\\', "/"));
 }
 
 fn private_material(bytes: &[u8]) -> bool {
@@ -543,6 +545,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declared_shell_source_must_exist_even_when_filtered_from_planning() {
+        let host = InMemoryHost::new();
+        let cwd = Path::new("/repo");
+        let category = Path::new("shell/demo");
+        host.put_file(
+            cwd.join(category).join("shine.toml"),
+            b"[[files]]\nsource='./report.ps1'\nplatforms=['macos']\n".to_vec(),
+        );
+        let report = crate::runtime::validate_preset_path(&host, cwd, category).await;
+        assert!(!report.valid);
+        let diagnostic = &report.categories[0].diagnostics[0];
+        assert_eq!(diagnostic.code, "missing_reference");
+        assert!(diagnostic.message.contains("report.ps1"));
+        let pack = pack_preset_path(&host, cwd, category).await;
+        assert_eq!(pack.report.diagnostics, ["preset_validation_failed"]);
+        assert!(pack.bytes.is_empty());
+
+        host.put_file(cwd.join(category).join("report.ps1"), Vec::new());
+        assert!(pack_preset_path(&host, cwd, category).await.report.valid);
+    }
+
+    #[tokio::test]
+    async fn bundle_matches_declared_shell_source_with_current_directory_components() {
+        let host = InMemoryHost::new();
+        let cwd = Path::new("/repo");
+        let category = Path::new("shell/demo");
+        host.put_file(
+            cwd.join(category).join("shine.toml"),
+            b"[[files]]\nsource='./tools/./report.sh'\n".to_vec(),
+        );
+        host.put_file(
+            cwd.join(category).join("tools/report.sh"),
+            b"#!/bin/sh\n".to_vec(),
+        );
+        let pack = pack_preset_path(&host, cwd, category).await;
+        assert!(pack.report.valid, "{:?}", pack.report.diagnostics);
+        host.put_file(
+            cwd.join(category).join("report.sh"),
+            b"#!/bin/sh\n".to_vec(),
+        );
+        let pack = pack_preset_path(&host, cwd, category).await;
+        assert_eq!(pack.report.diagnostics, ["undeclared_executable_code"]);
+    }
+
+    #[tokio::test]
     async fn bundle_is_independent_of_checkout_root() {
         let left = pack_demo(&source("/one"), "/one").await;
         let checkout = source("/two");
@@ -628,15 +675,16 @@ mod tests {
     #[tokio::test]
     async fn executable_declaration_requires_a_typed_source_field() {
         for (description, source_file, file_description, declared) in [
-            ("helper.sh", "config.toml", "Config", false),
-            ("Demo", "helper.sh", "Helper", true),
+            ("tools/helper.sh", "config.toml", "Config", false),
+            ("Demo", "tools/helper.sh", "Helper", true),
+            ("Demo", "tools/./helper.sh", "Helper", true),
         ] {
             let host = source("/repo");
             let metadata = format!(
                 "description = '{description}'\ndest = '~/.config/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = '{source_file}'\ndescription = '{file_description}'\n"
             );
             host.put_file("/repo/app/demo/shine.toml", metadata.into_bytes());
-            host.put_file("/repo/app/demo/helper.sh", b"#!/bin/sh\n".to_vec());
+            host.put_file("/repo/app/demo/tools/helper.sh", b"#!/bin/sh\n".to_vec());
             let report = pack_demo(&host, "/repo").await.report;
             assert_eq!(report.valid, declared, "{report:?}");
             if !declared {

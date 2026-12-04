@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-04 — Keep preset authoring checks aligned with their inputs
+
+Shell source existence depends on the captured category tree. Check explicit references even
+when platform selection skips them, and use the runtime's relative path rules when matching
+executable bundle entries such as `./tools/report.sh`. A validation error can contain a TOML
+source line inside its message even after its path is removed. Build plan diagnostics from
+stable codes and numeric locations. In a fixture, attach invalid host observations to the
+named case so independent results survive.
+
 ## 2026-12-04 — Preserve the declaring layer when resolving preset sources
 
 A project preset link stores its source and Shell mode together. In a project file, omitting
