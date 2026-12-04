@@ -41,7 +41,7 @@ struct PullTarget {
 
 /// Pull each Git repository that contributes to the effective preset namespace.
 pub async fn handle_pull(config: &Config, verbose: bool) -> Result<()> {
-    let overlay_git = config.overlay_git_source();
+    let overlay_git = config.active_overlay_git_source();
 
     let targets = configured_targets(config);
     let mut repositories = Vec::new();

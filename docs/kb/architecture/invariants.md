@@ -1201,8 +1201,8 @@ bugs. Check this list before changing the modules named in each entry.
   keys, and all projects share `<shine_dir>/overlay`. Reject `overlay link --git` with an active
   project before saving or synchronizing; route through read-only config loading before runtime
   initialization or advisory work so refusal cannot initialize global state. Project-specific
-  overlays use manual directory links;
-  inherited global Git overlays remain readable and pullable from projects.
+  overlays use manual directory links. A project can read and pull the global Git overlay
+  when it inherits it. A manual project overlay excludes that mirror from the pull.
 - **Config discovery priority is fixed.** Without project config, `SHINE_CONFIG_DIR` >
   `SHINE_PRESETS` > `presets_dir` key > `~/.shine/` default. With project config, an explicit
   project `presets_dir` can override `SHINE_CONFIG_DIR`'s presets default; `SHINE_PRESETS` still

@@ -2,16 +2,50 @@
 
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use tokio::fs;
 
-use super::Config;
+use super::{Config, ExternalShellMode};
 
 impl Config {
     pub async fn save(&self) -> Result<()> {
-        let config_path = self.resolve_config_path_for_save().await?;
+        self.write_table(self.serialize_table_for_save()?).await
+    }
 
+    /// A project link owns both the source and its mode, even if either matches an inherited value.
+    pub(crate) async fn save_preset_link(
+        &self,
+        link: Option<(&Path, ExternalShellMode)>,
+    ) -> Result<bool> {
+        let mut table = self.serialize_table_for_save()?;
+        if let Some((path, mode)) = link {
+            let same_source = table.contains_key("presets_dir")
+                && self.presets_dir_override.as_deref() == Some(path);
+            if same_source
+                && self.external_shell_mode == mode
+                && (!self.is_project_config || table.contains_key("external_shell_mode"))
+            {
+                return Ok(false);
+            }
+            if !same_source {
+                table.insert("presets_dir".into(), toml::Value::try_from(path)?);
+            }
+            if self.is_project_config || mode == ExternalShellMode::Live {
+                table.insert("external_shell_mode".into(), toml::Value::try_from(mode)?);
+            } else {
+                table.remove("external_shell_mode");
+            }
+        } else {
+            table.remove("presets_dir");
+            table.remove("external_shell_mode");
+        }
+        self.write_table(table).await?;
+        Ok(true)
+    }
+
+    async fn write_table(&self, new_table: toml::Table) -> Result<()> {
+        let config_path = self.resolve_config_path_for_save().await?;
         let _guard = super::env_write::lock_target(&config_path).await?;
         // Validate and parse the same regular-file preimage under the shared lock.
         let current = super::ConfigInput::capture(&config_path).await?;
@@ -26,7 +60,6 @@ impl Config {
                 escape_controls(&config_path.display().to_string())
             );
         }
-        let new_table = self.serialize_table_for_save()?;
         let toml_str = if let Some(existing) = current.contents.filter(|text| !text.is_empty()) {
             let mut doc: toml_edit::DocumentMut = existing
                 .parse()

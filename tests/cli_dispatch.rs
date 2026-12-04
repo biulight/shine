@@ -8501,6 +8501,75 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
 }
 
 #[test]
+fn project_preset_link_persists_snapshot_across_reload() {
+    let fixture = Fixture::new();
+    let project = fixture.0.join("project");
+    let state = fixture.0.join("state");
+    fs::create_dir_all(project.join("source")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let global_config = "schema_version = 2\nexternal_shell_mode = 'live'\n";
+    fs::write(state.join("config.toml"), global_config).unwrap();
+    let project_config = project.join("shine.config.toml");
+    fs::write(&project_config, "presets_dir = 'source'\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = fixture
+            .command()
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    assert!(run(&["preset", "link", "source"]).contains("Shell mode: snapshot"));
+    assert!(run(&["shell", "list"]).contains("snapshot ·"));
+    assert!(run(&["preset", "link", "source"]).contains("already linked"));
+    run(&["preset", "unlink"]);
+    let saved: toml::Table = toml::from_str(&fs::read_to_string(project_config).unwrap()).unwrap();
+    assert!(!saved.contains_key("presets_dir"));
+    assert!(!saved.contains_key("external_shell_mode"));
+    assert_eq!(
+        fs::read_to_string(state.join("config.toml")).unwrap(),
+        global_config
+    );
+}
+
+#[test]
+fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
+    let fixture = Fixture::new();
+    let project = fixture.0.join("project");
+    let child = project.join("child");
+    for (dir, value) in [(&project, "project"), (&child, "child")] {
+        let overlay = dir.join("~shared");
+        fs::create_dir_all(&overlay).unwrap();
+        fs::write(
+            overlay.join("shine.env.toml"),
+            format!("MARKER = '{value}'\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        project.join("shine.config.toml"),
+        "presets_overlay_dir = '~shared'\n",
+    )
+    .unwrap();
+    for dir in [&project, &child] {
+        let output = fixture
+            .command()
+            .current_dir(dir)
+            .args(["env", "get", "MARKER"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            "project"
+        );
+    }
+}
+
+#[test]
 fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
     for (project, config_env, presets_env, selected) in [
         (false, true, false, Some("state-source")),

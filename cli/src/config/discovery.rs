@@ -68,14 +68,10 @@ pub(crate) fn resolve_config_path(path: &Path, config_dir: &Path) -> PathBuf {
     if let Some(s) = path.to_str()
         && s.starts_with('~')
     {
-        return PathBuf::from(tilde_expand(s));
+        return config_dir.join(tilde_expand(s));
     }
 
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        config_dir.join(path)
-    }
+    config_dir.join(path)
 }
 
 /// Paths needed by latency-sensitive, read-only commands such as dynamic shell

@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-04 — Preserve the declaring layer when resolving preset sources
+
+A project preset link stores its source and Shell mode together. In a project file, omitting
+`snapshot` can re-enable an inherited `live`; unlink removes both keys to resume inheritance.
+Pull selects the effective overlay even before its first clone. Mirror ownership checks still
+need the configured global mirror path when a manual overlay takes precedence.
+A literal directory such as `~shared` stays relative after tilde expansion and resolves from the
+configuration file, including when Shine runs in a subdirectory.
+
 ## 2026-12-03 — Match self-uninstall candidates in their original context
 
 Bash and Zsh generate different completion code at the same managed profile path. Compare

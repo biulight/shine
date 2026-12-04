@@ -194,44 +194,21 @@ async fn handle_link(
     } else {
         config::ExternalShellMode::Snapshot
     };
-    let already_linked = match kind {
-        LinkKind::Presets => {
-            config
-                .presets_dir_override
-                .as_deref()
-                .is_some_and(|p| p == absolute)
-                && config.external_shell_mode == wanted_mode
-        }
-        LinkKind::Overlay => config
-            .presets_overlay_dir_override
-            .as_deref()
-            .is_some_and(|p| p == absolute),
-    };
-    if already_linked {
-        let message = match kind {
-            LinkKind::Presets => format!("already linked: {}", absolute.display()),
-            LinkKind::Overlay => format!("overlay already linked: {}", absolute.display()),
-        };
-        println!("{}", colors::dim(&crate::output::escape_controls(&message)));
-        return Ok(());
-    }
-
-    let updated = match kind {
-        LinkKind::Presets => config
-            .clone()
-            .with_presets_dir_override(Some(absolute.clone()))
-            .with_external_shell_mode(wanted_mode),
-        LinkKind::Overlay => config
-            .clone()
-            // Linking a local path clears any shine-managed Git overlay so the
-            // two overlay modes never coexist.
-            .with_presets_overlay_git(None, None)
-            .with_presets_overlay_dir_override(Some(absolute.clone())),
-    };
-    updated.save().await?;
-
     match kind {
         LinkKind::Presets => {
+            if !config
+                .save_preset_link(Some((&absolute, wanted_mode)))
+                .await?
+            {
+                println!(
+                    "{}",
+                    colors::dim(&escape_controls(&format!(
+                        "already linked: {}",
+                        absolute.display()
+                    )))
+                );
+                return Ok(());
+            }
             // An explicit project source survives SHINE_CONFIG_DIR's presets default.
             if (!config.is_project_config()
                 && std::env::var("SHINE_CONFIG_DIR")
@@ -270,6 +247,22 @@ async fn handle_link(
             );
         }
         LinkKind::Overlay => {
+            if config.presets_overlay_dir_override.as_deref() == Some(absolute.as_path()) {
+                println!(
+                    "{}",
+                    colors::dim(&escape_controls(&format!(
+                        "overlay already linked: {}",
+                        absolute.display()
+                    )))
+                );
+                return Ok(());
+            }
+            config
+                .clone()
+                .with_presets_overlay_git(None, None)
+                .with_presets_overlay_dir_override(Some(absolute.clone()))
+                .save()
+                .await?;
             println!("{}", colors::presets_overlay_note(&absolute));
             println!(
                 "{}",
@@ -299,11 +292,7 @@ pub async fn handle_preset_unlink(config: &Config) -> Result<()> {
         return Ok(());
     }
 
-    let updated = config
-        .clone()
-        .with_presets_dir_override(None)
-        .with_external_shell_mode(config::ExternalShellMode::Snapshot);
-    updated.save().await?;
+    config.save_preset_link(None).await?;
 
     println!(
         "{}",
@@ -421,9 +410,7 @@ pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
 }
 
 pub fn handle_overlay_info(config: &Config) -> Result<()> {
-    if config.presets_overlay_dir_override.is_none()
-        && let Some((url, branch, dir)) = config.overlay_git_source()
-    {
+    if let Some((url, branch, dir)) = config.active_overlay_git_source() {
         println!(
             "{}",
             colors::green(&format!(

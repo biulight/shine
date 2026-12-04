@@ -1494,8 +1494,8 @@ usable. `shine preset overlay link --git <url>` writes the config and clones imm
 the command is global-only and rejects an active project before either effect because project
 configuration does not load Git source keys and the mirror is shared. The CLI routes Git links
 through read-only loading before initialization/advisories, including when global state is absent.
-Manual path linking remains
-available per project. Inherited global mirrors can still be inspected and pulled within projects.
+Manual path linking remains available per project. Both info and pull select the project overlay
+when configured. Otherwise they can use the inherited Git source, including for a first clone.
 `configured_targets` deliberately excludes the managed dir from the fast-forward path. See
 [ADR 0010](../decisions/0010-git-managed-overlay.md).
 

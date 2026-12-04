@@ -502,6 +502,14 @@ impl Config {
         Some((url, self.presets_overlay_git_branch.as_deref(), dir))
     }
 
+    /// Only the selected Git source participates in pull and overlay info.
+    pub(crate) fn active_overlay_git_source(&self) -> Option<(&str, Option<&str>, &Path)> {
+        if self.presets_overlay_dir_override.is_some() {
+            return None;
+        }
+        self.overlay_git_source()
+    }
+
     /// Resolve a preset file with the overlay taking precedence over the base source.
     pub fn preset_path(&self, relative: impl AsRef<Path>) -> PathBuf {
         let relative = relative.as_ref();

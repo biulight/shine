@@ -122,6 +122,40 @@ fn project_git_overlay_link_preserves_configs_and_absent_or_existing_mirror() {
 }
 
 #[test]
+fn project_pull_skips_shadowed_git_overlay_and_clones_it_when_inherited() {
+    let fixture = Fixture::new();
+    fixture.git(&["clone", "-q", ".", "../manual"]);
+    fs::write(fixture.0.join("remote/marker"), "new revision\n").unwrap();
+    fixture.git(&["commit", "-qam", "advance upstream"]);
+    let project_config = fixture.0.join("project/shine.config.toml");
+    let remote = fixture.0.join("remote");
+    fs::write(
+        fixture.0.join("state/config.toml"),
+        format!(
+            "schema_version = 2\npresets_overlay_git = {}\n",
+            toml::Value::String(remote.to_str().unwrap().to_owned())
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &project_config,
+        "presets_dir = 'child'\npresets_overlay_dir = '../manual'\n",
+    )
+    .unwrap();
+    let pull = || {
+        let output = fixture.run(true, &["preset", "pull"]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    pull();
+    assert_eq!(fixture.read("manual/marker"), b"new revision\n");
+    assert!(!fixture.0.join("state/overlay").exists());
+
+    fs::write(project_config, "presets_dir = 'child'\n").unwrap();
+    pull();
+    assert_eq!(fixture.read("state/overlay/marker"), b"new revision\n");
+}
+
+#[test]
 fn global_git_overlay_survives_reload_and_pull_and_project_manual_link_still_works() {
     let fixture = Fixture::new();
     let output = fixture.link_git(false);
