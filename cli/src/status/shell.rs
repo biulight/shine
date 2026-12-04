@@ -125,7 +125,7 @@ pub(crate) async fn inspect_shell_rows(
     service: &crate::core_runtime::ConfiguredFrontend,
 ) -> Result<Vec<ShellRow>> {
     let inspections = service
-        .inspect_shells()
+        .inspect_shell_statuses()
         .await
         .map_err(shine_core::frontend::FrontendServiceError::into_source)?
         .files;

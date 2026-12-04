@@ -3,12 +3,38 @@ use clap::CommandFactory;
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use shine_core::runtime::is_git_metadata_entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 pub fn complete_from_env() {
-    clap_complete::CompleteEnv::with_factory(command)
-        .bin("shine")
-        .complete();
+    clap_complete::CompleteEnv::with_factory(|| {
+        // The protocol supplies the command line after its own `--`. Let Clap interpret
+        // global options and trailing child argv just as it does for a real invocation.
+        let words: Vec<_> = std::env::args_os()
+            .skip_while(|arg| arg != "--")
+            .skip(1)
+            .collect();
+        let cursor = std::env::var("_CLAP_COMPLETE_INDEX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| words.len().saturating_sub(1));
+        if let Ok(matches) = crate::commands::Cli::command()
+            .ignore_errors(true)
+            .try_get_matches_from(words.iter().take(cursor))
+            && let Some(dir) = matches
+                .get_one::<String>("config_dir")
+                .filter(|dir| !dir.trim().is_empty())
+        {
+            // SAFETY: completion runs before Tokio starts and exits after printing candidates.
+            unsafe {
+                std::env::set_var("SHINE_CONFIG_DIR", dir);
+            }
+        }
+        command()
+    })
+    .bin("shine")
+    .complete();
 }
 
 pub fn generate_registration(shell: CompletionShell) {
@@ -199,11 +225,9 @@ fn preset_target_candidates() -> Vec<CompletionCandidate> {
         targets.insert(category.clone());
         targets.insert(format!("app/{category}"));
     }
-    for category in category_names("shell") {
+    for (category, commands) in shell_command_names() {
         targets.insert(category.clone());
         targets.insert(format!("shell/{category}"));
-    }
-    for (category, commands) in shell_command_names() {
         for command in commands {
             targets.insert(format!("shell/{category}/{command}"));
         }
@@ -212,8 +236,9 @@ fn preset_target_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn shell_lifecycle_candidates() -> Vec<CompletionCandidate> {
-    let mut names = shell_category_names();
+    let mut names = BTreeSet::new();
     for (category, commands) in shell_command_names() {
+        names.insert(category.clone());
         names.extend(
             commands
                 .into_iter()
@@ -224,8 +249,9 @@ fn shell_lifecycle_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn shell_info_candidates() -> Vec<CompletionCandidate> {
-    let mut names = shell_category_names();
+    let mut names = BTreeSet::new();
     for (category, commands) in shell_command_names() {
+        names.insert(category.clone());
         for command in commands {
             names.insert(command.clone());
             names.insert(format!("{category}/{command}"));
@@ -234,113 +260,17 @@ fn shell_info_candidates() -> Vec<CompletionCandidate> {
     completion_candidates(names)
 }
 
-fn shell_category_names() -> BTreeSet<String> {
-    category_names("shell")
-}
-
-fn shell_command_names() -> Vec<(String, BTreeSet<String>)> {
+fn shell_command_names() -> BTreeMap<String, BTreeSet<String>> {
     let Some(paths) = runtime_paths() else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let mut commands = if paths.preset_root.is_external() {
-        collect_fs_shell_command_names(&paths.presets_dir.join("shell"))
-    } else {
-        crate::shells::metadata::load_embedded_categories(None)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|category| {
-                (
-                    category.name,
-                    category
-                        .files
-                        .into_iter()
-                        .map(|file| file.command_name)
-                        .collect::<BTreeSet<_>>(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    if let Some(overlay_dir) = paths.presets_overlay_dir {
-        for (category, overlay_commands) in
-            collect_fs_shell_command_names(&overlay_dir.join("shell"))
-        {
-            commands
-                .entry(category)
-                .or_default()
-                .extend(overlay_commands);
-        }
-    }
-    commands.into_iter().collect()
-}
-
-fn collect_fs_shell_command_names(root: &Path) -> BTreeMap<String, BTreeSet<String>> {
-    #[derive(serde::Deserialize)]
-    struct ShellManifest {
-        files: Option<Vec<ShellFile>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ShellFile {
-        source: PathBuf,
-        target: Option<String>,
-    }
-
-    let mut result = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return result;
-    };
-    for entry in entries.flatten() {
-        if is_git_metadata_entry(&entry.path()) {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let Some(category) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let dir = entry.path();
-        let declared_commands = if let Ok(content) = std::fs::read_to_string(dir.join("shine.toml"))
-        {
-            toml::from_str::<ShellManifest>(&content)
-                .map(|manifest| {
-                    manifest.files.map(|files| {
-                        files
-                            .into_iter()
-                            .filter_map(|file| {
-                                file.target.or_else(|| {
-                                    crate::bin_links::link_stem(&file.source).into_string().ok()
-                                })
-                            })
-                            .collect()
-                    })
-                })
-                .unwrap_or(None)
-        } else {
-            None
-        };
-        let commands = declared_commands.unwrap_or_else(|| {
-            std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|file| {
-                    let path = file.path();
-                    (path.is_file()
-                        && matches!(
-                            path.extension().and_then(|extension| extension.to_str()),
-                            Some("sh" | "ps1")
-                        ))
-                    .then(|| crate::bin_links::link_stem(&path).into_string().ok())
-                    .flatten()
-                })
-                .collect()
-        });
-        result.insert(category, commands);
-    }
-    result
+    crate::presets::shell_completion_commands(
+        paths
+            .preset_root
+            .is_external()
+            .then_some(paths.presets_dir.as_path()),
+        paths.presets_overlay_dir.as_deref(),
+    )
 }
 
 fn app_category_candidates() -> Vec<CompletionCandidate> {
@@ -500,13 +430,19 @@ fn installed_target_names() -> BTreeSet<String> {
         }
     }
 
-    for (category, commands) in collect_fs_shell_command_names(&paths.presets_dir.join("shell")) {
-        names.insert(category.clone());
-        names.insert(format!("shell/{category}"));
-        for command in commands {
-            names.insert(command.clone());
+    use shine_core::runtime::{SHELL_MANIFEST_FILE, SHELL_MANIFEST_SCHEMA_VERSION, ShellManifest};
+    if let Ok(content) = std::fs::read_to_string(paths.shine_dir.join(SHELL_MANIFEST_FILE))
+        && let Ok(manifest) = toml::from_str::<ShellManifest>(&content)
+        && manifest.schema_version <= SHELL_MANIFEST_SCHEMA_VERSION
+    {
+        for entry in manifest.entries {
+            let category = entry.category;
+            let command = entry.command;
+            names.insert(category.clone());
+            names.insert(format!("shell/{category}"));
             names.insert(format!("{category}/{command}"));
             names.insert(format!("shell/{category}/{command}"));
+            names.insert(command);
         }
     }
     names
@@ -758,9 +694,9 @@ mod tests {
             ),
             (
                 "presets/shell/custom-shell/shine.toml",
-                "[[files]]\nsource = \"tool.sh\"\ntarget = \"custom-tool\"\n",
+                "[[files]]\nsource = \"tool.ts\"\nruntime = \"bun\"\ntarget = \"custom-tool\"\n",
             ),
-            ("presets/shell/custom-shell/tool.sh", "#!/bin/sh\n"),
+            ("presets/shell/custom-shell/tool.ts", "// fixture\n"),
             (
                 "tasks.toml",
                 "[tasks.ship]\ncommand = [\"cargo\", \"publish\"]\n",
@@ -807,9 +743,10 @@ mod tests {
             }
             std::fs::write(
                 root.join(format!("shell/{name}/shine.toml")),
-                "[[files]]\nsource = 'tool.sh'\ntarget = 'tool'\n",
+                "[[files]]\nsource = 'tool.ts'\nruntime = 'bun'\ntarget = 'tool'\n",
             )
             .unwrap();
+            std::fs::write(root.join(format!("shell/{name}/tool.ts")), "// fixture").unwrap();
             std::fs::write(
                 root.join(format!("app/{name}/shine.toml")),
                 "[artifact]\nscript = 'never.ts'\nteardown = 'never.ts'\n[[files]]\nsource = 'config.txt'\ngenerator = { script = 'never.ts' }\n",

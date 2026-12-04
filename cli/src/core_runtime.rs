@@ -145,7 +145,10 @@ pub(crate) async fn for_shell_catalog(
     overlay: Option<&std::path::Path>,
 ) -> Result<CoreRuntime<RealHost>> {
     if !config.is_external_presets && overlay.is_none() {
-        return Ok(from_embedded_presets());
+        return Ok(embedded_shell_catalog(
+            RuntimePlatform::current(),
+            config.shell_type,
+        ));
     }
     from_config_with_preset_mode(
         config,
@@ -319,6 +322,18 @@ pub(crate) fn from_embedded_presets() -> CoreRuntime<RealHost> {
 pub(crate) fn from_embedded_presets_for_platform(
     platform: RuntimePlatform,
 ) -> CoreRuntime<RealHost> {
+    let shell = if platform == RuntimePlatform::Windows {
+        shine_core::runtime::ShellType::PowerShell
+    } else {
+        shine_core::runtime::ShellType::Zsh
+    };
+    embedded_shell_catalog(platform, shell)
+}
+
+fn embedded_shell_catalog(
+    platform: RuntimePlatform,
+    shell: shine_core::runtime::ShellType,
+) -> CoreRuntime<RealHost> {
     let snapshot = capture_embedded_preset_snapshot(embedded_preset_files());
     let root = std::path::PathBuf::from(".shine-core-embedded");
     let mut context = RuntimeContext::isolated(
@@ -328,11 +343,7 @@ pub(crate) fn from_embedded_presets_for_platform(
         root.join("home/.shine/bin"),
         platform,
     );
-    context.shell = if platform == RuntimePlatform::Windows {
-        shine_core::runtime::ShellType::PowerShell
-    } else {
-        shine_core::runtime::ShellType::Zsh
-    };
+    context.shell = shell;
     context.shell_config_paths =
         crate::shells::shell_config_paths_for_core(&context.shell, &context.home_dir)
             .expect("built-in shell config paths");

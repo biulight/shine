@@ -231,6 +231,9 @@ Shell inspection joins the effective platform-selected Preset commands with mani
 snapshot once, observe each command in the existing order, then project changes/status without Host
 access. A private target binds captured category/file, matching receipt and category snapshot state;
 private observations retain desired delivery and source/launcher evidence for that assessment only.
+Full-content inspections retain source and rendered bytes for available commands. Status and
+update callers request content only for installed commands. For a receiptless command, they
+first probe its launcher so legacy installations still receive content comparisons.
 Available rows stay in category/command order; receipt-only rows follow in manifest order. Preserve
 snapshot comparison errors as non-current, source read error contexts, status priority and diagnostic
 wording. Inspection and snapshot comparison accept only `FileSystemObservationHost`; they acquire no
@@ -1505,6 +1508,12 @@ when configured. Otherwise they can use the inherited Git source, including for 
 [ADR 0010](../decisions/0010-git-managed-overlay.md).
 
 ## Config discovery
+
+Dynamic completion applies a completed global `--config-dir` operand before read-only path
+discovery. Shell install/info candidates combine base and overlay filenames and read the
+effective manifest for each category. Selection shares the catalog's platform, Shell and
+command naming rules. Updating an installed Shell target uses category and command identities
+from the selected state's Shell receipt, including commands whose source has been removed.
 
 `config/discovery.rs` priority chain (highest first):
 `SHINE_CONFIG_DIR` env → `SHINE_PRESETS` env (presets dir only) → `presets_dir` in

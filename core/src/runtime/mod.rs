@@ -125,6 +125,7 @@ pub use shell::{
     ShellManifestEntry, ShellManifestUpdateScope, ShellScriptTemplate, ShellTarget,
     ShellTemplateReport, ShellType, ShellUninstallReport, ShellUninstallRequest,
     ShellUpgradeLifecycleReport, ShellUpgradeRequest, parse_shell_lifecycle_target,
+    shell_catalog_command_names,
 };
 pub use shell_action_executor::{
     SHELL_OPERATION_JOURNAL_FILE, ShellOperationExecutionV1, ShellRecoveryReportV1,

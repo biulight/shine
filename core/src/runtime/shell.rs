@@ -1,4 +1,5 @@
 mod metadata;
+pub use metadata::shell_catalog_command_names;
 use metadata::{
     ShellCategoryToml, is_native_shell_script, normalize_shell_metadata_source, shell_logical_path,
 };

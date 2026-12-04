@@ -154,6 +154,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn inspect_shells(&self) -> Result<Vec<ShellFileInspection>> {
+        self.inspect_shells_with_content(true).await
+    }
+
+    pub(crate) async fn inspect_shells_with_content(
+        &self,
+        include_available_content: bool,
+    ) -> Result<Vec<ShellFileInspection>> {
         let categories = self.shell_categories(None)?;
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
@@ -171,7 +178,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     entry: manifest.find(&canonical),
                     snapshot_current,
                 };
-                let observed = self.observe_shell_command(&target).await?;
+                let observed = self
+                    .observe_shell_command(&target, include_available_content)
+                    .await?;
                 files.push(observed.into_inspection(self.context(), self.presets(), &target));
             }
         }
@@ -192,6 +201,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     async fn observe_shell_command(
         &self,
         target: &ShellInspectionTarget<'_>,
+        include_available_content: bool,
     ) -> Result<ShellCommandObservation> {
         let category = target.category;
         let file = target.file;
@@ -201,26 +211,32 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             category.name,
             shell_logical_path(&file.source_rel)
         );
-        let layout = self.shell_source_layout(
-            &category.name,
-            file,
-            self.presets().get(&logical_source).unwrap_or_default(),
-        );
-        let source_path = layout.source.clone();
-        let rendered_path = layout.rendered.clone();
-        let effective_transforms = layout.transforms.clone();
-        let effective_source = layout.effective_source().to_path_buf();
-        let desired_content = self
+        let raw_source = self
             .presets()
             .get(&logical_source)
-            .map(|bytes| {
-                crate::install::apply_transforms(&effective_transforms, bytes, &self.context().env)
-            })
-            .transpose()?;
-        let current_content = match self.host().read(&effective_source).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.is_not_found() => None,
-            Err(error) => return Err(error.into_anyhow("reading installed Shell content")),
+            .context("missing Shell source")?;
+        let layout = self.shell_source_layout(&category.name, file, raw_source);
+        let source_path = layout.source.clone();
+        let effective_source = layout.effective_source().to_path_buf();
+        let read_content = async |layout: &ShellSourceLayout| -> Result<_> {
+            let desired = crate::install::apply_transforms(
+                &layout.transforms,
+                raw_source,
+                &self.context().env,
+            )?;
+            let current = match self.host().read(layout.effective_source()).await {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.is_not_found() => None,
+                Err(error) => return Err(error.into_anyhow("reading installed Shell content")),
+            };
+            Ok((desired, current))
+        };
+        // A receipt or an explicit content request establishes the need before probing the
+        // launcher. Only status queries for receiptless commands defer these reads.
+        let mut content = if include_available_content || target.entry.is_some() {
+            Some(read_content(&layout).await?)
+        } else {
+            None
         };
         let link_path = command_path_for_name(
             &self.context().bin_dir,
@@ -278,15 +294,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let link_conflict = !launcher_probe.conflicts.is_empty();
         let installed =
             entry.is_some() || link_exists || link_conflict || !launcher_probe.resources.is_empty();
-        let source_status = self
-            .inspect_shell_source(
-                &category.name,
-                file,
-                &source_path,
-                &rendered_path,
-                &effective_transforms,
-            )
-            .await?;
+        if content.is_none() && installed {
+            content = Some(read_content(&delivery.layout).await?);
+        }
+        let (desired_content, current_content, source_status) =
+            if let Some((desired_content, current_content)) = content {
+                let source_status = self
+                    .inspect_shell_source(
+                        &category.name,
+                        file,
+                        &delivery.layout.source,
+                        &delivery.layout.rendered,
+                        &delivery.layout.transforms,
+                    )
+                    .await?;
+                (Some(desired_content), current_content, source_status)
+            } else {
+                (None, None, InspectionFileStatus::NotInstalled)
+            };
         Ok(ShellCommandObservation {
             desired_path,
             delivery,

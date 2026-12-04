@@ -4241,6 +4241,217 @@ fn preset_pull_preserves_selected_path_and_exit_contract() {
     }
 }
 
+fn shell_query_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let category = state.join("presets/shell/good");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(category.join("hello.sh"), "# Hello from good\n").unwrap();
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+    })).unwrap()).unwrap();
+    fixture
+}
+
+fn shell_query(fixture: &Fixture, args: &[&str]) -> Output {
+    fixture
+        .command()
+        .env("SHELL", "zsh")
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn write_shell_query_receipt(fixture: &Fixture, category: &str, command: &str) {
+    let state = fixture.0.join("state");
+    let path = state
+        .join("installed/shell")
+        .join(category)
+        .join(format!("{command}.sh"));
+    let source = toml::Value::try_from(&path).unwrap();
+    let receipt = format!(
+        r#"schema_version = 2
+[[entries]]
+category = '{category}'
+command = '{command}'
+mode = 'snapshot'
+source_path = {source}
+rendered_path = {source}
+runtime = 'native'
+content_hash = 0
+"#
+    );
+    fs::write(state.join("shell-manifest.toml"), receipt).unwrap();
+}
+
+fn complete_words(fixture: &Fixture, words: &[&str]) -> Vec<String> {
+    let output = fixture
+        .command()
+        .env("SHELL", "zsh")
+        .env("COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
+        .env("_CLAP_IFS", "\n")
+        .args(["--", "shine"])
+        .args(words)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn shell_query_skips_uninstalled_template_content() {
+    let fixture = shell_query_fixture();
+    let category = fixture.0.join("state/presets/shell/optional");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        "[[files]]\nsource='optional.sh'\ntransforms=['template']\n",
+    )
+    .unwrap();
+    fs::write(category.join("optional.sh"), "# @@UNSET_OPTIONAL_INPUT@@\n").unwrap();
+    for args in [
+        &["update"][..],
+        &["shell", "info", "good/hello"],
+        &["info", "shell/good/hello"],
+    ] {
+        let output = shell_query(&fixture, args);
+        assert!(output.status.success(), "{output:?}");
+    }
+    write_shell_query_receipt(&fixture, "optional", "optional");
+    let output = shell_query(&fixture, &["update", "shell/optional/optional"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("UNSET_OPTIONAL_INPUT"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn shell_query_resolves_unique_available_shorthand() {
+    let fixture = shell_query_fixture();
+    for target in ["good", "hello", "good/hello", "shell/good/hello"] {
+        let output = shell_query(&fixture, &["info", target]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Hello from good"),
+            "{output:?}"
+        );
+    }
+    let app = fixture.0.join("state/presets/app/good");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("config.txt"), "demo").unwrap();
+    let output = shell_query(&fixture, &["info", "good"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ambiguous"),
+        "{output:?}"
+    );
+    fs::write(app.join("shine.toml"), "dest = [").unwrap();
+    let invalid = shell_query(&fixture, &["info", "good"]);
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("parse"),
+        "{invalid:?}"
+    );
+}
+
+#[test]
+fn shell_query_completion_honors_explicit_config_dir() {
+    let fixture = Fixture::new();
+    for dir in ["state", "other state"] {
+        let path = fixture.0.join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let task = if dir == "state" {
+            "default-task"
+        } else {
+            "other-task"
+        };
+        fs::write(
+            path.join("tasks.toml"),
+            format!("[tasks.{task}]\ncommand=['echo']\n"),
+        )
+        .unwrap();
+    }
+    for args in [
+        vec!["--config-dir", "other state", "task", "info", ""],
+        vec!["task", "info", "--config-dir=other state", ""],
+    ] {
+        let names = complete_words(&fixture, &args);
+        assert!(names.iter().any(|n| n == "other-task"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "default-task"));
+    }
+    assert!(!fixture.0.join("other state/config.toml").exists());
+}
+
+#[test]
+fn shell_query_update_completion_uses_installed_commands() {
+    let fixture = shell_query_fixture();
+    write_shell_query_receipt(&fixture, "retired", "old");
+    for verb in ["update", "upgrade"] {
+        assert_eq!(
+            complete_words(&fixture, &[verb, "shell/"]),
+            ["shell/retired", "shell/retired/old"]
+        );
+    }
+}
+
+#[test]
+fn shell_query_completion_uses_effective_commands() {
+    let fixture = shell_query_fixture();
+    let state = fixture.0.join("state");
+    let shell = state.join("presets/shell");
+    let nested = shell.join("legacy/sub");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("subtool.sh"), "# nested").unwrap();
+    fs::write(nested.join("pwsh.ps1"), "# PowerShell").unwrap();
+    let overlay = state.join("overlay/shell/good");
+    fs::create_dir_all(&overlay).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='overlay'\n",
+    )
+    .unwrap();
+    let inactive_os = if cfg!(windows) { "linux" } else { "windows" };
+    let manifest = format!(
+        r#"[[files]]
+source = 'hello.sh'
+target = 'renamed'
+[[files]]
+source = 'other.sh'
+platforms = ['{inactive_os}']
+"#
+    );
+    fs::write(overlay.join("shine.toml"), manifest).unwrap();
+    fs::write(overlay.join("other.sh"), "# inactive").unwrap();
+    let list = shell_query(&fixture, &["shell", "list"]);
+    assert!(list.status.success(), "{list:?}");
+    let catalog = String::from_utf8(list.stdout).unwrap();
+    for expected in ["renamed", "subtool"] {
+        assert!(
+            catalog
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(expected)),
+            "{catalog}"
+        );
+    }
+    assert_eq!(
+        complete_words(&fixture, &["shell", "install", "good/"]),
+        ["good/renamed"]
+    );
+    assert_eq!(
+        complete_words(&fixture, &["shell", "install", "legacy/"]),
+        ["legacy/subtool"]
+    );
+}
+
 #[test]
 fn external_overlay_completion_matches_catalog_without_loading_trust_or_writing_state() {
     let fixture = Fixture::new();

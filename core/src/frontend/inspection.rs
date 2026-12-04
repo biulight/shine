@@ -222,9 +222,25 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
 
 impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
     pub async fn inspect_shells(&self) -> Result<ShellInspection, FrontendServiceError> {
-        let files = self.runtime.inspect_shells().await.map_err(|error| {
-            FrontendServiceError::new("frontend_inspection_shell_failed", error)
-        })?;
+        self.inspect_shells_with_content(true).await
+    }
+
+    /// Inspect status and installed diffs without rendering commands that have no installation.
+    pub async fn inspect_shell_statuses(&self) -> Result<ShellInspection, FrontendServiceError> {
+        self.inspect_shells_with_content(false).await
+    }
+
+    async fn inspect_shells_with_content(
+        &self,
+        include_available_content: bool,
+    ) -> Result<ShellInspection, FrontendServiceError> {
+        let files = self
+            .runtime
+            .inspect_shells_with_content(include_available_content)
+            .await
+            .map_err(|error| {
+                FrontendServiceError::new("frontend_inspection_shell_failed", error)
+            })?;
         let mut report = InspectionReportV1::default();
         for file in &files {
             // Inventory supplies the canonical receipt-only item and diagnostic below.

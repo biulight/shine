@@ -165,18 +165,11 @@ async fn resolve_shim_target(
         return Ok(ShimResolution::Found(PresetKind::Shell));
     }
     let runtime = crate::core_runtime::from_config(config).await?;
-    let has_category = |kind: &str| {
-        let prefix = format!("{kind}/{category}/");
-        runtime
-            .presets()
-            .paths()
-            .any(|path| path.starts_with(&prefix))
-    };
     let shell_matches = explicit_kind != Some(PresetKind::App)
-        && has_category("shell")
+        && runtime.presets().contains_category("shell", category)
         && !runtime.shell_categories(Some(category))?.is_empty();
     let app_matches = explicit_kind != Some(PresetKind::Shell)
-        && has_category("app")
+        && runtime.presets().contains_category("app", category)
         && !runtime.app_categories(Some(category))?.is_empty();
     Ok(classify_shim_resolution(shell_matches, app_matches))
 }

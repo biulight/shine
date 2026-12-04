@@ -6,7 +6,7 @@ pub(crate) use destinations::resolve_output_directory;
 use overlay::Overlay;
 pub(crate) use overlay::read_env_catalog;
 use shine_core::runtime::is_git_metadata_entry;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -49,6 +49,67 @@ impl<'a> PresetAssetReader<'a> {
             .and_then(|overlay| overlay.read(Path::new(path)).ok())
             .or_else(|| read_embedded_asset_bytes(path))
     }
+}
+
+/// Read names and the winning Shell manifests. Tab completion never needs script contents.
+pub(crate) fn shell_completion_commands(
+    external_root: Option<&Path>,
+    overlay_root: Option<&Path>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let external = external_root.and_then(|root| Overlay::open(root).ok());
+    let overlay = overlay_root.and_then(|root| Overlay::open(root).ok());
+    let paths_in = |layer: Option<&Overlay<'_>>| {
+        let mut paths = BTreeSet::new();
+        if let Some(layer) = layer {
+            let _ = layer.collect_paths("shell", &mut paths, None);
+        }
+        paths
+    };
+    let base_paths = if external_root.is_some() {
+        paths_in(external.as_ref())
+    } else {
+        embedded_asset_paths("shell").into_iter().collect()
+    };
+    let overlay_paths = paths_in(overlay.as_ref());
+    let mut categories: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for path in base_paths.union(&overlay_paths) {
+        if let Some((category, relative)) =
+            path.strip_prefix("shell/").and_then(|p| p.split_once('/'))
+        {
+            categories
+                .entry(category)
+                .or_default()
+                .insert(relative.to_owned());
+        }
+    }
+    let platform = shine_core::runtime::RuntimePlatform::current();
+    let shell = crate::shells::get_shell().unwrap_or_default();
+    categories
+        .into_iter()
+        .filter_map(|(category, sources)| {
+            let manifest = if sources.contains("shine.toml") {
+                let key = format!("shell/{category}/shine.toml");
+                let bytes = if overlay_paths.contains(&key) {
+                    overlay.as_ref()?.read(Path::new(&key)).ok()?
+                } else if let Some(external) = &external {
+                    external.read(Path::new(&key)).ok()?
+                } else {
+                    read_embedded_asset_bytes(&key)?
+                };
+                Some(bytes)
+            } else {
+                None
+            };
+            let commands = shine_core::runtime::shell_catalog_command_names(
+                &sources,
+                manifest.as_deref(),
+                platform,
+                shell,
+            )
+            .ok()?;
+            (!commands.is_empty()).then(|| (category.to_owned(), commands))
+        })
+        .collect()
 }
 
 pub struct ExtractReport {

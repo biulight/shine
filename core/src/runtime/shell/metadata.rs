@@ -23,6 +23,69 @@ pub(super) struct ShellFileToml {
     pub(super) permissions: Option<PermissionDeclarationV1>,
 }
 
+impl ShellFileToml {
+    fn selected_command(
+        &self,
+        platform: RuntimePlatform,
+        shell: ShellType,
+        metadata_path: &str,
+    ) -> Result<Option<(LinkRuntime, PathBuf, String)>> {
+        if !shell_platform_matches(self.platforms.as_deref(), platform, metadata_path)? {
+            return Ok(None);
+        }
+        let runtime = match self.runtime.as_deref() {
+            None | Some("native") => LinkRuntime::Native,
+            Some("bun") => LinkRuntime::Bun,
+            Some(other) => bail!("unsupported runtime `{other}` (expected `bun`)"),
+        };
+        let source_rel = normalize_shell_metadata_source(&self.source, runtime)
+            .with_context(|| format!("invalid source in {metadata_path}"))?;
+        if !shell_source_matches(runtime, shell, &source_rel) {
+            return Ok(None);
+        }
+        let command_name = shell_command_name(&source_rel, self.target.as_deref())?;
+        Ok(Some((runtime, source_rel, command_name)))
+    }
+}
+
+/// Select command names without loading script contents or constructing a configured runtime.
+/// Paths are relative to one category, after applying the overlay.
+pub fn shell_catalog_command_names(
+    sources: &BTreeSet<String>,
+    manifest: Option<&[u8]>,
+    platform: RuntimePlatform,
+    shell: ShellType,
+) -> Result<BTreeSet<String>> {
+    let manifest = manifest
+        .map(toml::from_slice::<ShellCategoryToml>)
+        .transpose()?;
+    let mut names = BTreeSet::new();
+    if let Some(files) = manifest.and_then(|metadata| metadata.files) {
+        for file in files {
+            if let Some((_, source, name)) = file.selected_command(platform, shell, "shine.toml")?
+                && sources.contains(&shell_logical_path(&source))
+            {
+                names.insert(name);
+            }
+        }
+    } else {
+        for relative in sources {
+            if let Some(source) = discovered_shell_source(relative, shell)? {
+                names.insert(shell_command_name(&source, None)?);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn discovered_shell_source(relative: &str, shell: ShellType) -> Result<Option<PathBuf>> {
+    if !is_native_shell_script(Path::new(relative)) {
+        return Ok(None);
+    }
+    let source = normalize_shell_metadata_source(relative, LinkRuntime::Native)?;
+    Ok(shell_source_matches(LinkRuntime::Native, shell, &source).then_some(source))
+}
+
 impl<H> CoreRuntime<H> {
     pub fn shell_categories(&self, filter: Option<&str>) -> Result<Vec<ShellCategory>> {
         let categories = self.shell_categories_or_missing(filter)?;
@@ -110,24 +173,14 @@ impl<H> CoreRuntime<H> {
     ) -> Result<Vec<ShellFile>> {
         let mut files = Vec::new();
         for entry in entries {
-            if !shell_platform_matches(
-                entry.platforms.as_deref(),
+            let Some((runtime, source_rel, command_name)) = entry.selected_command(
                 self.context().platform,
+                self.context().shell,
                 metadata_path,
-            )? {
+            )?
+            else {
                 continue;
-            }
-            let runtime = match entry.runtime.as_deref() {
-                None | Some("native") => LinkRuntime::Native,
-                Some("bun") => LinkRuntime::Bun,
-                Some(other) => bail!("unsupported runtime `{other}` (expected `bun`)"),
             };
-            let source_rel = normalize_shell_metadata_source(&entry.source, runtime)
-                .with_context(|| format!("invalid source in {metadata_path}"))?;
-            if !shell_source_matches(runtime, self.context().shell, &source_rel) {
-                continue;
-            }
-            let command_name = shell_command_name(&source_rel, entry.target.as_deref())?;
             let needs_source = entry.needs_source.unwrap_or(false);
             if runtime == LinkRuntime::Bun && needs_source {
                 bail!(
@@ -180,13 +233,9 @@ impl<H> CoreRuntime<H> {
             let Some(relative) = path.strip_prefix(prefix) else {
                 continue;
             };
-            if relative == "shine.toml" || !is_native_shell_script(Path::new(relative)) {
+            let Some(source_rel) = discovered_shell_source(relative, self.context().shell)? else {
                 continue;
-            }
-            let source_rel = normalize_shell_metadata_source(relative, LinkRuntime::Native)?;
-            if !shell_source_matches(LinkRuntime::Native, self.context().shell, &source_rel) {
-                continue;
-            }
+            };
             let bytes = self.presets().get(path).unwrap_or_default();
             files.push(ShellFile {
                 command_name: shell_command_name(&source_rel, None)?,

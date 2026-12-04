@@ -622,19 +622,28 @@ async fn handle_available_info(
         }
         (false, rest)
     } else {
-        let app_matches = service
-            .runtime()
-            .app_categories(Some(target))?
-            .into_iter()
-            .any(|category| category.name == target);
-        let shell_categories = service.runtime().shell_categories(None)?;
-        let shell_matches = shell_categories.iter().any(|category| {
-            category.name == target
-                || category
-                    .files
-                    .iter()
-                    .any(|file| file.command_name == target)
-        });
+        let runtime = service.runtime();
+        let app_matches = !target.contains('/')
+            && runtime.presets().contains_category("app", target)
+            && !runtime.app_categories(Some(target))?.is_empty();
+        let shell_categories = runtime.shell_categories(None)?;
+        let shell_matches = if let Some((name, command)) = target.split_once('/') {
+            shell_categories.iter().any(|category| {
+                category.name == name
+                    && category
+                        .files
+                        .iter()
+                        .any(|file| file.command_name == command)
+            })
+        } else {
+            shell_categories.iter().any(|category| {
+                category.name == target
+                    || category
+                        .files
+                        .iter()
+                        .any(|file| file.command_name == target)
+            })
+        };
 
         match (app_matches, shell_matches) {
             (true, false) => (true, target),

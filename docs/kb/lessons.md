@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-04 — Match Shell queries to their evidence
+
+A catalog entry may need template inputs that are absent until installation. Probe the receipt
+and launcher before comparing deployed content. For available Shell shorthand, a missing App
+category is a normal lookup miss; malformed metadata in a matching category is still an error.
+Completion reads the selected configuration root and the effective category manifest, even
+when an overlay inherits the script itself. Installed update targets come from receipts, which
+can outlive their preset sources.
+
 ## 2026-12-04 — Keep preset authoring checks aligned with their inputs
 
 Shell source existence depends on the captured category tree. Check explicit references even

@@ -121,6 +121,15 @@ impl PresetSnapshot {
         })
     }
 
+    pub fn contains_category(&self, kind: &str, category: &str) -> bool {
+        let prefix = format!("{kind}/{category}/");
+        self.0
+            .effective
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(&prefix))
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = &String> {
         self.0.effective.keys()
     }
