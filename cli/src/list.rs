@@ -144,6 +144,7 @@ mod tests {
     fn app_row(category: &str, file_status: FileStatus) -> AppRow {
         AppRow {
             category: category.to_string(),
+            source: None,
             sym: "✓",
             label: category.to_string(),
             simple_label: category.to_string(),

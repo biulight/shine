@@ -25,6 +25,8 @@ pub struct AppRow {
     /// App preset category owning this row. Unlike `label`, this is stable
     /// even when a multi-file category supplies custom display names.
     pub category: String,
+    /// Source of a file row. Category rows cover all inspected files in the category.
+    pub(crate) source: Option<std::path::PathBuf>,
     pub sym: &'static str,
     pub label: String,
     pub simple_label: String,
@@ -92,6 +94,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                 let refresh_sources = manual_refresh_sources(std::iter::once(inspection));
                 rows.push(AppRow {
                     category: category.name.clone(),
+                    source: Some(inspection.file.source_rel.clone()),
                     sym,
                     label,
                     simple_label,
@@ -127,6 +130,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
             let refresh_sources = manual_refresh_sources(files.iter().copied());
             rows.push(AppRow {
                 category: category.name.clone(),
+                source: None,
                 sym,
                 label: category.name.clone(),
                 simple_label: category.name.clone(),

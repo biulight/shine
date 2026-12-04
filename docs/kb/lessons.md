@@ -9,6 +9,13 @@ need the configured global mirror path when a manual overlay takes precedence.
 A literal directory such as `~shared` stays relative after tilde expansion and resolves from the
 configuration file, including when Shine runs in a subdirectory.
 
+## 2026-12-03 — Preserve App file identity in update output
+
+Global update must show occupied destinations for installed Apps even when there are no
+pending writes. A blocked category also rules out an aggregate upgrade hint. Match detailed
+file rows by category and relative source because display names can repeat. For upgrade
+totals, distinguish cache and hook work by its effects. An ordinary source can be named `purge`.
+
 ## 2026-12-03 — Match self-uninstall candidates in their original context
 
 Bash and Zsh generate different completion code at the same managed profile path. Compare

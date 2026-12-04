@@ -151,18 +151,16 @@ impl UpdateDiffs {
         Ok(())
     }
 
-    pub(crate) async fn print_app_for_row(&self, config: &Config, label: &str) -> Result<()> {
+    pub(crate) async fn print_app_for_row(
+        &self,
+        config: &Config,
+        category: &str,
+        source: Option<&std::path::Path>,
+    ) -> Result<()> {
         for file in self.app_files.iter().filter(|file| {
-            if file.status != FileStatus::UpdateAvail {
-                return false;
-            }
-            if file.category.has_explicit_files
-                && file.category.list_mode == crate::apps::AppListMode::Files
-            {
-                app_file_label(file) == label
-            } else {
-                file.category.name == label
-            }
+            file.status == FileStatus::UpdateAvail
+                && file.category.name == category
+                && source.is_none_or(|path| file.file.source_rel == path)
         }) {
             render::print_app_update_diff(config, file).await?;
         }

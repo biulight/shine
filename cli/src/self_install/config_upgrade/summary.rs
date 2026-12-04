@@ -1,7 +1,7 @@
 //! Pure domain-specific counters and the target-upgrade result; no approval authority.
 
 use crate::{apps, colors, output, shells};
-use shine_core::lifecycle::LifecycleResultV1;
+use shine_core::lifecycle::{LifecycleEffect, LifecycleOutcomeV1, LifecycleResultV1};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -90,17 +90,19 @@ pub(super) fn changed_shell_categories(result: &shine_core::lifecycle::Lifecycle
         .len()
 }
 
-fn is_app_auxiliary_resource(resource: Option<&str>) -> bool {
-    matches!(
-        resource,
-        Some(
-            "preset-cache"
-                | "purge"
-                | "hook:post-install"
-                | "hook:post-upgrade"
-                | "artifact:teardown"
-        )
-    )
+fn is_app_file_outcome(outcome: &LifecycleOutcomeV1) -> bool {
+    // A conflict can have no effects. File names can also match cache or hook labels.
+    outcome.target.starts_with("app/")
+        && (outcome.effects.is_empty()
+            || outcome.effects.iter().any(|effect| {
+                !matches!(
+                    effect,
+                    LifecycleEffect::CacheWritten
+                        | LifecycleEffect::CacheRemoved
+                        | LifecycleEffect::CachePurged
+                        | LifecycleEffect::CodeExecuted
+                )
+            }))
 }
 
 pub(super) fn changed_app_categories(result: &shine_core::lifecycle::LifecycleResultV1) -> usize {
@@ -109,8 +111,7 @@ pub(super) fn changed_app_categories(result: &shine_core::lifecycle::LifecycleRe
         .iter()
         .filter(|outcome| {
             outcome.status == shine_core::lifecycle::LifecycleStatus::Changed
-                && outcome.target.starts_with("app/")
-                && !is_app_auxiliary_resource(outcome.resource.as_deref())
+                && is_app_file_outcome(outcome)
         })
         .map(|outcome| outcome.target.as_str())
         .collect::<std::collections::BTreeSet<_>>()
@@ -126,8 +127,7 @@ pub(super) fn preserved_app_resources(result: &shine_core::lifecycle::LifecycleR
                 outcome.status,
                 shine_core::lifecycle::LifecycleStatus::Preserved
                     | shine_core::lifecycle::LifecycleStatus::Conflict
-            ) && outcome.target.starts_with("app/")
-                && !is_app_auxiliary_resource(outcome.resource.as_deref())
+            ) && is_app_file_outcome(outcome)
         })
         .count()
 }

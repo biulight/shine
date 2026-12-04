@@ -11,6 +11,7 @@ pub(super) struct UpdateInputs {
     pub app_rows: Vec<AppRow>,
     pub app_lifecycle: LifecycleResultV1,
     pub app_inspections: Vec<AppFileInspection>,
+    pub destination_conflicts: BTreeMap<String, Vec<std::path::PathBuf>>,
     pub update_sys: Vec<SysUpdateRow>,
     pub missing_sources: Vec<(String, String)>,
 }
@@ -77,6 +78,25 @@ pub(super) async fn collect_update(
         .context("loading active App Presets for update")?;
     let (app_rows, app_lifecycle, app_inspections) =
         build_update_app_rows(service, &cats, run_generators).await?;
+    let conflicts = app_inspections
+        .iter()
+        .filter(|file| file.status == FileStatus::DestinationConflict);
+    // A file without a receipt can be new to an installed category, or belong
+    // to an uninstalled preset that happens to declare the same destination.
+    let installed = if conflicts.clone().any(|file| file.manifest_entry.is_none()) {
+        crate::core_runtime::installed_app_categories(service).await?
+    } else {
+        Vec::new()
+    };
+    let mut destination_conflicts = BTreeMap::<_, Vec<_>>::new();
+    for file in conflicts {
+        if file.manifest_entry.is_some() || installed.contains(&file.category.name) {
+            destination_conflicts
+                .entry(file.category.name.clone())
+                .or_default()
+                .push(file.file.source_rel.clone());
+        }
+    }
     let update_sys = sys::managed_inspection(service)
         .await
         .context("checking managed Sys Presets for update")?
@@ -88,6 +108,7 @@ pub(super) async fn collect_update(
         app_rows,
         app_lifecycle,
         app_inspections,
+        destination_conflicts,
         update_sys,
         missing_sources,
     })

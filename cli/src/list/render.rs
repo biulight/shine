@@ -70,12 +70,23 @@ fn print_shell_attention(rows: &[&ShellRow]) {
     println!();
 }
 
-fn print_action_hints(upgrade_targets: &[String], refresh_commands: &[String]) {
+fn print_action_hints(
+    upgrade_targets: &[String],
+    refresh_commands: &[String],
+    has_blocked_app: bool,
+) {
     if upgrade_targets.is_empty() && refresh_commands.is_empty() {
         return;
     }
     println!();
-    if !upgrade_targets.is_empty() {
+    if has_blocked_app {
+        for target in upgrade_targets {
+            println!(
+                "{}",
+                colors::dim(&update_hint_text(std::slice::from_ref(target)))
+            );
+        }
+    } else if !upgrade_targets.is_empty() {
         println!("{}", colors::dim(&update_hint_text(upgrade_targets)));
     }
     for command in refresh_commands {
@@ -154,9 +165,9 @@ fn refresh_command_hint(command: &str) -> String {
     }
 }
 
-fn app_status_run_hint(row: &AppLifecycleStatus) -> String {
+fn app_status_run_hint(row: &AppLifecycleStatus, destination_conflict: bool) -> String {
     let mut commands = Vec::new();
-    if row.upgrade_available {
+    if row.upgrade_available && !destination_conflict {
         commands.push(format!(
             "run `shine upgrade {}`",
             crate::shell_quote::command_arg(&format!("app/{}", row.category))
@@ -189,6 +200,7 @@ pub(super) async fn update(
         app_rows,
         app_lifecycle,
         app_inspections,
+        destination_conflicts,
         update_sys,
         missing_sources,
     } = inputs;
@@ -219,6 +231,7 @@ pub(super) async fn update(
         && skipped.is_empty()
         && !attention.has_attention()
         && shell_attention.is_empty()
+        && destination_conflicts.is_empty()
         && missing_sources.is_empty()
     {
         print_app_analysis(&app_inspections, diff);
@@ -230,6 +243,12 @@ pub(super) async fn update(
         service.runtime().context().overlay_dir.as_deref(),
     );
     print_shell_attention(&shell_attention);
+    for (category, files) in &destination_conflicts {
+        for source in files {
+            let target = output::escape_controls(&format!("app/{category}/{}", source.display()));
+            println!("  !  {target}  destination occupied");
+        }
+    }
     print_missing_app_sources(&missing_sources);
     print_app_analysis(
         app_inspections
@@ -238,13 +257,19 @@ pub(super) async fn update(
         diff,
     );
 
+    let shell_names = shell_categories(&update_shell);
+    let upgrade_app_names = update_app
+        .keys()
+        .filter(|category| !destination_conflicts.contains_key(**category))
+        .map(|category| (*category).to_string())
+        .collect::<Vec<_>>();
+    let sys_names = sorted_names(update_sys.iter().map(|row| row.item_id.clone()).collect());
+    let targets = update_targets(&shell_names, &upgrade_app_names, &sys_names);
     if !diff {
-        let shell_names = shell_categories(&update_shell);
         let app_names = actionable_app
             .keys()
             .map(|category| (*category).to_string())
             .collect::<Vec<_>>();
-        let sys_names = sorted_names(update_sys.iter().map(|row| row.item_id.clone()).collect());
 
         let mut separator = output::SectionSeparator::new();
         print_name_section(&mut separator, "Shell Presets", &shell_names);
@@ -264,13 +289,10 @@ pub(super) async fn update(
                 colors::dim("Run `shine update --run-generators` to check them.")
             );
         }
-        let upgrade_app_names = update_app
-            .keys()
-            .map(|category| (*category).to_string())
-            .collect::<Vec<_>>();
         print_action_hints(
-            &update_targets(&shell_names, &upgrade_app_names, &sys_names),
+            &targets,
             &refresh_commands,
+            !destination_conflicts.is_empty(),
         );
         if attention.has_failures() {
             print_generator_review(config, &app_inspections, GeneratorView::CompactList);
@@ -336,7 +358,9 @@ pub(super) async fn update(
             );
             for row in rows {
                 print_app_update_detail(row);
-                update_diffs.print_app_for_row(config, &row.label).await?;
+                update_diffs
+                    .print_app_for_row(config, &row.category, row.source.as_deref())
+                    .await?;
             }
         }
     }
@@ -362,15 +386,10 @@ pub(super) async fn update(
 
     print_generator_notice(&attention, run_generators);
     if any_update {
-        let shell_names = shell_categories(&update_shell);
-        let app_names = update_app
-            .keys()
-            .map(|category| (*category).to_string())
-            .collect::<Vec<_>>();
-        let sys_names = sorted_names(update_sys.iter().map(|row| row.item_id.clone()).collect());
         print_action_hints(
-            &update_targets(&shell_names, &app_names, &sys_names),
+            &targets,
             &refresh_commands,
+            !destination_conflicts.is_empty(),
         );
     }
     if attention.has_failures() {
@@ -404,6 +423,11 @@ pub(super) async fn status(
         missing_sources,
     } = inputs;
     let update_sys = &sys.updates;
+    let blocked_apps: BTreeSet<_> = app_inspections
+        .iter()
+        .filter(|file| file.status == FileStatus::DestinationConflict)
+        .map(|file| file.category.name.clone())
+        .collect();
     let installed_shell: Vec<&ShellRow> = shell_rows.iter().filter(|r| r.is_installed).collect();
     let all_shell: Vec<&ShellRow> = shell_rows.iter().collect();
     let installed_app: Vec<&AppRow> = app_rows
@@ -452,16 +476,7 @@ pub(super) async fn status(
     let app_statuses = if diff {
         installed_app
             .iter()
-            .map(|row| AppLifecycleStatus {
-                category: row.category.clone(),
-                detail_label: row.label.clone(),
-                sym: row.sym,
-                status_text: row.status_text,
-                file_status: row.file_status,
-                dest: row.dest.clone(),
-                upgrade_available: row.upgrade_available,
-                refresh_sources: row.refresh_sources.clone(),
-            })
+            .map(|row| AppLifecycleStatus::from(*row))
             .collect()
     } else {
         app_category_statuses(&all_app)
@@ -574,7 +589,7 @@ pub(super) async fn status(
                 String::new()
             };
 
-            let run_hint = app_status_run_hint(row);
+            let run_hint = app_status_run_hint(row, blocked_apps.contains(&row.category));
             let unchecked = failure
                 .as_ref()
                 .and_then(|counts| counts.files_by_category.get(&row.category));
@@ -600,7 +615,9 @@ pub(super) async fn status(
                 && row.file_status == FileStatus::UpdateAvail
                 && let Some(diffs) = &update_diffs
             {
-                diffs.print_app_for_row(config, &row.detail_label).await?;
+                diffs
+                    .print_app_for_row(config, &row.category, row.source.as_deref())
+                    .await?;
             }
 
             match row.file_status {

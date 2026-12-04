@@ -6125,6 +6125,109 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
     path
 }
 
+#[test]
+fn app_update_output_reports_installed_destination_conflicts() {
+    let f = sys_output_fixture();
+    write_app_fixture(&f, "demo", "old", &["settings"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    write_app_fixture(&f, "demo", "new", &["settings"]);
+    let dest = f.0.join("home/new/settings");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, "private contents").unwrap();
+    write_app_fixture(&f, "unused", "old", &["settings"]);
+    for args in [vec!["update"], vec!["update", "--diff"]] {
+        let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
+        assert!(
+            stdout.contains("app/demo/settings") && stdout.contains("destination occupied"),
+            "{stdout}"
+        );
+        for wrong in [
+            "app/unused",
+            "Nothing to update",
+            "Run `shine upgrade",
+            "private contents",
+        ] {
+            assert!(!stdout.contains(wrong), "{stdout}");
+        }
+    }
+    // The blocked category has a pending sibling. Only unaffected upgrades can run.
+    write_app_fixture(&f, "demo", "new", &["settings", "sibling"]);
+    for category in ["alpha", "beta"] {
+        let meta = write_app_fixture(&f, category, category, &["data"]);
+        f.run_expect_code(&["app", "install", category, "--yes"], 0);
+        fs::write(meta.with_file_name("data"), "changed").unwrap();
+    }
+    let stdout = String::from_utf8(f.run_expect_code(&["update", "--diff"], 0).stdout).unwrap();
+    for category in ["alpha", "beta"] {
+        assert!(
+            stdout.contains(&format!("Run `shine upgrade app/{category}`")),
+            "{stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("Run `shine upgrade`") && !stdout.contains("Run `shine upgrade app/demo`"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(dest).unwrap(), b"private contents");
+}
+
+#[test]
+fn app_update_output_matches_diffs_by_category_and_source() {
+    let f = sys_output_fixture();
+    for (category, sources) in [("first", vec!["one", "two"]), ("second", vec!["three"])] {
+        let meta = write_app_fixture(&f, category, category, &sources);
+        let text = fs::read_to_string(&meta)
+            .unwrap()
+            .replace("[[files]]", "[[files]]\ndisplay_name='Shared settings'");
+        fs::write(&meta, format!("list_mode='files'\n{text}")).unwrap();
+        f.run_expect_code(&["app", "install", category, "--yes"], 0);
+        for source in sources {
+            fs::write(meta.with_file_name(source), format!("changed-{source}\n")).unwrap();
+        }
+    }
+    for args in [
+        vec!["update", "--diff"],
+        vec!["update", "--verbose", "--diff"],
+    ] {
+        let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
+        let rows: Vec<_> = stdout.split("Shared settings").skip(1).collect();
+        assert_eq!(rows.len(), 3, "{stdout}");
+        for row in rows {
+            let dest = row.lines().next().unwrap();
+            let source = ["one", "two", "three"]
+                .into_iter()
+                .find(|name| dest.contains(name))
+                .unwrap();
+            assert_eq!(row.matches("--- Diff:").count(), 1, "{row}");
+            assert!(row.contains(&format!("+changed-{source}")), "{row}");
+        }
+    }
+}
+
+#[test]
+fn app_update_output_counts_files_named_like_cache_operations() {
+    let f = sys_output_fixture();
+    let meta = write_app_fixture(&f, "demo", "demo", &["purge"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    for (args, content) in [
+        (vec!["upgrade", "app/demo", "--yes"], "one"),
+        (vec!["upgrade", "--yes"], "two"),
+    ] {
+        fs::write(meta.with_file_name("purge"), content).unwrap();
+        let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with("Done") && line.ends_with("1 updated")),
+            "{stdout}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.0.join("home/demo/purge")).unwrap(),
+            content
+        );
+    }
+}
+
 fn configure_app_strategy(f: &Fixture, json: bool) {
     let meta = write_app_fixture(f, "demo", "demo", &["data"]);
     if json {

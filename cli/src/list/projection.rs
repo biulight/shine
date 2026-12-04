@@ -177,6 +177,7 @@ pub(super) fn shell_category_statuses(rows: &[&ShellRow]) -> Vec<ShellLifecycleS
 
 pub(super) struct AppLifecycleStatus {
     pub category: String,
+    pub source: Option<std::path::PathBuf>,
     pub detail_label: String,
     pub sym: &'static str,
     pub status_text: &'static str,
@@ -184,6 +185,22 @@ pub(super) struct AppLifecycleStatus {
     pub dest: Option<String>,
     pub upgrade_available: bool,
     pub refresh_sources: Vec<String>,
+}
+
+impl From<&AppRow> for AppLifecycleStatus {
+    fn from(row: &AppRow) -> Self {
+        Self {
+            category: row.category.clone(),
+            source: row.source.clone(),
+            detail_label: row.label.clone(),
+            sym: row.sym,
+            status_text: row.status_text,
+            file_status: row.file_status,
+            dest: row.dest.clone(),
+            upgrade_available: row.upgrade_available,
+            refresh_sources: row.refresh_sources.clone(),
+        }
+    }
 }
 
 pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus> {
@@ -201,17 +218,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
                 return None;
             }
             if rows.len() == 1 {
-                let row = rows[0];
-                return Some(AppLifecycleStatus {
-                    category: category.to_string(),
-                    detail_label: row.label.clone(),
-                    sym: row.sym,
-                    status_text: row.status_text,
-                    file_status: row.file_status,
-                    dest: row.dest.clone(),
-                    upgrade_available: row.upgrade_available,
-                    refresh_sources: row.refresh_sources.clone(),
-                });
+                return Some(AppLifecycleStatus::from(rows[0]));
             }
             let has_not_installed = rows
                 .iter()
@@ -255,6 +262,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
             }
             Some(AppLifecycleStatus {
                 category: category.to_string(),
+                source: None,
                 detail_label: category.to_string(),
                 sym,
                 status_text,
