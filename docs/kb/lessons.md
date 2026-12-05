@@ -1549,9 +1549,9 @@ a previously captured function so removing one false blocker cannot hide the oth
   referent without `--force`; concurrent creators could both succeed and replace each other's bytes.
 - **Cause**: the shared synchronous template writer checked `Path::exists()` before unconditional
   `std::fs::write`. The check followed links and did not reserve the destination.
-- **Fix**: use exclusive `create_new` for non-force creation, retain the existing conflict diagnostic,
-  and leave explicit force behavior unchanged. This preserves the public synchronous API; it is not
-  a new durable atomic-publication or crash-recovery contract.
+- **Fix**: exclusive creation closed the concurrent overwrite race. A later write-failure regression
+  showed that creating the final path directly could leave a partial template. The synchronous writer
+  now stages the complete file and publishes it exclusively or atomically replaces it with `--force`.
 - **Coverage**: native dangling-link preservation, concurrent single-winner/exact-byte checks, and
   all three real CLI template entry points. Existing create/refuse/force tests remain independent.
 
@@ -2399,8 +2399,8 @@ Newest first. Cite the fixing commit. Add an entry whenever a bug's cause was no
 
 - **Symptom**: instruction audit found unisolated `preset new`/`copy` commands in a skill promising
   to leave active Shine configuration untouched.
-- **Root cause**: `main.rs` dispatches both commands after `Config::load_or_init()`; source creation
-  can therefore initialize live config before the later isolated dry-run.
+- **Root cause**: both commands originally ran after `Config::load_or_init()`, so scaffolding could
+  initialize live config before the later isolated dry-run. Both now run before config loading.
 - **Fix**: use task-local temporary `SHINE_CONFIG_DIR` for scaffolding as well as runtime checks.
 - **Rule**: inspect command routing for initialization effects; a command that writes only workspace
   sources in its handler is not necessarily isolated at the CLI entry point.

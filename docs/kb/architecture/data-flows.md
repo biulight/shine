@@ -1572,8 +1572,11 @@ General initialization creates only managed preset directories. An explicitly se
 presets directory awaiting first use, yields an empty catalog. Full-external mode permits a catalog
 link to a regular file and resolves relative links from the opened directory.
 Export still selects embedded assets plus overlay, even with a full external source; it does not export that external tree. `preset copy` and Core bootstrap use the
-pristine embedded APIs. All extraction retains the same output-root, link, permission and atomic
-publication checks. These CLI readers are live views; Core lifecycle execution continues to use
+pristine embedded APIs. Template creation and built-in copy run before config loading.
+Copy and export check selected output entries and parent types before writing the first file,
+then recheck at publication. New overlay output files take executable intent from the same open
+file as their bytes. Template creation stages the complete file before exclusive publication or
+forced replacement. These CLI readers are live views; Core lifecycle execution continues to use
 host-captured immutable snapshots. Catalog and desired-state operations require explicitly selected roots;
 receipt-based inventory, uninstall and recovery can read installed state after a source moves. Runtime capture and authoring traverse opened directories, take
 bytes and executable intent from each open file, and check that logical paths form a relative tree.

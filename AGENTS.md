@@ -103,9 +103,10 @@ pnpm build
 - Add tests for meaningful behavior or safety regressions. Once required checks pass, repeat or
   broaden them only for changed code, failures, or unresolved concerns.
 - In a sandbox, add `--target-dir target` to Cargo commands that build artifacts.
-- Most CLI commands, including `preset new` and `preset copy`, can initialize config. Keep
-  ad-hoc checks under a fresh temporary `SHINE_CONFIG_DIR`, set per command. `preset validate`,
-  `lint`, `plan`, `test`, and `schema` route before config initialization and do not execute presets.
+- Keep ad-hoc checks under a fresh temporary `SHINE_CONFIG_DIR`, set per command.
+  `preset new` and `preset copy` scaffold files in the working directory before config loading.
+  `preset validate`, `lint`, `plan`, `test`, and `schema` also run before config initialization
+  and do not execute presets.
 - `SHINE_CONFIG_DIR` overrides both Shine state and presets; runtime presets live under
   `$SHINE_CONFIG_DIR/presets/`. `SHINE_PRESETS` overrides only presets. Copy the category under test
   into the isolated tree before runtime list/info/dry-run checks. For pristine embedded metadata,

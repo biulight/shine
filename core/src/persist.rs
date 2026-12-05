@@ -206,79 +206,85 @@ pub async fn finalize_temp_new(temp: &Path, dest: &Path) -> Result<()> {
 async fn replace_synced(temp: &Path, dest: &Path, replace_existing: bool) -> std::io::Result<()> {
     let temp = temp.to_path_buf();
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(unix)]
-        {
-            if replace_existing {
-                std::fs::rename(&temp, &dest)?;
-            } else {
-                // Linking is atomic and fails if any destination entry exists.
-                std::fs::hard_link(&temp, &dest)?;
-                std::fs::remove_file(&temp)?;
-            }
-            let parent = dest
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            std::fs::File::open(parent)?.sync_all()?;
-            let source_parent = temp
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if source_parent != parent {
-                std::fs::File::open(source_parent)?.sync_all()?;
-            }
-            Ok(())
+    tokio::task::spawn_blocking(move || replace_synced_blocking(&temp, &dest, replace_existing))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+pub(crate) fn replace_synced_blocking(
+    temp: &Path,
+    dest: &Path,
+    replace_existing: bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if replace_existing {
+            std::fs::rename(temp, dest)?;
+        } else {
+            // Linking is atomic and fails if any destination entry exists.
+            std::fs::hard_link(temp, dest)?;
+            std::fs::remove_file(temp)?;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-            }
-            let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
-                let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
-                if value.contains(&0) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "path contains NUL",
-                    ));
-                }
-                value.push(0);
-                Ok(value)
-            };
-            // std canonicalization supplies verbatim paths, retaining long-path support.
-            let existing = encode(&std::fs::canonicalize(&temp)?)?;
-            let parent = dest
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let name = dest.file_name().ok_or_else(|| {
-                std::io::Error::new(
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+        let source_parent = temp
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if source_parent != parent {
+            std::fs::File::open(source_parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
+            let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if value.contains(&0) {
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "destination has no filename",
-                )
-            })?;
-            let new = encode(&std::fs::canonicalize(parent)?.join(name))?;
-            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-            let flags = MOVEFILE_WRITE_THROUGH
-                | if replace_existing {
-                    MOVEFILE_REPLACE_EXISTING
-                } else {
-                    0
-                };
-            // Never unlink the destination; request completion of the move on disk.
-            // SAFETY: both buffers are NUL-terminated and live for this call.
-            if unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), flags) } == 0 {
-                return Err(std::io::Error::last_os_error());
+                    "path contains NUL",
+                ));
             }
-            Ok(())
+            value.push(0);
+            Ok(value)
+        };
+        // std canonicalization supplies verbatim paths, retaining long-path support.
+        let existing = encode(&std::fs::canonicalize(temp)?)?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = dest.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination has no filename",
+            )
+        })?;
+        let new = encode(&std::fs::canonicalize(parent)?.join(name))?;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let flags = MOVEFILE_WRITE_THROUGH
+            | if replace_existing {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                0
+            };
+        // Never unlink the destination; request completion of the move on disk.
+        // SAFETY: both buffers are NUL-terminated and live for this call.
+        if unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), flags) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
-    })
-    .await
-    .map_err(std::io::Error::other)?
+        Ok(())
+    }
 }
 
 /// Loads and parses a TOML file at `path`, or returns `T::default()` if it

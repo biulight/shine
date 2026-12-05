@@ -92,6 +92,33 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     }
 
     if let Commands::Preset {
+        command:
+            PresetCommands::New {
+                kind,
+                unrestricted,
+                force,
+            },
+    } = &cli.command
+    {
+        match kind {
+            PresetTemplateKind::App => apps::handle_init_template(*force, *unrestricted).await?,
+            PresetTemplateKind::Shell => {
+                shells::handle_init_template(*force, *unrestricted).await?
+            }
+            PresetTemplateKind::Sys => sys::handle_init_template(*force, *unrestricted).await?,
+        }
+        return Ok(std::ops::ControlFlow::Break(()));
+    }
+
+    if let Commands::Preset {
+        command: PresetCommands::Copy(cmd),
+    } = &cli.command
+    {
+        Box::pin(handle_preset_copy(&cmd.target, cmd.force)).await?;
+        return Ok(std::ops::ControlFlow::Break(()));
+    }
+
+    if let Commands::Preset {
         command: PresetCommands::Schema { format },
     } = &cli.command
     {

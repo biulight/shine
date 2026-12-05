@@ -222,16 +222,15 @@ impl PresetExport<'_> {
             overwrite,
         )
         .await?;
-        extract_matching(
-            paths,
-            |_| true,
+        extract_files(
+            paths.iter().map(String::as_str),
             |path| {
                 if let Some(overlay) = &self.overlay
                     && self.overrides.contains(path)
                 {
-                    overlay.read(Path::new(path))
+                    overlay.read_with_mode(Path::new(path))
                 } else {
-                    embedded_export_bytes(path)
+                    embedded_export_file(path)
                 }
             },
             target_dir,
@@ -241,8 +240,9 @@ impl PresetExport<'_> {
     }
 }
 
-fn embedded_export_bytes(path: &str) -> Result<Vec<u8>> {
+fn embedded_export_file(path: &str) -> Result<(Vec<u8>, bool)> {
     read_embedded_asset_bytes(path)
+        .map(|bytes| (bytes, path.ends_with(".sh")))
         .with_context(|| format!("preset asset missing: {}", escape_controls(path)))
 }
 
@@ -252,22 +252,23 @@ pub async fn extract_embedded_prefix(
     target_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
-    let normalized = prefix.trim_end_matches('/');
-    let filter = format!("{normalized}/");
-    extract_matching(
-        embedded_asset_paths(""),
-        |p| p.starts_with(filter.as_str()),
-        embedded_export_bytes,
+    let paths = if prefix.trim_end_matches('/').is_empty() {
+        Vec::new()
+    } else {
+        embedded_asset_paths(prefix)
+    };
+    extract_files(
+        paths.iter().map(String::as_str),
+        embedded_export_file,
         target_dir,
         overwrite,
     )
     .await
 }
 
-async fn extract_matching(
-    paths: impl IntoIterator<Item = String>,
-    predicate: impl Fn(&str) -> bool,
-    read: impl Fn(&str) -> Result<Vec<u8>>,
+async fn extract_files<'a>(
+    paths: impl Iterator<Item = &'a str> + Clone,
+    read: impl Fn(&str) -> Result<(Vec<u8>, bool)>,
     target_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
@@ -281,28 +282,33 @@ async fn extract_matching(
         overwritten: Vec::new(),
     };
 
-    for relative in paths {
-        let relative = relative.as_str();
-
+    // Check every selected destination before publishing the first file.
+    for relative in paths.clone() {
         if !is_safe_asset_path(relative) {
             bail!("Unsafe asset path rejected: {relative}");
         }
-
-        if !predicate(relative) {
-            continue;
-        }
-
+        let dest = root.join(relative);
+        check_extraction_parents(&root, &dest, false).await?;
+        extraction_file_metadata(&dest).await?;
+    }
+    for relative in paths {
         let dest = root.join(relative);
         let reported_dest = target_dir.join(relative);
 
-        prepare_extraction_parents(&root, &dest).await?;
+        check_extraction_parents(&root, &dest, true).await?;
         let previous = extraction_file_metadata(&dest).await?;
         if previous.is_some() && !overwrite {
             report.skipped.push(reported_dest);
             continue;
         }
 
-        let file = read(relative)?;
+        let (file, source_executable) = read(relative)?;
+        // Only fresh destinations take source intent. Overwrites keep the legacy .sh +x rule.
+        let executable = if previous.is_some() {
+            relative.ends_with(".sh")
+        } else {
+            source_executable
+        };
 
         if !write_extracted_file(
             &root,
@@ -310,7 +316,7 @@ async fn extract_matching(
             &file,
             previous.as_ref(),
             overwrite,
-            relative.ends_with(".sh"),
+            executable,
         )
         .await?
         {
@@ -340,7 +346,7 @@ fn is_extraction_link(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-async fn prepare_extraction_parents(root: &Path, dest: &Path) -> Result<()> {
+async fn check_extraction_parents(root: &Path, dest: &Path, create_missing: bool) -> Result<()> {
     let mut current = root.to_path_buf();
     let root_metadata = fs::symlink_metadata(root).await?;
     if !root_metadata.is_dir() || is_extraction_link(&root_metadata) {
@@ -355,19 +361,26 @@ async fn prepare_extraction_parents(root: &Path, dest: &Path) -> Result<()> {
             bail!("invalid preset output component");
         }
         current.push(component);
-        match fs::create_dir(&current).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "creating {}",
-                        escape_controls(&current.display().to_string())
-                    )
-                });
+        let metadata = match fs::symlink_metadata(&current).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create_missing {
+                    return Ok(());
+                }
+                if let Err(error) = fs::create_dir(&current).await
+                    && error.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "creating {}",
+                            escape_controls(&current.display().to_string())
+                        )
+                    });
+                }
+                fs::symlink_metadata(&current).await?
             }
-        }
-        let metadata = fs::symlink_metadata(&current).await?;
+            Err(error) => return Err(error.into()),
+        };
         if !metadata.is_dir() || is_extraction_link(&metadata) {
             bail!(
                 "preset output parent must not be a link or special file: {}",
@@ -408,7 +421,7 @@ async fn write_extracted_file(
     executable: bool,
 ) -> Result<bool> {
     use tokio::io::AsyncWriteExt;
-    prepare_extraction_parents(root, dest).await?;
+    check_extraction_parents(root, dest, true).await?;
     let temp_path = dest.with_file_name(format!(".shine-extract-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -436,7 +449,7 @@ async fn write_extracted_file(
     drop(file);
     // Recheck after staging; publication replaces the directory entry instead
     // of following a leaf symlink or modifying another name of a hard link.
-    prepare_extraction_parents(root, dest).await?;
+    check_extraction_parents(root, dest, true).await?;
     let current = extraction_file_metadata(dest).await?;
     if !overwrite && current.is_some() {
         return Ok(false);
@@ -578,10 +591,9 @@ mod tests {
             } else {
                 symlink(&victim, target.join("app/demo/config")).unwrap();
             }
-            let result = extract_matching(
-                ["app/demo/config".to_string()],
-                |_| true,
-                |_| Ok(b"preset contents".to_vec()),
+            let result = extract_files(
+                std::iter::once("app/demo/config"),
+                |_| Ok((b"preset contents".to_vec(), false)),
                 &target,
                 force,
             )
@@ -611,10 +623,9 @@ mod tests {
         fs::hard_link(&outside, target.join("config"))
             .await
             .unwrap();
-        extract_matching(
-            ["config".to_string()],
-            |_| true,
-            |_| Ok(b"preset contents".to_vec()),
+        extract_files(
+            std::iter::once("config"),
+            |_| Ok((b"preset contents".to_vec(), false)),
             &target,
             true,
         )
@@ -634,10 +645,9 @@ mod tests {
         let first = vec![b'a'; 64 * 1024];
         let second = vec![b'b'; 64 * 1024];
         let extract = |contents: Vec<u8>| {
-            extract_matching(
-                ["config".to_string()],
-                |_| true,
-                move |_| Ok(contents.clone()),
+            extract_files(
+                std::iter::once("config"),
+                move |_| Ok((contents.clone(), false)),
                 &root,
                 false,
             )
@@ -664,10 +674,9 @@ mod tests {
             fs::set_permissions(&dest, std::fs::Permissions::from_mode(original))
                 .await
                 .unwrap();
-            extract_matching(
-                [name.to_string()],
-                |_| true,
-                |_| Ok(b"new".to_vec()),
+            extract_files(
+                std::iter::once(name),
+                |path| Ok((b"new".to_vec(), path.ends_with(".sh"))),
                 &root,
                 true,
             )
@@ -698,10 +707,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let result = extract_matching(
-            ["shell/config".to_string()],
-            |_| true,
-            |_| Ok(b"preset".to_vec()),
+        let result = extract_files(
+            std::iter::once("shell/config"),
+            |_| Ok((b"preset".to_vec(), false)),
             &target,
             true,
         )

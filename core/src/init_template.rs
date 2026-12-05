@@ -12,26 +12,47 @@ pub fn write_shine_toml_template(
     template: &str,
 ) -> Result<(PathBuf, bool)> {
     let path = dir.join("shine.toml");
-    if !force {
-        // Enforce no-overwrite at creation, including dangling links and late arrivals.
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                bail!("shine.toml already exists; use --force to overwrite");
-            }
-            Err(error) => return Err(error).with_context(|| format!("writing {}", path.display())),
-        };
-        file.write_all(template.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
-        return Ok((path, false));
+    const EXISTS: &str = "shine.toml already exists; use --force to overwrite";
+    let context = || format!("writing {}", path.display());
+    let previous = match std::fs::symlink_metadata(&path) {
+        Ok(_) if !force => bail!(EXISTS),
+        Ok(metadata) if metadata.is_file() || metadata.is_symlink() => Some(metadata),
+        Ok(_) => bail!("{} must be a regular file", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(context),
+    };
+    let overwritten = previous.is_some();
+    // Force replaces the directory entry. Only a regular file supplies permissions.
+    let permissions = previous
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.permissions());
+    let temp = dir.join(format!(".shine-write-{}", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = &permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(mode.mode());
     }
-    let exists = path.exists();
-    std::fs::write(&path, template).with_context(|| format!("writing {}", path.display()))?;
-    Ok((path, exists))
+    let mut file = options.open(&temp).with_context(context)?;
+    let staged = (|| {
+        file.write_all(template.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) =
+        staged.and_then(|()| crate::persist::replace_synced_blocking(&temp, &path, force))
+    {
+        let _ = std::fs::remove_file(&temp);
+        if !force && error.kind() == std::io::ErrorKind::AlreadyExists {
+            bail!(EXISTS);
+        }
+        return Err(error).with_context(context);
+    }
+    Ok((path, overwritten))
 }
 
 #[cfg(test)]

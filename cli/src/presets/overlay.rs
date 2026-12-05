@@ -145,13 +145,17 @@ impl<'a> Overlay<'a> {
     }
 
     pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>> {
-        let read = || -> Result<Vec<u8>> {
+        self.read_with_mode(path).map(|(bytes, _)| bytes)
+    }
+
+    pub(super) fn read_with_mode(&self, path: &Path) -> Result<(Vec<u8>, bool)> {
+        let read = || {
             let parent = open_asset_directory(
                 &self.root,
                 path.parent().context("overlay path has no parent")?,
             )?;
             let name = path.file_name().context("overlay path has no filename")?;
-            read_regular(&parent, name)
+            shine_core::runtime::read_preset_file_at(&parent, name)
         };
         read().with_context(|| format!("reading overlay file {}", self.display_path(path)))
     }

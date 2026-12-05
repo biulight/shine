@@ -2607,6 +2607,72 @@ fn init_encodes_prompt_and_result_preserving_consent_and_project_path() {
 }
 
 #[test]
+fn preset_scaffolding_ignores_runtime_config_and_creates_no_state() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.config.toml"), "").unwrap();
+    fs::write(fixture.0.join("shine.env.toml"), "broken = [").unwrap();
+    for (args, path) in [
+        (["preset", "new", "app"], "shine.toml"),
+        (["preset", "copy", "app/git"], "app/git/shine.toml"),
+    ] {
+        fixture.run_expect_code(&args, 0);
+        let contents = fs::read_to_string(fixture.0.join(path)).unwrap();
+        toml::from_str::<toml::Table>(&contents).unwrap();
+        assert!(!fixture.0.join("state").exists());
+    }
+    let export = fixture.run_expect_code(&["preset", "export", "out"], 1);
+    assert!(
+        String::from_utf8_lossy(&export.stderr).contains("shine.env.toml"),
+        "{export:?}"
+    );
+    assert!(!fixture.0.join("out").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn preset_new_write_failure_preserves_both_existing_and_absent_templates() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    let work = fixture.0.join("work");
+    fs::create_dir(&work).unwrap();
+    let path = work.join("shine.toml");
+    let original = b"original template\n";
+    for force in [false, true] {
+        let mut command = fixture.command();
+        command.current_dir(&work).args(["preset", "new", "app"]);
+        if force {
+            fs::write(&path, original).unwrap();
+            command.arg("--force");
+        }
+        // Limit only the CLI child so a partial write fails with an I/O error.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 128,
+                    rlim_max: 128,
+                };
+                if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("shine.toml"),
+            "{output:?}"
+        );
+        assert_eq!(fs::read_dir(&work).unwrap().count(), usize::from(force));
+        if force {
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn preset_new_encodes_paths_preserving_template_and_force_policy() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -2647,6 +2713,11 @@ fn preset_new_encodes_paths_preserving_template_and_force_policy() {
         let path = work.join("shine.toml");
         let template = fs::read(&path).unwrap();
         fs::write(&path, b"unrelated user content\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
         let refused = fixture
             .command()
             .current_dir(&work)
@@ -2677,6 +2748,14 @@ fn preset_new_encodes_paths_preserving_template_and_force_policy() {
         );
         assert_eq!(text.lines().count(), 1, "{text:?}");
         assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
         assert_eq!(fs::read(path).unwrap(), template);
     }
     assert_eq!(
@@ -9961,6 +10040,82 @@ fn preset_failures_escape_operands_and_preserve_source_configuration() {
     assert_eq!(
         fs::read_to_string(state.join("config.toml")).unwrap(),
         config
+    );
+}
+
+#[test]
+fn preset_extraction_checks_destination_types_before_writing() {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("app/git");
+    fs::create_dir_all(category.join("shine.toml")).unwrap();
+    let gitconfig = category.join("gitconfig");
+    fs::write(&gitconfig, b"local changes").unwrap();
+    let copy = fixture.run_expect_code(&["preset", "copy", "app/git", "--force"], 1);
+    assert!(
+        String::from_utf8_lossy(&copy.stderr).contains("shine.toml"),
+        "{copy:?}"
+    );
+    assert_eq!(fs::read(&gitconfig).unwrap(), b"local changes");
+
+    let out = fixture.0.join("export");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("sys"), b"existing file").unwrap();
+    let export = fixture.run_expect_code(&["preset", "export", "export"], 1);
+    assert!(
+        String::from_utf8_lossy(&export.stderr).contains("sys"),
+        "{export:?}"
+    );
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(fs::read(out.join("sys")).unwrap(), b"existing file");
+}
+
+#[cfg(unix)]
+#[test]
+fn preset_export_uses_overlay_executable_intent_for_new_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let overlay = fixture.0.join("overlay");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&overlay).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        format!(
+            "schema_version = 2\npresets_overlay_dir = {}\n",
+            toml::Value::String(overlay.to_string_lossy().into_owned())
+        ),
+    )
+    .unwrap();
+    for (name, mode) in [("helper", 0o755), ("library.sh", 0o644)] {
+        let path = overlay.join(name);
+        fs::write(&path, name).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fixture.run_expect_code(&["preset", "export", "out"], 0);
+    let out = fixture.0.join("out");
+    for (name, executable) in [("helper", true), ("library.sh", false)] {
+        let path = out.join(name);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o111 != 0,
+            executable,
+            "{name}"
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), name);
+    }
+    let existing = out.join("helper");
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
+    fixture.run_expect_code(&["preset", "export", "out", "--force"], 0);
+    assert_eq!(
+        fs::metadata(existing).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::metadata(out.join("library.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0o111
     );
 }
 

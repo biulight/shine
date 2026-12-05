@@ -3,15 +3,7 @@ use super::*;
 
 pub(super) async fn dispatch(config: &Config, command: PresetCommands) -> Result<()> {
     match command {
-        PresetCommands::New {
-            kind,
-            unrestricted,
-            force,
-        } => match kind {
-            PresetTemplateKind::App => apps::handle_init_template(force, unrestricted).await,
-            PresetTemplateKind::Shell => shells::handle_init_template(force, unrestricted).await,
-            PresetTemplateKind::Sys => sys::handle_init_template(force, unrestricted).await,
-        },
+        PresetCommands::New { .. } | PresetCommands::Copy(_) => unreachable!(),
         PresetCommands::Schema { .. } => unreachable!(),
         PresetCommands::Validate { .. } => unreachable!(),
         PresetCommands::Lint { .. } => unreachable!(),
@@ -22,7 +14,6 @@ pub(super) async fn dispatch(config: &Config, command: PresetCommands) -> Result
         PresetCommands::Export(cmd) => {
             Box::pin(handle_preset_export(config, cmd.dir, cmd.force)).await
         }
-        PresetCommands::Copy(cmd) => Box::pin(handle_preset_copy(&cmd.target, cmd.force)).await,
         PresetCommands::Link(cmd) => {
             Box::pin(handle_preset_link(config, cmd.path, cmd.create, cmd.live)).await
         }
