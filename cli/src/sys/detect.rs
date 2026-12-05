@@ -7,6 +7,16 @@ pub async fn detect_os_id() -> Result<String> {
     detect_os_id_from(std::env::consts::OS, os_release.as_deref())
 }
 
+// Completion runs before Tokio starts.
+pub(crate) fn completion_os_id() -> Result<String> {
+    let release = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/etc/os-release").ok()
+    } else {
+        None
+    };
+    detect_os_id_from(std::env::consts::OS, release.as_deref())
+}
+
 fn detect_os_id_from(os: &str, os_release: Option<&str>) -> Result<String> {
     match os {
         "macos" => Ok("macos".to_string()),

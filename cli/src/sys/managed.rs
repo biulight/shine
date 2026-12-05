@@ -180,7 +180,7 @@ pub(crate) async fn managed_inspection(
     managed_inspection_for_os(service, &os_id).await
 }
 
-pub(super) async fn managed_inspection_for_os(
+async fn managed_inspection_for_os(
     service: &crate::core_runtime::ConfiguredFrontend,
     os_id: &str,
 ) -> Result<shine_core::frontend::SysInspection> {

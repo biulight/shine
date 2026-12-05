@@ -5169,23 +5169,161 @@ async fn sys_shell_selection_fixture() -> (Fixture, String) {
     (fixture, os)
 }
 
+fn write_sys_query_records(fixture: &Fixture, records: &[(&str, &str, bool)]) {
+    let mut manifest = shine_core::runtime::SysRunManifest::default();
+    for &(os, id, managed) in records {
+        manifest.entries.push(shine_core::runtime::SysRunEntry {
+            os_id: os.into(),
+            item_id: id.into(),
+            label: id.into(),
+            status: shine_core::runtime::SysItemStatus::Installed,
+            detail: "recorded detail".into(),
+            updated_at: "fixture".into(),
+            managed,
+            profile_enabled: true,
+            receipt: None,
+        });
+    }
+    fs::write(
+        fixture.0.join("state/sys-manifest.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sys_query_only_full_catalog_parses_foreign_manifests() {
+    let (fixture, _) = sys_shell_selection_fixture().await;
+    let foreign = fixture.0.join("state/presets/sys/foreign-os");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("shine.toml"), "version = [").unwrap();
+    for args in [
+        &["sys", "list"][..],
+        &["list", "--available", "sys"],
+        &["list", "--available"],
+        &["sys", "info", "managed"],
+        &["info", "sys/managed"],
+    ] {
+        let out = fixture.run_expect_code(args, 0);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Managed retained"),
+            "{out:?}"
+        );
+    }
+    let out = fixture.run_expect_code(&["sys", "list", "--all"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("TOML parse error"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn sys_query_item_details_only_compare_the_requested_record() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let preset = fixture.0.join("state/presets/sys").join(&os);
+    let metadata = preset.join("shine.toml");
+    let mut text = fs::read_to_string(&metadata).unwrap();
+    text.push_str("\n[[items]]\nid='broken'\nlabel='Broken'\nmode='managed'\ndriver='managed-file'\n[items.config]\nsource='missing.txt'\ntarget='~/broken'\n");
+    fs::write(metadata, text).unwrap();
+    write_sys_query_records(&fixture, &[(&os, "managed", true), (&os, "broken", true)]);
+    let before = upgrade_tree_state(&fixture.0);
+    let out = fixture.run_expect_code(&["sys", "info", "managed"], 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("Pending") && text.contains("desired managed file state"),
+        "{text}"
+    );
+    let out = fixture.run_expect_code(&["sys", "info", "broken"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing.txt"),
+        "{out:?}"
+    );
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
+#[tokio::test]
+async fn sys_query_status_reads_records_after_project_preset_moves() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    fs::write(
+        fixture.0.join("shine.config.toml"),
+        "presets_dir='state/presets'\n",
+    )
+    .unwrap();
+    write_sys_query_records(&fixture, &[(&os, "retired", true)]);
+    let expected = fixture.run_expect_code(&["sys", "status"], 0).stdout;
+    assert!(String::from_utf8_lossy(&expected).contains("retired"));
+    fs::rename(fixture.0.join("state/presets"), fixture.0.join("moved")).unwrap();
+    let before = upgrade_tree_state(&fixture.0);
+    assert_eq!(
+        fixture.run_expect_code(&["sys", "status"], 0).stdout,
+        expected
+    );
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+    fs::write(
+        fixture.0.join("state/sys-manifest.toml"),
+        "schema_version=999\n",
+    )
+    .unwrap();
+    let err = fixture.run_expect_code(&["sys", "status"], 1).stderr;
+    assert!(String::from_utf8_lossy(&err).contains("schema version 999"));
+}
+
+#[tokio::test]
+async fn sys_query_completion_matches_current_os_and_subcommand() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let foreign = fixture.0.join("state/presets/sys/foreign-os");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("shine.toml"), "version=2\n[[items]]\nid='foreign-only'\nlabel='foreign'\nmode='managed'\ndriver='managed-file'\n[items.config]\nsource='data'\ntarget='~/data'\n").unwrap();
+    write_sys_query_records(
+        &fixture,
+        &[
+            (&os, "retired", true),
+            (&os, "old-profile", false),
+            ("foreign-os", "foreign-record", true),
+        ],
+    );
+    let before = upgrade_tree_state(&fixture.0);
+    for (args, expected) in [
+        (
+            &["sys", "info", ""][..],
+            vec!["managed", "plain", "shared", "zsh-only"],
+        ),
+        (
+            &["sys", "bootstrap", ""],
+            vec!["plain", "shared", "zsh-only"],
+        ),
+        (
+            &["sys", "bootstrap", "--item", ""],
+            vec!["plain", "shared", "zsh-only"],
+        ),
+        (
+            &["sys", "profile", "enable", ""],
+            vec!["shared", "zsh-only"],
+        ),
+        (
+            &["sys", "profile", "disable", ""],
+            vec!["old-profile", "shared", "zsh-only"],
+        ),
+        (&["sys", "apply", ""], vec!["managed"]),
+        (&["sys", "uninstall", ""], vec!["retired"]),
+        (
+            &["info", "sys/"],
+            vec!["sys/managed", "sys/plain", "sys/shared", "sys/zsh-only"],
+        ),
+        (&["upgrade", "sys/"], vec!["sys/managed"]),
+    ] {
+        let mut names = complete_words(&fixture, args);
+        names.retain(|name| !name.starts_with('-'));
+        names.sort();
+        assert_eq!(names, expected, "{args:?}");
+    }
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
 #[tokio::test]
 async fn sys_shell_selection_filters_all_available_list_routes_but_keeps_full_lookup() {
     let (fixture, os) = sys_shell_selection_fixture().await;
-    let mut receipts = shine_core::runtime::SysRunManifest::default();
-    receipts.entries.push(shine_core::runtime::SysRunEntry {
-        os_id: os,
-        item_id: "zsh-only".into(),
-        label: "zsh-only".into(),
-        status: shine_core::runtime::SysItemStatus::Installed,
-        detail: String::new(),
-        updated_at: "fixture".into(),
-        managed: false,
-        profile_enabled: true,
-        receipt: None,
-    });
-    let receipt_path = fixture.0.join("state/sys-manifest.toml");
-    fs::write(&receipt_path, toml::to_string(&receipts).unwrap()).unwrap();
+    write_sys_query_records(&fixture, &[(&os, "zsh-only", false)]);
     let before = upgrade_tree_state(&fixture.0);
     for args in [
         vec!["sys", "list"],

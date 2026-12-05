@@ -41,14 +41,23 @@ impl<'a> PresetAssetReader<'a> {
     }
 
     pub fn read_asset_bytes(&self, path: &str) -> Option<Vec<u8>> {
-        if !is_safe_asset_path(path) {
-            return None;
-        }
-        self.overlay_dir
-            .and_then(|root| Overlay::open(root).ok())
-            .and_then(|overlay| overlay.read(Path::new(path)).ok())
-            .or_else(|| read_embedded_asset_bytes(path))
+        read_preset_asset_bytes(path, None, self.overlay_dir)
     }
+}
+
+pub(crate) fn read_preset_asset_bytes(
+    path: &str,
+    external_root: Option<&Path>,
+    overlay_root: Option<&Path>,
+) -> Option<Vec<u8>> {
+    if !is_safe_asset_path(path) {
+        return None;
+    }
+    let read = |root| Overlay::open(root).ok()?.read(Path::new(path)).ok();
+    overlay_root.and_then(read).or_else(|| match external_root {
+        Some(root) => read(root),
+        None => read_embedded_asset_bytes(path),
+    })
 }
 
 /// Read names and the winning Shell manifests. Tab completion never needs script contents.

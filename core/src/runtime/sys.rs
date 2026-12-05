@@ -933,6 +933,12 @@ impl SysRunManifest {
         Ok(())
     }
 
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut manifest: Self = toml::from_slice(bytes).context("failed to parse sys manifest")?;
+        manifest.normalize_schema_version()?;
+        Ok(manifest)
+    }
+
     pub async fn load(
         host: &impl crate::runtime::FileSystemObservationHost,
         shine_dir: &Path,
@@ -1008,13 +1014,11 @@ pub(crate) async fn load_manifest_with_host(
     shine_dir: &Path,
 ) -> Result<SysRunManifest> {
     let path = shine_dir.join(SYS_MANIFEST_FILE);
-    let mut manifest = match host.read(&path).await {
-        Ok(bytes) => toml::from_slice(&bytes).context("failed to parse sys manifest")?,
-        Err(error) if error.is_not_found() => SysRunManifest::default(),
-        Err(error) => return Err(error.into_anyhow("failed to read sys manifest")),
-    };
-    manifest.normalize_schema_version()?;
-    Ok(manifest)
+    match host.read(&path).await {
+        Ok(bytes) => SysRunManifest::parse(&bytes),
+        Err(error) if error.is_not_found() => Ok(SysRunManifest::default()),
+        Err(error) => Err(error.into_anyhow("failed to read sys manifest")),
+    }
 }
 
 pub(crate) async fn save_manifest_with_host(

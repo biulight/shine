@@ -282,8 +282,7 @@ async fn handle_available_list(config: &Config, kind: Option<ResourceKind>) -> R
             let runtime = cli::core_runtime::into_configured_catalog(config, runtime).await?;
             apps::print_categories(&runtime.app_categories(None)?);
             println!();
-            let os = sys::detect_os_id().await?;
-            sys::print_list(config, false, Some(&os), runtime.available_sys_manifests()?)
+            sys::print_list(config, &runtime, false).await
         }
     }
 }

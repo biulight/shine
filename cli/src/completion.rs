@@ -1,7 +1,7 @@
 use crate::commands::CompletionShell;
 use clap::CommandFactory;
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use shine_core::runtime::is_git_metadata_entry;
+use shine_core::runtime::{SysItemMode, is_git_metadata_entry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 #[cfg(test)]
@@ -56,7 +56,10 @@ pub fn command() -> clap::Command {
     let app_build_categories = ArgValueCandidates::new(app_build_candidates);
     let app_unbuild_categories = ArgValueCandidates::new(app_unbuild_candidates);
     let app_refresh_categories = ArgValueCandidates::new(app_refresh_candidates);
-    let sys_items = ArgValueCandidates::new(sys_item_candidates);
+    let sys_candidates =
+        |kind| ArgValueCandidates::new(move || completion_candidates(sys_item_names(kind)));
+    let sys_init = sys_candidates(SysCandidates::Init);
+
     let resource_targets = ArgValueCandidates::new(resource_target_candidates);
     let upgrade_targets = ArgValueCandidates::new(upgrade_target_candidates);
     let installed_targets = ArgValueCandidates::new(installed_target_candidates);
@@ -117,24 +120,31 @@ pub fn command() -> clap::Command {
         })
         .mut_subcommand("sys", |cmd| {
             cmd.mut_subcommand("info", |cmd| {
-                cmd.mut_arg("item", |arg| arg.add(sys_items.clone()))
+                cmd.mut_arg("item", |arg| arg.add(sys_candidates(SysCandidates::All)))
             })
             .mut_subcommand("bootstrap", |cmd| {
-                cmd.mut_arg("items", |arg| arg.add(sys_items.clone()))
+                cmd.mut_arg("items", |arg| arg.add(sys_init.clone()))
+                    .mut_arg("exact_items", |arg| arg.add(sys_init.clone()))
             })
             .mut_subcommand("profile", |cmd| {
                 cmd.mut_subcommand("enable", |cmd| {
-                    cmd.mut_arg("item", |arg| arg.add(sys_items.clone()))
+                    cmd.mut_arg("item", |arg| arg.add(sys_candidates(SysCandidates::Enable)))
                 })
                 .mut_subcommand("disable", |cmd| {
-                    cmd.mut_arg("item", |arg| arg.add(sys_items.clone()))
+                    cmd.mut_arg("item", |arg| {
+                        arg.add(sys_candidates(SysCandidates::Disable))
+                    })
                 })
             })
             .mut_subcommand("apply", |cmd| {
-                cmd.mut_arg("item", |arg| arg.add(sys_items.clone()))
+                cmd.mut_arg("item", |arg| {
+                    arg.add(sys_candidates(SysCandidates::Managed))
+                })
             })
             .mut_subcommand("uninstall", |cmd| {
-                cmd.mut_arg("item", |arg| arg.add(sys_items.clone()))
+                cmd.mut_arg("item", |arg| {
+                    arg.add(sys_candidates(SysCandidates::Uninstall))
+                })
             })
         })
         .mut_subcommand("env", |cmd| {
@@ -382,7 +392,7 @@ fn resource_target_candidates() -> Vec<CompletionCandidate> {
         }
     }
     names.extend(
-        sys_item_names()
+        sys_item_names(SysCandidates::All)
             .into_iter()
             .map(|item| format!("sys/{item}")),
     );
@@ -392,7 +402,7 @@ fn resource_target_candidates() -> Vec<CompletionCandidate> {
 fn upgrade_target_candidates() -> Vec<CompletionCandidate> {
     let mut names = installed_target_names();
     names.extend(
-        sys_item_names()
+        sys_item_names(SysCandidates::Managed)
             .into_iter()
             .map(|item| format!("sys/{item}")),
     );
@@ -448,30 +458,68 @@ fn installed_target_names() -> BTreeSet<String> {
     names
 }
 
-fn sys_item_candidates() -> Vec<CompletionCandidate> {
-    completion_candidates(sys_item_names())
+#[derive(Clone, Copy)]
+enum SysCandidates {
+    All,
+    Init,
+    Enable,
+    Disable,
+    Managed,
+    Uninstall,
 }
 
-fn sys_item_names() -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let Some(paths) = runtime_paths() else {
-        return names;
+fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
+    let (Some(paths), Ok(os)) = (runtime_paths(), crate::sys::completion_os_id()) else {
+        return BTreeSet::new();
     };
-    if paths.preset_root.is_external() {
-        collect_fs_sys_item_names(&paths.presets_dir.join("sys"), &mut names);
-    } else {
-        for path in crate::presets::embedded_asset_paths("sys") {
-            if !path.ends_with("/shine.toml") {
-                continue;
-            }
-            if let Some(bytes) = crate::presets::read_embedded_asset_bytes(&path) {
-                collect_toml_sys_item_names(&bytes, &mut names);
+    let mut names = BTreeSet::new();
+    let mut managed_records = BTreeSet::new();
+    if matches!(kind, SysCandidates::Disable | SysCandidates::Uninstall) {
+        use shine_core::runtime::{SYS_MANIFEST_FILE, SysRunManifest};
+        if let Ok(bytes) = std::fs::read(paths.shine_dir.join(SYS_MANIFEST_FILE))
+            && let Ok(manifest) = SysRunManifest::parse(&bytes)
+        {
+            for entry in manifest.entries.into_iter().filter(|e| e.os_id == os) {
+                if entry.managed {
+                    managed_records.insert(entry.item_id);
+                } else {
+                    names.insert(entry.item_id);
+                }
             }
         }
+        if matches!(kind, SysCandidates::Uninstall) {
+            return managed_records;
+        }
     }
-    if let Some(overlay_dir) = paths.presets_overlay_dir {
-        collect_fs_sys_item_names(&overlay_dir.join("sys"), &mut names);
+    let manifest = crate::presets::read_preset_asset_bytes(
+        &format!("sys/{os}/shine.toml"),
+        paths
+            .preset_root
+            .is_external()
+            .then_some(paths.presets_dir.as_path()),
+        paths.presets_overlay_dir.as_deref(),
+    )
+    .and_then(|bytes| {
+        shine_core::runtime::parse_sys_manifest(std::str::from_utf8(&bytes).ok()?).ok()
+    });
+    if let Some(manifest) = manifest {
+        names.extend(
+            manifest
+                .items
+                .into_iter()
+                .filter(|item| match kind {
+                    SysCandidates::All => true,
+                    SysCandidates::Init => item.mode == SysItemMode::Init,
+                    SysCandidates::Enable | SysCandidates::Disable => {
+                        item.mode == SysItemMode::Init && !item.shell.is_empty()
+                    }
+                    SysCandidates::Managed => item.mode == SysItemMode::Managed,
+                    SysCandidates::Uninstall => false,
+                })
+                .map(|item| item.id),
+        );
     }
+    names.retain(|id| !managed_records.contains(id));
     names
 }
 
@@ -488,38 +536,6 @@ fn task_name_candidates() -> Vec<CompletionCandidate> {
         .map(|manifest| manifest.tasks.into_keys().collect())
         .unwrap_or_default();
     completion_candidates(names)
-}
-
-fn collect_fs_sys_item_names(root: &Path, names: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if is_git_metadata_entry(&entry.path()) {
-            continue;
-        }
-        let manifest = entry.path().join("shine.toml");
-        if let Ok(bytes) = std::fs::read(manifest) {
-            collect_toml_sys_item_names(&bytes, names);
-        }
-    }
-}
-
-fn collect_toml_sys_item_names(bytes: &[u8], names: &mut BTreeSet<String>) {
-    let Ok(content) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    let Ok(value) = toml::from_str::<toml::Value>(content) else {
-        return;
-    };
-    let Some(items) = value.get("items").and_then(toml::Value::as_array) else {
-        return;
-    };
-    names.extend(items.iter().filter_map(|item| {
-        item.get("id")
-            .and_then(toml::Value::as_str)
-            .map(str::to_string)
-    }));
 }
 
 fn completion_candidates(names: BTreeSet<String>) -> Vec<CompletionCandidate> {
@@ -637,11 +653,11 @@ mod tests {
 
         let shell = category_names("shell");
         let app = category_names("app");
-        let sys = sys_item_names();
+        let os = crate::sys::completion_os_id().unwrap();
+        let has_split_dns = matches!(os.as_str(), "macos" | "windows" | "ubuntu");
 
         assert!(shell.contains("proxy"), "shell candidates: {shell:?}");
         assert!(app.contains("starship"), "app candidates: {app:?}");
-        assert!(sys.contains("split-dns"), "sys candidates: {sys:?}");
         let shell_info = candidate_values(shell_info_candidates());
         assert!(shell_info.contains("setproxy"));
         assert!(shell_info.contains("proxy/setproxy"));
@@ -653,7 +669,7 @@ mod tests {
             cfg!(target_os = "macos")
         );
         let info = complete_values(&["shine", "info", ""]);
-        assert!(info.contains("sys/split-dns"));
+        assert_eq!(info.contains("sys/split-dns"), has_split_dns);
         assert!(info.contains("app/starship"));
         let install = complete_values(&["shine", "install", ""]);
         assert!(install.contains("shell/proxy"));
@@ -675,23 +691,22 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn write_managed_sys_manifest(root: &Path, os: &str, id: &str) {
+        let dir = root.join("sys").join(os);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shine.toml"), format!("version=2\n[[items]]\nid='{id}'\nlabel='{id}'\nmode='managed'\ndriver='managed-file'\n[items.config]\nsource='data'\ntarget='~/data'\n")).unwrap();
+    }
+
     #[test]
     fn config_dir_candidates_read_external_presets_without_creating_config() {
         let _guard = env_lock();
         let dir = temp_dir("config-dir");
-        for category in [
-            "shell/.GiT",
-            "shell/custom-shell",
-            "app/custom-app",
-            "sys/custom-os",
-        ] {
+        let os = crate::sys::completion_os_id().unwrap();
+        write_managed_sys_manifest(&dir.join("presets"), &os, "custom-sys");
+        for category in ["shell/.GiT", "shell/custom-shell", "app/custom-app"] {
             std::fs::create_dir_all(dir.join("presets").join(category)).unwrap();
         }
         for (file, contents) in [
-            (
-                "presets/sys/custom-os/shine.toml",
-                "[[items]]\nid = \"custom-sys\"\nlabel = \"Custom sys\"\n",
-            ),
             (
                 "presets/shell/custom-shell/shine.toml",
                 "[[files]]\nsource = \"tool.ts\"\nruntime = \"bun\"\ntarget = \"custom-tool\"\n",
@@ -713,7 +728,7 @@ mod tests {
         assert!(!shell.contains(".GiT"));
         assert!(shell.contains("custom-shell"));
         assert!(category_names("app").contains("custom-app"));
-        assert!(sys_item_names().contains("custom-sys"));
+        assert!(sys_item_names(SysCandidates::All).contains("custom-sys"));
         let shell_info = candidate_values(shell_info_candidates());
         assert!(shell_info.contains("custom-tool"));
         assert!(shell_info.contains("custom-shell/custom-tool"));
@@ -738,7 +753,7 @@ mod tests {
         let dir = temp_dir("external-overlay");
         let overlay = dir.join("overlay");
         for (root, name) in [(dir.join("presets"), "base"), (overlay.clone(), "extra")] {
-            for kind in ["shell", "app", "sys"] {
+            for kind in ["shell", "app"] {
                 std::fs::create_dir_all(root.join(kind).join(name)).unwrap();
             }
             std::fs::write(
@@ -752,11 +767,11 @@ mod tests {
                 "[artifact]\nscript = 'never.ts'\nteardown = 'never.ts'\n[[files]]\nsource = 'config.txt'\ngenerator = { script = 'never.ts' }\n",
             )
             .unwrap();
-            std::fs::write(
-                root.join(format!("sys/{name}/shine.toml")),
-                format!("[[items]]\nid = '{name}-item'\n"),
-            )
-            .unwrap();
+            write_managed_sys_manifest(
+                &root,
+                &crate::sys::completion_os_id().unwrap(),
+                &format!("{name}-item"),
+            );
         }
         let config = format!("presets_overlay_dir = {:?}\n", overlay.to_str().unwrap());
         std::fs::write(dir.join("config.toml"), &config).unwrap();
@@ -780,10 +795,7 @@ mod tests {
                 vec!["base", "extra"],
             ),
             (vec!["shine", "app", "refresh", ""], vec!["base", "extra"]),
-            (
-                vec!["shine", "sys", "apply", ""],
-                vec!["base-item", "extra-item"],
-            ),
+            (vec!["shine", "sys", "apply", ""], vec!["extra-item"]),
         ] {
             let values = complete_values(&args);
             for value in expected {
@@ -792,6 +804,7 @@ mod tests {
             assert!(!values.contains("proxy"), "{values:?}");
             assert!(!values.contains("starship"), "{values:?}");
             assert!(!values.contains("split-dns"), "{values:?}");
+            assert!(!values.contains("base-item"), "{values:?}");
         }
         assert_eq!(
             std::fs::read_to_string(dir.join("config.toml")).unwrap(),
@@ -827,13 +840,8 @@ mod tests {
         std::fs::create_dir_all(home.join(".shine")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         for (dir, id) in [(&overlay, "active-item"), (&other_overlay, "other-item")] {
-            std::fs::create_dir_all(dir.join("sys/macos")).unwrap();
+            write_managed_sys_manifest(dir, &crate::sys::completion_os_id().unwrap(), id);
             std::fs::create_dir_all(dir.join(format!("shell/{id}"))).unwrap();
-            std::fs::write(
-                dir.join("sys/macos/shine.toml"),
-                format!("[[items]]\nid = \"{id}\"\nlabel = \"test\"\n"),
-            )
-            .unwrap();
         }
         write_overlay_config(&home.join(".shine"), &overlay);
         write_overlay_config(&other, &other_overlay);
@@ -853,11 +861,10 @@ mod tests {
         assert!(shell.contains("proxy"));
         assert!(shell.contains("active-item"));
         assert!(!shell.contains("other-item"));
-        let sys = sys_item_names();
+        let sys = sys_item_names(SysCandidates::All);
         assert!(sys.contains("active-item"));
         assert!(!sys.contains("other-item"));
-        // Completion unions baseline IDs with overlay IDs, even for an overridden manifest.
-        assert!(sys.contains("split-dns"));
+        assert!(!sys.contains("split-dns"));
         assert!(!other.join("presets").exists());
         std::env::set_current_dir(home.parent().unwrap()).unwrap();
         std::fs::remove_dir_all(home).unwrap();

@@ -92,7 +92,10 @@ bugs. Check this list before changing the modules named in each entry.
   The available overview captures the base and active overlay once per invocation. It prints
   its Preset notes once and reads Shell, App and Sys metadata from that same snapshot in order.
   A later section's error preserves earlier output. The App-only filter matches `app list`,
-  including its notes.
+  including its notes. Default Sys lists and item lookup parse the current OS manifest; only
+  `sys list --all` parses every OS. Item details compare the selected managed record, while
+  `sys status` reads the saved results independently of preset availability. Sys completion uses
+  the effective current OS manifest for catalog targets and managed records for uninstall.
   Available Shell catalogs use the active snapshot, including built-in-plus-overlay sources.
   Without an external source or active overlay, the embedded catalog retains its state-independent
   metadata path; an invalid trust store must not block listing or change its successful exit.
