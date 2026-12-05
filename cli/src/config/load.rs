@@ -94,6 +94,20 @@ impl Config {
         Ok(config_path)
     }
 
+    /// Tasks use only the selected registry and effective home. Keep project and
+    /// preset environment layers out of task dispatch, including the run alias.
+    pub(crate) fn for_personal_tasks() -> Self {
+        let defaults = Self::default();
+        let shine_dir = preliminary_shine_dir_from_env(defaults.shine_dir());
+        Self {
+            config_path: shine_dir.join(GLOBAL_CONFIG_FILE),
+            presets_dir: shine_dir.join("presets"),
+            bin_dir: shine_dir.join("bin"),
+            shine_dir,
+            ..defaults
+        }
+    }
+
     pub async fn load_or_init() -> Result<Self> {
         Self::load_current(true).await
     }

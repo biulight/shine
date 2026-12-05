@@ -2076,6 +2076,88 @@ fn runtime_migration_notices_encode_paths_without_changing_preview_or_apply_scop
 }
 
 #[test]
+fn personal_tasks_ignore_unrelated_project_environment() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+    })).unwrap()).unwrap();
+    fs::write(f.0.join("shine.config.toml"), "").unwrap();
+    fs::write(f.0.join("shine.env.toml"), "broken = [").unwrap();
+    let command = if cfg!(windows) {
+        &["cmd.exe", "/d", "/c", "exit", "7"][..]
+    } else {
+        &["/bin/sh", "-c", "exit 7"]
+    };
+    let mut save = vec!["task", "save", "demo", "--cwd", ".", "--"];
+    save.extend_from_slice(command);
+    f.run_expect_code(&save, 0);
+    for args in [&["task", "list"][..], &["task", "info", "demo"]] {
+        let out = f.run_expect_code(args, 0);
+        assert!(String::from_utf8(out.stdout).unwrap().contains("demo"));
+    }
+    for args in [&["run", "demo"][..], &["task", "run", "demo"]] {
+        f.run_expect_code(args, 7);
+    }
+    f.run_expect_code(&["task", "delete", "demo"], 0);
+    assert!(!state.join("bin").exists());
+    assert!(!state.join("presets").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn config_dir_preserves_trailing_space_for_reads_and_writes() {
+    let f = Fixture::new();
+    for (dir, name) in [("state", "plain"), ("state ", "spaced")] {
+        let path = f.0.join(dir);
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("tasks.toml"),
+            format!("[tasks.{name}]\ncommand=['echo']\n"),
+        )
+        .unwrap();
+        fs::write(
+            path.join("config.toml"),
+            format!("schema_version=2\n[env]\nROOT_NAME='{name}'\n"),
+        )
+        .unwrap();
+        fs::write(path.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        })).unwrap()).unwrap();
+    }
+    let plain_registry = f.0.join("state/tasks.toml");
+    let before = fs::read(&plain_registry).unwrap();
+    for (args, expected) in [
+        (&["env", "get", "ROOT_NAME"][..], "spaced"),
+        (&["task", "info", "spaced"], "spaced"),
+        (
+            &["task", "save", "written", "--", "echo"],
+            "Saved task written",
+        ),
+    ] {
+        let out = f
+            .command()
+            .args(["--config-dir", "state "])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(expected),
+            "{out:?}"
+        );
+    }
+    assert!(
+        fs::read_to_string(f.0.join("state /tasks.toml"))
+            .unwrap()
+            .contains("written")
+    );
+    assert_eq!(fs::read(plain_registry).unwrap(), before);
+}
+
+#[test]
 fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing_contents() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -2090,6 +2172,9 @@ fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing
         "[tasks.demo]\ncommand=['TASK_DOCUMENT_CANARY'] invalid\n",
     ] {
         fs::write(state.join("tasks.toml"), contents).unwrap();
+        for words in [&["run", "de"][..], &["task", "info", "de"]] {
+            assert!(complete_words(&fixture, words).is_empty(), "{words:?}");
+        }
         for args in [
             vec!["task", "list"],
             vec!["task", "info", "demo"],

@@ -257,11 +257,7 @@ impl Scope {
     }
     fn from_env() -> Result<Self> {
         let home = crate::home::effective_home_dir();
-        let config = std::env::var("SHINE_CONFIG_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| PathBuf::from(crate::home::tilde_expand(v.trim())))
-            .unwrap_or_else(|| home.join(".shine"));
+        let config = crate::config::config_dir_override().unwrap_or_else(|| home.join(".shine"));
         Self::new(
             config,
             home,

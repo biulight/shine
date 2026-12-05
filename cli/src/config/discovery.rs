@@ -52,16 +52,16 @@ pub(super) fn read_minimal_config(content: &str) -> anyhow::Result<MinimalConfig
     toml::from_str(content).map_err(super::config_parse_error)
 }
 
-/// Return the shine root dir implied by `SHINE_CONFIG_DIR`, or `default` if unset.
-/// Used for a preliminary read of global config before full resolution.
+/// Whitespace-only overrides are absent; whitespace in a selected path is literal.
+pub(crate) fn config_dir_override() -> Option<PathBuf> {
+    std::env::var("SHINE_CONFIG_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| PathBuf::from(tilde_expand(&value)))
+}
+
 pub(super) fn preliminary_shine_dir_from_env(default: &Path) -> PathBuf {
-    if let Ok(val) = std::env::var("SHINE_CONFIG_DIR") {
-        let val = val.trim().to_string();
-        if !val.is_empty() {
-            return PathBuf::from(tilde_expand(&val));
-        }
-    }
-    default.to_owned()
+    config_dir_override().unwrap_or_else(|| default.to_owned())
 }
 
 pub(crate) fn resolve_config_path(path: &Path, config_dir: &Path) -> PathBuf {
@@ -257,28 +257,24 @@ pub(super) fn resolve_runtime_config_dirs(
     config_toml_presets: Option<&Path>,
     has_local_config: bool,
 ) -> (PathBuf, PathBuf, PresetRoot) {
-    if let Ok(val) = std::env::var("SHINE_CONFIG_DIR") {
-        let val = val.trim().to_string();
-        if !val.is_empty() {
-            let dir = PathBuf::from(tilde_expand(&val));
-            if !has_local_config {
-                return (dir.clone(), dir.join("presets"), PresetRoot::StateDefault);
-            }
-            if let Ok(val) = std::env::var("SHINE_PRESETS") {
-                let val = val.trim().to_string();
-                if !val.is_empty() {
-                    let presets = PathBuf::from(tilde_expand(&val));
-                    return (dir, presets, PresetRoot::Explicit);
-                }
-            }
-            if let Some(p) = config_toml_presets
-                && let Some(s) = p.to_str()
-            {
-                let presets = PathBuf::from(tilde_expand(s));
+    if let Some(dir) = config_dir_override() {
+        if !has_local_config {
+            return (dir.clone(), dir.join("presets"), PresetRoot::StateDefault);
+        }
+        if let Ok(val) = std::env::var("SHINE_PRESETS") {
+            let val = val.trim().to_string();
+            if !val.is_empty() {
+                let presets = PathBuf::from(tilde_expand(&val));
                 return (dir, presets, PresetRoot::Explicit);
             }
-            return (dir.clone(), dir.join("presets"), PresetRoot::Embedded);
         }
+        if let Some(p) = config_toml_presets
+            && let Some(s) = p.to_str()
+        {
+            let presets = PathBuf::from(tilde_expand(s));
+            return (dir, presets, PresetRoot::Explicit);
+        }
+        return (dir.clone(), dir.join("presets"), PresetRoot::Embedded);
     }
 
     if let Ok(val) = std::env::var("SHINE_PRESETS") {

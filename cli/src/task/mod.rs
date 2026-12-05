@@ -34,7 +34,7 @@ pub async fn handle_save(
     command: Vec<String>,
 ) -> Result<()> {
     validate_task_name(name)?;
-    if command.is_empty() {
+    if command.first().is_none_or(String::is_empty) {
         bail!(
             "No command provided.\n\nUsage:\n  shine task save <name> [--cwd <dir>] -- <command...>"
         );
@@ -624,6 +624,32 @@ mod tests {
         assert_eq!(manifest.get("t").unwrap().cwd, None);
 
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_program_cannot_replace_a_task_but_empty_arguments_roundtrip() {
+        let (dir, config) = task_config().await;
+        let argv = vec!["echo".into(), String::new()];
+        handle_save(&config, "demo", false, None, argv.clone())
+            .await
+            .unwrap();
+        let path = config.shine_dir().join(manifest::TASKS_FILE);
+        let before = tokio::fs::read(&path).await.unwrap();
+        let error = handle_save(&config, "demo", true, None, vec![String::new()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No command provided"));
+        assert_eq!(tokio::fs::read(path).await.unwrap(), before);
+        assert_eq!(
+            TaskManifest::load(config.shine_dir())
+                .await
+                .unwrap()
+                .get("demo")
+                .unwrap()
+                .command,
+            argv
+        );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]

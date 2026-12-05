@@ -524,15 +524,12 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
 }
 
 fn task_name_candidates() -> Vec<CompletionCandidate> {
-    #[derive(serde::Deserialize)]
-    struct Manifest {
-        #[serde(default)]
-        tasks: BTreeMap<String, toml::Value>,
-    }
+    use crate::task::manifest::{TASKS_FILE, TaskManifest};
 
-    let names = runtime_paths()
-        .and_then(|paths| std::fs::read_to_string(paths.shine_dir.join("tasks.toml")).ok())
-        .and_then(|content| toml::from_str::<Manifest>(&content).ok())
+    let config = crate::config::Config::for_personal_tasks();
+    let names = std::fs::read_to_string(config.shine_dir().join(TASKS_FILE))
+        .ok()
+        .and_then(|content| toml::from_str::<TaskManifest>(&content).ok())
         .map(|manifest| manifest.tasks.into_keys().collect())
         .unwrap_or_default();
     completion_candidates(names)

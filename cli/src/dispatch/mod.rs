@@ -56,7 +56,9 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     cli::maintenance::maybe_notify(&cli.command).await;
 
-    let config = if matches!(
+    let config = if matches!(cli.command, Commands::Task { .. } | Commands::Run(_)) {
+        Config::for_personal_tasks()
+    } else if matches!(
         cli.command,
         Commands::Env { .. }
             | Commands::Preset {

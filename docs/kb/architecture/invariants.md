@@ -1295,8 +1295,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 
 ## Personal tasks
 
-- **`tasks.toml` lives under `Config::shine_dir()`**, so it follows `SHINE_CONFIG_DIR` for free.
-  Never resolve it against `presets_dir` or `$HOME` directly — that would break test isolation.
+- **Tasks and their completions use the same registry and schema.** Resolve the effective home and
+  selected state directory without loading project or preset environment layers. A nonblank
+  configuration directory retains its literal whitespace during discovery and runtime lookup.
 - **Task mutations lock before reading the whole manifest.** Save (including duplicate checks)
   and delete hold the persistent `tasks.lock` OS guard through atomic persistence. Reuse the
   bounded operation-lock port; never unlink the lock to resolve contention. Readers need no lock.

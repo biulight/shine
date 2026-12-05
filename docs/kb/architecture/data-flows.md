@@ -1747,7 +1747,7 @@ the caller's current directory for backward compatibility. The child's exit code
 terminating signal becomes `128 + signal`), never wrapped in an anyhow error, so the task's own
 exit semantics survive Shine in the middle. `shine run <NAME>` is a top-level alias routed to the
 same handler. `task::handle_save` validates the name (`[A-Za-z0-9._-]`, letter/digit start) and
-rejects an empty command or a duplicate without `--force`; `info`/`list` render the argv back to a
+rejects a missing or empty program name, or a duplicate task without `--force`; `info`/`list` render the argv back to a
 copy-paste-safe line by shell-quoting shell-significant arguments. Save and delete acquire
 `<shine_dir>/tasks.lock` through `FileSystemHost::acquire_operation_lock` before loading the
 manifest, retain it through validation and atomic save, and release it without unlinking.

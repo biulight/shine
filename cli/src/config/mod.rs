@@ -13,8 +13,8 @@ mod load;
 mod save;
 
 pub(crate) use discovery::{
-    PresetRoot, ReadOnlyRuntimePaths, discover_migration_paths, discover_runtime_paths_read_only,
-    find_project_config, resolve_config_path,
+    PresetRoot, ReadOnlyRuntimePaths, config_dir_override, discover_migration_paths,
+    discover_runtime_paths_read_only, find_project_config, resolve_config_path,
 };
 use env_layer::deserialize_env_values;
 
