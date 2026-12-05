@@ -75,6 +75,10 @@ bugs. Check this list before changing the modules named in each entry.
   lifecycle outcomes from the inspected rows and queries all domains before printing attention.
   Status prints the Preset note and Shell attention before App/Sys queries; later errors cannot
   erase that output.
+  Canonical installed Shell targets resolve before App inspection. Compact and detailed updates
+  retain warnings for skipped App relocations and missing managed Sys items. An absent OS manifest
+  leaves its managed records visible alongside other updates; invalid metadata still fails inspection.
+  Generator failures and deferred notices use individual file inspections across list modes.
   Diff reads stay at their original presentation boundary. Manual refresh and upgrade hints remain
   distinct, generator evaluation stays opt-in, and evaluation failures render before nonzero exit.
   Detailed Shell update diffs compare the entire category snapshot against the captured effective

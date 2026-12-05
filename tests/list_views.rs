@@ -2659,6 +2659,124 @@ fn generator_failure_notices_encode_renamed_source_and_remain_read_only() {
 }
 
 #[test]
+fn update_query_generator_failure_survives_category_grouping() {
+    let fixture = Fixture::installed_app_with_generator();
+    let meta = fixture.0.join("state/presets/app/demo/shine.toml");
+    let original = fs::read_to_string(&meta).unwrap();
+    assert!(original.contains("list_mode = 'files'"));
+    let receipt = fixture.app_manifest_bytes();
+    let personal = fixture.0.join("destination/config.txt");
+    fs::write(&personal, "personal change").unwrap();
+    for mode in ["category", "files"] {
+        fs::write(
+            &meta,
+            original.replace("list_mode = 'files'", &format!("list_mode = '{mode}'")),
+        )
+        .unwrap();
+        for flags in [
+            &[][..],
+            &["--diff"],
+            &["--verbose"],
+            &["--verbose", "--diff"],
+        ] {
+            let mut args = vec!["update", "--run-generators"];
+            args.extend_from_slice(flags);
+            let out = fixture.run(&args);
+            let combined = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.status.code(), Some(1), "{args:?} {mode}: {combined}");
+            assert!(combined.contains("generator trust"), "{combined}");
+            assert!(!combined.contains("Nothing to update."), "{combined}");
+        }
+    }
+    assert_eq!(receipt, fixture.app_manifest_bytes());
+    assert_eq!(fs::read(personal).unwrap(), b"personal change");
+    assert!(!fixture.0.join("generator-ran").exists());
+}
+
+#[test]
+fn update_query_qualified_shell_ignores_unrelated_app_metadata_but_keeps_aliases() {
+    let fixture = Fixture::new();
+    let preset = fixture.write_shell_tool("tools", "# original\n");
+    success(&fixture.run(&["trust", "grant", "shell/tools/tool", "--yes"]));
+    success(&fixture.run(&["shell", "install", "tools", "--yes"]));
+    fs::write(preset.join(Fixture::TOOL_SCRIPT), "# updated\n").unwrap();
+    fixture.app(false);
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    let app = fixture.0.join("state/presets/app/demo");
+    let meta = app.join("shine.toml");
+    let aliased = fs::read_to_string(&meta).unwrap().replace(
+        "source = 'config.txt'",
+        "source = 'config.txt'\ndisplay_name = 'shell/alias'",
+    );
+    fs::write(&meta, aliased).unwrap();
+    fs::write(app.join("config.txt"), "app update\n").unwrap();
+    let alias = fixture.run(&["update", "shell/alias"]);
+    success(&alias);
+    assert!(stdout(&alias).contains("+app update"), "{alias:?}");
+
+    fs::write(meta, "metadata_schema_version = [").unwrap();
+    let receipts = fixture.0.join("state/shell-manifest.toml");
+    let before = fs::read(&receipts).unwrap();
+    for target in ["shell/tools", "shell/tools/tool"] {
+        let out = fixture.run(&["update", target]);
+        success(&out);
+        assert!(stdout(&out).contains("+# updated"), "{out:?}");
+    }
+    assert_eq!(fs::read(receipts).unwrap(), before);
+}
+
+#[test]
+fn update_query_reports_only_user_modified_files_that_would_relocate() {
+    let fixture = Fixture::new();
+    fixture.app(false);
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    let receipt = fixture.app_manifest_bytes();
+    let directory = fixture.0.join("destination");
+    let relocated = fixture.0.join("new-settings");
+    let meta = fixture.0.join("state/presets/app/demo/shine.toml");
+    let original = fs::read_to_string(&meta).unwrap();
+    fs::write(
+        &meta,
+        original.replace(
+            "source = 'config.txt'",
+            &format!(
+                "source = 'config.txt'\ndest = {:?}",
+                relocated.to_str().unwrap()
+            ),
+        ),
+    )
+    .unwrap();
+    for name in ["config.txt", "manual.txt"] {
+        fs::write(directory.join(name), "personal edits").unwrap();
+    }
+    for args in [
+        &["update"][..],
+        &["update", "--diff"],
+        &["update", "--verbose"],
+        &["update", "app/demo"],
+    ] {
+        let out = fixture.run(args);
+        success(&out);
+        let text = stdout(&out);
+        let skipped = text
+            .lines()
+            .filter(|line| line.contains("relocation skipped"))
+            .collect::<Vec<_>>();
+        assert_eq!(skipped.len(), 1, "{args:?}: {text}");
+        assert!(skipped[0].contains("demo/config.txt"), "{text}");
+        assert!(
+            !text.contains("Nothing to update.") && !text.contains("Run `shine upgrade"),
+            "{text}"
+        );
+    }
+    assert!(!relocated.exists());
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
+    for name in ["config.txt", "manual.txt"] {
+        assert_eq!(fs::read(directory.join(name)).unwrap(), b"personal edits");
+    }
+}
+
+#[test]
 fn targeted_generator_notices_follow_selected_resources() {
     let fixture = Fixture::installed_app_with_generator();
     let shell = fixture.0.join("state/presets/shell/tools");
@@ -3408,6 +3526,20 @@ async fn verbose_status_keeps_current_pending_and_missing_managed_sys_entries() 
         } else if expected == "update available" {
             fs::write(preset.join("shine.toml"), &remaining_metadata).unwrap();
         }
+    }
+    // A removed item is still recorded, but cannot supply a desired state.
+    for args in [&["update"][..], &["update", "--diff"]] {
+        let out = fixture.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains("sys/demo") && text.contains("preset missing"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("sys/other") && !text.contains("Nothing to update."),
+            "{text}"
+        );
     }
     assert_eq!(
         fs::read_to_string(fixture.0.join("state/sys-manifest.toml")).unwrap(),

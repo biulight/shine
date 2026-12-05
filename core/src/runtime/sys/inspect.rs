@@ -30,10 +30,13 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         if recorded.is_empty() {
             return Ok((installed, Vec::new(), lifecycle));
         }
-        let loaded = self.load_sys_preset(os_id).await?;
+        let items = self
+            .load_optional_sys_preset(os_id)?
+            .map(|preset| preset.manifest.items)
+            .unwrap_or_default();
         let mut updates = Vec::new();
         for entry in recorded {
-            let Some(item) = loaded.manifest.items.iter().find(|item| {
+            let Some(item) = items.iter().find(|item| {
                 item.id == entry.item_id
                     && item.mode == SysItemMode::Managed
                     && item.driver != SysDriverKind::Script

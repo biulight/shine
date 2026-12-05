@@ -6474,6 +6474,57 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
     path
 }
 
+#[tokio::test]
+async fn update_query_missing_sys_manifest_keeps_other_updates_visible() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let metadata = fixture
+        .0
+        .join("state/presets/sys")
+        .join(&os)
+        .join("shine.toml");
+    write_sys_query_records(
+        &fixture,
+        &[(&os, "managed", true), (&os, "bootstrap-only", false)],
+    );
+    let receipt_path = fixture.0.join("state/sys-manifest.toml");
+    let receipt = fs::read(&receipt_path).unwrap();
+    let app = write_app_fixture(&fixture, "demo", "app", &["prefs"]);
+    fixture.run_expect_code(&["app", "install", "demo", "--yes"], 0);
+    fs::write(app.with_file_name("prefs"), "new contents").unwrap();
+    fs::remove_file(&metadata).unwrap();
+    for args in [
+        &["update"][..],
+        &["update", "--diff"],
+        &["update", "--verbose"],
+    ] {
+        let out = fixture.run_expect_code(args, 0);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("App Configs") && text.contains("demo"),
+            "{text}"
+        );
+        assert!(
+            text.contains("managed") && text.contains("preset missing; recorded entry preserved"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("bootstrap-only") && !text.contains("Nothing to update."),
+            "{text}"
+        );
+    }
+    fs::write(metadata, "version = [").unwrap();
+    let out = fixture.run_expect_code(&["update"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("TOML parse error"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read(receipt_path).unwrap(), receipt);
+    assert_eq!(
+        fs::read(fixture.0.join("home/app/prefs")).unwrap(),
+        b"managed"
+    );
+}
+
 #[test]
 fn app_update_output_reports_installed_destination_conflicts() {
     let f = sys_output_fixture();

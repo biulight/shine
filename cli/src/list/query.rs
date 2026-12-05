@@ -1,9 +1,6 @@
 //! Ordered CLI observations. All domains read from the same captured preset source.
 use super::*;
-use shine_core::{
-    lifecycle::LifecycleResultV1,
-    runtime::{AppFileInspection, SysUpdateRow},
-};
+use shine_core::{lifecycle::LifecycleResultV1, runtime::AppFileInspection};
 
 pub(super) struct UpdateInputs {
     pub shell_rows: Vec<ShellRow>,
@@ -12,7 +9,7 @@ pub(super) struct UpdateInputs {
     pub app_lifecycle: LifecycleResultV1,
     pub app_inspections: Vec<AppFileInspection>,
     pub destination_conflicts: BTreeMap<String, Vec<std::path::PathBuf>>,
-    pub update_sys: Vec<SysUpdateRow>,
+    pub sys: shine_core::frontend::SysInspection,
     pub missing_sources: Vec<(String, String)>,
 }
 pub(super) struct StatusInputs {
@@ -97,10 +94,9 @@ pub(super) async fn collect_update(
                 .push(file.file.source_rel.clone());
         }
     }
-    let update_sys = sys::managed_inspection(service)
+    let sys = sys::managed_inspection(service)
         .await
-        .context("checking managed Sys Presets for update")?
-        .updates;
+        .context("checking managed Sys Presets for update")?;
     let missing_sources = missing_app_sources(service).await?;
     Ok(UpdateInputs {
         shell_rows,
@@ -109,7 +105,7 @@ pub(super) async fn collect_update(
         app_lifecycle,
         app_inspections,
         destination_conflicts,
-        update_sys,
+        sys,
         missing_sources,
     })
 }

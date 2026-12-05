@@ -284,22 +284,23 @@ pub(super) fn sorted_names(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
-pub(super) struct GeneratorAttention<'a> {
+pub(super) struct GeneratorAttention {
     pub not_evaluated: bool,
-    pub failures: Vec<&'a AppRow>,
+    pub failures: Vec<(String, &'static str)>,
 }
-impl<'a> GeneratorAttention<'a> {
-    pub fn from_rows(rows: &'a [AppRow]) -> Self {
+impl GeneratorAttention {
+    pub fn from_inspections(files: &[shine_core::runtime::AppFileInspection]) -> Self {
         Self {
-            not_evaluated: rows
+            not_evaluated: files
                 .iter()
-                .any(|row| row.file_status == FileStatus::GeneratorNotEvaluated),
-            failures: rows
+                .any(|file| file.status == FileStatus::GeneratorNotEvaluated),
+            failures: files
                 .iter()
-                .filter(|row| {
-                    matches!(
-                        row.file_status,
-                        FileStatus::GeneratorEvaluationFailed | FileStatus::GeneratorTrustRequired
+                .filter(|file| crate::generator_review::generator_failed(file))
+                .map(|file| {
+                    (
+                        crate::status::app_file_label(&file.category.name, &file.file),
+                        crate::status::app_status_presentation(file.status).1,
                     )
                 })
                 .collect(),

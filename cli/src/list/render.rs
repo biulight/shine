@@ -2,6 +2,7 @@
 use super::*;
 use crate::generator_review::{GeneratorView, file_unit, generator_failed, print_generator_review};
 use query::{InventoryInputs, StatusInputs, UpdateInputs};
+use shine_core::frontend::{InspectionStateV1, SysInspection};
 use shine_core::runtime::AppFileInspection;
 
 fn print_app_analysis<'a>(files: impl IntoIterator<Item = &'a AppFileInspection>, detailed: bool) {
@@ -14,7 +15,7 @@ fn print_app_analysis<'a>(files: impl IntoIterator<Item = &'a AppFileInspection>
     }
 }
 
-fn print_generator_notice(attention: &GeneratorAttention<'_>, run_generators: bool) {
+fn print_generator_notice(attention: &GeneratorAttention, run_generators: bool) {
     let GeneratorAttention {
         not_evaluated,
         failures,
@@ -32,15 +33,11 @@ fn print_generator_notice(attention: &GeneratorAttention<'_>, run_generators: bo
             )
         );
     }
-    for row in failures {
+    for (label, reason) in failures {
         println!();
         println!(
             "{}",
-            colors::yellow(&format!(
-                "! {}: {}",
-                output::escape_controls(&row.label),
-                row.status_text
-            ))
+            colors::yellow(&format!("! {}: {}", output::escape_controls(label), reason))
         );
     }
 }
@@ -56,6 +53,42 @@ fn print_missing_app_sources(items: &[(String, String)]) {
         let category_arg = crate::shell_quote::command_positionals(&[category]);
         println!("  Preview uninstall: shine app uninstall --dry-run {category_arg}");
     }
+}
+
+fn skipped_app_relocations(
+    files: &[AppFileInspection],
+) -> impl Iterator<Item = &AppFileInspection> {
+    files.iter().filter(|file| {
+        crate::status::skipped_app_relocation(
+            file.status,
+            file.manifest_entry.as_ref(),
+            file.destination.as_deref(),
+        )
+    })
+}
+
+fn print_skipped_app_relocations<'a>(files: impl Iterator<Item = &'a AppFileInspection>) {
+    for file in files {
+        let target = format!(
+            "app/{}/{}",
+            file.category.name,
+            file.file.source_rel.display()
+        );
+        println!(
+            "  !  {}  user modified; relocation skipped",
+            output::escape_controls(&target)
+        );
+    }
+}
+
+const MISSING_SYS_PRESET: &str = "preset missing; recorded entry preserved";
+
+fn sys_item_states(sys: &SysInspection) -> BTreeMap<&str, InspectionStateV1> {
+    sys.report
+        .items
+        .iter()
+        .filter_map(|item| Some((item.target.strip_prefix("sys/")?, item.state)))
+        .collect()
 }
 
 fn print_shell_attention(rows: &[&ShellRow]) {
@@ -201,9 +234,19 @@ pub(super) async fn update(
         app_lifecycle,
         app_inspections,
         destination_conflicts,
-        update_sys,
+        sys,
         missing_sources,
     } = inputs;
+    let update_sys = &sys.updates;
+    let sys_states = sys_item_states(&sys);
+    let mut missing_sys = sys
+        .installed
+        .iter()
+        .filter(|row| {
+            sys_states.get(row.item_id.as_str()) == Some(&InspectionStateV1::PresetMissing)
+        })
+        .peekable();
+    let mut relocations = skipped_app_relocations(&app_inspections).peekable();
     let UpdateView {
         mut update_shell,
         update_app,
@@ -218,7 +261,7 @@ pub(super) async fn update(
         &app_lifecycle,
         !update_sys.is_empty(),
     );
-    let attention = GeneratorAttention::from_rows(&app_rows);
+    let attention = GeneratorAttention::from_inspections(&app_inspections);
     let mut skipped = BTreeMap::new();
     if !diff && !run_generators {
         for file in &app_inspections {
@@ -231,6 +274,8 @@ pub(super) async fn update(
         && skipped.is_empty()
         && !attention.has_attention()
         && shell_attention.is_empty()
+        && missing_sys.peek().is_none()
+        && relocations.peek().is_none()
         && destination_conflicts.is_empty()
         && missing_sources.is_empty()
     {
@@ -249,7 +294,14 @@ pub(super) async fn update(
             println!("  !  {target}  destination occupied");
         }
     }
+    print_skipped_app_relocations(relocations);
     print_missing_app_sources(&missing_sources);
+    for row in missing_sys {
+        println!(
+            "  !  sys/{}  {MISSING_SYS_PRESET}",
+            output::escape_controls(&row.item_id)
+        );
+    }
     print_app_analysis(
         app_inspections
             .iter()
@@ -370,7 +422,7 @@ pub(super) async fn update(
             println!();
         }
         println!("{}", colors::bold("System Configs"));
-        for row in &update_sys {
+        for row in update_sys {
             println!(
                 "  {}  {}  {}  {}",
                 colors::symbol("↑"),
@@ -448,6 +500,7 @@ pub(super) async fn status(
         return Ok(());
     }
 
+    let attention = GeneratorAttention::from_inspections(&app_inspections);
     let summarize = run_generators && !diff;
     let failure = if summarize {
         Some(print_generator_review(
@@ -459,6 +512,7 @@ pub(super) async fn status(
         print_app_analysis(&app_inspections, true);
         None
     };
+    print_skipped_app_relocations(skipped_app_relocations(&app_inspections));
     let update_diffs = if diff {
         Some(UpdateDiffs::collect_with_app_inspections(service, app_inspections).await?)
     } else {
@@ -685,6 +739,7 @@ pub(super) async fn status(
     }
 
     if !sys.installed.is_empty() {
+        let sys_states = sys_item_states(&sys);
         if !installed_shell.is_empty() || !installed_app.is_empty() {
             println!();
         }
@@ -709,20 +764,9 @@ pub(super) async fn status(
             {
                 continue;
             }
-            let target = format!("sys/{}", row.item_id);
-            let state = sys
-                .report
-                .items
-                .iter()
-                .find(|item| item.target == target)
-                .map(|item| item.state);
-            let (symbol, status) = match state {
-                Some(shine_core::frontend::InspectionStateV1::Current) => {
-                    ("✓", "up-to-date (recorded)")
-                }
-                Some(shine_core::frontend::InspectionStateV1::PresetMissing) => {
-                    ("!", "preset missing; recorded entry preserved")
-                }
+            let (symbol, status) = match sys_states.get(row.item_id.as_str()) {
+                Some(InspectionStateV1::Current) => ("✓", "up-to-date (recorded)"),
+                Some(InspectionStateV1::PresetMissing) => ("!", MISSING_SYS_PRESET),
                 _ => ("~", "recorded"),
             };
             println!(
@@ -735,7 +779,6 @@ pub(super) async fn status(
         }
     }
 
-    let attention = GeneratorAttention::from_rows(&app_rows);
     if let Some(failure) = failure {
         return if attention.has_failures() {
             Err(failure.into())

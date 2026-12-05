@@ -21,6 +21,23 @@ use shine_core::lifecycle::LifecycleResultV1;
 pub(crate) use shine_core::runtime::InspectionChange as UpdateChange;
 pub use shine_core::runtime::InspectionFileStatus as FileStatus;
 
+pub(crate) fn app_file_label(category: &str, file: &crate::apps::AppFile) -> String {
+    file.display_name
+        .clone()
+        .unwrap_or_else(|| format!("{category}/{}", file.source_rel.display()))
+}
+
+pub(crate) fn skipped_app_relocation(
+    status: FileStatus,
+    entry: Option<&crate::install_core::AppEntry>,
+    destination: Option<&std::path::Path>,
+) -> bool {
+    status == FileStatus::UserModified
+        && entry
+            .zip(destination)
+            .is_some_and(|(entry, dest)| entry.destination != dest)
+}
+
 pub struct AppRow {
     /// App preset category owning this row. Unlike `label`, this is stable
     /// even when a multi-file category supplies custom display names.
@@ -81,9 +98,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
 
         if category.has_explicit_files && category.list_mode == AppListMode::Files {
             for inspection in files {
-                let label = inspection.file.display_name.clone().unwrap_or_else(|| {
-                    format!("{}/{}", category.name, inspection.file.source_rel.display())
-                });
+                let label = app_file_label(&category.name, &inspection.file);
                 let simple_label = if category.files.len() == 1 {
                     category.name.clone()
                 } else {
@@ -185,7 +200,7 @@ fn app_action_status_text(
     }
 }
 
-fn app_status_presentation(status: FileStatus) -> (&'static str, &'static str) {
+pub(crate) fn app_status_presentation(status: FileStatus) -> (&'static str, &'static str) {
     match status {
         FileStatus::DestinationConflict => ("!", "destination occupied"),
         FileStatus::Missing => ("!", "destination missing"),

@@ -79,6 +79,27 @@ impl UpdateDiffs {
             };
             return Self::collect_with_app_inspections(frontend, inspections).await;
         }
+        if let Some(rest) = target.strip_prefix("shell/") {
+            let shell_files = collect::collect_shell_files(&frontend).await?;
+            let (category, command) = rest
+                .split_once('/')
+                .map_or((rest, None), |(cat, cmd)| (cat, Some(cmd)));
+            let canonical = shell_files.iter().any(|file| {
+                file.category.name == category
+                    && command.is_none_or(|cmd| cmd == file.file.command_name)
+            });
+            let app_files = if canonical {
+                Vec::new()
+            } else {
+                // A qualified spelling can still be an installed App display alias.
+                collect::collect_app_files(&mut frontend, false, Vec::new()).await?
+            };
+            return Ok(Self {
+                app_files,
+                shell_files,
+                frontend,
+            });
+        }
         let inspections =
             crate::core_runtime::inspect_app_files(&mut frontend, Vec::new(), false).await?;
         Self::collect_with_app_inspections(frontend, inspections).await
@@ -166,13 +187,6 @@ impl UpdateDiffs {
         }
         Ok(())
     }
-}
-
-fn app_file_label(file: &collect::AppInfoFile) -> String {
-    file.file
-        .display_name
-        .clone()
-        .unwrap_or_else(|| format!("{}/{}", file.category.name, file.file.source_rel.display()))
 }
 
 fn app_categories_for_refs(refs: &[InfoRef]) -> Vec<String> {
@@ -454,32 +468,30 @@ fn app_update_visible(file: &collect::AppInfoFile) -> bool {
     matches!(
         file.status,
         FileStatus::UpdateAvail | FileStatus::DestinationConflict
-    ) || (file.status == FileStatus::UserModified
-        && file
-            .manifest_entry
-            .as_ref()
-            .is_some_and(|entry| entry.destination != file.destination))
+    ) || crate::status::skipped_app_relocation(
+        file.status,
+        file.manifest_entry.as_ref(),
+        Some(&file.destination),
+    )
 }
 
 fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
+    let label = escape_controls(&crate::status::app_file_label(
+        &file.category.name,
+        &file.file,
+    ));
     if file.status == FileStatus::UserModified {
-        println!(
-            "  !  {}  user modified; relocation skipped",
-            escape_controls(&app_file_label(file))
-        );
+        println!("  !  {}  user modified; relocation skipped", label);
         return;
     }
     if file.status == FileStatus::DestinationConflict {
-        println!(
-            "  !  {}  destination occupied",
-            escape_controls(&app_file_label(file))
-        );
+        println!("  !  {}  destination occupied", label);
         return;
     }
     println!(
         "  {}  {}  {}  {}  {}",
         colors::symbol("↑"),
-        escape_controls(&app_file_label(file)),
+        label,
         colors::dim("→"),
         colors::dim(&escape_controls(&path_display::format_home(
             &file.destination,
