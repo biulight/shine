@@ -252,7 +252,7 @@ async fn run_command(cli: Cli) -> Result<()> {
                 )
                 .await
             }
-            LocalCommands::Status => ssh::handle_local_status().await,
+            LocalCommands::Status => unreachable!("session status routes before config loading"),
         },
         Commands::Task { command } => match command {
             TaskCommands::Save {

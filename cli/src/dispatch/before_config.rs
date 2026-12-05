@@ -40,6 +40,14 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
         }
     }
 
+    if let Commands::Local {
+        command: LocalCommands::Status,
+    } = &cli.command
+    {
+        ssh::handle_local_status().await?;
+        return Ok(std::ops::ControlFlow::Break(()));
+    }
+
     if let Commands::MaintenanceWorker { scope, ticket } = &cli.command {
         cli::maintenance::handle_worker(scope, *ticket).await?;
         return Ok(std::ops::ControlFlow::Break(()));
@@ -233,6 +241,19 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     // advisory workers, sync overlays, or add output to `env get`.
     if let Commands::Env { command } = &cli.command {
         match command {
+            EnvCommands::Workspace(commands::EnvWorkspaceCommand {
+                command: EnvWorkspaceSubcommand::Init(cmd),
+            }) => {
+                env::workspace::handle_init_from_dotenv(
+                    cmd.from_dotenv,
+                    &cmd.mode,
+                    &cmd.secret,
+                    cmd.force,
+                    cmd.dry_run,
+                )
+                .await?;
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
             EnvCommands::List { reveal } => {
                 env::commands::handle_list(&Config::load_read_only().await?, *reveal).await?;
                 return Ok(std::ops::ControlFlow::Break(()));

@@ -180,14 +180,17 @@ pub(super) async fn init_from_dotenv_at(
     let workspace = root.join(WORKSPACE_FILE);
     planned.push((workspace, render_workspace(&modes)));
     for (path, _) in &planned {
-        if !force {
-            match tokio::fs::symlink_metadata(path).await {
-                Ok(_) => bail!(
-                    "{} already exists; rerun with --force to replace generated files",
-                    path.display()
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("inspecting import destination"),
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) if !force => bail!(
+                "{} already exists; rerun with --force to replace generated files",
+                path.display()
+            ),
+            Ok(meta) if meta.is_file() || meta.is_symlink() => {}
+            Ok(_) => bail!("cannot replace import destination {path:?}: expected a file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspecting import destination {path:?}"));
             }
         }
     }
@@ -275,10 +278,13 @@ pub(super) fn dotenv_sources(root: &Path, modes: &[String]) -> Vec<(PathBuf, Pat
         (root.join(".env.local"), root.join(".env.local.shine.toml")),
     ];
     for mode in modes {
-        files.push((
-            root.join(format!(".env.{mode}")),
-            root.join(format!(".env.{mode}.shine.toml")),
-        ));
+        // The shared .env.local entry already covers the base file for mode "local".
+        if mode != "local" {
+            files.push((
+                root.join(format!(".env.{mode}")),
+                root.join(format!(".env.{mode}.shine.toml")),
+            ));
+        }
         files.push((
             root.join(format!(".env.{mode}.local")),
             root.join(format!(".env.{mode}.local.shine.toml")),

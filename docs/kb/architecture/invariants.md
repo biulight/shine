@@ -1589,7 +1589,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   failures on stderr. Transfer and broker approval waits retain their own policies. SCP preview
   quoting is presentation-only and never feeds argv or path resolution.
   Encode status session/host/directory fields, connection observations and rejection messages only
-  at display sites; retain raw socket/token data, configuration startup and timeout/exit boundaries.
+  at display sites. Dispatch session status before config loading and retain the raw socket/token
+  data and protocol timeout/exit boundaries.
 
 - **SSH diagnostics are encoded independently of transfer frames.** Connection-task errors and
   session cleanup warnings encode terminal controls only at printing. Protocol parsing, task

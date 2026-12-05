@@ -1310,9 +1310,12 @@ have separate modules. The local hybrid preference/cache path remains local-only
 and release never load personal preferences. Shared `sources.rs` and `SensitiveValues` continue to
 own precedence and plaintext lifetimes (ADR 0115).
 
-`shine env workspace export --format dotenv` resolves one explicit mode through the same ordered
-source paths as `env run`, but deliberately excludes inherited process variables and `--with`
-injection. The default path parses only `[plain]` values and does not decrypt payloads; a later
+Dotenv import runs before config loading. Preview and apply check every selected destination
+before the first write, including on forced replacement.
+`shine env workspace export --format dotenv` captures the same ordered source files as `env run`.
+Both commands skip missing layers and report unreadable or non-regular sources.
+Export excludes inherited process variables and `--with` injection.
+The default path parses only `[plain]` values and does not decrypt payloads; a later
 secret declaration removes any earlier plain value with the same key. `--include-secrets` switches
 to the normal sealed-source compiler, then writes the standalone plaintext result through an atomic
 owner-only file on Unix. Export never edits or removes the workspace definition or source files.

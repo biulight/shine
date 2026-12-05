@@ -33,15 +33,8 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
             .await
         }
         EnvCommands::Workspace(cmd) => match cmd.command {
-            EnvWorkspaceSubcommand::Init(cmd) => {
-                env::workspace::handle_init_from_dotenv(
-                    cmd.from_dotenv,
-                    &cmd.mode,
-                    &cmd.secret,
-                    cmd.force,
-                    cmd.dry_run,
-                )
-                .await
+            EnvWorkspaceSubcommand::Init(_) => {
+                unreachable!("dotenv import routes before config loading")
             }
             EnvWorkspaceSubcommand::Export(cmd) => {
                 if cmd.format == EnvWorkspaceExportFormat::Files {

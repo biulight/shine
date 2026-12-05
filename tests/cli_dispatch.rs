@@ -6336,6 +6336,181 @@ fn preset_test_text_keeps_control_names_on_one_row_and_preserves_json_and_exit_s
 }
 
 #[test]
+fn dotenv_export_distinguishes_missing_and_invalid_layers() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("shine.workspace.toml"),
+        "version=2\n[env]\nfiles=['base.toml','override.toml']\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("base.toml"),
+        "version=1\n[plain]\nSERVICE='base'\n",
+    )
+    .unwrap();
+    let destination = fixture.0.join("out.env");
+    let export = [
+        "env",
+        "workspace",
+        "export",
+        "--format",
+        "dotenv",
+        "--mode",
+        "dev",
+        "--output",
+        "out.env",
+        "--force",
+    ];
+    fixture.run_expect_code(&export, 0);
+    assert_eq!(
+        fs::read_to_string(&destination).unwrap(),
+        "SERVICE=\"base\"\n"
+    );
+
+    fs::create_dir(fixture.0.join("override.toml")).unwrap();
+    fs::write(&destination, "previous export").unwrap();
+    for flags in [&["--dry-run"][..], &[]] {
+        let output = fixture.run_expect_code(&[export.as_slice(), flags].concat(), 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("override.toml"),
+            "{output:?}"
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "previous export");
+    }
+}
+
+#[test]
+fn dotenv_import_preflights_every_forced_target() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join(".env"), "SERVICE=imported\n").unwrap();
+    let source = fixture.0.join(".env.shine.toml");
+    fs::write(&source, "hand edited").unwrap();
+    fs::create_dir(fixture.0.join("shine.workspace.toml")).unwrap();
+    for flags in [&["--dry-run"][..], &[]] {
+        let args = [
+            &["env", "workspace", "init", "--from-dotenv", "--force"][..],
+            flags,
+        ]
+        .concat();
+        let output = fixture.run_expect_code(&args, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("shine.workspace.toml"),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "hand edited");
+    }
+}
+
+#[test]
+fn dotenv_import_local_mode_processes_each_source_once() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join(".env.local"), "SERVICE=local\n").unwrap();
+    fs::write(fixture.0.join(".env.local.local"), "SERVICE=overridden\n").unwrap();
+    let init = [
+        "env",
+        "workspace",
+        "init",
+        "--from-dotenv",
+        "--mode",
+        "local",
+    ];
+    for flags in [&["--dry-run"][..], &[]] {
+        let output = fixture.run_expect_code(&[init.as_slice(), flags].concat(), 0);
+        let text = String::from_utf8(output.stdout).unwrap();
+        for name in [
+            ".env.local.shine.toml",
+            ".env.local.local.shine.toml",
+            "shine.workspace.toml",
+        ] {
+            assert_eq!(
+                text.lines().filter(|line| line.ends_with(name)).count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(fixture.0.join(name).is_file(), flags.is_empty());
+        }
+    }
+    fixture.run_expect_code(
+        &[
+            "env",
+            "workspace",
+            "export",
+            "--mode",
+            "local",
+            "--format",
+            "dotenv",
+            "--output",
+            "out.env",
+        ],
+        0,
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("out.env")).unwrap(),
+        "SERVICE=\"overridden\"\n"
+    );
+}
+
+#[test]
+fn dotenv_import_ignores_unrelated_project_config() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.config.toml"), "").unwrap();
+    fs::write(fixture.0.join("shine.env.toml"), "broken = [").unwrap();
+    fs::write(fixture.0.join(".env"), "SERVICE=imported\n").unwrap();
+    let init = ["env", "workspace", "init", "--from-dotenv"];
+    for flags in [&["--dry-run"][..], &[]] {
+        fixture.run_expect_code(&[init.as_slice(), flags].concat(), 0);
+        assert_eq!(
+            fixture.0.join("shine.workspace.toml").is_file(),
+            flags.is_empty()
+        );
+        assert!(!fixture.0.join("state").exists());
+    }
+    let export = fixture.run_expect_code(
+        &[
+            "env",
+            "workspace",
+            "export",
+            "--format",
+            "dotenv",
+            "--mode",
+            "development",
+            "--output",
+            "out.env",
+        ],
+        1,
+    );
+    assert!(
+        String::from_utf8_lossy(&export.stderr).contains("shine.env.toml"),
+        "{export:?}"
+    );
+    assert!(!fixture.0.join("out.env").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_status_ignores_unrelated_project_config() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.config.toml"), "").unwrap();
+    fs::write(fixture.0.join("shine.env.toml"), "broken = [").unwrap();
+    let output = fixture
+        .command()
+        .env("SHINE_SSH_SESSION", "test-session")
+        .env("SHINE_SSH_TOKEN", "test-token")
+        .env("SHINE_SSH_REMOTE_SOCK", "missing.sock")
+        .args(["local", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("test-session") && text.contains("connection: unreachable"),
+        "{text}"
+    );
+    assert!(!fixture.0.join("state").exists());
+}
+
+#[test]
 fn dotenv_import_force_reports_writes_and_preserves_preview_and_conflict_boundaries() {
     let fixture = Fixture::new();
     let input = fixture.0.join(".env");
