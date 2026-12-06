@@ -254,18 +254,44 @@ async fn scope_is_stable_when_missing_directories_are_created() {
 }
 
 #[test]
-fn scopes_separate_users_config_dirs_and_native_config_locations() {
+fn scopes_separate_homes_and_config_dirs() {
     let f = Fixture::new();
     let config_dir = &f.scope.config_dir;
     let home = &f.scope.home;
-    for (config_dir, home, xdg) in [
-        (f.root.join("other-state"), home.clone(), None),
-        (config_dir.clone(), f.root.join("other-home"), None),
-        (config_dir.clone(), home.clone(), Some(f.root.join("xdg"))),
+    for (config_dir, home) in [
+        (f.root.join("other-state"), home.clone()),
+        (config_dir.clone(), f.root.join("other-home")),
     ] {
-        let scope = Scope::new(config_dir, home, xdg, "macos").unwrap();
+        let scope = Scope::new(config_dir, home, None, "macos").unwrap();
         assert_ne!(scope.key, f.scope.key);
     }
+}
+
+#[test]
+fn maintenance_scope_uses_xdg_only_on_linux() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(&f.root).unwrap();
+    let file = f.root.join("file");
+    std::fs::write(&file, b"ordinary file").unwrap();
+    let scope = |os, xdg| Scope::new(f.scope.config_dir.clone(), f.scope.home.clone(), xdg, os);
+    let xdg = f.root.join("xdg");
+    std::fs::create_dir(&xdg).unwrap();
+    for os in ["macos", "windows"] {
+        let default = scope(os, None).unwrap();
+        for path in [&xdg, &file.join("config")] {
+            let other = scope(os, Some(path.clone())).unwrap();
+            assert_eq!(other.root, default.root);
+            assert!(other.xdg.is_none());
+        }
+    }
+    let linux = scope("linux", None).unwrap();
+    let custom = scope("linux", Some(xdg.clone())).unwrap();
+    assert_ne!(custom.root, linux.root);
+    assert_eq!(custom.xdg, Some(xdg.canonicalize().unwrap()));
+    assert_eq!(
+        scope("linux", Some("relative".into())).unwrap().root,
+        linux.root
+    );
 }
 
 #[test]

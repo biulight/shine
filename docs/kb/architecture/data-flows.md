@@ -1436,7 +1436,8 @@ changes.
 `cli/src/maintenance/` owns this advisory flow independently of the version gate:
 
 1. Before normal config loading, eligible terminal-stderr invocations derive a scope from the
-   selected absolute config root, effective home, native config root and platform. No Presets or
+   selected absolute config root, effective user and home, and platform. On Linux an absolute
+   `XDG_CONFIG_HOME` also scopes the systemd registration probe and cache. No Presets or
    secrets are loaded. `state check` and the hidden worker route before config loading as well.
 2. Under a nonblocking state lock, load the private atomic cache in
    `<shine_dir>/maintenance/<scope-hash>/checks.json`. Missing/corrupt/foreign-build state is a miss.
@@ -1451,9 +1452,10 @@ changes.
    Each result is committed under the state lock only if generation, rule revision and ticket match.
    The whole worker is bounded to 30 seconds; failures retry no sooner than one minute, and lost
    workers become retryable after the lease expires. Locks are never unlinked for reclamation.
-6. Explicit `state check` supersedes in-flight work, runs current rules synchronously, repeats findings
-   and reports incomplete probes. Successful `clear serve` advances the generation and resets its
-   action state in the selected config scope, so an older worker cannot resurrect a reminder.
+6. Explicit `state check` supersedes in-flight work, runs current rules synchronously, reports
+   actions confirmed by those probes and counts failures separately. Successful `clear serve`
+   advances the generation and resets its action state in the selected config scope, so an older
+   worker cannot resurrect a reminder.
    If a newer check or cleanup supersedes an explicit check, it prints a retry warning and exits
    nonzero without a completion summary; it cannot commit its obsolete findings.
 
@@ -1880,7 +1882,9 @@ normal cleanup and forced-abort residue retain ADR 0092 semantics. See [code ana
 
 Read-only dispatch loads the current configuration without starting initialization or update
 workers. Preview builds domain uninstall plans and inventories program receipts, service state
-and final cleanup candidates.
+and final cleanup candidates. For a detected legacy HTTP service, the default account configuration
+previews removal. A custom configuration directs the user to `shine clear serve` before applying
+domain cleanup.
 Linked startup files are left for manual inspection. A verified Unix program in a directory
 the account cannot modify requires manual removal before domain cleanup. Apply uses each domain's approval, lock and recovery path.
 Shell removal waits for final confirmation and a fresh check that shared scripts can be removed.

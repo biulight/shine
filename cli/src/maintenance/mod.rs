@@ -234,7 +234,10 @@ impl Scope {
         }
         let config_dir = absolute(config_dir)?;
         let home = absolute(home)?;
-        let xdg = xdg.filter(|p| p.is_absolute()).map(absolute).transpose()?;
+        let xdg = xdg
+            .filter(|p| platform == "linux" && p.is_absolute())
+            .map(absolute)
+            .transpose()?;
         #[cfg(unix)]
         let user = unsafe { libc::geteuid() }.to_string();
         #[cfg(not(unix))]
@@ -489,23 +492,29 @@ async fn inspect(
         });
     }
     let failures = results.iter().filter(|(_, result)| result.is_err()).count();
-    for (rule, result) in results {
-        cache.entry(rule).complete(&result, started);
+    for (rule, result) in &results {
+        cache.entry(*rule).complete(result, started);
     }
-    // Use only background results already present at invocation start.
-    let actions = rules
-        .iter()
-        .filter_map(|&rule| {
-            let entry = cache.entry(rule);
-            (entry.finding(rule, started)
-                && (force
-                    || rule.execution == Execution::Inline
-                    || cached_findings
-                        .iter()
-                        .any(|(id, checked)| *id == rule.id && *checked == entry.checked_at)))
-            .then_some(rule.action)
-        })
-        .collect::<BTreeSet<_>>();
+    let actions: BTreeSet<_> = if force {
+        results
+            .iter()
+            .filter_map(|(rule, result)| matches!(result, Ok(true)).then_some(rule.action))
+            .collect()
+    } else {
+        // Only background findings already present at invocation start can trigger a reminder.
+        rules
+            .iter()
+            .filter_map(|&rule| {
+                let entry = cache.entry(rule);
+                (entry.finding(rule, started)
+                    && (rule.execution == Execution::Inline
+                        || cached_findings
+                            .iter()
+                            .any(|(id, checked)| *id == rule.id && *checked == entry.checked_at)))
+                .then_some(rule.action)
+            })
+            .collect()
+    };
     let notifications = actions
         .iter()
         .copied()

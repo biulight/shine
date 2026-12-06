@@ -522,7 +522,8 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         "Keep custom Sys profiles and unrecognized files. Only the listed installation state is collected."
     );
     let legacy = legacy_present(&config).await?;
-    if legacy {
+    let separate_legacy_cleanup = legacy && config.shine_dir() != config.home_dir.join(".shine");
+    if legacy && !separate_legacy_cleanup {
         println!("Stop and remove the retired Shine HTTP user service; keep its published files.");
     }
     preview.display();
@@ -550,14 +551,13 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             bail!("current program is a removal target; retry from another copy");
         }
     }
+    if separate_legacy_cleanup {
+        let hint = "legacy service is account-wide; verify and run shine clear serve separately";
+        ensure!(dry_run, "{hint}");
+        println!("{hint}");
+    }
     if dry_run {
         return Ok(());
-    }
-    if legacy {
-        ensure!(
-            config.shine_dir() == config.home_dir.join(".shine"),
-            "legacy service is account-wide; verify and run shine clear serve separately"
-        );
     }
     let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
     if legacy {

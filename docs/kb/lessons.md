@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-06 — Legacy service checks and cleanup scope
+
+A failed service-manager query retains the last successful finding for automatic reminders.
+Build the explicit check summary from the current probe results so a cached finding cannot
+turn a failed query into a cleanup instruction. Scope the cache to the paths the platform
+actually probes, and use the same account-scope check when previewing and applying service removal.
+
 ## 2026-12-06 — Self-installation and release validation
 
 Unix file modes include the file type. Pass only the source access bits to privileged
