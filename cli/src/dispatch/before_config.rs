@@ -82,7 +82,12 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
         // State migration must be able to read retired config fields before
         // normal config loading rejects them, and applies its own writes.
         let config = Box::pin(Config::load_global_runtime_for_dry_run()).await?;
-        Box::pin(state::handle_migrate(&config, cmd.dry_run)).await?;
+        Box::pin(state::migrate_with_workspace(
+            &config,
+            cmd.workspace.as_deref(),
+            cmd.dry_run,
+        ))
+        .await?;
         return Ok(std::ops::ControlFlow::Break(()));
     }
 

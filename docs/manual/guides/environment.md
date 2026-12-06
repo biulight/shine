@@ -281,9 +281,9 @@ If that key is on a YubiKey, connect it and follow any PIN or touch prompts. `de
 plaintext, so run it only in a trusted terminal. Encryption leaves the original plaintext variable
 in place; remove it explicitly when you no longer need it.
 
-Legacy `gpg_key_id` is deprecated. Preview and apply migration with
-`shine state migrate --dry-run` and `shine state migrate`; a workspace using the old
-`[env.encryption].recipient` is prompted to migrate when `env run` or `env secret seal` needs it.
+To convert a legacy `gpg_key_id` or workspace `[env.encryption].recipient` to `gpg_recipients`,
+preview with `shine state migrate --dry-run`, then repeat without `--dry-run` to apply.
+If you selected a workspace with `--workspace <FILE>`, pass the same option to both commands.
 
 Export a value into the current shell:
 

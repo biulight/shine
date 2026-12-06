@@ -142,7 +142,7 @@ shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
 shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
-shine state migrate [--dry-run]
+shine state migrate [--workspace <FILE>] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -156,7 +156,9 @@ Dynamic completion includes candidates from the selected Preset source and its a
 Tab completion does not execute Preset code or grant trust.
 
 `info` inspects files without repairing them. `state migrate --dry-run` previews supported legacy
-state migrations; if configuration validation fails, correct the reported file before retrying.
+state migrations. By default it checks the nearest `shine.workspace.toml` along with global and
+project configuration. To select another workspace, pass the same `--workspace <FILE>` for
+preview and apply. If validation fails, correct the reported file before retrying.
 
 If a release check fails, `update` still reports configuration updates. Retry the release check
 with `shine update --refresh-release` after restoring connectivity; this option cannot be combined

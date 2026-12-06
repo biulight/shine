@@ -1088,6 +1088,10 @@ bugs. Check this list before changing the modules named in each entry.
   Drop the original parser error, including its source excerpt, duplicate-key text and Debug chain.
   Preview and apply run the same in-memory recipient conversion for every target before cleanup or
   writes. A GPG key conflict, invalid recipient, or unsupported workspace version stops both modes.
+  Both modes use Env's workspace selector. An explicit workspace replaces the discovered one.
+  For a custom filename, validate the migrated definition in memory with Env's workspace reader
+  before any cleanup or write, so an environment source cannot acquire a workspace version.
+  Only targets with pending edits need recipient writes. Version updates retain TOML field comments.
   Migration action descriptions and current-schema recipient notices encode controls only at
   print sites, keeping the original paths in their apply closures.
   Workspace `env` and `env.encryption` must be table-like when present: scalar, array and

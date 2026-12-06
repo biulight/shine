@@ -94,7 +94,7 @@ const ENV_SOURCE_FORMAT_VERSION: u32 = 1;
 const SECRET_PAYLOAD_VERSION: u32 = 1;
 const CACHE_FORMAT_VERSION: u32 = 2;
 
-async fn find_workspace_optional(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+pub(crate) async fn find_workspace_optional(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(path) = explicit {
         return Ok(Some(absolute_from_current(path)?));
     }
@@ -110,6 +110,17 @@ async fn load_workspace(path: &Path) -> Result<Workspace> {
         .await
         .with_context(|| format!("reading {}", path.display()))?;
     parse_workspace(path, &contents)
+}
+
+pub(crate) fn validate_migrated_workspace(path: &Path, document: &DocumentMut) -> Result<()> {
+    // Default-name migrations historically accept partial workspace definitions.
+    // For arbitrary filenames, check the result before publishing it over the input.
+    if path.file_name().is_some_and(|name| name == WORKSPACE_FILE) {
+        return Ok(());
+    }
+    parse_workspace(path, &document.to_string())
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("expected a valid workspace definition after migration"))
 }
 
 fn clean_recipients(recipients: &[String]) -> Vec<String> {

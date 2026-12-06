@@ -368,7 +368,10 @@ fn cli_parses_state_migrate_dry_run() {
     assert!(matches!(
         cli.command,
         Commands::State {
-            command: StateCommands::Migrate(StateMigrateCommand { dry_run: false })
+            command: StateCommands::Migrate(StateMigrateCommand {
+                dry_run: false,
+                workspace: None
+            })
         }
     ));
 
@@ -376,7 +379,10 @@ fn cli_parses_state_migrate_dry_run() {
     assert!(matches!(
         cli.command,
         Commands::State {
-            command: StateCommands::Migrate(StateMigrateCommand { dry_run: true })
+            command: StateCommands::Migrate(StateMigrateCommand {
+                dry_run: true,
+                workspace: None
+            })
         }
     ));
 }
@@ -1102,7 +1108,10 @@ fn runtime_schema_warning_is_skipped_for_lifecycle_commands() {
         command: CompletionCommands::Bash,
     };
     let state = Commands::State {
-        command: StateCommands::Migrate(StateMigrateCommand { dry_run: false }),
+        command: StateCommands::Migrate(StateMigrateCommand {
+            dry_run: false,
+            workspace: None,
+        }),
     };
     let list = Commands::List {
         available: false,

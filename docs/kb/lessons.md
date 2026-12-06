@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## 2026-12-06 — Runtime migration targets and TOML edits
+
+An unchanged project once blocked global migration when its write lock was unavailable.
+Validate every selected target before cleanup, then schedule only changed recipient or workspace
+files. Carry the selected workspace into remediation hints and trim legacy age recipients for
+recognition and decoding, as encryption does. Preserve value decoration when replacing TOML
+version numbers so inline comments survive.
+
 ## 2026-12-06 — Legacy service checks and cleanup scope
 
 A failed service-manager query retains the last successful finding for automatic reminders.

@@ -1948,6 +1948,153 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
 }
 
 #[test]
+fn state_migration_skips_unchanged_project_write_locks() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    fs::write(state.join("update-check.json"), "old cache").unwrap();
+    let project = f.0.join("shine.config.toml");
+    fs::write(&project, "# unchanged\n").unwrap();
+    // Make taking this particular write lock fail even on privileged test runners.
+    fs::create_dir(f.0.join(".shine.config.toml.shine.lock")).unwrap();
+    let preview = f.run_expect_code(&["state", "migrate", "--dry-run"], 0);
+    assert!(!String::from_utf8_lossy(&preview.stdout).contains("shine.config.toml"));
+    f.run_expect_code(&["state", "migrate"], 0);
+    assert_eq!(fs::read_to_string(project).unwrap(), "# unchanged\n");
+    assert!(!state.join("update-check.json").exists());
+    let config: toml::Table = fs::read_to_string(state.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(config["schema_version"].as_integer(), Some(2));
+}
+
+#[test]
+fn state_migration_rejects_an_env_source_as_a_custom_workspace() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    fs::write(state.join("update-check.json"), "old cache").unwrap();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "version=2\n[env]\nfiles=['base.toml']\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("base.toml"), "version=1\n[plain]\nTEST='ok'\n").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    for dry_run in [true, false] {
+        let mut args = vec!["state", "migrate", "--workspace", "base.toml"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let result = f.run_expect_code(&args, 1);
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains("workspace definition") && error.contains("base.toml"),
+            "{error}"
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
+}
+
+#[test]
+fn state_migration_targets_the_workspace_named_by_the_failing_command() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    let cache = state.join("update-check.json");
+    fs::write(&cache, "old cache").unwrap();
+    let default = f.0.join("shine.workspace.toml");
+    let file = "deploy env.toml";
+    let selected = f.0.join(file);
+    let original = "version=1\n[env]\nfiles=['base.toml']\n[env.encryption]\nrecipient='alice'\n";
+    fs::write(&default, original).unwrap();
+    fs::write(&selected, original).unwrap();
+    fs::write(f.0.join("base.toml"), "[plain]\nTEST='ok'\n").unwrap();
+    let export = [
+        "env",
+        "workspace",
+        "export",
+        "--workspace",
+        file,
+        "--mode",
+        "dev",
+        "--format",
+        "dotenv",
+        "--output",
+        "out.env",
+    ];
+    for version in [1, 2] {
+        fs::write(
+            &selected,
+            original.replace("version=1", &format!("version={version}")),
+        )
+        .unwrap();
+        let error = f.run_expect_code(&export, 1);
+        let message = String::from_utf8(error.stderr).unwrap();
+        let hint = message
+            .split("shine state migrate --workspace ")
+            .nth(1)
+            .expect(&message);
+        assert!(hint.contains(file), "{message}");
+    }
+    fs::write(&selected, original).unwrap();
+    for dry_run in [true, false] {
+        let mut args = vec!["state", "migrate", "--workspace", "missing.toml"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        f.run_expect_code(&args, 1);
+        assert!(cache.is_file());
+    }
+    let preview = f.run_expect_code(&["state", "migrate", "--workspace", file, "--dry-run"], 0);
+    let output = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        output.contains(file) && !output.contains("shine.workspace.toml"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("Run `shine state migrate` to apply"),
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(&selected).unwrap(), original);
+    assert!(cache.is_file());
+    f.run_expect_code(&["state", "migrate", "--workspace", file], 0);
+    assert_eq!(fs::read_to_string(default).unwrap(), original);
+    f.run_expect_code(&export, 0);
+    assert!(
+        fs::read_to_string(f.0.join("out.env"))
+            .unwrap()
+            .contains("TEST=")
+    );
+}
+
+#[test]
+fn state_migration_keeps_comments_on_version_fields() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let global = state.join("config.toml");
+    let old = "schema_version  =  1 # runtime\nlast_cleared_schema_version = 0   # cleanup\n";
+    fs::write(&global, old).unwrap();
+    let workspace = f.0.join("shine.workspace.toml");
+    let workspace_text = "version  =  1 # workspace format\n[env]\nfiles=['base.toml']\n";
+    fs::write(&workspace, workspace_text).unwrap();
+    f.run_expect_code(&["state", "migrate"], 0);
+    assert_eq!(
+        fs::read_to_string(global).unwrap(),
+        old.replace(['1', '0'], "2")
+    );
+    assert_eq!(
+        fs::read_to_string(workspace).unwrap(),
+        workspace_text.replace('1', "2")
+    );
+}
+
+#[test]
 fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
     for schema in [0, 2] {
         for (project, workspace, expected) in [

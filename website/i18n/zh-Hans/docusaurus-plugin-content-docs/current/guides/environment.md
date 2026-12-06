@@ -260,9 +260,9 @@ shine env secret decrypt MY_TOKEN_SECRET
 PIN 或触摸设备。`decrypt` 会输出明文，只应在安全终端中执行。加密不会删除原来的明文变量，
 不再需要时请显式删除。
 
-旧版的单值 `gpg_key_id` 已废弃。先用 `shine state migrate --dry-run` 查看，再运行
-`shine state migrate` 将它转换为 `gpg_recipients`；工作区中旧的
-`[env.encryption].recipient` 也会在 `env run` 或 `env secret seal` 需要使用时提示迁移。
+要把旧版 `gpg_key_id` 或工作区中的 `[env.encryption].recipient` 转为 `gpg_recipients`，
+先用 `shine state migrate --dry-run` 预览，再去掉 `--dry-run` 执行。
+如果之前用 `--workspace <FILE>` 指定了工作区，请在这两次迁移命令中传入同一选项。
 
 需要导出到当前 shell 时：
 

@@ -133,7 +133,7 @@ shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
 shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
-shine state migrate [--dry-run]
+shine state migrate [--workspace <FILE>] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -146,8 +146,9 @@ shine completions <bash|zsh|powershell>
 动态补全会列出当前预设来源及其生效 overlay 中的候选。
 按 Tab 补全不会执行预设代码或授予信任。
 
-`info` 查看文件但不修复它们。`state migrate --dry-run` 预览受支持的旧状态迁移；
-如果配置校验失败，请修正提示的文件后重试。
+`info` 查看文件但不修复它们。`state migrate --dry-run` 预览受支持的旧状态迁移。
+默认检查全局配置、项目配置以及最近的 `shine.workspace.toml`。要选择其他工作区文件，
+请在预演和执行时传入相同的 `--workspace <FILE>`。如果校验失败，请修正提示的文件后重试。
 
 版本检查失败时，`update` 仍会报告配置更新。恢复连接后，可用 `shine update --refresh-release`
 重试版本检查；该选项不能与目标名称同时使用。
