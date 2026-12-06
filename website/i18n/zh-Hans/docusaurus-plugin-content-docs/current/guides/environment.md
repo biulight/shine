@@ -585,7 +585,7 @@ shine env workspace export \
 ```
 
 这会将密钥以明文写入文件，请将输出排除在版本控制之外；Unix 上仅允许所有者读取。
-已有目标默认保留，只有添加 `--force` 才允许替换。`--dry-run` 预览目标和非机密变量，不打印值、
+已有的导出文件默认保留，只有添加 `--force` 才允许替换。`--dry-run` 预览目标和非机密变量，不打印值、
 不解密、不写文件，即使指定 `--include-secrets` 也一样。
 
 导出文件不含 Shine 元数据，也不依赖 Shine 运行。若要停用 Shine env，请逐个导出并验证所需 mode，将含 secret 的输出加入 `.gitignore`，移除 `shine env run` 包装，最后再自行归档或删除 `shine.workspace.toml` 与对应的 `*.shine.toml` 环境源。导出命令不会删除这些源文件。

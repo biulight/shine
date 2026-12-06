@@ -155,7 +155,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `cli/src/platform.rs` | Platform classification shared across command domains |
 | `cli/src/privilege.rs` | Cross-platform administrator/elevation orchestration |
 | `cli/src/proc.rs` | Small domain-neutral subprocess helpers |
-| `cli/src/persist.rs` | Compatibility re-export of Core persistence helpers |
+| `cli/src/persist.rs` | Core persistence re-exports and shared native output path resolution for Preset and dotenv exports |
 | `core/src/shell_quote.rs` | Internal POSIX and PowerShell literal encoding shared by CLI and runtime; no validation, path expansion or execution policy |
 | `cli/src/shell_quote.rs` | Copy-paste-safe program and argument display policy over Core literal encoding |
 | `cli/src/version.rs` | Version string formatting |

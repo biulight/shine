@@ -159,6 +159,69 @@ fn proxy_uninstall_omits_invalid_manifest_contents_without_mutating_rules_or_lau
 }
 
 #[test]
+fn workspace_seal_rejects_nonregular_layers_before_rewriting_valid_sources() {
+    let f = Fixture::new();
+    f.write(
+        "outside/shine.workspace.toml",
+        "[env]\nfiles=['base.toml','missing.toml','local.toml']\n",
+    );
+    let base = "[plain]\nLABEL='sample'\n";
+    f.write("outside/base.toml", base);
+    fs::create_dir(f.0.join("outside/local.toml")).unwrap();
+    f.fail(false, &["secret", "seal"], "regular");
+    assert_eq!(f.read("outside/base.toml"), base);
+    fs::remove_dir(f.0.join("outside/local.toml")).unwrap();
+    let output = f.ok(false, &["secret", "seal"]);
+    assert_eq!(output.lines().count(), 1, "{output}");
+    assert!(f.read("outside/base.toml").contains("[payload]"));
+}
+
+#[test]
+fn workspace_seal_processes_aliases_of_one_source_once() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("outside/layers")).unwrap();
+    f.write(
+        "outside/shine.workspace.toml",
+        "[env]\nfiles=['base.toml','layers/../base.toml']\n",
+    );
+    f.write("outside/base.toml", "[plain]\nLABEL='sample'\n");
+    let output = f.ok(false, &["secret", "seal"]);
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.starts_with("sealed "))
+            .count(),
+        1,
+        "{output}"
+    );
+    let source: toml::Value = toml::from_str(&f.read("outside/base.toml")).unwrap();
+    assert_eq!(source["plain"]["LABEL"].as_str(), Some("sample"));
+    assert_eq!(source["payload"]["data"].as_str(), Some(""));
+}
+
+#[test]
+fn workspace_seal_rejects_invalid_declared_and_default_modes_before_expansion() {
+    let f = Fixture::new();
+    let source = "[plain]\nLABEL='sample'\n";
+    for name in ["dev", "QA West"] {
+        f.write(&format!("outside/{name}.toml"), source);
+    }
+    for modes in [
+        "modes=['dev','QA West']\ndefault_mode='dev'",
+        "modes=['dev']\ndefault_mode='QA West'",
+    ] {
+        f.write(
+            "outside/shine.workspace.toml",
+            &format!("[env]\nfiles=['{{mode}}.toml']\n{modes}\n"),
+        );
+        f.fail(false, &["secret", "seal"], "mode must contain only");
+        for name in ["dev", "QA West"] {
+            assert_eq!(f.read(&format!("outside/{name}.toml")), source);
+        }
+    }
+}
+
+#[test]
 fn workspace_readers_omit_invalid_document_contents_before_execution_or_export() {
     let mut leaks = Vec::new();
     for (file, invalid) in [

@@ -1,8 +1,8 @@
 mod destinations;
 mod overlay;
 use crate::output::escape_controls;
+use crate::persist::resolve_output_directory;
 use anyhow::{Context, Result, bail};
-pub(crate) use destinations::resolve_output_directory;
 use overlay::Overlay;
 pub(crate) use overlay::read_env_catalog;
 use shine_core::runtime::is_git_metadata_entry;

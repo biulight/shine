@@ -635,7 +635,7 @@ shine env workspace export \
 ```
 
 This writes plaintext secrets. Keep the output out of version control; on Unix, it is readable
-only by its owner. Existing destinations are preserved unless you add `--force` to replace them.
+only by its owner. Existing export files are preserved unless you add `--force` to replace them.
 `--dry-run` previews the destination and non-secret variables without printing values, decrypting
 secrets, or writing files, even when `--include-secrets` is present.
 

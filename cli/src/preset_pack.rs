@@ -1,9 +1,10 @@
 //! Terminal adapter and explicit output write for deterministic Preset bundles.
 
 use crate::commands::PresetReportFormat;
+use crate::persist::resolved_output_path;
 use anyhow::Result;
 use shine_core::runtime::PresetPackReportV3;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub async fn handle_pack(
     path: &Path,
@@ -55,16 +56,6 @@ pub async fn handle_pack(
     Ok(artifact.report.valid)
 }
 
-fn resolved_output_path(output: &Path) -> std::io::Result<PathBuf> {
-    let parent = output
-        .parent()
-        .ok_or_else(|| std::io::Error::other("output has no parent"))?;
-    let name = output
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("output has no filename"))?;
-    Ok(crate::presets::resolve_output_directory(parent)?.join(name))
-}
-
 fn invalidate(report: &mut PresetPackReportV3, code: &str) {
     report.valid = false;
     report.files = 0;
@@ -103,6 +94,7 @@ fn print_text_report(report: &PresetPackReportV3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn category_fixture() -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("shine-pack-output-{}", uuid::Uuid::new_v4()));

@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-12-06 — Seal each physical source once
+
+Deduplicating only the locks left two paths to the same source in the write list.
+The first write changed the file, so the second failed its snapshot check.
+Deduplicate the sources before locking, capturing and writing them.
+
 ## 2026-12-06 — Runtime migration targets and TOML edits
 
 An unchanged project once blocked global migration when its write lock was unavailable.

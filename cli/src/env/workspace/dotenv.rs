@@ -48,24 +48,64 @@ pub async fn handle_export(
     let workspace = load_workspace(&workspace_path).await?;
     let sources = resolve_sources(&workspace_path, &workspace.env.files, mode)?;
     let output = absolute_from_current(output)?;
-    if !force {
-        match tokio::fs::symlink_metadata(&output).await {
-            Ok(_) => bail!(
-                "{:?} already exists; rerun with --force to replace it",
-                output.to_string_lossy()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("inspecting export destination"),
+    // Publication uses the resolved entry. Preserve a trailing separator or "/."
+    // as a request for a directory, rather than turning it into a file replacement.
+    if !output.file_name().is_some_and(|name| {
+        output
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    }) {
+        bail!("invalid export destination {output:?}: expected a file");
+    }
+    let output_entry = crate::persist::resolved_output_path(&output)
+        .with_context(|| format!("resolving export destination {output:?}"))?;
+    let destination = export_path_identity(&output_entry)?;
+    for input in std::iter::once(&workspace_path).chain(&sources) {
+        let source = export_path_identity(input)?;
+        if source.starts_with(&destination) || destination.starts_with(&source) {
+            bail!("export destination {output:?} conflicts with workspace input {input:?}");
         }
+    }
+    match tokio::fs::symlink_metadata(&output_entry).await {
+        Ok(_) if !force => bail!(
+            "{:?} already exists; rerun with --force to replace it",
+            output.to_string_lossy()
+        ),
+        Ok(meta) if meta.is_file() || meta.is_symlink() => {}
+        Ok(_) => bail!("cannot replace export destination {output:?}: expected a file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspecting export destination"),
     }
 
     let values = compile_export_sources(&sources, config, include_secrets && !dry_run).await?;
+    finish_export(
+        values,
+        mode,
+        &output_entry,
+        &output,
+        include_secrets,
+        force,
+        dry_run,
+    )
+    .await
+}
+
+pub(super) async fn finish_export(
+    values: super::SensitiveValues,
+    mode: &str,
+    output: &Path,
+    display_path: &Path,
+    include_secrets: bool,
+    force: bool,
+    dry_run: bool,
+) -> Result<()> {
     let contents = render_dotenv(&values)?;
     if dry_run {
         println!(
             "Would export {} non-secret variable(s) for mode {mode} to {:?}. Secrets were not decrypted or counted{}",
             values.len(),
-            output.to_string_lossy(),
+            display_path.to_string_lossy(),
             if include_secrets {
                 "; --include-secrets will be applied during actual export."
             } else {
@@ -74,10 +114,10 @@ pub async fn handle_export(
         );
     } else {
         let write_result = match (force, include_secrets) {
-            (false, true) => atomic_write_private_new(&output, contents.as_bytes()).await,
-            (false, false) => atomic_write_new(&output, contents.as_bytes()).await,
-            (true, true) => atomic_write_private(&output, contents.as_bytes()).await,
-            (true, false) => atomic_write(&output, contents.as_bytes()).await,
+            (false, true) => atomic_write_private_new(output, contents.as_bytes()).await,
+            (false, false) => atomic_write_new(output, contents.as_bytes()).await,
+            (true, true) => atomic_write_private(output, contents.as_bytes()).await,
+            (true, false) => atomic_write(output, contents.as_bytes()).await,
         };
         if let Err(error) = write_result {
             if !force
@@ -87,7 +127,7 @@ pub async fn handle_export(
             {
                 bail!(
                     "{:?} already exists; rerun with --force to replace it",
-                    output.to_string_lossy()
+                    display_path.to_string_lossy()
                 );
             }
             return Err(error);
@@ -95,7 +135,7 @@ pub async fn handle_export(
         println!(
             "Exported {} variables for mode {mode} to {:?}{}",
             values.len(),
-            output.to_string_lossy(),
+            display_path.to_string_lossy(),
             if include_secrets {
                 " (including secrets)"
             } else {
@@ -107,6 +147,53 @@ pub async fn handle_export(
         }
     }
     Ok(())
+}
+
+// A missing layer can be reached through a dangling file or directory link.
+// Resolve the link's target before reserving the still-absent suffix.
+fn export_path_identity(path: &Path) -> Result<PathBuf> {
+    let mut candidate = path.to_owned();
+    let mut links = BTreeSet::new();
+    'resolve: loop {
+        match crate::persist::resolved_output_path(&candidate) {
+            Ok(entry) => candidate = entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("resolving workspace export path {path:?}"));
+            }
+        }
+        for ancestor in candidate.ancestors() {
+            let suffix = candidate.strip_prefix(ancestor)?;
+            match std::fs::canonicalize(ancestor) {
+                Ok(existing) => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Some(text) = suffix.to_str() {
+                        use unicode_normalization::UnicodeNormalization;
+                        let folded: String =
+                            text.nfd().flat_map(char::to_lowercase).nfd().collect();
+                        return Ok(existing.join(folded));
+                    }
+                    return Ok(existing.join(suffix));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if ancestor.is_symlink() {
+                        if !links.insert(ancestor.to_owned()) {
+                            bail!("cannot resolve cyclic workspace export path {path:?}");
+                        }
+                        let target = std::fs::read_link(ancestor)?;
+                        candidate = ancestor.with_file_name(target).join(suffix);
+                        continue 'resolve;
+                    }
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("resolving workspace export path {path:?}"));
+                }
+            }
+        }
+        bail!("cannot resolve workspace export path {path:?}");
+    }
 }
 
 pub(super) fn render_dotenv(values: &BTreeMap<String, String>) -> Result<Zeroizing<String>> {

@@ -158,6 +158,14 @@ pub(super) fn parse_workspace(path: &Path, contents: &str) -> Result<Workspace> 
             "env.files must contain at least one source path unless version 3 defines file_groups"
         );
     }
+    for mode in workspace
+        .env
+        .modes
+        .iter()
+        .chain(&workspace.env.default_mode)
+    {
+        validate_mode(mode).context("invalid workspace environment mode")?;
+    }
     for (name, group) in &workspace.file_groups {
         validate_mode(name).context("invalid file group name")?;
         if group.files.is_empty() {
