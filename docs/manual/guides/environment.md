@@ -42,8 +42,7 @@ secrets. Injection prefers `KEY_SECRET` over `KEY`, so changing a plaintext valu
 what a command receives.
 
 If `env list` reports that it cannot read the preset catalog (`env.toml`), restore access to the
-reported file or its overlay directory and retry. Shine needs the catalog's sensitivity flags
-before it can safely display values.
+reported file or its overlay directory and retry.
 
 If Shine reports invalid TOML, correct the indicated file or field before retrying the edit.
 
@@ -624,6 +623,10 @@ shine env workspace export \
 variables or `--with` values. By default it exports only winning `[plain]` entries and does not decrypt payloads. If a
 later secret declaration shadows an earlier plain value, that old plain value is omitted.
 
+Choose a separate file for `--output`. The workspace definition and the selected mode’s input
+files cannot serve as the output. If the output file already exists, add `--force` only when
+you intend to replace it.
+
 Include sealed secrets only when the destination really needs a complete runnable environment:
 
 ```bash
@@ -634,8 +637,8 @@ shine env workspace export \
   --include-secrets
 ```
 
-This writes plaintext secrets. Keep the output out of version control; on Unix, it is readable
-only by its owner. Existing export files are preserved unless you add `--force` to replace them.
+This writes plaintext secrets. Keep the output out of version control. On Unix, only its owner
+can read it.
 `--dry-run` previews the destination and non-secret variables without printing values, decrypting
 secrets, or writing files, even when `--include-secrets` is present.
 

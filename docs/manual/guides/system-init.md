@@ -11,9 +11,13 @@ Ongoing software updates remain the responsibility of the package manager or ups
 
 ## Apply shell startup configuration {#refresh-initialization}
 
-Installing Shine alone does not enable the system preset's startup configuration. For first use
-or after editing that configuration, preview and apply it with the following commands. This
-installs no software and preserves any enabled software integrations:
+After installing Shine, preview and apply the system preset’s startup configuration. Repeat
+these steps after editing the preset. Shine merges your edits with the selected configuration
+and its enabled integrations, without installing or removing software.
+
+To switch configurations, set `SHINE_CONFIG_DIR` to the directory you want to use for both
+commands. Integrations enabled only in the previous configuration drop out of shell startup.
+Use the selected directory for subsequent `shine sys profile` commands.
 
 ```bash
 shine sys init --dry-run
@@ -156,14 +160,9 @@ complete the [private DNS setup](../built-in-presets/split-dns.md).
 | --- | --- |
 | Preview private DNS changes | `shine sys apply split-dns --dry-run` |
 | Apply them | `shine sys apply split-dns` |
+| Reapply all installed managed settings for the current OS | `shine sys apply` |
 | Preview removal | `shine sys uninstall split-dns --dry-run` |
 | Remove the configuration | `shine sys uninstall split-dns` |
-
-Use `shine sys apply` without an item ID to reapply installed managed settings for the current OS.
-If Shine reports a file ownership conflict, give each item a distinct target, including space for
-its backup and rollback files. Avoid Shine’s own configuration, installation records, transaction
-journals and lock files, even if they don’t exist yet. Keep `rendered/shell` in Shine’s
-configuration directory free for Shell output.
 
 Review the plan before confirming. If administrator access is needed, Shine requests it after
 approval. Use `shine sys info split-dns` for details and `shine sys status` for saved results.
@@ -177,12 +176,6 @@ approval. Use `shine sys info split-dns` for details and `shine sys status` for 
   relevant state has not changed. It preserves modified resources and unrelated shell content.
 - **Another system operation is running:** wait for it to finish. If Shine reports that the state
   changed, review the new plan before retrying.
-- To switch the account’s Sys profile, select the configuration with `SHINE_CONFIG_DIR`,
-  preview `shine sys init --dry-run`, then run `shine sys init`. This also works for older
-  profiles without an ownership record. Shine merges personal edits with the selected base
-  and enabled integrations. Previously generated integrations absent from this selection
-  drop out. Installed software and the previous configuration’s records remain unchanged.
-  Use the selected configuration for subsequent `sys profile` changes.
 - **Shell configuration conflicts:** if the result says `needs action`, inspect the reported
   files. Shine preserves the conflicting file, but other files may already have changed. Use
   `shine sys init --force-profile` only if you want to back up and replace the conflicting

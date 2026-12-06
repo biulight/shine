@@ -84,19 +84,16 @@ shine preset export
 ```
 
 Export includes built-in presets plus overrides and additions from the active overlay. Use regular
-files for overrides. Export skips links inside the overlay and keeps any matching built-in file. It does not
-copy files that exist only in the external base directory. `preset copy` always extracts the original
-built-in category. If you export to a subdirectory of the overlay, Shine skips that subtree
-when collecting source files, including on subsequent exports. If a forced export to a parent
-directory would overwrite an overlay input, choose a separate output directory.
-
-On a case-insensitive destination, an overlay file named `ENV.toml` overrides the built-in
-`env.toml`, including with `--force`. If two overlay files map to the same destination,
-rename one or choose a destination that distinguishes their names.
+files for overrides. Export skips links inside the overlay and keeps any matching built-in file.
+Files found only in the external base directory are excluded. `preset copy` always extracts the
+original built-in category.
 
 Both `preset copy` and `preset export` reject linked or special output files and linked
 subdirectories, including with `--force`. Choose an ordinary directory tree for the output.
 Without `--force`, existing regular files are preserved.
+If an export would overwrite an overlay source file, choose a separate output directory.
+If two overlay filenames collide on the destination filesystem, rename one or choose a
+destination that distinguishes their names.
 
 After linking an external directory, `install`, `list`, and `update` read from it. If you move
 a linked source or overlay, restore it or link its new location before installing or upgrading.

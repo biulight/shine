@@ -152,7 +152,8 @@ protected location requires a terminal with the necessary permissions.
 ## Uninstall Shine
 
 Run `shine self uninstall --dry-run` from the account and configuration you want to clean up.
-Review the listed changes. Run `shine self uninstall` to approve them interactively, or
+Review the changes, including which copies of Shine will be removed or kept.
+Run `shine self uninstall` to approve them interactively, or
 `shine self uninstall --yes` to accept them without a prompt.
 
 The preview lists managed App files, Shell configuration, Sys settings, command proxies, trust
@@ -164,10 +165,8 @@ With the default account configuration, cleanup also includes the old HTTP servi
 cannot access the account's service manager, retry from a session that can. When using a custom
 configuration directory, review any reported old service with `shine clear serve` separately.
 
-Check which programs the preview will remove or retain. Shine checks the running program,
-`PATH` and known installation records. It cannot find every copy on disk. If another program
-remains, removal requires a package manager, or discovery is incomplete, Shine keeps shared
-startup blocks and the Shell installation they rely on.
+If another copy remains, a package manager must remove the program, or Shine cannot determine
+whether this is the last copy, it keeps shared startup blocks and the Shell installation they use.
 
 When removing the last known installation, Shine detaches recognizable Sys and Shell startup
 blocks even if they refer to an older configuration. It keeps personal commands, modified or

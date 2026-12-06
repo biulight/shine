@@ -59,12 +59,10 @@ Some presets convert JSONC or supported JSON5 to JSON, fill `@@VAR_NAME@@` from 
 only selected JSON keys. Updates compare the installed result with the processed configuration;
 settings outside managed JSON keys are preserved.
 
-When `shine upgrade app/<CATEGORY>` first encounters an existing setting newly declared by the
-preset, you can keep your value, adopt the preset value, or cancel the upgrade. For example, press
-Enter to keep your font size of 18 while the theme updates. Choosing the suggested 14 gives Shine
-ownership of the key. Uninstall keeps personal keys and removes adopted keys, even if their values
-were identical when you chose. For multiple settings, choose each one by file and review the
-combined choices before applying. Cancelling at any setting discards all choices from this upgrade.
+If a preset adds a JSON key you already use, `shine upgrade app/<CATEGORY>` lets you keep
+your setting (the default) or adopt the preset value. Uninstall preserves personal keys and
+removes adopted keys, even if both values matched when you chose. Cancelling the upgrade
+discards all choices from that review.
 
 Shine remembers your choice. An unattended upgrade with `--yes` reports new personal settings
 and keeps them. Reinstalling with `--replace-managed` also preserves personal keys.
@@ -153,21 +151,12 @@ that removal with `--dry-run` first. When an installation owns a backup, uninsta
 installed file is missing, reinstall it from the original preset and retry. If the backup is
 missing, recover the original backup at its recorded path first.
 
-Each destination, backup and rollback file needs its own path. For example, if one file
-targets `prefs`, don’t place another under `prefs/` or `prefs.shine.rollback/`.
-
-When choosing destinations for App files and secret files, avoid Shine’s own configuration,
-installation records, transaction journals and lock files, even if they don’t exist yet.
-Keep `rendered/shell` in Shine’s configuration directory free for Shell output.
-
-Keep personal files and `dest` outside Shine’s App and Shell caches. Uninstall normally deletes
+Keep personal files outside Shine’s App and Shell caches. Uninstall normally deletes
 the entire built-in category cache, including edited copies and extra files. Without a category,
 it clears all App caches. External preset sources and overlays are preserved.
 `shine uninstall app/<CATEGORY>` uses the same category scope.
 
-If a cache overlaps a recorded installation or pending recovery, Shine skips that cache
-for this uninstall. Managed files are still uninstalled and backups restored as usual.
-Move any files you need to keep outside the cache before a later uninstall.
+If Shine skips a cache, move any files you want to keep out of it before the next uninstall.
 
 Application cleanup may fail while managed files are still removed. Inspect warnings and the final
 result, and follow the application's removal instructions. Where a preset provides cleanup, run
@@ -182,10 +171,12 @@ If another App operation is running, wait for it to finish. If Shine reports tha
 changed after review, review a new plan. A failed installation can leave some files installed;
 check the reported results before retrying.
 
-When an update moves a managed file, the old file must be unchanged and the new path free. Otherwise
-Shine leaves both locations untouched. For a generated-file move, also check the old backup before
-approval: missing or changed backups may need manual repair, and these moves are not covered by
-`shine app recover`.
+Check that the new path is free before approving a move. For whole-file copies, local edits to
+the old file block the move. For JSON merge, local edits to managed keys block the move.
+Personal keys can stay in the old file when the managed settings move. For generated files,
+check the old backup before approval.
+A missing or changed backup may need manual repair. `shine app recover` cannot recover a
+generated-file move.
 
 If a static file changes both destination and install mode, uninstall the old installation before
 installing at the new path.

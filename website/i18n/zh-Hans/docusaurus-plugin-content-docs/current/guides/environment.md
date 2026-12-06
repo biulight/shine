@@ -38,7 +38,7 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 只在安全终端中使用 `--reveal`；它不会解密秘密。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
 因此修改明文值不一定会改变命令收到的值。
 
-如果 `env list` 提示无法读取预设目录文件 `env.toml`，请恢复提示中该文件或其 overlay 目录的访问权限后重试。Shine 需要先读取敏感标记，才能安全地显示变量值。
+如果 `env list` 提示无法读取 `env.toml`，请按报错路径恢复对该文件或其 overlay 目录的访问后重试。
 
 如果 Shine 报告 TOML 格式错误，请修正提示的文件或字段后重试。
 
@@ -574,6 +574,9 @@ shine env workspace export \
 
 `--format` 为必填项。导出包含所选 workspace 环境，不包含当前进程变量或 `--with` 值。默认只导出最终生效的 `[plain]` 项，不会解密 payload；若后层 secret 覆盖了前层 plain，同名旧明文也不会被导出。
 
+请为 `--output` 单独指定一个文件。工作区定义文件和所选模式的输入文件不能用作输出。
+如果输出文件已存在，确认可以覆盖后再加 `--force`。
+
 只有目标确实需要完整可运行环境时，才显式包含已经封存的 secret：
 
 ```bash
@@ -584,9 +587,8 @@ shine env workspace export \
   --include-secrets
 ```
 
-这会将密钥以明文写入文件，请将输出排除在版本控制之外；Unix 上仅允许所有者读取。
-已有的导出文件默认保留，只有添加 `--force` 才允许替换。`--dry-run` 预览目标和非机密变量，不打印值、
-不解密、不写文件，即使指定 `--include-secrets` 也一样。
+这会将密钥以明文写入文件，请将输出排除在版本控制之外。在 Unix 上，只有文件所有者可以读取。
+`--dry-run` 可预览目标和非机密变量。即使指定 `--include-secrets`，预览也不会打印值、解密或写文件。
 
 导出文件不含 Shine 元数据，也不依赖 Shine 运行。若要停用 Shine env，请逐个导出并验证所需 mode，将含 secret 的输出加入 `.gitignore`，移除 `shine env run` 包装，最后再自行归档或删除 `shine.workspace.toml` 与对应的 `*.shine.toml` 环境源。导出命令不会删除这些源文件。
 

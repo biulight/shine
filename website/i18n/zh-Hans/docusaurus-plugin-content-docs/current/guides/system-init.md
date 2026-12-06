@@ -10,8 +10,11 @@ sidebar_position: 3
 
 ## 应用系统启动配置 {#refresh-initialization}
 
-仅安装 Shine 不会启用系统预设的启动配置。首次使用这些配置，或修改配置后，运行以下命令
-预览并应用。此操作不安装软件，并保留已有的软件集成：
+安装 Shine 后，先预览，再应用系统预设的启动配置。修改预设后也按这两步刷新。
+Shine 会将个人修改与所选配置及其启用的集成合并。这个操作不会安装或卸载软件。
+
+如需切换配置，请将 `SHINE_CONFIG_DIR` 设为要使用的目录。预览和应用都使用这个目录。
+仅在旧配置中启用的集成会从 Shell 启动配置中移除。后续运行 `shine sys profile` 时也使用所选目录。
 
 ```bash
 shine sys init --dry-run
@@ -141,13 +144,9 @@ Shell 集成用于让终端找到工具，或启用提示符、历史搜索等�
 | --- | --- |
 | 预览私有 DNS 改动 | `shine sys apply split-dns --dry-run` |
 | 应用配置 | `shine sys apply split-dns` |
+| 重新应用当前操作系统上已安装的全部受管设置 | `shine sys apply` |
 | 预览移除 | `shine sys uninstall split-dns --dry-run` |
 | 移除配置 | `shine sys uninstall split-dns` |
-
-省略项目 ID 运行 `shine sys apply` 会重新应用当前操作系统已安装的受管设置。如果 Shine 提示文件归属冲突，
-请为每个项目指定独立的目标路径，同时避开其他项目的备份和回滚文件路径。
-即使 Shine 自身的配置、安装记录、事务日志和锁文件尚未创建，也请避开这些路径。
-Shine 配置目录下的 `rendered/shell` 专用于 Shell 输出。
 
 执行前请审阅计划并确认；需要管理员权限时，Shine 会在确认后请求。使用
 `shine sys info split-dns` 查看详情，使用 `shine sys status` 查看已保存的结果。
@@ -159,10 +158,6 @@ Shine 配置目录下的 `rendered/shell` 专用于 Shell 输出。
 - **受管操作中断：** Shine 提示需要恢复时，运行 `shine sys recover` 并审阅计划。只有相关状态
   未发生变化时，才会完成或回退原操作；修改过的资源和无关的 Shell 内容会保留。
 - **另一项系统操作仍在运行：** 等待它结束。如果 Shine 提示状态发生变化，请重新审阅计划后重试。
-- 要切换当前账户的 Sys 启动配置，用 `SHINE_CONFIG_DIR` 选定配置目录，先运行
-  `shine sys init --dry-run` 预览，再运行 `shine sys init`。旧安装没有归属记录也可以刷新。
-  Shine 会合并个人修改，使用所选配置的基础脚本和已启用集成，去掉此前生成但本次未启用的集成。
-  已安装的软件和原配置的记录保持不变。后续用所选配置运行 `sys profile`。
 - **Shell 配置冲突：** 结果显示 `needs action` 时，检查输出指出的文件；当前配置会保留，其他文件
   可能已经更新。只有希望备份并替换冲突配置，而非保留和合并自己的修改时，才使用
   `shine sys init --force-profile`。
