@@ -1630,8 +1630,9 @@ production install/disable/uninstall, with captured environment restoration (ADR
 `shine env proxy install <command> --with KEY` places a Shine-owned PATH shim
 ahead of the real CLI. The shim records the resolved real executable and absolute installation
 runtime directory, passes that directory through `--config-dir`, and invokes
-`env::proxy::exec`, which reloads the effective global/project configuration,
-selects that command's `[[env_proxy]]` rule, and injects only its declared
+`env proxy exec`. The proxy name starts its trailing argument list so every subsequent
+argument, including a literal `--`, reaches the target unchanged. Dispatch merges global
+and project proxy rules before reading environment value files. An enabled rule injects its declared
 values (`KEY_SECRET` decrypted first, then `KEY`) into the child process.
 Project rules replace the global rule for the same command. The shim never
 exports values to the parent shell and never scans all `_SECRET` values.
@@ -1640,6 +1641,10 @@ retains the shim but bypasses environment-value lookup and secret decryption ent
 applicable rules also pass through without injection, so project-only proxies work outside that
 project. Target discovery compares canonical directory identities to exclude aliases of Shine bin,
 but retains the executable filename for rustup-style dispatch.
+
+Rule writes patch the selected TOML entry in place in either array-of-tables or inline-array
+form. A toggle with no effective edit to the selected layer preserves its original bytes.
+Only first creation of the global config stamps the current runtime schema.
 
 After waiting for the child, proxy execution reuses `workspace::finish_command_status`, also used
 by environment commands and live Bun. Numeric exit codes remain unchanged; Unix signal termination

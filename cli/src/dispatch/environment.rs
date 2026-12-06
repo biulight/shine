@@ -182,11 +182,10 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
             EnvProxySubcommand::Disable { command, project } => {
                 env::proxy::set_enabled(config, &command, false, project).await
             }
-            EnvProxySubcommand::Exec {
-                target,
-                command,
-                args,
-            } => env::proxy::exec(config, &target, &command, &args).await,
+            EnvProxySubcommand::Exec(cmd) => {
+                let (command, args) = cmd.invocation()?;
+                env::proxy::exec(config, &cmd.target, command, args).await
+            }
         },
         EnvCommands::Secret(cmd) => match cmd.command {
             EnvSecretSubcommand::Decrypt { key } => {

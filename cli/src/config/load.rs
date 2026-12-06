@@ -47,6 +47,13 @@ struct ProjectOverrides {
     env_proxy: Option<Vec<EnvProxyRule>>,
 }
 
+#[derive(Clone, Copy)]
+enum LoadMode<'a> {
+    Initialize,
+    ReadOnly,
+    ProxyExec(&'a str),
+}
+
 impl Config {
     pub async fn init_current_dir_config() -> Result<PathBuf> {
         let current_dir = std::env::current_dir().context("resolving current directory")?;
@@ -109,20 +116,31 @@ impl Config {
     }
 
     pub async fn load_or_init() -> Result<Self> {
-        Self::load_current(true).await
+        Self::load_current(LoadMode::Initialize).await
     }
 
     /// Inspect the same layers without initializing runtime files or directories.
     pub async fn load_read_only() -> Result<Self> {
-        Self::load_current(false).await
+        Self::load_current(LoadMode::ReadOnly).await
     }
 
-    async fn load_current(initialize: bool) -> Result<Self> {
+    pub(crate) async fn load_for_proxy_exec(command: &str) -> Result<Self> {
+        Self::load_current(LoadMode::ProxyExec(command)).await
+    }
+
+    pub(crate) fn enabled_proxy_rule(&self, command: &str) -> Option<&EnvProxyRule> {
+        self.env_proxy
+            .iter()
+            .find(|rule| rule.command == command)
+            .filter(|rule| rule.enabled)
+    }
+
+    async fn load_current(mode: LoadMode<'_>) -> Result<Self> {
         let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
         let current_dir = std::env::current_dir().context("resolving current directory")?;
         let project_config = find_project_config(&current_dir);
         let Some(project_config) = project_config else {
-            return Self::load_global_runtime(initialize).await;
+            return Self::load_global_runtime(mode).await;
         };
         // Initialize the global layer before applying the sparse project layer.
         let (mut config, _) = Self::load_global_runtime_base().await?;
@@ -229,24 +247,16 @@ impl Config {
         config.is_external_presets = root_selection != PresetRoot::Embedded;
         config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
 
-        config.reject_removed_global_env_file().await?;
-        if initialize {
-            config.initialize_runtime().await?;
-        }
-        config.resolve_env_layers().await?;
+        config.load_runtime_layers(mode).await?;
 
         let loaded = config.serialize_effective_table()?;
         config.save_state = Some(ConfigSaveState { original, loaded });
         Ok(config)
     }
 
-    async fn load_global_runtime(initialize: bool) -> Result<Self> {
+    async fn load_global_runtime(mode: LoadMode<'_>) -> Result<Self> {
         let (mut config, _) = Self::load_global_runtime_base().await?;
-        config.reject_removed_global_env_file().await?;
-        if initialize {
-            config.initialize_runtime().await?;
-        }
-        config.resolve_env_layers().await?;
+        config.load_runtime_layers(mode).await?;
         let original = config
             .config_inputs
             .iter()
@@ -258,6 +268,20 @@ impl Config {
         let loaded = config.serialize_effective_table()?;
         config.save_state = Some(ConfigSaveState { original, loaded });
         Ok(config)
+    }
+
+    async fn load_runtime_layers(&mut self, mode: LoadMode<'_>) -> Result<()> {
+        match mode {
+            LoadMode::ProxyExec(command) if self.enabled_proxy_rule(command).is_none() => {
+                return Ok(());
+            }
+            LoadMode::Initialize => {
+                self.reject_removed_global_env_file().await?;
+                self.initialize_runtime().await?;
+            }
+            _ => {}
+        }
+        self.resolve_env_layers().await
     }
 
     async fn initialize_runtime(&mut self) -> Result<()> {
@@ -592,7 +616,9 @@ mod tests {
         set_config_dir(&guard, &state_dir);
         std::env::set_current_dir(&child_dir).unwrap();
 
-        let config = Config::load_global_runtime(true).await.unwrap();
+        let config = Config::load_global_runtime(super::LoadMode::Initialize)
+            .await
+            .unwrap();
 
         assert_same_path(config.config_path(), state_dir.join("config.toml")).await;
         assert_eq!(config.schema_version, 0);

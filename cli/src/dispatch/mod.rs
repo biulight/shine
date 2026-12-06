@@ -58,6 +58,14 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     let config = if matches!(cli.command, Commands::Task { .. } | Commands::Run(_)) {
         Config::for_personal_tasks()
+    } else if let Commands::Env {
+        command:
+            EnvCommands::Proxy(commands::EnvProxyCommand {
+                command: EnvProxySubcommand::Exec(cmd),
+            }),
+    } = &cli.command
+    {
+        Box::pin(Config::load_for_proxy_exec(cmd.invocation()?.0)).await?
     } else if matches!(
         cli.command,
         Commands::Env { .. }
