@@ -1015,7 +1015,10 @@ user can inspect the pending system change before granting administrator access 
 The managed-file driver compares only its desired destination and content hash with the recorded
 receipt and emits safe field labels rather than paths or content.
 
-Windows NRPT observation projects one exactly matching rule into the request's expected content;
+Windows NRPT lookup uses the item's marker. A domain migration updates the existing rule by its
+Windows rule ID. Apply and recovery treat the namespace and ordered servers as mutable rule
+content. A failed query aborts the operation and preserves its receipt. A successful query
+projects one exactly matching rule into the request's expected content;
 owned but mismatched rules return the ownership marker alone. Receipt ownership probes must supply
 the receipt-derived content too, rather than an empty payload that would erase the marker on an
 exact match. Current resources have no required operation permissions and remain converged.

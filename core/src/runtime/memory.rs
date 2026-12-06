@@ -21,6 +21,7 @@ struct MemoryState {
     privileged_operation_lock: Arc<tokio::sync::Mutex<()>>,
     operation_locks: BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
     nodes: BTreeMap<PathBuf, MemoryNode>,
+    nrpt_namespaces: BTreeMap<String, PathBuf>,
     modes: BTreeMap<PathBuf, u32>,
     operations: Vec<HostOperation>,
     process_outputs: VecDeque<anyhow::Result<ProcessOutput>>,
@@ -750,7 +751,15 @@ impl SplitDnsObservationHost for InMemoryHost {
             state.operations.push(HostOperation::InspectSplitDns {
                 domain: request.domain.clone(),
             });
-            Ok(match state.nodes.get(&request.resource) {
+            let resource = if request.os_id == "windows" {
+                state
+                    .nrpt_namespaces
+                    .get(&request.item_id)
+                    .unwrap_or(&request.resource)
+            } else {
+                &request.resource
+            };
+            Ok(match state.nodes.get(resource) {
                 Some(MemoryNode::File(content)) => SplitDnsState {
                     exists: true,
                     content: content.clone(),
@@ -768,6 +777,13 @@ impl SplitDnsHost for InMemoryHost {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let mut state = self.state.lock().expect("in-memory host lock");
+            if request.os_id == "windows"
+                && let Some(previous) = state
+                    .nrpt_namespaces
+                    .insert(request.item_id.clone(), request.resource.clone())
+            {
+                state.nodes.remove(&previous);
+            }
             insert_parent_dirs(&mut state.nodes, &request.resource);
             state.nodes.insert(
                 request.resource.clone(),
@@ -786,7 +802,14 @@ impl SplitDnsHost for InMemoryHost {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let mut state = self.state.lock().expect("in-memory host lock");
-            state.nodes.remove(&request.resource);
+            let namespace = if request.os_id == "windows" {
+                state.nrpt_namespaces.remove(&request.item_id)
+            } else {
+                None
+            };
+            state
+                .nodes
+                .remove(namespace.as_ref().unwrap_or(&request.resource));
             state.operations.push(HostOperation::RemoveSplitDns {
                 domain: request.domain.clone(),
             });

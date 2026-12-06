@@ -1192,12 +1192,120 @@ target = '$HOME/.config/managed.txt'
 }
 
 #[tokio::test]
+async fn windows_split_dns_domain_change_updates_one_rule_and_converges() {
+    let mut runtime = split_dns_runtime("windows");
+    let request = managed_request(LifecycleOperation::Install, "windows", Some("split-dns"));
+    let apply = async |rt: &CoreRuntime<InMemoryHost>| {
+        let plan = rt.plan_managed_sys(request.clone()).await.unwrap();
+        rt.run_managed_sys_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+        .unwrap();
+    };
+    apply(&runtime).await;
+    runtime
+        .context_mut_for_test()
+        .env
+        .insert("PRIVATE_DNS_DOMAIN".into(), "next.test".into());
+    let before = runtime.host().operations().len();
+    apply(&runtime).await;
+    let manifest = runtime.inspect_sys_run_manifest().await.unwrap();
+    let Some(SystemReceipt::SplitDns(receipt)) = &manifest.entries[0].receipt else {
+        panic!("expected an updated split DNS receipt");
+    };
+    assert_eq!(receipt.resource, ".next.test");
+    assert!(
+        runtime
+            .host()
+            .read(Path::new(".corp.test"))
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    assert_eq!(plan.steps[0].action, PlanActionV1::None);
+    apply(&runtime).await;
+    assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
+    let operations = runtime.host().operations();
+    let changes: Vec<_> = operations[before..]
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                HostOperation::ApplySplitDns { .. } | HostOperation::RemoveSplitDns { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [&HostOperation::ApplySplitDns {
+            domain: "next.test".into()
+        }]
+    );
+
+    runtime
+        .context_mut_for_test()
+        .env
+        .insert("PRIVATE_DNS_DOMAIN".into(), "third.test".into());
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
+    assert!(runtime.host().read(Path::new(".next.test")).await.is_ok());
+    assert!(
+        runtime
+            .host()
+            .read(Path::new(".third.test"))
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[tokio::test]
+async fn windows_split_dns_failed_query_blocks_uninstall_and_keeps_receipt() {
+    let base = split_dns_runtime("windows");
+    let install = managed_request(LifecycleOperation::Install, "windows", Some("split-dns"));
+    let plan = base.plan_managed_sys(install.clone()).await.unwrap();
+    base.run_managed_sys_approved(
+        install,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        &mut Interaction,
+        &mut crate::runtime::NullObserver,
+    )
+    .await
+    .unwrap();
+    let path = base.context().shine_dir.join("sys-manifest.toml");
+    let receipt = base.host().read(&path).await.unwrap();
+    #[cfg(unix)]
+    let failed = std::os::unix::process::ExitStatusExt::from_raw(23 << 8);
+    #[cfg(windows)]
+    let failed = std::os::windows::process::ExitStatusExt::from_raw(23);
+    // Even valid empty JSON cannot establish absence when the query failed.
+    base.host()
+        .put_file(".corp.test", br#"{"Rules":[]}"#.to_vec());
+    let runtime = CoreRuntime::new(
+        ObservationOnlyHost(base.host().clone(), failed),
+        base.context().clone(),
+        base.presets().clone(),
+    );
+    let uninstall = managed_request(LifecycleOperation::Uninstall, "windows", Some("split-dns"));
+    let error = runtime.plan_managed_sys(uninstall).await.unwrap_err();
+    assert!(format!("{error:#}").contains("Windows NRPT query failed"));
+    assert_eq!(base.host().read(&path).await.unwrap(), receipt);
+}
+
+#[tokio::test]
 async fn split_dns_plan_binds_receipt_and_live_ownership() {
     for os_id in ["macos", "windows"] {
         let base = split_dns_runtime(os_id);
         let memory = base.host().clone();
         let mut runtime = CoreRuntime::new(
-            ObservationOnlyHost(memory.clone()),
+            ObservationOnlyHost(memory.clone(), Default::default()),
             base.context().clone(),
             base.presets().clone(),
         );

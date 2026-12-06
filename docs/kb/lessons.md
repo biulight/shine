@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-06 — Windows NRPT queries and namespace changes
+
+A failed PowerShell query once let uninstall discard the receipt for a live rule. Treat cmdlet
+errors as terminating and check process success before interpreting empty results. Querying
+by item marker returns the same rule for its old and proposed namespaces. Comparing those
+namespaces as file paths blocked migration, and removing the old resource by marker would
+also remove the updated rule. Update the identified rule in place. Check the rule ID and
+receipt across a second apply, and retain both on an uninstall query failure.
+
 ## 2026-12-04 — Match Shell queries to their evidence
 
 A catalog entry may need template inputs that are absent until installation. Probe the receipt

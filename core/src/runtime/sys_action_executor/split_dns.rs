@@ -1,6 +1,11 @@
 //! Sys split dns; resource rules remain domain-owned.
 use super::*;
-use crate::runtime::sys::split_dns_uses_file;
+use crate::runtime::sys::{split_dns_resource_key, split_dns_uses_file};
+
+fn same_resource(old: &SysSplitDnsStateV1, new: &SysSplitDnsStateV1) -> bool {
+    split_dns_resource_key(&old.os_id, &old.item_id, &old.resource)
+        == split_dns_resource_key(&new.os_id, &new.item_id, &new.resource)
+}
 
 pub(super) async fn assess_split_dns(
     host: &impl SplitDnsObservationHost,
@@ -21,11 +26,11 @@ pub(super) async fn assess_split_dns(
         && previous
             .into_iter()
             .chain(desired)
-            .all(|s| split_dns_uses_file(&s.os_id))
+            .all(|s| split_dns_uses_file(&s.os_id) || s.os_id == "windows")
     {
         let same_resource = previous
             .zip(desired)
-            .is_some_and(|(old, new)| old.os_id == new.os_id && old.resource == new.resource);
+            .is_some_and(|(old, new)| same_resource(old, new));
         return Ok(
             if (same_resource || previous_state.is_none()) && desired_state == desired.map(|_| true)
             {
@@ -36,7 +41,7 @@ pub(super) async fn assess_split_dns(
         );
     }
     if let (Some(old), Some(new)) = (previous, desired)
-        && (old.resource != new.resource || old.os_id != new.os_id)
+        && !same_resource(old, new)
     {
         return Ok(match (previous_state, desired_state) {
             (Some(true), None) => SysRecoveryAssessment::Unchanged,
@@ -72,9 +77,7 @@ pub(super) async fn apply_split_dns_transition(
         host.apply_split_dns(&split_dns_request(desired)).await?;
     }
     if let Some(previous) = previous
-        && desired.is_none_or(|desired| {
-            desired.resource != previous.resource || desired.os_id != previous.os_id
-        })
+        && desired.is_none_or(|desired| !same_resource(previous, desired))
     {
         host.remove_split_dns(&split_dns_request(previous)).await?;
     }
@@ -102,9 +105,7 @@ pub(super) async fn recover_split_dns_transition(
     }
     if let Some(desired) = desired
         && observe_dns_match(host, desired).await? == Some(true)
-        && previous.is_none_or(|previous| {
-            previous.resource != desired.resource || previous.os_id != desired.os_id
-        })
+        && previous.is_none_or(|previous| !same_resource(previous, desired))
     {
         host.remove_split_dns(&split_dns_request(desired)).await?;
     }

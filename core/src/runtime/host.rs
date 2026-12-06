@@ -1065,23 +1065,22 @@ struct WindowsNrptQuery {
 async fn inspect_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<SplitDnsState> {
     let marker = split_dns_marker(&request.item_id);
     let query = format!(
-        "$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{}'}} | ForEach-Object {{[PSCustomObject]@{{Comment=$_.Comment;Namespace=@($_.Namespace | ForEach-Object {{$_.ToString()}});NameServers=@($_.NameServers | ForEach-Object {{$_.ToString()}})}}}}); [PSCustomObject]@{{Rules=@($rules)}} | ConvertTo-Json -Compress -Depth 3",
+        "$ErrorActionPreference='Stop'; $rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{}'}} | ForEach-Object {{[PSCustomObject]@{{Comment=$_.Comment;Namespace=@($_.Namespace | ForEach-Object {{$_.ToString()}});NameServers=@($_.NameServers | ForEach-Object {{$_.ToString()}})}}}}); [PSCustomObject]@{{Rules=@($rules)}} | ConvertTo-Json -Compress -Depth 3",
         powershell_quote(&marker),
     );
     let output = tokio::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &query])
         .output()
         .await?;
-    if !output.status.success() {
-        return Ok(SplitDnsState::default());
-    }
-    decode_windows_split_dns_state(request, &output.stdout)
+    decode_windows_split_dns_state(request, output.status, &output.stdout)
 }
 
 pub(super) fn decode_windows_split_dns_state(
     request: &SplitDnsRequest,
+    status: std::process::ExitStatus,
     output: &[u8],
 ) -> anyhow::Result<SplitDnsState> {
+    anyhow::ensure!(status.success(), "Windows NRPT query failed ({status})");
     let marker = split_dns_marker(&request.item_id);
     let query: WindowsNrptQuery = serde_json::from_slice(output)?;
     if query.rules.is_empty() {
@@ -1120,7 +1119,7 @@ async fn apply_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
-        "$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -eq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}; Add-DnsClientNrptRule -Namespace '{namespace}' -NameServers @({servers}) -Comment '{marker}' | Out-Null",
+        "$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{marker}'}}); $settings=@{{Namespace='{namespace}';NameServers=@({servers});Comment='{marker}'}}; if($rules.Count -eq 0){{Add-DnsClientNrptRule @settings | Out-Null}} elseif($rules.Count -eq 1){{Set-DnsClientNrptRule -Name $rules[0].Name @settings}} else {{throw 'Multiple NRPT rules have the same Shine marker'}}",
         marker = powershell_quote(&marker),
         namespace = powershell_quote(&request.resource.display().to_string()),
     );
@@ -1129,7 +1128,7 @@ async fn apply_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()
 
 async fn remove_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()> {
     let marker = powershell_quote(&split_dns_marker(&request.item_id));
-    elevated_powershell(&format!("$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -eq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}")).await
+    elevated_powershell(&format!("$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}")).await
 }
 
 async fn elevated_powershell(script: &str) -> anyhow::Result<()> {

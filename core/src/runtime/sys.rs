@@ -186,6 +186,22 @@ pub(super) fn split_dns_uses_file(os_id: &str) -> bool {
     matches!(os_id, "macos" | "ubuntu")
 }
 
+// Windows addresses the marked NRPT rule by item. Its namespace is editable.
+pub(super) fn split_dns_resource_key<'a>(
+    os_id: &'a str,
+    item_id: &'a str,
+    resource: &'a Path,
+) -> (&'a str, &'a Path) {
+    (
+        os_id,
+        if os_id == "windows" {
+            Path::new(item_id)
+        } else {
+            resource
+        },
+    )
+}
+
 pub(in crate::runtime) fn split_dns_receipt(
     request: &SplitDnsDomainRequest,
 ) -> Result<SplitDnsReceipt> {
@@ -345,7 +361,15 @@ impl<H: SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             self.host.apply_split_dns(&host_request).await?;
         }
         if let Some(SystemReceipt::SplitDns(previous)) = previous
-            && (previous.resource != desired.resource || previous.os_id != desired.os_id)
+            && split_dns_resource_key(
+                &previous.os_id,
+                &previous.item_id,
+                Path::new(&previous.resource),
+            ) != split_dns_resource_key(
+                &desired.os_id,
+                &desired.item_id,
+                Path::new(&desired.resource),
+            )
         {
             remove_split_dns_unlocked(&self.host, previous).await?;
         }

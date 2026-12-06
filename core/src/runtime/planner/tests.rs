@@ -182,7 +182,7 @@ impl RuntimeInteraction for NoAdminInteraction {
 }
 
 #[derive(Clone)]
-struct ObservationOnlyHost(InMemoryHost);
+struct ObservationOnlyHost(InMemoryHost, std::process::ExitStatus);
 
 impl FileSystemObservationHost for ObservationOnlyHost {
     fn canonicalize<'a>(
@@ -229,6 +229,7 @@ impl SplitDnsObservationHost for ObservationOnlyHost {
                 // returning request.content when the live rule exactly matches.
                 return crate::runtime::host::decode_windows_split_dns_state(
                     request,
+                    self.1,
                     &observed.content,
                 );
             }
@@ -357,7 +358,7 @@ fn observation_runtime(
     let inner = InMemoryHost::new();
     (
         CoreRuntime::new(
-            ObservationOnlyHost(inner.clone()),
+            ObservationOnlyHost(inner.clone(), Default::default()),
             RuntimeContext::isolated(
                 home,
                 shine.clone(),
