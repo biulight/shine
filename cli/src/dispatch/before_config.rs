@@ -237,7 +237,7 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     } = &cli.command
         && command.git.is_some()
     {
-        let config = Box::pin(Config::load_read_only()).await?;
+        let config = Box::pin(Config::load_read_only_without_env()).await?;
         Box::pin(handle_overlay_link(&config, command.clone())).await?;
         return Ok(std::ops::ControlFlow::Break(()));
     }

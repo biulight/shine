@@ -56,15 +56,29 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     cli::maintenance::maybe_notify(&cli.command).await;
 
-    let config = if matches!(cli.command, Commands::Task { .. } | Commands::Run(_)) {
+    let pull_before_load = match &cli.command {
+        Commands::Update(cmd) if cmd.pull => Some(cmd.verbose),
+        Commands::Upgrade(cmd) if cmd.pull => Some(cmd.verbose),
+        _ => None,
+    };
+    let config = if let Some(verbose) = pull_before_load {
+        let sources = Box::pin(Config::load_or_init_without_env()).await?;
+        git_pull::handle_pull(&sources, verbose).await?;
+        Box::pin(Config::load_or_init()).await?
+    } else if matches!(cli.command, Commands::Task { .. } | Commands::Run(_)) {
         Config::for_personal_tasks()
     } else if matches!(
         cli.command,
         Commands::Self_ {
             command: SelfCommands::Install { .. } | SelfCommands::Upgrade { .. }
+        } | Commands::Preset {
+            command: PresetCommands::Pull
+                | PresetCommands::Overlay {
+                    command: OverlayCommands::Link(_) | OverlayCommands::Unlink
+                }
         }
     ) {
-        Box::pin(Config::load_for_binary_maintenance()).await?
+        Box::pin(Config::load_or_init_without_env()).await?
     } else if let Commands::Env {
         command:
             EnvCommands::Proxy(commands::EnvProxyCommand {
@@ -142,12 +156,6 @@ async fn run_command(cli: Cli) -> Result<()> {
         } => handle_uninstall_shim_approved(&config, &target, force, dry_run, yes).await,
         Commands::App { command } => app::dispatch(&config, command).await,
         Commands::Update(cmd) => {
-            let config = if cmd.pull {
-                git_pull::handle_pull(&config, cmd.verbose).await?;
-                Box::pin(Config::load_or_init()).await?
-            } else {
-                config
-            };
             handle_update(
                 &config,
                 cmd.target.as_deref(),
@@ -159,12 +167,6 @@ async fn run_command(cli: Cli) -> Result<()> {
             .await
         }
         Commands::Upgrade(cmd) => {
-            let config = if cmd.pull {
-                git_pull::handle_pull(&config, cmd.verbose).await?;
-                Box::pin(Config::load_or_init()).await?
-            } else {
-                config
-            };
             handle_config_upgrade(
                 &config,
                 cmd.target.as_deref(),

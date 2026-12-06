@@ -135,8 +135,32 @@ fn git_path_output(stdout: Vec<u8>) -> Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+pub(crate) fn git_reports_no_repository(output: &std::process::Output) -> bool {
+    if output.status.code() != Some(128) || !output.stdout.is_empty() {
+        return false;
+    }
+    let Ok(message) = std::str::from_utf8(&output.stderr) else {
+        return false;
+    };
+    let message = message.trim();
+    if message == "fatal: not a git repository (or any of the parent directories): .git" {
+        return true;
+    }
+    // Git reports discovery stopping at a filesystem boundary on two lines.
+    let mut lines = message.lines();
+    lines.next().is_some_and(|line| {
+        line.strip_prefix("fatal: not a git repository (or any parent up to mount point ")
+            .and_then(|path| path.strip_suffix(')'))
+            .is_some_and(|path| !path.is_empty())
+    }) && lines.next()
+        == Some("Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")
+        && lines.next().is_none()
+}
+
 async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
     let output = git_command()
+        // This probe classifies Git's non-repository diagnostic.
+        .env("LC_ALL", "C")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(path)
         .output()
@@ -144,10 +168,10 @@ async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
         .with_context(|| "failed to run git; install Git and ensure it is available in PATH")?;
 
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        if detail.contains("not a git repository") {
+        if git_reports_no_repository(&output) {
             return Ok(None);
         }
+        let detail = String::from_utf8_lossy(&output.stderr);
         bail!(
             "failed to inspect Git repository at {}: {}",
             escape_controls(&path.display().to_string()),

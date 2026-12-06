@@ -23,12 +23,6 @@ pub(super) enum EnvValue {
     },
 }
 
-#[derive(Default)]
-struct EnvOverrides {
-    values: BTreeMap<String, String>,
-    descriptions: BTreeMap<String, String>,
-}
-
 pub(super) fn deserialize_env_values<'de, D>(
     deserializer: D,
 ) -> Result<BTreeMap<String, String>, D::Error>
@@ -105,7 +99,22 @@ impl Config {
 
 #[doc(hidden)]
 pub async fn validate_env_override_file(path: &Path) -> Result<()> {
-    read_env_file(path).await.map(|_| ())
+    let Some(content) = super::ConfigInput::capture(path).await?.contents else {
+        return Ok(());
+    };
+    let table: toml::Table = toml::from_str(&content)
+        .map_err(super::config_parse_error)
+        .with_context(|| format!("parsing {}", escape_controls(&path.display().to_string())))?;
+    for (key, value) in table {
+        let _: EnvValue = value.try_into().map_err(super::config_parse_error).with_context(|| {
+            format!(
+                "invalid env variable `{}` in {}: expected a string or {{ value, description }}",
+                escape_controls(&key),
+                escape_controls(&path.display().to_string())
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Set (`Some`) or remove (`None`) one key in a `shine.env.toml`-shaped override
@@ -161,44 +170,6 @@ pub async fn write_env_override_entry(path: &Path, key: &str, value: Option<&str
     crate::persist::atomic_write_private(path, new_content.as_bytes())
         .await
         .with_context(|| format!("writing {}", escape_controls(&path.display().to_string())))
-}
-
-async fn read_env_file(path: &Path) -> Result<Option<EnvOverrides>> {
-    let content = match fs::read_to_string(path).await {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!("reading {}", escape_controls(&path.display().to_string()))
-            });
-        }
-    };
-
-    let table: toml::Table = toml::from_str(&content)
-        .map_err(super::config_parse_error)
-        .with_context(|| format!("parsing {}", escape_controls(&path.display().to_string())))?;
-    let mut overrides = EnvOverrides::default();
-    for (key, value) in table {
-        let parsed: EnvValue = value.try_into().map_err(super::config_parse_error).with_context(|| {
-            format!(
-                "invalid env variable `{}` in {}: expected a string or {{ value, description }}",
-                escape_controls(&key),
-                escape_controls(&path.display().to_string())
-            )
-        })?;
-        match parsed {
-            EnvValue::Plain(value) => {
-                overrides.values.insert(key, value);
-            }
-            EnvValue::Detailed { value, description } => {
-                overrides.values.insert(key.clone(), value);
-                if let Some(description) = description {
-                    overrides.descriptions.insert(key, description);
-                }
-            }
-        }
-    }
-    Ok(Some(overrides))
 }
 
 #[cfg(test)]

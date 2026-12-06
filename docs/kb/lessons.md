@@ -1,5 +1,20 @@
 # Lessons Learned
 
+## 2026-12-06 — Git source paths and repository discovery
+
+Clone runs in the state directory and fetch in the mirror. A relative Git source passed to
+both can silently select two different repositories. Anchor it when accepting the link.
+
+Preset pull reads Git's absence diagnostic to skip plain source directories. Pin `LC_ALL=C`
+on its repository-root probe and match the full diagnostic, since other errors can contain
+the same words in a path. Keep the caller's locale for synchronization.
+
+## 2026-12-06 — Recover an overlay with an invalid environment file
+
+Parsing the current overlay's `shine.env.toml` before a pull or unlink blocked both ways to
+recover a clean mirror after its upstream committed malformed TOML. Resolve source selection
+first and validate environment values when the next operation consumes them.
+
 ## 2026-12-06 — Seal each physical source once
 
 Deduplicating only the locks left two paths to the same source in the write list.
@@ -60,6 +75,8 @@ named case so independent results survive.
 
 A project preset link stores its source and Shell mode together. In a project file, omitting
 `snapshot` can re-enable an inherited `live`; unlink removes both keys to resume inheritance.
+For manual overlays, compare against the active file's own selection before skipping a save.
+An inherited directory still needs a project key when the user explicitly links it.
 Pull selects the effective overlay even before its first clone. Mirror ownership checks still
 need the configured global mirror path when a manual overlay takes precedence.
 A literal directory such as `~shared` stays relative after tilde expansion and resolves from the

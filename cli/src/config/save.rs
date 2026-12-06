@@ -44,6 +44,40 @@ impl Config {
         Ok(true)
     }
 
+    /// Set a manual overlay, or remove the active file's overlay selection.
+    pub(crate) async fn save_overlay_link(&self, directory: Option<&Path>) -> Result<bool> {
+        let mut table = self.serialize_table_for_save()?;
+        let mut changed = false;
+        if !self.is_project_config {
+            changed |= table.remove("presets_overlay_git").is_some();
+            changed |= table.remove("presets_overlay_git_branch").is_some();
+        }
+        if let Some(directory) = directory {
+            let same_directory = match self.presets_overlay_dir_override.as_deref() {
+                Some(current) if table.contains_key("presets_overlay_dir") => {
+                    current == directory
+                        || tokio::fs::canonicalize(current)
+                            .await
+                            .is_ok_and(|p| p == directory)
+                }
+                _ => false,
+            };
+            if !same_directory {
+                table.insert(
+                    "presets_overlay_dir".into(),
+                    toml::Value::try_from(directory)?,
+                );
+                changed = true;
+            }
+        } else {
+            changed |= table.remove("presets_overlay_dir").is_some();
+        }
+        if changed {
+            self.write_table(table).await?;
+        }
+        Ok(changed)
+    }
+
     async fn write_table(&self, new_table: toml::Table) -> Result<()> {
         let config_path = self.resolve_config_path_for_save().await?;
         let _guard = super::env_write::lock_target(&config_path).await?;

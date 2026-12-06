@@ -1491,7 +1491,9 @@ and synchronization of the configured copy.
 `git_pull.rs::handle_pull` resolves the effective `presets_dir` and any *manually linked* overlay
 (`presets_overlay_dir`) to their Git roots, de-duplicates shared repositories, and validates every
 worktree before running `git pull --ff-only`. Dirty worktrees, detached HEADs, missing upstreams,
-and pull failures stop the operation. `update --pull` and `upgrade --pull` pull first, reload
+and pull failures stop the operation. Pulling, unlinking and replacing an overlay resolve source
+settings without loading environment sidecars. Manual links validate the new overlay's environment
+file before saving. `update --pull` and `upgrade --pull` pull first, reload
 `Config`, then check or apply presets so updated project and environment configuration takes effect
 immediately. Successful pulls are summarized as one line per repository (commit range plus short
 file stats), while raw Git progress is hidden unless the parent update/upgrade command is verbose.
@@ -1513,8 +1515,9 @@ worktree/metadata roots match them exactly. Reject parent-repository discovery, 
 and worktree metadata files. Git subprocesses remove inherited repository selectors while retaining
 transport/authentication settings.
 The fetch runs before the reset, so an unreachable remote leaves the previous checkout intact and
-usable. `shine preset overlay link --git <url>` writes the config and clones immediately;
-the command is global-only and rejects an active project before either effect because project
+usable. `shine preset overlay link --git <url>` resolves local relative paths from the invoking
+directory before saving, preserves remote addresses, and clones using the saved source.
+The command is global-only and rejects an active project before either effect because project
 configuration does not load Git source keys and the mirror is shared. The CLI routes Git links
 through read-only loading before initialization/advisories, including when global state is absent.
 Manual path linking remains available per project. Both info and pull select the project overlay

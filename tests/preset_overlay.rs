@@ -1,7 +1,7 @@
 //! Overlay scope and persistence through separate CLI invocations.
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -31,7 +31,7 @@ impl Fixture {
         fixture
     }
 
-    fn git(&self, args: &[&str]) {
+    fn git(&self, args: &[&str]) -> String {
         let output = Command::new("git")
             .current_dir(self.0.join("remote"))
             .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
@@ -40,6 +40,25 @@ impl Fixture {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn with_invalid_managed_env() -> Self {
+        let f = Self::new();
+        fs::write(f.0.join("remote/shine.env.toml"), "OVERLAY_VALUE = [\n").unwrap();
+        f.git(&["add", "shine.env.toml"]);
+        f.git(&["commit", "-qm", "invalid overlay env"]);
+        let link = f.link_git(false);
+        assert!(link.status.success(), "{link:?}");
+        assert_eq!(
+            f.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]),
+            f.git(&["rev-parse", "HEAD"])
+        );
+        assert!(
+            f.git(&["-C", "../state/overlay", "status", "--porcelain"])
+                .is_empty()
+        );
+        f
     }
 
     fn command(&self, project: bool) -> Command {
@@ -71,6 +90,266 @@ impl Fixture {
             .output()
             .unwrap()
     }
+
+    fn link_manual(&self, project: bool, path: &Path) {
+        let output = self
+            .command(project)
+            .args(["preset", "overlay", "link"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn prepare_manual_overlay_update(&self) -> String {
+        self.git(&["clone", "-q", ".", "../manual"]);
+        fs::write(
+            self.0.join("project/shine.config.toml"),
+            "presets_dir = 'child'\npresets_overlay_dir = '../manual'\n",
+        )
+        .unwrap();
+        fs::write(self.0.join("remote/marker"), "new revision\n").unwrap();
+        self.git(&["commit", "-qam", "advance upstream"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+#[test]
+fn relative_git_overlay_source_stays_bound_to_the_link_directory() {
+    let f = Fixture::new();
+    let caller = f.0.join("work/link");
+    fs::create_dir_all(&caller).unwrap();
+    let source = f.0.join("work/source");
+    f.git(&["clone", "-q", ".", "../work/source"]);
+    let initial = f.git(&["-C", "../work/source", "rev-parse", "HEAD"]);
+    // From work/link/, ../source is A. From state/overlay/, it is B.
+    let link = f
+        .command(false)
+        .current_dir(&caller)
+        .args(["preset", "overlay", "link", "--git", "../source"])
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(f.0.join("state/config.toml")).unwrap()).unwrap();
+    let saved = Path::new(config["presets_overlay_git"].as_str().unwrap());
+    assert!(saved.is_absolute(), "{saved:?}");
+    assert_eq!(
+        fs::canonicalize(saved).unwrap(),
+        fs::canonicalize(&source).unwrap()
+    );
+    assert_eq!(
+        f.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]),
+        initial
+    );
+
+    fs::write(source.join("marker"), "update from A\n").unwrap();
+    f.git(&[
+        "-C",
+        "../work/source",
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qam",
+        "advance A",
+    ]);
+    let expected = f.git(&["-C", "../work/source", "rev-parse", "HEAD"]);
+    f.git(&["commit", "--allow-empty", "-qm", "decoy revision B"]);
+    f.git(&["clone", "-q", ".", "../state/source"]);
+    let other = f.git(&["-C", "../state/source", "rev-parse", "HEAD"]);
+    assert_ne!(expected, other);
+
+    let pull = f.run(false, &["preset", "pull"]);
+    assert!(pull.status.success(), "{pull:?}");
+    let actual = f.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]);
+    assert_eq!(actual, expected);
+    assert_ne!(actual, other);
+}
+
+#[test]
+fn project_overlay_link_pins_an_inherited_directory_until_unlink() {
+    let f = Fixture::new();
+    let a = f.0.join("overlay-a");
+    let b = f.0.join("overlay-b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let project_file = f.0.join("project/shine.config.toml");
+    let saved =
+        |path: &Path| toml::from_str::<toml::Table>(&fs::read_to_string(path).unwrap()).unwrap();
+    let assert_project_info = |name: &str| {
+        let info = f.run(true, &["preset", "overlay", "info"]);
+        assert!(info.status.success(), "{info:?}");
+        assert!(
+            String::from_utf8_lossy(&info.stdout).contains(name),
+            "{info:?}"
+        );
+    };
+    f.link_manual(false, &a);
+    assert!(!saved(&project_file).contains_key("presets_overlay_dir"));
+    assert_project_info("overlay-a");
+    f.link_manual(true, &a);
+    assert_eq!(
+        Path::new(
+            saved(&project_file)["presets_overlay_dir"]
+                .as_str()
+                .unwrap()
+        ),
+        fs::canonicalize(&a).unwrap()
+    );
+
+    f.link_manual(false, &b);
+    let global_file = f.0.join("state/config.toml");
+    assert_eq!(
+        Path::new(saved(&global_file)["presets_overlay_dir"].as_str().unwrap()),
+        fs::canonicalize(&b).unwrap()
+    );
+    let global_b = fs::read(&global_file).unwrap();
+    assert_project_info("overlay-a");
+    let unlink = f.run(true, &["preset", "overlay", "unlink"]);
+    assert!(unlink.status.success(), "{unlink:?}");
+    assert!(!saved(&project_file).contains_key("presets_overlay_dir"));
+    assert_project_info("overlay-b");
+    assert_eq!(fs::read(global_file).unwrap(), global_b);
+}
+
+#[test]
+fn relinking_explicit_project_overlay_preserves_bytes_and_mtime() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let f = Fixture::new();
+    let project_file = f.0.join("project/shine.config.toml");
+    let contents = b"# Keep this relative spelling.\npresets_overlay_dir = '../manual' # local\n";
+    fs::write(&project_file, contents).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&project_file)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800))
+        .unwrap();
+    let mtime = fs::metadata(&project_file).unwrap().modified().unwrap();
+    f.link_manual(true, &f.0.join("manual"));
+    assert_eq!(fs::read(&project_file).unwrap(), contents);
+    assert_eq!(
+        fs::metadata(project_file).unwrap().modified().unwrap(),
+        mtime
+    );
+}
+
+#[test]
+fn localized_pull_skips_plain_base_and_updates_git_overlay() {
+    let f = Fixture::new();
+    let expected = f.prepare_manual_overlay_update();
+    let trace = f.0.join("git-trace.jsonl");
+    let locale = "zh_CN.UTF-8";
+    let output = f
+        .command(true)
+        .env("LC_ALL", locale)
+        .env("LANGUAGE", "zh_CN")
+        .env_remove("GIT_TRACE2_PARENT_SID")
+        .env("GIT_TRACE2_EVENT", &trace)
+        .env("GIT_TRACE2_ENV_VARS", "LC_ALL")
+        .args(["preset", "pull"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(f.git(&["-C", "../manual", "rev-parse", "HEAD"]), expected);
+
+    // Real Git records its incoming environment even when it has no Chinese catalog.
+    let events: Vec<serde_json::Value> = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut saw_probe = false;
+    let mut saw_pull = false;
+    for start in events
+        .iter()
+        .filter(|e| e["event"] == "start" && !e["sid"].as_str().unwrap().contains('/'))
+    {
+        let args = &start["argv"].as_array().unwrap()[1..];
+        let probe = args == ["rev-parse", "--show-toplevel"];
+        saw_probe |= probe;
+        saw_pull |= args == ["pull", "--ff-only"];
+        let expected_locale = if probe { "C" } else { locale };
+        assert!(
+            events.iter().any(|e| e["sid"] == start["sid"]
+                && e["event"] == "def_param"
+                && e["param"] == "LC_ALL"
+                && e["value"] == expected_locale),
+            "{args:?} expected {expected_locale}"
+        );
+    }
+    assert!(saw_probe && saw_pull);
+}
+
+#[test]
+fn repository_probe_error_stops_pull_before_overlay_sync() {
+    let f = Fixture::new();
+    let upstream = f.prepare_manual_overlay_update();
+    let original = f.git(&["-C", "../manual", "rev-parse", "HEAD"]);
+    assert_ne!(original, upstream);
+    // Git includes the path in its error. Text in the path must not classify the failure.
+    let base = f.0.join("not a git repository");
+    fs::create_dir(&base).unwrap();
+    fs::write(base.join(".git"), "invalid gitfile\n").unwrap();
+    let output = f
+        .command(true)
+        .env("SHINE_PRESETS", &base)
+        .env("LC_ALL", "zh_CN.UTF-8")
+        .env("LANGUAGE", "zh_CN")
+        .args(["preset", "pull"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid gitfile format"),
+        "{output:?}"
+    );
+    assert_eq!(f.git(&["-C", "../manual", "rev-parse", "HEAD"]), original);
+    assert!(!f.0.join("manual/.git/FETCH_HEAD").exists());
+}
+
+#[test]
+fn pull_recovers_invalid_managed_env_from_upstream() {
+    let f = Fixture::with_invalid_managed_env();
+    fs::write(
+        f.0.join("remote/shine.env.toml"),
+        "OVERLAY_VALUE = 'repaired'\n",
+    )
+    .unwrap();
+    f.git(&["commit", "-qam", "repair overlay env"]);
+    let repaired = f.git(&["rev-parse", "HEAD"]);
+    let pull = f.run(true, &["preset", "pull"]);
+    assert!(pull.status.success(), "{pull:?}");
+    assert_eq!(
+        f.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]),
+        repaired
+    );
+    let value = f.run(true, &["env", "get", "OVERLAY_VALUE"]);
+    assert!(value.status.success(), "{value:?}");
+    assert_eq!(value.stdout, b"repaired\n");
+}
+
+#[test]
+fn unlink_recovers_invalid_managed_env_without_changing_checkout() {
+    let f = Fixture::with_invalid_managed_env();
+    let original = f.read("state/overlay/shine.env.toml");
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let unlink = f.run(false, &["preset", "overlay", "unlink"]);
+    assert!(unlink.status.success(), "{unlink:?}");
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(f.0.join("state/config.toml")).unwrap()).unwrap();
+    assert!(!config.contains_key("presets_overlay_git"));
+    let info = f.run(false, &["preset", "overlay", "info"]);
+    assert!(info.status.success(), "{info:?}");
+    assert!(String::from_utf8_lossy(&info.stdout).contains("No presets overlay is configured"));
+    assert_eq!(f.read("state/overlay/shine.env.toml"), original);
+    assert_eq!(
+        f.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]),
+        head
+    );
 }
 
 impl Drop for Fixture {
