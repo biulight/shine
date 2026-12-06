@@ -1477,6 +1477,13 @@ URL to that release. If tag discovery fails, the existing Releases API supplies 
 and asset list. Preview uses the API directly for its moving tag and release-body commit.
 See [ADR 0175](../decisions/0175-stable-self-upgrade-discovery.md).
 
+`self install` records its explicit or platform-default destination in the active configuration.
+`self upgrade` reads that destination for copy synchronization. Both commands skip environment
+sidecars. Stable and preview upgrades run the staged
+program with `--version` before moving the current executable. A successful probe supplies
+the version for the upgrade report. Only successful publication proceeds to receipt updates
+and synchronization of the configured copy.
+
 ## Git-managed preset pull
 
 `git_pull.rs::handle_pull` resolves the effective `presets_dir` and any *manually linked* overlay

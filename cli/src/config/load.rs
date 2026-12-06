@@ -50,6 +50,7 @@ struct ProjectOverrides {
 #[derive(Clone, Copy)]
 enum LoadMode<'a> {
     Initialize,
+    BinaryMaintenance,
     ReadOnly,
     ProxyExec(&'a str),
 }
@@ -117,6 +118,10 @@ impl Config {
 
     pub async fn load_or_init() -> Result<Self> {
         Self::load_current(LoadMode::Initialize).await
+    }
+
+    pub(crate) async fn load_for_binary_maintenance() -> Result<Self> {
+        Self::load_current(LoadMode::BinaryMaintenance).await
     }
 
     /// Inspect the same layers without initializing runtime files or directories.
@@ -272,6 +277,7 @@ impl Config {
 
     async fn load_runtime_layers(&mut self, mode: LoadMode<'_>) -> Result<()> {
         match mode {
+            LoadMode::BinaryMaintenance => return self.initialize_runtime().await,
             LoadMode::ProxyExec(command) if self.enabled_proxy_rule(command).is_none() => {
                 return Ok(());
             }

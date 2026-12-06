@@ -9203,10 +9203,44 @@ fn theme_quiet_exports_to_stdout_without_initializing_state() {
 }
 
 #[test]
+fn self_install_saves_project_destination_with_invalid_env_sidecar() {
+    let fixture = Fixture::new();
+    let project = fixture.0.join("shine.config.toml");
+    let state = fixture.0.join("state");
+    let global = "schema_version = 2\nself_install_dest = 'other/shine'\n";
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("config.toml"), global).unwrap();
+    fs::write(&project, "# project settings\n").unwrap();
+    fs::write(fixture.0.join("shine.env.toml"), "INVALID = [").unwrap();
+    let work = fixture.0.join("child");
+    fs::create_dir(&work).unwrap();
+    let output = fixture
+        .command()
+        .current_dir(&work)
+        .args(["self", "install", "--dest", "installed-shine"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let dest = work.join("installed-shine");
+    assert!(dest.is_file());
+    let config: toml::Table = toml::from_str(&fs::read_to_string(project).unwrap()).unwrap();
+    assert_eq!(
+        fs::canonicalize(config["self_install_dest"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(dest).unwrap()
+    );
+    assert!(state.join("self-installed.json").is_file());
+    assert_eq!(
+        fs::read_to_string(state.join("config.toml")).unwrap(),
+        global
+    );
+}
+
+#[test]
 fn self_upgrade_preserves_error_chain_without_printing_credentials() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.0.join("state")).unwrap();
     fs::write(fixture.0.join("state/config.toml"), "schema_version = 2\n").unwrap();
+    fs::write(fixture.0.join("state/shine.env.toml"), "INVALID = [").unwrap();
     // Preview goes directly to the API, so invalid header bytes fail before a request.
     let output = fixture
         .command()

@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## 2026-12-06 — Self-installation and release validation
+
+Unix file modes include the file type. Pass only the source access bits to privileged
+`install -m`. Probe the staged release before moving the running binary. Falling back to
+the release tag could report success for an unlaunchable program and copy it to the configured destination.
+Keep environment sidecar parsing out of both binary commands so a malformed project or
+global sidecar cannot block program maintenance.
+
 ## 2026-12-06 — Windows NRPT queries and namespace changes
 
 A failed PowerShell query once let uninstall discard the receipt for a live rule. Treat cmdlet

@@ -58,6 +58,13 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     let config = if matches!(cli.command, Commands::Task { .. } | Commands::Run(_)) {
         Config::for_personal_tasks()
+    } else if matches!(
+        cli.command,
+        Commands::Self_ {
+            command: SelfCommands::Install { .. } | SelfCommands::Upgrade { .. }
+        }
+    ) {
+        Box::pin(Config::load_for_binary_maintenance()).await?
     } else if let Commands::Env {
         command:
             EnvCommands::Proxy(commands::EnvProxyCommand {
