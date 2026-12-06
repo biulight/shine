@@ -3,9 +3,7 @@ use clap::CommandFactory;
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use shine_core::runtime::{SysItemMode, is_git_metadata_entry};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn complete_from_env() {
     clap_complete::CompleteEnv::with_factory(|| {
@@ -19,19 +17,27 @@ pub fn complete_from_env() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| words.len().saturating_sub(1));
-        if let Ok(matches) = crate::commands::Cli::command()
+        let Ok(matches) = crate::commands::Cli::command()
             .ignore_errors(true)
             .try_get_matches_from(words.iter().take(cursor))
-            && let Some(dir) = matches
-                .get_one::<String>("config_dir")
-                .filter(|dir| !dir.trim().is_empty())
+        else {
+            return command();
+        };
+        if let Some(dir) = matches
+            .get_one::<String>("config_dir")
+            .filter(|dir| !dir.trim().is_empty())
         {
             // SAFETY: completion runs before Tokio starts and exits after printing candidates.
             unsafe {
                 std::env::set_var("SHINE_CONFIG_DIR", dir);
             }
         }
-        command()
+        let mut active = &matches;
+        while let Some((_, child)) = active.subcommand() {
+            active = child;
+        }
+        let workspace = active.try_get_one::<PathBuf>("workspace").ok().flatten();
+        command_with_workspace(workspace.cloned())
     })
     .bin("shine")
     .complete();
@@ -49,6 +55,17 @@ pub fn generate_registration(shell: CompletionShell) {
 }
 
 pub fn command() -> clap::Command {
+    command_with_workspace(None)
+}
+
+fn command_with_workspace(workspace: Option<PathBuf>) -> clap::Command {
+    let file_groups = ArgValueCandidates::new(move || {
+        crate::env::workspace::file_group_names(workspace.as_deref())
+            .unwrap_or_default()
+            .into_iter()
+            .map(CompletionCandidate::new)
+            .collect()
+    });
     let preset_targets = ArgValueCandidates::new(preset_target_candidates);
     let shell_lifecycle_targets = ArgValueCandidates::new(shell_lifecycle_candidates);
     let shell_targets = ArgValueCandidates::new(shell_info_candidates);
@@ -149,22 +166,16 @@ pub fn command() -> clap::Command {
         })
         .mut_subcommand("env", |cmd| {
             cmd.mut_subcommand("run", |cmd| {
-                cmd.mut_arg("file_groups", |arg| {
-                    arg.add(ArgValueCandidates::new(file_group_candidates))
-                })
+                cmd.mut_arg("file_groups", |arg| arg.add(file_groups.clone()))
             })
             .mut_subcommand("workspace", |cmd| {
                 cmd.mut_subcommand("export", |cmd| {
-                    cmd.mut_arg("file_groups", |arg| {
-                        arg.add(ArgValueCandidates::new(file_group_candidates))
-                    })
+                    cmd.mut_arg("file_groups", |arg| arg.add(file_groups.clone()))
                 })
             })
             .mut_subcommand("secret", |cmd| {
                 cmd.mut_subcommand("seal", |cmd| {
-                    cmd.mut_arg("file_groups", |arg| {
-                        arg.add(ArgValueCandidates::new(file_group_candidates))
-                    })
+                    cmd.mut_arg("file_groups", |arg| arg.add(file_groups))
                 })
             })
         })
@@ -189,31 +200,6 @@ pub fn command() -> clap::Command {
             cmd.mut_arg("name", |arg| arg.index(1).add(task_names))
                 .mut_arg("extra", |arg| arg.index(2))
         })
-}
-
-fn file_group_candidates() -> Vec<CompletionCandidate> {
-    let Ok(cwd) = std::env::current_dir() else {
-        return Vec::new();
-    };
-    for root in cwd.ancestors() {
-        let path = root.join("shine.workspace.toml");
-        if !path.exists() {
-            continue;
-        }
-        let groups = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-            .and_then(|value| {
-                value
-                    .get("file_groups")
-                    .and_then(toml::Value::as_table)
-                    .cloned()
-            });
-        return groups
-            .map(|groups| groups.keys().map(CompletionCandidate::new).collect())
-            .unwrap_or_default();
-    }
-    Vec::new()
 }
 
 fn preset_copy_candidates() -> Vec<CompletionCandidate> {
@@ -310,66 +296,72 @@ fn app_capability_names(capability: AppCapability) -> BTreeSet<String> {
     let Some(paths) = runtime_paths() else {
         return BTreeSet::new();
     };
-    let mut names: BTreeSet<String> = if paths.preset_root.is_external() {
-        collect_fs_app_capabilities(&paths.presets_dir.join("app"), capability)
-    } else {
-        crate::apps::load_embedded_categories(None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|category| match capability {
-                AppCapability::Build => category.artifact.is_some(),
-                AppCapability::Unbuild => category
-                    .artifact
-                    .as_ref()
-                    .is_some_and(|artifact| artifact.teardown.is_some()),
-                AppCapability::Refresh => {
-                    category.files.iter().any(|file| file.generator.is_some())
-                }
-            })
-            .map(|category| category.name)
-            .collect()
-    };
-    if let Some(overlay_dir) = paths.presets_overlay_dir {
-        names.extend(collect_fs_app_capabilities(
-            &overlay_dir.join("app"),
-            capability,
-        ));
+    let external = paths
+        .preset_root
+        .is_external()
+        .then_some(&paths.presets_dir);
+    let mut manifests = BTreeMap::new();
+    for root in external
+        .into_iter()
+        .chain(paths.presets_overlay_dir.as_ref())
+    {
+        let apps = root.join("app");
+        for name in fs_category_names(&apps).unwrap_or_default() {
+            let manifest = apps.join(&name).join("shine.toml");
+            if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                manifests.insert(name, manifest);
+            }
+        }
     }
+
+    let mut names = BTreeSet::new();
+    if external.is_none() {
+        // The embedded catalog already filters destinations and generators for this platform.
+        names.extend(
+            crate::apps::load_embedded_categories(None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|category| !manifests.contains_key(&category.name))
+                .filter(|category| match capability {
+                    AppCapability::Build => category.artifact.is_some(),
+                    AppCapability::Unbuild => category
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|artifact| artifact.teardown.is_some()),
+                    AppCapability::Refresh => {
+                        category.files.iter().any(|file| file.generator.is_some())
+                    }
+                })
+                .map(|category| category.name),
+        );
+    }
+    names.extend(manifests.into_iter().filter_map(|(name, path)| {
+        let bytes = std::fs::read(path).ok()?;
+        let manifest = toml::from_slice::<toml::Value>(&bytes).ok()?;
+        app_manifest_has_capability(&manifest, capability).then_some(name)
+    }));
     names
 }
 
-fn collect_fs_app_capabilities(root: &Path, capability: AppCapability) -> BTreeSet<String> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return BTreeSet::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| !is_git_metadata_entry(&entry.path()))
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_string();
-            let content = std::fs::read_to_string(entry.path().join("shine.toml")).ok()?;
-            let value = toml::from_str::<toml::Value>(&content).ok()?;
-            let matches = match capability {
-                AppCapability::Build => value.get("artifact").is_some_and(|artifact| {
-                    artifact
-                        .get("script")
-                        .and_then(toml::Value::as_str)
-                        .is_some()
-                }),
-                AppCapability::Unbuild => value.get("artifact").is_some_and(|artifact| {
-                    artifact
-                        .get("teardown")
-                        .and_then(toml::Value::as_str)
-                        .is_some()
-                }),
-                AppCapability::Refresh => value
-                    .get("files")
-                    .and_then(toml::Value::as_array)
-                    .is_some_and(|files| files.iter().any(|file| file.get("generator").is_some())),
-            };
-            matches.then_some(name)
-        })
-        .collect()
+fn app_manifest_has_capability(value: &toml::Value, capability: AppCapability) -> bool {
+    match capability {
+        AppCapability::Build => value.get("artifact").is_some_and(|artifact| {
+            artifact
+                .get("script")
+                .and_then(toml::Value::as_str)
+                .is_some()
+        }),
+        AppCapability::Unbuild => value.get("artifact").is_some_and(|artifact| {
+            artifact
+                .get("teardown")
+                .and_then(toml::Value::as_str)
+                .is_some()
+        }),
+        AppCapability::Refresh => value
+            .get("files")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|files| files.iter().any(|file| file.get("generator").is_some())),
+    }
 }
 
 fn installed_target_candidates() -> Vec<CompletionCandidate> {
@@ -540,17 +532,14 @@ fn completion_candidates(names: BTreeSet<String>) -> Vec<CompletionCandidate> {
 }
 
 fn category_names(kind: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
     let Some(paths) = runtime_paths() else {
-        return names;
+        return BTreeSet::new();
     };
-    if paths.preset_root.is_external()
-        && let Some(fs_names) = fs_category_names(&paths.presets_dir.join(kind))
-    {
-        names.extend(fs_names);
+    let mut names = if paths.preset_root.is_external() {
+        fs_category_names(&paths.presets_dir.join(kind)).unwrap_or_default()
     } else {
-        names.extend(embedded_category_names(kind));
-    }
+        embedded_category_names(kind)
+    };
     if let Some(overlay_dir) = paths.presets_overlay_dir
         && let Some(fs_names) = fs_category_names(&overlay_dir.join(kind))
     {

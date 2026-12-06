@@ -15,8 +15,7 @@ pub async fn snapshot_for_broker(
     mode: &str,
 ) -> Result<WorkspaceSnapshot> {
     validate_mode(mode)?;
-    let workspace_path = find_workspace_optional(workspace_arg)
-        .await?
+    let workspace_path = find_workspace_optional(workspace_arg)?
         .context("shine.workspace.toml was not found; pass --workspace")?;
     let workspace_contents = tokio::fs::read_to_string(&workspace_path)
         .await

@@ -94,7 +94,7 @@ const ENV_SOURCE_FORMAT_VERSION: u32 = 1;
 const SECRET_PAYLOAD_VERSION: u32 = 1;
 const CACHE_FORMAT_VERSION: u32 = 2;
 
-pub(crate) async fn find_workspace_optional(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+pub(crate) fn find_workspace_optional(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(path) = explicit {
         return Ok(Some(absolute_from_current(path)?));
     }
@@ -103,6 +103,17 @@ pub(crate) async fn find_workspace_optional(explicit: Option<&Path>) -> Result<O
         .ancestors()
         .map(|directory| directory.join(WORKSPACE_FILE))
         .find(|path| path.is_file()))
+}
+
+pub(crate) fn file_group_names(explicit: Option<&Path>) -> Result<Vec<String>> {
+    let Some(path) = find_workspace_optional(explicit)? else {
+        return Ok(Vec::new());
+    };
+    let contents = std::fs::read_to_string(&path)?;
+    Ok(parse_workspace(&path, &contents)?
+        .file_groups
+        .into_keys()
+        .collect())
 }
 
 async fn load_workspace(path: &Path) -> Result<Workspace> {

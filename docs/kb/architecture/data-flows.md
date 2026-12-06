@@ -1609,11 +1609,14 @@ and saved tasks. Candidate callbacks use `config::discover_runtime_paths_read_on
 global/project preset and overlay inheritance synchronously without creating `~/.shine`, then read
 only the small preset metadata or runtime manifest needed for the active argument. Parse or I/O
 failures are tolerated and never break the user's shell.
-Embedded candidate enumeration/metadata reads use pristine APIs, then union candidates from the
-explicitly discovered overlay. Loading another `Config` in the same process cannot change those
-sources. Sys candidates retain baseline IDs even when an overlay replaces the matching manifest.
-Full-external mode also unions its filesystem base with that overlay for category, Shell command,
-App capability and Sys ID candidates; no callback constructs a runtime or loads trust state.
+Embedded category enumeration uses pristine APIs, then adds names from the explicitly discovered
+overlay. Loading another `Config` in the same process cannot change those sources.
+Full-external mode collects category names from its filesystem base and overlay. App artifact and
+refresh completion use the winning `app/<category>/shine.toml`. An overlay containing only data
+files inherits the base manifest. Sys preset IDs come from the effective manifest for the current OS.
+File-group completion passes the `--workspace` operand before the cursor to the same workspace
+finder and parser as execution. An unreadable or invalid workspace yields no file-group candidates.
+Completion does not load trust state.
 
 ## Environment command runner
 

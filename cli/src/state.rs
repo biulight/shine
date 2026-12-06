@@ -30,7 +30,7 @@ pub(crate) async fn migrate_with_workspace(
     // Validate every file in the migration scope before applying any cleanup
     // or recipient rewrite so one malformed legacy recipient cannot leave a
     // partially migrated global/project/workspace set.
-    let workspace = crate::env::workspace::find_workspace_optional(workspace).await?;
+    let workspace = crate::env::workspace::find_workspace_optional(workspace)?;
     let targets = inspect_recipient_targets(config, workspace).await?;
 
     let steps = pending_steps(schema_version);

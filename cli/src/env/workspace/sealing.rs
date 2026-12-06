@@ -14,7 +14,7 @@ pub async fn handle_seal(
     backend_arg: Option<&str>,
     recipients_arg: &[String],
 ) -> Result<()> {
-    let workspace_path = find_workspace_optional(workspace_arg).await?;
+    let workspace_path = find_workspace_optional(workspace_arg)?;
     let local_config = match &workspace_path {
         Some(path) => local_cache::load_config(config, path).await?,
         None => config.clone(),

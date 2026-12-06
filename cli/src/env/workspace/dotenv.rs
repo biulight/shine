@@ -40,8 +40,7 @@ pub async fn handle_export(
         bail!("files export requires the file-group handler");
     }
     validate_mode(mode)?;
-    let workspace_path = find_workspace_optional(workspace_arg)
-        .await?
+    let workspace_path = find_workspace_optional(workspace_arg)?
         .context("shine.workspace.toml was not found; pass --workspace")?;
     let local_config = local_cache::load_config(config, &workspace_path).await?;
     let config = &local_config;

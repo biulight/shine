@@ -4599,8 +4599,13 @@ content_hash = 0
 }
 
 fn complete_words(fixture: &Fixture, words: &[&str]) -> Vec<String> {
+    complete_words_in(fixture, &fixture.0, words)
+}
+
+fn complete_words_in(fixture: &Fixture, cwd: &std::path::Path, words: &[&str]) -> Vec<String> {
     let output = fixture
         .command()
+        .current_dir(cwd)
         .env("SHELL", "zsh")
         .env("COMPLETE", "bash")
         .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
@@ -4615,6 +4620,152 @@ fn complete_words(fixture: &Fixture, words: &[&str]) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+fn workspace_completion_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    for (file, group) in [
+        ("shine.workspace.toml", "localonly"),
+        ("other.toml", "chosenonly"),
+    ] {
+        fs::write(fixture.0.join(file), format!(
+            "version=3\n[env]\n[[file_groups.{group}.files]]\nsource='file.enc'\ntarget='file'\n"
+        )).unwrap();
+    }
+    fixture
+}
+
+#[test]
+fn file_group_completion_uses_explicit_workspace() {
+    let fixture = workspace_completion_fixture();
+    let words = [
+        "env",
+        "run",
+        "--workspace",
+        "other.toml",
+        "--file-group",
+        "",
+    ];
+    assert_eq!(complete_words(&fixture, &words), ["chosenonly"]);
+
+    let other = fixture.0.join("other.toml");
+    fs::write(&other, "invalid = [").unwrap();
+    assert!(complete_words(&fixture, &words).is_empty());
+    fs::remove_file(other).unwrap();
+    assert!(complete_words(&fixture, &words).is_empty());
+}
+
+#[test]
+fn file_group_completion_discovers_nearest_workspace_from_subdirectory() {
+    let fixture = workspace_completion_fixture();
+    let child = fixture.0.join("subdir");
+    fs::create_dir(&child).unwrap();
+    let words = ["env", "run", "--file-group", ""];
+    assert_eq!(complete_words_in(&fixture, &child, &words), ["localonly"]);
+}
+
+#[test]
+fn app_install_completion_uses_external_base_even_without_app_directory() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir_all(state.join("presets/shell")).unwrap();
+    let words = ["app", "install", ""];
+    let base_only = complete_words(&fixture, &words);
+    assert!(
+        !base_only.iter().any(|name| name == "starship"),
+        "{base_only:?}"
+    );
+
+    let demo = state.join("overlay/app/demo");
+    fs::create_dir_all(&demo).unwrap();
+    fs::write(demo.join("config.txt"), "demo").unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "presets_overlay_dir = 'overlay'\n",
+    )
+    .unwrap();
+    let with_overlay = complete_words(&fixture, &words);
+    assert!(
+        with_overlay.iter().any(|name| name == "demo"),
+        "{with_overlay:?}"
+    );
+    assert!(
+        !with_overlay.iter().any(|name| name == "starship"),
+        "{with_overlay:?}"
+    );
+}
+
+fn app_capability_completion_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let base = state.join("presets/app/demo");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("shine.toml"),
+        r#"metadata_schema_version = 2
+dest = '~/.demo'
+[artifact]
+script = 'build.ts'
+teardown = 'remove.ts'
+[[files]]
+source = 'config.txt'
+[files.generator]
+script = 'generate.ts'
+when_env = 'GENERATE'
+env = [{ source = 'GENERATE', sensitivity = 'plain' }]
+"#,
+    )
+    .unwrap();
+    fs::write(base.join("config.txt"), "base").unwrap();
+    for script in ["build.ts", "remove.ts", "generate.ts"] {
+        fs::write(base.join(script), "// fixture").unwrap();
+    }
+    fs::create_dir_all(state.join("overlay/app/demo")).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "presets_overlay_dir = 'overlay'\n",
+    )
+    .unwrap();
+    fixture
+}
+
+fn assert_demo_capability_completions(fixture: &Fixture, expected: bool) {
+    for words in [
+        &["app", "artifact", "apply", ""][..],
+        &["app", "artifact", "remove", ""],
+        &["app", "refresh", ""],
+    ] {
+        let names = complete_words(fixture, words);
+        assert_eq!(
+            names.iter().any(|name| name == "demo"),
+            expected,
+            "{words:?}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn app_completion_overlay_manifest_removes_shadowed_capabilities() {
+    let fixture = app_capability_completion_fixture();
+    fs::write(
+        fixture.0.join("state/overlay/app/demo/shine.toml"),
+        "metadata_schema_version=2\ndest='~/.demo'\n[[files]]\nsource='config.txt'\n",
+    )
+    .unwrap();
+    let names = complete_words(&fixture, &["app", "install", ""]);
+    assert!(names.iter().any(|name| name == "demo"), "{names:?}");
+    assert_demo_capability_completions(&fixture, false);
+}
+
+#[test]
+fn app_completion_data_only_overlay_inherits_manifest_capabilities() {
+    let fixture = app_capability_completion_fixture();
+    fs::write(
+        fixture.0.join("state/overlay/app/demo/config.txt"),
+        "overlay",
+    )
+    .unwrap();
+    assert_demo_capability_completions(&fixture, true);
 }
 
 #[test]

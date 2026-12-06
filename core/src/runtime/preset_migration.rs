@@ -278,7 +278,8 @@ fn known_builtin_candidate(
     }
     let current = baseline.current.get(logical)?;
     for executable in executable_paths(logical, current) {
-        if snapshot.get(&executable) != baseline.current.get(&executable) {
+        let expected = baseline.current.get(&executable)?;
+        if snapshot.get(&executable) != Some(expected) {
             return None;
         }
     }
@@ -296,7 +297,9 @@ fn executable_paths(logical: &str, current: &[u8]) -> BTreeSet<String> {
     let prefix = logical.trim_end_matches("shine.toml");
     let mut paths = BTreeSet::new();
     let kind = logical.split('/').next().unwrap_or_default();
-    if kind == "shell" {
+    if kind == "app" {
+        collect_app_scripts(&value, prefix, &mut paths);
+    } else if kind == "shell" {
         for file in value
             .get("files")
             .and_then(toml::Value::as_array)
@@ -310,6 +313,39 @@ fn executable_paths(logical: &str, current: &[u8]) -> BTreeSet<String> {
     }
     collect_declared_executables(&value, prefix, &mut paths);
     paths
+}
+
+fn collect_app_scripts(value: &toml::Value, prefix: &str, paths: &mut BTreeSet<String>) {
+    let mut add = |entry: &toml::Value, field: &str| {
+        if let Some(script) = entry.get(field).and_then(toml::Value::as_str) {
+            let path = std::path::Path::new(prefix).join(script);
+            paths.insert(super::path_text::preset_path(&path));
+        }
+    };
+    if let Some(artifact) = value.get("artifact") {
+        add(artifact, "script");
+        add(artifact, "teardown");
+    }
+    for key in ["post_install", "post_upgrade"] {
+        if let Some(hooks) = value.get(key) {
+            match hooks {
+                toml::Value::Array(entries) => {
+                    for entry in entries {
+                        add(entry, "script");
+                    }
+                }
+                entry => add(entry, "script"),
+            }
+        }
+    }
+    if let Some(files) = value.get("files").and_then(toml::Value::as_array) {
+        for generator in files.iter().filter_map(|file| file.get("generator")) {
+            add(generator, "script");
+            if let Some(fallback) = generator.get("fallback") {
+                add(fallback, "script");
+            }
+        }
+    }
 }
 
 fn collect_declared_executables(value: &toml::Value, prefix: &str, paths: &mut BTreeSet<String>) {
@@ -1006,6 +1042,102 @@ source = 'config.toml'
             remove.report.files[0].action,
             PresetMigrationActionV1::RemoveOverride
         );
+    }
+
+    const RELEASED_APP_SCRIPTS: [&str; 6] = [
+        "build.ts",
+        "remove.ts",
+        "install.ts",
+        "upgrade.ts",
+        "generate.ts",
+        "fallback.ts",
+    ];
+    const CURRENT_SCRIPTED_APP: &[u8] = br#"metadata_schema_version = 2
+dest = '~/.demo'
+post_install = { script = 'install.ts' }
+post_upgrade = [{ command = 'echo' }, { script = 'upgrade.ts' }]
+[artifact]
+script = 'build.ts'
+teardown = 'remove.ts'
+[[files]]
+source = 'config'
+[files.generator]
+script = 'generate.ts'
+when_env = 'PRIMARY'
+env = [{ source = 'PRIMARY', sensitivity = 'plain' }]
+[files.generator.fallback]
+script = 'fallback.ts'
+when_env = 'SECONDARY'
+env = [{ source = 'SECONDARY', sensitivity = 'plain' }]
+"#;
+
+    fn released_scripted_app_plan(
+        active_bytes: impl Fn(&'static str) -> Option<&'static [u8]>,
+    ) -> PresetMigrationPlan {
+        let logical = "app/demo/shine.toml";
+        let old = b"dest = '~/.demo'\n";
+        let mut embedded = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file(logical, CURRENT_SCRIPTED_APP.to_vec());
+        let mut active = PresetSnapshot::builder(PresetSourceKind::External)
+            .base_root("/external")
+            .file(logical, old.to_vec());
+        for script in RELEASED_APP_SCRIPTS {
+            let path = format!("app/demo/{script}");
+            embedded = embedded.file(&path, script.as_bytes().to_vec());
+            if let Some(bytes) = active_bytes(script) {
+                active = active.file(path, bytes.to_vec());
+            }
+        }
+        let hashes = BTreeMap::from([(logical.to_owned(), BTreeSet::from([sha256(old)]))]);
+        plan_preset_migration(
+            &active.build(),
+            "test",
+            None,
+            Some(PresetMigrationBaseline {
+                current: &embedded.build(),
+                legacy_metadata_sha256: &hashes,
+            }),
+        )
+    }
+
+    #[test]
+    fn matching_direct_app_scripts_allow_released_metadata_rebase() {
+        let plan = released_scripted_app_plan(|script| Some(script.as_bytes()));
+        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(
+            plan.edits[0].operations,
+            ["rebase_released_builtin_metadata"]
+        );
+        assert_eq!(
+            plan.edits[0].candidate.as_deref(),
+            Some(CURRENT_SCRIPTED_APP)
+        );
+    }
+
+    #[test]
+    fn changed_or_missing_direct_app_script_retains_structural_migration() {
+        for affected in RELEASED_APP_SCRIPTS {
+            for replacement in [Some(b"edited script".as_slice()), None] {
+                let plan = released_scripted_app_plan(|script| {
+                    if script == affected {
+                        replacement
+                    } else {
+                        Some(script.as_bytes())
+                    }
+                });
+                assert_eq!(plan.edits.len(), 1, "{affected}");
+                assert_eq!(
+                    plan.edits[0].operations,
+                    ["set_app_metadata_schema_v2"],
+                    "{affected}"
+                );
+                let candidate =
+                    toml::from_slice::<toml::Value>(plan.edits[0].candidate.as_ref().unwrap())
+                        .unwrap();
+                assert_eq!(candidate["metadata_schema_version"].as_integer(), Some(2));
+                assert!(candidate.get("artifact").is_none());
+            }
+        }
     }
 
     #[test]
