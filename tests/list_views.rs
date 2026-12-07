@@ -1090,7 +1090,7 @@ async fn upgrade_summaries_keep_sys_preservation_failures_and_partial_success() 
         .lines()
         .find(|line| line.starts_with("Upgrade incomplete"))
         .unwrap_or_else(|| panic!("{partial:?}"));
-    for expected in ["1 updated", "1 user-modified (kept)", "1 failed"] {
+    for expected in ["1 preset updated", "1 user-modified (kept)", "1 failed"] {
         assert!(summary.contains(expected), "{summary}");
     }
     assert_eq!(

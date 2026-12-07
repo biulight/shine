@@ -876,18 +876,43 @@ pub(crate) async fn execute_reviewed(
     Ok(execution.details)
 }
 
-fn confirmation_prompt(planned: &[(LifecyclePlanRequest, PlanV1)]) -> &'static str {
+fn confirmation_prompt(planned: &[(LifecyclePlanRequest, PlanV1)]) -> String {
+    if !planned.is_empty()
+        && planned
+            .iter()
+            .all(|(_, plan)| plan.operation == shine_core::plan::PlanOperationV1::Upgrade)
+    {
+        let confirmations = planned
+            .iter()
+            .flat_map(|(_, plan)| &plan.code_boundaries)
+            .filter(|entry| {
+                entry.source == CodeSourceV2::ExternalOrOverlay
+                    && entry.trust == shine_core::plan::CodeTrustStateV2::OperationConfirmation
+            })
+            .map(|entry| entry.target.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        return match confirmations.len() {
+            0 => "Apply this upgrade?".into(),
+            1 => format!(
+                "Apply this upgrade and authorize external code for {} this time only?",
+                crate::output::escape_controls(confirmations.first().expect("one target"))
+            ),
+            count => format!(
+                "Apply this upgrade and authorize the listed external code requiring approval ({count} targets) this time only?"
+            ),
+        };
+    }
     if render_install_summary(planned).is_some() {
-        return "Apply?";
+        return "Apply?".into();
     }
     if planned.iter().any(|(_, plan)| {
         plan.code_boundaries
             .iter()
             .any(|boundary| boundary.source == CodeSourceV2::ExternalOrOverlay)
     }) {
-        "Apply this Plan and authorize its listed external code for this operation only?"
+        "Apply this Plan and authorize its listed external code for this operation only?".into()
     } else {
-        "Apply this Plan?"
+        "Apply this Plan?".into()
     }
 }
 
@@ -2217,6 +2242,130 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
     }
 
     #[test]
+    fn upgrade_review_keeps_code_timing_and_one_time_consent_with_their_targets() {
+        use shine_core::plan::{CodeBoundaryV2, EnvironmentSensitivityV1};
+        let mut shell = filesystem_summary_fixture();
+        shell.operation = shine_core::plan::PlanOperationV1::Upgrade;
+        shell.steps[0].action = PlanActionV1::Update;
+        shell.steps.push(PlanStepV1::new(
+            "shell/test",
+            Some("shared-snapshot"),
+            PlanActionV1::Update,
+        ));
+        let env = PermissionV1::Environment {
+            name: "SURGE_PROFILE".into(),
+            sensitivity: EnvironmentSensitivityV1::Plain,
+        };
+        shell.permissions.required.insert(env);
+        shell.code_boundaries.push(CodeBoundaryV2 {
+            target: "shell/test/mytool".into(),
+            entry_kind: CodeEntryKindV2::ShellCommand,
+            timing: CodeTimingV2::DeliverForLater,
+            source: CodeSourceV2::ExternalOrOverlay,
+            trust: CodeTrustStateV2::OperationConfirmation,
+            unisolated: true,
+            target_role: CodeTargetRoleV2::Selected,
+            shared_resource: None,
+        });
+        let fingerprint = shell.fingerprint().unwrap();
+        let mut planned = vec![(shell_upgrade_request(Some("test")), shell)];
+        let render = |plans: &[_]| {
+            render_compact_plan_lines(plans, "config")
+                .unwrap()
+                .join("\n")
+        };
+        let single = render(&planned);
+        assert!(
+            single.starts_with("Upgrade shell/test\n  Update command: mytool"),
+            "{single}"
+        );
+        assert!(single.contains("Update shared files for this preset"));
+        assert!(single.contains("mytool runs only when invoked or sourced"));
+        assert!(single.contains("Environment variable (plain): SURGE_PROFILE"));
+        assert!(single.contains("backups for ~/.zshrc"));
+        assert_eq!(planned[0].1.fingerprint().unwrap(), fingerprint);
+        let mut app = PlanV1::new(
+            LifecycleOperation::Upgrade,
+            plan_inputs("app", "state"),
+            vec![
+                PlanStepV1::new("app/demo", Some("hook:0"), PlanActionV1::Execute)
+                    .with_diagnostic_code("app_hook_execution"),
+            ],
+            PermissionSetV1::default(),
+            &PermissionSetV1::default(),
+            std::iter::empty::<String>(),
+        );
+        app.code_boundaries.push(CodeBoundaryV2 {
+            target: "app/demo".into(),
+            entry_kind: CodeEntryKindV2::AppHook,
+            timing: CodeTimingV2::ExecuteNow,
+            source: CodeSourceV2::ExternalOrOverlay,
+            trust: CodeTrustStateV2::SnapshotTrusted,
+            ..planned[0].1.code_boundaries[0].clone()
+        });
+        app.steps.insert(
+            0,
+            PlanStepV1::new("app/demo", Some("hook:0:snapshot"), PlanActionV1::Create)
+                .with_diagnostic_code("app_execution_snapshot_materialization"),
+        );
+        app.steps.push(
+            PlanStepV1::new(
+                "app/demo",
+                Some("hook:0:snapshot:cleanup"),
+                PlanActionV1::Remove,
+            )
+            .with_diagnostic_code("app_execution_snapshot_cleanup"),
+        );
+        planned[0].0 = shell_upgrade_request(None);
+        planned.push((app_upgrade_request(None), app));
+        let batch = render(&planned);
+        let (shell, app) = batch.split_once("\n  app/demo\n").unwrap();
+        assert!(shell.starts_with("Upgrade plan · 2 presets"));
+        let (app, shared_shell) = app.split_once("Shell Presets · planned effects").unwrap();
+        assert!(!shell.contains("SURGE_PROFILE") && !app.contains("SURGE_PROFILE"));
+        assert!(shared_shell.contains("Environment variable (plain): SURGE_PROFILE"));
+        assert!(app.contains("Prepare execution snapshot: hook:0:snapshot"));
+        assert!(app.contains("Run during upgrade: hook:0"));
+        assert!(app.contains("Clean up execution snapshot: hook:0:snapshot:cleanup"));
+        assert!(app.contains("app hook runs during this upgrade · snapshot trusted"));
+        assert_eq!(
+            confirmation_prompt(&planned),
+            "Apply this upgrade and authorize external code for shell/test/mytool this time only?"
+        );
+        planned[1].1.code_boundaries[0].trust = CodeTrustStateV2::OperationConfirmation;
+        assert!(confirmation_prompt(&planned).contains("2 targets"));
+        planned[0].1.code_boundaries[0].trust = CodeTrustStateV2::SnapshotTrusted;
+        planned[1].1.code_boundaries[0].trust = CodeTrustStateV2::DevelopmentTrusted;
+        assert_eq!(confirmation_prompt(&planned), "Apply this upgrade?");
+    }
+
+    #[test]
+    fn multi_preset_upgrade_keeps_unattributed_permissions_at_domain_level() {
+        let mut plan = filesystem_summary_fixture();
+        plan.operation = shine_core::plan::PlanOperationV1::Upgrade;
+        plan.steps.push(PlanStepV1::new(
+            "shell/other/tool",
+            None::<String>,
+            PlanActionV1::Update,
+        ));
+        plan.permissions
+            .required
+            .insert(PermissionV1::Administrator);
+        let rendered = render_compact_plan_lines(&[(shell_upgrade_request(None), plan)], "config")
+            .unwrap()
+            .join("\n");
+        let (targets, effects) = rendered
+            .split_once("Shell Presets · planned effects")
+            .unwrap();
+        assert!(targets.contains("shell/test") && targets.contains("shell/other"));
+        assert!(targets.contains("Installed files · shell/test/mytool"));
+        assert!(!targets.contains("administrator") && !targets.contains("~/.zshrc"));
+        assert!(effects.contains("administrator: required"));
+        assert!(effects.contains("File access (remove/write): ~/.zshrc"));
+        assert!(effects.contains("backups for ~/.zshrc"));
+    }
+
+    #[test]
     fn compact_upgrade_renderer_groups_scopes_and_preset_cache_steps() {
         let shell = PlanV1::new(
             LifecycleOperation::Upgrade,
@@ -2516,7 +2665,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
         let rendered = render_compact_plan_lines(&planned, "config")
             .unwrap()
             .join("\n");
-        assert!(rendered.contains("~ app/demo · updated.conf"));
+        assert!(rendered.contains("Upgrade app/demo\n  Update: updated.conf"));
         assert!(!rendered.contains("app/surge"));
         assert!(!rendered.contains("unchanged"));
     }

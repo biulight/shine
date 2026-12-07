@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-12-07 — Permission ownership in batch upgrades
+
+An unchanged App template can contribute environment permissions while another App is upgraded.
+Use the request scope or recorded permission owner to group effects. Counting visible changes
+can place another preset's permission under the one being updated.
+
 ## 2026-12-06 — Git source paths and repository discovery
 
 Clone runs in the state directory and fetch in the mirror. A relative Git source passed to

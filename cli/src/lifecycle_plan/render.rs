@@ -7,6 +7,7 @@ mod detailed;
 mod install_summary;
 mod labels;
 mod permissions;
+mod upgrade;
 
 pub(super) use bootstrap::*;
 pub(super) use code_boundaries::*;

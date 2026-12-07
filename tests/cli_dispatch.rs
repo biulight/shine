@@ -7621,6 +7621,88 @@ fn app_update_output_matches_diffs_by_category_and_source() {
 }
 
 #[test]
+fn batch_upgrade_groups_changed_presets_and_finishes_with_one_result() {
+    let f = sys_output_fixture();
+    for category in ["alpha", "beta", "current"] {
+        let metadata = write_app_fixture(&f, category, category, &["settings"]);
+        f.run_expect_code(&["install", &format!("app/{category}"), "--yes"], 0);
+        if category != "current" {
+            fs::write(metadata.with_file_name("settings"), category).unwrap();
+        }
+    }
+    let output = String::from_utf8(f.run_expect_code(&["upgrade", "--yes"], 0).stdout).unwrap();
+    assert!(output.starts_with("Upgrade plan · 2 presets"), "{output}");
+    for category in ["alpha", "beta"] {
+        assert!(
+            output.contains(&format!("  app/{category}\n    Update: settings")),
+            "{output}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.0.join("home").join(category).join("settings")).unwrap(),
+            category
+        );
+    }
+    assert!(!output.contains("app/current"), "{output}");
+    let (_, result) = output.split_once("Use --verbose for details.").unwrap();
+    assert_eq!(
+        result.split_whitespace().collect::<Vec<_>>(),
+        ["Done", "2", "presets", "updated"]
+    );
+    assert_eq!(
+        String::from_utf8(f.run_expect_code(&["upgrade"], 0).stdout)
+            .unwrap()
+            .trim(),
+        "Nothing to upgrade."
+    );
+}
+
+#[test]
+fn batch_upgrade_keeps_an_unchanged_apps_environment_out_of_the_changed_preset() {
+    let fixture = sys_output_fixture();
+    let alpha = write_app_fixture(&fixture, "alpha", "alpha", &["settings"]);
+    let beta = write_app_fixture(&fixture, "beta", "beta", &["settings"]);
+    fs::write(
+        &beta,
+        "metadata_schema_version=2\ndest='~/beta'\n\
+         [permissions]\nschema_version=1\nenvironment=[{name='BETA_PROFILE',sensitivity='plain'}]\n\
+         [[files]]\nsource='settings'\ntransforms=['template']\n",
+    )
+    .unwrap();
+    for target in ["app/alpha", "app/beta"] {
+        fixture.run_expect_code(&["install", target, "--yes"], 0);
+    }
+    fs::write(alpha.with_file_name("settings"), "changed").unwrap();
+    let output =
+        String::from_utf8(fixture.run_expect_code(&["upgrade", "--yes"], 0).stdout).unwrap();
+    let (preset, effects) = output
+        .split_once("App Configs · planned effects")
+        .expect(&output);
+    assert!(preset.contains("Upgrade app/alpha"), "{output}");
+    assert!(!preset.contains("BETA_PROFILE"), "{output}");
+    assert!(
+        effects.contains("Environment variable (plain): BETA_PROFILE"),
+        "{output}"
+    );
+
+    fs::write(beta.with_file_name("settings"), "changed").unwrap();
+    let targeted = String::from_utf8(
+        fixture
+            .run_expect_code(&["upgrade", "app/beta", "--yes"], 0)
+            .stdout,
+    )
+    .unwrap();
+    assert!(targeted.contains("Upgrade app/beta"), "{targeted}");
+    assert!(
+        targeted.contains("Environment variable (plain): BETA_PROFILE"),
+        "{targeted}"
+    );
+    assert!(
+        !targeted.contains("App Configs · planned effects"),
+        "{targeted}"
+    );
+}
+
+#[test]
 fn app_update_output_counts_files_named_like_cache_operations() {
     let f = sys_output_fixture();
     let meta = write_app_fixture(&f, "demo", "demo", &["purge"]);
@@ -7634,7 +7716,7 @@ fn app_update_output_counts_files_named_like_cache_operations() {
         assert!(
             stdout
                 .lines()
-                .any(|line| line.starts_with("Done") && line.ends_with("1 updated")),
+                .any(|line| line.starts_with("Done") && line.ends_with("1 preset updated")),
             "{stdout}"
         );
         assert_eq!(
@@ -7846,7 +7928,7 @@ fn run_json_review(
         let output = String::from_utf8_lossy(&transcript);
         if let Some(input) = answer(&output) {
             master.write_all(input).unwrap();
-        } else if !approved && output.contains("Apply this Plan?") {
+        } else if !approved && output.contains("Apply this upgrade?") {
             master
                 .write_all(if confirm_plan { b"y" } else { b"n" })
                 .unwrap();
@@ -8091,7 +8173,7 @@ fn app_json_multi_file_review_groups_choices_and_cancels_the_whole_upgrade() {
             }
         } else {
             assert_eq!(answered, 4);
-            let (summary, _) = output.split_once("Apply this Plan?").unwrap();
+            let (summary, _) = output.split_once("Apply this upgrade?").unwrap();
             let (_, summary) = summary.split_once("Settings kept on uninstall").unwrap();
             let (kept, managed) = summary
                 .split_once("Settings Shine will manage and remove on uninstall")
@@ -8147,7 +8229,7 @@ fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
         fs::write(&dest, br#"{"a":1,"extra":3}"#).unwrap();
         let (status, output, _) = run_json_review(&f, &["upgrade", "app/demo"], false, |_| None);
         assert!(
-            !status.success() && !output.contains("Apply this Plan?"),
+            !status.success() && !output.contains("Apply this upgrade?"),
             "{output}"
         );
         assert_eq!(fs::read(&manifest).unwrap(), receipt);
@@ -8156,7 +8238,7 @@ fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
         for confirm in [false, true] {
             let (status, output, _) =
                 run_json_review(&f, &["upgrade", "app/demo"], confirm, |_| None);
-            let (review, _) = output.split_once("Apply this Plan?").expect(&output);
+            let (review, _) = output.split_once("Apply this upgrade?").expect(&output);
             assert!(
                 review.contains("switch from JSON merge to whole-file copy"),
                 "{review}"
@@ -8881,7 +8963,7 @@ fn targeted_upgrade_keeps_category_scope_consent_and_summary_contracts() {
     let upgraded = run(&["upgrade", "app/demo/one.txt", "--yes"]);
     assert!(upgraded.status.success(), "{upgraded:?}");
     assert!(
-        String::from_utf8_lossy(&upgraded.stdout).contains("1 updated"),
+        String::from_utf8_lossy(&upgraded.stdout).contains("1 preset updated"),
         "{upgraded:?}"
     );
     for file in ["one.txt", "two.txt"] {
@@ -9037,7 +9119,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
     let upgraded = run(&["upgrade", "app/demo", "--yes"]);
     assert!(upgraded.status.success(), "{upgraded:?}");
     let stdout = String::from_utf8_lossy(&upgraded.stdout);
-    assert!(stdout.contains("1 updated"), "{upgraded:?}");
+    assert!(stdout.contains("1 preset updated"), "{upgraded:?}");
     assert!(stdout.contains("Restart demo"), "{upgraded:?}");
     assert!(
         String::from_utf8_lossy(&upgraded.stderr).contains("/bin/sh exited with 7"),

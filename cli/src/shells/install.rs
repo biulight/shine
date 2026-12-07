@@ -416,7 +416,7 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
         link_conflicts > 0,
         path_changed,
     );
-    if has_visible_result {
+    if has_visible_result && (verbose || link_conflicts > 0 || path_changed) {
         reporter.emit(PresentationEvent::SectionStart);
         if show_unchanged {
             let installed_categories = core
@@ -1975,14 +1975,18 @@ ANTHROPIC_MODEL = "first-model"
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                lines,
-                vec![output::summary_line_text(
-                    "Bin Links",
-                    &["1 created".into(), "1 updated".into()]
-                )]
-            );
-            assert!(!lines[0].contains("up to date"));
+            if verbose {
+                assert_eq!(
+                    lines,
+                    vec![output::summary_line_text(
+                        "Bin Links",
+                        &["1 created".into(), "1 updated".into()]
+                    )]
+                );
+                assert!(!lines[0].contains("up to date"));
+            } else {
+                assert!(lines.is_empty());
+            }
 
             let manifest = fs::read(config.shine_dir().join("shell-manifest.toml"))
                 .await

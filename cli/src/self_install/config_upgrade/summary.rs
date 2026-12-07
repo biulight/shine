@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct TargetUpgradeSummary {
     pub(super) updated: usize,
+    pub(super) other_updates: usize,
+    pub(super) maintenance: bool,
     pub(super) user_modified: usize,
     pub(super) link_conflicts: usize,
     pub(super) failed: usize,
@@ -17,6 +19,8 @@ impl TargetUpgradeSummary {
     pub(super) fn from_app(report: apps::AppUpgradeReport, lifecycle: &LifecycleResultV1) -> Self {
         Self {
             updated: changed_app_categories(lifecycle),
+            other_updates: 0,
+            maintenance: cache_updated(lifecycle),
             user_modified: preserved_app_resources(lifecycle),
             link_conflicts: 0,
             failed: app_upgrade_failure_count(&report),
@@ -29,7 +33,9 @@ impl TargetUpgradeSummary {
         lifecycle: &LifecycleResultV1,
     ) -> Self {
         Self {
-            updated: changed_shell_categories(lifecycle) + usize::from(report.path_changed),
+            updated: changed_shell_categories(lifecycle),
+            other_updates: usize::from(report.path_changed),
+            maintenance: cache_updated(lifecycle),
             user_modified: 0,
             link_conflicts: lifecycle.summary().conflicts,
             failed: 0,
@@ -42,7 +48,9 @@ impl TargetUpgradeSummary {
         lifecycle: &LifecycleResultV1,
     ) -> Self {
         Self {
-            updated: lifecycle.summary().changed,
+            updated: 0,
+            other_updates: lifecycle.summary().changed,
+            maintenance: false,
             user_modified: lifecycle.summary().preserved + lifecycle.summary().conflicts,
             link_conflicts: 0,
             failed: report.failed,
@@ -51,14 +59,27 @@ impl TargetUpgradeSummary {
     }
 }
 
+pub(super) fn cache_updated(result: &LifecycleResultV1) -> bool {
+    result
+        .outcomes
+        .iter()
+        .any(|outcome| outcome.effects.contains(&LifecycleEffect::CacheWritten))
+}
+
 pub(super) fn config_upgrade_summary_parts(
     updated: usize,
+    other_updates: usize,
     user_modified: usize,
     link_conflicts: usize,
     failed: usize,
 ) -> Vec<String> {
     let mut parts = Vec::new();
-    output::push_count(&mut parts, updated, colors::green, "updated");
+    let label = match (other_updates, updated) {
+        (0, 1) => "preset updated",
+        (0, _) => "presets updated",
+        _ => "updated",
+    };
+    output::push_count(&mut parts, updated + other_updates, colors::green, label);
     output::push_count(
         &mut parts,
         user_modified,

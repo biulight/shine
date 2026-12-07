@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::config::Config;
 use crate::presentation::{
@@ -179,12 +179,10 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
         begin(reporter, &mut started);
     }
 
-    let mut updated_files = BTreeMap::<String, usize>::new();
     for file in &core.files {
         let source = format!("app/{}/{}", file.category, file.source.display());
         match file.action {
             AppFileAction::Installed | AppFileAction::BackedUp => {
-                *updated_files.entry(file.category.clone()).or_default() += 1;
                 if verbose {
                     begin(reporter, &mut started);
                     reporter.emit(PresentationEvent::stdout(report::install_success_text(
@@ -196,7 +194,6 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
                 }
             }
             AppFileAction::Removed | AppFileAction::Restored | AppFileAction::Missing => {
-                *updated_files.entry(file.category.clone()).or_default() += 1;
                 begin(reporter, &mut started);
                 reporter.emit(PresentationEvent::stdout(report::stale_removed_text(
                     config,
@@ -233,14 +230,6 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
                 )));
             }
             _ => {}
-        }
-    }
-    if !verbose && !updated_files.is_empty() {
-        begin(reporter, &mut started);
-        for (category, count) in &updated_files {
-            reporter.emit(PresentationEvent::stdout(report::category_updated_text(
-                category, *count,
-            )));
         }
     }
     let changed_categories = core

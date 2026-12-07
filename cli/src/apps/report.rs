@@ -184,16 +184,6 @@ pub(super) fn up_to_date_text(source: &str) -> String {
     format!("  {} {source}: up to date", colors::symbol("✓"))
 }
 
-pub(super) fn category_updated_text(category: &str, count: usize) -> String {
-    let category = escape_controls(category);
-    let noun = if count == 1 { "file" } else { "files" };
-    format!(
-        "  {} {category}  {}",
-        colors::symbol("✓"),
-        colors::dim(&format!("{count} {noun} updated"))
-    )
-}
-
 pub(super) fn artifact_apply_hint_text(category: &str) -> String {
     if category.chars().any(char::is_control) {
         return format!(
@@ -463,7 +453,6 @@ mod tests {
             restart_hint_text(value),
             no_installed_files_text(value),
             up_to_date_text(value),
-            category_updated_text(value, 2),
             warning_text(value, value),
             install_success_text(value, "", &destination, &config),
             install_success_with_backup_text(value, "", &destination, &backup, &config),

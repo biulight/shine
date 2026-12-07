@@ -9,7 +9,7 @@ use shine_core::runtime::{
     AppPlanRequest, PlanningInputVersions, ShellPlanRequest, SysManagedPlanRequest,
 };
 use summary::{
-    TargetUpgradeSummary, app_upgrade_failure_count, changed_app_categories,
+    TargetUpgradeSummary, app_upgrade_failure_count, cache_updated, changed_app_categories,
     changed_shell_categories, config_upgrade_summary_parts, preserved_app_resources,
 };
 
@@ -93,35 +93,24 @@ pub async fn handle_config_upgrade(
     ))
     .await?;
 
-    let updated = changed_shell_categories(&shell_lifecycle)
-        + usize::from(shell_report.path_changed)
-        + changed_app_categories(&app_lifecycle)
-        + sys_report.updated;
+    let updated =
+        changed_shell_categories(&shell_lifecycle) + changed_app_categories(&app_lifecycle);
+    let other_updates = usize::from(shell_report.path_changed) + sys_report.updated;
+    let maintenance = cache_updated(&shell_lifecycle) || cache_updated(&app_lifecycle);
     let sys_summary = sys_lifecycle.summary();
     let user_modified =
         preserved_app_resources(&app_lifecycle) + sys_summary.preserved + sys_summary.conflicts;
     let fatal_app_failures = app_upgrade_failure_count(&app_report);
     let failed = fatal_app_failures + sys_report.failed;
 
-    let summary =
-        config_upgrade_summary_parts(updated, user_modified, shell_report.link_conflicts, failed);
-    if updated > 0
-        || user_modified > 0
-        || shell_report.link_conflicts > 0
-        || failed > 0
-        || sep.has_printed()
-    {
-        output::footer(
-            if failed > 0 {
-                "Upgrade incomplete"
-            } else {
-                "Done"
-            },
-            &summary,
-        );
-    } else {
-        println!("{}", colors::dim("Nothing to upgrade."));
-    }
+    let summary = config_upgrade_summary_parts(
+        updated,
+        other_updates,
+        user_modified,
+        shell_report.link_conflicts,
+        failed,
+    );
+    finish_upgrade_output(summary, failed, maintenance, &sep);
     for hint in &app_report.restart_hints {
         println!(
             "  {} {}",
@@ -308,6 +297,8 @@ async fn handle_config_target_upgrade(
     let request = target_upgrade_request(config, canonical, prune_stale).await?;
     let TargetUpgradeSummary {
         updated,
+        other_updates,
+        maintenance,
         user_modified,
         link_conflicts,
         failed,
@@ -360,19 +351,14 @@ async fn handle_config_target_upgrade(
         _ => unreachable!("target upgrade request is App, Shell or managed Sys"),
     };
 
-    let summary = config_upgrade_summary_parts(updated, user_modified, link_conflicts, failed);
-    if updated > 0 || user_modified > 0 || link_conflicts > 0 || failed > 0 || sep.has_printed() {
-        output::footer(
-            if failed > 0 {
-                "Upgrade incomplete"
-            } else {
-                "Done"
-            },
-            &summary,
-        );
-    } else {
-        println!("{}", colors::dim("Nothing to upgrade."));
-    }
+    let summary = config_upgrade_summary_parts(
+        updated,
+        other_updates,
+        user_modified,
+        link_conflicts,
+        failed,
+    );
+    finish_upgrade_output(summary, failed, maintenance, &sep);
     for hint in restart_hints {
         println!(
             "  {} {}",
@@ -384,4 +370,27 @@ async fn handle_config_target_upgrade(
         bail!("{failed} managed configuration item(s) failed");
     }
     Ok(())
+}
+
+fn finish_upgrade_output(
+    mut summary: Vec<String>,
+    failed: usize,
+    maintenance: bool,
+    sep: &output::SectionSeparator,
+) {
+    if summary.is_empty() && maintenance {
+        summary.push("preset cache updated".into());
+    }
+    if summary.is_empty() && !sep.has_printed() {
+        println!("{}", colors::dim("Nothing to upgrade."));
+    } else {
+        output::footer(
+            if failed > 0 {
+                "Upgrade incomplete"
+            } else {
+                "Done"
+            },
+            &summary,
+        );
+    }
 }

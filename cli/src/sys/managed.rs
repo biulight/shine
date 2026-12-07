@@ -352,25 +352,27 @@ fn finish_managed_report(
             )));
     }
     let show_all = output_mode.show_all_outcomes();
-    let label_width = core
-        .items
-        .iter()
-        .filter(|outcome| should_print_managed_outcome(show_all, outcome.status))
+    let visible = core.items.iter().filter(|outcome| {
+        should_print_managed_outcome(show_all, outcome.status)
+            && !(matches!(output_mode, ManagedOutputMode::Upgrade { verbose: false })
+                && outcome.status == SysItemStatus::Updated
+                && outcome.logs.is_empty())
+    });
+    let label_width = visible
+        .clone()
         .map(|outcome| console::measure_text_width(&crate::output::escape_controls(&outcome.label)))
         .max()
         .unwrap_or(0)
         .max(14);
-    for outcome in &core.items {
-        if should_print_managed_outcome(show_all, outcome.status) {
-            observer.begin();
-            emit_item_outcome(
-                observer.reporter,
-                outcome,
-                label_width,
-                observer.action,
-                observer.dry_run,
-            );
-        }
+    for outcome in visible {
+        observer.begin();
+        emit_item_outcome(
+            observer.reporter,
+            outcome,
+            label_width,
+            observer.action,
+            observer.dry_run,
+        );
     }
     Ok((core.summary, core.lifecycle))
 }
@@ -605,7 +607,7 @@ mod tests {
     fn managed_result_rows_share_the_visible_labels_width() {
         for mode in [
             ManagedOutputMode::Explicit,
-            ManagedOutputMode::Upgrade { verbose: false },
+            ManagedOutputMode::Upgrade { verbose: true },
         ] {
             let items = [
                 ("Short", SysItemStatus::Updated),

@@ -139,7 +139,11 @@ before matching; blank-operand rejection does not trim nonblank identities. The 
 counting units, restart hints and authoritative fatal report total; aggregate counters, lazy no-op
 headings and App-before-Sys failure precedence remain separate (ADR 0127).
 `upgrade --verbose` expands relevant scopes, while `upgrade --verbose --full-plan` displays every planned scope and step. Compact
-review combines known routine App/Shell cache writes into one internal maintenance summary;
+review groups ordinary changes and code timing by preset. In a batch, effects without a unique
+recorded owner stay under their domain even when only one preset changes. The upgrade prompt names the
+external target when exactly one needs one-time authorization. Successful preset updates share
+one result count, while preservation, failures, and follow-up hints stay visible.
+Compact review combines known routine App/Shell cache writes into one internal maintenance summary;
 verbose review retains their category/file steps. Permissions, code boundaries, preservation,
 blockers, and unknown diagnostics remain visible (ADR 0099). Ready cache-only App scopes move
 uniquely Core-attributed cache write permissions under maintenance and stale-source notices
