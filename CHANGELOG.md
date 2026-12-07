@@ -28,6 +28,7 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ### Bug Fixes
 
+- Update `serde_json` to 1.0.157 to address RUSTSEC-2026-0649.
 - App upgrades and removals check destination and backup paths before making changes. JSON
   settings outside Shine’s ownership survive relocation and recovery.
 - Shell and Sys operations preserve shared startup files and user edits across configuration

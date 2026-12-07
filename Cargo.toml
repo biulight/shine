@@ -98,7 +98,7 @@ owo-colors = { version = "4", features = ["supports-colors"] }
 similar = "3.2.1"
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls", "socks"] }
 semver = "1.0.28"
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 flate2 = "1.1.4"
 tar = "0.4.44"
 glob = "0.3"
