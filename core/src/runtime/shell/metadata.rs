@@ -1,6 +1,7 @@
 //! Snapshot-only Shell metadata parsing, platform admission and compatible native discovery.
 pub(super) use super::super::path_text::preset_path as shell_logical_path;
 use super::*;
+use crate::runtime::path_text::normalize_source_path;
 use crate::runtime::{RuntimePlatform, link_stem};
 
 #[derive(Debug, Deserialize)]
@@ -307,37 +308,17 @@ pub(in crate::runtime) fn validate_declared_shell_sources(
         let metadata: ShellCategoryToml =
             toml::from_slice(bytes).with_context(|| format!("failed to parse {manifest}"))?;
         for file in metadata.files.into_iter().flatten() {
-            declared_source_bytes(
-                snapshot,
-                category,
-                &normalize_shell_source_path(&file.source)?,
-            )?;
+            declared_source_bytes(snapshot, category, &normalize_source_path(&file.source)?)?;
         }
     }
     Ok(())
-}
-
-pub(in crate::runtime) fn normalize_shell_source_path(value: &str) -> Result<PathBuf> {
-    let path = Path::new(value);
-    if path.as_os_str().is_empty() || path.is_absolute() {
-        bail!("source path must be a non-empty relative path");
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(value) => normalized.push(value),
-            std::path::Component::CurDir => {}
-            _ => bail!("source path must be relative and must not contain '..'"),
-        }
-    }
-    Ok(normalized)
 }
 
 pub(super) fn normalize_shell_metadata_source(
     value: &str,
     runtime: LinkRuntime,
 ) -> Result<PathBuf> {
-    let normalized = normalize_shell_source_path(value)?;
+    let normalized = normalize_source_path(value)?;
     if normalized.file_name().and_then(|value| value.to_str()) == Some("shine.toml") {
         bail!("source path must not point to shine.toml");
     }

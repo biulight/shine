@@ -1,6 +1,23 @@
-//! Pure path text conventions. These helpers do not validate or resolve filesystem paths.
+//! Lexical path conventions, independent of filesystem access.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Normalize a declared source relative to its preset category.
+pub(super) fn normalize_source_path(value: &str) -> anyhow::Result<PathBuf> {
+    let path = Path::new(value);
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        anyhow::bail!("source path must be a non-empty relative path");
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => normalized.push(value),
+            Component::CurDir => {}
+            _ => anyhow::bail!("source path must be relative and must not contain '..'"),
+        }
+    }
+    Ok(normalized)
+}
 
 /// Reserve Git administration entries in portable preset paths on every filesystem.
 pub fn is_git_metadata_entry(path: &Path) -> bool {

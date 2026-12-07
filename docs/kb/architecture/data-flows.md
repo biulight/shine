@@ -555,9 +555,10 @@ Forced replacement does not modify another name pointing at the old inode.
 ## Preset pack
 
 Packing captures the selected category once. The same traversal records file bytes, executable
-flags, links and dependency entries for validation and bundle policy. After policy checks,
-Core sorts logical files, excludes the author-only fixture, builds the versioned hash/mode manifest,
-and encodes fixed-metadata tar.gz bytes. The CLI resolves the category and output parent through
+flags, links and dependency entries for validation and bundle policy. Core validates the source
+snapshot. If the category contains a root `shine.test.toml`, Core removes it from the captured
+snapshot and validates the remaining files. That validated snapshot supplies the bundle manifest
+and tar.gz entries. The CLI resolves the category and output parent through
 symlinks and parent components, rejects output inside the category, and performs the requested
 atomic output write at the resolved parent. Missing output directories are created only after this
 check. Without `--force`, Core persistence publishes the synced temporary file without replacement
@@ -566,8 +567,8 @@ writers cannot overwrite the winner. Existing entries report `output_exists`, in
 symlinks; `--force` retains atomic directory-entry replacement.
 
 ```text
-category capture → snapshot validation → policy checks on captured entries
-    → sorted logical files - shine.test.toml → shine.bundle.json
+category capture → source validation → link and dependency checks
+    → remove fixture and revalidate if present → file policy checks → sorted files and shine.bundle.json
     → fixed tar/gzip metadata → bytes + SHA-256 → explicit CLI output
 ```
 

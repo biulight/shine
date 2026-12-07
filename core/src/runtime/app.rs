@@ -924,13 +924,31 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(super) fn validate_app_category_snapshot(&self, category: &str) -> Result<bool> {
         let metadata = format!("app/{category}/shine.toml");
         let has_metadata = self.presets.file(&metadata).is_some();
-        let categories = self.app_categories(Some(category))?;
+        let categories = if has_metadata {
+            // Validate declared scripts even if no installable files were discovered.
+            self.read_app_category(category, true)?
+                .into_iter()
+                .collect()
+        } else {
+            self.app_categories(Some(category))?
+        };
         validate_app_destinations(self, &categories)?;
         for category in &categories {
-            if let Some(artifact) = &category.artifact
-                && artifact.runtime == ArtifactRuntime::Bun
-            {
-                self.bun_dependency_arg(&format!("app/{}/{}", category.name, artifact.script))?;
+            if let Some(artifact) = &category.artifact {
+                self.validate_app_script_reference(
+                    &category.name,
+                    "artifact.script",
+                    Path::new(&artifact.script),
+                    artifact.runtime,
+                )?;
+                if let Some(teardown) = &artifact.teardown {
+                    self.validate_app_script_reference(
+                        &category.name,
+                        "artifact.teardown",
+                        Path::new(teardown),
+                        artifact.runtime,
+                    )?;
+                }
             }
             for file in &category.files {
                 if let Some(generator) = &file.generator {
@@ -940,27 +958,52 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                             self.bun_dependency_arg(&format!(
                                 "app/{}/{}",
                                 category.name,
-                                generator.script.display()
+                                super::path_text::preset_path(&generator.script)
                             ))?;
                         }
                     }
                 }
             }
-            for hook in category.post_install.iter().chain(&category.post_upgrade) {
-                if let AppHookAction::Script {
-                    script,
-                    runtime: ArtifactRuntime::Bun,
-                } = &hook.action
-                {
-                    self.bun_dependency_arg(&format!(
-                        "app/{}/{}",
-                        category.name,
-                        script.display()
-                    ))?;
+            for (field, hooks) in [
+                ("post_install.script", &category.post_install),
+                ("post_upgrade.script", &category.post_upgrade),
+            ] {
+                for hook in hooks {
+                    if let AppHookAction::Script { script, runtime } = &hook.action {
+                        self.validate_app_script_reference(
+                            &category.name,
+                            field,
+                            script,
+                            *runtime,
+                        )?;
+                    }
                 }
             }
         }
         Ok(has_metadata)
+    }
+
+    fn validate_app_script_reference(
+        &self,
+        category: &str,
+        field: &str,
+        script: &Path,
+        runtime: ArtifactRuntime,
+    ) -> Result<()> {
+        let logical = super::path_text::preset_path(&Path::new("app").join(category).join(script));
+        if self.presets.file(&logical).is_none() {
+            bail!(MetadataDiagnosticError::new(
+                MetadataDiagnosticKind::MissingReference,
+                format!(
+                    "app/{category}/shine.toml: {field} references missing script: {}",
+                    super::path_text::preset_path(script)
+                ),
+            ));
+        }
+        if runtime == ArtifactRuntime::Bun {
+            self.bun_dependency_arg(&logical)?;
+        }
+        Ok(())
     }
 
     fn ensure_app_code_allowed(&self, category: &str, capability: &str) -> Result<()> {

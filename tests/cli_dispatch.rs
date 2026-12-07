@@ -4305,6 +4305,300 @@ fn authoring_text_escapes_identifiers_without_changing_json_or_warning_policy() 
     assert!(!fixture.0.join("state").exists());
 }
 
+fn app_discovery_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("state/presets/app/demo");
+    fs::create_dir_all(category.join("templates")).unwrap();
+    fs::write(category.join("config.toml"), "enabled=true\n").unwrap();
+    fs::write(
+        category.join("shine.test.toml"),
+        "schema_version=1\n[[cases]]\nname='preview'\nplatform='linux'\n",
+    )
+    .unwrap();
+    fs::write(category.join("templates/shine.test.toml"), "example=true\n").unwrap();
+    fixture
+}
+
+fn assert_app_discovery_targets(fixture: &Fixture, root: &str) {
+    let output = fixture.run_expect_code(&["app", "install", "demo", "--dry-run"], 0);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut targets: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("[dry-run]"))
+        .filter_map(|row| row.split_once('→').map(|(_, target)| target.trim()))
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            format!("{root}/config.toml"),
+            format!("{root}/templates/shine.test.toml")
+        ],
+        "{stdout}"
+    );
+}
+
+#[test]
+fn app_discovery_with_manifest_excludes_only_root_author_fixture() {
+    let fixture = app_discovery_fixture();
+    fs::write(
+        fixture.0.join("state/presets/app/demo/shine.toml"),
+        "metadata_schema_version=2\ndest='~/demo-settings'\n",
+    )
+    .unwrap();
+    assert_app_discovery_targets(&fixture, "~/demo-settings");
+    fixture.run_expect_code(&["preset", "test", "state/presets/app/demo"], 0);
+}
+
+#[test]
+fn app_discovery_without_manifest_excludes_only_root_author_fixture() {
+    let fixture = app_discovery_fixture();
+    assert_app_discovery_targets(&fixture, "~/.config/demo");
+}
+
+fn check_missing_app_script(declaration: &str, field: &str, missing: &str, existing: &[&str]) {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("app/demo");
+    fs::create_dir_all(category.join("scripts")).unwrap();
+    fs::write(category.join("config.txt"), "demo").unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        format!("metadata_schema_version=2\ndest='~/.demo'\n{declaration}\n[[files]]\nsource='config.txt'\n"),
+    ).unwrap();
+    for path in existing {
+        fs::write(category.join(path), "").unwrap();
+    }
+    assert_missing_script_blocks_release(&fixture, field, missing);
+}
+
+fn assert_missing_script_blocks_release(fixture: &Fixture, field: &str, missing: &str) {
+    let validate = ["preset", "validate", "app/demo", "--format", "json"];
+    let pack = ["preset", "pack", "app/demo", "--output", "demo.tar.gz"];
+    let archive = fixture.0.join("demo.tar.gz");
+
+    let output = fixture.run_expect_code(&validate, 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let diagnostic = &report["categories"][0]["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "missing_reference", "{report}");
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(
+        message.contains(field) && message.contains(missing),
+        "{message}"
+    );
+    fixture.run_expect_code(&pack, 1);
+    assert!(!archive.exists());
+
+    fs::write(fixture.0.join("app/demo").join(missing), "").unwrap();
+    fixture.run_expect_code(&validate, 0);
+    fixture.run_expect_code(&pack, 0);
+    assert!(archive.is_file());
+}
+
+#[test]
+fn manifest_only_app_requires_its_artifact_before_packaging() {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("app/demo");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        "dest='~/.demo'\n[artifact]\nscript='build.sh'\n",
+    )
+    .unwrap();
+    assert_missing_script_blocks_release(&fixture, "artifact.script", "build.sh");
+}
+
+#[test]
+fn preset_validate_and_pack_require_native_hook_script() {
+    for field in ["post_install", "post_upgrade"] {
+        let script = "scripts/hook.sh";
+        let declaration =
+            format!("{field}=[{{command='external-tool'}},{{script='{script}',runtime='native'}}]");
+        check_missing_app_script(&declaration, &format!("{field}.script"), script, &[]);
+    }
+}
+
+#[test]
+fn preset_validate_and_pack_require_native_artifact_script() {
+    check_missing_app_script(
+        "[artifact]\nscript='scripts/build.sh'\nruntime='native'",
+        "artifact.script",
+        "scripts/build.sh",
+        &[],
+    );
+}
+
+#[test]
+fn preset_validate_and_pack_require_declared_bun_artifact_teardown() {
+    check_missing_app_script(
+        "[artifact]\nscript='scripts/build.ts'\nteardown='scripts/remove.ts'\nruntime='bun'",
+        "artifact.teardown",
+        "scripts/remove.ts",
+        &["scripts/build.ts"],
+    );
+}
+
+fn pack_fixture_with_app_source(source: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("app/demo");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        format!("dest='~/.demo'\n[[files]]\nsource='{source}'\n",),
+    )
+    .unwrap();
+    fs::write(category.join("config.toml"), "enabled = true\n").unwrap();
+    fs::write(
+        category.join("shine.test.toml"),
+        "schema_version=1\n[[cases]]\nname='preview'\nplatform='linux'\n",
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+fn preset_pack_refuses_manifest_referencing_excluded_fixture() {
+    let fixture = pack_fixture_with_app_source("shine.test.toml");
+    fixture.run_expect_code(&["preset", "validate", "app/demo"], 0);
+    fixture.run_expect_code(
+        &["preset", "pack", "app/demo", "--output", "demo.tar.gz"],
+        1,
+    );
+    assert!(!fixture.0.join("demo.tar.gz").exists());
+}
+
+#[test]
+fn preset_pack_without_author_fixture_validates_after_unpacking() {
+    let fixture = pack_fixture_with_app_source("config.toml");
+    fixture.run_expect_code(
+        &["preset", "pack", "app/demo", "--output", "demo.tar.gz"],
+        0,
+    );
+    let file = fs::File::open(fixture.0.join("demo.tar.gz")).unwrap();
+    let extracted = fixture.0.join("extracted");
+    tar::Archive::new(flate2::read::GzDecoder::new(file))
+        .unpack(&extracted)
+        .unwrap();
+    let category = extracted.join("preset/app/demo");
+    assert_eq!(
+        fs::read(category.join("config.toml")).unwrap(),
+        b"enabled = true\n"
+    );
+    assert!(!category.join("shine.test.toml").exists());
+    fixture.run_expect_code(&["preset", "validate", "extracted/preset/app/demo"], 0);
+}
+
+fn app_hook_pack_fixture(declaration: &str, script: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("app/demo");
+    let hook = category.join(script);
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(hook, "#!/bin/sh\n# fixture\n").unwrap();
+    fs::write(category.join("config.toml"), "enabled=true\n").unwrap();
+    fs::write(category.join("shine.toml"), format!(
+        "dest='~/.demo'\npost_install={{script='{declaration}',runtime='native'}}\n[[files]]\nsource='config.toml'\n"
+    )).unwrap();
+    fixture
+}
+
+#[test]
+fn preset_pack_matches_app_hook_paths_with_current_directory_components() {
+    for (declaration, script) in [
+        ("hook.sh", "hook.sh"),
+        ("./hook.sh", "hook.sh"),
+        ("./scripts/./hook.sh", "scripts/hook.sh"),
+    ] {
+        let fixture = app_hook_pack_fixture(declaration, script);
+        fixture.run_expect_code(&["preset", "validate", "app/demo"], 0);
+        fixture.run_expect_code(
+            &["preset", "pack", "app/demo", "--output", "demo.tar.gz"],
+            0,
+        );
+        let file = fs::File::open(fixture.0.join("demo.tar.gz")).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let expected = PathBuf::from("preset/app/demo").join(script);
+        assert!(
+            archive
+                .entries()
+                .unwrap()
+                .any(|entry| entry.unwrap().path().unwrap().as_ref() == expected),
+            "{declaration} missing from archive"
+        );
+    }
+}
+
+#[test]
+fn preset_pack_subdirectory_hook_does_not_declare_root_namesake() {
+    let fixture = app_hook_pack_fixture("./scripts/hook.sh", "scripts/hook.sh");
+    let root_hook = fixture.0.join("app/demo/hook.sh");
+    fs::write(&root_hook, "#!/bin/sh\n# root fixture\n").unwrap();
+    let pack = [
+        "preset",
+        "pack",
+        "app/demo",
+        "--output",
+        "demo.tar.gz",
+        "--format",
+        "json",
+    ];
+    let output = fixture.run_expect_code(&pack, 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["diagnostics"],
+        serde_json::json!(["undeclared_executable_code"])
+    );
+    let archive = fixture.0.join("demo.tar.gz");
+    assert!(!archive.exists());
+
+    fs::rename(root_hook, fixture.0.join("hook.sh")).unwrap();
+    fixture.run_expect_code(&pack, 0);
+    assert!(archive.is_file());
+}
+
+#[test]
+fn unpacked_app_plan_resolves_current_directory_in_hook_paths() {
+    for (declaration, script) in [
+        ("hook.sh", "hook.sh"),
+        ("./hook.sh", "hook.sh"),
+        ("./scripts/./hook.sh", "scripts/hook.sh"),
+    ] {
+        let fixture = app_hook_pack_fixture(declaration, script);
+        fixture.run_expect_code(
+            &["preset", "pack", "app/demo", "--output", "demo.tar.gz"],
+            0,
+        );
+        let file = fs::File::open(fixture.0.join("demo.tar.gz")).unwrap();
+        tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(fixture.0.join("unpacked"))
+            .unwrap();
+        let output = fixture.run_expect_code(
+            &[
+                "preset",
+                "plan",
+                "unpacked/preset/app/demo",
+                "--platform",
+                "macos",
+                "--format",
+                "json",
+            ],
+            0,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["valid"], true, "{report}");
+        let plan = &report["plans"][0];
+        assert_eq!(plan["target"], "app/demo", "{report}");
+        let execute_hook = serde_json::json!({
+            "kind": "filesystem", "access": "execute", "path": format!("preset:{script}")
+        });
+        assert!(
+            plan["permissions"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&execute_hook),
+            "{plan}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn preset_pack_escapes_text_target_without_changing_bundle_or_force_policy() {

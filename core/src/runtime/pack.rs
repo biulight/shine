@@ -79,18 +79,18 @@ pub async fn pack_preset_path_with_root(
             if scope.canonical == category.root
                 || scope.canonical == category.root.join("shine.toml") =>
         {
-            category
+            category.clone()
         }
         _ => return (invalid(None, "single_category_required"), None),
     };
-    (
-        pack_category(&scope, category).await,
-        Some(category.root.clone()),
-    )
+    (pack_category(scope, &category).await, Some(category.root))
 }
 
-async fn pack_category(scope: &PresetSourceScope, category: &CategoryPath) -> PresetPackArtifactV3 {
-    let validation = validate_preset_source_scope(scope).await;
+async fn pack_category(
+    mut scope: PresetSourceScope,
+    category: &CategoryPath,
+) -> PresetPackArtifactV3 {
+    let validation = validate_preset_source_scope(&scope).await;
     let target = format!("{}/{}", category.kind, category.name);
     if !validation.valid {
         return invalid(Some(target), "preset_validation_failed");
@@ -105,7 +105,17 @@ async fn pack_category(scope: &PresetSourceScope, category: &CategoryPath) -> Pr
     if scope.links.iter().any(|p| p.starts_with(&category.root)) {
         return invalid(Some(target), "symlink_forbidden");
     }
-    let prefix = format!("{}/{}/", category.kind, category.name);
+    let prefix = format!("{target}/");
+    let fixture = format!("{prefix}{}", super::PRESET_TEST_FIXTURE_FILE);
+    if scope.snapshot.get(&fixture).is_some() {
+        let Ok(snapshot) = scope.snapshot.with_file_edits([(fixture.as_str(), None)]) else {
+            return invalid(Some(target), "preset_validation_failed");
+        };
+        scope.snapshot = snapshot;
+        if !validate_preset_source_scope(&scope).await.valid {
+            return invalid(Some(target), "preset_validation_failed");
+        }
+    }
     let manifest_bytes = scope
         .snapshot
         .get(&format!("{prefix}shine.toml"))
@@ -118,9 +128,6 @@ async fn pack_category(scope: &PresetSourceScope, category: &CategoryPath) -> Pr
         let Some(relative) = logical.strip_prefix(&prefix) else {
             continue;
         };
-        if relative == super::PRESET_TEST_FIXTURE_FILE {
-            continue;
-        }
         if private_material(bytes) {
             diagnostics.insert("private_absolute_path".to_string());
         }
@@ -279,7 +286,7 @@ fn declared_executable_paths(kind: &str, bytes: &[u8]) -> BTreeSet<String> {
             };
             collect_permission_executables(&mut paths, manifest.permission_defaults.as_ref());
             for file in manifest.files {
-                if let Ok(source) = super::shell::normalize_shell_source_path(&file.source) {
+                if let Ok(source) = super::path_text::normalize_source_path(&file.source) {
                     paths.insert(super::path_text::preset_path(&source));
                 }
                 collect_permission_executables(&mut paths, file.permissions.as_ref());
@@ -428,7 +435,9 @@ fn collect_permission_executables(
 }
 
 fn insert_path(paths: &mut BTreeSet<String>, path: String) {
-    paths.insert(super::path_text::preset_path(Path::new(&path)).replace('\\', "/"));
+    if let Ok(relative) = super::path_text::normalize_source_path(&path) {
+        paths.insert(super::path_text::preset_path(&relative).replace('\\', "/"));
+    }
 }
 
 fn private_material(bytes: &[u8]) -> bool {

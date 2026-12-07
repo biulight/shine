@@ -1,5 +1,5 @@
 use super::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
-use super::path_text::preset_path as logical;
+use super::path_text::{normalize_source_path, preset_path as logical};
 use super::{
     AppArtifact, AppCategory, AppDestinationRoot, AppFile, AppGenerator, AppHook, AppHookAction,
     AppListMode, ArtifactRuntime, CoreRuntime, RuntimePlatform,
@@ -184,6 +184,14 @@ impl<H> CoreRuntime<H> {
     }
 
     pub(super) fn parse_app_category(&self, name: &str) -> Result<Option<AppCategory>> {
+        self.read_app_category(name, false)
+    }
+
+    pub(super) fn read_app_category(
+        &self,
+        name: &str,
+        include_empty: bool,
+    ) -> Result<Option<AppCategory>> {
         let prefix = format!("app/{name}/");
         let metadata_path = format!("{prefix}shine.toml");
         let Some(metadata) = self.presets().get(&metadata_path) else {
@@ -341,7 +349,7 @@ impl<H> CoreRuntime<H> {
             &mut files,
             permissions.as_ref().is_some_and(|p| p.administrator),
         )?;
-        if files.is_empty() && secret_files.is_empty() {
+        if !include_empty && files.is_empty() && secret_files.is_empty() {
             return Ok(None);
         }
         Ok(Some(AppCategory {
@@ -458,7 +466,12 @@ fn collect_category_files<'a>(
 ) -> Vec<PathBuf> {
     paths
         .filter_map(|path| path.strip_prefix(prefix))
-        .filter(|relative| !relative.is_empty() && *relative != "shine.toml")
+        .filter(|relative| {
+            !matches!(
+                *relative,
+                "" | "shine.toml" | super::PRESET_TEST_FIXTURE_FILE
+            )
+        })
         .map(PathBuf::from)
         .collect()
 }
@@ -563,7 +576,7 @@ fn hooks(
                     AppHookAction::Command(command)
                 }
                 (None, Some(script)) => {
-                    let normalized = normalize_relative(&script)
+                    let normalized = normalize_source_path(&script)
                         .with_context(|| format!("{context}: invalid {field}.script"))?;
                     let runtime = artifact_runtime(hook.runtime, &script, context)?;
                     AppHookAction::Script {
@@ -610,9 +623,16 @@ fn artifact(
     }
     let env = crate::env::resolve_env_declarations(&value.env, permissions)
         .with_context(|| format!("{context}: invalid artifact.env"))?;
+    let source_key = |path: &str| normalize_source_path(path).map(|path| logical(&path));
     Ok(Some(AppArtifact {
-        script: value.script,
-        teardown: value.teardown,
+        script: source_key(&value.script)
+            .with_context(|| format!("{context}: invalid artifact.script"))?,
+        teardown: value
+            .teardown
+            .as_deref()
+            .map(source_key)
+            .transpose()
+            .with_context(|| format!("{context}: invalid artifact.teardown"))?,
         runtime,
         env,
     }))
@@ -626,7 +646,7 @@ fn generator(
     let Some(value) = value else {
         return Ok(None);
     };
-    let script = normalize_relative(&value.script)
+    let script = normalize_source_path(&value.script)
         .with_context(|| format!("{context}: invalid generator.script"))?;
     let runtime = artifact_runtime(value.runtime, &value.script, context)?;
     let env = crate::env::resolve_env_declarations(&value.env, permissions)
