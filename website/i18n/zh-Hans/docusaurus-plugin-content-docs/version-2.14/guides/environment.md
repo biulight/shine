@@ -38,6 +38,8 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 只在安全终端中使用 `--reveal`；它不会解密秘密。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
 因此修改明文值不一定会改变命令收到的值。
 
+如果 `env list` 提示无法读取 `env.toml`，请按报错路径恢复对该文件或其 overlay 目录的访问后重试。
+
 如果 Shine 报告 TOML 格式错误，请修正提示的文件或字段后重试。
 
 全局 `~/.shine/config.toml` 和项目 `shine.config.toml` 的 `[env]` 支持简写字符串，也支持
@@ -258,9 +260,9 @@ shine env secret decrypt MY_TOKEN_SECRET
 PIN 或触摸设备。`decrypt` 会输出明文，只应在安全终端中执行。加密不会删除原来的明文变量，
 不再需要时请显式删除。
 
-旧版的单值 `gpg_key_id` 已废弃。先用 `shine state migrate --dry-run` 查看，再运行
-`shine state migrate` 将它转换为 `gpg_recipients`；工作区中旧的
-`[env.encryption].recipient` 也会在 `env run` 或 `env secret seal` 需要使用时提示迁移。
+要把旧版 `gpg_key_id` 或工作区中的 `[env.encryption].recipient` 转为 `gpg_recipients`，
+先用 `shine state migrate --dry-run` 预览，再去掉 `--dry-run` 执行。
+如果之前用 `--workspace <FILE>` 指定了工作区，请在这两次迁移命令中传入同一选项。
 
 需要导出到当前 shell 时：
 
@@ -572,6 +574,9 @@ shine env workspace export \
 
 `--format` 为必填项。导出包含所选 workspace 环境，不包含当前进程变量或 `--with` 值。默认只导出最终生效的 `[plain]` 项，不会解密 payload；若后层 secret 覆盖了前层 plain，同名旧明文也不会被导出。
 
+请为 `--output` 单独指定一个文件。工作区定义文件和所选模式的输入文件不能用作输出。
+如果输出文件已存在，确认可以覆盖后再加 `--force`。
+
 只有目标确实需要完整可运行环境时，才显式包含已经封存的 secret：
 
 ```bash
@@ -582,9 +587,8 @@ shine env workspace export \
   --include-secrets
 ```
 
-这会将密钥以明文写入文件，请将输出排除在版本控制之外；Unix 上仅允许所有者读取。
-已有目标默认保留，只有添加 `--force` 才允许替换。`--dry-run` 预览目标和非机密变量，不打印值、
-不解密、不写文件，即使指定 `--include-secrets` 也一样。
+这会将密钥以明文写入文件，请将输出排除在版本控制之外。在 Unix 上，只有文件所有者可以读取。
+`--dry-run` 可预览目标和非机密变量。即使指定 `--include-secrets`，预览也不会打印值、解密或写文件。
 
 导出文件不含 Shine 元数据，也不依赖 Shine 运行。若要停用 Shine env，请逐个导出并验证所需 mode，将含 secret 的输出加入 `.gitignore`，移除 `shine env run` 包装，最后再自行归档或删除 `shine.workspace.toml` 与对应的 `*.shine.toml` 环境源。导出命令不会删除这些源文件。
 

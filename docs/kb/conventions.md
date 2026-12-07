@@ -63,6 +63,10 @@ Repository-specific conventions. Build/test/lint commands live in [`AGENTS.md`](
   and adapt Rust consumers. Older clients cannot read newly written App state; downgrading the
   binary does not reverse migrations. Disclose these boundaries in CHANGELOG and both manual
   locales. This exception does not change the general versioning rule above.
+- **2.14.0 release exception (2026-12-07):** the maintainer chose a minor release for personal
+  App JSON keys and upgrade previews. Direct initializers and exhaustive matches for changed
+  public `shine-core` types need updating. Managing App records with personal keys or recovering
+  App operations journaled by 2.14 requires 2.14 or later.
 - A versioned release candidate uses `X.Y.Z-rc.N`. It is a reproducible prerelease, does not
   replace the latest stable release, and does not trigger the stable `release` → `main` sync.
 - Generated RC notes cover the immediately preceding versioned tag; generated stable notes cover

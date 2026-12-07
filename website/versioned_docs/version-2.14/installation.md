@@ -31,7 +31,7 @@ To choose a destination or version, first download the script, then choose an in
 ```bash
 curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
 SHINE_INSTALL_DIR=/custom/bin sh install.sh
-SHINE_VERSION=2.13.0 sh install.sh
+SHINE_VERSION=2.14.0 sh install.sh
 ```
 
 ## Windows PowerShell
@@ -49,7 +49,7 @@ To choose a destination or version, first download the script, then choose an in
 ```powershell
 Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
 $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"; .\install.ps1
-$env:SHINE_VERSION = "2.13.0"; .\install.ps1
+$env:SHINE_VERSION = "2.14.0"; .\install.ps1
 ```
 
 ## Install preview
@@ -152,7 +152,8 @@ protected location requires a terminal with the necessary permissions.
 ## Uninstall Shine
 
 Run `shine self uninstall --dry-run` from the account and configuration you want to clean up.
-Review the listed changes. Run `shine self uninstall` to approve them interactively, or
+Review the changes, including which copies of Shine will be removed or kept.
+Run `shine self uninstall` to approve them interactively, or
 `shine self uninstall --yes` to accept them without a prompt.
 
 The preview lists managed App files, Shell configuration, Sys settings, command proxies, trust
@@ -164,10 +165,16 @@ With the default account configuration, cleanup also includes the old HTTP servi
 cannot access the account's service manager, retry from a session that can. When using a custom
 configuration directory, review any reported old service with `shine clear serve` separately.
 
+If another copy remains, a package manager must remove the program, or Shine cannot determine
+whether this is the last copy, it keeps shared startup blocks and the Shell installation they use.
+
+When removing the last known installation, Shine detaches recognizable Sys and Shell startup
+blocks even if they refer to an older configuration. It keeps personal commands, modified or
+ambiguous blocks, and other configuration directories. Review any retained blocks manually,
+including after removing the last program through its original installation channel.
+
 If unfinished operations or modified files block cleanup, follow the reported recovery or
-uninstall instructions, then retry. Review Shell startup settings that contain your edits or refer
-to another Shine configuration; they cannot be removed automatically. Earlier successful cleanup
-steps stay applied.
+uninstall instructions and retry. Earlier successful cleanup steps stay applied.
 
 Program removal comes last. Shine only removes unchanged copies it can confirm it installed.
 Review any changed or different-version copy separately.

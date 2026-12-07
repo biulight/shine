@@ -205,8 +205,7 @@ delete recovery state manually. Automation can use `shine app recover --yes` aft
 ### Use an older Shine version {#upgrade-and-downgrade}
 
 Shine 2.8 and later save App installation records that 2.7.x and earlier cannot read. Once you
-keep a JSON setting personal, use a version that understands that choice to manage or uninstall
-the App. Before switching to an older version:
+keep a JSON setting personal, use Shine 2.14 or later to manage or uninstall the App. Before switching to an older version:
 
 1. Back up configuration you want to keep. Use the newer binary to resolve protected files and
    pending recovery, then preview and complete App uninstall.

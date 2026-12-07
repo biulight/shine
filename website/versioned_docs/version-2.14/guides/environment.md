@@ -41,6 +41,9 @@ file supplies the effective value. Use `--reveal` only in a trusted terminal; it
 secrets. Injection prefers `KEY_SECRET` over `KEY`, so changing a plaintext value may not change
 what a command receives.
 
+If `env list` reports that it cannot read the preset catalog (`env.toml`), restore access to the
+reported file or its overlay directory and retry.
+
 If Shine reports invalid TOML, correct the indicated file or field before retrying the edit.
 
 Global `~/.shine/config.toml` and project `shine.config.toml` support either a string or a value with
@@ -277,9 +280,9 @@ If that key is on a YubiKey, connect it and follow any PIN or touch prompts. `de
 plaintext, so run it only in a trusted terminal. Encryption leaves the original plaintext variable
 in place; remove it explicitly when you no longer need it.
 
-Legacy `gpg_key_id` is deprecated. Preview and apply migration with
-`shine state migrate --dry-run` and `shine state migrate`; a workspace using the old
-`[env.encryption].recipient` is prompted to migrate when `env run` or `env secret seal` needs it.
+To convert a legacy `gpg_key_id` or workspace `[env.encryption].recipient` to `gpg_recipients`,
+preview with `shine state migrate --dry-run`, then repeat without `--dry-run` to apply.
+If you selected a workspace with `--workspace <FILE>`, pass the same option to both commands.
 
 Export a value into the current shell:
 
@@ -620,6 +623,10 @@ shine env workspace export \
 variables or `--with` values. By default it exports only winning `[plain]` entries and does not decrypt payloads. If a
 later secret declaration shadows an earlier plain value, that old plain value is omitted.
 
+Choose a separate file for `--output`. The workspace definition and the selected mode’s input
+files cannot serve as the output. If the output file already exists, add `--force` only when
+you intend to replace it.
+
 Include sealed secrets only when the destination really needs a complete runnable environment:
 
 ```bash
@@ -630,8 +637,8 @@ shine env workspace export \
   --include-secrets
 ```
 
-This writes plaintext secrets. Keep the output out of version control; on Unix, it is readable
-only by its owner. Existing destinations are preserved unless you add `--force` to replace them.
+This writes plaintext secrets. Keep the output out of version control. On Unix, only its owner
+can read it.
 `--dry-run` previews the destination and non-secret variables without printing values, decrypting
 secrets, or writing files, even when `--include-secrets` is present.
 

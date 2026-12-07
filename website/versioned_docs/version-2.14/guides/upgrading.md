@@ -16,6 +16,14 @@ When upgrading from **1.x**, also read [Upgrade from Shine 1.x](./upgrade-to-2.m
 This page covers advance preparation and manual migration. For new features and fixes, see
 [Release notes](https://github.com/biulight/shine/releases).
 
+## Upgrading Rust integrations to shine-core 2.14
+
+If your Rust application depends on `shine-core`, run `cargo check` after Cargo resolves
+version 2.14. Code that builds plan steps directly can use `PlanStepV1::new` when there
+are no JSON ownership choices. Update direct initializers of managed JSON actions to carry
+the personal keys from the installation record. If you match every `PlanStepKindV1` variant,
+handle `AppPersonalReceiptRelocation` for moves that retain personal settings.
+
 ## Review external App presets when moving to 2.10 {#upgrade-to-shine-210}
 
 If you maintain App presets with Bun scripts, use Shine 2.10 to run

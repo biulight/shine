@@ -30,7 +30,7 @@ shine --version
 ```bash
 curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
 SHINE_INSTALL_DIR=/custom/bin sh install.sh
-SHINE_VERSION=2.13.0 sh install.sh
+SHINE_VERSION=2.14.0 sh install.sh
 ```
 
 ## Windows PowerShell
@@ -47,7 +47,7 @@ irm https://github.com/biulight/shine/releases/latest/download/install.ps1 | iex
 ```powershell
 Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
 $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"; .\install.ps1
-$env:SHINE_VERSION = "2.13.0"; .\install.ps1
+$env:SHINE_VERSION = "2.14.0"; .\install.ps1
 ```
 
 ## 安装 preview
@@ -145,7 +145,8 @@ Unix 上，安装或同步到受保护位置时会请求 `sudo` 授权。但从�
 
 ## 卸载 Shine
 
-在需要清理的账户和配置下运行 `shine self uninstall --dry-run`，核对列出的变更。
+在需要清理的账户和配置下运行 `shine self uninstall --dry-run`，核对列出的变更，包括哪些
+Shine 程序副本会移除、哪些会保留。
 运行 `shine self uninstall` 可交互确认，运行 `shine self uninstall --yes` 可直接批准。
 
 预览会列出准备移除的受管 App 文件、Shell 配置、Sys 设置、命令代理、信任授权和 broker 策略。
@@ -156,8 +157,14 @@ Unix 上，安装或同步到受保护位置时会请求 `sudo` 授权。但从�
 能访问它的会话后重试。使用自定义配置目录时，若提示发现旧服务，请单独核查 `shine clear serve`
 的清理范围。
 
-未完成的操作或修改过的文件阻止清理时，请按提示恢复或卸载，再重试。Shell 启动设置中若有你的
-修改，或引用了另一套 Shine 配置，就无法自动移除，需要检查提示中的文件。此前已完成的清理仍然生效。
+如果还有其他程序副本、程序需要由包管理器卸载，或 Shine 无法确定这是否为最后一份副本，
+就会保留共享启动段及其依赖的 Shell 安装。
+
+移除最后一份已知安装时，Shine 会清理当前账户中可识别的完整 Sys 和 Shell 启动段，
+包括引用旧配置的启动段。个人命令、改动过或无法识别的启动段，以及其他配置目录都会保留。
+请手动核查提示中保留的启动段。通过原安装渠道移除最后一份程序后，也请核查启动文件。
+
+未完成的操作或修改过的文件阻止清理时，请按提示恢复或卸载，再重试。此前已完成的清理仍然生效。
 
 程序最后才会移除，且只移除能够确认由 Shine 安装、未经修改的副本。已更换或版本不同的副本需要单独核查。
 在 Unix 上，如果预览提示某个程序需要手动移除，先保留同一构建的另一份可执行副本。

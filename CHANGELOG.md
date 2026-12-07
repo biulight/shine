@@ -7,6 +7,45 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+## [2.14.0] — 2026-12-07
+
+### Features
+
+- When an App preset starts managing a JSON key you already use, keep your value or adopt the
+  preset value. Shine remembers the choice. Unattended upgrades keep your settings, and
+  `shine upgrade app/<CATEGORY> --review-keys` lets you revisit them later.
+- The upgrade preview groups routine changes by preset and distinguishes code that runs during
+  the upgrade from commands or startup code that will run later.
+
+### Compatibility
+
+- Rust consumers of `shine-core` need to adapt direct initializers for public plan and action
+  types, including `PlanStepV1` and `ManagedJsonMergeSpecV1`, and handle the new
+  `PlanStepKindV1::AppPersonalReceiptRelocation` variant in exhaustive matches.
+- Shine 2.14 reads earlier App installation records. Once you keep a JSON key personal,
+  use 2.14 or later to manage that App. Before returning to 2.13 or earlier, use 2.14 to
+  finish any pending App recovery it recorded.
+
+### Bug Fixes
+
+- App upgrades and removals check destination and backup paths before making changes. JSON
+  settings outside Shine’s ownership survive relocation and recovery.
+- Shell and Sys operations preserve shared startup files and user edits across configuration
+  switches, recovery and self-uninstall. On Windows, changing a split-DNS domain updates the
+  managed rule, and a failed DNS query preserves the installation record for a retry.
+- Preset migration, catalogs and completions honor the selected source and overlay. Export
+  checks for conflicting output paths before writing, and packing catches missing App resources.
+- Workspace migration honors the selected workspace. Dotenv export protects its inputs,
+  sealing processes shared secret sources once, and command proxies preserve arguments.
+- Saved tasks resolve their registry and executable consistently. Update checks report
+  incomplete evaluations, and self-upgrade checks that the staged binary reports a valid
+  Shine version before replacing the installed copy.
+
+### Internal
+
+- Release builds verify all six platform archives before publishing crates. Retried releases
+  check the published crate checksums before continuing.
+
 ## [2.13.0] — 2026-11-29
 
 ### Features

@@ -83,15 +83,20 @@ shine preset link ~/dotfiles/shine-presets --create
 shine preset export
 ```
 
-Export includes built-in presets plus overrides and additions from the active overlay. It does not
-copy files that exist only in the external base directory. `preset copy` always extracts the original
-built-in category.
+Export includes built-in presets plus overrides and additions from the active overlay. Use regular
+files for overrides. Export skips links inside the overlay and keeps any matching built-in file.
+Files found only in the external base directory are excluded. `preset copy` always extracts the
+original built-in category.
 
 Both `preset copy` and `preset export` reject linked or special output files and linked
 subdirectories, including with `--force`. Choose an ordinary directory tree for the output.
 Without `--force`, existing regular files are preserved.
+If an export would overwrite an overlay source file, choose a separate output directory.
+If two overlay filenames collide on the destination filesystem, rename one or choose a
+destination that distinguishes their names.
 
-After linking an external directory, `install`, `list`, and `update` read from it.
+After linking an external directory, `install`, `list`, and `update` read from it. If you move
+a linked source or overlay, restore it or link its new location before installing or upgrading.
 
 You can also select the source for one command through an environment variable:
 

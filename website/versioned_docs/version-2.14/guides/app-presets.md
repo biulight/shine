@@ -47,6 +47,9 @@ shine app install starship --replace-managed --dry-run
 shine app install starship --replace-managed
 ```
 
+If a preset changes an installed file’s destination, run `shine upgrade app/<CATEGORY>` to review
+the move. Reinstalling stops at this point so the old file and its backup remain available.
+
 To remove unchanged files no longer declared by the preset, add `--prune-stale` to the upgrade
 command you review. Modified files remain preserved.
 
@@ -55,6 +58,20 @@ command you review. Modified files remain preserved.
 Some presets convert JSONC or supported JSON5 to JSON, fill `@@VAR_NAME@@` from `[env]`, or manage
 only selected JSON keys. Updates compare the installed result with the processed configuration;
 settings outside managed JSON keys are preserved.
+
+If a preset adds a JSON key you already use, `shine upgrade app/<CATEGORY>` lets you keep
+your setting (the default) or adopt the preset value. Uninstall preserves personal keys and
+removes adopted keys, even if both values matched when you chose. Cancelling the upgrade
+discards all choices from that review.
+
+Shine remembers your choice. An unattended upgrade with `--yes` reports new personal settings
+and keeps them. Reinstalling with `--replace-managed` also preserves personal keys.
+Use `shine app info <CATEGORY>` to see ownership. To reconsider personal keys that the preset
+still declares, run an interactive upgrade, even if the category is already up to date:
+
+```bash
+shine upgrade app/<CATEGORY> --review-keys
+```
 
 ### Refresh generated configuration {#generated-files-and-surge-uri-subscriptions}
 
@@ -129,11 +146,17 @@ shine app uninstall starship
 
 Uninstall preserves files modified after installation and reports a conflict. It restores the
 original backup when one was created. `--force` permits deleting modified managed content; preview
-that removal with `--dry-run` first.
+that removal with `--dry-run` first. When an installation owns a backup, uninstall and
+`--prune-stale` require both the installed file and its backup to be regular files. If the
+installed file is missing, reinstall it from the original preset and retry. If the backup is
+missing, recover the original backup at its recorded path first.
 
-Uninstall also deletes the category's entire Shine cache, including extra files stored there.
-Without a category, it clears all App caches. Keep personal files outside these caches; external
-preset sources are preserved. `shine uninstall app/<CATEGORY>` has the same category-limited scope.
+Keep personal files outside Shine’s App and Shell caches. Uninstall normally deletes
+the entire built-in category cache, including edited copies and extra files. Without a category,
+it clears all App caches. External preset sources and overlays are preserved.
+`shine uninstall app/<CATEGORY>` uses the same category scope.
+
+If Shine skips a cache, move any files you want to keep out of it before the next uninstall.
 
 Application cleanup may fail while managed files are still removed. Inspect warnings and the final
 result, and follow the application's removal instructions. Where a preset provides cleanup, run
@@ -148,10 +171,22 @@ If another App operation is running, wait for it to finish. If Shine reports tha
 changed after review, review a new plan. A failed installation can leave some files installed;
 check the reported results before retrying.
 
-When an update moves a managed file, the old file must be unchanged and the new path free. Otherwise
-Shine leaves both locations untouched. For a generated-file move, also check the old backup before
-approval: missing or changed backups may need manual repair, and these moves are not covered by
-`shine app recover`.
+Check that the new path is free before approving a move. For whole-file copies, local edits to
+the old file block the move. For JSON merge, local edits to managed keys block the move.
+Personal keys can stay in the old file when the managed settings move. For generated files,
+check the old backup before approval.
+A missing or changed backup may need manual repair. `shine app recover` cannot recover a
+generated-file move.
+
+If a static file changes both destination and install mode, uninstall the old installation before
+installing at the new path.
+
+To switch from JSON merge to whole-file copy, first save any settings outside Shine’s managed
+keys and remove them from the destination. If you previously kept a key personal, review the
+switch interactively. The plan lists the choices you will give up, even for keys you have deleted.
+Approval replaces the entire file, and uninstall will delete it. For an unattended switch,
+uninstall the old category first and review a fresh installation. For a switch from copy to JSON merge with an
+existing installation backup, uninstall the category to restore the original file, then reinstall.
 
 ### Recover an interrupted App operation
 
@@ -169,8 +204,8 @@ delete recovery state manually. Automation can use `shine app recover --yes` aft
 
 ### Use an older Shine version {#upgrade-and-downgrade}
 
-Shine 2.8 and later save App installation records that 2.7.x and earlier cannot read. Before
-switching to an older version:
+Shine 2.8 and later save App installation records that 2.7.x and earlier cannot read. Once you
+keep a JSON setting personal, use Shine 2.14 or later to manage or uninstall the App. Before switching to an older version:
 
 1. Back up configuration you want to keep. Use the newer binary to resolve protected files and
    pending recovery, then preview and complete App uninstall.

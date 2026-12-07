@@ -15,6 +15,12 @@ slug: /upgrading
 本页只记录需要提前准备或人工迁移的事项；新增功能与修复列表见
 [版本说明](https://github.com/biulight/shine/releases)。
 
+## 将 Rust 集成升级到 shine-core 2.14
+
+如果你的 Rust 应用依赖 `shine-core`，请在 Cargo 解析到 2.14 后运行 `cargo check`。直接构造计划步骤时，
+如果没有 JSON 键归属选择，可以使用 `PlanStepV1::new`。直接构造受管 JSON 操作时，请传入安装记录中的个人键。
+如果代码穷举匹配 `PlanStepKindV1`，还需处理 `AppPersonalReceiptRelocation`，以识别保留个人设置的迁移。
+
 ## 升级到 2.10 时检查外部 App 预设 {#upgrade-to-shine-210}
 
 如果你维护含 Bun 脚本的 App 预设，请先用 Shine 2.10 运行 `shine preset lint ./my-presets`，

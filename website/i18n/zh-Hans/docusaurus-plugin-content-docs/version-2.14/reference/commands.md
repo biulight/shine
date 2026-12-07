@@ -5,7 +5,7 @@ sidebar_position: 1
 
 # 命令参考
 
-本页对应Shine 2.13。使用 `shine <COMMAND> --help` 查看已安装版本支持的选项。完整操作流程
+本页对应 Shine 2.14。使用 `shine <COMMAND> --help` 查看已安装版本支持的选项。完整操作流程
 请阅读对应指南；本页只提供便于查找的命令索引。
 
 命令失败信息写入 stderr。设置 `NO_COLOR=1` 可禁用彩色输出。
@@ -132,8 +132,8 @@ App 或 Shell 卸载未完成时，即使部分删除已成功，也会返回非
 shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
-shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--yes]
-shine state migrate [--dry-run]
+shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
+shine state migrate [--workspace <FILE>] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -146,8 +146,9 @@ shine completions <bash|zsh|powershell>
 动态补全会列出当前预设来源及其生效 overlay 中的候选。
 按 Tab 补全不会执行预设代码或授予信任。
 
-`info` 查看文件但不修复它们。`state migrate --dry-run` 预览受支持的旧状态迁移；
-如果配置校验失败，请修正提示的文件后重试。
+`info` 查看文件但不修复它们。`state migrate --dry-run` 预览受支持的旧状态迁移。
+默认检查全局配置、项目配置以及最近的 `shine.workspace.toml`。要选择其他工作区文件，
+请在预演和执行时传入相同的 `--workspace <FILE>`。如果校验失败，请修正提示的文件后重试。
 
 版本检查失败时，`update` 仍会报告配置更新。恢复连接后，可用 `shine update --refresh-release`
 重试版本检查；该选项不能与目标名称同时使用。
@@ -176,6 +177,7 @@ Shine 的安装记录一致，并非实时系统检查。请处理来源缺失�
 | 选项 | 作用 |
 | --- | --- |
 | `--pull` | 检查或升级前，先更新符合条件的 Git 预设来源 |
+| `--review-keys` | 在终端重新选择所选 App 预设仍声明的个人 JSON 键，已是最新状态时也可使用。与 `--yes` 分开使用。 |
 | `--prune-stale` | 允许删除预设中已不存在且未被修改的受管 App 文件 |
 | `trust grant --development` | 授权所显示本地来源中未来的代码修改 |
 

@@ -5,7 +5,7 @@ sidebar_position: 1
 
 # Command reference
 
-This page describes Shine 2.13. Run `shine <COMMAND> --help` for
+This page describes Shine 2.14. Run `shine <COMMAND> --help` for
 the options supported by your installed version. The task guides explain complete workflows;
 this page is a compact command index.
 
@@ -141,8 +141,8 @@ completed removals are not undone. Review the remaining conflicts before retryin
 shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
-shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--yes]
-shine state migrate [--dry-run]
+shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
+shine state migrate [--workspace <FILE>] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -156,7 +156,9 @@ Dynamic completion includes candidates from the selected Preset source and its a
 Tab completion does not execute Preset code or grant trust.
 
 `info` inspects files without repairing them. `state migrate --dry-run` previews supported legacy
-state migrations; if configuration validation fails, correct the reported file before retrying.
+state migrations. By default it checks the nearest `shine.workspace.toml` along with global and
+project configuration. To select another workspace, pass the same `--workspace <FILE>` for
+preview and apply. If validation fails, correct the reported file before retrying.
 
 If a release check fails, `update` still reports configuration updates. Retry the release check
 with `shine update --refresh-release` after restoring connectivity; this option cannot be combined
@@ -191,6 +193,7 @@ can still require updated configuration or shell integration. Review the plan be
 | Option | Effect |
 | --- | --- |
 | `--pull` | Update eligible Git-managed Preset sources before checking or upgrading |
+| `--review-keys` | Interactively revisit personal JSON keys still declared by the selected App presets, including up-to-date ones. Use separately from `--yes`. |
 | `--prune-stale` | Allow removal of unchanged managed App files no longer present in the Preset |
 | `trust grant --development` | Authorize future code edits from the displayed local source |
 
