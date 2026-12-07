@@ -43,6 +43,34 @@ pub(crate) fn command_program(value: &str) -> String {
     }
 }
 
+/// Task previews must use PATH even when zsh would interpret the program itself.
+pub(crate) fn task_program(value: &str) -> String {
+    // Builtins and reserved words reported by a clean zsh (`enable; enable -r`).
+    const ZSH_COMMAND_WORDS: &str = "
+        ! - . : [ [[ { } alias autoload bg bindkey break builtin bye case cd chdir command
+        compadd comparguments compcall compctl compdescribe compfiles compgroups compquote compset
+        comptags comptry compvalues continue coproc declare dirs disable disown do done echo echotc
+        echoti elif else emulate enable end esac eval exec exit export false fc fg fi float for
+        foreach function functions getln getopts hash history if integer jobs kill let limit local
+        log logout nocorrect noglob popd print printf private pushd pushln pwd r read readonly
+        rehash repeat return sched select set setopt shift source suspend test then time times trap
+        true ttyctl type typeset ulimit umask unalias unfunction unhash unlimit unset unsetopt
+        until vared wait whence where which while zcompile zformat zle zmodload zparseopts
+        zregexparse zstyle";
+    if cfg!(unix)
+        && ZSH_COMMAND_WORDS
+            .split_ascii_whitespace()
+            .any(|word| word == value)
+    {
+        // Some env implementations consume a leading '-' even after '--'.
+        if value == "-" {
+            return "/usr/bin/env PATH=\"$PATH\" -".to_owned();
+        }
+        return format!("/usr/bin/env {}", command_arg(value));
+    }
+    command_program(value)
+}
+
 pub(crate) fn posix_program(value: &str) -> String {
     if value.contains('=')
         || matches!(
@@ -96,6 +124,19 @@ fn is_shell_safe(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn task_preview_covers_the_system_zsh_builtins_and_reserved_words() {
+        let output = std::process::Command::new("/bin/zsh")
+            .args(["-f", "-c", "enable; enable -r"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for word in std::str::from_utf8(&output.stdout).unwrap().lines() {
+            assert!(task_program(word).starts_with("/usr/bin/env "), "{word}");
+        }
+    }
 
     #[test]
     fn quote_if_needed_leaves_plain_values_unquoted() {

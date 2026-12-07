@@ -1302,6 +1302,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **Tasks and their completions use the same registry and schema.** Resolve the effective home and
   selected state directory without loading project or preset environment layers. A nonblank
   configuration directory retains its literal whitespace during discovery and runtime lookup.
+  Resolve an explicit `--config-dir` against the caller's directory before exporting it so
+  nested Shine commands keep the selected registry when a task changes working directory.
 - **Task mutations lock before reading the whole manifest.** Save (including duplicate checks)
   and delete hold the persistent `tasks.lock` OS guard through atomic persistence. Reuse the
   bounded operation-lock port; never unlink the lock to resolve contention. Readers need no lock.
@@ -1318,7 +1320,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   terminal controls after home-relative formatting. Preserve stored native path identity, child
   stdout/stderr bytes, exit status and the existing lock, validation and direct-argv policy.
 - **Task displays use the native platform shell.** Reuse program and argument encoders: POSIX on
-  Unix, PowerShell invocation/quoting on Windows. Existing manifest names remain lookup identities;
+  Unix, PowerShell invocation/quoting on Windows. Unix previews use external PATH lookup for
+  zsh builtins and reserved words. An executable named `MODE=test` must stay a quoted program name
+  because `env` would consume it as an assignment. Existing manifest names remain lookup identities;
   encode their controls only for status/error text and measure list columns by display width.
   Startup/cwd failure fields encode controls after raw path lookup and process construction;
   shell-quoted command previews remain independently copyable and never feed execution.

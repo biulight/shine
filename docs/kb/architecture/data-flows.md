@@ -1768,8 +1768,8 @@ unrelated policy changes are merged from that fresh read, never from the review-
 
 ## Personal task runner (`shine task run` / `shine run`)
 
-`task::handle_run` loads `<shine_dir>/tasks.toml` (`task::manifest::TaskManifest`), looks up the
-named task's saved argv, appends any `-- EXTRA...` args, and spawns it with
+`task::handle_run` loads `<shine_dir>/tasks.toml` (`task::manifest::TaskManifest`) and checks
+that the named task has a nonempty saved program before appending `-- EXTRA...` args. It spawns the program with
 `std::process::Command` — **directly, with no shell** — inheriting the caller's stdio and
 environment. When the task has an explicit `cwd`, saved as a canonical absolute path by
 `task save --cwd`, the handler validates it and sets `Command::current_dir`; missing `cwd` retains

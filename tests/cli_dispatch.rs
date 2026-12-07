@@ -2942,6 +2942,91 @@ fn preset_new_rejects_dangling_metadata_links_for_every_kind() {
 }
 
 #[test]
+fn task_run_rejects_missing_or_empty_saved_program_before_appending_arguments() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("tasks.toml"),
+        "[tasks.missing]\ncommand = []\n[tasks.empty]\ncommand = ['']\n",
+    )
+    .unwrap();
+
+    for name in ["missing", "empty"] {
+        let marker = format!("{name}.marker");
+        let output = fixture.run_no_color(&[
+            "run",
+            name,
+            "--",
+            "git",
+            "config",
+            "--file",
+            &marker,
+            "probe.ran",
+            "true",
+        ]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("Task {name} has no command to run.")),
+            "{name}: {output:?}"
+        );
+        assert!(!fixture.0.join(marker).exists(), "{name} ran the probe");
+    }
+}
+
+#[test]
+fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change() {
+    let fixture = Fixture::new();
+    let work = fixture.0.join("work");
+    fs::create_dir(&work).unwrap();
+
+    for (state, marker) in [("state", "outer"), ("work/state", "work")] {
+        #[cfg(windows)]
+        let probe = ["cmd.exe", "/d", "/c", &format!("echo {marker}& cd")];
+        #[cfg(not(windows))]
+        let probe = ["sh", "-c", &format!("echo {marker} && pwd -P")];
+        let output = fixture
+            .command()
+            .args(["--config-dir", state, "task", "save", "inner", "--"])
+            .args(probe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let direct = fixture.run_expect_code(&["--config-dir", state, "run", "inner"], 0);
+        assert_eq!(
+            std::str::from_utf8(&direct.stdout).unwrap().lines().next(),
+            Some(marker)
+        );
+    }
+
+    fixture.run_expect_code(
+        &[
+            "--config-dir",
+            "state",
+            "task",
+            "save",
+            "wrapper",
+            "--cwd",
+            "work",
+            "--",
+            env!("CARGO_BIN_EXE_shine"),
+            "run",
+            "inner",
+        ],
+        0,
+    );
+    let nested = fixture.run_expect_code(&["--config-dir", "state", "run", "wrapper"], 0);
+    let mut lines = std::str::from_utf8(&nested.stdout).unwrap().lines();
+    assert_eq!(lines.next(), Some("outer"));
+    assert_eq!(
+        fs::canonicalize(lines.next().unwrap()).unwrap(),
+        fs::canonicalize(work).unwrap()
+    );
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
 fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -9525,6 +9610,96 @@ fn task_info_aligns_values_with_and_without_working_directory() {
         if fixed {
             assert!(lines[2].starts_with("Working dir "), "{text}");
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod task_zsh_preview {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn check_external_program(program: &str) {
+        let fixture = Fixture::new();
+        let bin = fixture.0.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let path =
+            std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]).unwrap();
+        let executable = bin.join(program);
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf 'external-{program}:%s\\n' \"$@\"\nexit 23\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let run = |args: &[&str]| {
+            fixture
+                .command()
+                .env("PATH", &path)
+                .env("NO_COLOR", "1")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let saved = run(&[
+            "task",
+            "save",
+            "probe",
+            "--",
+            program,
+            "two words",
+            "$HOME",
+            "",
+        ]);
+        assert!(saved.status.success(), "{saved:?}");
+        let direct = run(&["run", "probe"]);
+        assert_eq!(direct.status.code(), Some(23), "{direct:?}");
+        assert_eq!(
+            direct.stdout,
+            format!(
+                "external-{program}:two words\nexternal-{program}:$HOME\nexternal-{program}:\n"
+            )
+            .as_bytes()
+        );
+
+        let info = run(&["task", "info", "probe"]);
+        assert!(info.status.success(), "{info:?}");
+        let preview = std::str::from_utf8(&info.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Command "))
+            .unwrap()
+            .trim_start();
+        let copied = fixture
+            .configure(Command::new("/bin/zsh"))
+            .env("PATH", &path)
+            .args(["-f", "-c", preview])
+            .output()
+            .unwrap();
+        assert_eq!(copied.status.code(), direct.status.code(), "{copied:?}");
+        assert_eq!(copied.stdout, direct.stdout);
+    }
+
+    #[test]
+    fn echo_uses_the_external_program_over_the_builtin() {
+        check_external_program("echo");
+    }
+
+    #[test]
+    fn repeat_uses_the_external_program_over_the_keyword() {
+        check_external_program("repeat");
+    }
+
+    #[test]
+    fn external_programs_override_zsh_builtins_and_precommand_modifiers() {
+        for program in ["printf", "pwd", "[", "noglob", "-"] {
+            check_external_program(program);
+        }
+    }
+
+    #[test]
+    fn assignment_like_program_is_executed_by_name() {
+        check_external_program("MODE=test");
     }
 }
 
