@@ -3,8 +3,8 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const MANIFEST_FILE: &str = "app-manifest.toml";
-pub const APP_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub(crate) const MANIFEST_FILE: &str = "app-manifest.toml";
+pub const APP_MANIFEST_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppManifest {
@@ -21,23 +21,69 @@ fn legacy_manifest_schema_version() -> u32 {
 impl Default for AppManifest {
     fn default() -> Self {
         Self {
-            schema_version: APP_MANIFEST_SCHEMA_VERSION,
+            schema_version: 2,
             entries: Vec::new(),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, Default)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum AppInstallStrategy {
     #[default]
     Copy,
     JsonMerge {
         managed_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        personal_keys: std::collections::BTreeSet<String>,
     },
 }
 
+// Key order has no effect on JSON ownership. Preserve the on-disk order
+// for old receipts and journals while comparing their strategies by membership.
+impl PartialEq for AppInstallStrategy {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Copy, Self::Copy) => true,
+            (
+                Self::JsonMerge {
+                    managed_keys: left,
+                    personal_keys: left_personal,
+                },
+                Self::JsonMerge {
+                    managed_keys: right,
+                    personal_keys: right_personal,
+                },
+            ) => {
+                if left_personal != right_personal {
+                    return false;
+                }
+                if left == right {
+                    return true;
+                }
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut left: Vec<_> = left.iter().collect();
+                let mut right: Vec<_> = right.iter().collect();
+                left.sort_unstable();
+                right.sort_unstable();
+                left == right
+            }
+            _ => false,
+        }
+    }
+}
+
 impl AppInstallStrategy {
+    pub(crate) fn owns_json_key(&self, key: &str) -> bool {
+        matches!(self, Self::JsonMerge { managed_keys, .. } if managed_keys.iter().any(|owned| owned == key))
+    }
+
+    pub(crate) fn has_only_personal_keys(&self) -> bool {
+        matches!(self, Self::JsonMerge { managed_keys, personal_keys } if managed_keys.is_empty() && !personal_keys.is_empty())
+    }
+
     pub fn is_copy(&self) -> bool {
         matches!(self, Self::Copy)
     }
@@ -61,6 +107,57 @@ pub struct AppEntry {
     pub requires_admin: bool,
 }
 
+pub(crate) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
+    source.strip_prefix("app/")?.split_once('/')
+}
+
+pub(crate) fn folded_path_key(path: &Path) -> PathBuf {
+    // Match the workspace's conservative case and Unicode alias policy.
+    use unicode_normalization::UnicodeNormalization;
+    PathBuf::from(
+        path.to_string_lossy()
+            .nfd()
+            .flat_map(char::to_lowercase)
+            .collect::<String>(),
+    )
+}
+
+/// Use a conservative key for ownership checks on platforms with case-insensitive volumes.
+pub(crate) fn claim_key(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        folded_path_key(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+impl AppEntry {
+    /// Older releases could carry a whole-file backup into a key-owned receipt.
+    pub(crate) fn removal_conflict(&self) -> Option<&'static str> {
+        (!self.install_strategy.is_copy() && self.backup.is_some())
+            .then_some("app_json_receipt_with_backup")
+    }
+
+    pub(crate) fn claimed_paths(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.destination.as_path()).chain(self.backup.as_deref())
+    }
+
+    pub(crate) fn in_category(&self, selected: Option<&str>) -> bool {
+        selected.is_none_or(|target| {
+            app_source_parts(&self.source).is_some_and(|(name, _)| name == target)
+        })
+    }
+
+    pub(crate) fn matches_source(&self, source: &str) -> bool {
+        self.source == source
+            || matches!(
+                (app_source_parts(&self.source), app_source_parts(source)),
+                (Some((category, resource)), Some((other_category, other_resource)))
+                    if category == other_category && Path::new(resource) == Path::new(other_resource)
+            )
+    }
+}
+
 pub fn hash_content(bytes: &[u8]) -> u64 {
     // FNV-1a: stable across Rust versions, unlike DefaultHasher
     const FNV_OFFSET: u64 = 14695981039346656037;
@@ -74,8 +171,8 @@ impl AppManifest {
     /// Normalize supported read-time schemas without writing or changing receipts.
     pub(crate) fn normalize_schema_version(&mut self) -> Result<()> {
         match self.schema_version {
-            0 | 1 => self.schema_version = APP_MANIFEST_SCHEMA_VERSION,
-            APP_MANIFEST_SCHEMA_VERSION => {}
+            0 | 1 => self.schema_version = 2,
+            2..=APP_MANIFEST_SCHEMA_VERSION => {}
             version => bail!(
                 "app manifest schema version {version} is newer than this Shine supports ({APP_MANIFEST_SCHEMA_VERSION})"
             ),
@@ -95,23 +192,51 @@ impl AppManifest {
     }
 
     pub async fn save(&self, host: &impl FileSystemHost, shine_dir: &Path) -> Result<()> {
-        if self.schema_version != APP_MANIFEST_SCHEMA_VERSION {
+        if !(2..=APP_MANIFEST_SCHEMA_VERSION).contains(&self.schema_version) {
             bail!(
-                "cannot write app manifest schema version {}; expected {APP_MANIFEST_SCHEMA_VERSION}",
+                "cannot write app manifest schema version {}; supported write versions are 2 through {APP_MANIFEST_SCHEMA_VERSION}",
                 self.schema_version
             );
         }
-        let bytes = toml::to_string_pretty(self)?;
+        let bytes = self.to_receipt_toml()?;
         host.write_atomic(&shine_dir.join(MANIFEST_FILE), bytes.as_bytes())
             .await
             .map_err(|error| error.into_anyhow("failed to write app manifest"))
     }
 
+    pub(crate) fn to_receipt_toml(&self) -> Result<String> {
+        #[derive(Serialize)]
+        struct Receipt<'a> {
+            schema_version: u32,
+            entries: &'a [AppEntry],
+        }
+        let has_personal = self.entries.iter().any(|entry| {
+            matches!(&entry.install_strategy,
+            AppInstallStrategy::JsonMerge { personal_keys, .. } if !personal_keys.is_empty())
+        });
+        Ok(toml::to_string_pretty(&Receipt {
+            schema_version: if has_personal {
+                APP_MANIFEST_SCHEMA_VERSION
+            } else {
+                2
+            },
+            entries: &self.entries,
+        })?)
+    }
+
     pub fn upsert(&mut self, entry: AppEntry) {
+        if matches!(&entry.install_strategy, AppInstallStrategy::JsonMerge { personal_keys, .. } if !personal_keys.is_empty())
+        {
+            self.schema_version = APP_MANIFEST_SCHEMA_VERSION;
+        }
         self.entries.retain(|existing| {
-            existing.destination != entry.destination && existing.source != entry.source
+            existing.destination != entry.destination && !existing.matches_source(&entry.source)
         });
         self.entries.push(entry);
+    }
+
+    pub(crate) fn remove_by_source(&mut self, source: &str) {
+        self.entries.retain(|entry| !entry.matches_source(source));
     }
 
     pub fn remove_by_dest(&mut self, dest: &Path) -> Option<AppEntry> {
@@ -120,6 +245,70 @@ impl AppManifest {
         } else {
             None
         }
+    }
+
+    pub(crate) fn claims_path(&self, path: &Path) -> bool {
+        let key = claim_key(path);
+        self.entries
+            .iter()
+            .flat_map(AppEntry::claimed_paths)
+            .any(|p| claim_key(p) == key)
+    }
+
+    /// Distinct spellings with the same claim key cannot establish which
+    /// directory entry the filesystem will mutate. Require the recorded path.
+    fn has_destination_alias(&self, path: &Path) -> bool {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return false;
+        }
+        let key = claim_key(path);
+        self.entries
+            .iter()
+            .any(|entry| entry.destination != path && claim_key(&entry.destination) == key)
+    }
+
+    fn claims_backup(&self, path: &Path) -> bool {
+        let key = claim_key(path);
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.backup.as_deref())
+            .any(|backup| claim_key(backup) == key)
+    }
+
+    /// Older manifests may already contain a destination overlapping another receipt's backup.
+    fn has_backup_conflict(&self, entry: &AppEntry) -> bool {
+        entry.backup.as_ref().is_some_and(|backup| {
+            self.entries
+                .iter()
+                .filter(|other| !std::ptr::eq(*other, entry))
+                .flat_map(AppEntry::claimed_paths)
+                .any(|path| claim_key(path) == claim_key(backup))
+        })
+    }
+
+    pub(crate) fn reserved_destination(&self, path: &Path) -> Option<&'static str> {
+        if self.has_destination_alias(path) {
+            Some("app_destination_occupied")
+        } else if self.claims_backup(path) {
+            Some("app_backup_occupied")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn receipt_conflict(&self, entry: &AppEntry) -> Option<&'static str> {
+        if let AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &entry.install_strategy
+            && managed_keys.iter().any(|key| personal_keys.contains(key))
+        {
+            return Some("app_json_key_ownership_conflict");
+        }
+        self.reserved_destination(&entry.destination).or_else(|| {
+            self.has_backup_conflict(entry)
+                .then_some("app_backup_occupied")
+        })
     }
 
     pub fn find_by_dest(&self, dest: &Path) -> Option<&AppEntry> {
@@ -134,7 +323,7 @@ impl AppManifest {
         self.entries
             .iter()
             .rev()
-            .find(|entry| entry.source == source)
+            .find(|entry| entry.matches_source(source))
     }
 }
 
@@ -155,7 +344,9 @@ content_hash = 8
     ),
     Some("schema_version = 0\n"),
     Some("schema_version = 1\n"),
+    Some("schema_version = 2\n"),
     Some("schema_version = 3\n"),
+    Some("schema_version = 4\n"),
     Some("schema_version = -1\n"),
     Some("["),
 ];
@@ -184,9 +375,9 @@ mod tests {
             }
             let direct = AppManifest::load(&host, root).await;
             match input {
-                Some("schema_version = 3\n") => assert_eq!(
+                Some("schema_version = 4\n") => assert_eq!(
                     direct.unwrap_err().to_string(),
-                    "app manifest schema version 3 is newer than this Shine supports (2)"
+                    "app manifest schema version 4 is newer than this Shine supports (3)"
                 ),
                 Some("schema_version = -1\n" | "[") => assert_eq!(
                     direct.unwrap_err().to_string(),
@@ -196,8 +387,8 @@ mod tests {
                 ),
                 _ => {
                     let manifest = direct.unwrap();
-                    assert_eq!(manifest.schema_version, APP_MANIFEST_SCHEMA_VERSION);
                     let parsed: AppManifest = toml::from_str(input.unwrap_or("")).unwrap();
+                    assert_eq!(manifest.schema_version, parsed.schema_version.max(2));
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }
@@ -253,7 +444,7 @@ mod tests {
             manifest.upsert(entry.clone());
             manifest.save(&RealHost, &dir).await.unwrap();
             let loaded = AppManifest::load(&RealHost, &dir).await.unwrap();
-            assert_eq!(loaded.schema_version, APP_MANIFEST_SCHEMA_VERSION);
+            assert_eq!(loaded.schema_version, 2);
             assert_eq!(loaded.entries, entries[..=index]);
         }
         fs::remove_dir_all(&dir).await.unwrap();
@@ -274,7 +465,7 @@ content_hash = 7
         .unwrap();
 
         let manifest = AppManifest::load(&RealHost, &dir).await.unwrap();
-        assert_eq!(manifest.schema_version, APP_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.schema_version, 2);
         let after_read = fs::read_to_string(dir.join(MANIFEST_FILE)).await.unwrap();
         assert!(!after_read.contains("schema_version"));
         manifest.save(&RealHost, &dir).await.unwrap();

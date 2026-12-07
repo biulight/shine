@@ -92,6 +92,25 @@ pub(super) fn cache_cleanup_lines(
         return Vec::new();
     }
     let mut lines = Vec::new();
+    for code in &outcome.diagnostic_codes {
+        let reason = match code.as_str() {
+            "app_cache_retained_for_app" => {
+                "an App receipt covered this location at the start of uninstall"
+            }
+            "app_cache_retained_for_shell_output" => {
+                "this location overlaps the reserved Shell output directory"
+            }
+            "app_cache_retained_for_state" => "this location overlaps reserved Shine state",
+            "app_cache_retained_for_sys" => "a Sys file or transaction still needs this location",
+            "app_cache_retained_for_shell_recovery" => "a Shell operation needs recovery",
+            "app_cache_retained_for_overlay" => "it overlaps the configured preset overlay",
+            _ => continue,
+        };
+        lines.push(format!(
+            "  ·  Skipped {} preset cache cleanup because {reason}. Move files you need to keep outside the cache.",
+            crate::output::escape_controls(&outcome.target)
+        ));
+    }
     for (effect, text) in [
         (
             LifecycleEffect::CacheRemovePreviewed,
@@ -163,16 +182,6 @@ pub(super) fn upgrade_header_text(verbose: bool, installed_count: usize) -> Stri
 pub(super) fn up_to_date_text(source: &str) -> String {
     let source = escape_controls(source);
     format!("  {} {source}: up to date", colors::symbol("✓"))
-}
-
-pub(super) fn category_updated_text(category: &str, count: usize) -> String {
-    let category = escape_controls(category);
-    let noun = if count == 1 { "file" } else { "files" };
-    format!(
-        "  {} {category}  {}",
-        colors::symbol("✓"),
-        colors::dim(&format!("{count} {noun} updated"))
-    )
 }
 
 pub(super) fn artifact_apply_hint_text(category: &str) -> String {
@@ -444,7 +453,6 @@ mod tests {
             restart_hint_text(value),
             no_installed_files_text(value),
             up_to_date_text(value),
-            category_updated_text(value, 2),
             warning_text(value, value),
             install_success_text(value, "", &destination, &config),
             install_success_with_backup_text(value, "", &destination, &backup, &config),

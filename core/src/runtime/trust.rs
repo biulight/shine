@@ -430,8 +430,7 @@ fn external_profile_base<H>(runtime: &CoreRuntime<H>, os_id: &str) -> bool {
 fn category_paths<'a, H>(runtime: &'a CoreRuntime<H>, prefix: &str) -> Vec<&'a str> {
     runtime
         .presets()
-        .files()
-        .keys()
+        .paths()
         .filter(|path| path.starts_with(prefix))
         .map(String::as_str)
         .collect()

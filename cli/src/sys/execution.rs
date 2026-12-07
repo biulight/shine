@@ -110,11 +110,15 @@ pub(super) fn installer_log_line(item_id: &str, text: &str) -> String {
     format!("    {} {}", colors::dim(&source), escape_controls(text))
 }
 
-pub(super) fn bootstrap_outcome_lines(outcome: &SysItemOutcome, label_width: usize) -> Vec<String> {
+pub(super) fn bootstrap_outcome_lines(
+    outcome: &SysItemOutcome,
+    label_width: usize,
+    profile: bool,
+) -> Vec<String> {
     let mut lines = item_outcome_lines(outcome, label_width);
     // The bounded diagnostic tail remains in the report; it has already been streamed.
     lines.truncate(1);
-    if outcome.item_id == "profile" {
+    if profile {
         // Profile diagnostics are produced after installers and have no live pipe events.
         lines.extend(
             outcome
@@ -268,7 +272,7 @@ mod tests {
         let start = item_install_start_line("rust", "Rust", false);
         for (status, expected) in [(Installed, "installed"), (Failed, "failed")] {
             let outcome = outcome("rust", "Rust", status, "result", &["already streamed"]);
-            let lines = bootstrap_outcome_lines(&outcome, 14);
+            let lines = bootstrap_outcome_lines(&outcome, 14, false);
             assert_eq!(lines.len(), 1);
             for row in [&start, &lines[0]] {
                 let plain = console::strip_ansi_codes(row);
@@ -283,7 +287,7 @@ mod tests {
     #[test]
     fn bootstrap_profile_diagnostics_are_not_lost() {
         let outcome = outcome("profile", "profile", Updated, "", &["profile note"]);
-        let lines = bootstrap_outcome_lines(&outcome, 14);
+        let lines = bootstrap_outcome_lines(&outcome, 14, true);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1], "    [profile] profile note");
     }

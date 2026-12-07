@@ -149,12 +149,8 @@ fn malformed_decrypted_cache_diagnostics_do_not_expose_plaintext() {
 #[tokio::test]
 async fn export_errors_wipe_owned_values_before_returning_without_publication() {
     let root = crate::test_support::make_temp_dir("shine-export-raii").await;
-    let workspace = root.join(WORKSPACE_FILE);
     let source = root.join("values.toml");
     let output = root.join("output.env");
-    tokio::fs::write(&workspace, "version = 2\n[env]\nfiles = ['values.toml']\n")
-        .await
-        .unwrap();
     let config = Config::new_for_test(&root);
     for render_error in [true, false] {
         let value = if render_error { "$unsafe" } else { "safe" };
@@ -164,15 +160,18 @@ async fn export_errors_wipe_owned_values_before_returning_without_publication() 
         )
         .await
         .unwrap();
+        let values = compile_export_sources(std::slice::from_ref(&source), &config, false)
+            .await
+            .unwrap();
         if !render_error {
+            // A directory appeared after preflight and compilation.
             tokio::fs::create_dir(&output).await.unwrap();
         }
         values::take_wipe_events();
-        let error = handle_export(
-            &config,
-            EnvWorkspaceExportFormat::Dotenv,
-            Some(&workspace),
+        let error = dotenv::finish_export(
+            values,
             "test",
+            &output,
             &output,
             false,
             !render_error,

@@ -37,11 +37,7 @@ pub(crate) async fn handle_install_shim(
     yes: bool,
 ) -> Result<()> {
     let (explicit_kind, category) = parse_preset_target(target)?;
-    let resolution = if explicit_kind == Some(PresetKind::Shell) && category.contains('/') {
-        ShimResolution::Found(PresetKind::Shell)
-    } else {
-        resolve_shim_target(config, explicit_kind, category).await?
-    };
+    let resolution = resolve_shim_target(config, explicit_kind, category).await?;
     match resolution {
         ShimResolution::Found(PresetKind::Shell) if dry_run => {
             Box::pin(shells::handle_install_dry_run(config, Some(category))).await
@@ -165,52 +161,25 @@ async fn resolve_shim_target(
     explicit_kind: Option<PresetKind>,
     category: &str,
 ) -> Result<ShimResolution> {
-    if let Some(kind) = explicit_kind {
-        let resolution = resolve_shim_category(config, category).await?;
-        return Ok(match (kind, resolution) {
-            (
-                PresetKind::Shell,
-                ShimResolution::Found(PresetKind::Shell) | ShimResolution::Conflict,
-            ) => ShimResolution::Found(PresetKind::Shell),
-            (
-                PresetKind::App,
-                ShimResolution::Found(PresetKind::App) | ShimResolution::Conflict,
-            ) => ShimResolution::Found(PresetKind::App),
-            _ => ShimResolution::Missing,
-        });
+    if explicit_kind == Some(PresetKind::Shell) && category.contains('/') {
+        return Ok(ShimResolution::Found(PresetKind::Shell));
     }
-    resolve_shim_category(config, category).await
-}
-
-async fn resolve_shim_category(config: &Config, category: &str) -> Result<ShimResolution> {
-    // Keep the external-source existence guards so a miss remains 0 matches
-    // instead of propagating the active loader's not-found error. The loader
-    // must still use the active snapshot: built-in presets can have an overlay
-    // with categories that do not exist in the embedded namespace.
-    let shell_path = config.preset_path(std::path::Path::new("shell").join(category));
-    let shell_matches = if config.is_external_presets && !shell_path.exists() {
-        0
-    } else {
-        shells::metadata::load_active_categories(config, Some(category))
-            .await?
-            .len()
-    };
-    let app_path = config.preset_path(std::path::Path::new("app").join(category));
-    let app_matches = if config.is_external_presets && !app_path.exists() {
-        0
-    } else {
-        apps::load_active_categories(config, Some(category))
-            .await?
-            .len()
-    };
-
-    Ok(classify_shim_resolution(shell_matches > 0, app_matches > 0))
+    let runtime = crate::core_runtime::from_config(config).await?;
+    let shell_matches = explicit_kind != Some(PresetKind::App)
+        && runtime.presets().contains_category("shell", category)
+        && !runtime.shell_categories(Some(category))?.is_empty();
+    let app_matches = explicit_kind != Some(PresetKind::Shell)
+        && runtime.presets().contains_category("app", category)
+        && !runtime.app_categories(Some(category))?.is_empty();
+    Ok(classify_shim_resolution(shell_matches, app_matches))
 }
 
 async fn resolve_uninstall_category(config: &Config, category: &str) -> Result<ShimResolution> {
     use shine_core::frontend::{CapabilityKindV1, FrontendServiceError, InventoryRequest};
 
-    let frontend = crate::core_runtime::frontend_from_config(config).await?;
+    let frontend =
+        crate::core_runtime::inventory_frontend(config, config.checked_presets_overlay_dir()?)
+            .await?;
     let apps = frontend
         .inventory(InventoryRequest::for_kind(CapabilityKindV1::App))
         .await
@@ -348,7 +317,7 @@ mod tests {
             ("does-not-exist", ShimResolution::Missing),
         ] {
             assert_eq!(
-                resolve_shim_category(&config, name).await.unwrap(),
+                resolve_shim_target(&config, None, name).await.unwrap(),
                 expected,
                 "{name}"
             );
@@ -390,16 +359,51 @@ mod tests {
         let config = test_config(&dir).with_presets_overlay_dir_override(Some(overlay));
 
         assert_eq!(
-            resolve_shim_category(&config, "custom-shell")
+            resolve_shim_target(&config, None, "custom-shell")
                 .await
                 .unwrap(),
             ShimResolution::Found(PresetKind::Shell)
         );
         assert_eq!(
-            resolve_shim_category(&config, "custom-app").await.unwrap(),
+            resolve_shim_target(&config, None, "custom-app")
+                .await
+                .unwrap(),
             ShimResolution::Found(PresetKind::App)
         );
 
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_install_ignores_invalid_metadata_in_the_other_namespace() {
+        let dir = make_temp_dir("shine-shim-scoped").await;
+        let overlay = dir.join("overlay");
+        for path in ["shell/starship", "app/proxy"] {
+            let category = overlay.join(path);
+            fs::create_dir_all(&category).await.unwrap();
+            fs::write(category.join("shine.toml"), "files = 7")
+                .await
+                .unwrap();
+        }
+        let config = test_config(&dir).with_presets_overlay_dir_override(Some(overlay.clone()));
+        for (target, bare) in [("app/starship", "starship"), ("shell/proxy", "proxy")] {
+            handle_install_shim(&config, target, true, false, false)
+                .await
+                .unwrap();
+            assert!(resolve_shim_target(&config, None, bare).await.is_err());
+        }
+        let app = overlay.join("app/proxy");
+        fs::write(
+            app.join("shine.toml"),
+            "dest='~/demo'\n[[files]]\nsource='config'",
+        )
+        .await
+        .unwrap();
+        fs::write(app.join("config"), b"data").await.unwrap();
+        let ambiguous = handle_install_shim(&config, "proxy", true, false, false)
+            .await
+            .unwrap_err();
+        assert!(ambiguous.to_string().contains("ambiguous preset target"));
         fs::remove_dir_all(dir).await.unwrap();
     }
 

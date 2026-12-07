@@ -24,6 +24,8 @@ fn resource_contracts_preserve_exact_permissions_and_reject_other_rollback_kinds
         ),
         (
             ActionKindV1::MergeManagedJson {
+                personal_keys: Default::default(),
+                previous_strategy: None,
                 destination: destination.clone(),
                 rollback: rollback.clone(),
                 original_mode: None,

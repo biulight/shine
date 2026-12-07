@@ -34,7 +34,7 @@ pub async fn handle_save(
     command: Vec<String>,
 ) -> Result<()> {
     validate_task_name(name)?;
-    if command.is_empty() {
+    if command.first().is_none_or(String::is_empty) {
         bail!(
             "No command provided.\n\nUsage:\n  shine task save <name> [--cwd <dir>] -- <command...>"
         );
@@ -74,6 +74,9 @@ pub async fn handle_run(config: &Config, name: &str, extra: &[String]) -> Result
         );
     };
 
+    let Some(program) = entry.command.first().filter(|program| !program.is_empty()) else {
+        bail!("Task {} has no command to run.", escape_controls(name));
+    };
     let mut argv = entry.command.clone();
     argv.extend_from_slice(extra);
     if let Some(cwd) = entry.cwd.as_deref() {
@@ -93,7 +96,7 @@ pub async fn handle_run(config: &Config, name: &str, extra: &[String]) -> Result
         render_command(&argv)
     );
 
-    run_task_command(name, &argv, entry.cwd.as_deref())
+    run_task_command(name, program, &argv[1..], entry.cwd.as_deref())
 }
 
 pub async fn handle_list(config: &Config) -> Result<()> {
@@ -169,12 +172,8 @@ pub async fn handle_delete(config: &Config, name: &str) -> Result<()> {
 /// Execute a saved task's argv directly, inheriting stdio and environment, and
 /// propagate the child's exit code verbatim (never wrapping it in an anyhow
 /// error) so the task's own exit semantics survive `shine` in between.
-fn run_task_command(name: &str, argv: &[String], cwd: Option<&Path>) -> Result<()> {
+fn run_task_command(name: &str, program: &str, args: &[String], cwd: Option<&Path>) -> Result<()> {
     let name = escape_controls(name);
-    let Some((program, args)) = argv.split_first() else {
-        bail!("Task {name} has no command to run.");
-    };
-
     let mut command = std::process::Command::new(program);
     command.args(args);
     if let Some(cwd) = cwd {
@@ -287,12 +286,9 @@ fn validate_run_cwd(name: &str, cwd: &Path) -> Result<()> {
 fn render_command(argv: &[String]) -> String {
     argv.iter()
         .enumerate()
-        .map(|(index, arg)| {
-            if index == 0 {
-                crate::shell_quote::command_program(arg)
-            } else {
-                crate::shell_quote::command_arg(arg)
-            }
+        .map(|(index, arg)| match index {
+            0 => crate::shell_quote::task_program(arg),
+            _ => crate::shell_quote::command_arg(arg),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -432,6 +428,8 @@ mod tests {
                 render_command(&argv),
                 if cfg!(windows) {
                     format!("& '{program}' if 'MODE=test' 'it''s' ''")
+                } else if cfg!(unix) && program != "MODE=test" {
+                    format!("/usr/bin/env {program} if MODE=test 'it'\\''s' ''")
                 } else {
                     format!("'{program}' if MODE=test 'it'\\''s' ''")
                 }
@@ -586,7 +584,7 @@ mod tests {
         let run_error = validate_run_cwd("demo", &file).unwrap_err();
         let disappeared = dir.join("missing\nFORGED\r\t\u{1b}");
         let race_error =
-            run_task_command("demo", &["unused-program".into()], Some(&disappeared)).unwrap_err();
+            run_task_command("demo", "unused-program", &[], Some(&disappeared)).unwrap_err();
         for error in [not_dir, run_error, race_error] {
             let text = error.to_string();
             assert!(!text.chars().any(char::is_control), "{text:?}");
@@ -624,6 +622,32 @@ mod tests {
         assert_eq!(manifest.get("t").unwrap().cwd, None);
 
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_program_cannot_replace_a_task_but_empty_arguments_roundtrip() {
+        let (dir, config) = task_config().await;
+        let argv = vec!["echo".into(), String::new()];
+        handle_save(&config, "demo", false, None, argv.clone())
+            .await
+            .unwrap();
+        let path = config.shine_dir().join(manifest::TASKS_FILE);
+        let before = tokio::fs::read(&path).await.unwrap();
+        let error = handle_save(&config, "demo", true, None, vec![String::new()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No command provided"));
+        assert_eq!(tokio::fs::read(path).await.unwrap(), before);
+        assert_eq!(
+            TaskManifest::load(config.shine_dir())
+                .await
+                .unwrap()
+                .get("demo")
+                .unwrap()
+                .command,
+            argv
+        );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]

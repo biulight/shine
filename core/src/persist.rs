@@ -21,18 +21,49 @@ use tokio::io::AsyncWriteExt;
 /// then replaces `path` and synchronizes the directory entry. If
 /// anything fails after the temp file is created, the temp file is removed.
 pub async fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    tokio::fs::create_dir_all(parent)
-        .await
-        .with_context(|| format!("creating {}", parent.display()))?;
-    let temp = parent.join(format!(".shine-write-{}", uuid::Uuid::new_v4()));
-
     let permissions = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
         Ok(_) => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
+    atomic_write_with_permissions(path, contents, permissions).await
+}
+
+// Sys profile restoration may have moved the only restrictive mode to its rollback file.
+#[cfg(unix)]
+pub(crate) async fn replace_profile_like(
+    path: &Path,
+    contents: &[u8],
+    previous: &Path,
+) -> Result<()> {
+    let source = tokio::fs::symlink_metadata(previous).await?;
+    anyhow::ensure!(
+        source.is_file(),
+        "profile permission source is not a regular file"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => {
+            metadata.permissions().mode() & source.permissions().mode()
+        }
+        Ok(_) => anyhow::bail!("profile destination is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => source.permissions().mode(),
+        Err(error) => return Err(error.into()),
+    };
+    atomic_write_with_permissions(path, contents, Some(std::fs::Permissions::from_mode(mode))).await
+}
+
+async fn atomic_write_with_permissions(
+    path: &Path,
+    contents: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(parent)
+        .await
+        .with_context(|| format!("creating {}", parent.display()))?;
+    let temp = parent.join(format!(".shine-write-{}", uuid::Uuid::new_v4()));
     if let Err(error) = write_temp(&temp, contents, permissions).await {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error);
@@ -175,79 +206,85 @@ pub async fn finalize_temp_new(temp: &Path, dest: &Path) -> Result<()> {
 async fn replace_synced(temp: &Path, dest: &Path, replace_existing: bool) -> std::io::Result<()> {
     let temp = temp.to_path_buf();
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(unix)]
-        {
-            if replace_existing {
-                std::fs::rename(&temp, &dest)?;
-            } else {
-                // Linking is atomic and fails if any destination entry exists.
-                std::fs::hard_link(&temp, &dest)?;
-                std::fs::remove_file(&temp)?;
-            }
-            let parent = dest
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            std::fs::File::open(parent)?.sync_all()?;
-            let source_parent = temp
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if source_parent != parent {
-                std::fs::File::open(source_parent)?.sync_all()?;
-            }
-            Ok(())
+    tokio::task::spawn_blocking(move || replace_synced_blocking(&temp, &dest, replace_existing))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+pub(crate) fn replace_synced_blocking(
+    temp: &Path,
+    dest: &Path,
+    replace_existing: bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if replace_existing {
+            std::fs::rename(temp, dest)?;
+        } else {
+            // Linking is atomic and fails if any destination entry exists.
+            std::fs::hard_link(temp, dest)?;
+            std::fs::remove_file(temp)?;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-            }
-            let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
-                let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
-                if value.contains(&0) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "path contains NUL",
-                    ));
-                }
-                value.push(0);
-                Ok(value)
-            };
-            // std canonicalization supplies verbatim paths, retaining long-path support.
-            let existing = encode(&std::fs::canonicalize(&temp)?)?;
-            let parent = dest
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let name = dest.file_name().ok_or_else(|| {
-                std::io::Error::new(
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+        let source_parent = temp
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if source_parent != parent {
+            std::fs::File::open(source_parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
+            let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if value.contains(&0) {
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "destination has no filename",
-                )
-            })?;
-            let new = encode(&std::fs::canonicalize(parent)?.join(name))?;
-            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-            let flags = MOVEFILE_WRITE_THROUGH
-                | if replace_existing {
-                    MOVEFILE_REPLACE_EXISTING
-                } else {
-                    0
-                };
-            // Never unlink the destination; request completion of the move on disk.
-            // SAFETY: both buffers are NUL-terminated and live for this call.
-            if unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), flags) } == 0 {
-                return Err(std::io::Error::last_os_error());
+                    "path contains NUL",
+                ));
             }
-            Ok(())
+            value.push(0);
+            Ok(value)
+        };
+        // std canonicalization supplies verbatim paths, retaining long-path support.
+        let existing = encode(&std::fs::canonicalize(temp)?)?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = dest.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination has no filename",
+            )
+        })?;
+        let new = encode(&std::fs::canonicalize(parent)?.join(name))?;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let flags = MOVEFILE_WRITE_THROUGH
+            | if replace_existing {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                0
+            };
+        // Never unlink the destination; request completion of the move on disk.
+        // SAFETY: both buffers are NUL-terminated and live for this call.
+        if unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), flags) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
-    })
-    .await
-    .map_err(std::io::Error::other)?
+        Ok(())
+    }
 }
 
 /// Loads and parses a TOML file at `path`, or returns `T::default()` if it
@@ -314,6 +351,21 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_replacement_inherits_restrictive_rollback_permissions_on_publication() {
+        let root = make_temp_dir("shine-sys-profile-mode").await;
+        let backup = root.join("rollback");
+        let destination = root.join("profile");
+        atomic_write_private(&backup, b"original").await.unwrap();
+        replace_profile_like(&destination, b"restored", &backup)
+            .await
+            .unwrap();
+        assert_owner_only(&destination).await;
+        assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"restored");
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

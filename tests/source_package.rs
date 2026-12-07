@@ -57,6 +57,9 @@ fn source_package_keeps_required_files_without_dependency_trees() {
         "cli/src/node_modules/dependency/README.md",
         "tests/builtin_presets/node_modules/dependency/LICENSE",
         "skills/demo/node_modules/dependency/README.md",
+        "presets/.DS_Store",
+        "presets/app/demo/.DS_Store",
+        "cli/src/.DS_Store",
         "unrelated/README.md",
         "unrelated/LICENSE",
     ];

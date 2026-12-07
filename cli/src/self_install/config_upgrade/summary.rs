@@ -1,12 +1,14 @@
 //! Pure domain-specific counters and the target-upgrade result; no approval authority.
 
 use crate::{apps, colors, output, shells};
-use shine_core::lifecycle::LifecycleResultV1;
+use shine_core::lifecycle::{LifecycleEffect, LifecycleOutcomeV1, LifecycleResultV1};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct TargetUpgradeSummary {
     pub(super) updated: usize,
+    pub(super) other_updates: usize,
+    pub(super) maintenance: bool,
     pub(super) user_modified: usize,
     pub(super) link_conflicts: usize,
     pub(super) failed: usize,
@@ -17,6 +19,8 @@ impl TargetUpgradeSummary {
     pub(super) fn from_app(report: apps::AppUpgradeReport, lifecycle: &LifecycleResultV1) -> Self {
         Self {
             updated: changed_app_categories(lifecycle),
+            other_updates: 0,
+            maintenance: cache_updated(lifecycle),
             user_modified: preserved_app_resources(lifecycle),
             link_conflicts: 0,
             failed: app_upgrade_failure_count(&report),
@@ -29,7 +33,9 @@ impl TargetUpgradeSummary {
         lifecycle: &LifecycleResultV1,
     ) -> Self {
         Self {
-            updated: changed_shell_categories(lifecycle) + usize::from(report.path_changed),
+            updated: changed_shell_categories(lifecycle),
+            other_updates: usize::from(report.path_changed),
+            maintenance: cache_updated(lifecycle),
             user_modified: 0,
             link_conflicts: lifecycle.summary().conflicts,
             failed: 0,
@@ -42,7 +48,9 @@ impl TargetUpgradeSummary {
         lifecycle: &LifecycleResultV1,
     ) -> Self {
         Self {
-            updated: lifecycle.summary().changed,
+            updated: 0,
+            other_updates: lifecycle.summary().changed,
+            maintenance: false,
             user_modified: lifecycle.summary().preserved + lifecycle.summary().conflicts,
             link_conflicts: 0,
             failed: report.failed,
@@ -51,14 +59,27 @@ impl TargetUpgradeSummary {
     }
 }
 
+pub(super) fn cache_updated(result: &LifecycleResultV1) -> bool {
+    result
+        .outcomes
+        .iter()
+        .any(|outcome| outcome.effects.contains(&LifecycleEffect::CacheWritten))
+}
+
 pub(super) fn config_upgrade_summary_parts(
     updated: usize,
+    other_updates: usize,
     user_modified: usize,
     link_conflicts: usize,
     failed: usize,
 ) -> Vec<String> {
     let mut parts = Vec::new();
-    output::push_count(&mut parts, updated, colors::green, "updated");
+    let label = match (other_updates, updated) {
+        (0, 1) => "preset updated",
+        (0, _) => "presets updated",
+        _ => "updated",
+    };
+    output::push_count(&mut parts, updated + other_updates, colors::green, label);
     output::push_count(
         &mut parts,
         user_modified,
@@ -90,17 +111,19 @@ pub(super) fn changed_shell_categories(result: &shine_core::lifecycle::Lifecycle
         .len()
 }
 
-fn is_app_auxiliary_resource(resource: Option<&str>) -> bool {
-    matches!(
-        resource,
-        Some(
-            "preset-cache"
-                | "purge"
-                | "hook:post-install"
-                | "hook:post-upgrade"
-                | "artifact:teardown"
-        )
-    )
+fn is_app_file_outcome(outcome: &LifecycleOutcomeV1) -> bool {
+    // A conflict can have no effects. File names can also match cache or hook labels.
+    outcome.target.starts_with("app/")
+        && (outcome.effects.is_empty()
+            || outcome.effects.iter().any(|effect| {
+                !matches!(
+                    effect,
+                    LifecycleEffect::CacheWritten
+                        | LifecycleEffect::CacheRemoved
+                        | LifecycleEffect::CachePurged
+                        | LifecycleEffect::CodeExecuted
+                )
+            }))
 }
 
 pub(super) fn changed_app_categories(result: &shine_core::lifecycle::LifecycleResultV1) -> usize {
@@ -109,8 +132,7 @@ pub(super) fn changed_app_categories(result: &shine_core::lifecycle::LifecycleRe
         .iter()
         .filter(|outcome| {
             outcome.status == shine_core::lifecycle::LifecycleStatus::Changed
-                && outcome.target.starts_with("app/")
-                && !is_app_auxiliary_resource(outcome.resource.as_deref())
+                && is_app_file_outcome(outcome)
         })
         .map(|outcome| outcome.target.as_str())
         .collect::<std::collections::BTreeSet<_>>()
@@ -126,8 +148,7 @@ pub(super) fn preserved_app_resources(result: &shine_core::lifecycle::LifecycleR
                 outcome.status,
                 shine_core::lifecycle::LifecycleStatus::Preserved
                     | shine_core::lifecycle::LifecycleStatus::Conflict
-            ) && outcome.target.starts_with("app/")
-                && !is_app_auxiliary_resource(outcome.resource.as_deref())
+            ) && is_app_file_outcome(outcome)
         })
         .count()
 }

@@ -110,15 +110,28 @@ pub(super) fn env_source_format_version() -> u32 {
     ENV_SOURCE_FORMAT_VERSION
 }
 
+fn migration_hint(path: &Path) -> String {
+    match path.to_str().filter(|s| !s.chars().any(char::is_control)) {
+        Some(s) => format!(
+            "run `shine state migrate --workspace {}`",
+            crate::shell_quote::command_arg(s)
+        ),
+        None => {
+            "run `shine state migrate --workspace <FILE>` with the original workspace path".into()
+        }
+    }
+}
+
 pub(super) fn parse_workspace(path: &Path, contents: &str) -> Result<Workspace> {
     let workspace: Workspace = toml::from_str(contents)
         .map_err(crate::config::config_parse_error)
         .with_context(|| format!("parsing {}", path.display()))?;
     if workspace.version < WORKSPACE_FORMAT_VERSION {
         bail!(
-            "workspace version {} in {} is retired; run `shine state migrate`",
+            "workspace version {} in {} is retired; {}",
             workspace.version,
-            path.display()
+            crate::output::escape_controls(&path.display().to_string()),
+            migration_hint(path)
         );
     }
     if !matches!(workspace.version, 2 | 3) {
@@ -130,8 +143,9 @@ pub(super) fn parse_workspace(path: &Path, contents: &str) -> Result<Workspace> 
     }
     if workspace.env.encryption.legacy_recipient.is_some() {
         bail!(
-            "{} uses retired env.encryption.recipient; run `shine state migrate` to convert it to gpg_recipients",
-            path.display()
+            "{} uses retired env.encryption.recipient; {} to convert it to gpg_recipients",
+            crate::output::escape_controls(&path.display().to_string()),
+            migration_hint(path)
         );
     }
     if workspace.version == 2 && !workspace.file_groups.is_empty() {
@@ -143,6 +157,14 @@ pub(super) fn parse_workspace(path: &Path, contents: &str) -> Result<Workspace> 
         bail!(
             "env.files must contain at least one source path unless version 3 defines file_groups"
         );
+    }
+    for mode in workspace
+        .env
+        .modes
+        .iter()
+        .chain(&workspace.env.default_mode)
+    {
+        validate_mode(mode).context("invalid workspace environment mode")?;
     }
     for (name, group) in &workspace.file_groups {
         validate_mode(name).context("invalid file group name")?;

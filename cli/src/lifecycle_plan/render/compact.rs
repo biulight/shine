@@ -51,27 +51,15 @@ pub(in crate::lifecycle_plan) fn render_compact_plan_lines(
     if visible.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(lines) = super::upgrade::render(&visible) {
+        return Ok(lines);
+    }
     let mut lines = vec![crate::colors::bold(&format!(
         "Security Plan · {}",
         first.operation.as_str()
     ))];
-    let cache_targets = planned
-        .iter()
-        .filter(|(_, plan)| plan.operation == shine_core::plan::PlanOperationV1::Upgrade)
-        .flat_map(|(_, plan)| &plan.steps)
-        .filter(|step| is_routine_cache_maintenance(step))
-        .map(|step| step.target.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    if !cache_targets.is_empty() {
-        lines.push(format!(
-            "  Internal preset cache maintenance · {} {} (source copies; details with --verbose)",
-            cache_targets.len(),
-            if cache_targets.len() == 1 {
-                "category"
-            } else {
-                "categories"
-            },
-        ));
+    if let Some(summary) = cache_summary(&visible) {
+        lines.push(summary);
     }
     for (_, plan) in &visible {
         if compact_app_maintenance_only(plan) && !plan.permissions.required.is_empty() {
@@ -127,6 +115,27 @@ pub(in crate::lifecycle_plan) fn render_compact_plan_lines(
         ));
     }
     Ok(lines)
+}
+
+pub(super) fn cache_summary(planned: &[&(LifecyclePlanRequest, PlanV1)]) -> Option<String> {
+    let cache_targets = planned
+        .iter()
+        .filter(|(_, plan)| plan.operation == shine_core::plan::PlanOperationV1::Upgrade)
+        .flat_map(|(_, plan)| &plan.steps)
+        .filter(|step| is_routine_cache_maintenance(step))
+        .map(|step| step.target.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    (!cache_targets.is_empty()).then(|| {
+        format!(
+            "  Internal preset cache maintenance · {} {} (source copies; details with --verbose)",
+            cache_targets.len(),
+            if cache_targets.len() == 1 {
+                "category"
+            } else {
+                "categories"
+            },
+        )
+    })
 }
 
 // Move a whole App scope only when Core's exact provenance proves that all its

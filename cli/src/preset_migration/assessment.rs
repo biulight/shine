@@ -3,8 +3,7 @@ use super::*;
 
 pub(super) fn sys_categories_for_item(snapshot: &PresetSnapshot, item: &str) -> BTreeSet<String> {
     snapshot
-        .files()
-        .iter()
+        .iter_files()
         .filter_map(|(logical, bytes)| {
             let category = logical.strip_prefix("sys/")?.strip_suffix("/shine.toml")?;
             if category == item {
@@ -50,64 +49,24 @@ pub(super) fn mark_managed_overlay_read_only(plan: &mut PresetMigrationPlan, roo
     sync_report_with_edits(plan);
 }
 
-pub(super) async fn validate_candidate(snapshot: &PresetSnapshot, plan: &mut PresetMigrationPlan) {
-    // `validate_preset_path` derives a synthetic home beneath this root. Keep the
-    // root absolute according to the native path semantics so its all-platform
-    // metadata validation can run on Windows too.
-    #[cfg(windows)]
-    let root = Path::new(r"C:\shine-preset-migration");
-    #[cfg(not(windows))]
-    let root = Path::new("/shine-preset-migration");
-    let host = InMemoryHost::new();
-    let candidate_targets = plan
-        .edits
-        .iter()
-        .map(|edit| {
-            edit.logical_path
-                .split('/')
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .collect::<BTreeSet<_>>();
-    if candidate_targets.is_empty() {
-        return;
+pub(super) async fn validate_candidate(
+    snapshot: &PresetSnapshot,
+    plan: &mut PresetMigrationPlan,
+) -> Result<()> {
+    if plan.edits.is_empty() {
+        return Ok(());
     }
-    let mut files = snapshot.files().clone();
-    for edit in &plan.edits {
-        match &edit.candidate {
-            Some(candidate) => {
-                files.insert(edit.logical_path.clone(), candidate.clone());
-            }
-            None => {
-                if let Some(base) = snapshot.base_bytes(&edit.logical_path) {
-                    files.insert(edit.logical_path.clone(), base.to_vec());
-                } else {
-                    files.remove(&edit.logical_path);
-                }
-            }
-        }
-    }
-    for (logical, bytes) in files {
-        let target = logical.split('/').take(2).collect::<Vec<_>>().join("/");
-        if !candidate_targets.contains(&target) {
-            continue;
-        }
-        host.put_file(root.join(logical), bytes);
-    }
-    let validation = validate_preset_path(&host, root, root).await;
-    let invalid_targets = validation
-        .categories
-        .iter()
-        .filter(|category| !category.valid)
-        .map(|category| format!("{}/{}", category.kind, category.name))
-        .collect::<BTreeSet<_>>();
-    for category in validation
-        .categories
-        .iter()
-        .filter(|category| !category.valid)
-    {
+    let categories = validate_preset_migration_candidate(snapshot, &plan.edits).await?;
+    let mut invalid_targets = BTreeSet::new();
+    for category in categories.into_iter().filter(|category| !category.valid) {
         let target = format!("{}/{}", category.kind, category.name);
+        let manifest = format!("{target}/shine.toml");
+        let source_layer = plan
+            .report
+            .files
+            .iter()
+            .find(|file| file.target == manifest)
+            .map(|file| file.source_layer.clone());
         for item in category
             .diagnostics
             .iter()
@@ -117,44 +76,19 @@ pub(super) async fn validate_candidate(snapshot: &PresetSnapshot, plan: &mut Pre
                 severity: PresetMigrationSeverityV1::Blocker,
                 code: format!("candidate_{}", item.code),
                 target: target.clone(),
-                source_layer: report_source_layer(plan, &target),
-                message: item.message.clone(),
+                source_layer: source_layer.clone(),
+                // Validator messages can include TOML excerpts and physical paths.
+                message: "candidate validation failed; run shine preset validate on the category for details".into(),
             });
         }
-    }
-    for item in validation
-        .diagnostics
-        .iter()
-        .filter(|item| item.severity == PresetDiagnosticSeverity::Error)
-    {
-        plan.report.diagnostics.push(PresetMigrationDiagnosticV1 {
-            severity: PresetMigrationSeverityV1::Blocker,
-            code: format!("candidate_{}", item.code),
-            target: plan.report.scope.clone(),
-            source_layer: None,
-            message: item.message.clone(),
-        });
+        invalid_targets.insert(target);
     }
     if !invalid_targets.is_empty() {
-        plan.edits.retain(|edit| {
-            let target = edit
-                .logical_path
-                .split('/')
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("/");
-            !invalid_targets.contains(&target)
-        });
+        plan.edits
+            .retain(|edit| !invalid_targets.contains(&diagnostic_category(&edit.logical_path)));
     }
     sync_report_with_edits(plan);
-}
-
-pub(super) fn report_source_layer(plan: &PresetMigrationPlan, target: &str) -> Option<String> {
-    plan.report
-        .files
-        .iter()
-        .find(|file| file.target.starts_with(target))
-        .map(|file| file.source_layer.clone())
+    Ok(())
 }
 
 pub(super) fn sync_report_with_edits(plan: &mut PresetMigrationPlan) {

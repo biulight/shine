@@ -9,7 +9,7 @@ use shine_core::runtime::{
     AppPlanRequest, PlanningInputVersions, ShellPlanRequest, SysManagedPlanRequest,
 };
 use summary::{
-    TargetUpgradeSummary, app_upgrade_failure_count, changed_app_categories,
+    TargetUpgradeSummary, app_upgrade_failure_count, cache_updated, changed_app_categories,
     changed_shell_categories, config_upgrade_summary_parts, preserved_app_resources,
 };
 
@@ -19,8 +19,10 @@ pub async fn handle_config_upgrade(
     verbose: bool,
     prune_stale: bool,
     yes: bool,
+    review_keys: bool,
 ) -> Result<()> {
-    let compatibility = crate::preset_migration::active_compatibility_plan(target).await?;
+    let (canonical, compatibility) =
+        crate::preset_migration::prepare_upgrade_target(config, target).await?;
     crate::preset_migration::print_compatibility(&compatibility);
     if crate::preset_migration::compatibility_required(&compatibility) {
         bail!(
@@ -28,8 +30,17 @@ pub async fn handle_config_upgrade(
             crate::preset_migration::compatibility_failure_message(&compatibility)
         );
     }
-    if let Some(target) = target {
-        return handle_config_target_upgrade(config, target, verbose, prune_stale, yes).await;
+    if let (Some(target), Some(canonical)) = (target, canonical) {
+        return handle_config_target_upgrade(
+            config,
+            target,
+            &canonical,
+            verbose,
+            prune_stale,
+            yes,
+            review_keys,
+        )
+        .await;
     }
     if verbose {
         println!("{}", colors::bold("Upgrading installed configs"));
@@ -47,8 +58,13 @@ pub async fn handle_config_upgrade(
         upgrade_plan_requests(config, None, prune_stale).await?,
         yes,
         verbose,
+        review_keys,
     )
     .await?;
+    if review_keys && reviewed.iter().all(|plan| plan.converged_upgrade) {
+        println!("{}", colors::dim("Nothing to upgrade."));
+        return Ok(());
+    }
     let prepared = crate::lifecycle_plan::prepare_upgrade_plans(config, reviewed).await?;
 
     let (shell_report, shell_lifecycle) =
@@ -77,35 +93,24 @@ pub async fn handle_config_upgrade(
     ))
     .await?;
 
-    let updated = changed_shell_categories(&shell_lifecycle)
-        + usize::from(shell_report.path_changed)
-        + changed_app_categories(&app_lifecycle)
-        + sys_report.updated;
+    let updated =
+        changed_shell_categories(&shell_lifecycle) + changed_app_categories(&app_lifecycle);
+    let other_updates = usize::from(shell_report.path_changed) + sys_report.updated;
+    let maintenance = cache_updated(&shell_lifecycle) || cache_updated(&app_lifecycle);
     let sys_summary = sys_lifecycle.summary();
     let user_modified =
         preserved_app_resources(&app_lifecycle) + sys_summary.preserved + sys_summary.conflicts;
     let fatal_app_failures = app_upgrade_failure_count(&app_report);
     let failed = fatal_app_failures + sys_report.failed;
 
-    let summary =
-        config_upgrade_summary_parts(updated, user_modified, shell_report.link_conflicts, failed);
-    if updated > 0
-        || user_modified > 0
-        || shell_report.link_conflicts > 0
-        || failed > 0
-        || sep.has_printed()
-    {
-        output::footer(
-            if failed > 0 {
-                "Upgrade incomplete"
-            } else {
-                "Done"
-            },
-            &summary,
-        );
-    } else {
-        println!("{}", colors::dim("Nothing to upgrade."));
-    }
+    let summary = config_upgrade_summary_parts(
+        updated,
+        other_updates,
+        user_modified,
+        shell_report.link_conflicts,
+        failed,
+    );
+    finish_upgrade_output(summary, failed, maintenance, &sep);
     for hint in &app_report.restart_hints {
         println!(
             "  {} {}",
@@ -135,15 +140,18 @@ pub(crate) async fn finish_converged_upgrade(
     target: Option<&str>,
     prune_stale: bool,
     verbose: bool,
+    review_keys: bool,
 ) -> Result<bool> {
-    let compatibility = crate::preset_migration::active_compatibility_plan(target).await?;
+    let (canonical, compatibility) =
+        crate::preset_migration::prepare_upgrade_target(config, target).await?;
     if crate::preset_migration::compatibility_required(&compatibility) {
         return Ok(false);
     }
     crate::lifecycle_plan::finish_converged_upgrade(
         config,
-        upgrade_plan_requests(config, target, prune_stale).await?,
+        upgrade_plan_requests(config, canonical.as_deref(), prune_stale).await?,
         verbose,
+        review_keys,
     )
     .await
 }
@@ -177,6 +185,7 @@ async fn upgrade_plan_requests(
                 force: false,
                 purge: false,
                 prune_stale,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             config,
@@ -236,6 +245,7 @@ async fn target_upgrade_request(
                 force: false,
                 purge: false,
                 prune_stale,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             config,
@@ -261,9 +271,11 @@ async fn target_upgrade_request(
 async fn handle_config_target_upgrade(
     config: &Config,
     target: &str,
+    canonical: &str,
     verbose: bool,
     prune_stale: bool,
     yes: bool,
+    review_keys: bool,
 ) -> Result<()> {
     if target.trim().is_empty() {
         bail!("upgrade target must not be empty");
@@ -282,14 +294,21 @@ async fn handle_config_target_upgrade(
         )))
     };
 
-    let request = target_upgrade_request(config, target, prune_stale).await?;
+    let request = target_upgrade_request(config, canonical, prune_stale).await?;
     let TargetUpgradeSummary {
         updated,
+        other_updates,
+        maintenance,
         user_modified,
         link_conflicts,
         failed,
         restart_hints,
     } = match request {
+        _ if review_keys
+            && !matches!(request, crate::lifecycle_plan::LifecyclePlanRequest::App(_)) =>
+        {
+            bail!("`--review-keys` applies only to App settings");
+        }
         crate::lifecycle_plan::LifecyclePlanRequest::Sys(request) => {
             let (report, lifecycle) =
                 Box::pin(sys::handle_upgrade_managed_target_with_result_approved(
@@ -310,6 +329,7 @@ async fn handle_config_target_upgrade(
                     prune_stale,
                     verbose,
                     yes,
+                    review_keys,
                     &mut sep,
                 ))
                 .await?;
@@ -331,19 +351,14 @@ async fn handle_config_target_upgrade(
         _ => unreachable!("target upgrade request is App, Shell or managed Sys"),
     };
 
-    let summary = config_upgrade_summary_parts(updated, user_modified, link_conflicts, failed);
-    if updated > 0 || user_modified > 0 || link_conflicts > 0 || failed > 0 || sep.has_printed() {
-        output::footer(
-            if failed > 0 {
-                "Upgrade incomplete"
-            } else {
-                "Done"
-            },
-            &summary,
-        );
-    } else {
-        println!("{}", colors::dim("Nothing to upgrade."));
-    }
+    let summary = config_upgrade_summary_parts(
+        updated,
+        other_updates,
+        user_modified,
+        link_conflicts,
+        failed,
+    );
+    finish_upgrade_output(summary, failed, maintenance, &sep);
     for hint in restart_hints {
         println!(
             "  {} {}",
@@ -355,4 +370,27 @@ async fn handle_config_target_upgrade(
         bail!("{failed} managed configuration item(s) failed");
     }
     Ok(())
+}
+
+fn finish_upgrade_output(
+    mut summary: Vec<String>,
+    failed: usize,
+    maintenance: bool,
+    sep: &output::SectionSeparator,
+) {
+    if summary.is_empty() && maintenance {
+        summary.push("preset cache updated".into());
+    }
+    if summary.is_empty() && !sep.has_printed() {
+        println!("{}", colors::dim("Nothing to upgrade."));
+    } else {
+        output::footer(
+            if failed > 0 {
+                "Upgrade incomplete"
+            } else {
+                "Done"
+            },
+            &summary,
+        );
+    }
 }

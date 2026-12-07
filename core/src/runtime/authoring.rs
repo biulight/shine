@@ -4,9 +4,9 @@ use super::validation::{
     PresetSourceScope, load_preset_source_scope, validate_preset_source_scope,
 };
 use super::{
-    AppPlanRequest, CoreRuntime, FileSystemObservationHost, InMemoryHost, OpaqueSecretVersion,
-    PlanningInputVersions, RuntimeContext, RuntimePlatform, ShellPlanRequest,
-    SysBootstrapPlanRequest, SysItemMode, SysManagedPlanRequest,
+    AppPlanRequest, CoreRuntime, InMemoryHost, OpaqueSecretVersion, PlanningInputVersions,
+    PresetTreeHost, RuntimeContext, RuntimePlatform, ShellPlanRequest, SysBootstrapPlanRequest,
+    SysItemMode, SysManagedPlanRequest,
 };
 use crate::lifecycle::LifecycleOperation;
 use crate::plan::{CodeBoundaryV2, PermissionResolutionV1, PlanOperationV1, PlanStepV1, PlanV1};
@@ -162,7 +162,7 @@ fn version_summary(count: usize) -> String {
 }
 
 pub async fn plan_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
     platform: RuntimePlatform,
@@ -244,23 +244,31 @@ pub(super) async fn plan_preset_source_scope_with_analysis(
             message: format!("{target} failed static validation"),
             path: None,
         });
-        report.diagnostics.extend(
-            validation
-                .diagnostics
-                .iter()
-                .chain(
-                    validation
-                        .categories
-                        .iter()
-                        .flat_map(|category| &category.diagnostics),
-                )
-                .filter(|diagnostic| diagnostic.severity == PresetDiagnosticSeverity::Error)
-                .cloned()
-                .map(|mut diagnostic| {
-                    diagnostic.path = None;
-                    diagnostic
-                }),
-        );
+        // Local validation can quote source lines and metadata values. Build the shareable
+        // diagnostic from its stable code and the manifest's numeric syntax location only.
+        let location = scope
+            .snapshot
+            .get(&format!("{target}/shine.toml"))
+            .and_then(manifest_syntax_location);
+        for diagnostic in validation
+            .categories
+            .into_iter()
+            .flat_map(|c| c.diagnostics)
+            .filter(|d| d.severity == PresetDiagnosticSeverity::Error)
+        {
+            let message = match location {
+                Some((line, column)) => {
+                    format!("Invalid shine.toml at line {line}, column {column}.")
+                }
+                None => "Invalid preset metadata; run `shine preset validate` for details.".into(),
+            };
+            report.diagnostics.push(PresetDiagnostic {
+                severity: diagnostic.severity,
+                code: diagnostic.code,
+                message,
+                path: None,
+            });
+        }
         return report;
     }
     report.diagnostics.extend(
@@ -380,6 +388,15 @@ pub(super) async fn plan_preset_source_scope_with_analysis(
     report
 }
 
+fn manifest_syntax_location(bytes: &[u8]) -> Option<(usize, usize)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let error = toml::from_str::<toml::Table>(text).err()?;
+    let before = text.get(..error.span()?.start)?;
+    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+    let column = before.rsplit('\n').next()?.chars().count() + 1;
+    Some((line, column))
+}
+
 async fn build_sections(
     runtime: &CoreRuntime<InMemoryHost>,
     kind: &str,
@@ -397,6 +414,7 @@ async fn build_sections(
                     force: false,
                     purge: false,
                     prune_stale: false,
+                    adopt_json_keys: Default::default(),
                     input_versions: input_versions.clone(),
                 })
                 .await?,
@@ -496,29 +514,33 @@ mod tests {
 
     fn proxy_source() -> InMemoryHost {
         let source = InMemoryHost::new();
-        for (name, bytes) in [
-            (
-                "shine.toml",
-                include_bytes!("../../../presets/shell/proxy/shine.toml").as_slice(),
-            ),
-            (
-                "set_proxy.sh",
-                include_bytes!("../../../presets/shell/proxy/set_proxy.sh").as_slice(),
-            ),
-            (
-                "uset_proxy.sh",
-                include_bytes!("../../../presets/shell/proxy/uset_proxy.sh").as_slice(),
-            ),
-            (
-                "set_proxy.ps1",
-                include_bytes!("../../../presets/shell/proxy/set_proxy.ps1").as_slice(),
-            ),
-            (
-                "uset_proxy.ps1",
-                include_bytes!("../../../presets/shell/proxy/uset_proxy.ps1").as_slice(),
-            ),
-        ] {
-            source.put_file(Path::new("/repo/shell/proxy").join(name), bytes.to_vec());
+        let root = Path::new("/repo/shell/proxy");
+        source.put_file(
+            root.join("shine.toml"),
+            br#"
+[[files]]
+source = "set_proxy.sh"
+target = "setproxy"
+needs_source = true
+platforms = ["unix"]
+[files.permissions]
+schema_version = 1
+
+[[files]]
+source = "set_proxy.ps1"
+target = "setproxy"
+needs_source = true
+platforms = ["windows"]
+[files.permissions]
+schema_version = 1
+"#
+            .to_vec(),
+        );
+        for name in ["set_proxy.sh", "set_proxy.ps1"] {
+            source.put_file(
+                root.join(name),
+                b"# shine-template: true\n# @@HTTP_PROXY_PORT@@\n".to_vec(),
+            );
         }
         source
     }
@@ -552,16 +574,9 @@ mod tests {
                     .all(|op| matches!(op, HostOperation::Read(_)))
             );
             let mut state = PresetAuthoringSyntheticState::empty(InMemoryHost::new());
-            for name in [
-                "HTTP_PROXY_PORT",
-                "SOCKS5_PROXY_PORT",
-                "PROXY_HOST",
-                "PROXY_NO_PROXY",
-            ] {
-                state
-                    .environment
-                    .insert(name.to_string(), "private-template-value".to_string());
-            }
+            state
+                .environment
+                .insert("HTTP_PROXY_PORT".into(), "private-template-value".into());
             let supplied_host = state.host.clone();
             let supplied = plan_preset_source_scope_with_state(scope, platform, state).await;
             assert!(
@@ -648,6 +663,26 @@ mod tests {
             operation,
             HostOperation::Read(_) | HostOperation::InspectSplitDns { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn authoring_validation_errors_exclude_toml_source_lines() {
+        let host = InMemoryHost::new();
+        for kind in ["app", "shell", "sys"] {
+            let target = format!("{kind}/demo");
+            host.put_file(
+                format!("/repo/{target}/shine.toml"),
+                b"description = 'LOCAL_DRAFT_MARKER' trailing\n".to_vec(),
+            );
+            let report = linux_plan(&host, &target).await;
+            assert!(!report.valid);
+            assert_eq!(report.target.as_deref(), Some(target.as_str()));
+            assert_eq!(report.diagnostics[1].code, "invalid_metadata");
+            assert!(report.diagnostics[1].message.contains("line 1, column 36"));
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("LOCAL_DRAFT_MARKER"), "{json}");
+            assert!(!json.contains("/repo"));
+        }
     }
 
     #[tokio::test]

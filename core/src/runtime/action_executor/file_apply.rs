@@ -79,12 +79,10 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         let source = action_source_identity(action);
-        if manifest.find_by_source(&source).is_some()
-            || manifest.find_by_dest(&destination).is_some()
-        {
+        if manifest.find_by_source(&source).is_some() || manifest.claims_path(&destination) {
             bail!("managed-file creation requires an unowned destination");
         }
         match (&backup, original_hash) {
@@ -109,9 +107,7 @@ where
                 if hash_content(&original) != original_hash {
                     bail!("managed-file destination changed after Plan approval");
                 }
-                if manifest.find_by_dest(backup).is_some()
-                    || path_exists(self.host(), backup).await?
-                {
+                if manifest.claims_path(backup) || path_exists(self.host(), backup).await? {
                     bail!("managed-file backup path must be absent before creation");
                 }
             }
@@ -223,8 +219,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed-file update requires its exact previous App receipt");
         }
@@ -250,8 +246,7 @@ where
         if hash_content(&original) != original_hash {
             bail!("managed App destination changed after Plan approval");
         }
-        if path_exists(self.host(), &rollback).await? || manifest.find_by_dest(&rollback).is_some()
-        {
+        if path_exists(self.host(), &rollback).await? || manifest.claims_path(&rollback) {
             bail!("managed-file rollback path must be absent before update");
         }
 

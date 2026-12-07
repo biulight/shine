@@ -28,6 +28,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut projected_previous_receipt_targets = BTreeSet::new();
         let mut shared_receipt_conflicts = BTreeSet::new();
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::RemoveShellRenderedFile { receipts, .. }
                 | ShellAction::RemoveShellCache { receipts, .. }
@@ -136,6 +137,22 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut steps = Vec::new();
         let mut blocked = false;
         for action in &journal.action_ir.actions {
+            if self
+                .shell_file_claim_conflict(&shell_cache_paths(&action.kind))
+                .await?
+                .is_some()
+            {
+                blocked = true;
+                steps.push(
+                    PlanStepV1::new(
+                        &action.target,
+                        Some(&action.resource),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code("shell_cache_ownership_conflict"),
+                );
+                continue;
+            }
             let mut review = RecoveryReview {
                 manifest: &manifest,
                 journal: &journal,

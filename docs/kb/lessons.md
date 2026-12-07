@@ -1,5 +1,227 @@
 # Lessons Learned
 
+## 2026-12-07 — Permission ownership in batch upgrades
+
+An unchanged App template can contribute environment permissions while another App is upgraded.
+Use the request scope or recorded permission owner to group effects. Counting visible changes
+can place another preset's permission under the one being updated.
+
+## 2026-12-06 — Git source paths and repository discovery
+
+Clone runs in the state directory and fetch in the mirror. A relative Git source passed to
+both can silently select two different repositories. Anchor it when accepting the link.
+
+Preset pull reads Git's absence diagnostic to skip plain source directories. Pin `LC_ALL=C`
+on its repository-root probe and match the full diagnostic, since other errors can contain
+the same words in a path. Keep the caller's locale for synchronization.
+
+## 2026-12-06 — Recover an overlay with an invalid environment file
+
+Parsing the current overlay's `shine.env.toml` before a pull or unlink blocked both ways to
+recover a clean mirror after its upstream committed malformed TOML. Resolve source selection
+first and validate environment values when the next operation consumes them.
+
+## 2026-12-06 — Seal each physical source once
+
+Deduplicating only the locks left two paths to the same source in the write list.
+The first write changed the file, so the second failed its snapshot check.
+Deduplicate the sources before locking, capturing and writing them.
+
+## 2026-12-06 — Runtime migration targets and TOML edits
+
+An unchanged project once blocked global migration when its write lock was unavailable.
+Validate every selected target before cleanup, then schedule only changed recipient or workspace
+files. Carry the selected workspace into remediation hints and trim legacy age recipients for
+recognition and decoding, as encryption does. Preserve value decoration when replacing TOML
+version numbers so inline comments survive.
+
+## 2026-12-06 — Legacy service checks and cleanup scope
+
+A failed service-manager query retains the last successful finding for automatic reminders.
+Build the explicit check summary from the current probe results so a cached finding cannot
+turn a failed query into a cleanup instruction. Scope the cache to the paths the platform
+actually probes, and use the same account-scope check when previewing and applying service removal.
+
+## 2026-12-06 — Self-installation and release validation
+
+Unix file modes include the file type. Pass only the source access bits to privileged
+`install -m`. Probe the staged release before moving the running binary. Falling back to
+the release tag could report success for an unlaunchable program and copy it to the configured destination.
+Keep environment sidecar parsing out of both binary commands so a malformed project or
+global sidecar cannot block program maintenance.
+
+## 2026-12-06 — Windows NRPT queries and namespace changes
+
+A failed PowerShell query once let uninstall discard the receipt for a live rule. Treat cmdlet
+errors as terminating and check process success before interpreting empty results. Querying
+by item marker returns the same rule for its old and proposed namespaces. Comparing those
+namespaces as file paths blocked migration, and removing the old resource by marker would
+also remove the updated rule. Update the identified rule in place. Check the rule ID and
+receipt across a second apply, and retain both on an uninstall query failure.
+
+## 2026-12-04 — Match Shell queries to their evidence
+
+A catalog entry may need template inputs that are absent until installation. Probe the receipt
+and launcher before comparing deployed content. For available Shell shorthand, a missing App
+category is a normal lookup miss; malformed metadata in a matching category is still an error.
+Completion reads the selected configuration root and the effective category manifest, even
+when an overlay inherits the script itself. Installed update targets come from receipts, which
+can outlive their preset sources.
+
+## 2026-12-04 — Keep preset authoring checks aligned with their inputs
+
+Shell source existence depends on the captured category tree. Check explicit references even
+when platform selection skips them, and use the runtime's relative path rules when matching
+executable bundle entries such as `./tools/report.sh`. A validation error can contain a TOML
+source line inside its message even after its path is removed. Build plan diagnostics from
+stable codes and numeric locations. In a fixture, attach invalid host observations to the
+named case so independent results survive.
+
+## 2026-12-04 — Preserve the declaring layer when resolving preset sources
+
+A project preset link stores its source and Shell mode together. In a project file, omitting
+`snapshot` can re-enable an inherited `live`; unlink removes both keys to resume inheritance.
+For manual overlays, compare against the active file's own selection before skipping a save.
+An inherited directory still needs a project key when the user explicitly links it.
+Pull selects the effective overlay even before its first clone. Mirror ownership checks still
+need the configured global mirror path when a manual overlay takes precedence.
+A literal directory such as `~shared` stays relative after tilde expansion and resolves from the
+configuration file, including when Shine runs in a subdirectory.
+
+## 2026-12-03 — Preserve App file identity in update output
+
+Global update must show occupied destinations for installed Apps even when there are no
+pending writes. A blocked category also rules out an aggregate upgrade hint. Match detailed
+file rows by category and relative source because display names can repeat. For upgrade
+totals, distinguish cache and hook work by its effects. An ordinary source can be named `purge`.
+
+## 2026-12-03 — Match self-uninstall candidates in their original context
+
+Bash and Zsh generate different completion code at the same managed profile path. Compare
+the complete file against the renderers for that filename using the installed command set.
+Resolve each recorded `self_install_dest` setting relative to its own configuration file.
+Compare directory entries so a separate symlink to the installed executable keeps its setting.
+
+## 2026-12-02 — Select the snapshot write path before checking for changes
+
+Excluding only changed, journaled categories from direct materialization lets a second read
+turn a current snapshot into an unjournaled replacement. Select direct materialization by
+the commands' rendering requirements. An untransformed selection either skips the tree or
+journals its replacement.
+
+## 2026-12-02 — Resolve only claims that can overlap
+
+Resolving every App parent before comparing names lets an unrelated symlink loop block Shell
+uninstall. Filter single-file candidates by platform-normalized name, then resolve their parents.
+A recursive purge still needs every candidate. A Shell output belongs to the reserved directory
+under [ADR 0182](decisions/0182-shell-output-directory.md).
+
+## 2026-12-02 — Match file claims and identities to the operation
+
+Two identical paths can still conflict when one is an installation target and the other is a
+rollback sibling. Check declared paths, receipts and pending transactions before preparing
+writes. For Shell loaders, use the same standalone marker-pair validation for installation and
+removal. For Sys loaders, reversing two unchanged phases changes startup behavior and must
+change the owned-block identity.
+
+## 2026-12-01 — Check profile boundaries before preparing changes
+
+An unmatched Sys opening marker makes every following line look owned to a line-based remover.
+Check the legacy, pre and post pairs together before editing. On a shell switch, compare the
+original and expected text before converting an empty result into a file removal. An existing
+empty startup file and an absent file are different states.
+
+## 2026-12-01 — Preserve the complete profile across the first rename
+
+A missing startup file can mean its original is staged and the edited replacement has yet to be published. Merging only the original Shine blocks into an empty string loses personal commands. Restore the staged bytes in this case and retain the backup until all file restorations are durable. Exercise both a failed replacement write and a failed removal during recovery cleanup. For Shell sentinel recovery, distinguish a staged rename from a user deletion after the action was applied. For Sys profile rollback, retain tighter permissions on an edited replacement, including when recovery resumes after restoring the bytes.
+
+## 2026-12-01 — Match resource work to the installed ownership
+
+A missing personal-only App target was recreated as an empty object on relocation. Preview could
+also fail on an unused template variable. Check which keys each side owns before rendering content,
+staging rollback bytes, or creating a destination. For file-backed DNS, include the resolver file
+in Sys ownership checks and recognize the exact two-file intermediate state during migration.
+
+## 2026-12-01 — Check the transition before releasing an App receipt
+
+Check both paths of a recorded Copy backup during uninstall and stale pruning. A missing destination
+can still own a backup. In a fallback restore, replace the managed file with the backup so a failed
+move leaves the managed bytes available for retry. Static moves need an applicable relocation action
+covering the old path. For JSON merge, compare old and new key sets and check new claims before writing.
+Matching bytes can require a first receipt even when the generator uses its static fallback.
+
+## 2026-12-01 — Keep App ownership and lifecycle decisions consistent across commands
+
+An alternate spelling of a claimed destination can address the same file on macOS and Windows.
+Check the ownership key before choosing a backup or a fallback write. Legacy uninstall selects
+the latest receipt per logical source even when its metadata is gone. Read only the selected
+categories for teardown. Use the recorded install strategy to distinguish local edits from changes
+introduced by the next preset. Include stale removal when deciding which post-upgrade hooks need
+review, then dispatch reviewed hooks only after their category actually changed.
+
+Compare an installed hash only under the strategy that produced it. Compare desired ownership
+separately so matching bytes can still change what uninstall removes. Check private and ordinary
+journals through the same planner gate for generator refresh and artifact operations.
+
+## 2026-12-01 — Derive App upgrade decisions from the receipts that authorize them
+
+A category remains installed while either its ordinary or private secret receipt survives. Capture
+that scope before applying secret changes. Inspection and upgrade must agree on newly added files.
+Use the latest receipt per logical source to plan and execute stale removals, then retire its older
+receipts without touching their historical destinations. Only an unchanged copy without a backup
+frees its destination on removal. Restoring a backup or removing managed JSON keys leaves a file.
+
+Filter files by approved steps before resolving destinations, rendering templates or assessing
+generators. Unused legacy path annotations and template variables cannot block a global upgrade.
+Explicit generator refresh must select the latest source receipt before checking its destination.
+
+A persistent backup belongs to its receipt even when its bytes are missing. Check backup claims
+when admitting a destination or rollback path, including backups planned for the same installation.
+Resolve qualified inspection targets against installed candidates before interpreting a display alias.
+
+## 2026-12-01 — Preserve App ownership when a destination changes
+
+Install must detect a receipt at the old destination before replacing it by source. Only upgrade
+can relocate that file and restore its backup. A targeted prune can release a destination only
+within its receipt scope. Inspection must report another source’s claim before reading the file.
+
+## 2026-12-01 — Compare App receipt paths by component
+
+A receipt can retain redundant separators from older metadata. Compare the category and resource
+path components when looking up ownership, detecting stale entries, and checking action receipts.
+Bind execution to the exact resource spelling in the approved action. Two effective destinations
+for one source cannot be represented by the manifest.
+
+## 2026-11-30 — Preserve source selection during validation
+
+A missing manual overlay can expose a base metadata edit that the user never selected. Fail
+capture before planning it. Candidate validation also needs the original source layers: Shell
+resolves Bun dependencies from the script's layer. Validate the proposed bytes on that snapshot.
+
+## 2026-11-30 — Recheck the source tree at each review boundary
+
+A successful byte comparison for every previously listed file cannot detect new overlay members.
+Recapture the edited categories before migration backup and apply. Capture executable intent with
+file contents so packing and materialization agree on the same input.
+
+## 2026-11-30 — Keep sensitivity flags and captured file identities intact
+
+An unreadable overlay catalog can hide a custom variable's sensitivity flag. Only a missing
+entry permits base lookup. Filesystem snapshots also need the original native path alongside
+the normalized key, since two Unix names can normalize to one entry before migration or validation.
+
+## 2026-11-30 — Bind create-only writes and overlay reads to their original selection
+
+Project initialization can race another creator after ancestor discovery. Hold the target lock and
+publish a complete private project file with create-only semantics. Ordinary configuration saves
+use atomic replacement, including the first global save on filesystems without hard links.
+During export, keep the selected overlay directory open through enumeration and reads. An
+enumeration error must stop export before destination creation, since a missing name in an incomplete
+inventory could make a forced export overwrite a user's file with embedded bytes.
+Different logical names can also refer to one output entry. Resolve their source precedence
+on the destination filesystem before publishing either file.
+Track Git mirror ownership independently of the active manual overlay.
+
 ## 2026-11-25 — Keep one update source and refresh execution trust
 
 A separate compatibility capture could report migration requirements for a different revision
@@ -1388,9 +1610,9 @@ a previously captured function so removing one false blocker cannot hide the oth
   referent without `--force`; concurrent creators could both succeed and replace each other's bytes.
 - **Cause**: the shared synchronous template writer checked `Path::exists()` before unconditional
   `std::fs::write`. The check followed links and did not reserve the destination.
-- **Fix**: use exclusive `create_new` for non-force creation, retain the existing conflict diagnostic,
-  and leave explicit force behavior unchanged. This preserves the public synchronous API; it is not
-  a new durable atomic-publication or crash-recovery contract.
+- **Fix**: exclusive creation closed the concurrent overwrite race. A later write-failure regression
+  showed that creating the final path directly could leave a partial template. The synchronous writer
+  now stages the complete file and publishes it exclusively or atomically replaces it with `--force`.
 - **Coverage**: native dangling-link preservation, concurrent single-winner/exact-byte checks, and
   all three real CLI template entry points. Existing create/refuse/force tests remain independent.
 
@@ -2238,8 +2460,8 @@ Newest first. Cite the fixing commit. Add an entry whenever a bug's cause was no
 
 - **Symptom**: instruction audit found unisolated `preset new`/`copy` commands in a skill promising
   to leave active Shine configuration untouched.
-- **Root cause**: `main.rs` dispatches both commands after `Config::load_or_init()`; source creation
-  can therefore initialize live config before the later isolated dry-run.
+- **Root cause**: both commands originally ran after `Config::load_or_init()`, so scaffolding could
+  initialize live config before the later isolated dry-run. Both now run before config loading.
 - **Fix**: use task-local temporary `SHINE_CONFIG_DIR` for scaffolding as well as runtime checks.
 - **Rule**: inspect command routing for initialization effects; a command that writes only workspace
   sources in its handler is not necessarily isolated at the CLI entry point.
@@ -4209,3 +4431,14 @@ When cutting a release, always diff against the latest stable `v*` tag
   must use same-path profile-like replacement; new files still use ordinary creation. Native tests
   exercise repeated conflict artifacts, force/clean updates, ACLs, named streams and failed
   publication, while keeping the recovery interface's create-only rule independent.
+
+## Lifecycle control files and previews
+
+- A receipt hash can match a control file that cleanup will later remove. Reserve control
+  paths before any receipt exists, including persistent locks whose identity must survive
+  atomic renames. Test recovery with a matching hash from an older journal.
+- A diagnostic allowlist let App previews report blocked steps as installable. Decide from
+  the step action and reuse approval diagnostics for the explanation. Compare preview and
+  apply on the same unchanged filesystem.
+- A missing rollback path can become a directory during the same install. Compare ancestors
+  and descendants before the first write, in both declaration orders.

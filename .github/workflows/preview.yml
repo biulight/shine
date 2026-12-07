@@ -8,30 +8,31 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
+concurrency:
+  group: publish-preview
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     outputs:
-      has_new_commits: ${{ steps.compare.outputs.result }}
+      needs_publish: ${{ steps.compare.outputs.needs_publish }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: compare
-        run: |
-          PREV=$(git rev-parse refs/tags/preview^{} 2>/dev/null || echo "none")
-          if [ "$PREV" = "$GITHUB_SHA" ]; then
-            echo "result=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "result=true" >> "$GITHUB_OUTPUT"
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/preview-release.py check
 
   test:
     needs: check
-    if: github.event_name == 'workflow_dispatch' || needs.check.outputs.has_new_commits == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.check.outputs.needs_publish == 'true'
     uses: ./.github/workflows/test.yml
 
   build-preview-assets:
@@ -47,12 +48,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Update preview tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -fa preview "$GITHUB_SHA" -m "Preview $GITHUB_SHA"
-          git push --force origin refs/tags/preview
       - name: Download packaged artifacts
         uses: actions/download-artifact@v8
         with:
@@ -89,22 +84,7 @@ jobs:
           Update with `shine self upgrade --channel preview`; return to stable with
           `shine self upgrade --channel stable`.
           EOF
-          find dist -type f -name 'shine-preview-*.tar.gz' -print
-      - name: Delete existing preview release
+      - name: Publish verified preview assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release delete preview --repo "$GITHUB_REPOSITORY" --yes || true
-      - name: Publish preview release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: preview
-          name: Preview
-          body_path: PREVIEW_BODY.md
-          prerelease: true
-          make_latest: "legacy"
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/**/*.tar.gz
-            dist/installers/install.sh
-            dist/installers/install.ps1
+        run: python3 scripts/preview-release.py publish

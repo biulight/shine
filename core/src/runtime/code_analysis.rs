@@ -420,8 +420,7 @@ fn prepare(
         let report = if entry.supported {
             let prefix = format!("app/{}/", entry.category);
             let sources = snapshot
-                .files()
-                .iter()
+                .iter_files()
                 .filter_map(|(path, bytes)| {
                     path.strip_prefix(&prefix)
                         .map(|relative| (relative.to_string(), bytes.as_slice()))

@@ -263,6 +263,70 @@ fn assert_highlighted_advisories(text: &str, count: usize) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn self_uninstall_preview_scopes_legacy_service_cleanup() {
+    let f = MaintenanceFixture::new();
+    let args = ["self", "uninstall", "--dry-run"];
+    let removal = "Stop and remove the retired Shine HTTP user service";
+    let handoff = "run shine clear serve separately";
+
+    let preview = Fixture::assert_ok(f.command(&args, false).output().unwrap());
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        stdout.contains(handoff) && !stdout.contains(removal),
+        "{stdout}"
+    );
+    let apply = f
+        .command(&["self", "uninstall", "--yes"], false)
+        .output()
+        .unwrap();
+    assert!(!apply.status.success());
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains(handoff),
+        "{apply:?}"
+    );
+    assert!(!String::from_utf8_lossy(&apply.stdout).contains(removal));
+
+    let account = f.0.0.join("fake-root-home/.shine");
+    let preview = Fixture::assert_ok(
+        f.0.command(Path::new(env!("CARGO_BIN_EXE_shine")))
+            .env("SHINE_CONFIG_DIR", account)
+            .env("SHINE_TEST_MAINTENANCE", &f.0.0)
+            .args(args)
+            .output()
+            .unwrap(),
+    );
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        stdout.contains(removal) && !stdout.contains(handoff),
+        "{stdout}"
+    );
+    assert!(!f.0.0.join("cleared").exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn explicit_maintenance_check_excludes_a_stale_native_finding() {
+    let f = MaintenanceFixture::new();
+    let args = ["state", "check"];
+    let first = Fixture::assert_ok(f.command(&args, false).output().unwrap());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("shine clear serve"));
+
+    let failed = Fixture::assert_ok(
+        f.command(&args, false)
+            .env("SHINE_TEST_FAIL", "1")
+            .output()
+            .unwrap(),
+    );
+    let summary = String::from_utf8(failed.stdout).unwrap();
+    assert!(
+        summary.contains("0 action(s) required, 1 check(s) incomplete"),
+        "{summary}"
+    );
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("shine clear serve"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn maintenance_advisory_block_styles_findings_and_failures_and_respects_no_color() {
     let f = MaintenanceFixture::new();
     let relative = if cfg!(target_os = "macos") {

@@ -44,18 +44,76 @@ impl ShellDiffState<'_> {
 }
 
 impl UpdateDiffs {
+    async fn for_target(mut frontend: ConfiguredFrontend, target: &str) -> Result<Self> {
+        if let Some(rest) = target.strip_prefix("app/") {
+            let category = rest.split('/').next().unwrap_or_default();
+            let inspections = crate::core_runtime::inspect_app_files(
+                &mut frontend,
+                vec![category.to_owned()],
+                false,
+            )
+            .await?;
+            // A qualified name can also be a display alias. Only a canonical match
+            // establishes the scope without consulting other installed targets.
+            let app_files = collect::app_info_files_from_inspections(inspections);
+            if app_files.iter().any(|file| {
+                target == format!("app/{}", file.category.name)
+                    || target
+                        == format!(
+                            "app/{}/{}",
+                            file.category.name,
+                            file.file.source_rel.display()
+                        )
+            }) {
+                return Ok(Self {
+                    app_files,
+                    shell_files: Vec::new(),
+                    frontend,
+                });
+            }
+            let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
+            let inspections = if categories.is_empty() {
+                Vec::new()
+            } else {
+                crate::core_runtime::inspect_app_files(&mut frontend, categories, false).await?
+            };
+            return Self::collect_with_app_inspections(frontend, inspections).await;
+        }
+        if let Some(rest) = target.strip_prefix("shell/") {
+            let shell_files = collect::collect_shell_files(&frontend).await?;
+            let (category, command) = rest
+                .split_once('/')
+                .map_or((rest, None), |(cat, cmd)| (cat, Some(cmd)));
+            let canonical = shell_files.iter().any(|file| {
+                file.category.name == category
+                    && command.is_none_or(|cmd| cmd == file.file.command_name)
+            });
+            let app_files = if canonical {
+                Vec::new()
+            } else {
+                // A qualified spelling can still be an installed App display alias.
+                collect::collect_app_files(&mut frontend, false, Vec::new()).await?
+            };
+            return Ok(Self {
+                app_files,
+                shell_files,
+                frontend,
+            });
+        }
+        let inspections =
+            crate::core_runtime::inspect_app_files(&mut frontend, Vec::new(), false).await?;
+        Self::collect_with_app_inspections(frontend, inspections).await
+    }
+
     pub(crate) async fn collect_with_app_inspections(
         frontend: ConfiguredFrontend,
         inspections: Vec<shine_core::runtime::AppFileInspection>,
     ) -> Result<Self> {
         let app_files = collect::app_info_files_from_inspections(inspections);
-        let inspections = frontend
-            .inspect_shells()
-            .await
-            .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+        let shell_files = collect::collect_shell_files(&frontend).await?;
         Ok(Self {
             app_files,
-            shell_files: collect::shell_info_files_from_inspections(inspections.files),
+            shell_files,
             frontend,
         })
     }
@@ -114,30 +172,21 @@ impl UpdateDiffs {
         Ok(())
     }
 
-    pub(crate) async fn print_app_for_row(&self, config: &Config, label: &str) -> Result<()> {
+    pub(crate) async fn print_app_for_row(
+        &self,
+        config: &Config,
+        category: &str,
+        source: Option<&std::path::Path>,
+    ) -> Result<()> {
         for file in self.app_files.iter().filter(|file| {
-            if file.status != FileStatus::UpdateAvail {
-                return false;
-            }
-            if file.category.has_explicit_files
-                && file.category.list_mode == crate::apps::AppListMode::Files
-            {
-                app_file_label(file) == label
-            } else {
-                file.category.name == label
-            }
+            file.status == FileStatus::UpdateAvail
+                && file.category.name == category
+                && source.is_none_or(|path| file.file.source_rel == path)
         }) {
             render::print_app_update_diff(config, file).await?;
         }
         Ok(())
     }
-}
-
-fn app_file_label(file: &collect::AppInfoFile) -> String {
-    file.file
-        .display_name
-        .clone()
-        .unwrap_or_else(|| format!("{}/{}", file.category.name, file.file.source_rel.display()))
 }
 
 fn app_categories_for_refs(refs: &[InfoRef]) -> Vec<String> {
@@ -233,28 +282,49 @@ pub async fn handle_update_target(
     target: &str,
     run_generators: bool,
 ) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config);
+    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let service = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
-    handle_update_target_with_verbosity(config, service, target, run_generators, false).await
+    let prepared = ResolvedUpdateTarget::prepare(service, target).await?;
+    render_update_target(prepared, config, target, run_generators, false).await
 }
 
-pub(crate) async fn handle_update_target_with_verbosity(
+pub(crate) struct ResolvedUpdateTarget {
+    diffs: UpdateDiffs,
+    refs: Vec<InfoRef>,
+}
+
+impl ResolvedUpdateTarget {
+    pub(crate) async fn prepare(service: ConfiguredFrontend, target: &str) -> Result<Self> {
+        let diffs = UpdateDiffs::for_target(service, target).await?;
+
+        let candidates = resolve::build_candidates(&diffs.app_files, &diffs.shell_files);
+        let refs = resolve::resolve_target(target, &candidates)?;
+        Ok(Self { diffs, refs })
+    }
+
+    pub(crate) fn categories(&self) -> BTreeSet<String> {
+        self.refs
+            .iter()
+            .map(|item| match item {
+                InfoRef::AppCategory(category) | InfoRef::AppFile { category, .. } => {
+                    format!("app/{category}")
+                }
+                InfoRef::ShellCategory(category) | InfoRef::ShellFile { category, .. } => {
+                    format!("shell/{category}")
+                }
+            })
+            .collect()
+    }
+}
+
+pub(crate) async fn render_update_target(
+    prepared: ResolvedUpdateTarget,
     config: &Config,
-    mut service: ConfiguredFrontend,
     target: &str,
     run_generators: bool,
     verbose: bool,
 ) -> Result<()> {
-    let inspections =
-        crate::core_runtime::inspect_app_files(&mut service, Vec::new(), false).await?;
-    let mut diffs = UpdateDiffs::collect_with_app_inspections(service, inspections).await?;
-
-    if diffs.app_files.is_empty() && diffs.shell_files.is_empty() {
-        bail!("nothing installed yet. Run `shine shell install` or `shine app install`.");
-    }
-
-    let candidates = resolve::build_candidates(&diffs.app_files, &diffs.shell_files);
-    let refs = resolve::resolve_target(target, &candidates)?;
+    let ResolvedUpdateTarget { mut diffs, refs } = prepared;
     let failure = if run_generators {
         let categories = app_categories_for_refs(&refs);
         if categories.is_empty() {
@@ -281,9 +351,7 @@ pub(crate) async fn handle_update_target_with_verbosity(
                 let mut files = diffs
                     .app_files
                     .iter()
-                    .filter(|file| {
-                        &file.category.name == category && file.status == FileStatus::UpdateAvail
-                    })
+                    .filter(|file| &file.category.name == category && app_update_visible(file))
                     .collect::<Vec<_>>();
                 files.sort_by_key(|file| file.file.source_rel.clone());
                 for file in files {
@@ -297,7 +365,7 @@ pub(crate) async fn handle_update_target_with_verbosity(
                 if let Some(file) = diffs.app_files.iter().find(|file| {
                     &file.category.name == category
                         && &file.file.source_rel == source
-                        && file.status == FileStatus::UpdateAvail
+                        && app_update_visible(file)
                 }) {
                     print_app_update_row(config, file);
                     render::print_app_update_diff(config, file).await?;
@@ -396,11 +464,34 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
     }
 }
 
+fn app_update_visible(file: &collect::AppInfoFile) -> bool {
+    matches!(
+        file.status,
+        FileStatus::UpdateAvail | FileStatus::DestinationConflict
+    ) || crate::status::skipped_app_relocation(
+        file.status,
+        file.manifest_entry.as_ref(),
+        Some(&file.destination),
+    )
+}
+
 fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
+    let label = escape_controls(&crate::status::app_file_label(
+        &file.category.name,
+        &file.file,
+    ));
+    if file.status == FileStatus::UserModified {
+        println!("  !  {}  user modified; relocation skipped", label);
+        return;
+    }
+    if file.status == FileStatus::DestinationConflict {
+        println!("  !  {}  destination occupied", label);
+        return;
+    }
     println!(
         "  {}  {}  {}  {}  {}",
         colors::symbol("↑"),
-        escape_controls(&app_file_label(file)),
+        label,
         colors::dim("→"),
         colors::dim(&escape_controls(&path_display::format_home(
             &file.destination,
@@ -417,9 +508,11 @@ pub async fn handle_info(
     verbose: bool,
     run_generators: bool,
 ) -> Result<()> {
-    let mut service = frontend_from_config(config).await?;
-    let mut app_files = collect::collect_app_files(&mut service, false, Vec::new()).await?;
-    let shell_files = collect::collect_shell_files(&service).await?;
+    let UpdateDiffs {
+        mut app_files,
+        shell_files,
+        frontend: mut service,
+    } = UpdateDiffs::for_target(frontend_from_config(config).await?, target).await?;
 
     let candidates = resolve::build_candidates(&app_files, &shell_files);
     let refs = match resolve::resolve_target(target, &candidates) {
@@ -541,19 +634,28 @@ async fn handle_available_info(
         }
         (false, rest)
     } else {
-        let app_matches = service
-            .runtime()
-            .app_categories(Some(target))?
-            .into_iter()
-            .any(|category| category.name == target);
-        let shell_categories = service.runtime().shell_categories(None)?;
-        let shell_matches = shell_categories.iter().any(|category| {
-            category.name == target
-                || category
-                    .files
-                    .iter()
-                    .any(|file| file.command_name == target)
-        });
+        let runtime = service.runtime();
+        let app_matches = !target.contains('/')
+            && runtime.presets().contains_category("app", target)
+            && !runtime.app_categories(Some(target))?.is_empty();
+        let shell_categories = runtime.shell_categories(None)?;
+        let shell_matches = if let Some((name, command)) = target.split_once('/') {
+            shell_categories.iter().any(|category| {
+                category.name == name
+                    && category
+                        .files
+                        .iter()
+                        .any(|file| file.command_name == command)
+            })
+        } else {
+            shell_categories.iter().any(|category| {
+                category.name == target
+                    || category
+                        .files
+                        .iter()
+                        .any(|file| file.command_name == target)
+            })
+        };
 
         match (app_matches, shell_matches) {
             (true, false) => (true, target),

@@ -1,4 +1,4 @@
-use super::github::{GithubRelease, fetch_release};
+use super::github::{GithubRelease, fetch_release, stable_upgrade_release, tagged_asset_url};
 use super::{ReleaseChannel, UpgradeResult, parse_release_tag, unix_timestamp_now};
 use crate::config::Config;
 use crate::{output::escape_controls, platform, version};
@@ -27,10 +27,11 @@ pub async fn upgrade_to_release(
         .context("current package version must be valid semver")?;
     let current_display = version::semver();
 
-    let release = fetch_release(channel).await?;
-    let latest = match channel {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let (asset, latest) = match channel {
         ReleaseChannel::Stable => {
-            let latest = parse_release_tag(&release.tag_name)?;
+            let (latest, release) = stable_upgrade_release().await?;
             let now_secs = unix_timestamp_now()?;
             let cache_path = config.shine_dir().join(super::UPDATE_CACHE_FILE);
             super::store_cache_if_possible(&cache_path, &latest, now_secs).await;
@@ -41,36 +42,34 @@ pub async fn upgrade_to_release(
                     latest: latest.to_string(),
                 });
             }
-            Some(latest)
+            let asset = match release {
+                Some(release) => find_release_asset(&release, channel, os, arch)?,
+                None => tagged_stable_asset(&latest, os, arch)?,
+            };
+            (asset, Some(latest))
         }
         ReleaseChannel::Preview => {
+            let release = fetch_release(channel).await?;
             if preview_release_matches_commit(&release, version::preview_commit()) {
                 return Ok(UpgradeResult::AlreadyUpToDate {
                     channel,
                     latest: current_display.to_string(),
                 });
             }
-            None
+            (find_release_asset(&release, channel, os, arch)?, None)
         }
     };
 
-    let asset = find_release_asset(
-        &release,
-        channel,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )?;
     let archive_bytes =
         super::download::release_archive(&asset.download_url, &asset.release_tag).await?;
     let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
     let _ = writeln!(std::io::stderr(), "Installing...");
-    install_downloaded_archive(
+    let installed_version = install_downloaded_archive(
         &archive_bytes,
         &current_exe,
         platform::current_executable_name(),
     )
     .await?;
-    let installed_version = installed_version_label(&current_exe, &asset.release_tag).await;
 
     if let Some(latest) = &latest {
         let now_secs = unix_timestamp_now()?;
@@ -92,27 +91,41 @@ async fn install_downloaded_archive(
     archive_bytes: &[u8],
     current_exe: &Path,
     binary_name: &str,
-) -> Result<()> {
+) -> Result<String> {
     let extracted = extract_binary_from_archive(archive_bytes, binary_name)?;
 
     let parent_dir = current_exe
         .parent()
         .context("current executable path must have a parent directory")?;
-    let staged_path = parent_dir.join(format!(".shine-upgrade-{}", uuid::Uuid::new_v4()));
-    let backup_path = parent_dir.join(format!(".shine-backup-{}", uuid::Uuid::new_v4()));
+    let staged_path = parent_dir.join(format!(
+        ".shine-upgrade-{}{}",
+        uuid::Uuid::new_v4(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let result = async {
+        fs::write(&staged_path, extracted).await.with_context(|| {
+            format!(
+                "failed to stage upgrade binary at {}",
+                escape_controls(&staged_path.display().to_string())
+            )
+        })?;
+        set_executable_permissions(&staged_path).await?;
+        let version = staged_binary_version(&staged_path).await?;
+        replace_current_binary(current_exe, &staged_path).await?;
+        Ok(version)
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&staged_path).await;
+    }
+    result
+}
 
-    fs::write(&staged_path, extracted).await.with_context(|| {
-        format!(
-            "failed to stage upgrade binary at {}",
-            escape_controls(&staged_path.display().to_string())
-        )
-    })?;
-    set_executable_permissions(&staged_path).await?;
-
+async fn replace_current_binary(current_exe: &Path, staged_path: &Path) -> Result<()> {
+    let backup_path = current_exe.with_file_name(format!(".shine-backup-{}", uuid::Uuid::new_v4()));
     match fs::rename(current_exe, &backup_path).await {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            let _ = fs::remove_file(&staged_path).await;
             if cfg!(windows) {
                 bail!(
                     "cannot replace {} due to insufficient permissions; rerun from an elevated terminal or install to a user-writable path",
@@ -126,7 +139,6 @@ async fn install_downloaded_archive(
             }
         }
         Err(err) => {
-            let _ = fs::remove_file(&staged_path).await;
             return Err(err).with_context(|| {
                 format!(
                     "failed to prepare existing binary {}",
@@ -136,34 +148,28 @@ async fn install_downloaded_archive(
         }
     }
 
-    match fs::rename(&staged_path, current_exe).await {
+    match fs::rename(staged_path, current_exe).await {
         Ok(()) => {
             let _ = fs::remove_file(&backup_path).await;
             Ok(())
         }
         Err(err) => match fs::rename(&backup_path, current_exe).await {
-            Ok(()) => {
-                let _ = fs::remove_file(&staged_path).await;
-                Err(err).with_context(|| {
-                    format!(
-                        "failed to install upgraded binary at {}; \
+            Ok(()) => Err(err).with_context(|| {
+                format!(
+                    "failed to install upgraded binary at {}; \
                              original binary has been restored",
-                        escape_controls(&current_exe.display().to_string())
-                    )
-                })
-            }
-            Err(rollback_err) => {
-                let _ = fs::remove_file(&staged_path).await;
-                Err(err).with_context(|| {
-                    format!(
-                        "failed to install upgraded binary at {} \
+                    escape_controls(&current_exe.display().to_string())
+                )
+            }),
+            Err(rollback_err) => Err(err).with_context(|| {
+                format!(
+                    "failed to install upgraded binary at {} \
                              and rollback also failed ({rollback_err:#}); \
                              {} may be missing — reinstall from install.sh",
-                        escape_controls(&current_exe.display().to_string()),
-                        escape_controls(&current_exe.display().to_string())
-                    )
-                })
-            }
+                    escape_controls(&current_exe.display().to_string()),
+                    escape_controls(&current_exe.display().to_string())
+                )
+            }),
         },
     }
 }
@@ -201,7 +207,7 @@ fn find_release_asset(
     os: &str,
     arch: &str,
 ) -> Result<ReleaseAsset> {
-    let target = platform_target(os, arch)?;
+    let target = platform::release_target(os, arch)?;
     let expected_name = asset_file_name(release, channel, &target)?;
 
     let asset = release
@@ -221,8 +227,19 @@ fn find_release_asset(
     })
 }
 
-fn platform_target(os: &str, arch: &str) -> Result<String> {
-    platform::release_target(os, arch)
+fn tagged_stable_asset(version: &Version, os: &str, arch: &str) -> Result<ReleaseAsset> {
+    let target = platform::release_target(os, arch)?;
+    let release_tag = format!("v{version}");
+    let download_url = tagged_asset_url(&release_tag, &stable_asset_name(version, &target));
+    Ok(ReleaseAsset {
+        release_tag,
+        target,
+        download_url,
+    })
+}
+
+fn stable_asset_name(version: &Version, target: &str) -> String {
+    format!("shine-v{version}-{target}.tar.gz")
 }
 
 fn asset_file_name(
@@ -233,34 +250,35 @@ fn asset_file_name(
     match channel {
         ReleaseChannel::Stable => {
             let version = parse_release_tag(&release.tag_name)?;
-            Ok(format!("shine-v{version}-{target}.tar.gz"))
+            Ok(stable_asset_name(&version, target))
         }
         ReleaseChannel::Preview => Ok(format!("shine-preview-{target}.tar.gz")),
     }
 }
 
-async fn installed_version_label(current_exe: &Path, fallback: &str) -> String {
-    match tokio::process::Command::new(current_exe)
+async fn staged_binary_version(path: &Path) -> Result<String> {
+    let output = tokio::process::Command::new(path)
         .arg("--version")
         .output()
         .await
-    {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            parse_binary_version_output(&stdout)
-                .map(str::to_string)
-                .unwrap_or_else(|| fallback.to_string())
-        }
-        _ => fallback.to_string(),
+        .context("failed to run staged Shine binary with --version")?;
+    if !output.status.success() {
+        bail!("staged Shine binary failed --version ({})", output.status);
     }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_binary_version_output(&stdout)
+        .map(str::to_owned)
+        .context("staged Shine binary did not report a valid Shine version")
 }
 
 fn parse_binary_version_output(output: &str) -> Option<&str> {
-    output
+    let version = output
         .trim()
         .strip_prefix("shine ")?
         .split_whitespace()
-        .next()
+        .next()?;
+    Version::parse(version).ok()?;
+    Some(version)
 }
 
 fn preview_release_matches_commit(release: &GithubRelease, current_commit: Option<&str>) -> bool {
@@ -346,7 +364,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upgrade_path_errors_preserve_io_causes_and_remove_staged_files() {
+    async fn unusable_upgrade_preserves_the_current_program() {
+        let root = crate::test_support::make_temp_dir("shine-invalid-upgrade").await;
+        let name = platform::current_executable_name();
+        let current = root.join(name);
+        fs::write(&current, b"previous program").await.unwrap();
+        let mut candidates: Vec<&[u8]> = vec![b"not an executable"];
+        if cfg!(unix) {
+            candidates.extend_from_slice(&[
+                b"#!/bin/sh\necho 'shine 1.2.3'\nexit 1\n",
+                b"#!/bin/sh\necho 'shine unknown'\n",
+            ]);
+        }
+        for candidate in candidates {
+            let archive = archive_with_file(name, candidate);
+            let result = install_downloaded_archive(&archive, &current, name).await;
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(fs::read(&current).await.unwrap(), b"previous program");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        }
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_upgrade_reports_version_and_cleans_staging_on_path_errors() {
         let root =
             std::env::temp_dir().join(format!("shine-upgrade-error-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).await.unwrap();
@@ -355,15 +396,35 @@ mod tests {
         } else {
             "parent中文"
         });
-        let binary = parent.join("shine");
-        let archive = archive_with_file("shine", b"new binary placeholder");
+        let name = platform::current_executable_name();
+        let binary = parent.join(name);
+        let probe = root.join(name);
+        let source = root.join("probe.rs");
+        fs::write(
+            &source,
+            r#"fn main() {
+            assert_eq!(std::env::args().nth(1).as_deref(), Some("--version"));
+            println!("shine 1.2.3-preview (012345678 2026-05-25)");
+        }"#,
+        )
+        .await
+        .unwrap();
+        let build = std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        let candidate = fs::read(probe).await.unwrap();
+        let archive = archive_with_file(name, &candidate);
         for parent_is_file in [true, false] {
             if parent_is_file {
                 fs::write(&parent, b"retained parent").await.unwrap();
             } else {
                 fs::create_dir(&parent).await.unwrap();
             }
-            let error = install_downloaded_archive(&archive, &binary, "shine")
+            let error = install_downloaded_archive(&archive, &binary, name)
                 .await
                 .unwrap_err();
             assert!(
@@ -395,6 +456,13 @@ mod tests {
                 );
             }
         }
+        fs::write(&binary, b"previous program").await.unwrap();
+        let version = install_downloaded_archive(&archive, &binary, name)
+            .await
+            .unwrap();
+        assert_eq!(version, "1.2.3-preview");
+        assert_eq!(fs::read(&binary).await.unwrap(), candidate);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -456,6 +524,16 @@ mod tests {
                 ("windows", "x86_64", "windows-x86_64", "windows"),
                 ("windows", "aarch64", "windows-aarch64", "windows-arm64"),
             ],
+        );
+    }
+
+    #[test]
+    fn redirected_tag_pins_the_download_to_the_selected_platform_archive() {
+        let asset = tagged_stable_asset(&Version::new(2, 13, 0), "macos", "aarch64").unwrap();
+        assert_eq!(asset.release_tag, "v2.13.0");
+        assert_eq!(
+            asset.download_url,
+            "https://github.com/biulight/shine/releases/download/v2.13.0/shine-v2.13.0-darwin-aarch64.tar.gz"
         );
     }
 

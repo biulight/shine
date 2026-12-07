@@ -182,7 +182,7 @@ impl RuntimeInteraction for NoAdminInteraction {
 }
 
 #[derive(Clone)]
-struct ObservationOnlyHost(InMemoryHost);
+struct ObservationOnlyHost(InMemoryHost, std::process::ExitStatus);
 
 impl FileSystemObservationHost for ObservationOnlyHost {
     fn canonicalize<'a>(
@@ -229,6 +229,7 @@ impl SplitDnsObservationHost for ObservationOnlyHost {
                 // returning request.content when the live rule exactly matches.
                 return crate::runtime::host::decode_windows_split_dns_state(
                     request,
+                    self.1,
                     &observed.content,
                 );
             }
@@ -258,6 +259,7 @@ fn app_request(operation: LifecycleOperation, target: Option<&str>) -> AppPlanRe
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     }
 }
@@ -356,7 +358,7 @@ fn observation_runtime(
     let inner = InMemoryHost::new();
     (
         CoreRuntime::new(
-            ObservationOnlyHost(inner.clone()),
+            ObservationOnlyHost(inner.clone(), Default::default()),
             RuntimeContext::isolated(
                 home,
                 shine.clone(),
@@ -527,6 +529,7 @@ generator = { script = 'gen.sh', env = [{ source = 'ENABLE', sensitivity = 'plai
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     (runtime, request, previous, desired, backup)

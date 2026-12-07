@@ -15,7 +15,7 @@ pub async fn handle_info(
     run_generators: bool,
     diff: bool,
 ) -> Result<()> {
-    let overlay = config.active_presets_overlay_dir();
+    let overlay = config.checked_presets_overlay_dir()?;
     print_info_note(config, overlay);
     let mut frontend = crate::core_runtime::frontend_with_overlay(config, overlay).await?;
     print_info(config, &mut frontend, category, run_generators, diff).await
@@ -141,17 +141,51 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
             let target = escape_controls(&path_display::format(relative));
             format!("  {}", colors::dim(&format!("→ {target}")))
         });
-    let (label, symbol) = if destination_managed_by_other_source(inspection) {
-        ("destination managed by another source", "!")
-    } else {
-        app_info_status(inspection.status)
-    };
+    let (label, symbol) = app_info_status(inspection.status);
     let status = colors::status_label(&format!("[{label}]"), symbol);
     println!(
         "  {}  {}  {status}{inline_mapping}",
         colors::symbol(symbol),
         escape_controls(&path_display::format(source))
     );
+    if let Some(entry) = &inspection.manifest_entry
+        && let shine_core::install::AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &entry.install_strategy
+    {
+        let names = |keys: Vec<&String>| {
+            keys.into_iter()
+                .map(|k| escape_controls(k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !managed_keys.is_empty() {
+            println!(
+                "{detail_indent}Shine manages: {}",
+                names(managed_keys.iter().collect())
+            );
+        }
+        if !personal_keys.is_empty() {
+            println!(
+                "{detail_indent}Personal (kept on uninstall): {}",
+                names(personal_keys.iter().collect())
+            );
+        }
+        if let shine_core::install::AppInstallStrategy::JsonMerge {
+            personal_keys: next,
+            ..
+        } = &inspection.file.install_strategy
+        {
+            let new = next.difference(personal_keys).collect::<Vec<_>>();
+            if !new.is_empty() {
+                println!(
+                    "{detail_indent}Personal (choose on upgrade): {}",
+                    names(new)
+                );
+            }
+        }
+    }
     if let Some(description) = &inspection.file.description {
         println!(
             "{detail_indent}{}",
@@ -172,6 +206,7 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
 
 fn app_info_status(status: FileStatus) -> (&'static str, &'static str) {
     match status {
+        FileStatus::DestinationConflict => ("destination occupied", "!"),
         FileStatus::NotInstalled => ("not installed", "✗"),
         FileStatus::UpToDate => ("up to date", "✓"),
         FileStatus::UpdateAvail => ("update available", "↑"),
@@ -184,14 +219,25 @@ fn app_info_status(status: FileStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn destination_managed_by_other_source(file: &AppFileInspection) -> bool {
-    file.manifest_entry.as_ref().is_some_and(|entry| {
-        Some(&entry.destination) == file.destination.as_ref()
-            && !entry
-                .source
-                .strip_prefix(&format!("app/{}/", file.category.name))
-                .is_some_and(|source| Path::new(source) == file.file.source_rel)
-    })
+pub(crate) fn reviewable_personal_keys(file: &AppFileInspection) -> Vec<&String> {
+    use shine_core::install::AppInstallStrategy::JsonMerge;
+    let Some(JsonMerge { personal_keys, .. }) =
+        file.manifest_entry.as_ref().map(|e| &e.install_strategy)
+    else {
+        return Vec::new();
+    };
+    let declared = file
+        .category
+        .files
+        .iter()
+        .find(|declared| declared.source_rel == file.file.source_rel);
+    match declared.map(|f| &f.install_strategy) {
+        Some(JsonMerge { managed_keys, .. }) => managed_keys
+            .iter()
+            .filter(|key| personal_keys.contains(*key))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
@@ -199,7 +245,7 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
     let mut deferred = 0;
     let mut conflicts = 0;
     for file in files {
-        if destination_managed_by_other_source(file) {
+        if file.status == FileStatus::DestinationConflict {
             conflicts += 1;
         } else if file.status != FileStatus::GeneratorNotEvaluated {
             *counts.entry(file.status).or_insert(0) += 1;
@@ -225,9 +271,9 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
         .collect::<Vec<_>>();
     if conflicts > 0 {
         let label = if conflicts == 1 {
-            "destination managed by another source"
+            "destination occupied"
         } else {
-            "destinations managed by other sources"
+            "destinations occupied"
         };
         summary.push(format!("{conflicts} {label}"));
     }
@@ -248,6 +294,15 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
             format!("Run generators to check output with `{command}`.")
         };
         println!("  {}", colors::dim(&hint));
+    }
+
+    if !controls
+        && files
+            .iter()
+            .any(|file| !reviewable_personal_keys(file).is_empty())
+    {
+        let target = crate::shell_quote::command_arg(&format!("app/{category}"));
+        println!("  To review personal settings: shine upgrade {target} --review-keys");
     }
 
     // Install operates on the entire category, including any conflicting file.
@@ -297,7 +352,7 @@ pub async fn handle_list_with_presets_note(
     config: &Config,
     print_presets_note: bool,
 ) -> Result<()> {
-    let overlay = config.active_presets_overlay_dir();
+    let overlay = config.checked_presets_overlay_dir()?;
     if print_presets_note {
         print_info_note(config, overlay);
     }

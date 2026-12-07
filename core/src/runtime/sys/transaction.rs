@@ -50,10 +50,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                         .into());
                     }
                     if previous.destination == desired.destination {
-                        if current == desired.content
-                            && previous.content_hash == desired_hash
-                            && previous.privileged == item.requires_admin
-                        {
+                        if current == desired.content && previous.content_hash == desired_hash {
                             return Ok(None);
                         }
                         DeclarativeActionV1::update_managed_file(

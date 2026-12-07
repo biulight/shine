@@ -5,6 +5,34 @@ async fn make_temp_dir() -> std::path::PathBuf {
     crate::test_support::make_temp_dir("shine-self-install-test").await
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn privileged_install_passes_only_access_permissions_to_install() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = make_temp_dir().await;
+    let src = dir.join("source");
+    let dest = dir.join("installed shine");
+    std::fs::write(&src, b"program").unwrap();
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o4751)).unwrap();
+    let command = privileged_install_command(&src, &dest);
+    let mut args = command
+        .as_std()
+        .get_args()
+        .skip_while(|arg| *arg != "install");
+    // Exercise the native install utility in the fixture without elevation.
+    let status = std::process::Command::new(args.next().unwrap())
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
+        0o751
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "current_thread")]
 async fn relative_self_install_destination_survives_reload_and_sync() {

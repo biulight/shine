@@ -5,7 +5,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_rendered_shell_removal(
         &self,
         manifest: &ShellManifest,
-        selected_entries: &[&crate::runtime::shell::ShellManifestEntry],
         selected_keys: &BTreeSet<(&str, &str)>,
         planning: &mut ShellPlanning,
     ) -> Result<()> {
@@ -14,60 +13,43 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
-        let rendered_root = self.context().shine_dir.join("rendered/shell");
-        let selected_rendered_paths = selected_entries
-            .iter()
-            .map(|entry| entry.rendered_path.clone())
-            .collect::<BTreeSet<_>>();
-        for destination in selected_rendered_paths {
-            if !destination.starts_with(&rendered_root) {
-                continue;
-            }
-            let consumers = manifest
-                .entries
-                .iter()
-                .filter(|entry| entry.rendered_path == destination)
-                .collect::<Vec<_>>();
-            if consumers.iter().any(|entry| {
-                !selected_keys.contains(&(entry.category.as_str(), entry.command.as_str()))
-            }) {
-                continue;
-            }
+        for (destination, consumers) in self.released_shell_outputs(manifest, |entry| {
+            selected_keys.contains(&(entry.category.as_str(), entry.command.as_str()))
+        }) {
             let target = consumers
                 .first()
                 .map(|entry| format!("shell/{}/{}", entry.category, entry.command))
                 .context("Shell rendered-file removal has no receipt consumer")?;
             let rollback = managed_file_rollback_path(&destination);
-            capture_path_state(
+            self.validate_shell_output(&destination, Some(&rollback))
+                .await?;
+            let destination_state = capture_path_state(
                 self.host(),
                 state,
                 format!("rendered-remove:{target}"),
                 &destination,
             )
             .await?;
-            capture_path_state(
+            let rollback_state = capture_path_state(
                 self.host(),
                 state,
                 format!("rendered-remove-rollback:{target}"),
                 &rollback,
             )
             .await?;
-            let destination_state = self.host().metadata(&destination).await;
-            let rollback_occupied = path_exists(self.host(), &rollback).await?;
             let (action, diagnostic) = match destination_state {
-                Ok(metadata) if metadata.kind != FileKind::File => (
+                Some(kind) if kind != FileKind::File => (
                     PlanActionV1::Blocked,
                     "shell_rendered_file_removal_not_regular",
                 ),
-                _ if rollback_occupied => (
+                _ if rollback_state.is_some() => (
                     PlanActionV1::Blocked,
                     "shell_rendered_file_removal_rollback_occupied",
                 ),
-                Err(error) if error.is_not_found() => {
-                    (PlanActionV1::None, "shell_rendered_file_removal_not_needed")
-                }
-                Ok(_) => {
+                None => (PlanActionV1::None, "shell_rendered_file_removal_not_needed"),
+                Some(_) => {
                     *typed_launcher_transaction = true;
                     for (access, path) in [
                         (FilesystemAccessV1::Remove, &destination),
@@ -91,9 +73,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         PlanActionV1::Remove,
                         "shell_rendered_file_remove_transaction",
                     )
-                }
-                Err(error) => {
-                    return Err(error.into_anyhow("inspecting Shell rendered-file removal"));
                 }
             };
             steps.push(

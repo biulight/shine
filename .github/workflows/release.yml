@@ -26,9 +26,7 @@ jobs:
     uses: ./.github/workflows/package-assets.yml
 
   publish-crates:
-    needs:
-      - test
-      - msrv
+    needs: build-release-assets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -37,27 +35,14 @@ jobs:
         with:
           version: 2026.11.8
           install_args: rust
-      - name: Publish shine-core
-        run: cargo publish --locked -p shine-core
+      - name: Publish or verify tagged crates
+        run: python3 scripts/publish-crates.py
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: Publish shine-cli
-        shell: bash
-        run: |
-          for _ in {1..12}; do
-            cargo publish --locked -p shine-cli && exit 0
-            sleep 10
-          done
-          exit 1
-        env:
+          RELEASE_TAG: ${{ github.ref_name }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   release:
-    needs:
-      - test
-      - msrv
-      - build-release-assets
-      - publish-crates
+    needs: publish-crates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

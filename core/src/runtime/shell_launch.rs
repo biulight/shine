@@ -72,11 +72,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         crate::install::transforms::validate(&entry.transforms)?;
         crate::env::parse_env_specs(&entry.env)?;
-        let rendered_root = self.context().shine_dir.join("rendered");
         if !absolute_without_parent(&entry.source_path)
             || !absolute_without_parent(&entry.rendered_path)
-            || !entry.rendered_path.starts_with(&rendered_root)
-            || entry.rendered_path == rendered_root
         {
             bail!("invalid recorded Live Shell source or rendered path");
         }
@@ -87,24 +84,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .map_err(|error| error.into_anyhow("inspecting live source"))?;
         if source.kind != FileKind::File {
             bail!("Live Shell source must be a regular file");
-        }
-        // Selected state roots may have their established spelling. No symlink
-        // inside the managed output subtree may redirect a rendered write.
-        let mut path = self.context().shine_dir.clone();
-        for part in entry
-            .rendered_path
-            .strip_prefix(&self.context().shine_dir)?
-            .components()
-        {
-            path.push(part);
-            match self.host().metadata(&path).await {
-                Ok(metadata) if path == entry.rendered_path && metadata.kind == FileKind::File => {}
-                Ok(metadata)
-                    if path != entry.rendered_path && metadata.kind == FileKind::Directory => {}
-                Ok(_) => bail!("Live Shell rendered path contains a non-regular destination"),
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into_anyhow("inspecting live rendered path")),
-            }
         }
         self.render_live_shell_entry(entry, target).await?;
         Ok(LiveBunLaunch {
@@ -303,6 +282,7 @@ mod tests {
             .await
             .unwrap();
         assert_rejected_without_effects(&runtime, TARGET, "linked parent").await;
+        assert!(runtime.render_live_shell(TARGET).await.is_err());
     }
 
     #[tokio::test]

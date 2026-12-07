@@ -121,6 +121,9 @@ their listed inputs. Declaring `env` does not isolate a process from its inherit
 | `restart_hint` | None | Text telling the user how to activate changes; does not restart the application. |
 | `generator` | None | Generate this file's content; see below. |
 
+Within an App category, each source file can have only one destination per platform.
+Use platform filters when the same file installs to different locations on different systems.
+
 JSON merge requires an object after transforms, containing every managed key. Each managed value
 is replaced as a whole; nested settings inside it are not independently preserved. Keys outside
 `managed_keys` are preserved. Duplicate final destinations are rejected. For updates, backup,

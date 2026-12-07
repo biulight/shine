@@ -82,7 +82,32 @@ fn observe_open_file(path: &Path, mut file: File) -> Result<CopyReceipt> {
 }
 
 pub(super) fn load(config: &Config) -> Result<Vec<CopyReceipt>> {
-    let path = config.shine_dir().join(FILE);
+    load_dir(config.shine_dir())
+}
+
+/// Match the directory entry removed by self uninstall. A symlink at another
+/// destination may point at this binary but remains a separate entry.
+pub(super) fn contains_destination(copies: &[CopyReceipt], path: &Path) -> bool {
+    if copies.iter().any(|copy| copy.path == path) {
+        return true;
+    }
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    copies.iter().any(|copy| {
+        copy.path.file_name() == Some(name)
+            && copy
+                .path
+                .parent()
+                .is_some_and(|dir| dir.canonicalize().is_ok_and(|dir| dir == parent))
+    })
+}
+
+fn load_dir(dir: &Path) -> Result<Vec<CopyReceipt>> {
+    let path = dir.join(FILE);
     let stat = match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         other => other?,
@@ -105,6 +130,106 @@ pub(super) fn load(config: &Config) -> Result<Vec<CopyReceipt>> {
 }
 
 /// Carry ownership across an actual upgrade only if the pre-upgrade copy still matches.
+/// Discovery can veto startup cleanup. Only verified receipts authorize deletion.
+#[derive(PartialEq, Eq)]
+pub(super) struct Programs {
+    pub current: PathBuf,
+    pub current_tracked: bool,
+    // Canonical paths collapse symlinks. A distinct hard link remains usable after unlink.
+    pub paths: std::collections::BTreeMap<PathBuf, (String, bool)>,
+    pub warnings: Vec<String>,
+}
+
+impl Programs {
+    pub fn last(&self) -> bool {
+        self.current_tracked
+            && self.warnings.is_empty()
+            && self.paths.values().all(|(_, remove)| *remove)
+    }
+
+    pub fn discover(
+        config: &Config,
+        copies: &[CopyReceipt],
+        protected: &[PathBuf],
+    ) -> Result<Self> {
+        let current = std::env::current_exe()?.canonicalize()?;
+        let mut candidates = std::collections::BTreeSet::from([current.clone()]);
+        candidates.extend(copies.iter().map(|c| c.path.clone()));
+        candidates.extend(config.self_install_dest.iter().cloned());
+        let mut warnings = Vec::new();
+        let default = config.home_dir.join(".shine");
+        if default != config.shine_dir() {
+            match load_dir(&default) {
+                Ok(records) => candidates.extend(records.into_iter().map(|c| c.path)),
+                Err(e) => {
+                    warnings.push(format!("Cannot inspect account installation records: {e}"))
+                }
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(
+                std::env::split_paths(&path)
+                    .map(|d| d.join(crate::platform::current_executable_name())),
+            );
+        }
+        let mut paths = std::collections::BTreeMap::new();
+        for path in candidates {
+            let actual = match path.canonicalize() {
+                Ok(p) => p,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    warnings.push(format!("Cannot inspect {}: {e}", path.display()));
+                    continue;
+                }
+            };
+            if paths.contains_key(&actual) {
+                continue;
+            }
+            let inspect = || -> Result<Option<String>> {
+                let meta = std::fs::metadata(&actual)?;
+                if !meta.is_file() {
+                    return Ok(None);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if actual != current && meta.permissions().mode() & 0o111 == 0 {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(
+                    crate::env::workspace::file_groups::platform::path_identity(&actual)?
+                        .binary_identity(),
+                ))
+            };
+            match inspect() {
+                Ok(Some(id)) => {
+                    let remove = copies.iter().any(|c| {
+                        c.identity == id && c.canonical == actual && !protected.contains(&c.path)
+                    });
+                    paths.insert(actual, (id, remove));
+                }
+                Ok(None) => (),
+                Err(e) => warnings.push(format!("Cannot identify {}: {e}", actual.display())),
+            }
+        }
+        let current_tracked = paths.get(&current).is_some_and(|(_, remove)| *remove);
+        Ok(Self {
+            current,
+            current_tracked,
+            paths,
+            warnings,
+        })
+    }
+}
+
 pub(super) fn owned_upgrade_path(config: &Config, running: &Path) -> Result<Option<PathBuf>> {
     let canonical = running.canonicalize()?;
     for copy in load(config)? {
@@ -172,7 +297,8 @@ pub(super) fn verify(copies: &[CopyReceipt]) -> Result<Vec<PathBuf>> {
     #[cfg(not(unix))]
     let protected = Vec::new();
     for receipt in copies {
-        let current = observe(&receipt.path)?;
+        let current = observe(&receipt.path).with_context(|| format!(
+            "Cannot verify {}. Startup blocks and program retained. Inspect the file and its links before retrying",escape_controls(&receipt.path.display().to_string())))?;
         ensure!(
             current.is_none() || &receipt.digest == executable_hash,
             "binary at {} differs from this Shine build; inspect the other installation before retrying",
@@ -257,6 +383,29 @@ mod tests {
                 .contains("changed")
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"same");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_recheck_detects_a_new_or_replaced_unregistered_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::make_temp_dir("shine-discovery").await;
+        let mut config = crate::test_support::test_config(&dir);
+        let path = dir.join("shine");
+        config.self_install_dest = Some(path.clone());
+        let discover = || Programs::discover(&config, &[], &[]).unwrap();
+        let absent = discover();
+        let publish = || {
+            std::fs::write(&path, b"candidate").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        publish();
+        let first = discover();
+        assert!(first != absent && !first.last());
+        std::fs::rename(&path, dir.join("previous")).unwrap();
+        publish();
+        assert!(first != discover());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

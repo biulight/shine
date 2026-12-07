@@ -71,6 +71,9 @@ pub(super) fn add_sys_bootstrap_install_permissions<H>(
 }
 
 pub(super) fn validate_app_request(request: &AppPlanRequest) -> Result<()> {
+    if !request.adopt_json_keys.is_empty() && request.operation != LifecycleOperation::Upgrade {
+        bail!("JSON key adoption requires an App upgrade");
+    }
     if request.purge && request.operation != LifecycleOperation::Uninstall {
         bail!("App purge is valid only for uninstall Plans");
     }
@@ -158,15 +161,27 @@ pub(super) async fn capture_path_state(
     state: &mut StateCapture,
     label: String,
     path: &Path,
-) -> Result<()> {
+) -> Result<Option<FileKind>> {
+    capture_path_state_checked(host, state, label, path, |_| Ok(())).await
+}
+
+pub(super) async fn capture_path_state_checked(
+    host: &impl FileSystemObservationHost,
+    state: &mut StateCapture,
+    label: String,
+    path: &Path,
+    check: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<Option<FileKind>> {
     match host.metadata(path).await {
         Ok(metadata) => {
             let fingerprint = match metadata.kind {
-                FileKind::File => read_optional(host, path)
-                    .await?
-                    .as_deref()
-                    .map(sha256_hex)
-                    .unwrap_or_else(|| "none".to_string()),
+                FileKind::File => match read_optional(host, path).await? {
+                    Some(bytes) => {
+                        check(&bytes)?;
+                        sha256_hex(&bytes)
+                    }
+                    None => "none".to_string(),
+                },
                 FileKind::Symlink => host
                     .read_link(path)
                     .await
@@ -180,9 +195,13 @@ pub(super) async fn capture_path_state(
                 metadata.unix_mode.unwrap_or_default(),
                 fingerprint
             );
-            state.public(label, value)
+            state.public(label, value)?;
+            Ok(Some(metadata.kind))
         }
-        Err(error) if error.is_not_found() => state.public(label, "missing"),
+        Err(error) if error.is_not_found() => {
+            state.public(label, "missing")?;
+            Ok(None)
+        }
         Err(error) => Err(error.into_anyhow("observing planned resource")),
     }
 }
@@ -342,19 +361,6 @@ pub(super) fn shell_entry_selected(
                 .command
                 .is_none_or(|command| entry.command == command)
     })
-}
-
-pub(super) fn logical_app_source(category: &AppCategory, file: &AppFile) -> String {
-    format!("app/{}/{}", category.name, logical_path(&file.source_rel))
-}
-
-pub(super) fn logical_app_source_for(category: &str, file: &AppFile) -> String {
-    format!("app/{category}/{}", logical_path(&file.source_rel))
-}
-
-pub(super) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
-    let mut parts = source.splitn(3, '/');
-    (parts.next()? == "app").then_some((parts.next()?, parts.next()?))
 }
 
 pub(super) fn operation_name(operation: PlanOperationV1) -> &'static str {

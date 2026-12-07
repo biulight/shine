@@ -13,6 +13,7 @@ pub enum InspectionFileStatus {
     Partial,
     UserModified,
     Missing,
+    DestinationConflict,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

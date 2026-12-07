@@ -75,6 +75,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .collect(),
         );
         action_ir.validate()?;
+        let cache_paths = action_ir
+            .actions
+            .iter()
+            .flat_map(|a| shell_cache_paths(&a.kind))
+            .collect::<Vec<_>>();
+        if self
+            .shell_file_claim_conflict(&cache_paths)
+            .await?
+            .is_some()
+        {
+            bail!("Shell cache changes overlap an App or Sys file claim");
+        }
         let requirements =
             action_ir.permission_requirements(|path| review_path(self.context(), path));
         if !requirements.uncomputable_codes.is_empty()
@@ -107,6 +119,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             prepared: prepared_action,
         } in &pending.steps
         {
+            self.validate_rendered_action(&action.kind).await?;
             match prepared_action {
                 PreparedShellAction::Cache { files } => {
                     for file in files {

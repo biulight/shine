@@ -80,6 +80,9 @@ pub async fn handle_preset_export(
     use anyhow::Context as _;
 
     let target = dir.unwrap_or_else(|| config.presets_dir().to_owned());
+    let overlay = config.checked_presets_overlay_dir()?;
+    let export = presets::PresetAssetReader::new(overlay).prepare_export(&target, force)?;
+    config.initialize_runtime_files().await?;
     tokio::fs::create_dir_all(&target).await.with_context(|| {
         format!(
             "creating export directory: {}",
@@ -89,7 +92,7 @@ pub async fn handle_preset_export(
 
     println!(
         "Exporting {} to {} ...",
-        if config.active_presets_overlay_dir().is_some() {
+        if overlay.is_some() {
             "built-in presets with overlay overrides and additions"
         } else {
             "built-in presets"
@@ -97,9 +100,7 @@ pub async fn handle_preset_export(
         crate::output::escape_controls(&target.display().to_string())
     );
 
-    let report = presets::PresetAssetReader::new(config.active_presets_overlay_dir())
-        .extract_all(&target, force)
-        .await?;
+    let report = export.extract().await?;
 
     let created = report.created.len();
     let overwritten = report.overwritten.len();
@@ -193,44 +194,21 @@ async fn handle_link(
     } else {
         config::ExternalShellMode::Snapshot
     };
-    let already_linked = match kind {
-        LinkKind::Presets => {
-            config
-                .presets_dir_override
-                .as_deref()
-                .is_some_and(|p| p == absolute)
-                && config.external_shell_mode == wanted_mode
-        }
-        LinkKind::Overlay => config
-            .presets_overlay_dir_override
-            .as_deref()
-            .is_some_and(|p| p == absolute),
-    };
-    if already_linked {
-        let message = match kind {
-            LinkKind::Presets => format!("already linked: {}", absolute.display()),
-            LinkKind::Overlay => format!("overlay already linked: {}", absolute.display()),
-        };
-        println!("{}", colors::dim(&crate::output::escape_controls(&message)));
-        return Ok(());
-    }
-
-    let updated = match kind {
-        LinkKind::Presets => config
-            .clone()
-            .with_presets_dir_override(Some(absolute.clone()))
-            .with_external_shell_mode(wanted_mode),
-        LinkKind::Overlay => config
-            .clone()
-            // Linking a local path clears any shine-managed Git overlay so the
-            // two overlay modes never coexist.
-            .with_presets_overlay_git(None, None)
-            .with_presets_overlay_dir_override(Some(absolute.clone())),
-    };
-    updated.save().await?;
-
     match kind {
         LinkKind::Presets => {
+            if !config
+                .save_preset_link(Some((&absolute, wanted_mode)))
+                .await?
+            {
+                println!(
+                    "{}",
+                    colors::dim(&escape_controls(&format!(
+                        "already linked: {}",
+                        absolute.display()
+                    )))
+                );
+                return Ok(());
+            }
             // An explicit project source survives SHINE_CONFIG_DIR's presets default.
             if (!config.is_project_config()
                 && std::env::var("SHINE_CONFIG_DIR")
@@ -269,6 +247,16 @@ async fn handle_link(
             );
         }
         LinkKind::Overlay => {
+            if !config.save_overlay_link(Some(&absolute)).await? {
+                println!(
+                    "{}",
+                    colors::dim(&escape_controls(&format!(
+                        "overlay already linked: {}",
+                        absolute.display()
+                    )))
+                );
+                return Ok(());
+            }
             println!("{}", colors::presets_overlay_note(&absolute));
             println!(
                 "{}",
@@ -298,11 +286,7 @@ pub async fn handle_preset_unlink(config: &Config) -> Result<()> {
         return Ok(());
     }
 
-    let updated = config
-        .clone()
-        .with_presets_dir_override(None)
-        .with_external_shell_mode(config::ExternalShellMode::Snapshot);
-    updated.save().await?;
+    config.save_preset_link(None).await?;
 
     println!(
         "{}",
@@ -338,10 +322,7 @@ async fn handle_overlay_link_git(
             "Git-managed overlays are global-only; run `shine preset overlay link --git <URL>` outside any Shine project. For a project-specific overlay, use `shine preset overlay link <PATH>`"
         );
     }
-    let url = url.trim().to_string();
-    if url.is_empty() {
-        bail!("overlay Git URL must not be empty");
-    }
+    let url = resolve_overlay_git_source(&url)?;
     let branch = branch
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty());
@@ -378,21 +359,49 @@ async fn handle_overlay_link_git(
     Ok(())
 }
 
-pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
-    if config.presets_overlay_dir_override.is_none() && config.presets_overlay_git.is_none() {
-        println!("{}", colors::dim("No presets overlay is configured."));
-        return Ok(());
+fn resolve_overlay_git_source(source: &str) -> Result<String> {
+    use anyhow::Context as _;
+    use std::path::{Component, Path};
+
+    if source.trim().is_empty() {
+        bail!("overlay Git URL must not be empty");
+    }
+    let path = Path::new(source);
+    // Git treats a colon before the first path separator as a transport scheme
+    // or SCP-style host, except for native Windows drive prefixes.
+    let remote = source.split_once(':').is_some_and(|(prefix, _)| {
+        !prefix.contains(std::path::is_separator)
+            && !matches!(path.components().next(), Some(Component::Prefix(_)))
+    });
+    if path.is_absolute() || remote {
+        return Ok(source.to_owned());
     }
 
-    let managed_dir = config
-        .overlay_git_source()
-        .map(|(_, _, dir)| dir.to_path_buf());
+    let absolute = std::path::absolute(path).context("resolving local overlay Git source")?;
+    // Keep the configured absolute path on a failed first clone so pull can retry.
+    let resolved = absolute.canonicalize().unwrap_or(absolute);
+    let text = resolved
+        .to_str()
+        .context("local overlay Git source path is not valid UTF-8")?;
+    if cfg!(windows) {
+        Ok(crate::path_display::strip_windows_verbatim_prefix(text))
+    } else {
+        Ok(text.to_owned())
+    }
+}
 
-    let updated = config
-        .clone()
-        .with_presets_overlay_git(None, None)
-        .with_presets_overlay_dir_override(None);
-    updated.save().await?;
+pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
+    if !config.save_overlay_link(None).await? {
+        println!(
+            "{}",
+            colors::dim(if config.is_project_config() {
+                "No project overlay is configured. Global overlay settings still apply."
+            } else {
+                "No presets overlay is configured."
+            })
+        );
+        return Ok(());
+    }
 
     println!(
         "{}",
@@ -406,7 +415,10 @@ pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
             "The base presets source will be used without this overlay on the next run."
         })
     );
-    if let Some(dir) = managed_dir.filter(|dir| dir.exists()) {
+    if !config.is_project_config()
+        && let Some((_, _, dir)) = config.overlay_git_source()
+        && dir.exists()
+    {
         println!(
             "{}",
             colors::dim(&format!(
@@ -420,9 +432,7 @@ pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
 }
 
 pub fn handle_overlay_info(config: &Config) -> Result<()> {
-    if config.presets_overlay_dir_override.is_none()
-        && let Some((url, branch, dir)) = config.overlay_git_source()
-    {
+    if let Some((url, branch, dir)) = config.active_overlay_git_source() {
         println!(
             "{}",
             colors::green(&format!(
@@ -468,6 +478,20 @@ mod tests {
     use crate::test_support::env_lock;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::fs;
+
+    #[test]
+    fn overlay_git_transport_addresses_are_preserved() {
+        for source in [
+            "https://example.invalid/team/repo.git",
+            "ssh://git@example.invalid:2222/team/repo",
+            "git@example.invalid:team/repo",
+            "host:repo",
+            "git@[2001:db8::1]:team/repo",
+            "file:///shared/team/repo",
+        ] {
+            assert_eq!(resolve_overlay_git_source(source).unwrap(), source);
+        }
+    }
 
     async fn make_temp_dir() -> PathBuf {
         crate::test_support::make_temp_dir("shine-preset-commands-test").await

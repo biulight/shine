@@ -24,20 +24,44 @@ pub struct ShellConfigUpdate {
 pub struct ShellProfileRemoval {
     pub config_paths: Vec<PathBuf>,
     pub managed_profile: Option<PathBuf>,
+    /// Profiles rewritten to retain commands outside a targeted uninstall.
+    pub refreshed_paths: Vec<PathBuf>,
 }
 
 pub fn managed_shell_profile_path(shine_dir: &Path, shell: ShellType) -> PathBuf {
-    shine_dir.join("shell").join(match shell {
+    shine_dir
+        .join("shell")
+        .join(managed_profile_filename(shell))
+}
+
+fn managed_profile_filename(shell: ShellType) -> &'static str {
+    match shell {
         ShellType::Fish => "config.fish",
         ShellType::PowerShell => "profile.ps1",
-        _ => "profile.sh",
-    })
+        ShellType::Bash | ShellType::Zsh | ShellType::Elvish => "profile.sh",
+    }
 }
 
 fn home_relative_path(path: &Path, home_dir: &Path) -> String {
     match path.strip_prefix(home_dir) {
         Ok(relative) => format!("$HOME/{}", relative.display()),
         Err(_) => path.display().to_string(),
+    }
+}
+
+impl<H: super::FileSystemHost + super::PrivilegedFileSystemHost> super::CoreRuntime<H> {
+    pub async fn matches_managed_shell_profile(&self, bytes: &[u8]) -> Result<bool> {
+        let ctx = self.context();
+        let commands = self.installed_shell_source_commands(None).await?;
+        // A shared profile may have been installed using another shell.
+        Ok(ShellType::ALL
+            .into_iter()
+            .filter(|shell| managed_profile_filename(*shell) == managed_profile_filename(ctx.shell))
+            .any(|shell| {
+                let generated =
+                    managed_profile_snippet(shell, &ctx.bin_dir, &ctx.home_dir, &commands);
+                crate::install::eol_eq(bytes, generated.as_bytes())
+            }))
     }
 }
 
@@ -81,6 +105,33 @@ pub(super) fn managed_profile_snippet(
         body.push_str(completion);
     }
     format!("{body}\n")
+}
+
+pub(super) fn is_legacy_inline_loader(
+    block: &str,
+    shell: ShellType,
+    bin_dir: &Path,
+    home: &Path,
+    commands: &[String],
+) -> bool {
+    let normalized = block.replace("\r\n", "\n");
+    let Some(body) = normalized
+        .strip_prefix(&format!("{SHELL_SENTINEL_START}\n"))
+        .and_then(|s| s.strip_suffix(&format!("\n{SHELL_SENTINEL_END}")))
+    else {
+        return false;
+    };
+    let default_bin = home.join(".shine/bin");
+    [bin_dir, &default_bin].into_iter().any(|bin| {
+        [commands, &[]].into_iter().any(|commands| {
+            let generated = managed_profile_snippet(shell, bin, home, commands);
+            let generated = generated.trim_end_matches('\n');
+            body == generated
+                || completion_registration_snippet(shell)
+                    .and_then(|suffix| generated.strip_suffix(suffix))
+                    == Some(body)
+        })
+    })
 }
 
 fn completion_registration_snippet(shell: ShellType) -> Option<&'static str> {
@@ -198,176 +249,243 @@ fn powershell_path_expr(value: &str) -> String {
     }
 }
 
-fn sentinel() -> crate::sentinel::Sentinel<'static> {
-    crate::sentinel::Sentinel {
-        start: SHELL_SENTINEL_START,
-        end: SHELL_SENTINEL_END,
+pub(super) fn remove_shell_sentinel(content: &str) -> Result<String> {
+    let mut result = content.to_owned();
+    if let Some(range) = shell_sentinel_range(content)? {
+        result.replace_range(crate::sentinel::expand_removal_range(content, range), "");
     }
+    Ok(result)
 }
 
-pub(super) fn remove_shell_sentinel(content: &str) -> String {
-    crate::sentinel::remove_block_bytewise(content, &sentinel())
+/// Reinsert a detached block only where a surviving boundary identifies its position.
+pub(super) fn restore_detached_shell_loader(current: &str, original: &str) -> Option<String> {
+    let range =
+        crate::sentinel::expand_removal_range(original, shell_sentinel_range(original).ok()??);
+    let before = &original[..range.start];
+    let after = &original[range.end..];
+    let block = &original[range];
+    let detached = format!("{before}{after}");
+    let mut matches = current.match_indices(&detached);
+    let original_position = matches
+        .next()
+        .filter(|_| !detached.is_empty() && matches.next().is_none());
+    let offset = if let Some((start, _)) = original_position {
+        start + before.len()
+    } else if current.starts_with(before) {
+        before.len()
+    } else if current.ends_with(after) {
+        current.len() - after.len()
+    } else {
+        return None;
+    };
+    let (left, right) = current.split_at(offset);
+    let separator = if !left.is_empty()
+        && left != "\u{feff}"
+        && !left.ends_with('\n')
+        && !block.starts_with('\n')
+    {
+        "\n"
+    } else {
+        ""
+    };
+    let ending = if !right.is_empty() && !block.ends_with('\n') && !right.starts_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    Some(format!("{left}{separator}{block}{ending}{right}"))
 }
 
 /// A sentinel also occurs in other installations. Only the exact loader for this
 /// configuration can be detached from a user-owned startup file.
 pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Option<String>> {
-    if !content.contains(SHELL_SENTINEL_START) && !content.contains(SHELL_SENTINEL_END) {
+    let Some(block) = shell_sentinel_block(content)? else {
         return Ok(None);
-    }
-    let block = shell_sentinel_block(content).context("incomplete Shine Shell loader")?;
-    let (before, after) = content
-        .split_once(block)
-        .expect("block is a slice of content");
+    };
     anyhow::ensure!(
-        content.matches(SHELL_SENTINEL_START).count() == 1
-            && content.matches(SHELL_SENTINEL_END).count() == 1
-            && (before.is_empty() || before == "\u{feff}" || before.ends_with('\n'))
-            && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
-            && block.replace("\r\n", "\n") == expected.trim_end_matches('\n'),
+        block.replace("\r\n", "\n") == expected.trim_end_matches('\n'),
         "Shell loader differs from this configuration; inspect the startup file before retrying"
     );
-    Ok(Some(remove_shell_sentinel(content)))
+    Ok(Some(remove_shell_sentinel(content)?))
 }
 
-pub(crate) fn shell_sentinel_block(content: &str) -> Option<&str> {
-    crate::sentinel::find_block(content, &sentinel())
+/// Recognize a generated loader from any configuration without evaluating its source line.
+/// Parsing only supplies a candidate. The entire block must round-trip through the renderer.
+fn account_loader_path(line: &str, shell: ShellType, home: &Path) -> Option<PathBuf> {
+    let path = if shell == ShellType::PowerShell {
+        if let Some(relative) = line.strip_prefix(". (Join-Path $HOME '") {
+            home.join(relative.strip_suffix("')")?.replace("''", "'"))
+        } else {
+            PathBuf::from(
+                line.strip_prefix(". '")?
+                    .strip_suffix('\'')?
+                    .replace("''", "'"),
+            )
+        }
+    } else if let Some(relative) = line.strip_prefix("source \"$HOME/") {
+        let mut chars = relative.strip_suffix('"')?.chars();
+        let mut decoded = String::new();
+        while let Some(c) = chars.next() {
+            decoded.push(if c == '\\' { chars.next()? } else { c });
+        }
+        home.join(decoded)
+    } else {
+        PathBuf::from(
+            line.strip_prefix("source '")?
+                .strip_suffix('\'')?
+                .replace("'\\''", "'"),
+        )
+    };
+    (path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && path.ends_with(managed_shell_profile_path(Path::new(""), shell)))
+    .then_some(path)
+}
+
+pub fn detach_account_shell_loader(
+    content: &str,
+    shell: ShellType,
+    home: &Path,
+    bin: &Path,
+) -> Result<Option<String>> {
+    let Some(mut range) = shell_sentinel_range(content)? else {
+        return Ok(None);
+    };
+    let block = content[range.clone()].replace("\r\n", "\n");
+    let recognized = block
+        .lines()
+        .nth(1)
+        .and_then(|line| account_loader_path(line, shell, home))
+        .is_some_and(|path| {
+            shell_config_snippet(shell, &path, home).trim_end_matches('\n') == block
+        });
+    anyhow::ensure!(
+        recognized || is_legacy_inline_loader(&block, shell, bin, home, &[]),
+        "modified or unrecognized Shell loader"
+    );
+    let tail = &content[range.end..];
+    range.end += if tail.starts_with("\r\n") {
+        2
+    } else {
+        usize::from(tail.starts_with('\n'))
+    };
+    let mut result = content.to_owned();
+    result.replace_range(range, "");
+    Ok(Some(result))
+}
+
+pub(crate) fn shell_sentinel_block(content: &str) -> Result<Option<&str>> {
+    Ok(shell_sentinel_range(content)?.map(|range| &content[range]))
+}
+
+pub(super) fn shell_sentinel_range(content: &str) -> Result<Option<std::ops::Range<usize>>> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut offset = content.len() - text.len();
+    let mut start = None;
+    let mut block = None;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.lines().next().unwrap_or_default();
+        if line.contains('\r')
+            && line
+                .split('\r')
+                .any(|part| matches!(part, SHELL_SENTINEL_START | SHELL_SENTINEL_END))
+        {
+            anyhow::bail!("unsupported line ending in Shine Shell loader");
+        }
+        if line == SHELL_SENTINEL_START {
+            anyhow::ensure!(
+                start.is_none() && block.is_none(),
+                "ambiguous Shine Shell loader"
+            );
+            start = Some(offset);
+        } else if line == SHELL_SENTINEL_END {
+            let from = start.take().context("incomplete Shine Shell loader")?;
+            block = Some(from..offset + line.len());
+        }
+        offset += raw.len();
+    }
+    anyhow::ensure!(start.is_none(), "incomplete Shine Shell loader");
+    Ok(block)
 }
 
 impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn install_shell_profile(
         &self,
-        config_paths: &[PathBuf],
         force: bool,
         source_commands: &[String],
     ) -> Result<ShellConfigUpdate> {
-        let profile_updated = self.write_shell_profile(source_commands).await?;
-        let mut updated_path = None;
-        for path in config_paths {
-            if self
-                .append_shell_config(path, force)
-                .await
-                .with_context(|| format!("updating shell config {}", path.display()))?
-            {
-                updated_path.get_or_insert_with(|| path.clone());
-            }
-        }
-        Ok(ShellConfigUpdate {
-            profile_updated,
-            config_status: updated_path.map_or(
-                PathUpdateStatus::AlreadyConfigured,
-                PathUpdateStatus::Updated,
-            ),
-        })
-    }
-
-    pub(in crate::runtime) async fn write_shell_profile(
-        &self,
-        source_commands: &[String],
-    ) -> Result<bool> {
-        let path = managed_shell_profile_path(&self.context.shine_dir, self.context.shell);
-        let desired = managed_profile_snippet(
-            self.context.shell,
-            &self.context.bin_dir,
-            &self.context.home_dir,
-            source_commands,
-        );
-        let current = match self.host.read(&path).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.is_not_found() => Vec::new(),
-            Err(error) => return Err(error.into_anyhow("reading managed shell profile")),
+        use super::shell::{ShellProfileEdit, prepare_shell_profile_files};
+        let edit = if force {
+            ShellProfileEdit::ForceRefresh
+        } else {
+            ShellProfileEdit::Refresh
         };
-        if current == desired.as_bytes() {
-            return Ok(false);
+        let files =
+            prepare_shell_profile_files(self.host(), self.context(), source_commands, edit).await?;
+        let paths = files
+            .iter()
+            .map(|file| &file.destination)
+            .collect::<Vec<_>>();
+        if let Some(owner) = self.shell_file_claim_conflict(&paths).await? {
+            anyhow::bail!("Shell profile overlaps a file or transaction path owned by {owner:?}");
         }
-        self.host
-            .write_atomic(&path, desired.as_bytes())
-            .await
-            .map_err(|error| error.into_anyhow("writing managed shell profile"))?;
-        Ok(true)
-    }
-
-    async fn append_shell_config(&self, path: &Path, force: bool) -> Result<bool> {
-        let existing = match self.host.read(path).await {
-            Ok(bytes) => String::from_utf8(bytes).context("shell config is not UTF-8")?,
-            Err(error) if error.is_not_found() => String::new(),
-            Err(error) => return Err(error.into_anyhow("reading shell config")),
+        let mut update = ShellConfigUpdate {
+            profile_updated: false,
+            config_status: PathUpdateStatus::AlreadyConfigured,
         };
-        let profile = managed_shell_profile_path(&self.context.shine_dir, self.context.shell);
-        let snippet = shell_config_snippet(self.context.shell, &profile, &self.context.home_dir);
-        if let Some(block) = shell_sentinel_block(&existing)
-            && !force
-            && block == snippet.trim_end_matches('\n')
-        {
-            return Ok(false);
-        }
-        let cleaned = remove_shell_sentinel(&existing);
-        let desired = format!("{cleaned}\n{snippet}");
-        self.host
-            .write_atomic(path, desired.as_bytes())
-            .await
-            .map_err(|error| error.into_anyhow("writing shell config"))?;
-        Ok(true)
-    }
-
-    pub(in crate::runtime) async fn remove_shell_profile(
-        &self,
-        config_paths: &[PathBuf],
-    ) -> Result<ShellProfileRemoval> {
-        let mut removal = ShellProfileRemoval {
-            config_paths: self.remove_shell_config_blocks(config_paths).await?,
-            managed_profile: None,
-        };
-        removal.managed_profile = self.remove_managed_shell_profile().await?;
-        Ok(removal)
-    }
-
-    pub(in crate::runtime) async fn remove_shell_config_blocks(
-        &self,
-        config_paths: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
-        let mut removed = Vec::new();
-        let profile = managed_shell_profile_path(&self.context.shine_dir, self.context.shell);
-        let snippet = shell_config_snippet(self.context.shell, &profile, &self.context.home_dir);
-        for path in config_paths {
-            let content = match self.host.read(path).await {
-                Ok(bytes) => String::from_utf8(bytes).context("shell config is not UTF-8")?,
-                Err(error) if error.is_not_found() => continue,
-                Err(error) => return Err(error.into_anyhow("reading shell config")),
-            };
-            let Some(cleaned) = detach_shell_loader(&content, &snippet)
-                .with_context(|| format!("checking Shell loader in {path:?}"))?
-            else {
-                continue;
-            };
+        for file in files {
+            let bytes = file
+                .desired
+                .context("Shell profile refresh requires desired content")?;
             self.host
-                .write_atomic(path, cleaned.as_bytes())
+                .write_atomic(&file.destination, &bytes)
                 .await
-                .map_err(|error| error.into_anyhow("writing shell config"))?;
-            removed.push(path.clone());
-        }
-        Ok(removed)
-    }
-
-    pub(in crate::runtime) async fn remove_managed_shell_profile(&self) -> Result<Option<PathBuf>> {
-        let profile = managed_shell_profile_path(&self.context.shine_dir, self.context.shell);
-        match self.host.metadata(&profile).await {
-            Ok(_) => {
-                self.host
-                    .remove_file(&profile)
-                    .await
-                    .map_err(|error| error.into_anyhow("removing managed shell profile"))?;
-                Ok(Some(profile))
+                .map_err(|error| error.into_anyhow("writing Shell profile"))?;
+            if file.ownership == crate::action::ShellProfileFileOwnershipV1::WholeFile {
+                update.profile_updated = true;
+            } else if update.config_status == PathUpdateStatus::AlreadyConfigured {
+                update.config_status = PathUpdateStatus::Updated(file.destination);
             }
-            Err(error) if error.is_not_found() => Ok(None),
-            Err(error) => Err(error.into_anyhow("inspecting managed shell profile")),
         }
+        Ok(update)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_detach_requires_a_round_trip_of_the_entire_shell_block() {
+        let home = std::env::temp_dir().join("user");
+        for shell in [
+            ShellType::Bash,
+            ShellType::Zsh,
+            ShellType::Fish,
+            ShellType::PowerShell,
+            ShellType::Elvish,
+        ] {
+            let path = managed_shell_profile_path(&home.join("old config's $file"), shell);
+            let block = shell_config_snippet(shell, &path, &home);
+            let detach = |s: &str| detach_account_shell_loader(s, shell, &home, &home.join("bin"));
+            assert_eq!(
+                detach(&format!("before\r\n\r\n{block}after"))
+                    .unwrap()
+                    .unwrap(),
+                "before\r\n\r\nafter"
+            );
+            assert!(
+                detach(&block.replace(
+                    SHELL_SENTINEL_END,
+                    &format!("personal\n{SHELL_SENTINEL_END}")
+                ))
+                .is_err()
+            );
+            assert!(detach(&format!("{block}{block}")).is_err());
+        }
+    }
 
     #[test]
     fn detach_shell_loader_requires_one_complete_owned_block() {
@@ -528,6 +646,24 @@ mod tests {
     }
 
     #[test]
+    fn shell_loader_edits_ignore_quoted_markers_and_keep_ambiguous_blocks_blocked() {
+        let quote = "printf '%s' '# >>> shine >>>' '# <<< shine <<<'\r\n";
+        let block = "# >>> shine >>>\nsource demo\n# <<< shine <<<\n";
+        let text = format!("{quote}{block}{quote}");
+        assert_eq!(detach_shell_loader(quote, block).unwrap(), None);
+        assert_eq!(
+            detach_shell_loader(&text, block).unwrap().unwrap(),
+            quote.repeat(2)
+        );
+        for bad in [
+            format!("{text}{block}"),
+            format!("{quote}{SHELL_SENTINEL_END}"),
+        ] {
+            assert!(detach_shell_loader(&bad, block).is_err());
+        }
+    }
+
+    #[test]
     fn removing_sentinel_preserves_surrounding_text_and_line_endings() {
         for (input, expected) in [
             (
@@ -540,7 +676,7 @@ mod tests {
             ),
             ("no sentinel here\n", "no sentinel here\n"),
         ] {
-            assert_eq!(remove_shell_sentinel(input), expected, "{input:?}");
+            assert_eq!(remove_shell_sentinel(input).unwrap(), expected, "{input:?}");
         }
     }
 
@@ -605,5 +741,36 @@ mod tests {
             assert_eq!(output.stdout, b"profile-ok");
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_inline_tests {
+    use super::*;
+    #[test]
+    fn only_complete_generated_legacy_bodies_are_replaceable() {
+        let home = Path::new("/home/person");
+        let bin = home.join(".shine/bin");
+        let test = |body: &str| {
+            let block = format!("{SHELL_SENTINEL_START}\n{body}\n{SHELL_SENTINEL_END}");
+            is_legacy_inline_loader(
+                &block.replace('\n', "\r\n"),
+                ShellType::Bash,
+                &bin,
+                home,
+                &[],
+            )
+        };
+        let generated = managed_profile_snippet(ShellType::Bash, &bin, home, &[]);
+        assert!(test(generated.trim_end()));
+        for body in [
+            "\nsource other",
+            "# personal\nsource other",
+            "  . other",
+            "export PERSONAL=1",
+        ] {
+            assert!(!test(body));
+        }
+        assert!(!test(&format!("{generated}source other")));
     }
 }

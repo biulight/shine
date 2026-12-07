@@ -170,6 +170,8 @@ fn json_merge_action_ir(
             "app/demo",
             "config",
             ManagedJsonMergeSpecV1 {
+                personal_keys: Default::default(),
+                previous_strategy: None,
                 destination,
                 original_mode: original.map(|_| 0o100644),
                 original_hash: original.map(hash_content),
@@ -194,6 +196,7 @@ fn json_remove_action_ir(
             "app/demo",
             "config",
             ManagedJsonRemoveSpecV1 {
+                personal_keys: Default::default(),
                 destination,
                 original_mode: Some(0o100644),
                 original_hash: hash_content(current),
@@ -460,6 +463,7 @@ async fn save_json_receipt(runtime: &CoreRuntime<InMemoryHost>, source: &[u8]) {
             content_hash: managed_json_hash(source, &json_keys()).unwrap(),
             install_strategy: AppInstallStrategy::JsonMerge {
                 managed_keys: json_keys(),
+                personal_keys: Default::default(),
             },
             uses_env: false,
             requires_admin: false,
@@ -964,6 +968,40 @@ async fn backup_recovery_blocks_on_a_mismatched_ownership_receipt() {
 }
 
 #[tokio::test]
+async fn old_app_journal_cannot_authorize_removing_a_shine_lock() {
+    let runtime = runtime();
+    let state = &runtime.context().shine_dir;
+    let lock = state.join("app-lifecycle.lock");
+    let ir = ActionIrV1::new(
+        "old-install",
+        vec![DeclarativeActionV1::create_managed_file(
+            "create",
+            "app/demo",
+            "config",
+            lock.clone(),
+            hash_content(b""),
+            false,
+        )],
+    );
+    let (_, approval) = approved_install_plan(&runtime, &ir);
+    let journal = AppOperationJournalV1::new(ir, approval);
+    runtime.host().put_file(&lock, vec![]);
+    save_app_operation_journal(runtime.host(), state, &journal)
+        .await
+        .unwrap();
+    let before = read_journal(&runtime).await.unwrap();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &plan,
+        PlanActionV1::Blocked,
+        "app_recovery_receipt_conflict",
+    );
+    assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
+    assert_eq!(read_journal(&runtime).await.unwrap(), before);
+    assert!(runtime.host().read(&lock).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn future_journal_schema_fails_before_recovery_mutation() {
     let runtime = runtime();
     let content = b"managed-content";
@@ -1018,6 +1056,46 @@ async fn managed_update_retains_previous_bytes_until_receipt_commit() {
         .unwrap();
     assert!(runtime.host().read(&rollback).await.is_err());
     assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
+async fn committed_update_keeps_rollback_claimed_by_another_receipt() {
+    let runtime = runtime();
+    let (_, rollback) = seed_receipted_file(&runtime, b"old", b"old").await;
+    let ir = update_action_ir(&runtime, b"old", b"new");
+    let (plan, approval) = approved_update_plan(&runtime, &ir);
+    let execution = runtime
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, b"new")
+        .await
+        .unwrap();
+    save_matching_receipt(&runtime, b"new").await;
+    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    manifest.entries.push(AppEntry {
+        source: "app/other/keep".into(),
+        destination: rollback.clone(),
+        content_hash: hash_content(b"old"),
+        ..manifest.entries[0].clone()
+    });
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .commit_app_managed_file_operation(&execution)
+            .await
+            .is_err()
+    );
+    let recovery = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &recovery,
+        PlanActionV1::Blocked,
+        "app_recovery_receipt_conflict",
+    );
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"old");
+    assert!(read_journal(&runtime).await.is_ok());
 }
 
 #[tokio::test]

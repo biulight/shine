@@ -100,15 +100,6 @@ pub(super) fn installed_shell_categories_from_inventory(report: &InventoryReport
         .collect()
 }
 
-pub(super) fn installed_app_categories_from_inventory(report: &InventoryReportV1) -> Vec<String> {
-    report
-        .items
-        .iter()
-        .filter(|item| item.installed)
-        .filter_map(|item| item.target.strip_prefix("app/").map(str::to_string))
-        .collect()
-}
-
 pub(super) fn installed_sys_items_from_inventory(report: &InventoryReportV1) -> Vec<String> {
     report
         .items
@@ -186,6 +177,7 @@ pub(super) fn shell_category_statuses(rows: &[&ShellRow]) -> Vec<ShellLifecycleS
 
 pub(super) struct AppLifecycleStatus {
     pub category: String,
+    pub source: Option<std::path::PathBuf>,
     pub detail_label: String,
     pub sym: &'static str,
     pub status_text: &'static str,
@@ -193,6 +185,22 @@ pub(super) struct AppLifecycleStatus {
     pub dest: Option<String>,
     pub upgrade_available: bool,
     pub refresh_sources: Vec<String>,
+}
+
+impl From<&AppRow> for AppLifecycleStatus {
+    fn from(row: &AppRow) -> Self {
+        Self {
+            category: row.category.clone(),
+            source: row.source.clone(),
+            detail_label: row.label.clone(),
+            sym: row.sym,
+            status_text: row.status_text,
+            file_status: row.file_status,
+            dest: row.dest.clone(),
+            upgrade_available: row.upgrade_available,
+            refresh_sources: row.refresh_sources.clone(),
+        }
+    }
 }
 
 pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus> {
@@ -210,17 +218,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
                 return None;
             }
             if rows.len() == 1 {
-                let row = rows[0];
-                return Some(AppLifecycleStatus {
-                    category: category.to_string(),
-                    detail_label: row.label.clone(),
-                    sym: row.sym,
-                    status_text: row.status_text,
-                    file_status: row.file_status,
-                    dest: row.dest.clone(),
-                    upgrade_available: row.upgrade_available,
-                    refresh_sources: row.refresh_sources.clone(),
-                });
+                return Some(AppLifecycleStatus::from(rows[0]));
             }
             let has_not_installed = rows
                 .iter()
@@ -237,6 +235,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
                 installed_max
             };
             let (sym, mut status_text) = match status {
+                FileStatus::DestinationConflict => ("!", "destination occupied"),
                 FileStatus::Missing => ("!", "destination missing"),
                 FileStatus::UserModified => ("~", "user modified"),
                 FileStatus::Partial => ("~", "partial install"),
@@ -263,6 +262,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
             }
             Some(AppLifecycleStatus {
                 category: category.to_string(),
+                source: None,
                 detail_label: category.to_string(),
                 sym,
                 status_text,
@@ -284,22 +284,23 @@ pub(super) fn sorted_names(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
-pub(super) struct GeneratorAttention<'a> {
+pub(super) struct GeneratorAttention {
     pub not_evaluated: bool,
-    pub failures: Vec<&'a AppRow>,
+    pub failures: Vec<(String, &'static str)>,
 }
-impl<'a> GeneratorAttention<'a> {
-    pub fn from_rows(rows: &'a [AppRow]) -> Self {
+impl GeneratorAttention {
+    pub fn from_inspections(files: &[shine_core::runtime::AppFileInspection]) -> Self {
         Self {
-            not_evaluated: rows
+            not_evaluated: files
                 .iter()
-                .any(|row| row.file_status == FileStatus::GeneratorNotEvaluated),
-            failures: rows
+                .any(|file| file.status == FileStatus::GeneratorNotEvaluated),
+            failures: files
                 .iter()
-                .filter(|row| {
-                    matches!(
-                        row.file_status,
-                        FileStatus::GeneratorEvaluationFailed | FileStatus::GeneratorTrustRequired
+                .filter(|file| crate::generator_review::generator_failed(file))
+                .map(|file| {
+                    (
+                        crate::status::app_file_label(&file.category.name, &file.file),
+                        crate::status::app_status_presentation(file.status).1,
                     )
                 })
                 .collect(),

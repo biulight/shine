@@ -54,8 +54,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .collect::<Vec<_>>(),
         )?;
 
-        if let Some(journal_bytes) = self.app_operation_journal_bytes().await? {
-            state.bytes("journal:app-operation", Some(&journal_bytes))?;
+        if self.capture_app_journals(&mut state).await? {
             return finish_specialized_plan(
                 self,
                 PlanOperationV1::AppRefresh,
@@ -78,12 +77,42 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             "app_refresh_permission_declaration_missing",
         );
         let mut steps = Vec::new();
+        let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
+        let foreign = self.foreign_claims_for_app().await?;
         for SelectedRefreshFile {
             file,
             destination,
             entry,
         } in &selected
         {
+            let paths = crate::runtime::file_claims::app_managed_paths(
+                destination,
+                entry.backup.as_deref(),
+            );
+            let conflict = if let Some(reason) = foreign.conflict(self.host(), &paths).await? {
+                Some(reason)
+            } else {
+                claims.conflict(self.host(), &paths).await?
+            };
+            if let Some(code) = conflict {
+                steps.push(
+                    PlanStepV1::new(
+                        format!("app/{}", category.name),
+                        Some(file.source_rel.display().to_string()),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code(code),
+                );
+                continue;
+            }
+            if file.keeps_personal_file(entry, destination) {
+                steps.push(PlanStepV1::new(
+                    format!("app/{}", request.category),
+                    Some(file.source_rel.display().to_string()),
+                    PlanActionV1::None,
+                ));
+                continue;
+            }
             let generator = file
                 .generator
                 .as_ref()
@@ -97,6 +126,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 destination,
             )
             .await?;
+            let current = read_optional(self.host(), destination).await?;
+            if let Some(code) = strategy_conflict(
+                entry,
+                &file.install_strategy,
+                destination,
+                current.as_deref(),
+                None,
+            ) {
+                steps.push(
+                    PlanStepV1::new(
+                        format!("app/{}", request.category),
+                        Some(resource),
+                        PlanActionV1::Blocked,
+                    )
+                    .with_diagnostic_code(code),
+                );
+                continue;
+            }
             add_app_typed_permissions(
                 self.context(),
                 &mut permissions,
@@ -156,12 +203,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 continue;
             }
 
-            let current = read_optional(self.host(), destination).await?;
             let user_modified = current.as_deref().is_some_and(|bytes| {
-                installed_strategy_hash(&file.install_strategy, bytes)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|hash| hash != entry.content_hash)
+                installed_strategy_hash(&entry.install_strategy, bytes)
+                    .map(|hash| hash.is_some_and(|hash| hash != entry.content_hash))
+                    .unwrap_or(true)
             });
             let action = if user_modified && !request.force {
                 PlanActionV1::Preserve
@@ -178,24 +223,31 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     "app_user_modified"
                 });
             }
+            if action == PlanActionV1::Update {
+                step.copy_replaces_personal_keys = file
+                    .copy_replaces_personal_keys(entry, destination)
+                    .cloned();
+            }
             steps.push(step);
         }
-        add_shine_receipt_permission(
-            self.context(),
-            &mut permissions,
-            "app-manifest.toml",
-            LifecycleOperation::Update,
-        );
-        plan_app_hooks(
-            self,
-            &category,
-            &category.post_upgrade,
-            &request.input_versions,
-            &mut state,
-            &mut permissions,
-            &mut steps,
-        )
-        .await?;
+        if steps.iter().any(|step| step.action != PlanActionV1::None) {
+            add_shine_receipt_permission(
+                self.context(),
+                &mut permissions,
+                "app-manifest.toml",
+                LifecycleOperation::Update,
+            );
+            plan_app_hooks(
+                self,
+                &category,
+                &category.post_upgrade,
+                &request.input_versions,
+                &mut state,
+                &mut permissions,
+                &mut steps,
+            )
+            .await?;
+        }
         finish_specialized_plan(self, PlanOperationV1::AppRefresh, state, permissions, steps)
     }
 }
@@ -246,8 +298,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         capture_context(&mut state, self.context())?;
         state.public("category", &request.category)?;
         state.public("script", script.replace('\\', "/"))?;
-        if let Some(journal_bytes) = self.app_operation_journal_bytes().await? {
-            state.bytes("journal:app-operation", Some(&journal_bytes))?;
+        if self.capture_app_journals(&mut state).await? {
             return finish_specialized_plan(
                 self,
                 operation,

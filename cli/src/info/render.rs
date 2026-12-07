@@ -61,6 +61,9 @@ pub(super) async fn print_app_file(
             );
         }
     }
+    if item.status == FileStatus::DestinationConflict {
+        return Ok(());
+    }
     if diff {
         let diff_output = app_diff_output(config, item).await?;
         print_block("Diff", &app_current_path(item), &diff_output);
@@ -156,7 +159,15 @@ pub(super) async fn print_shell_file(
 
 pub(super) async fn print_app_update_diff(config: &Config, item: &AppInfoFile) -> Result<()> {
     print_update_changes(config, &item.changes);
-    if UpdateChange::includes_content(&item.changes) {
+    if UpdateChange::includes_content(&item.changes)
+        || (matches!(
+            item.file.install_strategy,
+            shine_core::install::AppInstallStrategy::JsonMerge { .. }
+        ) && item
+            .changes
+            .iter()
+            .any(|change| matches!(change, UpdateChange::DestinationRelocated { .. })))
+    {
         let diff_output = app_diff_output(config, item).await?;
         print_block("Diff", &app_current_path(item), &diff_output);
     } else if !item.changes.is_empty() {
@@ -166,6 +177,9 @@ pub(super) async fn print_app_update_diff(config: &Config, item: &AppInfoFile) -
 }
 
 pub(crate) async fn print_app_expected_diff(config: &Config, item: &AppInfoFile) -> Result<()> {
+    if item.status == FileStatus::DestinationConflict {
+        return Ok(());
+    }
     let diff_output = app_diff_output(config, item).await?;
     print_block("Diff", &app_current_path(item), &diff_output);
     Ok(())
@@ -368,6 +382,7 @@ fn fallback_app_label(category: &AppCategory, file: &AppFile) -> String {
 
 fn status_parts(status: FileStatus) -> (&'static str, &'static str) {
     match status {
+        FileStatus::DestinationConflict => ("destination occupied", "!"),
         FileStatus::Missing => ("destination missing", "!"),
         FileStatus::UserModified => ("user modified", "~"),
         FileStatus::UpdateAvail => ("update available", "↑"),
@@ -421,14 +436,40 @@ async fn app_diff_output(_config: &Config, item: &AppInfoFile) -> Result<String>
     };
 
     let current_path = app_current_path(item);
+    if item.status == FileStatus::UserModified && current_path != item.destination {
+        return Ok("Relocation skipped because the installed file was modified.\n".into());
+    }
     let current: &[u8] = match &item.current_content {
         Some(bytes) => bytes,
         None => &[],
     };
 
+    if let Some(entry) = &item.manifest_entry
+        && let Some(relocation) = item.file.expected_json_relocation(
+            entry,
+            &item.destination,
+            item.current_content.as_deref(),
+            expected,
+        )?
+    {
+        let old_path = current_path.to_string_lossy();
+        let new_path = item.destination.to_string_lossy();
+        let old = relocation.previous.map_or_else(
+            || format!("Old file unchanged: {}\n", escape_controls(&old_path)),
+            |after| render_diff_or_note(current, &after, &old_path, &old_path),
+        );
+        let new = relocation.desired.map_or_else(
+            || format!("No file written at {}\n", escape_controls(&new_path)),
+            |after| render_diff_or_note(&[], &after, "/dev/null", &new_path),
+        );
+        return Ok(format!("{old}{new}"));
+    }
+    let expected = item
+        .file
+        .expected_diff_content(item.current_content.as_deref(), expected)?;
     Ok(render_diff_or_note(
         current,
-        expected,
+        &expected,
         &current_path.to_string_lossy(),
         &format!(
             "expected: app/{}/{}",

@@ -150,10 +150,19 @@ async fn automatic_selection_matches_declared_shells_and_preserves_order_and_sou
                     &mut interaction,
                     &mut NullObserver,
                 )
-                .await
-                .unwrap();
-            assert_eq!(report.selection, selected);
-            assert_eq!(report.loaded.manifest.items.len(), 4);
+                .await;
+            if matches!(shell, ShellType::Fish | ShellType::Elvish) {
+                let error = report.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unsupported shell for composed sys profile")
+                );
+            } else {
+                let report = report.unwrap();
+                assert_eq!(report.selection, selected);
+                assert_eq!(report.loaded.manifest.items.len(), 4);
+            }
             assert_eq!(interaction.calls, 0);
             assert!(runtime.host().process_requests().is_empty());
         }

@@ -1,16 +1,17 @@
 //! Deterministic, policy-gated Preset bundle construction.
 
-use super::path_text::{is_git_metadata_entry, preset_path as logical_path};
-use super::validation::{load_preset_source_scope, validate_preset_source_scope};
-use super::{FileKind, FileSystemObservationHost, SysInstall, SysManifest};
+use super::validation::{
+    CategoryPath, PresetSourceScope, load_preset_source_scope, validate_preset_source_scope,
+};
+use super::{PresetTreeHost, SysInstall, SysManifest};
 use crate::digest::sha256_hex as sha256;
 use crate::permission::{PermissionDeclarationV1, PermissionPathBaseV1};
 use crate::plan::FilesystemAccessV1;
 use flate2::{Compression, GzBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 pub const PRESET_BUNDLE_SCHEMA_VERSION: u32 = 3;
 
@@ -56,30 +57,65 @@ pub(crate) struct BundleFileV1 {
 }
 
 pub async fn pack_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
 ) -> PresetPackArtifactV3 {
+    pack_preset_path_with_root(source_host, cwd, path).await.0
+}
+
+/// Return the captured category root alongside the artifact for local output checks.
+/// The path is independent of the portable report and archive.
+pub async fn pack_preset_path_with_root(
+    source_host: &impl PresetTreeHost,
+    cwd: &Path,
+    path: &Path,
+) -> (PresetPackArtifactV3, Option<PathBuf>) {
     let Ok(scope) = load_preset_source_scope(source_host, cwd, path).await else {
-        return invalid(None, "invalid_input");
+        return (invalid(None, "invalid_input"), None);
     };
-    if scope.categories.len() != 1
-        || (scope.canonical != scope.categories[0].root
-            && scope.canonical != scope.categories[0].root.join("shine.toml"))
-    {
-        return invalid(None, "single_category_required");
-    }
+    let category = match scope.categories.as_slice() {
+        [category]
+            if scope.canonical == category.root
+                || scope.canonical == category.root.join("shine.toml") =>
+        {
+            category.clone()
+        }
+        _ => return (invalid(None, "single_category_required"), None),
+    };
+    (pack_category(scope, &category).await, Some(category.root))
+}
+
+async fn pack_category(
+    mut scope: PresetSourceScope,
+    category: &CategoryPath,
+) -> PresetPackArtifactV3 {
     let validation = validate_preset_source_scope(&scope).await;
-    let category = &scope.categories[0];
     let target = format!("{}/{}", category.kind, category.name);
     if !validation.valid {
         return invalid(Some(target), "preset_validation_failed");
     }
-    let physical = match scan_tree(source_host, &category.root).await {
-        Ok(physical) => physical,
-        Err(code) => return invalid(Some(target), code),
-    };
-    let prefix = format!("{}/{}/", category.kind, category.name);
+    if scope
+        .dependency_entries
+        .iter()
+        .any(|p| p.starts_with(&category.root))
+    {
+        return invalid(Some(target), "node_modules_forbidden");
+    }
+    if scope.links.iter().any(|p| p.starts_with(&category.root)) {
+        return invalid(Some(target), "symlink_forbidden");
+    }
+    let prefix = format!("{target}/");
+    let fixture = format!("{prefix}{}", super::PRESET_TEST_FIXTURE_FILE);
+    if scope.snapshot.get(&fixture).is_some() {
+        let Ok(snapshot) = scope.snapshot.with_file_edits([(fixture.as_str(), None)]) else {
+            return invalid(Some(target), "preset_validation_failed");
+        };
+        scope.snapshot = snapshot;
+        if !validate_preset_source_scope(&scope).await.valid {
+            return invalid(Some(target), "preset_validation_failed");
+        }
+    }
     let manifest_bytes = scope
         .snapshot
         .get(&format!("{prefix}shine.toml"))
@@ -87,20 +123,18 @@ pub async fn pack_preset_path(
     let declared = declared_executable_paths(category.kind, manifest_bytes);
     let mut files = Vec::new();
     let mut diagnostics = BTreeSet::new();
-    for (logical, bytes) in scope.snapshot.files() {
+    for (logical, file) in scope.snapshot.effective_files() {
+        let bytes = &file.bytes;
         let Some(relative) = logical.strip_prefix(&prefix) else {
             continue;
         };
-        if relative == super::PRESET_TEST_FIXTURE_FILE {
-            continue;
-        }
         if private_material(bytes) {
             diagnostics.insert("private_absolute_path".to_string());
         }
         if plaintext_secret_candidate(relative, bytes) {
             diagnostics.insert("plaintext_secret_candidate".to_string());
         }
-        let mode = physical.get(relative).copied().unwrap_or(0o644);
+        let mode = if file.executable { 0o755 } else { 0o644 };
         if relative != "shine.toml"
             && (mode == 0o755 || bytes.starts_with(b"#!"))
             && !declared.contains(relative)
@@ -165,41 +199,6 @@ pub async fn pack_preset_path(
         },
         bytes,
     }
-}
-
-async fn scan_tree(
-    host: &impl FileSystemObservationHost,
-    root: &Path,
-) -> Result<BTreeMap<String, u32>, &'static str> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut files = BTreeMap::new();
-    while let Some(directory) = pending.pop() {
-        let entries = host.read_dir(&directory).await.map_err(|_| "read_failed")?;
-        for entry in entries {
-            let relative = entry.strip_prefix(root).map_err(|_| "path_escape")?;
-            if relative
-                .components()
-                .any(|part| part.as_os_str() == "node_modules")
-            {
-                return Err("node_modules_forbidden");
-            }
-            let metadata = host.metadata(&entry).await.map_err(|_| "read_failed")?;
-            match metadata.kind {
-                FileKind::Symlink => return Err("symlink_forbidden"),
-                _ if is_git_metadata_entry(&entry) => continue,
-                FileKind::Directory => pending.push(entry),
-                FileKind::File => {
-                    let mode = if metadata.unix_mode.unwrap_or(0) & 0o111 != 0 {
-                        0o755
-                    } else {
-                        0o644
-                    };
-                    files.insert(logical_path(relative), mode);
-                }
-            }
-        }
-    }
-    Ok(files)
 }
 
 #[derive(Deserialize)]
@@ -287,7 +286,9 @@ fn declared_executable_paths(kind: &str, bytes: &[u8]) -> BTreeSet<String> {
             };
             collect_permission_executables(&mut paths, manifest.permission_defaults.as_ref());
             for file in manifest.files {
-                insert_path(&mut paths, file.source);
+                if let Ok(source) = super::path_text::normalize_source_path(&file.source) {
+                    paths.insert(super::path_text::preset_path(&source));
+                }
                 collect_permission_executables(&mut paths, file.permissions.as_ref());
             }
         }
@@ -434,7 +435,9 @@ fn collect_permission_executables(
 }
 
 fn insert_path(paths: &mut BTreeSet<String>, path: String) {
-    paths.insert(path.replace('\\', "/"));
+    if let Ok(relative) = super::path_text::normalize_source_path(&path) {
+        paths.insert(super::path_text::preset_path(&relative).replace('\\', "/"));
+    }
 }
 
 fn private_material(bytes: &[u8]) -> bool {
@@ -551,6 +554,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declared_shell_source_must_exist_even_when_filtered_from_planning() {
+        let host = InMemoryHost::new();
+        let cwd = Path::new("/repo");
+        let category = Path::new("shell/demo");
+        host.put_file(
+            cwd.join(category).join("shine.toml"),
+            b"[[files]]\nsource='./report.ps1'\nplatforms=['macos']\n".to_vec(),
+        );
+        let report = crate::runtime::validate_preset_path(&host, cwd, category).await;
+        assert!(!report.valid);
+        let diagnostic = &report.categories[0].diagnostics[0];
+        assert_eq!(diagnostic.code, "missing_reference");
+        assert!(diagnostic.message.contains("report.ps1"));
+        let pack = pack_preset_path(&host, cwd, category).await;
+        assert_eq!(pack.report.diagnostics, ["preset_validation_failed"]);
+        assert!(pack.bytes.is_empty());
+
+        host.put_file(cwd.join(category).join("report.ps1"), Vec::new());
+        assert!(pack_preset_path(&host, cwd, category).await.report.valid);
+    }
+
+    #[tokio::test]
+    async fn bundle_matches_declared_shell_source_with_current_directory_components() {
+        let host = InMemoryHost::new();
+        let cwd = Path::new("/repo");
+        let category = Path::new("shell/demo");
+        host.put_file(
+            cwd.join(category).join("shine.toml"),
+            b"[[files]]\nsource='./tools/./report.sh'\n".to_vec(),
+        );
+        host.put_file(
+            cwd.join(category).join("tools/report.sh"),
+            b"#!/bin/sh\n".to_vec(),
+        );
+        let pack = pack_preset_path(&host, cwd, category).await;
+        assert!(pack.report.valid, "{:?}", pack.report.diagnostics);
+        host.put_file(
+            cwd.join(category).join("report.sh"),
+            b"#!/bin/sh\n".to_vec(),
+        );
+        let pack = pack_preset_path(&host, cwd, category).await;
+        assert_eq!(pack.report.diagnostics, ["undeclared_executable_code"]);
+    }
+
+    #[tokio::test]
     async fn bundle_is_independent_of_checkout_root() {
         let left = pack_demo(&source("/one"), "/one").await;
         let checkout = source("/two");
@@ -599,6 +647,15 @@ mod tests {
         assert!(manifest.contains("\"unisolated_code\": true"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bundle_uses_captured_mode_for_normalized_names() {
+        let host = source("/repo");
+        host.put_file_with_mode(r"/repo/app/demo/tools\helper", b"fixture".to_vec(), 0o755);
+        let artifact = pack_demo(&host, "/repo").await;
+        assert_eq!(artifact.report.diagnostics, ["undeclared_executable_code"]);
+    }
+
     #[tokio::test]
     async fn bundle_rejects_ignored_dependency_trees() {
         let host = source("/repo");
@@ -627,15 +684,16 @@ mod tests {
     #[tokio::test]
     async fn executable_declaration_requires_a_typed_source_field() {
         for (description, source_file, file_description, declared) in [
-            ("helper.sh", "config.toml", "Config", false),
-            ("Demo", "helper.sh", "Helper", true),
+            ("tools/helper.sh", "config.toml", "Config", false),
+            ("Demo", "tools/helper.sh", "Helper", true),
+            ("Demo", "tools/./helper.sh", "Helper", true),
         ] {
             let host = source("/repo");
             let metadata = format!(
                 "description = '{description}'\ndest = '~/.config/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = '{source_file}'\ndescription = '{file_description}'\n"
             );
             host.put_file("/repo/app/demo/shine.toml", metadata.into_bytes());
-            host.put_file("/repo/app/demo/helper.sh", b"#!/bin/sh\n".to_vec());
+            host.put_file("/repo/app/demo/tools/helper.sh", b"#!/bin/sh\n".to_vec());
             let report = pack_demo(&host, "/repo").await.report;
             assert_eq!(report.valid, declared, "{report:?}");
             if !declared {

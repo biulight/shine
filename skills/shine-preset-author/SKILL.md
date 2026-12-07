@@ -17,8 +17,8 @@ Follow the user's language for questions and results.
   bootstrap, artifact, hook, generator, or preset script in this workflow.
 - Validation is static. `shine preset plan` is a hypothetical report, never an approval or input
   to apply. Author capability statements do not grant trust, authority, or runtime confinement.
-- Use a fresh temporary `SHINE_CONFIG_DIR` for **scaffolding as well as runtime dry-runs**:
-  `preset new` and `preset copy` can initialize config. Set it per command; clean up only the
+- Use a fresh temporary `SHINE_CONFIG_DIR` for **scaffolding as well as runtime dry-runs**
+  so the workflow also isolates older installed binaries. Set it per command; clean up only the
   exact temporary directory created for this task. Never supply real secrets to checks.
 - User instructions override workflow preferences; authoring authorization does not include
   activation. If a request also needs live changes, finish the reviewable sources first and

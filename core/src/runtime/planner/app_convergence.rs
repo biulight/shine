@@ -6,51 +6,59 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_convergence(
         &self,
         request: &AppPlanRequest,
-        categories: Vec<AppCategory>,
-        manifest: &AppManifest,
+        sources: &AppPlanSources<'_>,
+        cache: &crate::runtime::app::cache::CacheClaims,
         state: &mut StateCapture,
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
     ) -> Result<()> {
-        let installed_categories = manifest
+        let AppPlanSources {
+            categories,
+            manifest,
+            secrets,
+        } = *sources;
+        let declared_targets = crate::runtime::app::validate_app_destinations(self, categories)?;
+        let secret_targets: BTreeSet<_> = secrets
             .entries
             .iter()
-            .filter_map(|entry| {
-                app_source_parts(&entry.source).map(|(category, _)| category.to_string())
-            })
-            .collect::<BTreeSet<_>>();
+            .map(|entry| crate::runtime::secret_files::path_key(&entry.target))
+            .collect();
         let active_sources = categories
             .iter()
             .flat_map(|category| {
                 category
                     .files
                     .iter()
-                    .map(|file| logical_app_source(category, file))
+                    .map(|file| file.logical_source(&category.name))
             })
             .collect::<BTreeSet<_>>();
 
+        let mut changed_categories = BTreeSet::new();
         for category in categories {
-            let installed_category = installed_categories.contains(&category.name);
-            if request.operation != LifecycleOperation::Install && !installed_category {
-                continue;
-            }
             permissions.declaration_without_opaque_code(
                 category.permissions.as_ref(),
                 "app_permission_declaration_missing",
             );
-            if !self.context().is_external_presets
-                && (request.operation == LifecycleOperation::Install
-                    || installed_categories.contains(&category.name))
-            {
-                self.plan_app_cache_convergence(request, &category, state, permissions, steps)
-                    .await?;
+            if !self.context().is_external_presets {
+                self.plan_app_cache_convergence(
+                    request,
+                    category,
+                    cache,
+                    state,
+                    permissions,
+                    steps,
+                )
+                .await?;
             }
             let mut category_changes = steps.iter().any(|s| {
                 s.target == format!("app/{}", category.name)
                     && s.resource
                         .as_deref()
                         .is_some_and(|r| r.starts_with("secret:"))
-                    && matches!(s.action, PlanActionV1::Create | PlanActionV1::Update)
+                    && matches!(
+                        s.action,
+                        PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove
+                    )
             });
             for file in &category.files {
                 category_changes |= self
@@ -58,9 +66,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         file,
                         AppFilePlanInputs {
                             request,
-                            category: &category,
+                            category,
                             manifest,
                             active_sources: &active_sources,
+                            declared_targets: &declared_targets,
+                            secret_targets: &secret_targets,
                         },
                         state,
                         permissions,
@@ -76,21 +86,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     "app-manifest.toml",
                     request.operation,
                 );
-                let hooks: &[crate::runtime::AppHook] = match request.operation {
-                    LifecycleOperation::Install => &category.post_install,
-                    LifecycleOperation::Upgrade => &category.post_upgrade,
-                    _ => &[],
-                };
-                plan_app_hooks(
-                    self,
-                    &category,
-                    hooks,
-                    &request.input_versions,
-                    state,
-                    permissions,
-                    steps,
-                )
-                .await?;
+                changed_categories.insert(format!("app/{}", category.name));
             }
         }
 
@@ -103,6 +99,35 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
         )
         .await?;
+
+        changed_categories.extend(
+            steps
+                .iter()
+                .filter(|step| {
+                    step.kind == Some(PlanStepKindV1::AppStalePrune)
+                        && step.action == PlanActionV1::Remove
+                })
+                .map(|step| step.target.clone()),
+        );
+        for category in categories {
+            if changed_categories.contains(&format!("app/{}", category.name)) {
+                let hooks: &[crate::runtime::AppHook] = match request.operation {
+                    LifecycleOperation::Install => &category.post_install,
+                    LifecycleOperation::Upgrade => &category.post_upgrade,
+                    _ => &[],
+                };
+                plan_app_hooks(
+                    self,
+                    category,
+                    hooks,
+                    &request.input_versions,
+                    state,
+                    permissions,
+                    steps,
+                )
+                .await?;
+            }
+        }
 
         Ok(())
     }

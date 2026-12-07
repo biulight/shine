@@ -1,10 +1,13 @@
 //! PATH shims that inject a deliberately small allow-list of shine env values.
 
+mod rules;
+
 use super::{EnvConfig, parse_env_specs, resolve_stored_value};
 use crate::config::{Config, EnvProxyRule};
 use crate::output::escape_controls;
 use crate::{persist::atomic_write, secret, shell_quote};
 use anyhow::{Context, Result, bail};
+use rules::RuleEdit;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -75,29 +78,15 @@ pub async fn set_enabled(
     } else {
         &global_path
     };
-    let inherited = config
-        .env_proxy
-        .iter()
-        .find(|rule| rule.command == command)
-        .cloned();
-    mutate_rules(path, |rules| {
-        if let Some(rule) = rules.iter_mut().find(|rule| rule.command == command) {
-            rule.enabled = enabled;
-        } else if project {
-            let mut rule = inherited.with_context(|| {
-                format!("{command} is not configured as an env proxy in the active configuration")
-            })?;
-            rule.enabled = enabled;
-            rules.push(rule);
+    {
+        let _guard = crate::config::env_write::lock_target(path).await?;
+        let inherited = if project {
+            config.env_proxy.iter().find(|rule| rule.command == command)
         } else {
-            bail!(
-                "{command} is not configured as an env proxy in {}",
-                path.display()
-            );
-        }
-        Ok(())
-    })
-    .await?;
+            None
+        };
+        rules::save_locked(path, command, RuleEdit::Toggle { enabled, inherited }).await?;
+    }
     println!(
         "{} transparent proxy {command} in {} ({})",
         if enabled { "enabled" } else { "disabled" },
@@ -244,11 +233,7 @@ async fn uninstall_reviewed(
     for (launcher, snapshot) in &owned {
         verify_uninstall_launcher(launcher, snapshot.as_ref()).await?;
     }
-    mutate_rules_locked(&path, |rules| {
-        rules.retain(|rule| rule.command != command);
-        Ok(())
-    })
-    .await?;
+    rules::save_locked(&path, command, RuleEdit::Remove).await?;
     for (launcher, snapshot) in owned {
         remove_uninstall_launcher(&launcher, snapshot.as_ref()).await?;
     }
@@ -286,7 +271,6 @@ async fn remove_uninstall_launcher(path: &Path, snapshot: Option<&FileSnapshot>)
 }
 
 pub async fn exec(config: &Config, target: &Path, command: &str, args: &[OsString]) -> Result<()> {
-    let rule = config.env_proxy.iter().find(|rule| rule.command == command);
     if !target.is_file() {
         bail!(
             "proxy target {} no longer exists; rerun `shine env proxy install {command} --with ...`",
@@ -295,7 +279,7 @@ pub async fn exec(config: &Config, target: &Path, command: &str, args: &[OsStrin
     }
     // Project-local rules share a global launcher. Outside the project there
     // may be no applicable rule; the original command must still work.
-    let Some(rule) = rule.filter(|rule| rule.enabled) else {
+    let Some(rule) = config.enabled_proxy_rule(command) else {
         return run_target(target, args, BTreeMap::new()).await;
     };
     let env = EnvConfig::from_config(config);
@@ -576,12 +560,10 @@ async fn install_proxy_files(
         with: with.to_vec(),
         enabled: true,
     };
-    files[launcher_count].bytes = render_rules(text, |rules| {
-        rules.retain(|existing| existing.command != command);
-        rules.push(rule);
-        Ok(())
-    })?
-    .into_bytes();
+    let new_global =
+        snapshots[launcher_count].is_none() && rule_path == config.global_config_path();
+    files[launcher_count].bytes =
+        rules::render(text, command, RuleEdit::Install(rule), new_global)?.into_bytes();
     files[launcher_count + 1].bytes = toml::to_string_pretty(&manifest)?.into_bytes();
     for (file, snapshot) in files.iter_mut().zip(&snapshots) {
         if file.mode.is_none() {
@@ -683,59 +665,6 @@ async fn restore_install_file(file: &InstallFile, snapshot: Option<&FileSnapshot
             .await
             .context("removing newly installed proxy file")
     }
-}
-
-async fn mutate_rules(
-    path: &Path,
-    change: impl FnOnce(&mut Vec<EnvProxyRule>) -> Result<()>,
-) -> Result<()> {
-    let _guard = crate::config::env_write::lock_target(path).await?;
-    mutate_rules_locked(path, change).await
-}
-
-async fn mutate_rules_locked(
-    path: &Path,
-    change: impl FnOnce(&mut Vec<EnvProxyRule>) -> Result<()>,
-) -> Result<()> {
-    let input = crate::config::ConfigInput::capture(path).await?;
-    let text = input.contents.as_deref().unwrap_or_default();
-    let contents = render_rules(text, change)?;
-    if contents == text {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    if input.contents.is_some() {
-        return crate::persist::write_profile_like(path, contents.as_bytes(), path).await;
-    }
-    crate::persist::atomic_write_private(path, contents.as_bytes()).await
-}
-
-fn render_rules(
-    text: &str,
-    change: impl FnOnce(&mut Vec<EnvProxyRule>) -> Result<()>,
-) -> Result<String> {
-    let mut table: toml::Table = toml::from_str(text)
-        .map_err(crate::config::config_parse_error)
-        .context("parsing env proxy rules")?;
-    let mut rules: Vec<EnvProxyRule> = table
-        .get("env_proxy")
-        .map(|v| v.clone().try_into())
-        .transpose()
-        .map_err(crate::config::config_parse_error)
-        .context("parsing env proxy rules")?
-        .unwrap_or_default();
-    change(&mut rules)?;
-    if rules.is_empty() {
-        table.remove("env_proxy");
-    } else {
-        table.insert("env_proxy".into(), toml::Value::try_from(rules)?);
-    }
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(crate::config::config_parse_error)
-        .context("parsing env proxy rules")?;
-    shine_core::migration::sync_table(doc.as_table_mut(), &table);
-    Ok(doc.to_string())
 }
 
 fn manifest_path(shine_dir: &Path) -> PathBuf {

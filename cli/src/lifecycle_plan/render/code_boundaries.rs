@@ -38,14 +38,7 @@ pub(super) fn render_code_boundary_entries(
         crate::colors::bold("Code execution and trust")
     )];
     for boundary in boundaries {
-        let kind = match boundary.entry_kind {
-            CodeEntryKindV2::AppHook => "app hook",
-            CodeEntryKindV2::AppGenerator => "app generator",
-            CodeEntryKindV2::AppArtifact => "app artifact",
-            CodeEntryKindV2::ShellCommand => "shell command",
-            CodeEntryKindV2::SysBootstrapScript => "system bootstrap script",
-            CodeEntryKindV2::SysProfileCode => "system profile code",
-        };
+        let kind = entry_name(boundary.entry_kind);
         let timing = match boundary.timing {
             CodeTimingV2::ExecuteNow => "executes during this operation",
             CodeTimingV2::DeliverForLater => "delivered for later execution/source",
@@ -66,15 +59,7 @@ pub(super) fn render_code_boundary_entries(
             CodeSourceV2::ShineDistribution => "Shine distribution",
             CodeSourceV2::ExternalOrOverlay => "external/overlay Preset",
         };
-        let trust = match boundary.trust {
-            CodeTrustStateV2::Distribution => "distribution trust",
-            CodeTrustStateV2::SnapshotTrusted => "snapshot trusted",
-            CodeTrustStateV2::OperationConfirmation => {
-                "requires your confirmation for this operation only"
-            }
-            CodeTrustStateV2::DevelopmentTrusted => "development trusted; source may change",
-            CodeTrustStateV2::MissingOrStale => "trust missing or stale",
-        };
+        let trust = trust_name(boundary.trust);
         let role = match boundary.target_role {
             CodeTargetRoleV2::Selected => "selected target",
             CodeTargetRoleV2::SharedResourceAffected => "affected by shared code",
@@ -116,4 +101,27 @@ pub(super) fn render_code_boundary_entries(
         ));
     }
     lines
+}
+
+pub(super) fn entry_name(kind: CodeEntryKindV2) -> &'static str {
+    match kind {
+        CodeEntryKindV2::AppHook => "app hook",
+        CodeEntryKindV2::AppGenerator => "app generator",
+        CodeEntryKindV2::AppArtifact => "app artifact",
+        CodeEntryKindV2::ShellCommand => "shell command",
+        CodeEntryKindV2::SysBootstrapScript => "system bootstrap script",
+        CodeEntryKindV2::SysProfileCode => "system profile code",
+    }
+}
+
+pub(super) fn trust_name(trust: CodeTrustStateV2) -> &'static str {
+    match trust {
+        CodeTrustStateV2::Distribution => "distribution trust",
+        CodeTrustStateV2::SnapshotTrusted => "snapshot trusted",
+        CodeTrustStateV2::OperationConfirmation => {
+            "requires your confirmation for this operation only"
+        }
+        CodeTrustStateV2::DevelopmentTrusted => "development trusted; source may change",
+        CodeTrustStateV2::MissingOrStale => "trust missing or stale",
+    }
 }

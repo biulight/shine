@@ -3,7 +3,7 @@
 use super::authoring::{PresetAuthoringSyntheticState, plan_preset_source_scope_with_analysis};
 use super::path_text::private_absolute_path as private_absolute_fixture_path;
 use super::validation::load_preset_source_scope;
-use super::{FileSystemObservationHost, InMemoryHost, RuntimePlatform};
+use super::{InMemoryHost, PresetTreeHost, RuntimePlatform};
 use crate::plan::{
     EnvironmentSensitivityV1, FilesystemAccessV1, NetworkScopeV1, OpaqueCodeScopeV1, PermissionV1,
     PlanActionV1,
@@ -147,7 +147,7 @@ pub struct FixtureExpectationV1 {
     pub permission_diagnostic_codes: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct PresetTestCaseResultV1 {
     pub name: String,
     pub platform: String,
@@ -186,7 +186,7 @@ pub struct PresetTestReportV1 {
 }
 
 pub async fn test_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
 ) -> PresetTestReportV1 {
@@ -200,7 +200,7 @@ pub async fn test_preset_path(
 }
 
 pub(super) async fn test_preset_path_with_analysis(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
     analysis: super::CodeAnalysisSession,
@@ -240,12 +240,25 @@ pub(super) async fn test_preset_path_with_analysis(
     }
 
     let mut results = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut cases = fixture.cases.into_iter();
     while let Some(case) = cases.next() {
         let platform = case.platform.runtime();
         let state = match materialize_host_state(&case.host) {
             Ok(state) => state,
-            Err(code) => return invalid(code),
+            Err(code) => {
+                let code = code.to_owned();
+                if !diagnostics.contains(&code) {
+                    diagnostics.push(code.clone());
+                }
+                results.push(PresetTestCaseResultV1 {
+                    name: case.name,
+                    platform: platform.as_str().into(),
+                    failure_codes: vec![code],
+                    ..Default::default()
+                });
+                continue;
+            }
         };
         let report = plan_preset_source_scope_with_analysis(
             scope.clone(),
@@ -261,11 +274,12 @@ pub(super) async fn test_preset_path_with_analysis(
                 .iter()
                 .filter(|case: &&PresetTestCaseResultV1| case.passed)
                 .count();
+            diagnostics.extend(report.diagnostics.into_iter().map(|d| d.code));
             return PresetTestReportV1 {
                 schema_version: PRESET_TEST_SCHEMA_VERSION,
                 valid: false,
                 complete: false,
-                diagnostics: report.diagnostics.into_iter().map(|d| d.code).collect(),
+                diagnostics,
                 summary: PresetTestSummaryV1 {
                     cases: results.len() + unfinished_cases.len(),
                     passed,
@@ -416,7 +430,7 @@ pub(super) async fn test_preset_path_with_analysis(
         valid: failed == 0,
         complete: true,
         unfinished_cases: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics,
         summary: PresetTestSummaryV1 {
             cases: results.len(),
             passed,
@@ -871,6 +885,41 @@ step_diagnostic_codes = ["shell_profile_reconcile_transaction", "shell_snapshot_
                 .actual_step_diagnostic_codes
                 .contains(&"shell_external_code_not_allowed".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_case_host_preserves_other_fixture_results() {
+        let host = app_fixture(
+            "schema_version = 1\n\
+             [[cases]]\nname='first'\nplatform='linux'\n[cases.expect]\nvalid=true\n\
+             [[cases]]\nname='bad setup'\nplatform='linux'\n[cases.host]\nenvironment=['BAD KEY']\n\
+             [[cases]]\nname='last'\nplatform='macos'\n[cases.expect]\nvalid=true\n",
+        );
+        let report = test_preset_path(&host, Path::new("/repo"), Path::new("app/demo")).await;
+        assert!(!report.valid);
+        assert!(report.complete);
+        assert_eq!(
+            (
+                report.summary.cases,
+                report.summary.passed,
+                report.summary.failed
+            ),
+            (3, 2, 1)
+        );
+        let cases: Vec<_> = report
+            .cases
+            .iter()
+            .map(|case| (case.name.as_str(), case.passed))
+            .collect();
+        assert_eq!(
+            cases,
+            [("first", true), ("bad setup", false), ("last", true)]
+        );
+        assert_eq!(
+            report.cases[1].failure_codes,
+            ["fixture_environment_invalid"]
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains("BAD KEY"));
     }
 
     #[tokio::test]

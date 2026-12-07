@@ -6,41 +6,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_secrets(
         &self,
         request: &AppPlanRequest,
-        manifest: &AppManifest,
+        sources: &AppPlanSources<'_>,
         state: &mut StateCapture,
         permissions: &mut PermissionAccumulator,
         steps: &mut Vec<PlanStepV1>,
     ) -> Result<usize> {
-        let store = self.observed_secret_store().await?;
+        let AppPlanSources {
+            categories,
+            manifest,
+            secrets: store,
+        } = *sources;
         state.bytes("secret-manifest", Some(&serde_json::to_vec(&store)?))?;
-        state.bytes(
-            "secret-journal",
-            self.secret_journal()
-                .await?
-                .as_deref()
-                .map(|v| v.as_slice()),
-        )?;
         let mut active = BTreeSet::new();
-        let categories = if request.operation == LifecycleOperation::Uninstall {
-            Vec::new()
-        } else {
-            self.app_categories(request.target.as_deref())?
-        };
         for category in categories {
-            if request.operation == LifecycleOperation::Uninstall {
-                continue;
-            }
-            if request.operation != LifecycleOperation::Install
-                && !manifest
-                    .entries
-                    .iter()
-                    .any(|e| e.source.starts_with(&format!("app/{}/", category.name)))
-                && !store.entries.iter().any(|e| e.category == category.name)
-            {
-                continue;
-            }
             for file in &category.secret_files {
-                let target = self.secret_destination(&category, &file.target)?;
+                let target = self.secret_destination(category, &file.target)?;
                 active.insert((category.name.clone(), file.source.clone()));
                 let resource = format!("secret:{}", file.target.display());
                 let previous = store
@@ -65,8 +45,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )?;
                 let (action, diagnostic) = if target.starts_with(&self.context().shine_dir)
                     || manifest.entries.iter().any(|e| {
-                        crate::runtime::secret_files::path_key(&e.destination)
-                            == crate::runtime::secret_files::path_key(&target)
+                        e.claimed_paths().any(|p| {
+                            crate::runtime::secret_files::path_key(p)
+                                == crate::runtime::secret_files::path_key(&target)
+                        })
                     })
                     || previous.is_some_and(|e| e.target != target)
                     || store.entries.iter().any(|e| {

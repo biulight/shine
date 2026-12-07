@@ -37,6 +37,35 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
     ) -> Result<SysManagedReport> {
         let manifest = load_manifest_with_host(&self.host, &self.context.shine_dir).await?;
         let selected = self.select_managed_sys(&request, &manifest).await?;
+        let items = match &selected {
+            ManagedSysSelection::Current(items) => items.as_slice(),
+            ManagedSysSelection::Removal(_) => &[],
+        };
+        let claims = self
+            .sys_file_claims(
+                &request.os_id,
+                &manifest,
+                items.iter(),
+                request.target.as_deref(),
+            )
+            .await?;
+        let conflict = match &selected {
+            ManagedSysSelection::Current(items) => items
+                .iter()
+                .find_map(|item| claims.conflict(&request.os_id, &item.id)),
+            ManagedSysSelection::Removal(entries) => entries
+                .iter()
+                .find_map(|entry| claims.conflict(&request.os_id, &entry.item_id)),
+        };
+        if conflict == Some(crate::runtime::file_claims::SHELL_RESERVED) {
+            bail!("{}", crate::runtime::file_claims::SHELL_RESERVED_MESSAGE);
+        }
+        if conflict == Some(crate::runtime::file_claims::STATE_RESERVED) {
+            bail!("{}", crate::runtime::file_claims::STATE_RESERVED_MESSAGE);
+        }
+        if conflict.is_some() {
+            bail!("Managed items claim overlapping file or transaction paths");
+        }
         let mut state = ManagedSysState {
             manifest,
             report: SysManagedReport {
@@ -51,9 +80,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             approval,
         };
         match selected {
-            ManagedSysSelection::ReceiptOnly(record) => {
-                let selection::ReceiptOnlySelection { entry, receipt } = *record;
-                self.remove_receipt_only_sys(&request, entry, receipt, &mut state, ports)
+            ManagedSysSelection::Removal(entries) => {
+                self.remove_recorded_sys(&request, &entries, &mut state, ports)
                     .await?
             }
             ManagedSysSelection::Current(items) if !items.is_empty() => {

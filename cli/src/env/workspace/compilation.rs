@@ -11,16 +11,7 @@ pub(super) async fn compile_export_sources(
     config: &Config,
     include_secrets: bool,
 ) -> Result<SensitiveValues> {
-    let mut captured = Vec::new();
-    for path in sources {
-        if !path.is_file() {
-            continue;
-        }
-        let contents = tokio::fs::read_to_string(path)
-            .await
-            .with_context(|| format!("reading {}", path.display()))?;
-        captured.push((path.clone(), Some(Zeroizing::new(contents))));
-    }
+    let captured = capture_sources(sources).await?;
     compile_source_layers(&captured, config, include_secrets).await
 }
 
@@ -66,12 +57,28 @@ pub(super) async fn compile_source_layers(
 pub(super) type CapturedSources = Vec<(PathBuf, Option<Zeroizing<String>>)>;
 
 pub(super) async fn capture_sources(sources: &[PathBuf]) -> Result<CapturedSources> {
+    use tokio::io::AsyncReadExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a FIFO must not wait for a writer before we can inspect the file type.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
     let mut captured = Vec::new();
     for path in sources {
-        let contents = match tokio::fs::read_to_string(path).await {
-            Ok(contents) => Some(Zeroizing::new(contents)),
+        let context = || format!("reading environment source {path:?}");
+        let contents = match options.open(path).await {
+            Ok(mut file) => {
+                if !file.metadata().await.with_context(context)?.is_file() {
+                    bail!("environment source must be a regular file: {path:?}");
+                }
+                let mut contents = Zeroizing::new(String::new());
+                file.read_to_string(&mut contents)
+                    .await
+                    .with_context(context)?;
+                Some(contents)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("capturing environment source"),
+            Err(error) => return Err(error).with_context(context),
         };
         captured.push((path.clone(), contents));
     }

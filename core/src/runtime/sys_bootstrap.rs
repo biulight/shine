@@ -72,6 +72,11 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             interaction,
             observer,
         )?;
+        let mut run_manifest =
+            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        for id in &selection.item_ids {
+            run_manifest.ensure_bootstrap_item_unowned(&request.os_id, id)?;
+        }
         let previews = selection
             .item_ids
             .iter()
@@ -94,10 +99,8 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             });
         }
 
-        // Load and version-gate persistent state, and compose every selected profile input,
+        // Preflight every selected installer and profile input
         // before the first installer or administrator prompt.
-        let mut run_manifest =
-            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for item_id in &selection.item_ids {
             let item = loaded
                 .manifest
@@ -107,8 +110,15 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 .expect("Core selection references a manifest item");
             self.preflight_sys_item(&request.os_id, &loaded.root, item)?;
         }
-        let mut enabled =
-            self.enabled_sys_profile_items(&loaded.manifest, &run_manifest.entries, &request.os_id);
+        let mut profile_enabled = self
+            .enabled_profile_items(
+                &loaded.manifest,
+                &run_manifest.entries,
+                &request.os_id,
+                None,
+            )
+            .await?;
+        let mut enabled = profile_enabled.clone();
         for item_id in &selection.item_ids {
             if loaded
                 .manifest
@@ -161,15 +171,10 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             }
         }
 
-        if outcomes
+        let profile = if outcomes
             .iter()
             .any(|outcome| outcome.status != SysItemStatus::Failed)
         {
-            let mut profile_enabled = self.enabled_sys_profile_items(
-                &loaded.manifest,
-                &run_manifest.entries,
-                &request.os_id,
-            );
             for outcome in &outcomes {
                 if outcome.status != SysItemStatus::Failed
                     && loaded
@@ -188,16 +193,21 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     &loaded,
                     &profile_enabled,
                     &request.sys_shell,
-                    request.force_profile,
+                    crate::runtime::sys_profile::ProfileWrite::Bootstrap {
+                        force: request.force_profile,
+                    },
                 )
                 .await?;
-            observer.emit(RuntimeEvent::SysBootstrapOutcome(profile.clone()));
-            outcomes.push(profile);
-        }
+            observer.emit(RuntimeEvent::SysBootstrapProfileOutcome(profile.clone()));
+            Some(profile)
+        } else {
+            None
+        };
 
-        for outcome in outcomes.iter().filter(|outcome| {
-            outcome.item_id != "profile" && outcome.status != SysItemStatus::Failed
-        }) {
+        for outcome in outcomes
+            .iter()
+            .filter(|outcome| outcome.status != SysItemStatus::Failed)
+        {
             let item = loaded
                 .manifest
                 .items
@@ -220,6 +230,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     .map(|_| SystemReceipt::script()),
             });
         }
+        outcomes.extend(profile);
         super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, &run_manifest)
             .await?;
         Ok(SysBootstrapBatchReport {
@@ -247,11 +258,11 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapReport> {
-        // Keep this public single-item entry point independently safe even
-        // when a frontend does not call the batch coordinator first.
-        let _run_manifest =
+        // Recheck persistent state before each installer in the selected batch.
+        let run_manifest =
             super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let loaded = self.load_sys_preset(&request.os_id).await?;
+        run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         let item = loaded
             .manifest
             .items

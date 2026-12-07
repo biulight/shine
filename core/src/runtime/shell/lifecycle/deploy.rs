@@ -41,12 +41,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             bail!("no shell preset categories found");
         }
-        self.validate_shell_snapshot(&categories).await?;
-        let prefix = category_filter.map_or_else(
-            || "shell".to_string(),
-            |category| format!("shell/{category}"),
-        );
-
+        self.validate_shell_snapshot(&categories)?;
         let specs = self.shell_link_specs(&categories).await?;
         let planned_links = specs
             .iter()
@@ -66,14 +61,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
 
-        let scope = if selection
-            .as_ref()
-            .is_some_and(|target| target.command.is_some())
-        {
-            ShellManifestUpdateScope::Commands
-        } else {
-            ShellManifestUpdateScope::Categories
-        };
+        let scope = ShellManifestUpdateScope::for_selection(selection.as_ref());
         Ok(ShellDeploymentSelection {
             targets: ShellDeploymentTargets {
                 manifest_before,
@@ -82,7 +70,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 scope,
             },
             specs,
-            prefix,
         })
     }
 
@@ -134,91 +121,27 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         selected: ShellDeploymentSelection,
         request: &ShellLifecycleRequest,
         operation: LifecycleOperation,
-        approval: Option<&PlanApprovalV1>,
     ) -> Result<PreparedShellDelivery> {
-        let ShellDeploymentSelection {
-            targets,
-            specs,
-            prefix,
-        } = selected;
+        let ShellDeploymentSelection { targets, specs } = selected;
         let ShellDeploymentTargets {
             manifest_before,
             categories,
             planned_links,
             scope,
         } = targets;
-        let (cache_replacements, cache) =
-            if !self.context().is_external_presets && approval.is_some() {
-                self.prepare_shell_cache_replacements(&categories, &manifest_before, request.force)
-                    .await?
-            } else if self.context().is_external_presets {
-                (Vec::new(), ShellCacheReport::default())
-            } else {
-                (
-                    Vec::new(),
-                    self.reconcile_shell_cache(ShellCacheRequest {
-                        prefix,
-                        dry_run: false,
-                        remove: false,
-                        overwrite: request.force,
-                        purge: false,
-                    })
-                    .await?,
-                )
-            };
+        let (cache_replacements, cache) = if self.context().is_external_presets {
+            (Vec::new(), ShellCacheReport::default())
+        } else {
+            self.prepare_shell_cache_replacements(&categories, &manifest_before, request.force)
+                .await?
+        };
         let cache_receipts = cache_replacements
             .iter()
             .flat_map(|replacement| replacement.receipt_transitions.iter())
             .map(|transition| (transition.target.clone(), transition.desired.clone()))
             .collect::<BTreeMap<_, _>>();
-        let mut transactional_snapshot_categories = BTreeSet::new();
-        if approval.is_some()
-            && self.context().is_external_presets
-            && self.context().external_shell_mode == ExternalShellMode::Snapshot
-        {
-            for category in &categories {
-                let untransformed = category.files.iter().all(|file| {
-                    file.transforms.is_empty()
-                        && self
-                            .presets()
-                            .get(&format!(
-                                "shell/{}/{}",
-                                category.name,
-                                shell_logical_path(&file.source_rel)
-                            ))
-                            .is_none_or(|bytes| !has_template_annotation(bytes))
-                });
-                if untransformed && !self.shell_snapshot_current(&category.name).await? {
-                    transactional_snapshot_categories.insert(category.name.clone());
-                }
-            }
-        }
-        let legacy_snapshot_categories = categories
-            .iter()
-            .filter(|category| !transactional_snapshot_categories.contains(&category.name))
-            .cloned()
-            .collect::<Vec<_>>();
-        let snapshots_updated = self
-            .materialize_shell_snapshots(&legacy_snapshot_categories)
-            .await?
-            + transactional_snapshot_categories.len();
-        let scripts = categories
-            .iter()
-            .flat_map(|category| {
-                category.files.iter().map(|file| ShellScriptTemplate {
-                    source_path: self
-                        .shell_deployment_source_path(&category.name, &file.source_rel),
-                    rendered_path: self.shell_rendered_path(&category.name, &file.source_rel),
-                    display_name: format!("{}/{}", category.name, file.command_name),
-                    transforms: file.transforms.clone(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let templates = if approval.is_some() {
-            ShellTemplateReport::default()
-        } else {
-            self.render_shell_templates(&scripts).await?
-        };
+        let (transactional_snapshot_categories, snapshots_updated) =
+            self.prepare_shell_snapshots(&categories).await?;
         let mut applicable_specs = Vec::new();
         let mut foreign_commands = BTreeSet::new();
         let mut links = empty_link_report();
@@ -296,7 +219,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 self.shell_manifest_entry(category, file).await?
             };
             let all_absent = if operation == LifecycleOperation::Install
-                && approval.is_some()
                 && manifest_before.find(&target).is_none()
             {
                 let mut absent = true;
@@ -315,8 +237,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             };
             if all_absent {
                 launcher_creations.push((target, spec, desired_receipt));
-            } else if approval.is_some()
-                && let Some(previous_receipt) = manifest_before.find(&target)
+            } else if let Some(previous_receipt) = manifest_before.find(&target)
                 && *previous_receipt != desired_receipt
             {
                 let previous_spec = shell_link_spec_from_manifest_entry(previous_receipt)?;
@@ -384,7 +305,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             transactional_snapshot_categories,
             snapshots_updated,
             cache,
-            templates,
             links,
             launcher_creations,
             launcher_updates,
@@ -396,8 +316,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         prepared: PreparedShellDelivery,
         request: &ShellLifecycleRequest,
-        operation: LifecycleOperation,
-        approval: Option<&PlanApprovalV1>,
+        approval: &PlanApprovalV1,
     ) -> Result<AppliedShellDelivery> {
         let PreparedShellDelivery {
             targets,
@@ -406,7 +325,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             transactional_snapshot_categories,
             snapshots_updated,
             cache,
-            mut templates,
             mut links,
             launcher_creations,
             launcher_updates,
@@ -469,20 +387,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 receipt_transitions,
             });
         }
-        let rendered_replacements = if approval.is_some() {
-            let (replacements, report) = self
-                .prepare_shell_rendered_replacements(
-                    &manifest_categories,
-                    &manifest_before,
-                    request.force,
-                )
-                .await?;
-            templates = report;
-            replacements
-        } else {
-            Vec::new()
-        };
-        let profile_reconciliations = if approval.is_some() {
+        let (rendered_replacements, templates) = self
+            .prepare_shell_rendered_replacements(
+                &manifest_categories,
+                &manifest_before,
+                request.force,
+            )
+            .await?;
+        let profile_reconciliations = {
             let mut planned_manifest = manifest_before.clone();
             let mut planned_entries = Vec::new();
             for category in &manifest_categories {
@@ -498,35 +410,17 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     planned_entries.push(entry);
                 }
             }
-            let selected_categories = manifest_categories
-                .iter()
-                .map(|category| category.name.clone())
-                .collect::<BTreeSet<_>>();
-            let selected_targets = planned_entries
-                .iter()
-                .map(|entry| format!("shell/{}/{}", entry.category, entry.command))
-                .collect::<BTreeSet<_>>();
-            match scope {
-                ShellManifestUpdateScope::Categories => {
-                    planned_manifest.replace_categories(&selected_categories, planned_entries)
-                }
-                ShellManifestUpdateScope::Commands => {
-                    planned_manifest.replace_targets(&selected_targets, planned_entries)
-                }
-            }
+            planned_manifest.replace_selection(scope, &manifest_categories, planned_entries);
             self.prepare_shell_profile_reconciliation(
                 &manifest_before,
                 &planned_manifest,
                 false,
-                operation == LifecycleOperation::Install && request.force,
                 &[],
             )
             .await?
-        } else {
-            Vec::new()
         };
-        let shell_execution = if let Some(approval) = approval {
-            self.reconcile_shell_launchers_approved(
+        let shell_execution = self
+            .reconcile_shell_launchers_approved(
                 ShellSharedReplacements {
                     caches: &cache_replacements,
                     snapshots: &snapshot_replacements,
@@ -542,10 +436,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 &[],
                 approval,
             )
-            .await?
-        } else {
-            None
-        };
+            .await?;
         links.created.extend(
             launcher_creations.iter().map(|(_, spec, _)| {
                 command_path_for_name(&self.context().bin_dir, &spec.link_name)
@@ -563,19 +454,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .await?;
             self.commit_shell_launcher_operation(execution).await?;
         }
-        let manifest_after =
-            load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let mut source_commands = manifest_after
-            .entries
-            .iter()
-            .filter(|entry| entry.needs_source)
-            .map(|entry| entry.command.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        source_commands.sort();
-        let profile_force = operation == LifecycleOperation::Install && request.force;
-        let profile = if approval.is_some() {
+        let profile = {
             let managed = crate::runtime::managed_shell_profile_path(
                 &self.context().shine_dir,
                 self.context().shell,
@@ -597,13 +476,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     PathUpdateStatus::Updated,
                 ),
             }
-        } else {
-            self.install_shell_profile(
-                &self.context().shell_config_paths,
-                profile_force,
-                &source_commands,
-            )
-            .await?
         };
         Ok(AppliedShellDelivery {
             targets: ShellDeploymentTargets {

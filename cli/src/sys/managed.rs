@@ -180,7 +180,7 @@ pub(crate) async fn managed_inspection(
     managed_inspection_for_os(service, &os_id).await
 }
 
-pub(super) async fn managed_inspection_for_os(
+async fn managed_inspection_for_os(
     service: &crate::core_runtime::ConfiguredFrontend,
     os_id: &str,
 ) -> Result<shine_core::frontend::SysInspection> {
@@ -262,6 +262,7 @@ async fn run_managed_for_os_with_reporter(
                 [plan],
                 yes,
                 matches!(output_mode, ManagedOutputMode::Upgrade { verbose: true }),
+                false,
             )
             .await?
         } else {
@@ -275,7 +276,11 @@ async fn run_managed_for_os_with_reporter(
             .await;
     }
 
-    let runtime = crate::core_runtime::from_config(config).await?;
+    let runtime = if operation == LifecycleOperation::Uninstall {
+        crate::core_runtime::from_config_for_cleanup(config).await?
+    } else {
+        crate::core_runtime::from_config(config).await?
+    };
     let mut observer = ManagedObserver {
         reporter,
         action,
@@ -347,25 +352,27 @@ fn finish_managed_report(
             )));
     }
     let show_all = output_mode.show_all_outcomes();
-    let label_width = core
-        .items
-        .iter()
-        .filter(|outcome| should_print_managed_outcome(show_all, outcome.status))
+    let visible = core.items.iter().filter(|outcome| {
+        should_print_managed_outcome(show_all, outcome.status)
+            && !(matches!(output_mode, ManagedOutputMode::Upgrade { verbose: false })
+                && outcome.status == SysItemStatus::Updated
+                && outcome.logs.is_empty())
+    });
+    let label_width = visible
+        .clone()
         .map(|outcome| console::measure_text_width(&crate::output::escape_controls(&outcome.label)))
         .max()
         .unwrap_or(0)
         .max(14);
-    for outcome in &core.items {
-        if should_print_managed_outcome(show_all, outcome.status) {
-            observer.begin();
-            emit_item_outcome(
-                observer.reporter,
-                outcome,
-                label_width,
-                observer.action,
-                observer.dry_run,
-            );
-        }
+    for outcome in visible {
+        observer.begin();
+        emit_item_outcome(
+            observer.reporter,
+            outcome,
+            label_width,
+            observer.action,
+            observer.dry_run,
+        );
     }
     Ok((core.summary, core.lifecycle))
 }
@@ -600,7 +607,7 @@ mod tests {
     fn managed_result_rows_share_the_visible_labels_width() {
         for mode in [
             ManagedOutputMode::Explicit,
-            ManagedOutputMode::Upgrade { verbose: false },
+            ManagedOutputMode::Upgrade { verbose: true },
         ] {
             let items = [
                 ("Short", SysItemStatus::Updated),

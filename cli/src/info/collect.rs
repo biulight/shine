@@ -83,7 +83,7 @@ pub(super) async fn collect_shell_files(
 ) -> Result<Vec<ShellInfoFile>> {
     Ok(shell_info_files_from_inspections(
         service
-            .inspect_shells()
+            .inspect_shell_statuses()
             .await
             .map_err(shine_core::frontend::FrontendServiceError::into_source)?
             .files,

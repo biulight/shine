@@ -93,11 +93,52 @@ async fn source_notes_and_app_paths_follow_the_captured_overlay() {
             notes.contains(&crate::colors::presets_overlay_note(&overlay)),
             has_overlay
         );
-        let frontend = capture.into_frontend(&config).await.unwrap();
+        let frontend = capture.frontend(&config).await.unwrap();
         let inspection = frontend.inspect_apps(vec!["demo".into()]).await.unwrap();
         assert_eq!(inspection.files.len(), 1);
         assert_eq!(&inspection.files[0].source_path, expected_source);
         assert_eq!(inspection.files[0].desired_content.as_deref(), Some(bytes));
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn compatibility_accounts_for_the_managed_mirror_under_a_manual_overlay() {
+    let root = crate::test_support::make_temp_dir("update-managed-mirror").await;
+    let mirror = root.join("overlay");
+    let manual = root.join("manual");
+    for dir in [&mirror, &manual] {
+        let category = dir.join("app/demo");
+        std::fs::create_dir_all(&category).unwrap();
+        std::fs::write(
+            category.join("shine.toml"),
+            "dest='~/demo'\n[[files]]\nsource='config.txt'\n",
+        )
+        .unwrap();
+        std::fs::write(category.join("config.txt"), b"data").unwrap();
+    }
+    let config = Config::new_for_test(&root)
+        .with_presets_overlay_git(Some("https://example.invalid/overlay.git".into()), None);
+    for (selected, managed) in [(&mirror, true), (&manual, false)] {
+        let config = config
+            .clone()
+            .with_presets_overlay_dir_override(Some(selected.clone()));
+        let capture = UpdatePresets::capture(&config).await.unwrap();
+        let plan = crate::preset_migration::compatibility_from_snapshot(
+            &capture.snapshot,
+            &capture.managed_roots,
+            Some("app/demo"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "managed_overlay_read_only"),
+            managed
+        );
+        assert_eq!(plan.edits.is_empty(), managed);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

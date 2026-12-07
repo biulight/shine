@@ -13,6 +13,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
         let mut legacy_categories = self
             .shell_categories_or_missing(selection.as_ref().map(|target| target.category))?
@@ -127,6 +128,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
         for entry in selected_entries {
             let target = format!("shell/{}/{}", entry.category, entry.command);

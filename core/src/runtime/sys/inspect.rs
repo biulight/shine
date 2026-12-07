@@ -30,10 +30,13 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         if recorded.is_empty() {
             return Ok((installed, Vec::new(), lifecycle));
         }
-        let loaded = self.load_sys_preset(os_id).await?;
+        let items = self
+            .load_optional_sys_preset(os_id)?
+            .map(|preset| preset.manifest.items)
+            .unwrap_or_default();
         let mut updates = Vec::new();
         for entry in recorded {
-            let Some(item) = loaded.manifest.items.iter().find(|item| {
+            let Some(item) = items.iter().find(|item| {
                 item.id == entry.item_id
                     && item.mode == SysItemMode::Managed
                     && item.driver != SysDriverKind::Script
@@ -49,36 +52,59 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 );
                 continue;
             };
-            let details = self.managed_update_details(os_id, item, entry.receipt.as_ref())?;
-            if details.is_empty() {
-                lifecycle.push(LifecycleOutcomeV1::new(
-                    format!("sys/{}", item.id),
-                    None::<String>,
-                    LifecycleStatus::Unchanged,
-                    [],
-                ));
-            } else {
-                lifecycle.push(LifecycleOutcomeV1::new(
-                    format!("sys/{}", item.id),
-                    None::<String>,
-                    LifecycleStatus::Pending,
-                    [
-                        LifecycleEffect::ResourceWritePreviewed,
-                        LifecycleEffect::ReceiptWritePreviewed,
-                    ],
-                ));
-                updates.push(SysUpdateRow {
-                    item_id: item.id.clone(),
-                    label: item.label.clone(),
-                    details,
-                });
-            }
+            let (update, outcome) = self.inspect_managed_sys_item(item, entry)?;
+            lifecycle.push(outcome);
+            updates.extend(update);
         }
         Ok((installed, updates, lifecycle))
     }
 }
 
 impl<H> CoreRuntime<H> {
+    /// Compare one managed item with its recorded state using the captured preset.
+    pub fn inspect_managed_sys_item(
+        &self,
+        item: &SysItem,
+        entry: &SysRunEntry,
+    ) -> Result<(Option<SysUpdateRow>, LifecycleOutcomeV1)> {
+        let mut details =
+            self.managed_update_details(&entry.os_id, item, entry.receipt.as_ref())?;
+        let resource_changes = !details.is_empty();
+        if let Some(SystemReceipt::ManagedFile(file)) = &entry.receipt
+            && item.driver == SysDriverKind::ManagedFile
+            && file.privileged != item.requires_admin
+        {
+            details.push(format!(
+                "Administrator access: {} -> {}",
+                file.privileged, item.requires_admin
+            ));
+        }
+        let target = format!("sys/{}", item.id);
+        if details.is_empty() {
+            return Ok((
+                None,
+                LifecycleOutcomeV1::new(target, None::<String>, LifecycleStatus::Unchanged, []),
+            ));
+        }
+        let outcome = LifecycleOutcomeV1::new(
+            target,
+            None::<String>,
+            LifecycleStatus::Pending,
+            resource_changes
+                .then_some(LifecycleEffect::ResourceWritePreviewed)
+                .into_iter()
+                .chain([LifecycleEffect::ReceiptWritePreviewed]),
+        );
+        Ok((
+            Some(SysUpdateRow {
+                item_id: item.id.clone(),
+                label: item.label.clone(),
+                details,
+            }),
+            outcome,
+        ))
+    }
+
     fn managed_update_details(
         &self,
         os_id: &str,

@@ -580,7 +580,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 changed |= restored_shared_receipts.contains(&action.action_id);
                 for file in files.iter().rev() {
-                    match assess_shell_profile_file_recovery(self.host(), file, committed).await? {
+                    match assess_shell_profile_file_recovery(
+                        self.host(),
+                        file,
+                        journal.profile_phase(action, file),
+                    )
+                    .await?
+                    {
                         ShellProfileFileRecoveryAssessment::Stable => {}
                         ShellProfileFileRecoveryAssessment::RestoreWholeMoved => {
                             self.host()
@@ -616,6 +622,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::RestoreSentinel => {
+                            if journal.restoring_sentinels.insert(file.destination.clone()) {
+                                save_shell_operation_journal(
+                                    self.host(),
+                                    &self.context().shine_dir,
+                                    journal,
+                                )
+                                .await?;
+                            }
                             restore_shell_profile_sentinel(self.host(), file).await?;
                             changed = true;
                         }

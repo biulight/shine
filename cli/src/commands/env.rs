@@ -308,14 +308,36 @@ pub enum EnvProxySubcommand {
         project: bool,
     },
     #[command(hide = true)]
-    Exec {
-        #[arg(long)]
-        target: PathBuf,
-        #[arg(value_name = "COMMAND")]
-        command: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
+    Exec(EnvProxyExecCommand),
+}
+
+#[derive(Args, Debug)]
+pub struct EnvProxyExecCommand {
+    #[arg(long)]
+    pub target: PathBuf,
+    // The launcher supplies the command first. Once it is consumed, even a
+    // leading --help or -- belongs to the target, including with older launchers.
+    #[arg(
+        value_name = "COMMAND_AND_ARGS",
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    invocation: Vec<OsString>,
+}
+
+impl EnvProxyExecCommand {
+    pub(crate) fn invocation(&self) -> anyhow::Result<(&str, &[OsString])> {
+        use anyhow::Context;
+        let (name, args) = self
+            .invocation
+            .split_first()
+            .context("missing proxy command")?;
+        Ok((
+            name.to_str().context("proxy command name must be UTF-8")?,
+            args,
+        ))
+    }
 }
 
 #[derive(Args, Debug)]

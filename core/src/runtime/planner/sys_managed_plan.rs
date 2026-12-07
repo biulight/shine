@@ -5,11 +5,10 @@ use super::*;
 impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
     pub async fn plan_managed_sys(&self, request: SysManagedPlanRequest) -> Result<PlanV1> {
         validate_sys_request(&request)?;
-        let sys_manifest_path = format!("sys/{}/shine.toml", request.os_id);
-        let loaded = if self.presets().get(&sys_manifest_path).is_some() {
-            Some(self.load_sys_preset(&request.os_id).await?)
-        } else {
+        let loaded = if request.operation == LifecycleOperation::Uninstall {
             None
+        } else {
+            self.load_optional_sys_preset(&request.os_id)?
         };
         let mut state = StateCapture::new("sys", request.operation)?;
         capture_request_mode(&mut state, request.target.as_deref(), false, false, false)?;
@@ -24,14 +23,6 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
         state.public("os-id", &request.os_id)?;
         let (manifest, manifest_bytes) =
             load_sys_manifest(self.host(), &self.context().shine_dir).await?;
-        let enabled = manifest
-            .entries
-            .iter()
-            // Managed-file/split-DNS receipts participate even without a Shell profile.
-            // Keep the same installed set as select_managed_sys at execution time.
-            .filter(|entry| entry.os_id == request.os_id && entry.managed)
-            .map(|entry| entry.item_id.as_str())
-            .collect::<BTreeSet<_>>();
         capture_manifest_selection(
             &mut state,
             "manifest:sys",
@@ -78,40 +69,20 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                         .as_ref()
                         .is_none_or(|target| entry.item_id == *target)
             }) {
-                let item = loaded
-                    .as_ref()
-                    .and_then(|loaded| {
-                        loaded
-                            .manifest
-                            .items
-                            .iter()
-                            .find(|item| item.id == entry.item_id)
-                    })
-                    .cloned();
-                candidates.push((item, Some(entry.clone())));
+                candidates.push((None, Some(entry.clone())));
             }
         } else if let Some(loaded) = &loaded {
-            for item in loaded.manifest.items.iter().filter(|item| {
-                item.mode == SysItemMode::Managed
-                    && request.target.as_ref().map_or_else(
-                        || {
-                            request.operation != LifecycleOperation::Upgrade
-                                || enabled.contains(item.id.as_str())
-                        },
-                        |target| item.id == *target,
-                    )
-            }) {
+            for item in manifest.selected_managed_items(
+                &request.os_id,
+                request.target.as_deref(),
+                &loaded.manifest.items,
+            ) {
                 let entry = manifest
                     .entries
                     .iter()
                     .find(|entry| entry.os_id == request.os_id && entry.item_id == item.id)
                     .cloned();
-                if request.operation == LifecycleOperation::Install
-                    || entry.is_some()
-                    || request.target.is_some()
-                {
-                    candidates.push((Some(item.clone()), entry));
-                }
+                candidates.push((Some(item.clone()), entry));
             }
         }
         if request.target.is_some() && candidates.is_empty() {
@@ -121,6 +92,18 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
             );
         }
 
+        let claims = self
+            .sys_file_claims(
+                &request.os_id,
+                &manifest,
+                candidates
+                    .iter()
+                    .filter(|_| request.operation != LifecycleOperation::Uninstall)
+                    .filter_map(|(item, _)| item.as_ref()),
+                request.target.as_deref(),
+            )
+            .await?;
+        let mut changes_resource = false;
         for (item, entry) in candidates {
             let item_id = item
                 .as_ref()
@@ -128,6 +111,13 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 .or_else(|| entry.as_ref().map(|entry| entry.item_id.as_str()))
                 .unwrap_or("unknown");
             let target = format!("sys/{item_id}");
+            if let Some(code) = claims.conflict(&request.os_id, item_id) {
+                steps.push(
+                    PlanStepV1::new(&target, None::<String>, PlanActionV1::Blocked)
+                        .with_diagnostic_code(code),
+                );
+                continue;
+            }
             let mut item_permissions = PermissionAccumulator::default();
             if let Some(item) = &item {
                 item_permissions.declaration_without_opaque_code(
@@ -207,6 +197,7 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                     );
                 }
             }
+            let mut receipt_only = false;
             let action = if request.operation == LifecycleOperation::Uninstall {
                 match previous {
                     Some(receipt) => {
@@ -252,7 +243,7 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                     PlanActionV1::Preserve
                 } else {
                     let item = item.as_ref().expect("checked managed Sys item");
-                    let desired_current = sys_item_current(
+                    let desired = sys_desired_state(
                         self,
                         &request.os_id,
                         item,
@@ -262,12 +253,20 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                         &mut item_permissions,
                     )
                     .await?;
-                    if desired_current {
-                        PlanActionV1::None
-                    } else if previous.is_some() {
-                        PlanActionV1::Update
-                    } else {
-                        PlanActionV1::Create
+                    match desired {
+                        SysDesiredState::Current => PlanActionV1::None,
+                        SysDesiredState::ReceiptOnly => {
+                            receipt_only = true;
+                            item_permissions
+                                .required
+                                .retain(|p| !matches!(p, PermissionV1::Filesystem { .. }));
+                            item_permissions.filesystem_review.clear();
+                            PlanActionV1::Update
+                        }
+                        SysDesiredState::ChangeResource if previous.is_some() => {
+                            PlanActionV1::Update
+                        }
+                        SysDesiredState::ChangeResource => PlanActionV1::Create,
                     }
                 }
             };
@@ -292,6 +291,11 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 item_permissions.required.clear();
                 item_permissions.filesystem_review.clear();
             }
+            changes_resource |= !receipt_only
+                && matches!(
+                    action,
+                    PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove
+                );
             permissions.merge(item_permissions);
             steps.push(step);
         }
@@ -307,6 +311,8 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 "sys-manifest.toml",
                 request.operation,
             );
+        }
+        if changes_resource {
             for access in [FilesystemAccessV1::Write, FilesystemAccessV1::Remove] {
                 permissions.implicit_for(
                     PermissionV1::Filesystem {

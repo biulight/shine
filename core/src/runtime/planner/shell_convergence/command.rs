@@ -82,6 +82,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
         let delivery = self.desired_shell_delivery(&category.name, file, layout)?;
         let desired_spec = &delivery.spec;

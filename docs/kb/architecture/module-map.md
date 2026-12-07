@@ -31,6 +31,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/env.rs` | Strict structured Shell/App input declarations and derived environment permissions; separate string mapping protocol for launchers and `env run --with` |
 | `core/src/trust.rs` | Versioned target-local external-code trust grants, exact matching, and stale-scope decisions |
 | `core/src/runtime/` | Internal Core runtime facade, immutable preset inputs, host ports, in-memory host, domain models, manifests, and migrated executors |
+| `core/src/runtime/preset_tree.rs` | Directory-relative preset traversal and same-handle file observations for runtime capture and authoring |
 | `core/src/runtime/bootstrap.rs` | CLI/UI-shared, host-backed external/overlay discovery and immutable snapshot construction |
 | `core/src/runtime/host.rs` | Observation-only filesystem/split-DNS ports plus inheriting filesystem, scoped operation-lock, process, privileged, and system mutation ports |
 | `core/src/runtime/launcher.rs` | Borrowed launcher inputs, shared resource preparation, exact comparison, Host installation and ownership probes |
@@ -40,11 +41,12 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/operation_lock.rs` | Persistent OS file locks and configuration-scoped App/Shell/Sys lifecycle serialization |
 | `core/src/runtime/tests/` | Test-only runtime harness and regressions spanning domain modules; `lifecycle_concurrency.rs` covers receipt preservation and approval revalidation under contention |
 | `core/src/runtime/tests/privileged_contracts.rs` | Shared App/Sys consumer regression probe delegates IO to InMemoryHost and checks guard lifetime across backup restoration, failure and cancellation |
+| `tests/architecture.rs` | Workspace source checks across the CLI and Core crate boundaries |
 | `core/src/runtime/tests/harness.rs`, `core/tests/runtime_boundary.rs` | Captured-input and virtual-state harnesses exercise production Frontend App/Shell inspection and assert read-only Host operations |
 | `core/src/runtime/tests/refactoring_contracts.rs` | Cross-module App static/generator receipt preservation and Shell read-only interruption/recovery/retry contracts |
 | `core/src/runtime/process_scope.rs` | Isolated-process cancellation guard and scoped Unix foreground-terminal handoff |
 | `core/src/runtime/review_path.rs` | Shared root-aware path identity encoding for planners and App/Shell/Sys action executors |
-| `core/src/runtime/path_text.rs` | Existing preset component spelling, author-home path detection and Windows verbatim-prefix removal; no filesystem validation or approval identity encoding |
+| `core/src/runtime/path_text.rs` | Preset snapshot key formatting, category-relative source path normalization, author-home path detection and Windows verbatim-prefix removal |
 | `core/src/runtime/planner.rs` | Pure Plan request types and shared observation/permission accumulators; domain methods live in `planner/` |
 | `core/src/runtime/planner/{app_plan,app_convergence,app_file_plan,app_stale_plan,app_specialized,app_code}.rs` | App lifecycle orchestration, per-file convergence, stale receipt assessment, refresh/artifacts and triggered code |
 | `core/src/runtime/planner/app_file_plan/{generated,static_file}.rs` | Generated/static permission and step projection after the shared ownership preflight; captured facts remain local to one planning call |
@@ -88,6 +90,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/app/lifecycle/{install,remove}.rs` | App preparation, per-file apply/receipt commit and finalization; caller retains lifecycle lock and exact approval |
 | `core/src/runtime/app/refresh.rs` | Direct orchestration of explicit refresh; per-file continuation and final receipt-before-hook completion under the approved caller |
 | `core/src/runtime/app/refresh_selection.rs` | Shared pure generated-file selection and exact receipt admission for planning and execution; each caller retains fresh capture and error ordering |
+| `core/src/runtime/app/cache.rs` | Cache boundaries and per-category cleanup scopes for App planning |
 | `core/src/runtime/app/upgrade.rs` | Upgrade phases under the lifecycle lock; typed unjournaled/update/relocation completion retains transaction guards through receipt save and commit |
 | `core/src/runtime/shell_launch.rs` | Installed-receipt Live Bun preparation under the operation lock; typed launch description |
 | `core/src/runtime/app_metadata.rs` | App snapshot parsing and effective destinations, including legacy `shine-dest` compatibility and shared parent-component rejection |
@@ -109,7 +112,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/sys_bootstrap/{detection,execution}.rs` | Captured-context presence probes and bounded installer execution/result classification respectively |
 | `core/src/runtime/sys_dpkg.rs` | Shared observation-only dpkg status interpretation for bootstrap planning and detection |
 | `core/src/runtime/sys_profile/` | Sys profile facade, composition and phase-sentinel/BOM handling in `compose.rs` and `blocks.rs` |
-| `core/src/runtime/sys_profile/{files,reconcile,merge,three_way}.rs` | Profile observations and EOL normalization, ordered writes, bounded Git adapter and pure fallback merge respectively |
+| `core/src/runtime/sys_profile/{files,reconcile,three_way,owner}.rs` | Profile observations and EOL normalization, ordered writes, in-memory three-way merge and account-wide profile ownership respectively |
 | `core/src/runtime/validation.rs` | Stable V1 diagnostics/report facade and ordered all-platform validation orchestration |
 | `core/src/runtime/validation/{source,permissions,destinations,sys}.rs` | Observation-only scope capture; target-local permission diagnostics; portable destination paths; snapshot-only Sys references and metadata |
 | `core/src/runtime/metadata_diagnostic.rs` | Typed metadata error origins mapped to stable validation codes; message prose is not a classifier |
@@ -152,7 +155,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `cli/src/platform.rs` | Platform classification shared across command domains |
 | `cli/src/privilege.rs` | Cross-platform administrator/elevation orchestration |
 | `cli/src/proc.rs` | Small domain-neutral subprocess helpers |
-| `cli/src/persist.rs` | Compatibility re-export of Core persistence helpers |
+| `cli/src/persist.rs` | Core persistence re-exports and shared native output path resolution for Preset and dotenv exports |
 | `core/src/shell_quote.rs` | Internal POSIX and PowerShell literal encoding shared by CLI and runtime; no validation, path expansion or execution policy |
 | `cli/src/shell_quote.rs` | Copy-paste-safe program and argument display policy over Core literal encoding |
 | `cli/src/version.rs` | Version string formatting |
@@ -250,7 +253,7 @@ execution primitives and transforms live in `core/src/install/`.
 | `cli/src/config/env_layer.rs` | Env value parsing, removed-file diagnosis and override persistence |
 | `cli/src/config/env_resolution.rs` | Raw six-layer env resolution, input snapshots and independent value/description provenance |
 | `cli/src/config/env_write.rs` | Explicit write targets, preflight, snapshot checks and shared per-target config locks |
-| `cli/src/presets.rs` | Pristine embedded assets plus explicit `PresetAssetReader` overlay enumeration/reads and full export; pristine embedded prefix copy; shared safe output publication; removal belongs to the Core lifecycle and Shell discovery to Core metadata |
+| `cli/src/presets.rs`, `cli/src/presets/` | Embedded asset selection, prefix copy and output publication. `overlay.rs` owns directory-relative source reads. `destinations.rs` resolves export name collisions on the target filesystem. |
 | `cli/src/preset_commands.rs` | Preset copy/export/link/unlink/overlay commands |
 | `tests/builtin_presets.rs`, `tests/builtin_presets/` | Built-in preset contracts: inventory, App destinations, Shell scripts, Sys Plans and public capability-document parity through production interfaces |
 | `tests/source_package.rs` | Cargo source-package include-policy regression with required files and dependency-tree sentinels |
@@ -295,7 +298,7 @@ Config discovery priority is documented as a behavioral contract in
 | `cli/src/env/catalog.rs` | Known variable metadata |
 | `cli/src/env/identity.rs` | age identity generation and recipient inspection |
 | `cli/src/env/upgrade.rs` | Compatibility entry point returning an empty report; Shell and App upgrades own template updates |
-| `cli/src/env/proxy.rs` | Transparent command proxy rules, complete installation transaction and execution; migrated tests use production owners |
+| `cli/src/env/proxy.rs`, `cli/src/env/proxy/rules.rs` | Transparent proxy installation and execution, with targeted TOML edits for proxy rules |
 | `cli/src/env/broker.rs`, `env/broker/{model,policy,store,commands}.rs` | Stable broker facade/DTOs, pure exact policy matching, private locked persistence and CLI commands; `env/mod.rs` owns reserved SSH keys |
 | `cli/src/secret/mod.rs` | Backend-independent tagged ciphertext router |
 | `cli/src/env/workspace/local_cache.rs` | Personal workspace hybrid preference and encrypted per-backend compilation cache; excluded from broker snapshots |

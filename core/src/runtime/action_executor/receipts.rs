@@ -2,6 +2,24 @@
 
 use super::*;
 
+pub(super) async fn load_app_manifest_for_action(
+    host: &impl FileSystemObservationHost,
+    shine_dir: &Path,
+    action: &crate::action::DeclarativeActionV1,
+) -> Result<AppManifest> {
+    let (manifest, _) = load_app_manifest_receipts(host, shine_dir).await?;
+    let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
+    let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
+    crate::runtime::file_claims::ReservedPaths::new(host, shine_dir)
+        .await?
+        .exclude(host, &paths)
+        .await?;
+    if let Some(code) = claims.conflict(host, &paths).await? {
+        bail!("App file ownership conflict ({code})");
+    }
+    Ok(manifest)
+}
+
 pub(super) async fn load_app_manifest_receipts(
     host: &impl FileSystemObservationHost,
     shine_dir: &Path,
@@ -21,9 +39,9 @@ pub(super) fn matching_app_receipt(
     manifest: &AppManifest,
     action: &crate::action::DeclarativeActionV1,
 ) -> bool {
-    let source = action_source_identity(action);
     manifest
-        .find_by_source(&source)
+        .find_by_source(&action_source_identity(action))
+        .filter(|entry| manifest.receipt_conflict(entry).is_none())
         .is_some_and(|entry| match &action.kind {
             ActionKindV1::CreateManagedFile {
                 destination,
@@ -77,6 +95,7 @@ pub(super) fn matching_app_receipt(
                     && entry.requires_admin == *desired_requires_admin
             }
             ActionKindV1::RelocateManagedJson {
+                personal_keys,
                 desired_destination,
                 desired_managed_hash,
                 desired_managed_keys,
@@ -89,11 +108,13 @@ pub(super) fn matching_app_receipt(
                     && entry.install_strategy
                         == AppInstallStrategy::JsonMerge {
                             managed_keys: desired_managed_keys.clone(),
+                            personal_keys: personal_keys.clone(),
                         }
                     && entry.uses_env == *desired_uses_env
                     && !entry.requires_admin
             }
             ActionKindV1::MergeManagedJson {
+                personal_keys,
                 destination,
                 desired_managed_hash,
                 managed_keys,
@@ -105,6 +126,7 @@ pub(super) fn matching_app_receipt(
                     && entry.install_strategy
                         == AppInstallStrategy::JsonMerge {
                             managed_keys: managed_keys.clone(),
+                            personal_keys: personal_keys.clone(),
                         }
                     && !entry.requires_admin
             }
@@ -133,6 +155,10 @@ pub(super) fn matching_previous_app_receipt(
     manifest: &AppManifest,
     action: &crate::action::DeclarativeActionV1,
 ) -> bool {
+    let receipt = manifest
+        .find_by_source(&action_source_identity(action))
+        .filter(|entry| manifest.receipt_conflict(entry).is_none());
+
     if let ActionKindV1::RelocateManagedFile {
         previous_destination,
         previous_backup,
@@ -142,8 +168,7 @@ pub(super) fn matching_previous_app_receipt(
         ..
     } = &action.kind
     {
-        let source = action_source_identity(action);
-        return manifest.find_by_source(&source).is_some_and(|entry| {
+        return receipt.is_some_and(|entry| {
             entry.destination == *previous_destination
                 && entry.content_hash == *previous_hash
                 && entry.backup.as_ref() == previous_backup.as_ref().map(|backup| &backup.path)
@@ -153,6 +178,7 @@ pub(super) fn matching_previous_app_receipt(
         });
     }
     if let ActionKindV1::RelocateManagedJson {
+        previous_personal_keys,
         previous_destination,
         previous_receipt_hash,
         previous_managed_keys,
@@ -160,39 +186,44 @@ pub(super) fn matching_previous_app_receipt(
         ..
     } = &action.kind
     {
-        let source = action_source_identity(action);
-        return manifest.find_by_source(&source).is_some_and(|entry| {
+        return receipt.is_some_and(|entry| {
             entry.destination == *previous_destination
                 && entry.content_hash == *previous_receipt_hash
                 && entry.backup.is_none()
                 && entry.install_strategy
                     == AppInstallStrategy::JsonMerge {
                         managed_keys: previous_managed_keys.clone(),
+                        personal_keys: previous_personal_keys.clone(),
                     }
                 && entry.uses_env == *previous_uses_env
                 && !entry.requires_admin
         });
     }
     if let ActionKindV1::MergeManagedJson {
+        previous_strategy,
+        personal_keys,
         destination,
         previous_receipt_hash: Some(previous_receipt_hash),
         managed_keys,
         ..
     } = &action.kind
     {
-        let source = action_source_identity(action);
-        return manifest.find_by_source(&source).is_some_and(|entry| {
+        return receipt.is_some_and(|entry| {
             entry.destination == *destination
                 && entry.content_hash == *previous_receipt_hash
                 && entry.backup.is_none()
                 && entry.install_strategy
-                    == AppInstallStrategy::JsonMerge {
-                        managed_keys: managed_keys.clone(),
-                    }
+                    == previous_strategy
+                        .clone()
+                        .unwrap_or_else(|| AppInstallStrategy::JsonMerge {
+                            managed_keys: managed_keys.clone(),
+                            personal_keys: personal_keys.clone(),
+                        })
                 && !entry.requires_admin
         });
     }
     if let ActionKindV1::RemoveManagedJson {
+        personal_keys,
         destination,
         receipt_managed_hash,
         managed_keys,
@@ -200,14 +231,14 @@ pub(super) fn matching_previous_app_receipt(
         ..
     } = &action.kind
     {
-        let source = action_source_identity(action);
-        return manifest.find_by_source(&source).is_some_and(|entry| {
+        return receipt.is_some_and(|entry| {
             entry.destination == *destination
                 && entry.content_hash == *receipt_managed_hash
                 && entry.backup.is_none()
                 && entry.install_strategy
                     == AppInstallStrategy::JsonMerge {
                         managed_keys: managed_keys.clone(),
+                        personal_keys: personal_keys.clone(),
                     }
                 && entry.uses_env == *uses_env
                 && !entry.requires_admin
@@ -276,8 +307,7 @@ pub(super) fn matching_previous_app_receipt(
         }
         _ => return false,
     };
-    let source = action_source_identity(action);
-    manifest.find_by_source(&source).is_some_and(|entry| {
+    receipt.is_some_and(|entry| {
         entry.destination == *destination
             && entry.content_hash == *original_hash
             && entry.backup.as_ref() == previous_backup
@@ -327,6 +357,7 @@ pub(super) fn previous_removed_app_receipt(
             requires_admin,
         ),
         ActionKindV1::RemoveManagedJson {
+            personal_keys,
             destination,
             receipt_managed_hash,
             managed_keys,
@@ -340,6 +371,7 @@ pub(super) fn previous_removed_app_receipt(
                 content_hash: *receipt_managed_hash,
                 install_strategy: AppInstallStrategy::JsonMerge {
                     managed_keys: managed_keys.clone(),
+                    personal_keys: personal_keys.clone(),
                 },
                 uses_env: *uses_env,
                 requires_admin: false,
@@ -393,9 +425,9 @@ pub(super) fn removed_app_receipt_committed(
     };
     let source = action_source_identity(action);
     manifest.find_by_source(&source).is_none()
-        && manifest.find_by_dest(destination).is_none()
-        && manifest.find_by_dest(rollback).is_none()
-        && backup.is_none_or(|backup| manifest.find_by_dest(backup).is_none())
+        && !manifest.claims_path(destination)
+        && !manifest.claims_path(rollback)
+        && backup.is_none_or(|backup| !manifest.claims_path(backup))
 }
 
 pub(super) fn removal_receipt_conflict(
@@ -415,64 +447,65 @@ pub(super) fn removal_receipt_conflict(
     }
     !(matching_previous_app_receipt(manifest, action)
         || removed_app_receipt_committed(manifest, action))
-        || manifest.find_by_dest(rollback).is_some()
+        || manifest.claims_path(rollback)
 }
 
 pub(super) fn conflicting_app_receipt(
     manifest: &AppManifest,
     action: &crate::action::DeclarativeActionV1,
 ) -> bool {
-    if let ActionKindV1::RelocateManagedFile {
-        previous_destination,
-        previous_backup,
-        previous_rollback,
-        desired_destination,
-        ..
-    } = &action.kind
-    {
+    // A matching destination receipt permits cleanup only while all other
+    // paths touched by this action remain available to the operation.
+    let relocation_paths = match &action.kind {
+        ActionKindV1::RelocateManagedFile {
+            previous_destination,
+            previous_backup,
+            previous_rollback,
+            desired_destination,
+            ..
+        } => Some((
+            previous_destination,
+            previous_backup.as_ref().map(|b| &b.path),
+            previous_rollback,
+            desired_destination,
+        )),
+        ActionKindV1::RelocateManagedJson {
+            previous_destination,
+            previous_rollback,
+            desired_destination,
+            ..
+        } => Some((
+            previous_destination,
+            None,
+            previous_rollback,
+            desired_destination,
+        )),
+        _ => None,
+    };
+    if let Some((previous, backup, rollback, desired)) = relocation_paths {
         if !matching_app_receipt(manifest, action)
             && !matching_previous_app_receipt(manifest, action)
         {
             return true;
         }
         let source = action_source_identity(action);
-        return manifest.entries.iter().any(|entry| {
-            entry.source != source
-                && std::iter::once(entry.destination.as_path())
-                    .chain(entry.backup.iter().map(PathBuf::as_path))
-                    .any(|claimed| {
-                        claimed == previous_destination
-                            || claimed == desired_destination
-                            || claimed == previous_rollback
-                            || previous_backup
-                                .as_ref()
-                                .is_some_and(|backup| claimed == backup.path)
-                    })
-        });
+        let paths = [Some(previous), backup, Some(rollback), Some(desired)]
+            .into_iter()
+            .flatten()
+            .map(|path| crate::install::manifest::claim_key(path))
+            .collect::<std::collections::BTreeSet<_>>();
+        return manifest
+            .entries
+            .iter()
+            .filter(|entry| !entry.matches_source(&source))
+            .flat_map(crate::install::AppEntry::claimed_paths)
+            .any(|path| paths.contains(&crate::install::manifest::claim_key(path)));
     }
-    if let ActionKindV1::RelocateManagedJson {
-        previous_destination,
-        previous_rollback,
-        desired_destination,
-        ..
-    } = &action.kind
+    if let ActionKindV1::UpdateManagedFile { rollback, .. }
+    | ActionKindV1::MergeManagedJson { rollback, .. } = &action.kind
+        && manifest.claims_path(rollback)
     {
-        if !matching_app_receipt(manifest, action)
-            && !matching_previous_app_receipt(manifest, action)
-        {
-            return true;
-        }
-        let source = action_source_identity(action);
-        return manifest.entries.iter().any(|entry| {
-            entry.source != source
-                && std::iter::once(entry.destination.as_path())
-                    .chain(entry.backup.iter().map(PathBuf::as_path))
-                    .any(|claimed| {
-                        claimed == previous_destination
-                            || claimed == desired_destination
-                            || claimed == previous_rollback
-                    })
-        });
+        return true;
     }
     if matching_app_receipt(manifest, action) {
         return false;
@@ -496,34 +529,23 @@ pub(super) fn conflicting_app_receipt(
                 ActionKindV1::MergeManagedJson { destination, .. } => destination,
                 _ => unreachable!(),
             };
-            if manifest.find_by_source(&source).is_some()
-                || manifest.find_by_dest(destination).is_some()
-            {
+            if manifest.find_by_source(&source).is_some() || manifest.claims_path(destination) {
                 return true;
             }
         }
-        let rollback = match &action.kind {
-            ActionKindV1::UpdateManagedFile { rollback, .. }
-            | ActionKindV1::MergeManagedJson { rollback, .. } => rollback,
-            _ => unreachable!(),
-        };
-        return manifest.find_by_dest(rollback).is_some();
+        return false;
     }
     let source = action_source_identity(action);
     if manifest.find_by_source(&source).is_some() {
         return true;
     }
     match &action.kind {
-        ActionKindV1::CreateManagedFile { destination, .. } => {
-            manifest.find_by_dest(destination).is_some()
-        }
+        ActionKindV1::CreateManagedFile { destination, .. } => manifest.claims_path(destination),
         ActionKindV1::CreateManagedFileWithBackup {
             destination,
             backup,
             ..
-        } => {
-            manifest.find_by_dest(destination).is_some() || manifest.find_by_dest(backup).is_some()
-        }
+        } => manifest.claims_path(destination) || manifest.claims_path(backup),
         ActionKindV1::UpdateManagedFile { .. }
         | ActionKindV1::RelocateManagedFile { .. }
         | ActionKindV1::RelocateManagedJson { .. } => false,
@@ -531,10 +553,7 @@ pub(super) fn conflicting_app_receipt(
             destination,
             rollback,
             ..
-        } => {
-            manifest.find_by_dest(destination).is_some()
-                || manifest.find_by_dest(rollback).is_some()
-        }
+        } => manifest.claims_path(destination) || manifest.claims_path(rollback),
         ActionKindV1::RemoveManagedFile { .. }
         | ActionKindV1::RemoveManagedFileWithBackup { .. }
         | ActionKindV1::ForceRemoveManagedFile { .. }
@@ -612,9 +631,9 @@ mod manifest_reader_tests {
             let loaded = load_app_manifest_receipts(&host, root).await;
             assert_eq!(host.operations(), vec![HostOperation::Read(path.clone())]);
             match input {
-                Some("schema_version = 3\n") => assert_eq!(
+                Some("schema_version = 4\n") => assert_eq!(
                     loaded.unwrap_err().to_string(),
-                    "app manifest schema version 3 is newer than this Shine supports (2)"
+                    "app manifest schema version 4 is newer than this Shine supports (3)"
                 ),
                 Some("schema_version = -1\n" | "[") => {
                     let error = loaded.unwrap_err();
@@ -625,11 +644,8 @@ mod manifest_reader_tests {
                 _ => {
                     let (manifest, raw) = loaded.unwrap();
                     assert_eq!(raw.as_deref(), input.map(str::as_bytes));
-                    assert_eq!(
-                        manifest.schema_version,
-                        crate::install::manifest::APP_MANIFEST_SCHEMA_VERSION
-                    );
                     let parsed: AppManifest = toml::from_str(input.unwrap_or("")).unwrap();
+                    assert_eq!(manifest.schema_version, parsed.schema_version.max(2));
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }

@@ -1,5 +1,5 @@
 use super::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
-use super::path_text::preset_path as logical;
+use super::path_text::{normalize_source_path, preset_path as logical};
 use super::{
     AppArtifact, AppCategory, AppDestinationRoot, AppFile, AppGenerator, AppHook, AppHookAction,
     AppListMode, ArtifactRuntime, CoreRuntime, RuntimePlatform,
@@ -27,7 +27,7 @@ struct CategoryToml {
     permissions: Option<PermissionDeclarationV1>,
 }
 
-const CURRENT_METADATA_SCHEMA_VERSION: u32 = 3;
+pub(super) const CURRENT_METADATA_SCHEMA_VERSION: u32 = 3;
 
 fn legacy_metadata_schema_version() -> u32 {
     1
@@ -170,7 +170,7 @@ impl<H> CoreRuntime<H> {
     /// effective preset snapshot. Overlay/source choice is therefore fixed for
     /// the whole command.
     pub fn app_categories(&self, filter: Option<&str>) -> Result<Vec<AppCategory>> {
-        let names = category_names(self.presets().files().keys(), "app", filter);
+        let names = category_names(self.presets().paths(), "app", filter);
         if filter.is_some() && names.is_empty() && self.context().is_external_presets {
             bail!(
                 "app preset category not found: {}",
@@ -183,11 +183,19 @@ impl<H> CoreRuntime<H> {
             .collect()
     }
 
-    fn parse_app_category(&self, name: &str) -> Result<Option<AppCategory>> {
+    pub(super) fn parse_app_category(&self, name: &str) -> Result<Option<AppCategory>> {
+        self.read_app_category(name, false)
+    }
+
+    pub(super) fn read_app_category(
+        &self,
+        name: &str,
+        include_empty: bool,
+    ) -> Result<Option<AppCategory>> {
         let prefix = format!("app/{name}/");
         let metadata_path = format!("{prefix}shine.toml");
         let Some(metadata) = self.presets().get(&metadata_path) else {
-            let files = collect_category_files(self.presets().files().keys(), &prefix)
+            let files = collect_category_files(self.presets().paths(), &prefix)
                 .into_iter()
                 .map(|source_rel| {
                     let bytes = self
@@ -315,7 +323,7 @@ impl<H> CoreRuntime<H> {
         } else if !parsed.secret_files.is_empty() {
             Vec::new()
         } else {
-            collect_category_files(self.presets().files().keys(), &prefix)
+            collect_category_files(self.presets().paths(), &prefix)
                 .into_iter()
                 .map(|source_rel| AppFile {
                     target_rel: source_rel.clone(),
@@ -341,7 +349,7 @@ impl<H> CoreRuntime<H> {
             &mut files,
             permissions.as_ref().is_some_and(|p| p.administrator),
         )?;
-        if files.is_empty() && secret_files.is_empty() {
+        if !include_empty && files.is_empty() && secret_files.is_empty() {
             return Ok(None);
         }
         Ok(Some(AppCategory {
@@ -458,7 +466,12 @@ fn collect_category_files<'a>(
 ) -> Vec<PathBuf> {
     paths
         .filter_map(|path| path.strip_prefix(prefix))
-        .filter(|relative| !relative.is_empty() && *relative != "shine.toml")
+        .filter(|relative| {
+            !matches!(
+                *relative,
+                "" | "shine.toml" | super::PRESET_TEST_FIXTURE_FILE
+            )
+        })
         .map(PathBuf::from)
         .collect()
 }
@@ -513,9 +526,25 @@ fn install_strategy(file: &FileToml, context: &str) -> Result<AppInstallStrategy
             {
                 bail!("{context}: managed_keys must contain unique non-empty top-level JSON keys");
             }
-            Ok(AppInstallStrategy::JsonMerge { managed_keys: keys })
+            Ok(AppInstallStrategy::JsonMerge {
+                managed_keys: keys,
+                personal_keys: Default::default(),
+            })
         }
     }
+}
+
+pub(super) fn check_command_hook_fields(
+    has_script: bool,
+    has_runtime: bool,
+) -> Result<(), &'static str> {
+    if has_script {
+        return Err("must declare only one of command or script");
+    }
+    if has_runtime {
+        return Err("runtime is only valid with script");
+    }
+    Ok(())
 }
 
 fn hooks(
@@ -538,26 +567,22 @@ fn hooks(
         .into_iter()
         .map(|hook| {
             let action = match (hook.command, hook.script) {
-                (Some(command), None) => {
+                (Some(command), script) => {
+                    check_command_hook_fields(script.is_some(), hook.runtime.is_some())
+                        .map_err(|message| anyhow::anyhow!("{context}: {field} {message}"))?;
                     if command.trim().is_empty() {
                         bail!("{context}: {field}.command must not be empty");
-                    }
-                    if hook.runtime.is_some() {
-                        bail!("{context}: {field}.runtime is only valid with script");
                     }
                     AppHookAction::Command(command)
                 }
                 (None, Some(script)) => {
-                    let normalized = normalize_relative(&script)
+                    let normalized = normalize_source_path(&script)
                         .with_context(|| format!("{context}: invalid {field}.script"))?;
                     let runtime = artifact_runtime(hook.runtime, &script, context)?;
                     AppHookAction::Script {
                         script: normalized,
                         runtime,
                     }
-                }
-                (Some(_), Some(_)) => {
-                    bail!("{context}: {field} must declare only one of command or script")
                 }
                 (None, None) => {
                     bail!("{context}: {field} must declare one of command or script")
@@ -598,9 +623,16 @@ fn artifact(
     }
     let env = crate::env::resolve_env_declarations(&value.env, permissions)
         .with_context(|| format!("{context}: invalid artifact.env"))?;
+    let source_key = |path: &str| normalize_source_path(path).map(|path| logical(&path));
     Ok(Some(AppArtifact {
-        script: value.script,
-        teardown: value.teardown,
+        script: source_key(&value.script)
+            .with_context(|| format!("{context}: invalid artifact.script"))?,
+        teardown: value
+            .teardown
+            .as_deref()
+            .map(source_key)
+            .transpose()
+            .with_context(|| format!("{context}: invalid artifact.teardown"))?,
         runtime,
         env,
     }))
@@ -614,7 +646,7 @@ fn generator(
     let Some(value) = value else {
         return Ok(None);
     };
-    let script = normalize_relative(&value.script)
+    let script = normalize_source_path(&value.script)
         .with_context(|| format!("{context}: invalid generator.script"))?;
     let runtime = artifact_runtime(value.runtime, &value.script, context)?;
     let env = crate::env::resolve_env_declarations(&value.env, permissions)
@@ -971,6 +1003,7 @@ generator={script='gen.ts',runtime='bun',env=[{source='URL',target='INPUT',sensi
                 force: false,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: crate::runtime::PlanningInputVersions::default(),
             })
             .await
@@ -982,6 +1015,22 @@ generator={script='gen.ts',runtime='bun',env=[{source='URL',target='INPUT',sensi
     fn rejects_non_absolute_path_after_expansion() {
         let error = legacy_destination(Some("relative/path"), "config.toml").unwrap_err();
         assert!(error.to_string().contains("must be absolute"));
+    }
+
+    #[test]
+    fn one_logical_app_source_cannot_own_two_destinations() {
+        let runtime = destination_runtime(
+            PresetSnapshot::builder(PresetSourceKind::External)
+                .file("app/demo/shine.toml", b"dest='~/demo'\n[[files]]\nsource='sub/data'\ntarget='one'\n[[files]]\nsource='sub//data'\ntarget='two'\n".to_vec())
+                .file("app/demo/sub/data", Vec::new())
+                .build(),
+        );
+        let error = runtime.validate_app_category_snapshot("demo").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("app/demo/sub/data has multiple effective destinations")
+        );
     }
 
     #[test]

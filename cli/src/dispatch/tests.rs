@@ -316,6 +316,7 @@ fn cli_parses_upgrade_flags_and_targets() {
         (None, &["--prune-stale"]),
         (None, &["--pull"]),
         (None, &["--verbose", "--full-plan"]),
+        (Some("app/starship"), &["--review-keys"]),
         (Some("app/starship"), &[]),
     ];
     for &(expected_target, flags) in cases {
@@ -328,6 +329,7 @@ fn cli_parses_upgrade_flags_and_targets() {
             pull,
             verbose,
             full_plan,
+            review_keys,
             prune_stale,
             yes,
         }) = Cli::try_parse_from(args).unwrap().command
@@ -337,11 +339,14 @@ fn cli_parses_upgrade_flags_and_targets() {
         assert_eq!(target.as_deref(), expected_target, "{flags:?}");
         assert_eq!(pull, flags.contains(&"--pull"), "{flags:?}");
         assert_eq!(verbose, flags.contains(&"--verbose"), "{flags:?}");
+        assert_eq!(review_keys, flags.contains(&"--review-keys"));
         assert_eq!(full_plan, flags.contains(&"--full-plan"), "{flags:?}");
         assert_eq!(prune_stale, flags.contains(&"--prune-stale"), "{flags:?}");
         assert!(!yes, "{flags:?}");
     }
     assert!(Cli::try_parse_from(["shine", "upgrade", "--full-plan"]).is_err());
+    assert!(Cli::try_parse_from(["shine", "upgrade", "--yes", "--review-keys"]).is_err());
+    assert!(Cli::try_parse_from(["shine", "app", "adopt-key", "demo", "file", "key"]).is_err());
 }
 
 #[test]
@@ -363,7 +368,10 @@ fn cli_parses_state_migrate_dry_run() {
     assert!(matches!(
         cli.command,
         Commands::State {
-            command: StateCommands::Migrate(StateMigrateCommand { dry_run: false })
+            command: StateCommands::Migrate(StateMigrateCommand {
+                dry_run: false,
+                workspace: None
+            })
         }
     ));
 
@@ -371,7 +379,10 @@ fn cli_parses_state_migrate_dry_run() {
     assert!(matches!(
         cli.command,
         Commands::State {
-            command: StateCommands::Migrate(StateMigrateCommand { dry_run: true })
+            command: StateCommands::Migrate(StateMigrateCommand {
+                dry_run: true,
+                workspace: None
+            })
         }
     ));
 }
@@ -1097,7 +1108,10 @@ fn runtime_schema_warning_is_skipped_for_lifecycle_commands() {
         command: CompletionCommands::Bash,
     };
     let state = Commands::State {
-        command: StateCommands::Migrate(StateMigrateCommand { dry_run: false }),
+        command: StateCommands::Migrate(StateMigrateCommand {
+            dry_run: false,
+            workspace: None,
+        }),
     };
     let list = Commands::List {
         available: false,

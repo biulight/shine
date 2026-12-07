@@ -55,12 +55,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         explicit_file: bool,
     ) -> Result<Vec<SelectedRefreshFile>> {
         let mut selected = Vec::new();
-        for file in candidates {
+        for mut file in candidates {
             let destination = self.app_destination(category, &file)?;
-            let Some(entry) = manifest
-                .find_by_dest(&destination)
+            let latest = manifest.find_by_source(&file.logical_source(&category.name));
+            if explicit_file && latest.is_some_and(|entry| entry.destination != destination) {
+                bail!(
+                    "cannot refresh {}/{}: the latest installation receipt records a different destination",
+                    category.name,
+                    file.source_rel.display()
+                );
+            }
+            let Some(entry) = latest
                 .filter(|entry| {
-                    entry.source == format!("app/{}/{}", category.name, file.source_rel.display())
+                    entry.destination == destination
+                        && manifest.receipt_conflict(entry).is_none()
+                        && manifest
+                            .find_by_dest(&destination)
+                            .is_some_and(|owner| owner.matches_source(&entry.source))
                 })
                 .cloned()
             else {
@@ -72,6 +83,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 continue;
             };
+            if let AppInstallStrategy::JsonMerge { personal_keys, .. } = &entry.install_strategy
+                && let AppInstallStrategy::JsonMerge {
+                    managed_keys,
+                    personal_keys: retained,
+                } = &mut file.install_strategy
+            {
+                retained.clone_from(personal_keys);
+                managed_keys.retain(|key| !retained.contains(key));
+            }
             selected.push(SelectedRefreshFile {
                 file,
                 destination,

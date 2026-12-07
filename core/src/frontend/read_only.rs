@@ -94,7 +94,7 @@ impl<H: FileSystemObservationHost> ReadOnlyFrontend<'_, H> {
 impl<H: FileSystemObservationHost> ReadOnlyFrontend<'_, H> {
     pub async fn inspect_shells(&self) -> Result<InspectionReportV1, FrontendDiagnosticV1> {
         self.service
-            .inspect_shells()
+            .inspect_shell_statuses()
             .await
             .map(|inspection| inspection.report)
             .map_err(|error| error.diagnostic().clone())

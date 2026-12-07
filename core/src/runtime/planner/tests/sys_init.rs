@@ -730,7 +730,7 @@ async fn sys_init_clean_merge_force_backup_and_crlf_preserve_user_configuration(
     };
     let plan = runtime.plan_sys_init(forced.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
+    let outcome = runtime
         .init_sys_profile_approved(forced, &approval)
         .await
         .unwrap();
@@ -744,6 +744,11 @@ async fn sys_init_clean_merge_force_backup_and_crlf_preserve_user_configuration(
         .filter(|p| p.to_string_lossy().contains(".bak."))
         .collect::<Vec<_>>();
     assert_eq!(backups.len(), 1);
+    assert!(
+        outcome.detail.contains(&backups[0].display().to_string()),
+        "{}",
+        outcome.detail
+    );
     assert_eq!(
         runtime
             .host()
@@ -932,6 +937,12 @@ async fn sys_init_force_rejects_symlink_even_when_content_is_eol_equivalent() {
             dir.join("ubuntu-sys.pre.sh"),
             b"different user content\n".to_vec(),
         );
+        let req = SysInitPlanRequest {
+            force_profile: true,
+            ..request()
+        };
+        let plan = runtime.plan_sys_init(req.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         if link_name.ends_with("pre.sh") {
             runtime
                 .host()
@@ -944,16 +955,14 @@ async fn sys_init_force_rejects_symlink_even_when_content_is_eol_equivalent() {
             .symlink(&original, &dir.join(link_name))
             .await
             .unwrap();
-        let req = SysInitPlanRequest {
-            force_profile: true,
-            ..request()
-        };
-        let plan = runtime.plan_sys_init(req.clone()).await.unwrap();
         let since = runtime.host().operations().len();
-        let error = runtime
-            .init_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap_err();
+        let error = runtime.plan_sys_init(req.clone()).await.unwrap_err();
+        assert!(
+            runtime
+                .init_sys_profile_approved(req, &approval)
+                .await
+                .is_err()
+        );
         assert!(format!("{error:#}").contains("not a regular file"));
         assert!(
             !runtime.host().operations()[since..]
@@ -1013,5 +1022,138 @@ async fn sys_init_repeated_conflicts_replace_artifacts_and_keep_active_private()
     assert_eq!(
         runtime.host().read(&active).await.unwrap(),
         b"second user edit\n"
+    );
+}
+
+#[tokio::test]
+async fn sys_init_reports_stale_artifact_cleanup_once() {
+    let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("base"), None));
+    apply(&runtime).await;
+    let path = runtime
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.pre.merge.sh");
+    runtime.host().put_file(&path, b"old conflict".to_vec());
+    assert_eq!(
+        apply(&runtime).await.status,
+        crate::runtime::SysItemStatus::Updated
+    );
+    assert!(
+        runtime
+            .host()
+            .metadata(&path)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(
+        apply(&runtime).await.status,
+        crate::runtime::SysItemStatus::Skipped
+    );
+}
+
+#[tokio::test]
+async fn sys_init_rejects_nonfile_phase_inputs_during_review() {
+    for filename in ["ubuntu-sys.pre.sh", "ubuntu-sys.post.base.sh"] {
+        let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("pre"), None));
+        let approval = approve_init(&runtime).await;
+        let path = runtime
+            .context()
+            .home_dir
+            .join(".shine/profile")
+            .join(filename);
+        runtime.host().create_dir_all(&path).await.unwrap();
+        let since = runtime.host().operations().len();
+        let err = runtime.plan_sys_init(request()).await.unwrap_err();
+        assert!(format!("{err:#}").contains(filename), "{err:#}");
+        assert!(
+            runtime
+                .init_sys_profile_approved(request(), &approval)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime.host().operations()[since..]
+                .iter()
+                .all(|op| matches!(
+                    op,
+                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+                ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn shell_completion_keeps_existing_sys_post_last() {
+    let mut runtime = runtime(snapshot(
+        PresetSourceKind::Embedded,
+        Some("pre"),
+        Some("post"),
+    ));
+    let rc = runtime.context().home_dir.join(".bashrc");
+    runtime.context_mut_for_test().shell_config_paths = vec![rc.clone()];
+    runtime.host().put_file(&rc, b"# personal\n".to_vec());
+    apply(&runtime).await;
+    runtime.install_shell_completion(false).await.unwrap();
+    let contents = String::from_utf8(runtime.host().read(&rc).await.unwrap()).unwrap();
+    assert!(
+        contents.find("# >>> shine >>>").unwrap()
+            < contents.find("# >>> shine ubuntu sys post >>>").unwrap()
+    );
+    assert!(
+        contents
+            .trim_end()
+            .ends_with("# <<< shine ubuntu sys post <<<")
+    );
+    assert_eq!(
+        apply(&runtime).await.status,
+        crate::runtime::SysItemStatus::Skipped
+    );
+}
+
+#[tokio::test]
+async fn sys_init_switch_rechecks_previous_journal_and_merges_personal_profile_edits() {
+    let a = runtime(snapshot(
+        PresetSourceKind::Embedded,
+        Some("export MODE=A\n# shared\n"),
+        None,
+    ));
+    apply(&a).await;
+    let mut ctx = a.context().clone();
+    ctx.shine_dir = ctx.home_dir.join("second-config");
+    let b = CoreRuntime::new(
+        a.host().clone(),
+        ctx,
+        snapshot(
+            PresetSourceKind::Embedded,
+            Some("export MODE=B\n# shared\n"),
+            None,
+        ),
+    );
+    let path = a
+        .context()
+        .home_dir
+        .join(".shine/profile/ubuntu-sys.pre.sh");
+    let mut personal = a.host().read(&path).await.unwrap();
+    personal.extend_from_slice(b"echo mine\n");
+    a.host().put_file(&path, personal.clone());
+    let approval = approve_init(&b).await;
+    let journal = a.context().shine_dir.join("sys-operation-journal.toml");
+    a.host().put_file(&journal, b"pending".to_vec());
+    assert!(
+        b.init_sys_profile_approved(request(), &approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(a.host().read(&path).await.unwrap(), personal);
+    a.host().remove_file(&journal).await.unwrap();
+    apply(&b).await;
+    let merged = String::from_utf8(a.host().read(&path).await.unwrap()).unwrap();
+    assert!(
+        merged.contains("MODE=B") && merged.contains("echo mine") && !merged.contains("MODE=A")
+    );
+    assert_eq!(
+        b.recorded_profile_owner_matches("ubuntu").await.unwrap(),
+        Some(true)
     );
 }

@@ -159,6 +159,69 @@ fn proxy_uninstall_omits_invalid_manifest_contents_without_mutating_rules_or_lau
 }
 
 #[test]
+fn workspace_seal_rejects_nonregular_layers_before_rewriting_valid_sources() {
+    let f = Fixture::new();
+    f.write(
+        "outside/shine.workspace.toml",
+        "[env]\nfiles=['base.toml','missing.toml','local.toml']\n",
+    );
+    let base = "[plain]\nLABEL='sample'\n";
+    f.write("outside/base.toml", base);
+    fs::create_dir(f.0.join("outside/local.toml")).unwrap();
+    f.fail(false, &["secret", "seal"], "regular");
+    assert_eq!(f.read("outside/base.toml"), base);
+    fs::remove_dir(f.0.join("outside/local.toml")).unwrap();
+    let output = f.ok(false, &["secret", "seal"]);
+    assert_eq!(output.lines().count(), 1, "{output}");
+    assert!(f.read("outside/base.toml").contains("[payload]"));
+}
+
+#[test]
+fn workspace_seal_processes_aliases_of_one_source_once() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("outside/layers")).unwrap();
+    f.write(
+        "outside/shine.workspace.toml",
+        "[env]\nfiles=['base.toml','layers/../base.toml']\n",
+    );
+    f.write("outside/base.toml", "[plain]\nLABEL='sample'\n");
+    let output = f.ok(false, &["secret", "seal"]);
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.starts_with("sealed "))
+            .count(),
+        1,
+        "{output}"
+    );
+    let source: toml::Value = toml::from_str(&f.read("outside/base.toml")).unwrap();
+    assert_eq!(source["plain"]["LABEL"].as_str(), Some("sample"));
+    assert_eq!(source["payload"]["data"].as_str(), Some(""));
+}
+
+#[test]
+fn workspace_seal_rejects_invalid_declared_and_default_modes_before_expansion() {
+    let f = Fixture::new();
+    let source = "[plain]\nLABEL='sample'\n";
+    for name in ["dev", "QA West"] {
+        f.write(&format!("outside/{name}.toml"), source);
+    }
+    for modes in [
+        "modes=['dev','QA West']\ndefault_mode='dev'",
+        "modes=['dev']\ndefault_mode='QA West'",
+    ] {
+        f.write(
+            "outside/shine.workspace.toml",
+            &format!("[env]\nfiles=['{{mode}}.toml']\n{modes}\n"),
+        );
+        f.fail(false, &["secret", "seal"], "mode must contain only");
+        for name in ["dev", "QA West"] {
+            assert_eq!(f.read(&format!("outside/{name}.toml")), source);
+        }
+    }
+}
+
+#[test]
 fn workspace_readers_omit_invalid_document_contents_before_execution_or_export() {
     let mut leaks = Vec::new();
     for (file, invalid) in [
@@ -569,6 +632,163 @@ fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
             "{result:?}"
         );
         assert_eq!(fs::read(f.0.join("state/config.toml")).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_proxy_forwards_every_argument_after_the_command() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    f.write(
+        "state/config.toml",
+        "schema_version=2\n[env]\nTEST='value'\n",
+    );
+    f.write("tools/probe", "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
+    fs::set_permissions(f.0.join("tools/probe"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(env!("CARGO_BIN_EXE_shine"), f.0.join("tools/shine")).unwrap();
+    let tools = f.0.join("tools");
+    let install = f
+        .command(false)
+        .env("PATH", &tools)
+        .args(["env", "proxy", "install", "probe", "--with", "TEST"])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    for first in ["--help", "--", "--target", "--config-dir"] {
+        let args = [
+            std::ffi::OsStr::new(first),
+            std::ffi::OsStr::from_bytes(b"\xff"),
+            std::ffi::OsStr::new(""),
+        ];
+        let call = |path: &str| {
+            Command::new(f.0.join(path))
+                .current_dir(f.0.join("outside"))
+                .env("PATH", &tools)
+                .env("HOME", f.0.join("home"))
+                .env_remove("SHINE_PRESETS")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let direct = call("tools/probe");
+        let wrapped = call("state/bin/probe");
+        assert_eq!(wrapped.status, direct.status, "{first}: {wrapped:?}");
+        assert_eq!(wrapped.stdout, direct.stdout, "{first}");
+        assert_eq!(wrapped.stderr, direct.stderr, "{first}");
+    }
+}
+
+#[test]
+fn proxy_pass_through_ignores_unrelated_value_layers() {
+    let f = Fixture::new();
+    f.write(
+        "state/config.toml",
+        "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\n",
+    );
+    f.write("project/shine.env.toml", "broken=[");
+    let run = |name: &str| {
+        let mut cmd = f.command(true);
+        cmd.args(["env", "proxy", "exec", "--target"]);
+        if cfg!(windows) {
+            cmd.arg(std::env::var_os("COMSPEC").unwrap())
+                .args([name, "/d", "/c", "echo", "ok"]);
+        } else {
+            cmd.args(["/bin/echo", name, "ok"]);
+        }
+        cmd.output().unwrap()
+    };
+    f.write(
+        "project/shine.config.toml",
+        "[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=false\n",
+    );
+    for name in ["demo", "unmatched"] {
+        let output = run(name);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    }
+    f.write("project/shine.config.toml", "");
+    let enabled = run("demo");
+    assert!(
+        !enabled.status.success()
+            && String::from_utf8_lossy(&enabled.stderr).contains("shine.env.toml")
+    );
+    f.write("project/shine.config.toml", "env_proxy='invalid'\n");
+    assert!(!run("unmatched").status.success());
+}
+
+#[test]
+fn proxy_first_global_rule_uses_current_runtime_schema() {
+    let f = Fixture::new();
+    let install = ["proxy", "install", "rustc", "--with", "RUST_LOG"];
+    f.write("project/shine.config.toml", "");
+    f.ok(true, &[&install[..], &["--project"]].concat());
+    assert!(
+        !f.read("project/shine.config.toml")
+            .contains("schema_version")
+    );
+    assert!(!f.0.join("state/config.toml").exists());
+    f.ok(false, &install);
+    let config: toml::Table = toml::from_str(&f.read("state/config.toml")).unwrap();
+    assert_eq!(
+        config
+            .get("schema_version")
+            .and_then(toml::Value::as_integer),
+        Some(i64::from(cli::config::CURRENT_RUNTIME_SCHEMA_VERSION))
+    );
+    f.write("state/config.toml", "schema_version=1\n");
+    f.ok(false, &install);
+    assert!(f.read("state/config.toml").contains("schema_version=1"));
+}
+
+#[test]
+fn proxy_rule_edits_retain_comments_and_unrelated_definitions() {
+    let f = Fixture::new();
+    for rules in [
+        "[[env_proxy]]\ncommand='demo'\nwith=['KEY']\nenabled=false # switch\n[[env_proxy]]\ncommand='other'\nwith=['OTHER'] # unrelated note\n",
+        "env_proxy = [\n  { command='demo', with=['KEY'], enabled=false }, # switch\n  { command='other', with=['OTHER'] }, # unrelated note\n]\n",
+    ] {
+        let original = format!("schema_version=2\n{rules}");
+        f.write("state/config.toml", &original);
+        f.ok(false, &["proxy", "disable", "demo"]);
+        assert_eq!(f.read("state/config.toml"), original);
+        f.ok(false, &["proxy", "enable", "demo"]);
+        assert_eq!(
+            f.read("state/config.toml"),
+            original.replace("enabled=false", "enabled=true")
+        );
+    }
+    let base =
+        "schema_version=2\nenv_proxy = [\n  { command='keep', with=['KEEP'] }, # keep this note\n";
+    f.write(
+        "state/config.toml",
+        &format!("{base}  {{ command='other', with=['OTHER'] }},\n]\n"),
+    );
+    f.ok(false, &["proxy", "uninstall", "other"]);
+    assert!(f.read("state/config.toml").starts_with(base));
+    f.ok(false, &["proxy", "install", "rustc", "--with", "RUST_LOG"]);
+    assert!(f.read("state/config.toml").starts_with(base));
+}
+
+#[test]
+fn proxy_uninstall_removes_only_the_selected_inline_rule_and_its_note() {
+    let f = Fixture::new();
+    let header = "schema_version=2\nenv_proxy = [\n";
+    let keep = "  { command='keep', with=['KEEP'] },\n";
+    let demo = "  { command='demo', with=['DEMO'] }, # demo-specific override\n";
+    let other = "  # explanation for other\n  { command='other', with=['OTHER'] }, # other note\n";
+    let footer = "  # end of rules\n]\n";
+    for (before, after) in [("", other), (keep, other), (other, keep), (other, "")] {
+        f.write(
+            "state/config.toml",
+            &format!("{header}{before}{demo}{after}{footer}"),
+        );
+        f.ok(false, &["proxy", "uninstall", "demo"]);
+        assert_eq!(
+            f.read("state/config.toml"),
+            format!("{header}{before}{after}{footer}")
+        );
     }
 }
 

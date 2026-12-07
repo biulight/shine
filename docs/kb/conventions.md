@@ -63,6 +63,10 @@ Repository-specific conventions. Build/test/lint commands live in [`AGENTS.md`](
   and adapt Rust consumers. Older clients cannot read newly written App state; downgrading the
   binary does not reverse migrations. Disclose these boundaries in CHANGELOG and both manual
   locales. This exception does not change the general versioning rule above.
+- **2.14.0 release exception (2026-12-07):** the maintainer chose a minor release for personal
+  App JSON keys and upgrade previews. Direct initializers and exhaustive matches for changed
+  public `shine-core` types need updating. Managing App records with personal keys or recovering
+  App operations journaled by 2.14 requires 2.14 or later.
 - A versioned release candidate uses `X.Y.Z-rc.N`. It is a reproducible prerelease, does not
   replace the latest stable release, and does not trigger the stable `release` → `main` sync.
 - Generated RC notes cover the immediately preceding versioned tag; generated stable notes cover
@@ -106,7 +110,7 @@ runtime resource tree. Run it alone with `cargo test --test builtin_presets --ta
 or through the existing workspace nextest command. Script tests remain colocated and are discovered
 by `bun test ./presets`. The existing Rust hook also matches all preset files and Cargo/toolchain
 configuration; the Bun tooling regression checks both hook filters. Source packages include the
-integration target and its support modules. Root-anchor include paths and exclude `node_modules`
+integration target and its support modules. Root-anchor include paths and exclude `.DS_Store` and `node_modules`
 even under allowed trees; `source_package` tests this with Cargo against synthetic file trees. Public-manual parity checks retain their source-package
 skip when the manuals are absent. Native CI remains necessary for platform-gated cases.
 

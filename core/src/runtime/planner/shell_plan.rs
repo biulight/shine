@@ -152,11 +152,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
             }
         }
-        let profile_selected_categories = if request.operation == LifecycleOperation::Upgrade {
-            selected_categories.clone().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let selected_categories = selected_categories.unwrap_or_default();
 
         let available_shell_targets = self
             .shell_categories_or_missing(selection.as_ref().map(|target| target.category))?
@@ -223,6 +219,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
 
         let mut planning = ShellPlanning {
+            claims: Default::default(),
             state,
             permissions,
             steps,
@@ -234,7 +231,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } else {
             self.plan_shell_convergence(
                 &request,
-                selected_categories.unwrap_or_default(),
+                &selected_categories,
                 &manifest,
                 &missing_entries,
                 &mut planning,
@@ -245,7 +242,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             &request,
             &selection,
             &manifest,
-            &profile_selected_categories,
+            &selected_categories,
             &mut planning,
         )
         .await?;
@@ -254,6 +251,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             mut permissions,
             steps,
             typed_launcher_transaction,
+            ..
         } = planning;
         if typed_launcher_transaction {
             add_shell_journal_permissions(self.context(), &mut permissions);

@@ -16,6 +16,7 @@ pub(super) enum SysAction<'a> {
         requires_admin: &'a bool,
     },
     UpdateManagedFile {
+        original_mode: &'a Option<u32>,
         destination: &'a PathBuf,
         rollback: &'a PathBuf,
         original_hash: &'a u64,
@@ -23,6 +24,7 @@ pub(super) enum SysAction<'a> {
         requires_admin: &'a bool,
     },
     RelocateManagedFile {
+        previous_mode: &'a Option<u32>,
         previous_destination: &'a PathBuf,
         previous_backup: &'a Option<ManagedFileRelocationBackupV1>,
         previous_rollback: &'a PathBuf,
@@ -34,12 +36,15 @@ pub(super) enum SysAction<'a> {
         desired_requires_admin: &'a bool,
     },
     RemoveManagedFile {
+        original_mode: &'a Option<u32>,
         destination: &'a PathBuf,
         rollback: &'a PathBuf,
         original_hash: &'a u64,
         requires_admin: &'a bool,
     },
     RemoveManagedFileWithBackup {
+        managed_mode: &'a Option<u32>,
+        backup_mode: &'a Option<u32>,
         destination: &'a PathBuf,
         backup: &'a PathBuf,
         rollback: &'a PathBuf,
@@ -83,6 +88,7 @@ impl<'a> SysAction<'a> {
                 requires_admin,
             },
             ActionKindV1::UpdateManagedFile {
+                original_mode,
                 destination,
                 rollback,
                 original_hash,
@@ -90,6 +96,7 @@ impl<'a> SysAction<'a> {
                 requires_admin,
                 ..
             } => Self::UpdateManagedFile {
+                original_mode,
                 destination,
                 rollback,
                 original_hash,
@@ -97,6 +104,7 @@ impl<'a> SysAction<'a> {
                 requires_admin,
             },
             ActionKindV1::RelocateManagedFile {
+                previous_mode,
                 previous_destination,
                 previous_backup,
                 previous_rollback,
@@ -108,6 +116,7 @@ impl<'a> SysAction<'a> {
                 desired_requires_admin,
                 ..
             } => Self::RelocateManagedFile {
+                previous_mode,
                 previous_destination,
                 previous_backup,
                 previous_rollback,
@@ -119,18 +128,22 @@ impl<'a> SysAction<'a> {
                 desired_requires_admin,
             },
             ActionKindV1::RemoveManagedFile {
+                original_mode,
                 destination,
                 rollback,
                 original_hash,
                 requires_admin,
                 ..
             } => Self::RemoveManagedFile {
+                original_mode,
                 destination,
                 rollback,
                 original_hash,
                 requires_admin,
             },
             ActionKindV1::RemoveManagedFileWithBackup {
+                managed_mode,
+                backup_mode,
                 destination,
                 backup,
                 rollback,
@@ -139,6 +152,8 @@ impl<'a> SysAction<'a> {
                 requires_admin,
                 ..
             } => Self::RemoveManagedFileWithBackup {
+                managed_mode,
+                backup_mode,
                 destination,
                 backup,
                 rollback,

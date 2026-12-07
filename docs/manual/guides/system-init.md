@@ -11,9 +11,13 @@ Ongoing software updates remain the responsibility of the package manager or ups
 
 ## Apply shell startup configuration {#refresh-initialization}
 
-Installing Shine alone does not enable the system preset's startup configuration. For first use
-or after editing that configuration, preview and apply it with the following commands. This
-installs no software and preserves any enabled software integrations:
+After installing Shine, preview and apply the system preset’s startup configuration. Repeat
+these steps after editing the preset. Shine merges your edits with the selected configuration
+and its enabled integrations, without installing or removing software.
+
+To switch configurations, set `SHINE_CONFIG_DIR` to the directory you want to use for both
+commands. Integrations enabled only in the previous configuration drop out of shell startup.
+Use the selected directory for subsequent `shine sys profile` commands.
 
 ```bash
 shine sys init --dry-run
@@ -156,6 +160,7 @@ complete the [private DNS setup](../built-in-presets/split-dns.md).
 | --- | --- |
 | Preview private DNS changes | `shine sys apply split-dns --dry-run` |
 | Apply them | `shine sys apply split-dns` |
+| Reapply all installed managed settings for the current OS | `shine sys apply` |
 | Preview removal | `shine sys uninstall split-dns --dry-run` |
 | Remove the configuration | `shine sys uninstall split-dns` |
 

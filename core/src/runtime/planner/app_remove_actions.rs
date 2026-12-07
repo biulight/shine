@@ -3,6 +3,29 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) fn matches_static_removal_declaration(
+        &self,
+        category: &str,
+        entry: &AppEntry,
+    ) -> Result<bool> {
+        // A split-ownership receipt fully describes a key-only removal even when metadata changed.
+        if let crate::install::AppInstallStrategy::JsonMerge { personal_keys, .. } =
+            &entry.install_strategy
+            && !personal_keys.is_empty()
+        {
+            return Ok(!entry.requires_admin && entry.backup.is_none());
+        }
+        Ok(self.parse_app_category(category)?.is_some_and(|category| {
+            category
+                .files
+                .iter()
+                .find(|file| entry.matches_source(&file.logical_source(&category.name)))
+                .is_some_and(|file| {
+                    file.generator.is_none() && file.install_strategy == entry.install_strategy
+                })
+        }))
+    }
+
     pub(super) async fn approved_app_remove_action_irs(
         &self,
         request: &AppPlanRequest,
@@ -11,35 +34,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let fingerprint = plan.fingerprint()?.as_hex();
         let (manifest, _) = load_app_manifest(self.host(), &self.context().shine_dir).await?;
         let mut actions = Vec::new();
-        for entry in manifest.entries.iter().filter(|entry| {
-            request.target.as_ref().is_none_or(|target| {
-                app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-            })
-        }) {
+        for entry in manifest.effective_entries(request.target.as_deref()) {
             let Some((category, resource)) = app_source_parts(&entry.source) else {
                 continue;
             };
-            let category_prefix = format!("app/{category}/");
-            if !self
-                .presets()
-                .files()
-                .keys()
-                .any(|path| path.starts_with(&category_prefix))
+            if !self.matches_static_removal_declaration(category, entry)?
+                || !plan.steps.iter().any(|step| {
+                    step.target == format!("app/{category}")
+                        && step.resource.as_deref() == Some(resource)
+                        && step.action == PlanActionV1::Remove
+                })
             {
-                continue;
-            }
-            let active_file = self
-                .app_categories(Some(category))?
-                .into_iter()
-                .flat_map(|category| category.files)
-                .find(|file| logical_app_source_for(category, file) == entry.source);
-            if !active_file.as_ref().is_some_and(|file| {
-                file.generator.is_none() && file.install_strategy == entry.install_strategy
-            }) || !plan.steps.iter().any(|step| {
-                step.target == format!("app/{category}")
-                    && step.resource.as_deref() == Some(resource)
-                    && step.action == PlanActionV1::Remove
-            }) {
                 continue;
             }
             if let Some(action) = self
@@ -76,16 +81,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 category
                     .files
                     .iter()
-                    .map(|file| logical_app_source(category, file))
+                    .map(|file| file.logical_source(&category.name))
             })
             .collect::<BTreeSet<_>>();
         let mut actions = Vec::new();
-        for entry in manifest.entries.iter().filter(|entry| {
-            request.target.as_ref().is_none_or(|target| {
-                app_source_parts(&entry.source).is_some_and(|(category, _)| category == target)
-            })
-        }) {
-            if active_sources.contains(&entry.source) {
+        for entry in manifest.effective_entries(request.target.as_deref()) {
+            if active_sources.contains(&entry.logical_source()) {
                 continue;
             }
             let Some((category, resource)) = app_source_parts(&entry.source) else {
@@ -130,6 +131,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         operation: &str,
         force: bool,
     ) -> Result<Option<ActionIrV1>> {
+        if entry.install_strategy.has_only_personal_keys() {
+            return Ok(None);
+        }
         let metadata = match self.host().metadata(&entry.destination).await {
             Ok(metadata) if metadata.kind == FileKind::File => metadata,
             Ok(_) => return Ok(None),
@@ -143,8 +147,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         };
         let target = format!("app/{category}");
         let action_identity = format!("{target}/{resource}");
-        if let crate::install::AppInstallStrategy::JsonMerge { managed_keys } =
-            &entry.install_strategy
+        if let crate::install::AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &entry.install_strategy
         {
             if entry.requires_admin || entry.backup.is_some() {
                 return Ok(None);
@@ -156,9 +162,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 return Ok(None);
             }
             let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-            if manifest.find_by_dest(&rollback).is_some()
-                || path_exists(self.host(), &rollback).await?
-            {
+            if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
                 bail!("managed JSON removal rollback path changed after Plan approval");
             }
             let action = DeclarativeActionV1::remove_managed_json(
@@ -166,6 +170,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 target,
                 resource,
                 ManagedJsonRemoveSpecV1 {
+                    personal_keys: personal_keys.clone(),
                     destination: entry.destination.clone(),
                     original_mode: metadata.unix_mode,
                     original_hash: crate::install::hash_content(&current),
@@ -213,8 +218,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             None
         };
         let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-        if manifest.find_by_dest(&rollback).is_some() || path_exists(self.host(), &rollback).await?
-        {
+        if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
             bail!("App removal rollback path changed after Plan approval");
         }
         let action = if current_hash != entry.content_hash {

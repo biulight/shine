@@ -1,3 +1,4 @@
+mod json_keys;
 mod prepared;
 pub(crate) use prepared::{
     PreparedAppUpgrade, PreparedShellUpgrade, PreparedSysManaged, PreparedSysUpgrade,
@@ -91,6 +92,17 @@ impl LifecyclePlanRequest {
         }
     }
 
+    fn permits_missing_sources(&self) -> bool {
+        use shine_core::lifecycle::LifecycleOperation::Uninstall;
+        match self {
+            Self::AppRecovery | Self::ShellRecovery | Self::SysRecovery => true,
+            Self::App(r) => r.operation == Uninstall,
+            Self::Shell(r) => r.operation == Uninstall,
+            Self::Sys(r) => r.operation == Uninstall,
+            _ => false,
+        }
+    }
+
     fn configure_runtime(&self, runtime: CoreRuntime<RealHost>) -> CoreRuntime<RealHost> {
         match self {
             Self::SysBootstrap { request, proxy_env } => {
@@ -144,6 +156,7 @@ impl LifecyclePlanRequest {
 
 #[derive(Debug)]
 pub(crate) struct ReviewedLifecyclePlan {
+    pub(crate) converged_upgrade: bool,
     request: LifecyclePlanRequest,
     approved: shine_core::frontend::ApprovedOperation,
 }
@@ -163,6 +176,7 @@ pub(crate) async fn review_plans(
         config,
         requests,
         yes,
+        false,
         if crate::presentation::security_plan_verbose() {
             PlanRenderMode::Detailed
         } else {
@@ -182,6 +196,7 @@ pub(crate) async fn review_bootstrap_plans(
         config,
         requests,
         yes,
+        false,
         if verbose {
             PlanRenderMode::Detailed
         } else {
@@ -196,11 +211,13 @@ pub(crate) async fn review_upgrade_plans(
     requests: impl IntoIterator<Item = LifecyclePlanRequest>,
     yes: bool,
     verbose: bool,
+    review_keys: bool,
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     review_plans_with_render_mode(
         config,
         requests,
         yes,
+        review_keys,
         if verbose {
             if crate::presentation::full_upgrade_plan() {
                 PlanRenderMode::Detailed
@@ -220,6 +237,7 @@ pub(crate) async fn finish_converged_upgrade(
     config: &Config,
     requests: Vec<LifecyclePlanRequest>,
     verbose: bool,
+    review_keys: bool,
 ) -> Result<bool> {
     let service = crate::core_runtime::frontend_from_config(config).await?;
     let mut planned = Vec::new();
@@ -231,6 +249,18 @@ pub(crate) async fn finish_converged_upgrade(
         planned.push((request, report.plan));
     }
     if !planned.iter().all(|(_, plan)| plan.is_converged_upgrade()) {
+        return Ok(false);
+    }
+    if review_keys
+        && (!planned
+            .iter()
+            .any(|(request, _)| matches!(request, LifecyclePlanRequest::App(_)))
+            || planned.iter().any(|(_, plan)| {
+                plan.steps
+                    .iter()
+                    .any(|step| json_keys::offers_choice(step, true))
+            }))
+    {
         return Ok(false);
     }
     if verbose {
@@ -260,23 +290,26 @@ async fn review_plans_with_render_mode(
     config: &Config,
     requests: impl IntoIterator<Item = LifecyclePlanRequest>,
     yes: bool,
+    review_keys: bool,
     render_mode: PlanRenderMode,
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     let code_confirmation =
         !yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let config_digest = active_config_digest(config).await?;
-    let mut runtime = crate::core_runtime::from_config(config).await?;
+    let requests: Vec<_> = requests.into_iter().collect();
+    let mut runtime = runtime_for_requests(config, &requests).await?;
     let mut planned = Vec::new();
     let mut human_reviews = Vec::new();
+    let mut key_summaries = Vec::new();
     let mut needs_confirmation = false;
     let mut blocked = false;
     let mut blocked_diagnostics = std::collections::BTreeSet::new();
-    for request in requests {
+    for mut request in requests {
         runtime = request.configure_runtime(runtime);
         let mut trusted = shine_core::frontend::FrontendService::new(runtime)
             .with_configuration_revision(Some(config_digest.clone()))
             .into_trusted();
-        let human_review = if code_confirmation {
+        let mut human_review = if code_confirmation {
             trusted
                 .review_with_code_confirmation(request.service_request())
                 .await
@@ -284,9 +317,58 @@ async fn review_plans_with_render_mode(
             trusted.review(request.service_request()).await
         }
         .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
-        let plan = human_review.report().plan.clone();
-        human_reviews.push(human_review);
         runtime = trusted.into_runtime();
+        let initial = &human_review.report().plan;
+        let key_review = if code_confirmation
+            && initial.is_ready()
+            && let LifecyclePlanRequest::App(app) = &request
+            && app.operation == shine_core::lifecycle::LifecycleOperation::Upgrade
+        {
+            json_keys::choose(&runtime, initial, review_keys, app.target.is_none()).await?
+        } else {
+            json_keys::KeyReview::default()
+        };
+        let choices = &key_review.adoptions;
+        if !choices.is_empty()
+            && let LifecyclePlanRequest::App(app) = &mut request
+        {
+            let mut trusted = shine_core::frontend::FrontendService::new(runtime)
+                .with_configuration_revision(Some(config_digest.clone()))
+                .into_trusted();
+            // Adopting a saved key can add rollback and hook observations to a formerly
+            // converged plan. Check the original request against the same inputs first.
+            if review_keys {
+                let original = trusted
+                    .review_with_code_confirmation(shine_core::frontend::ReviewRequest::App(
+                        app.clone(),
+                    ))
+                    .await
+                    .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+                if original.report().plan != *initial {
+                    bail!(
+                        "App settings changed during JSON ownership review. Review the upgrade again."
+                    );
+                }
+            }
+            app.adopt_json_keys.extend(choices.keys().cloned());
+            let selected = trusted
+                .review_with_code_confirmation(request.service_request())
+                .await
+                .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            if !json_keys::matches_selection(&selected.report().plan, choices)
+                || selected.report().plan.inputs.preset != initial.inputs.preset
+                || (!review_keys && selected.report().plan.inputs != initial.inputs)
+            {
+                bail!(
+                    "App settings changed during JSON ownership review. Review the upgrade again."
+                );
+            }
+            runtime = trusted.into_runtime();
+            human_review = selected;
+        }
+        let plan = human_review.report().plan.clone();
+        key_summaries.push(key_review.into_summary(&plan));
+        human_reviews.push(human_review);
         blocked |= !plan.is_ready();
         blocked_diagnostics.extend(
             plan.steps
@@ -347,7 +429,25 @@ async fn review_plans_with_render_mode(
             .flatten()
             .collect(),
     };
-    for (_, plan) in &planned {
+    for ((_, plan), summary) in planned.iter().zip(key_summaries) {
+        rendered.extend(summary);
+        for step in &plan.steps {
+            if let Some(keys) = &step.copy_replaces_personal_keys {
+                let target = crate::output::escape_controls(&step.target);
+                let file =
+                    crate::output::escape_controls(step.resource.as_deref().unwrap_or_default());
+                rendered.push(format!("  {target}/{file}: switch from JSON merge to whole-file copy. Uninstall will delete the entire file."));
+                if !keys.is_empty() {
+                    rendered.push(format!(
+                        "    Saved personal choices removed: {}",
+                        keys.iter()
+                            .map(|k| crate::output::escape_controls(k))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+        }
         rendered.extend(crate::code_analysis::plan_lines(
             plan.code_analysis.iter().map(|binding| &binding.scope),
             matches!(
@@ -386,11 +486,17 @@ async fn review_plans_with_render_mode(
     }
 
     if blocked {
-        bail!(blocked_plan_error(&planned, &blocked_diagnostics));
+        let plans = planned.iter().map(|(_, plan)| plan).collect::<Vec<_>>();
+        bail!(blocked_plan_error(&plans, &blocked_diagnostics));
     }
 
     if needs_confirmation && !yes {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            for review in &human_reviews {
+                review
+                    .ensure_automation_allowed()
+                    .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            }
             bail!("security Plan approval requires an interactive terminal or explicit --yes");
         }
         let confirmed = dialoguer::Confirm::new()
@@ -404,8 +510,9 @@ async fn review_plans_with_render_mode(
     planned
         .into_iter()
         .zip(human_reviews)
-        .map(|((request, _), human_review)| {
+        .map(|((request, plan), human_review)| {
             Ok(ReviewedLifecyclePlan {
+                converged_upgrade: plan.is_converged_upgrade(),
                 request,
                 approved: if yes {
                     human_review.approve_for_automation()
@@ -470,7 +577,7 @@ async fn active_development_trust_targets<H>(
 }
 
 fn blocked_plan_error(
-    planned: &[(LifecyclePlanRequest, PlanV1)],
+    plans: &[&PlanV1],
     diagnostics: &std::collections::BTreeSet<String>,
 ) -> String {
     let message = blocked_plan_message(diagnostics);
@@ -479,22 +586,31 @@ fn blocked_plan_error(
     }
 
     let mut reasons = Vec::new();
-    if planned.iter().any(|(_, plan)| {
+    if plans.iter().any(|plan| {
         plan.code_analysis
             .iter()
             .any(|binding| !binding.scope.report.allowed)
     }) {
         reasons.push("code analysis blocked this operation; fix the reported declarations or source before retrying".into());
     }
+    if diagnostics.contains("app_relocation_requires_upgrade") {
+        reasons.push("an installed App file has moved in the preset; run `shine upgrade app/<category>` to review the relocation".into());
+    }
     if diagnostics.contains("shell_snapshot_contains_missing_preset") {
         reasons.push("a shared Shell snapshot still serves an installed command whose Preset is missing; restore its Preset or explicitly uninstall that command before replacing the snapshot".to_string());
+    }
+    if diagnostics.contains("sys_external_code_not_allowed") {
+        reasons.push(
+            "external Sys preset code is not trusted; review the trust targets listed in the plan"
+                .to_string(),
+        );
     }
     if diagnostics.contains("shell_foreign_launcher_conflict") {
         reasons.push("a Shell launcher has an ownership conflict; inspect the blocked target and resolve the conflict before retrying (existing files were preserved)".to_string());
     }
-    let legacy_overlay_metadata_targets = planned
+    let legacy_overlay_metadata_targets = plans
         .iter()
-        .flat_map(|(_, plan)| &plan.steps)
+        .flat_map(|plan| &plan.steps)
         .filter(|step| {
             step.diagnostic_codes
                 .iter()
@@ -508,9 +624,9 @@ fn blocked_plan_error(
             "{target}: legacy v1 overlay metadata contains a recursive artifact hook that is incompatible with Shine 2. Remove or migrate only `{target}/shine.toml`; retain overlay payload files such as `merge.yaml` and `rules/`. `shine state migrate` does not modify Preset overlays"
         ));
     }
-    let legacy_metadata_targets = planned
+    let legacy_metadata_targets = plans
         .iter()
-        .flat_map(|(_, plan)| &plan.steps)
+        .flat_map(|plan| &plan.steps)
         .filter(|step| {
             step.diagnostic_codes
                 .iter()
@@ -524,9 +640,9 @@ fn blocked_plan_error(
             "{target}: legacy v1 App metadata contains a recursive artifact hook that is incompatible with Shine 2. Migrate `{target}/shine.toml` to metadata schema v2 and remove the recursive hook; `shine state migrate` does not modify Preset metadata"
         ));
     }
-    let external_app_and_shell_targets = planned
+    let external_app_and_shell_targets = plans
         .iter()
-        .flat_map(|(_, plan)| &plan.steps)
+        .flat_map(|plan| &plan.steps)
         .filter(|step| {
             step.diagnostic_codes.iter().any(|code| {
                 matches!(
@@ -549,9 +665,9 @@ fn blocked_plan_error(
             },
         );
 
-    let missing = planned
+    let missing = plans
         .iter()
-        .flat_map(|(_, plan)| plan.permissions.missing_declarations.iter())
+        .flat_map(|plan| plan.permissions.missing_declarations.iter())
         .map(permission_name)
         .collect::<std::collections::BTreeSet<_>>();
     for (target, development) in external_app_and_shell_targets {
@@ -588,9 +704,9 @@ fn blocked_plan_error(
         ));
     }
 
-    let uncomputable = planned
+    let uncomputable = plans
         .iter()
-        .flat_map(|(_, plan)| plan.permissions.uncomputable_codes.iter())
+        .flat_map(|plan| plan.permissions.uncomputable_codes.iter())
         .filter(|code| !code.ends_with("_permission_declaration_missing"))
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
@@ -614,7 +730,9 @@ fn blocked_plan_error(
 fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'static str {
     if diagnostics.contains("app_recovery_required") {
         "security Plan is blocked by an interrupted App operation; run `shine app recover` to review and resolve it"
-    } else if diagnostics.contains("shell_recovery_required") {
+    } else if diagnostics.contains("shell_recovery_required")
+        || diagnostics.contains("shell_profile_recovery_required")
+    {
         "security Plan is blocked by an interrupted Shell operation; run `shine shell recover` to review and resolve it"
     } else if diagnostics.contains("sys_recovery_required") {
         "security Plan is blocked by an interrupted Sys operation; run `shine sys recover` to review and resolve it"
@@ -636,8 +754,52 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App recovery is blocked because App ownership receipts conflict with the interrupted operation; managed paths and the operation journal were preserved"
     } else if diagnostics.contains("app_recovery_opaque_action") {
         "App recovery is blocked because the interrupted operation contains an action that cannot be rolled back automatically; no changes were made"
+    } else if diagnostics.contains("app_backup_restore_unavailable") {
+        "Backup restoration requires the installed file and its recorded backup. Recover the missing file at its recorded path, then retry."
+    } else if diagnostics.contains("app_relocation_unsupported") {
+        "This static App move has no supported relocation action. Uninstall the old installation before installing at the new destination."
+    } else if diagnostics.contains("app_strategy_json_key_occupied") {
+        "A newly declared JSON setting requires ownership review. Review the App install or upgrade before refreshing."
+    } else if diagnostics.contains("app_strategy_backup_requires_restore") {
+        "Uninstall the App to restore its original backup before installing the JSON merge preset."
+    } else if diagnostics.contains("app_rollback_ownership_conflict") {
+        "An App destination overlaps a reserved rollback path. Review the preset destinations and installation records."
+    } else if diagnostics.contains("shine_state_reserved") {
+        "This path is reserved for Shine state. Choose a different target path."
+    } else if diagnostics.contains("shell_output_reserved") {
+        "Shine's rendered/shell directory is reserved for Shell. Choose a different target path."
+    } else if diagnostics.contains("shell_cache_ownership_conflict") {
+        "Shell cache changes overlap an App or Sys file or transaction path. Review those installation and recovery records before retrying."
+    } else if diagnostics.contains("app_cache_overlay_conflict") {
+        "App cache writes overlap the preset overlay. Move the overlay outside the cache before retrying."
+    } else if diagnostics.contains("app_destination_inside_cache") {
+        "App destination is inside a disposable Shine cache. Change dest to a directory outside the App and Shell caches."
+    } else if diagnostics.contains("app_cache_ownership_conflict") {
+        "App cache changes overlap an App destination, backup or rollback path. Review the installation with its original preset source."
+    } else if diagnostics.contains("app_file_directory_conflict") {
+        "An App file, backup or rollback path is also required as a directory. Choose non-overlapping targets."
+    } else if diagnostics.contains("app_path_alias_conflict") {
+        "App paths alias the same file or transaction path. Review the preset destinations and installation records."
+    } else if diagnostics.contains("shell_profile_rollback_occupied") {
+        "A Shell profile needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
+    } else if diagnostics.contains("sys_profile_configuration_conflict") {
+        "Use the configuration that last refreshed this account's Sys profile, or review shine sys init --dry-run and run shine sys init with the configuration you want to use."
+    } else if diagnostics.contains("sys_profile_rollback_occupied") {
+        "A Sys startup file needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
+    } else if diagnostics.contains("sys_shell_profile_ownership_conflict") {
+        "Shell profile changes overlap a Sys-managed file or pending transaction. Review the Sys installation and recovery records before retrying."
+    } else if diagnostics.contains("app_shell_profile_ownership_conflict") {
+        "Shell profile changes overlap an App-managed file or transaction path. Review the App installation records before retrying."
+    } else if diagnostics.contains("app_sys_file_ownership_conflict") {
+        "App and Sys claim overlapping file or transaction paths. Review the destinations and installation records before retrying."
+    } else if diagnostics.contains("sys_file_ownership_conflict") {
+        "Managed items claim overlapping file or transaction paths. Review their destinations and installation records before retrying."
+    } else if diagnostics.contains("app_strategy_unowned_json") {
+        "The installed receipt covers only selected JSON keys. Preserve the other settings before switching this destination to whole-file copy."
+    } else if diagnostics.contains("app_json_receipt_with_backup") {
+        "The installed JSON merge receipt also claims a whole-file backup. Inspect the original backup and destination before repairing the receipt."
     } else if diagnostics.contains("app_backup_occupied") {
-        "security Plan is blocked because the fixed App backup path already exists; the destination and existing backup were preserved"
+        "security Plan is blocked because the App backup path already exists or is reserved by another resource; check the preset destinations and installation receipts"
     } else if diagnostics.contains("app_backup_source_not_regular") {
         "security Plan is blocked because backup-aware App creation requires an unowned regular file; the destination was preserved"
     } else if diagnostics.contains("app_update_rollback_occupied") {
@@ -647,14 +809,28 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     }
 }
 
+async fn runtime_for_requests(
+    config: &Config,
+    requests: &[LifecyclePlanRequest],
+) -> Result<CoreRuntime<RealHost>> {
+    if requests
+        .iter()
+        .all(LifecyclePlanRequest::permits_missing_sources)
+    {
+        crate::core_runtime::from_config_for_cleanup(config).await
+    } else {
+        crate::core_runtime::from_config(config).await
+    }
+}
+
 pub(crate) async fn prepare_runtime(
     config: &Config,
     reviewed: &ReviewedLifecyclePlan,
 ) -> Result<CoreRuntime<RealHost>> {
     let revision = active_config_digest(config).await?;
-    let runtime = reviewed
-        .request
-        .configure_runtime(crate::core_runtime::from_config(config).await?);
+    let runtime = reviewed.request.configure_runtime(
+        runtime_for_requests(config, std::slice::from_ref(&reviewed.request)).await?,
+    );
     let trusted = shine_core::frontend::FrontendService::new(runtime)
         .with_configuration_revision(Some(revision))
         .into_trusted();
@@ -700,18 +876,43 @@ pub(crate) async fn execute_reviewed(
     Ok(execution.details)
 }
 
-fn confirmation_prompt(planned: &[(LifecyclePlanRequest, PlanV1)]) -> &'static str {
+fn confirmation_prompt(planned: &[(LifecyclePlanRequest, PlanV1)]) -> String {
+    if !planned.is_empty()
+        && planned
+            .iter()
+            .all(|(_, plan)| plan.operation == shine_core::plan::PlanOperationV1::Upgrade)
+    {
+        let confirmations = planned
+            .iter()
+            .flat_map(|(_, plan)| &plan.code_boundaries)
+            .filter(|entry| {
+                entry.source == CodeSourceV2::ExternalOrOverlay
+                    && entry.trust == shine_core::plan::CodeTrustStateV2::OperationConfirmation
+            })
+            .map(|entry| entry.target.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        return match confirmations.len() {
+            0 => "Apply this upgrade?".into(),
+            1 => format!(
+                "Apply this upgrade and authorize external code for {} this time only?",
+                crate::output::escape_controls(confirmations.first().expect("one target"))
+            ),
+            count => format!(
+                "Apply this upgrade and authorize the listed external code requiring approval ({count} targets) this time only?"
+            ),
+        };
+    }
     if render_install_summary(planned).is_some() {
-        return "Apply?";
+        return "Apply?".into();
     }
     if planned.iter().any(|(_, plan)| {
         plan.code_boundaries
             .iter()
             .any(|boundary| boundary.source == CodeSourceV2::ExternalOrOverlay)
     }) {
-        "Apply this Plan and authorize its listed external code for this operation only?"
+        "Apply this Plan and authorize its listed external code for this operation only?".into()
     } else {
-        "Apply this Plan?"
+        "Apply this Plan?".into()
     }
 }
 
@@ -723,7 +924,7 @@ async fn active_config_digest(config: &Config) -> Result<String> {
     }
 }
 
-fn planning_input_versions(config: &Config) -> PlanningInputVersions {
+pub(crate) fn planning_input_versions(config: &Config) -> PlanningInputVersions {
     let mut versions = PlanningInputVersions::default();
     for (name, value) in &config.env {
         let identity = format!("config-sha256:{}", hex_digest(value.as_bytes()));
@@ -735,9 +936,30 @@ fn planning_input_versions(config: &Config) -> PlanningInputVersions {
     versions
 }
 
-pub(crate) fn print_sys_init_preview(plan: &PlanV1) -> Result<()> {
+pub(crate) fn print_sys_profile_preview(plan: &PlanV1) -> Result<()> {
     for line in render_plan_lines(plan, "preview")? {
         println!("{line}");
+    }
+    ensure_preview_ready(plan)
+}
+
+pub(crate) fn app_preview_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(blocked) = error.downcast_ref::<shine_core::runtime::BlockedAppPreview>()
+        && let Err(reason) = ensure_preview_ready(&blocked.0)
+    {
+        return reason;
+    }
+    error
+}
+
+pub(crate) fn ensure_preview_ready(plan: &PlanV1) -> Result<()> {
+    if !plan.is_ready() {
+        let diagnostics = plan
+            .steps
+            .iter()
+            .flat_map(|step| step.diagnostic_codes.iter().cloned())
+            .collect();
+        bail!("{}", blocked_plan_error(&[plan], &diagnostics));
     }
     Ok(())
 }
@@ -784,6 +1006,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
                 force: false,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             &config,
@@ -832,6 +1055,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: PlanningInputVersions::default(),
         })
     }
@@ -1328,8 +1552,8 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
 
   Profile configuration
     ~  bash
-      command: git
       filesystem write: ~/.bashrc, ~/.zshrc
+      Installation state and recovery files · write (1 path)
       Shell integration · remove/write (8 paths)
 
   Shared changes
@@ -1514,6 +1738,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: PlanningInputVersions::default(),
         });
         let before = plan.fingerprint().unwrap();
@@ -2017,6 +2242,130 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
     }
 
     #[test]
+    fn upgrade_review_keeps_code_timing_and_one_time_consent_with_their_targets() {
+        use shine_core::plan::{CodeBoundaryV2, EnvironmentSensitivityV1};
+        let mut shell = filesystem_summary_fixture();
+        shell.operation = shine_core::plan::PlanOperationV1::Upgrade;
+        shell.steps[0].action = PlanActionV1::Update;
+        shell.steps.push(PlanStepV1::new(
+            "shell/test",
+            Some("shared-snapshot"),
+            PlanActionV1::Update,
+        ));
+        let env = PermissionV1::Environment {
+            name: "SURGE_PROFILE".into(),
+            sensitivity: EnvironmentSensitivityV1::Plain,
+        };
+        shell.permissions.required.insert(env);
+        shell.code_boundaries.push(CodeBoundaryV2 {
+            target: "shell/test/mytool".into(),
+            entry_kind: CodeEntryKindV2::ShellCommand,
+            timing: CodeTimingV2::DeliverForLater,
+            source: CodeSourceV2::ExternalOrOverlay,
+            trust: CodeTrustStateV2::OperationConfirmation,
+            unisolated: true,
+            target_role: CodeTargetRoleV2::Selected,
+            shared_resource: None,
+        });
+        let fingerprint = shell.fingerprint().unwrap();
+        let mut planned = vec![(shell_upgrade_request(Some("test")), shell)];
+        let render = |plans: &[_]| {
+            render_compact_plan_lines(plans, "config")
+                .unwrap()
+                .join("\n")
+        };
+        let single = render(&planned);
+        assert!(
+            single.starts_with("Upgrade shell/test\n  Update command: mytool"),
+            "{single}"
+        );
+        assert!(single.contains("Update shared files for this preset"));
+        assert!(single.contains("mytool runs only when invoked or sourced"));
+        assert!(single.contains("Environment variable (plain): SURGE_PROFILE"));
+        assert!(single.contains("backups for ~/.zshrc"));
+        assert_eq!(planned[0].1.fingerprint().unwrap(), fingerprint);
+        let mut app = PlanV1::new(
+            LifecycleOperation::Upgrade,
+            plan_inputs("app", "state"),
+            vec![
+                PlanStepV1::new("app/demo", Some("hook:0"), PlanActionV1::Execute)
+                    .with_diagnostic_code("app_hook_execution"),
+            ],
+            PermissionSetV1::default(),
+            &PermissionSetV1::default(),
+            std::iter::empty::<String>(),
+        );
+        app.code_boundaries.push(CodeBoundaryV2 {
+            target: "app/demo".into(),
+            entry_kind: CodeEntryKindV2::AppHook,
+            timing: CodeTimingV2::ExecuteNow,
+            source: CodeSourceV2::ExternalOrOverlay,
+            trust: CodeTrustStateV2::SnapshotTrusted,
+            ..planned[0].1.code_boundaries[0].clone()
+        });
+        app.steps.insert(
+            0,
+            PlanStepV1::new("app/demo", Some("hook:0:snapshot"), PlanActionV1::Create)
+                .with_diagnostic_code("app_execution_snapshot_materialization"),
+        );
+        app.steps.push(
+            PlanStepV1::new(
+                "app/demo",
+                Some("hook:0:snapshot:cleanup"),
+                PlanActionV1::Remove,
+            )
+            .with_diagnostic_code("app_execution_snapshot_cleanup"),
+        );
+        planned[0].0 = shell_upgrade_request(None);
+        planned.push((app_upgrade_request(None), app));
+        let batch = render(&planned);
+        let (shell, app) = batch.split_once("\n  app/demo\n").unwrap();
+        assert!(shell.starts_with("Upgrade plan · 2 presets"));
+        let (app, shared_shell) = app.split_once("Shell Presets · planned effects").unwrap();
+        assert!(!shell.contains("SURGE_PROFILE") && !app.contains("SURGE_PROFILE"));
+        assert!(shared_shell.contains("Environment variable (plain): SURGE_PROFILE"));
+        assert!(app.contains("Prepare execution snapshot: hook:0:snapshot"));
+        assert!(app.contains("Run during upgrade: hook:0"));
+        assert!(app.contains("Clean up execution snapshot: hook:0:snapshot:cleanup"));
+        assert!(app.contains("app hook runs during this upgrade · snapshot trusted"));
+        assert_eq!(
+            confirmation_prompt(&planned),
+            "Apply this upgrade and authorize external code for shell/test/mytool this time only?"
+        );
+        planned[1].1.code_boundaries[0].trust = CodeTrustStateV2::OperationConfirmation;
+        assert!(confirmation_prompt(&planned).contains("2 targets"));
+        planned[0].1.code_boundaries[0].trust = CodeTrustStateV2::SnapshotTrusted;
+        planned[1].1.code_boundaries[0].trust = CodeTrustStateV2::DevelopmentTrusted;
+        assert_eq!(confirmation_prompt(&planned), "Apply this upgrade?");
+    }
+
+    #[test]
+    fn multi_preset_upgrade_keeps_unattributed_permissions_at_domain_level() {
+        let mut plan = filesystem_summary_fixture();
+        plan.operation = shine_core::plan::PlanOperationV1::Upgrade;
+        plan.steps.push(PlanStepV1::new(
+            "shell/other/tool",
+            None::<String>,
+            PlanActionV1::Update,
+        ));
+        plan.permissions
+            .required
+            .insert(PermissionV1::Administrator);
+        let rendered = render_compact_plan_lines(&[(shell_upgrade_request(None), plan)], "config")
+            .unwrap()
+            .join("\n");
+        let (targets, effects) = rendered
+            .split_once("Shell Presets · planned effects")
+            .unwrap();
+        assert!(targets.contains("shell/test") && targets.contains("shell/other"));
+        assert!(targets.contains("Installed files · shell/test/mytool"));
+        assert!(!targets.contains("administrator") && !targets.contains("~/.zshrc"));
+        assert!(effects.contains("administrator: required"));
+        assert!(effects.contains("File access (remove/write): ~/.zshrc"));
+        assert!(effects.contains("backups for ~/.zshrc"));
+    }
+
+    #[test]
     fn compact_upgrade_renderer_groups_scopes_and_preset_cache_steps() {
         let shell = PlanV1::new(
             LifecycleOperation::Upgrade,
@@ -2316,7 +2665,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
         let rendered = render_compact_plan_lines(&planned, "config")
             .unwrap()
             .join("\n");
-        assert!(rendered.contains("~ app/demo · updated.conf"));
+        assert!(rendered.contains("Upgrade app/demo\n  Update: updated.conf"));
         assert!(!rendered.contains("app/surge"));
         assert!(!rendered.contains("unchanged"));
     }
@@ -2491,11 +2840,10 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             &PermissionSetV1::default(),
             std::iter::empty::<String>(),
         );
-        let planned = vec![(app_upgrade_request(Some("clash-verge")), plan)];
         let diagnostics =
             std::collections::BTreeSet::from(["app_legacy_overlay_metadata".to_string()]);
 
-        let error = blocked_plan_error(&planned, &diagnostics);
+        let error = blocked_plan_error(&[&plan], &diagnostics);
 
         assert!(error.contains("legacy v1 overlay metadata"));
         assert!(error.contains("app/clash-verge/shine.toml"));
@@ -2517,11 +2865,10 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             &PermissionSetV1::default(),
             std::iter::empty::<String>(),
         );
-        let planned = vec![(app_upgrade_request(Some("surge")), plan)];
         let diagnostics =
             std::collections::BTreeSet::from(["app_external_code_not_allowed".to_string()]);
 
-        let error = blocked_plan_error(&planned, &diagnostics);
+        let error = blocked_plan_error(&[&plan], &diagnostics);
 
         assert!(error.contains("`shine trust inspect app/surge` to review the current scope"));
         assert!(error.contains("then `shine trust grant app/surge` if you accept it"));
@@ -2544,11 +2891,10 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             &PermissionSetV1::default(),
             std::iter::empty::<String>(),
         );
-        let planned = vec![(shell_upgrade_request(Some("proxy")), plan)];
         let diagnostics =
             std::collections::BTreeSet::from(["shell_external_code_not_allowed".to_string()]);
 
-        let error = blocked_plan_error(&planned, &diagnostics);
+        let error = blocked_plan_error(&[&plan], &diagnostics);
 
         assert!(
             error

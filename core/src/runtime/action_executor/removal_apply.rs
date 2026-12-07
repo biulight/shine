@@ -106,8 +106,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed-file removal requires its exact App receipt");
         }
@@ -131,8 +131,7 @@ where
         if hash_content(&original) != original_hash {
             bail!("managed App destination changed after Plan approval");
         }
-        if path_exists(self.host(), &rollback).await? || manifest.find_by_dest(&rollback).is_some()
-        {
+        if path_exists(self.host(), &rollback).await? || manifest.claims_path(&rollback) {
             bail!("managed-file rollback path must be absent before removal");
         }
         if let Some((backup_path, backup_mode, backup_hash)) = &backup {

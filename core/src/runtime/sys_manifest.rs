@@ -86,8 +86,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub fn available_sys_manifests(&self) -> Result<Vec<(String, SysManifest)>> {
         let os_ids = self
             .presets()
-            .files()
-            .keys()
+            .paths()
             .filter_map(|path| {
                 path.strip_prefix("sys/")
                     .and_then(|rest| rest.split_once('/'))
@@ -118,15 +117,20 @@ impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
 
 impl<H> CoreRuntime<H> {
     pub async fn load_sys_preset(&self, os_id: &str) -> Result<LoadedSysPreset> {
+        self.load_optional_sys_preset(os_id)?.with_context(|| {
+            format!("No system preset found for `{os_id}` in the selected preset source (missing sys/{os_id}/shine.toml)")
+        })
+    }
+
+    pub(super) fn load_optional_sys_preset(&self, os_id: &str) -> Result<Option<LoadedSysPreset>> {
         if os_id.contains(['/', '\\']) || os_id.contains("..") {
             bail!("invalid os id: {os_id:?}");
         }
         let prefix = format!("sys/{os_id}/");
         let manifest_path = format!("{prefix}shine.toml");
-        let bytes = self
-            .presets()
-            .get(&manifest_path)
-            .with_context(|| format!("No system preset found for `{os_id}` in the selected preset source (missing {manifest_path})"))?;
+        let Some(bytes) = self.presets().get(&manifest_path) else {
+            return Ok(None);
+        };
         let content = std::str::from_utf8(bytes).context("sys manifest must be UTF-8")?;
         let manifest =
             parse_sys_manifest(content).with_context(|| format!("parsing {manifest_path}"))?;
@@ -138,7 +142,7 @@ impl<H> CoreRuntime<H> {
             .origin(&manifest_path)
             .and_then(|origin| origin.category_root.clone())
             .unwrap_or_else(|| self.context().presets_dir.join("sys").join(os_id));
-        Ok(LoadedSysPreset { manifest, root })
+        Ok(Some(LoadedSysPreset { manifest, root }))
     }
 }
 
@@ -167,8 +171,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 .map_err(|error| error.into_anyhow("protecting Sys execution snapshot"))?;
             for (logical, bytes) in self
                 .presets()
-                .files()
-                .iter()
+                .iter_files()
                 .filter(|(path, _)| path.starts_with(&prefix))
             {
                 let relative = logical

@@ -8,11 +8,32 @@ use crate::config::Config;
 use anyhow::{Context, Result};
 use directories::BaseDirs;
 use shine_core::runtime::{
-    CoreRuntime, PresetSnapshot, PresetSnapshotRequest, PresetSnapshotSource, RealHost,
-    RuntimeContext, RuntimePlatform, capture_embedded_preset_snapshot, capture_preset_snapshot,
+    CoreRuntime, MissingPresetRoots, PresetSnapshot, PresetSnapshotRequest, PresetSnapshotSource,
+    RealHost, RuntimeContext, RuntimePlatform, capture_embedded_preset_snapshot,
+    capture_preset_snapshot_with_policy,
 };
 
 pub(crate) type ConfiguredFrontend = shine_core::frontend::FrontendService<RealHost>;
+
+pub(crate) async fn installed_app_categories(service: &ConfiguredFrontend) -> Result<Vec<String>> {
+    use shine_core::frontend::{CapabilityKindV1, FrontendServiceError, InventoryRequest};
+    let report = service
+        .inventory(InventoryRequest::for_kind(CapabilityKindV1::App).installed_only())
+        .await
+        .map_err(FrontendServiceError::into_source)?;
+    Ok(installed_app_categories_from_inventory(&report))
+}
+
+pub(crate) fn installed_app_categories_from_inventory(
+    report: &shine_core::frontend::InventoryReportV1,
+) -> Vec<String> {
+    report
+        .items
+        .iter()
+        .filter(|item| item.installed)
+        .filter_map(|item| item.target.strip_prefix("app/").map(str::to_string))
+        .collect()
+}
 
 pub(crate) async fn inspect_app_files(
     service: &mut ConfiguredFrontend,
@@ -40,15 +61,43 @@ pub(crate) async fn inspect_app_files(
 }
 
 pub(crate) async fn frontend_from_config(config: &Config) -> Result<ConfiguredFrontend> {
-    frontend_with_overlay(config, config.active_presets_overlay_dir()).await
+    frontend_with_overlay(config, config.checked_presets_overlay_dir()?).await
 }
 
 pub(crate) async fn frontend_with_overlay(
     config: &Config,
     overlay: Option<&std::path::Path>,
 ) -> Result<ConfiguredFrontend> {
-    let runtime = from_config_with_preset_mode(config, config.is_external_presets, overlay).await?;
+    let runtime = from_config_with_preset_mode(
+        config,
+        config.is_external_presets,
+        overlay,
+        configured_roots(config),
+    )
+    .await?;
     Ok(observing_frontend(config, runtime))
+}
+
+pub(crate) async fn inventory_frontend(
+    config: &Config,
+    overlay: Option<&std::path::Path>,
+) -> Result<ConfiguredFrontend> {
+    let runtime = from_config_with_preset_mode(
+        config,
+        config.is_external_presets,
+        overlay,
+        MissingPresetRoots::Allow,
+    )
+    .await?;
+    Ok(observing_frontend(config, runtime))
+}
+
+fn configured_roots(config: &Config) -> MissingPresetRoots {
+    if config.allow_missing_presets_root {
+        MissingPresetRoots::AllowBaseOnly
+    } else {
+        MissingPresetRoots::Reject
+    }
 }
 
 fn observing_frontend(config: &Config, runtime: CoreRuntime<RealHost>) -> ConfiguredFrontend {
@@ -58,10 +107,22 @@ fn observing_frontend(config: &Config, runtime: CoreRuntime<RealHost>) -> Config
 }
 
 pub(crate) async fn from_config(config: &Config) -> Result<CoreRuntime<RealHost>> {
+    from_config_with_root_policy(config, configured_roots(config)).await
+}
+
+pub(crate) async fn from_config_for_cleanup(config: &Config) -> Result<CoreRuntime<RealHost>> {
+    from_config_with_root_policy(config, MissingPresetRoots::Allow).await
+}
+
+async fn from_config_with_root_policy(
+    config: &Config,
+    missing: MissingPresetRoots,
+) -> Result<CoreRuntime<RealHost>> {
     let runtime = from_config_with_preset_mode(
         config,
         config.is_external_presets,
-        config.active_presets_overlay_dir(),
+        config.checked_presets_overlay_dir()?,
+        missing,
     )
     .await?;
     Ok(runtime.with_secret_file_provider(std::sync::Arc::new(
@@ -70,7 +131,13 @@ pub(crate) async fn from_config(config: &Config) -> Result<CoreRuntime<RealHost>
 }
 
 pub(crate) async fn from_installed_presets(config: &Config) -> Result<CoreRuntime<RealHost>> {
-    from_config_with_preset_mode(config, true, config.active_presets_overlay_dir()).await
+    from_config_with_preset_mode(
+        config,
+        true,
+        config.checked_presets_overlay_dir()?,
+        MissingPresetRoots::Allow,
+    )
+    .await
 }
 
 pub(crate) async fn for_shell_catalog(
@@ -78,21 +145,32 @@ pub(crate) async fn for_shell_catalog(
     overlay: Option<&std::path::Path>,
 ) -> Result<CoreRuntime<RealHost>> {
     if !config.is_external_presets && overlay.is_none() {
-        return Ok(from_embedded_presets());
+        return Ok(embedded_shell_catalog(
+            RuntimePlatform::current(),
+            config.shell_type,
+        ));
     }
-    from_config_with_preset_mode(config, config.is_external_presets, overlay).await
+    from_config_with_preset_mode(
+        config,
+        config.is_external_presets,
+        overlay,
+        configured_roots(config),
+    )
+    .await
 }
 
 async fn from_config_with_preset_mode(
     config: &Config,
     is_external_presets: bool,
     overlay: Option<&std::path::Path>,
+    missing: MissingPresetRoots,
 ) -> Result<CoreRuntime<RealHost>> {
     let context = context_from_config(config, is_external_presets, overlay).await?;
     let snapshot = capture_source(
         &context.presets_dir,
         is_external_presets,
         context.overlay_dir.as_deref(),
+        missing,
     )
     .await?;
     Ok(CoreRuntime::new(RealHost, context, snapshot))
@@ -102,18 +180,20 @@ async fn capture_source(
     presets_dir: &std::path::Path,
     external: bool,
     overlay: Option<&std::path::Path>,
+    missing: MissingPresetRoots,
 ) -> Result<PresetSnapshot> {
     let source = if external {
         PresetSnapshotSource::External(presets_dir.to_owned())
     } else {
         PresetSnapshotSource::Embedded(embedded_preset_files())
     };
-    capture_preset_snapshot(
+    capture_preset_snapshot_with_policy(
         &RealHost,
         PresetSnapshotRequest {
             source,
             overlay_root: overlay.map(ToOwned::to_owned),
         },
+        missing,
     )
     .await
 }
@@ -122,36 +202,56 @@ async fn capture_source(
 pub(crate) struct UpdatePresets {
     pub(crate) snapshot: PresetSnapshot,
     pub(crate) overlay: Option<std::path::PathBuf>,
+    pub(crate) managed_roots: Vec<std::path::PathBuf>,
 }
 
 impl UpdatePresets {
     pub(crate) async fn capture(config: &Config) -> Result<Self> {
         let overlay = config
-            .active_presets_overlay_dir()
+            .checked_presets_overlay_dir()?
             .map(std::path::absolute)
             .transpose()?;
+        let base = std::path::absolute(config.presets_dir())?;
+        let mut managed_roots = Vec::new();
+        if let Some((_, _, mirror)) = config.overlay_git_source() {
+            use crate::preset_migration::canonical_source_root;
+            let mirror = canonical_source_root(std::path::absolute(mirror)?).await?;
+            // Preserve the lexical origins used by status and development trust.
+            // Express mirror ownership in each captured root's path namespace.
+            for selected in overlay
+                .iter()
+                .chain(config.is_external_presets.then_some(&base))
+            {
+                let resolved = canonical_source_root(selected.clone()).await?;
+                if resolved.starts_with(&mirror) {
+                    managed_roots.push(selected.clone());
+                } else if let Ok(relative) = mirror.strip_prefix(&resolved) {
+                    managed_roots.push(selected.join(relative));
+                }
+            }
+            managed_roots.push(mirror);
+        }
         let snapshot = capture_source(
-            &std::path::absolute(config.presets_dir())?,
+            &base,
             config.is_external_presets,
             overlay.as_deref(),
+            configured_roots(config),
         )
         .await?;
-        Ok(Self { snapshot, overlay })
+        Ok(Self {
+            snapshot,
+            overlay,
+            managed_roots,
+        })
     }
 
-    pub(crate) fn managed_overlay(&self, config: &Config) -> Option<&std::path::Path> {
-        self.overlay
-            .as_deref()
-            .filter(|_| config.presets_overlay_dir_override.is_none())
-    }
-
-    pub(crate) async fn into_frontend(self, config: &Config) -> Result<ConfiguredFrontend> {
+    pub(crate) async fn frontend(&self, config: &Config) -> Result<ConfiguredFrontend> {
         let context =
             context_from_config(config, config.is_external_presets, self.overlay.as_deref())
                 .await?;
         Ok(observing_frontend(
             config,
-            CoreRuntime::new(RealHost, context, self.snapshot),
+            CoreRuntime::new(RealHost, context, self.snapshot.clone()),
         ))
     }
 }
@@ -180,13 +280,14 @@ async fn context_from_config(
         overlay_dir: overlay_root,
         platform: RuntimePlatform::current(),
         shell: config.shell_type,
-        shell_config_paths: crate::shells::shell_config_paths_for_core(
-            &config.shell_type,
-            &config.home_dir,
-        )?
-        .iter()
-        .map(|path| absolute(path))
-        .collect::<Result<Vec<_>>>()?,
+        shell_config_paths: if config.defer_shell_loaders {
+            Vec::new()
+        } else {
+            crate::shells::shell_config_paths_for_core(&config.shell_type, &config.home_dir)?
+                .iter()
+                .map(|path| absolute(path))
+                .collect::<Result<Vec<_>>>()?
+        },
         external_shell_mode: config.external_shell_mode,
         is_external_presets,
         trust_grants: crate::trust::load_store(config).await?.grants,
@@ -221,6 +322,18 @@ pub(crate) fn from_embedded_presets() -> CoreRuntime<RealHost> {
 pub(crate) fn from_embedded_presets_for_platform(
     platform: RuntimePlatform,
 ) -> CoreRuntime<RealHost> {
+    let shell = if platform == RuntimePlatform::Windows {
+        shine_core::runtime::ShellType::PowerShell
+    } else {
+        shine_core::runtime::ShellType::Zsh
+    };
+    embedded_shell_catalog(platform, shell)
+}
+
+fn embedded_shell_catalog(
+    platform: RuntimePlatform,
+    shell: shine_core::runtime::ShellType,
+) -> CoreRuntime<RealHost> {
     let snapshot = capture_embedded_preset_snapshot(embedded_preset_files());
     let root = std::path::PathBuf::from(".shine-core-embedded");
     let mut context = RuntimeContext::isolated(
@@ -230,11 +343,7 @@ pub(crate) fn from_embedded_presets_for_platform(
         root.join("home/.shine/bin"),
         platform,
     );
-    context.shell = if platform == RuntimePlatform::Windows {
-        shine_core::runtime::ShellType::PowerShell
-    } else {
-        shine_core::runtime::ShellType::Zsh
-    };
+    context.shell = shell;
     context.shell_config_paths =
         crate::shells::shell_config_paths_for_core(&context.shell, &context.home_dir)
             .expect("built-in shell config paths");
@@ -354,6 +463,7 @@ mod tests {
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: PlanningInputVersions::default(),
         };
         let reviewed = captured_a.plan_apps(request.clone()).await.unwrap();

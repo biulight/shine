@@ -1,10 +1,9 @@
-use crate::{config::Config, presets};
+use crate::config::Config;
+use crate::presets::{self, ENV_CATALOG_FILE};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tokio::fs;
-
-const ENV_CATALOG_FILE: &str = "env.toml";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvMetadata {
@@ -27,29 +26,38 @@ struct EnvMetadataToml {
 }
 
 pub async fn load(config: &Config) -> Result<BTreeMap<String, EnvMetadata>> {
-    let bytes = if config.is_external_presets {
-        let path = config.preset_path(ENV_CATALOG_FILE);
-        match fs::read(&path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", path.display()));
-            }
-        }
-    } else {
-        presets::PresetAssetReader::new(config.active_presets_overlay_dir())
-            .read_asset_bytes(ENV_CATALOG_FILE)
-    };
+    if let Some(root) = config.checked_presets_overlay_dir()?
+        && let Some(bytes) = presets::read_env_catalog(root, config.is_external_presets)?
+    {
+        return parse(&bytes);
+    }
 
-    bytes
-        .as_deref()
-        .map(parse)
-        .transpose()
-        .map(Option::unwrap_or_default)
+    if config.is_external_presets {
+        let root = config.presets_dir();
+        if config.allow_missing_presets_root {
+            match fs::symlink_metadata(root).await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(BTreeMap::new());
+                }
+                result => {
+                    result.with_context(|| format!("inspecting catalog directory {root:?}"))?
+                }
+            };
+        }
+        return match presets::read_env_catalog(root, true)? {
+            Some(bytes) => parse(&bytes),
+            None => Ok(BTreeMap::new()),
+        };
+    }
+    let embedded = presets::read_embedded_asset_bytes(ENV_CATALOG_FILE)
+        .context("missing embedded env.toml")?;
+    parse(&embedded)
 }
 
 fn parse(bytes: &[u8]) -> Result<BTreeMap<String, EnvMetadata>> {
-    let parsed: EnvCatalogToml = toml::from_slice(bytes).context("failed to parse env.toml")?;
+    let parsed: EnvCatalogToml = toml::from_slice(bytes)
+        .map_err(crate::config::config_parse_error)
+        .context("failed to parse env.toml")?;
     let mut catalog = BTreeMap::new();
     for variable in parsed.variables {
         if variable.key.trim().is_empty() {
@@ -128,6 +136,7 @@ mod tests {
         let root = crate::test_support::make_temp_dir("shine-catalog-external").await;
         let mut config = Config::new_for_test(&root);
         config.is_external_presets = true;
+        fs::create_dir_all(config.presets_dir()).await.unwrap();
         assert!(load(&config).await.unwrap().is_empty());
         write_catalog(
             config.presets_dir(),

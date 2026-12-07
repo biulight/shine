@@ -75,9 +75,7 @@ struct Selection {
 
 impl Selection {
     async fn load(workspace: Option<&Path>, mode: Option<&str>, groups: &[String]) -> Result<Self> {
-        let path = find_workspace_optional(workspace)
-            .await?
-            .context("workspace required")?;
+        let path = find_workspace_optional(workspace)?.context("workspace required")?;
         // Canonicalize only the workspace parent, so linked workspace files remain visible.
         let root = fs::canonicalize(path.parent().context("workspace parent required")?)?;
         let workspace_path = root.join(path.file_name().context("workspace filename required")?);

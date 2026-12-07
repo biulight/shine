@@ -772,6 +772,57 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready(), "{recovery:?}");
 
+    let since = runtime.host().operations().len();
+    let preview = runtime
+        .preview_uninstall_shells(crate::runtime::ShellUninstallRequest {
+            target: None,
+            purge: true,
+            dry_run: true,
+        })
+        .await
+        .err()
+        .expect("pending recovery blocks uninstall preview");
+    assert!(preview.to_string().contains("recover"));
+    let denied = runtime.install_shell_completion(false).await.unwrap_err();
+    assert!(denied.to_string().contains("shell recover"), "{denied:#}");
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ))
+    );
+    assert_eq!(
+        runtime
+            .plan_shell_operation_recovery()
+            .await
+            .unwrap()
+            .fingerprint()
+            .unwrap(),
+        recovery.fingerprint().unwrap()
+    );
+
+    let (app_file, _) = seed_static_copy_app(&runtime, b"app", None).await;
+    let mut app = app_manifest(&runtime).await;
+    app.entries[0].destination = crate::action::managed_file_rollback_path(&profile);
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let claimed = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&claimed, "app_shell_profile_ownership_conflict");
+    app.entries[0].destination = app_file;
+    app.save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let sys_before = runtime.inspect_sys_run_manifest().await.unwrap();
+    super::sys::record_sys_file_owner(&runtime, &profile).await;
+    let claimed = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&claimed, "sys_shell_profile_ownership_conflict");
+    sys_before
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
     original_manifest
         .save(runtime.host(), &runtime.context().shine_dir)
         .await
@@ -835,6 +886,80 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
 }
 
 #[tokio::test]
+async fn shell_uninstall_recovers_complete_staged_startup_file() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = runtime.context().shell_config_paths[0].clone();
+    runtime
+        .host()
+        .put_file(&path, b"alias personal=true\n".to_vec());
+    let install = shell_install_request();
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
+            .unwrap();
+    runtime
+        .install_shells_approved(install, &approval)
+        .await
+        .unwrap();
+    let mut before = runtime.host().read(&path).await.unwrap();
+    before.extend_from_slice(b"\n# personal tail\r\n");
+    runtime
+        .host()
+        .put_file_with_mode(&path, before.clone(), 0o100640);
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(remove.clone()).await.unwrap())
+            .unwrap();
+    runtime.host().fail_write_after(&path, 0);
+    assert!(
+        runtime
+            .uninstall_shells_approved(remove, &approval)
+            .await
+            .is_err()
+    );
+    assert!(runtime.host().read(&path).await.is_err());
+    let backup = crate::action::managed_file_rollback_path(&path);
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), before);
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(recovery.is_ready(), "{recovery:?}");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(runtime.host().read(&path).await.unwrap(), before);
+    assert_eq!(
+        runtime.host().metadata(&path).await.unwrap().unix_mode,
+        Some(0o100640)
+    );
+    assert!(runtime.host().read(&backup).await.is_err());
+}
+
+#[tokio::test]
+async fn shell_uninstall_rollback_restores_loader_position_and_exact_bytes() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = runtime.context().shell_config_paths[0].clone();
+    runtime.host().put_file(&path, b"# before\r\n".to_vec());
+    install_demo_with_receipt(&runtime).await;
+    let mut before = runtime.host().read(&path).await.unwrap();
+    before.extend_from_slice(b"\r\n# command needing the loader\r\n");
+    runtime.host().put_file(&path, before.clone());
+    let mut remove = shell_uninstall_request();
+    remove.target = None;
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(remove.clone()).await.unwrap())
+            .unwrap();
+    uninstall_with_failing_receipt(&runtime, remove, &approval).await;
+    let detached = runtime.host().read(&path).await.unwrap();
+    runtime
+        .host()
+        .put_file(&path, b"changed on both sides\n".to_vec());
+    let ambiguous = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(!ambiguous.is_ready());
+    assert!(PlanApprovalV1::for_reviewed_plan(&ambiguous).is_err());
+    runtime.host().put_file(&path, detached);
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_eq!(runtime.host().read(&path).await.unwrap(), before);
+}
+
+#[tokio::test]
 async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
     let runtime = runtime(shell_launcher_snapshot());
     let config = runtime.context().shell_config_paths[0].clone();
@@ -894,10 +1019,33 @@ async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
             .flat_map(|step| step.diagnostic_codes.iter())
             .collect::<Vec<_>>()
     );
-    approve_and_recover_shell(&runtime, &recovery).await;
-    let restored = String::from_utf8(runtime.host().read(&config).await.unwrap()).unwrap();
+    let rollback = crate::action::managed_file_rollback_path(&config);
+    runtime.host().fail_remove_after(&rollback, 0);
+    let error = runtime
+        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cleaning Shell profile rollback"),
+        "{error:#}"
+    );
+    assert!(runtime.host().read(&rollback).await.is_ok());
+    let mut restored_bytes = runtime.host().read(&config).await.unwrap();
+    restored_bytes.extend_from_slice(b"# after cleanup failure\n");
+    runtime.host().put_file(&config, restored_bytes.clone());
+    let retry = runtime.plan_shell_operation_recovery().await.unwrap();
+    approve_and_recover_shell(&runtime, &retry).await;
+    assert!(runtime.host().read(&rollback).await.is_err());
+    assert_eq!(runtime.host().read(&config).await.unwrap(), restored_bytes);
+    let restored = String::from_utf8(restored_bytes).unwrap();
     assert!(restored.contains("before"));
     assert!(restored.contains("user-after-interruption"));
+    assert!(
+        restored
+            .find(crate::runtime::profile::SHELL_SENTINEL_END)
+            .unwrap()
+            < restored.find("user-after-interruption").unwrap()
+    );
     assert!(restored.contains(crate::runtime::profile::SHELL_SENTINEL_START));
     assert!(restored.contains(crate::runtime::profile::SHELL_SENTINEL_END));
 }
@@ -1653,5 +1801,271 @@ async fn partial_shell_removal_recovery_retains_sibling_receipt_cache_and_profil
             .metadata(&shine_dir.join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE))
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn shell_cache_purge_without_launchers_protects_other_domains() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let path = runtime.context().presets_dir.join("shell/extra/data");
+    runtime.host().put_file(&path, b"managed".to_vec());
+    let mut request = shell_uninstall_request();
+    request.target = None;
+    request.purge = true;
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    seed_static_copy_app(&runtime, b"managed", None).await;
+    let mut manifest = app_manifest(&runtime).await;
+    manifest.entries[0].destination = path.clone();
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert_plan_diagnostic(
+        &runtime.plan_shells(request.clone()).await.unwrap(),
+        "shell_cache_ownership_conflict",
+    );
+    assert!(
+        runtime
+            .uninstall_shells_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.host().read(&path).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
+async fn pending_shell_cache_reserves_both_paths_and_rechecks_recovery() {
+    let runtime = runtime(shell_launcher_snapshot());
+    let request = shell_install_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    install_with_failing_receipt(
+        &runtime,
+        request,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await;
+    let path = runtime.context().presets_dir.join("shell/demo/demo.sh");
+    let rollback = crate::action::managed_file_rollback_path(&path);
+    let foreign = runtime.foreign_claims_for_app().await.unwrap();
+    for file in [&path, &rollback] {
+        assert_eq!(
+            foreign.conflict(runtime.host(), &[file]).await.unwrap(),
+            Some("shell_profile_recovery_required")
+        );
+    }
+    super::sys::record_sys_file_owner(&runtime, &rollback).await;
+    let blocked = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_plan_diagnostic(&blocked, "shell_cache_ownership_conflict");
+    assert!(!blocked.is_ready());
+}
+
+#[tokio::test]
+async fn shell_claim_ignores_unrelated_broken_parent_but_checks_same_name() {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    install_demo_with_receipt(&runtime).await;
+    let dir = runtime.context().home_dir.join("offline");
+    runtime.host().symlink(&dir, &dir).await.unwrap();
+    seed_static_copy_app(&runtime, b"app", None).await;
+    let mut app = app_manifest(&runtime).await;
+    let mut request = shell_uninstall_request();
+    request.target = None;
+    request.purge = true;
+    for name in ["other.conf", "demo.sh"] {
+        app.entries[0].destination = dir.join(name);
+        app.save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let plan = runtime.plan_shells(request.clone()).await;
+        if name == "other.conf" {
+            assert!(plan.unwrap().is_ready());
+            let foreign = runtime.foreign_claims_for_sys().await.unwrap();
+            assert!(
+                foreign
+                    .cache_conflict(runtime.host(), &[], Some(&runtime.context().presets_dir))
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(format!("{:#}", plan.unwrap_err()).contains(name));
+        }
+    }
+}
+
+#[tokio::test]
+async fn redirected_rendered_parent_invalidates_install_before_writing() {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    let request = shell_install_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let outside = runtime.context().home_dir.join("outside");
+    runtime
+        .host()
+        .symlink(&outside, &runtime.context().shine_dir.join("rendered"))
+        .await
+        .unwrap();
+    assert!(runtime.plan_shells(request.clone()).await.is_err());
+    assert!(
+        runtime
+            .install_shells_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .host()
+            .metadata(&shell_journal_path(&runtime))
+            .await
+            .is_err()
+    );
+    assert!(shell_manifest(&runtime).await.entries.is_empty());
+}
+
+#[tokio::test]
+async fn rendered_recovery_rechecks_rollback_link_after_review() {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    let request = shell_install_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    install_with_failing_receipt(
+        &runtime,
+        request,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await;
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
+    let dest = runtime
+        .context()
+        .shine_dir
+        .join("rendered/shell/demo/demo.sh");
+    let rollback = managed_file_rollback_path(&dest);
+    let outside = runtime.context().home_dir.join("outside");
+    runtime.host().put_file(&outside, b"personal".to_vec());
+    runtime.host().symlink(&outside, &rollback).await.unwrap();
+    assert!(
+        runtime
+            .recover_shell_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.host().read(&outside).await.unwrap(), b"personal");
+    assert!(runtime.host().metadata(&dest).await.is_ok());
+    runtime.host().remove_file(&rollback).await.unwrap();
+    approve_and_recover_shell(&runtime, &recovery).await;
+}
+
+#[tokio::test]
+async fn shell_removal_rejects_outside_or_traversing_rendered_receipts() {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    install_demo_with_receipt(&runtime).await;
+    let mut manifest = shell_manifest(&runtime).await;
+    for relative in ["rendered/other.sh", "rendered/shell/../other.sh"] {
+        manifest.entries[0].rendered_path = runtime.context().shine_dir.join(relative);
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .plan_shells(shell_uninstall_request())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn uninstall_reads_foreign_claims_once_per_plan_and_reloads_after_approval() {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    let reads_since = |start: usize| {
+        let operations = runtime.host().operations();
+        [
+            "app-manifest.toml",
+            "sys-manifest.toml",
+            "app-operation-journal.toml",
+            "sys-operation-journal.toml",
+        ]
+        .map(|name| {
+            let path = runtime.context().shine_dir.join(name);
+            operations[start..]
+                .iter()
+                .filter(|op| matches!(op, HostOperation::Read(p) if p == &path))
+                .count()
+        })
+    };
+    let mut request = shell_uninstall_request();
+    runtime.plan_shells(request.clone()).await.unwrap();
+    assert_eq!(reads_since(0), [0; 4]);
+    install_demo_with_receipt(&runtime).await;
+    request.target = None;
+    let start = runtime.host().operations().len();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    assert_eq!(reads_since(start), [1; 4]);
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let cache = runtime.context().presets_dir.join("shell/demo/demo.sh");
+    super::sys::record_sys_file_owner(&runtime, &cache).await;
+    let start = runtime.host().operations().len();
+    assert!(
+        runtime
+            .uninstall_shells_approved(request, &approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(reads_since(start), [1; 4]);
+    assert!(runtime.host().metadata(&cache).await.is_ok());
+}
+
+#[tokio::test]
+async fn current_shell_output_does_not_need_a_rollback_path() {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    let entry = install_demo_with_receipt(&runtime).await;
+    let rollback = managed_file_rollback_path(&entry.rendered_path);
+    let outside = runtime.context().home_dir.join("outside");
+    runtime.host().symlink(&outside, &rollback).await.unwrap();
+    let mut request = shell_install_request();
+    request.operation = LifecycleOperation::Upgrade;
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .upgrade_shells_approved(request.clone(), &approval)
+        .await
+        .unwrap();
+    runtime
+        .host()
+        .put_file(&entry.rendered_path, b"changed".to_vec());
+    assert!(runtime.plan_shells(request).await.is_err());
+    assert_eq!(
+        runtime.host().read(&entry.rendered_path).await.unwrap(),
+        b"changed"
+    );
+}
+
+#[tokio::test]
+async fn current_snapshot_edit_during_preparation_cannot_trigger_direct_replacement() {
+    let runtime = external_demo_runtime(b"#!/bin/sh\n");
+    install_demo_with_receipt(&runtime).await;
+    let categories = runtime.shell_categories(Some("demo")).unwrap();
+    let source = runtime
+        .context()
+        .shine_dir
+        .join("installed/shell/demo/demo.sh");
+    runtime
+        .host()
+        .edit_after_next_read(&source, b"external edit");
+    let start = runtime.host().operations().len();
+    let (transactional, count) = runtime.prepare_shell_snapshots(&categories).await.unwrap();
+    assert!(transactional.is_empty());
+    assert_eq!(count, 0);
+    let (transactional, count) = runtime.prepare_shell_snapshots(&categories).await.unwrap();
+    assert!(transactional.contains("demo"));
+    assert_eq!(count, 1);
+    assert!(
+        runtime.host().operations()[start..]
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+    assert_eq!(
+        runtime.host().read(&source).await.unwrap(),
+        b"external edit"
     );
 }

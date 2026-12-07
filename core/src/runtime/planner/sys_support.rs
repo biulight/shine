@@ -265,27 +265,92 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     runtime: &CoreRuntime<H>,
     os_id: &str,
     sys_shell: &str,
-    force_profile: bool,
     state: &mut StateCapture,
     permissions: &mut PermissionAccumulator,
-) -> Result<()> {
+) -> Result<bool> {
+    let owner_path = runtime.sys_profile_owner_path(os_id);
+    capture_path_state(runtime.host(), state, "profile-owner".into(), &owner_path).await?;
+    let claim_owner = runtime.recorded_profile_owner_matches(os_id).await? != Some(true);
+    if claim_owner {
+        state.public(
+            "profile-owner-configuration",
+            serde_json::to_vec(&runtime.account_config_identity().await?)?,
+        )?;
+        add_shine_write_permission(
+            runtime.context(),
+            permissions,
+            &owner_path,
+            FilesystemPurposeV1::Maintenance,
+            "sys/profile",
+        );
+    }
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     for phase in ["pre", "post"] {
-        for suffix in ["", ".base", ".new", ".merge"] {
-            let path = runtime
-                .context()
-                .home_dir
-                .join(".shine/profile")
-                .join(format!("{os_id}-sys.{phase}{suffix}.{ext}"));
-            capture_path_state(
+        let paths = crate::runtime::sys_profile::profile_phase_paths(
+            &runtime.context().home_dir.join(".shine/profile"),
+            os_id,
+            phase,
+            ext,
+        );
+        for (suffix, path) in ["", ".base", ".new", ".merge"].into_iter().zip(paths) {
+            let kind = capture_path_state(
                 runtime.host(),
                 state,
                 format!("profile:{phase}{suffix}"),
                 &path,
             )
             .await?;
+            if matches!(suffix, ".new" | ".merge") {
+                crate::runtime::sys_profile::validate_profile_artifact_kind(&path, kind)?;
+            } else {
+                crate::runtime::sys_profile::validate_profile_input_kind(&path, kind)?;
+            }
+        }
+    }
+    for (index, path) in sys_profile_block_paths(runtime.context(), os_id)
+        .iter()
+        .enumerate()
+    {
+        capture_path_state_checked(
+            runtime.host(),
+            state,
+            format!("shell-profile:{sys_shell}:{index}"),
+            path,
+            |bytes| {
+                if os_id == "macos"
+                    || os_id == "windows"
+                    || (matches!(os_id, "ubuntu" | "arch") && matches!(sys_shell, "bash" | "zsh"))
+                {
+                    let text = std::str::from_utf8(bytes)
+                        .with_context(|| format!("reading Sys profile {}", path.display()))?;
+                    crate::runtime::sys_profile::validate_sys_markers(text, os_id)
+                        .with_context(|| format!("checking Sys markers in {}", path.display()))?;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    Ok(claim_owner)
+}
+
+pub(super) fn add_sys_profile_refresh_permissions(
+    context: &crate::runtime::RuntimeContext,
+    os_id: &str,
+    force_profile: bool,
+    permissions: &mut PermissionAccumulator,
+) {
+    let ext = if os_id == "windows" { "ps1" } else { "sh" };
+    for phase in ["pre", "post"] {
+        let paths = crate::runtime::sys_profile::profile_phase_paths(
+            &context.home_dir.join(".shine/profile"),
+            os_id,
+            phase,
+            ext,
+        );
+        for (suffix, path) in ["", ".base", ".new", ".merge"].into_iter().zip(paths) {
             add_shine_write_permission(
-                runtime.context(),
+                context,
                 permissions,
                 &path,
                 FilesystemPurposeV1::Installation,
@@ -295,7 +360,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
                 permissions.implicit_for(
                     PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Remove,
-                        path: review_path(runtime.context(), &path),
+                        path: review_path(context, &path),
                     },
                     FilesystemPurposeV1::Installation,
                     "sys/profile",
@@ -303,39 +368,25 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
             }
         }
     }
-    for (index, path) in sys_profile_block_paths(runtime.context(), os_id)
-        .iter()
-        .enumerate()
-    {
-        capture_path_state(
-            runtime.host(),
-            state,
-            format!("shell-profile:{sys_shell}:{index}"),
-            path,
-        )
-        .await?;
+    for path in &sys_profile_block_paths(context, os_id) {
         add_shine_write_permission(
-            runtime.context(),
+            context,
             permissions,
             path,
             FilesystemPurposeV1::UserTarget,
-            &review_path(runtime.context(), path),
+            &review_path(context, path),
         );
     }
-    permissions.implicit(PermissionV1::Command {
-        program: "git".to_string(),
-    });
     if force_profile {
         // Unique backup names must not enter the review fingerprint.
         add_shine_write_permission(
-            runtime.context(),
+            context,
             permissions,
-            &runtime.context().home_dir.join(".shine/profile"),
+            &context.home_dir.join(".shine/profile"),
             FilesystemPurposeV1::Recovery,
             "sys/profile",
         );
     }
-    Ok(())
 }
 
 pub fn sys_profile_block_paths(
@@ -415,7 +466,13 @@ pub(super) async fn sys_receipt_modified<H: FileSystemObservationHost + SplitDns
     }
 }
 
-pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObservationHost>(
+pub(super) enum SysDesiredState {
+    Current,
+    ReceiptOnly,
+    ChangeResource,
+}
+
+pub(super) async fn sys_desired_state<H: FileSystemObservationHost + SplitDnsObservationHost>(
     runtime: &CoreRuntime<H>,
     os_id: &str,
     item: &SysItem,
@@ -423,7 +480,7 @@ pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObse
     state: &mut StateCapture,
     target: &str,
     permissions: &mut PermissionAccumulator,
-) -> Result<bool> {
+) -> Result<SysDesiredState> {
     match item.driver {
         SysDriverKind::SplitDns => {
             permissions.implicit(PermissionV1::System {
@@ -463,36 +520,19 @@ pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObse
                 observed.exists.then_some(observed.content.as_slice()),
             )?;
             Ok(
-                previous.is_some_and(|previous| split_dns_receipt_matches(previous, &desired))
+                if previous.is_some_and(|previous| split_dns_receipt_matches(previous, &desired))
                     && observed.exists
-                    && observed.content == request.content,
+                    && observed.content == request.content
+                {
+                    SysDesiredState::Current
+                } else {
+                    SysDesiredState::ChangeResource
+                },
             )
         }
         SysDriverKind::ManagedFile => {
-            let source = sys_config_string(&item.config, "source")?;
-            let logical = format!("sys/{os_id}/{}", source.trim_start_matches('/'));
-            let raw = runtime
-                .presets()
-                .get(&logical)
-                .with_context(|| format!("missing {logical}"))?;
-            let transforms = item
-                .config
-                .get("transforms")
-                .and_then(toml::Value::as_array)
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let desired =
-                crate::install::transforms::apply(&transforms, raw, &runtime.context().env)?;
-            let destination = captured_sys_path(
-                &sys_config_string(&item.config, "target")?,
-                &runtime.context().home_dir,
-            )?;
+            let desired = runtime.managed_file_desired(os_id, item)?;
+            let destination = desired.destination;
             permissions.implicit(PermissionV1::Filesystem {
                 access: FilesystemAccessV1::Write,
                 path: review_path(runtime.context(), &destination),
@@ -505,13 +545,23 @@ pub(super) async fn sys_item_current<H: FileSystemObservationHost + SplitDnsObse
             )
             .await?;
             let current = read_optional(runtime.host(), &destination).await?;
-            let desired_hash = crate::install::hash_content(&desired);
-            Ok(
-                matches!(previous, Some(SystemReceipt::ManagedFile(receipt)) if receipt.destination == destination && receipt.content_hash == desired_hash)
-                    && current.as_deref() == Some(desired.as_slice()),
-            )
+            let desired_hash = crate::install::hash_content(&desired.content);
+            Ok(match previous {
+                Some(SystemReceipt::ManagedFile(receipt))
+                    if receipt.destination == destination
+                        && receipt.content_hash == desired_hash
+                        && current.as_deref() == Some(desired.content.as_slice()) =>
+                {
+                    if receipt.privileged == item.requires_admin {
+                        SysDesiredState::Current
+                    } else {
+                        SysDesiredState::ReceiptOnly
+                    }
+                }
+                _ => SysDesiredState::ChangeResource,
+            })
         }
-        SysDriverKind::Script => Ok(false),
+        SysDriverKind::Script => Ok(SysDesiredState::ChangeResource),
     }
 }
 
@@ -549,33 +599,6 @@ pub(super) fn sys_config_string(config: &toml::Table, key: &str) -> Result<Strin
         .and_then(toml::Value::as_str)
         .map(str::to_string)
         .with_context(|| format!("managed Sys config `{key}` must be a string"))
-}
-
-pub(super) fn captured_sys_path(raw: &str, home: &Path) -> Result<PathBuf> {
-    if raw == "$HOME" || raw == "~" {
-        return Ok(home.to_path_buf());
-    }
-    if let Some(rest) = raw
-        .strip_prefix("$HOME/")
-        .or_else(|| raw.strip_prefix("~/"))
-    {
-        if rest
-            .split(['/', '\\'])
-            .any(|part| matches!(part, "" | "." | ".."))
-        {
-            bail!("invalid managed Sys target");
-        }
-        return Ok(home.join(rest));
-    }
-    let path = PathBuf::from(raw);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        bail!("managed Sys target must be absolute or HOME-relative");
-    }
-    Ok(path)
 }
 
 pub(super) fn split_dns_receipt_matches(

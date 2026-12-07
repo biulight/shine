@@ -50,15 +50,25 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 if file.generator.is_some() {
                     continue;
                 }
-                let source = logical_app_source(&category, file);
-                let destination = self.app_destination(&category, file)?;
                 let resource = file.source_rel.display().to_string();
                 let target = format!("app/{}", category.name);
-                let desired = crate::install::transforms::apply(
-                    &file.transforms,
-                    self.app_source_bytes(&category.name, file)?,
-                    &self.context().env,
-                )?;
+                if !plan.steps.iter().any(|step| {
+                    step.target == target
+                        && step.resource.as_deref() == Some(resource.as_str())
+                        && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
+                        && step.kind != Some(PlanStepKindV1::AppPersonalReceiptRelocation)
+                }) {
+                    continue;
+                }
+                let mut file = file.clone();
+                let review = file.reviewed_json_keys(plan, &target);
+                if let Some(review) = review {
+                    file.apply_json_review(review);
+                }
+                let file = &file;
+                let source = file.logical_source(&category.name);
+                let destination = self.app_destination(&category, file)?;
+                let desired = self.static_app_content(&category.name, file)?;
                 let action_identity = format!("{target}/{resource}");
                 let desired_hash = desired_app_hash(file, &desired)?;
                 let direct = manifest.find_by_source(&source);
@@ -79,24 +89,30 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             Some(StaticAppRelocation::Json.step_kind()),
                         )
                 }) {
-                    if manifest.find_by_dest(&destination).is_some()
+                    if manifest.claims_path(&destination)
                         || path_exists(self.host(), &destination).await?
                     {
                         bail!("managed JSON relocation destination changed after Plan approval");
                     }
                     let crate::install::AppInstallStrategy::JsonMerge {
                         managed_keys: previous_managed_keys,
+                        personal_keys: previous_personal_keys,
                     } = &entry.install_strategy
                     else {
                         unreachable!("JSON relocation entry checked above")
                     };
                     let crate::install::AppInstallStrategy::JsonMerge {
                         managed_keys: desired_managed_keys,
+                        personal_keys,
                     } = &file.install_strategy
                     else {
                         unreachable!("JSON relocation file checked above")
                     };
-                    let previous = read_optional(self.host(), &entry.destination).await?;
+                    let previous = if previous_managed_keys.is_empty() {
+                        None
+                    } else {
+                        read_optional(self.host(), &entry.destination).await?
+                    };
                     let (previous_present, previous_mode, previous_original_hash) = if let Some(
                         bytes,
                     ) = &previous
@@ -129,7 +145,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         (false, None, None)
                     };
                     let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-                    if manifest.find_by_dest(&rollback).is_some()
+                    if manifest.claims_path(&rollback)
                         || path_exists(self.host(), &rollback).await?
                     {
                         bail!("managed JSON relocation rollback path changed after Plan approval");
@@ -139,6 +155,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         target,
                         resource,
                         ManagedJsonRelocationSpecV1 {
+                            personal_keys: personal_keys.clone(),
+                            previous_personal_keys: previous_personal_keys.clone(),
                             previous_destination: entry.destination.clone(),
                             desired_destination: destination,
                             previous_present,
@@ -171,7 +189,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             Some(StaticAppRelocation::File.step_kind()),
                         )
                 }) {
-                    if manifest.find_by_dest(&destination).is_some()
+                    if manifest.claims_path(&destination)
                         || path_exists(self.host(), &destination).await?
                     {
                         bail!("App relocation destination changed after Plan approval");
@@ -217,7 +235,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         None
                     };
                     let rollback = crate::action::managed_file_rollback_path(&entry.destination);
-                    if manifest.find_by_dest(&rollback).is_some()
+                    if manifest.claims_path(&rollback)
                         || path_exists(self.host(), &rollback).await?
                     {
                         bail!("App relocation rollback path changed after Plan approval");
@@ -243,65 +261,26 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             desired_requires_admin: file.requires_admin,
                         },
                     )
-                } else if let crate::install::AppInstallStrategy::JsonMerge { managed_keys } =
-                    &file.install_strategy
-                {
+                } else if !file.install_strategy.is_copy() {
                     let expected_step = if direct.is_some() {
                         PlanActionV1::Update
                     } else {
                         PlanActionV1::Create
                     };
-                    if !matches!(
-                        request.operation,
-                        LifecycleOperation::Install | LifecycleOperation::Upgrade
-                    ) || direct.is_some_and(|entry| {
-                        entry.destination != destination
-                            || entry.install_strategy != file.install_strategy
-                            || entry.requires_admin
-                            || desired_hash == entry.content_hash
-                    }) || (direct.is_none() && request.operation != LifecycleOperation::Install)
-                        || !has_app_file_step(plan, &target, &resource, expected_step, None)
-                    {
+                    if !has_app_file_step(plan, &target, &resource, expected_step, None) {
                         continue;
                     }
-                    let current = read_optional(self.host(), &destination).await?;
-                    let (original_mode, original_hash) = if let Some(bytes) = &current {
-                        let metadata =
-                            self.host().metadata(&destination).await.map_err(|error| {
-                                error.into_anyhow("observing managed JSON destination mode")
-                            })?;
-                        if metadata.kind != FileKind::File {
-                            continue;
-                        }
-                        installed_json_hash(bytes, managed_keys)?;
-                        (
-                            metadata.unix_mode,
-                            Some(crate::install::hash_content(bytes)),
-                        )
-                    } else {
-                        (None, None)
+                    let Some(spec) = self
+                        .app_json_merge_spec(plan, &manifest, &category, file, desired_hash)
+                        .await?
+                    else {
+                        continue;
                     };
-                    if direct.is_some() && current.is_none() {
-                        continue;
-                    }
-                    let rollback = crate::action::managed_file_rollback_path(&destination);
-                    if manifest.find_by_dest(&rollback).is_some()
-                        || path_exists(self.host(), &rollback).await?
-                    {
-                        bail!("managed JSON rollback path changed after Plan approval");
-                    }
                     DeclarativeActionV1::merge_managed_json(
                         format!("merge-json:{action_identity}"),
                         target,
                         resource,
-                        ManagedJsonMergeSpecV1 {
-                            destination,
-                            original_mode,
-                            original_hash,
-                            previous_receipt_hash: direct.map(|entry| entry.content_hash),
-                            desired_managed_hash: desired_hash,
-                            managed_keys: managed_keys.to_vec(),
-                        },
+                        spec,
                     )
                 } else {
                     let desired_hash = crate::install::hash_content(&desired);
@@ -336,7 +315,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         }
                         let original_mode = original_mode.unix_mode;
                         let rollback = crate::action::managed_file_rollback_path(&destination);
-                        if manifest.find_by_dest(&rollback).is_some()
+                        if manifest.claims_path(&rollback)
                             || path_exists(self.host(), &rollback).await?
                         {
                             bail!("App update rollback path changed after Plan approval");
@@ -356,7 +335,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                     } else {
                         if request.operation != LifecycleOperation::Install
-                            || manifest.find_by_dest(&destination).is_some()
+                            || manifest.claims_path(&destination)
                             || !has_app_file_step(
                                 plan,
                                 &target,
@@ -378,7 +357,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             ),
                             Some(original) => {
                                 let backup = crate::install::backup_path(&destination);
-                                if manifest.find_by_dest(&backup).is_some()
+                                if manifest.claims_path(&backup)
                                     || path_exists(self.host(), &backup).await?
                                 {
                                     bail!("App backup path changed after Plan approval");
@@ -409,5 +388,93 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             );
         }
         Ok(actions)
+    }
+}
+
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    /// Capture exact transaction inputs from the effective, reviewed App file. For a generator
+    /// the desired subset hash becomes available only after its approved evaluation.
+    pub(in crate::runtime) async fn app_json_merge_spec(
+        &self,
+        plan: &PlanV1,
+        manifest: &AppManifest,
+        category: &AppCategory,
+        file: &AppFile,
+        desired_hash: u64,
+    ) -> Result<Option<ManagedJsonMergeSpecV1>> {
+        let crate::install::AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } = &file.install_strategy
+        else {
+            return Ok(None);
+        };
+        let destination = self.app_destination(category, file)?;
+        let direct = manifest.find_by_source(&file.logical_source(&category.name));
+        if file.requires_admin
+            || direct.is_some_and(|entry| {
+                entry.destination != destination
+                    || entry.install_strategy.is_copy()
+                    || entry.backup.is_some()
+                    || entry.requires_admin
+                    || (desired_hash == entry.content_hash
+                        && entry.install_strategy == file.install_strategy)
+            })
+            || (direct.is_none() && plan.operation != PlanOperationV1::Install)
+        {
+            return Ok(None);
+        }
+        let review = file.reviewed_json_keys(plan, &format!("app/{}", category.name));
+        let current = read_optional(self.host(), &destination).await?;
+        if let Some(entry) = direct
+            && let Some(code) = strategy_conflict(
+                entry,
+                &file.install_strategy,
+                &destination,
+                current.as_deref(),
+                review.map(|r| &r.adopted),
+            )
+        {
+            bail!("JSON ownership changed after review ({code})");
+        }
+        let (original_mode, original_hash) = if let Some(bytes) = &current {
+            let metadata =
+                self.host().metadata(&destination).await.map_err(|error| {
+                    error.into_anyhow("observing managed JSON destination mode")
+                })?;
+            if metadata.kind != FileKind::File {
+                if review.is_some_and(|r| !r.adopted.is_empty() || !r.newly_personal.is_empty()) {
+                    bail!("reviewed JSON setting requires a regular destination file");
+                }
+                return Ok(None);
+            }
+            installed_json_hash(bytes, managed_keys)?;
+            (
+                metadata.unix_mode,
+                Some(crate::install::hash_content(bytes)),
+            )
+        } else {
+            (None, None)
+        };
+        if direct.is_some() && current.is_none() && review.is_none_or(|r| r.adopted.is_empty()) {
+            return Ok(None);
+        }
+        let rollback = crate::action::managed_file_rollback_path(&destination);
+        if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
+            bail!("managed JSON rollback path changed after Plan approval");
+        }
+
+        Ok(Some(ManagedJsonMergeSpecV1 {
+            personal_keys: personal_keys.clone(),
+            previous_strategy: direct
+                .filter(|entry| entry.install_strategy != file.install_strategy)
+                .map(|entry| entry.install_strategy.clone()),
+            destination,
+            original_mode,
+            original_hash,
+            previous_receipt_hash: direct.map(|entry| entry.content_hash),
+            desired_managed_hash: desired_hash,
+            managed_keys: managed_keys.clone(),
+        }))
     }
 }

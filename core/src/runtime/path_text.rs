@@ -1,6 +1,23 @@
-//! Pure path text conventions. These helpers do not validate or resolve filesystem paths.
+//! Lexical path conventions, independent of filesystem access.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Normalize a declared source relative to its preset category.
+pub(super) fn normalize_source_path(value: &str) -> anyhow::Result<PathBuf> {
+    let path = Path::new(value);
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        anyhow::bail!("source path must be a non-empty relative path");
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => normalized.push(value),
+            Component::CurDir => {}
+            _ => anyhow::bail!("source path must be relative and must not contain '..'"),
+        }
+    }
+    Ok(normalized)
+}
 
 /// Reserve Git administration entries in portable preset paths on every filesystem.
 pub fn is_git_metadata_entry(path: &Path) -> bool {
@@ -9,6 +26,15 @@ pub fn is_git_metadata_entry(path: &Path) -> bool {
         name.as_encoded_bytes()
             .split(|&byte| byte == b'\\')
             .any(|part| part.eq_ignore_ascii_case(b".git"))
+    })
+}
+
+/// Check components before a portable preset key is joined to a filesystem root.
+pub fn is_relative_preset_path(path: &str) -> bool {
+    path.split(['/', '\\']).all(|part| {
+        let bytes = part.as_bytes();
+        !matches!(part, "" | "." | "..")
+            && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
     })
 }
 

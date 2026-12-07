@@ -2,7 +2,7 @@ use super::permission_name;
 use crate::output::escape_controls;
 use shine_core::plan::{
     CodeEntryKindV2, EnvironmentSensitivityV1, FilesystemAccessV1, NetworkScopeV1,
-    OpaqueCodeScopeV1, PermissionV1, PlanV1,
+    OpaqueCodeScopeV1, PermissionV1, PlanActionV1, PlanV1,
 };
 
 pub(in crate::lifecycle_plan) fn render_compact_permissions(plan: &PlanV1) -> Vec<String> {
@@ -14,7 +14,8 @@ pub(in crate::lifecycle_plan) fn render_compact_permissions(plan: &PlanV1) -> Ve
     {
         return Vec::new();
     }
-    let effects = render_permission_summary(plan, &plan.permissions.required, "      ", false);
+    let effects =
+        render_permission_summary(plan, &plan.permissions.required, "      ", Layout::List);
     let mut lines = Vec::new();
     if !effects.is_empty() {
         lines.push(format!("    {}", crate::colors::bold("Planned effects")));
@@ -54,7 +55,7 @@ pub(in crate::lifecycle_plan) fn render_scope_summary(
     permissions: &shine_core::plan::PermissionResolutionV1,
     indent: &str,
 ) -> Vec<String> {
-    let mut lines = render_permission_summary(plan, &permissions.required, indent, false);
+    let mut lines = render_permission_summary(plan, &permissions.required, indent, Layout::List);
     // Keep scoped blockers even when the aggregate diagnostics have the same code.
     if !permissions.is_satisfied() || permissions.required.is_empty() {
         let mut diagnostics = permissions.clone();
@@ -69,7 +70,7 @@ pub(super) fn render_inline_permissions(
     required: &shine_core::plan::PermissionSetV1,
     indent: &str,
 ) -> Vec<String> {
-    render_permission_summary(plan, required, indent, true)
+    render_permission_summary(plan, required, indent, Layout::Inline)
 }
 
 /// Keep list separators, literal quotes and the empty-cell marker distinct
@@ -82,11 +83,18 @@ pub(super) fn inline_permission_value(value: &str) -> String {
     }
 }
 
-fn render_permission_summary(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    List,
+    Inline,
+    Upgrade,
+}
+
+pub(super) fn render_permission_summary(
     plan: &PlanV1,
     required: &shine_core::plan::PermissionSetV1,
     indent: &str,
-    inline: bool,
+    layout: Layout,
 ) -> Vec<String> {
     use shine_core::plan::FilesystemPurposeV1;
     use std::collections::{BTreeMap, BTreeSet};
@@ -177,20 +185,53 @@ fn render_permission_summary(
         .cloned()
         .collect::<BTreeSet<_>>();
     let mut lines = Vec::new();
+    if layout == Layout::Upgrade {
+        // Pair each visible path with its own access modes. Matching rendered basenames
+        // would conflate different files and lose the reviewed permission identity.
+        let mut files = BTreeMap::<String, Vec<String>>::new();
+        explicit.retain(|label, paths| {
+            let Some(access) = label.strip_prefix("filesystem ") else {
+                return true;
+            };
+            for path in paths {
+                files
+                    .entry(path.clone())
+                    .or_default()
+                    .push(access.to_owned());
+            }
+            false
+        });
+        for (path, accesses) in files {
+            lines.push(format!(
+                "{indent}File access ({}): {}",
+                accesses.join("/"),
+                escape_controls(&crate::path_display::permission_path(&path))
+            ));
+        }
+    }
     for (group, values) in explicit {
+        let group = if layout == Layout::Upgrade {
+            match group.as_str() {
+                "environment plain" => "Environment variable (plain)".to_string(),
+                "environment secret" => "Environment variable (secret)".to_string(),
+                _ => group,
+            }
+        } else {
+            group
+        };
         let values = values.into_iter().map(|value| {
             let display = if group.starts_with("filesystem ") {
                 crate::path_display::permission_path(&value)
             } else {
                 value
             };
-            if inline {
+            if layout != Layout::List {
                 inline_permission_value(&display)
             } else {
                 escape_controls(&display)
             }
         });
-        if inline {
+        if layout != Layout::List {
             lines.push(format!(
                 "{indent}{}: {}",
                 escape_controls(&group),
@@ -202,6 +243,20 @@ fn render_permission_summary(
         }
     }
     for (label, summary) in summaries {
+        // One command write is already named by its create/update step.
+        if layout == Layout::Upgrade
+            && label == "Installed commands"
+            && summary.paths.len() == 1
+            && summary.targets.len() == 1
+            && summary.accesses.iter().map(String::as_str).eq(["write"])
+            && plan.steps.iter().any(|step| {
+                summary.targets.contains(&step.target)
+                    && step.resource.is_none()
+                    && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
+            })
+        {
+            continue;
+        }
         let count = if label == "Installed commands" {
             format!(" ({})", summary.targets.len())
         } else {

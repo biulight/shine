@@ -20,22 +20,20 @@ fn result(rows: &[(&str, &str, LifecycleStatus, LifecycleEffect)]) -> LifecycleR
 fn target_app_summary_counts_categories_and_preserved_resources_without_auxiliary_work() {
     use LifecycleEffect::{CacheWritten, CodeExecuted, ResourceWritten, UserResourcePreserved};
     use LifecycleStatus::{Changed, Conflict, Failed, Preserved};
-    let lifecycle = result(&[
-        ("app/demo", "one", Changed, ResourceWritten),
+    let mut lifecycle = result(&[
+        ("app/demo", "purge", Changed, ResourceWritten),
         ("app/demo", "two", Changed, ResourceWritten),
-        ("app/demo", "local", Preserved, UserResourcePreserved),
-        ("app/demo", "conflict", Conflict, UserResourcePreserved),
+        ("app/demo", "preset-cache", Preserved, UserResourcePreserved),
         ("app/other", "preset-cache", Changed, CacheWritten),
-        ("app/other", "purge", Changed, CacheWritten),
+        ("app/other", "purge", Changed, LifecycleEffect::CachePurged),
         ("app/other", "hook:post-install", Changed, CodeExecuted),
-        (
-            "app/other",
-            "artifact:teardown",
-            Conflict,
-            UserResourcePreserved,
-        ),
+        ("app/other", "artifact:teardown", Changed, CodeExecuted),
         ("app/demo", "hook:post-upgrade", Failed, CodeExecuted),
     ]);
+    lifecycle.push(
+        LifecycleOutcomeV1::new("app/demo", Some("purge"), Conflict, [])
+            .with_diagnostic_code("app_destination_occupied"),
+    );
     let hints = BTreeSet::from(["Restart demo".into()]);
     let report = apps::AppUpgradeReport {
         updated: 99,
@@ -48,6 +46,7 @@ fn target_app_summary_counts_categories_and_preserved_resources_without_auxiliar
         TargetUpgradeSummary::from_app(report, &lifecycle),
         TargetUpgradeSummary {
             updated: 1,
+            maintenance: true,
             user_modified: 2,
             restart_hints: hints,
             ..Default::default()
@@ -89,7 +88,9 @@ fn target_shell_summary_excludes_cache_only_categories_and_counts_path_separatel
     assert_eq!(
         TargetUpgradeSummary::from_shell(&report, &lifecycle),
         TargetUpgradeSummary {
-            updated: 2,
+            updated: 1,
+            other_updates: 1,
+            maintenance: true,
             link_conflicts: 1,
             ..Default::default()
         }
@@ -120,7 +121,7 @@ fn target_sys_summary_keeps_resource_counts_and_authoritative_failure_total() {
     assert_eq!(
         TargetUpgradeSummary::from_sys(&report, &lifecycle),
         TargetUpgradeSummary {
-            updated: 2,
+            other_updates: 2,
             user_modified: 2,
             failed: 4,
             ..Default::default()
@@ -130,12 +131,15 @@ fn target_sys_summary_keeps_resource_counts_and_authoritative_failure_total() {
 
 #[test]
 fn summary_parts_omit_zero_counts_and_keep_actionable_counts_in_order() {
-    assert!(config_upgrade_summary_parts(0, 0, 0, 0).is_empty());
-    assert_eq!(config_upgrade_summary_parts(2, 0, 0, 0), ["2 updated"]);
+    assert!(config_upgrade_summary_parts(0, 0, 0, 0, 0).is_empty());
     assert_eq!(
-        config_upgrade_summary_parts(1, 2, 3, 4),
+        config_upgrade_summary_parts(2, 0, 0, 0, 0),
+        ["2 presets updated"]
+    );
+    assert_eq!(
+        config_upgrade_summary_parts(1, 3, 2, 3, 4),
         [
-            "1 updated",
+            "4 updated",
             "2 user-modified (kept)",
             "3 link conflicts",
             "4 failed"

@@ -10,6 +10,7 @@ fn request(operation: LifecycleOperation) -> AppPlanRequest {
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: Default::default(),
     }
 }
@@ -18,6 +19,7 @@ fn receipt(resource: &str, destination: PathBuf, bytes: &[u8], json: bool) -> Ap
     let strategy = if json {
         AppInstallStrategy::JsonMerge {
             managed_keys: vec!["owned".into()],
+            personal_keys: Default::default(),
         }
     } else {
         AppInstallStrategy::Copy

@@ -60,6 +60,7 @@ async fn handle_install_with_reporter(
         force,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     let reviewed = if dry_run {
@@ -120,7 +121,8 @@ async fn handle_install_with_reporter(
                 &mut observer,
                 &mut interaction,
             )
-            .await?
+            .await
+            .map_err(crate::lifecycle_plan::app_preview_error)?
     };
     let mut installed = 0usize;
     let mut skipped = 0usize;
@@ -582,7 +584,7 @@ mod tests {
         fs::create_dir_all(config.shine_dir()).await.unwrap();
         fs::write(
             config.shine_dir().join("app-manifest.toml"),
-            "schema_version = 3\n",
+            "schema_version = 4\n",
         )
         .await
         .unwrap();
@@ -623,7 +625,7 @@ mod tests {
         let config = Config::new_for_test(&dir);
         fs::write(
             config.shine_dir().join("app-manifest.toml"),
-            "schema_version = 3\n",
+            "schema_version = 4\n",
         )
         .await
         .unwrap();

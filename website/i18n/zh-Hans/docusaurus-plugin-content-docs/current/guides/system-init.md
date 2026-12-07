@@ -10,8 +10,11 @@ sidebar_position: 3
 
 ## 应用系统启动配置 {#refresh-initialization}
 
-仅安装 Shine 不会启用系统预设的启动配置。首次使用这些配置，或修改配置后，运行以下命令
-预览并应用。此操作不安装软件，并保留已有的软件集成：
+安装 Shine 后，先预览，再应用系统预设的启动配置。修改预设后也按这两步刷新。
+Shine 会将个人修改与所选配置及其启用的集成合并。这个操作不会安装或卸载软件。
+
+如需切换配置，请将 `SHINE_CONFIG_DIR` 设为要使用的目录。预览和应用都使用这个目录。
+仅在旧配置中启用的集成会从 Shell 启动配置中移除。后续运行 `shine sys profile` 时也使用所选目录。
 
 ```bash
 shine sys init --dry-run
@@ -141,6 +144,7 @@ Shell 集成用于让终端找到工具，或启用提示符、历史搜索等�
 | --- | --- |
 | 预览私有 DNS 改动 | `shine sys apply split-dns --dry-run` |
 | 应用配置 | `shine sys apply split-dns` |
+| 重新应用当前操作系统上已安装的全部受管设置 | `shine sys apply` |
 | 预览移除 | `shine sys uninstall split-dns --dry-run` |
 | 移除配置 | `shine sys uninstall split-dns` |
 

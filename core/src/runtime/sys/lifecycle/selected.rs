@@ -80,7 +80,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 .await?;
             self.record_managed_resource_result(
                 request,
-                Some(item),
+                &item.id,
                 &item.label,
                 resource,
                 manifest,

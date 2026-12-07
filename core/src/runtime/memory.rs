@@ -21,6 +21,7 @@ struct MemoryState {
     privileged_operation_lock: Arc<tokio::sync::Mutex<()>>,
     operation_locks: BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
     nodes: BTreeMap<PathBuf, MemoryNode>,
+    nrpt_namespaces: BTreeMap<String, PathBuf>,
     modes: BTreeMap<PathBuf, u32>,
     operations: Vec<HostOperation>,
     process_outputs: VecDeque<anyhow::Result<ProcessOutput>>,
@@ -28,6 +29,8 @@ struct MemoryState {
     process_requests: Vec<ProcessRequest>,
     #[cfg(test)]
     write_failures: BTreeMap<PathBuf, usize>,
+    #[cfg(test)]
+    edit_after_read: Option<(PathBuf, Vec<u8>)>,
     #[cfg(test)]
     rename_failures: BTreeMap<(PathBuf, PathBuf), usize>,
     #[cfg(test)]
@@ -73,6 +76,11 @@ impl InMemoryHost {
             .expect("in-memory host lock")
             .process_requests
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn edit_after_next_read(&self, path: &Path, bytes: &[u8]) {
+        self.state.lock().unwrap().edit_after_read = Some((path.to_owned(), bytes.to_vec()));
     }
 
     pub fn operations(&self) -> Vec<HostOperation> {
@@ -134,6 +142,74 @@ fn insert_parent_dirs(nodes: &mut BTreeMap<PathBuf, MemoryNode>, path: &Path) {
     }
 }
 
+struct MemoryDirectory<'a> {
+    path: PathBuf,
+    state: &'a MemoryState,
+}
+
+impl super::preset_tree::PresetDirectory for MemoryDirectory<'_> {
+    fn names(&self) -> anyhow::Result<Vec<std::ffi::OsString>> {
+        Ok(self
+            .state
+            .nodes
+            .keys()
+            .filter(|p| p.parent() == Some(&self.path))
+            .filter_map(|p| p.file_name().map(ToOwned::to_owned))
+            .collect())
+    }
+    fn kind(&self, name: &std::ffi::OsStr) -> anyhow::Result<FileKind> {
+        Ok(match self.state.nodes[&self.path.join(name)] {
+            MemoryNode::File(_) => FileKind::File,
+            MemoryNode::Directory => FileKind::Directory,
+            MemoryNode::Symlink(_) => FileKind::Symlink,
+        })
+    }
+    fn child(&self, name: &std::ffi::OsStr) -> anyhow::Result<Self> {
+        Ok(Self {
+            path: self.path.join(name),
+            state: self.state,
+        })
+    }
+    fn regular(&self, name: &std::ffi::OsStr) -> anyhow::Result<(Vec<u8>, bool)> {
+        let path = self.path.join(name);
+        let MemoryNode::File(bytes) = &self.state.nodes[&path] else {
+            anyhow::bail!("expected regular file")
+        };
+        Ok((
+            bytes.clone(),
+            self.state.modes.get(&path).copied().unwrap_or(0) & 0o111 != 0,
+        ))
+    }
+}
+
+impl crate::runtime::PresetTreeHost for InMemoryHost {
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().expect("in-memory host lock");
+            if !matches!(state.nodes.get(root), Some(MemoryNode::Directory)) {
+                return Err(not_found(root));
+            }
+            let tree = super::preset_tree::walk(
+                root,
+                MemoryDirectory {
+                    path: root.to_owned(),
+                    state: &state,
+                },
+            )
+            .map_err(|e| HostError::new(std::io::ErrorKind::InvalidData, e))?;
+            state.operations.extend(
+                tree.files
+                    .iter()
+                    .map(|(p, _, _)| HostOperation::Read(p.clone())),
+            );
+            Ok(tree)
+        })
+    }
+}
+
 impl FileSystemObservationHost for InMemoryHost {
     fn canonicalize<'a>(
         &'a self,
@@ -177,6 +253,13 @@ impl FileSystemObservationHost for InMemoryHost {
             state
                 .operations
                 .push(HostOperation::Read(path.to_path_buf()));
+            #[cfg(test)]
+            if let Some((_, bytes)) = state.edit_after_read.take_if(|(target, _)| target == path) {
+                let Some(MemoryNode::File(current)) = state.nodes.get_mut(path) else {
+                    panic!("edit_after_next_read requires an existing regular file");
+                };
+                return Ok(std::mem::replace(current, bytes));
+            }
             match state.nodes.get(path) {
                 Some(MemoryNode::File(bytes)) => Ok(bytes.clone()),
                 Some(MemoryNode::Symlink(target)) => match state.nodes.get(target) {
@@ -355,6 +438,28 @@ impl FileSystemHost for InMemoryHost {
             state
                 .operations
                 .push(HostOperation::Remove(path.to_path_buf()));
+            Ok(())
+        })
+    }
+
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().expect("in-memory host lock");
+            match state.nodes.get(path) {
+                None => return Ok(()),
+                Some(MemoryNode::Directory) => {}
+                _ => return Err(HostError::io(std::io::ErrorKind::NotADirectory.into())),
+            }
+            if !state.nodes.keys().any(|entry| entry.parent() == Some(path)) {
+                state.nodes.remove(path);
+                state.modes.remove(path);
+                state
+                    .operations
+                    .push(HostOperation::RemoveDirectory(path.to_owned()));
+            }
             Ok(())
         })
     }
@@ -646,7 +751,15 @@ impl SplitDnsObservationHost for InMemoryHost {
             state.operations.push(HostOperation::InspectSplitDns {
                 domain: request.domain.clone(),
             });
-            Ok(match state.nodes.get(&request.resource) {
+            let resource = if request.os_id == "windows" {
+                state
+                    .nrpt_namespaces
+                    .get(&request.item_id)
+                    .unwrap_or(&request.resource)
+            } else {
+                &request.resource
+            };
+            Ok(match state.nodes.get(resource) {
                 Some(MemoryNode::File(content)) => SplitDnsState {
                     exists: true,
                     content: content.clone(),
@@ -664,6 +777,13 @@ impl SplitDnsHost for InMemoryHost {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let mut state = self.state.lock().expect("in-memory host lock");
+            if request.os_id == "windows"
+                && let Some(previous) = state
+                    .nrpt_namespaces
+                    .insert(request.item_id.clone(), request.resource.clone())
+            {
+                state.nodes.remove(&previous);
+            }
             insert_parent_dirs(&mut state.nodes, &request.resource);
             state.nodes.insert(
                 request.resource.clone(),
@@ -682,7 +802,14 @@ impl SplitDnsHost for InMemoryHost {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let mut state = self.state.lock().expect("in-memory host lock");
-            state.nodes.remove(&request.resource);
+            let namespace = if request.os_id == "windows" {
+                state.nrpt_namespaces.remove(&request.item_id)
+            } else {
+                None
+            };
+            state
+                .nodes
+                .remove(namespace.as_ref().unwrap_or(&request.resource));
             state.operations.push(HostOperation::RemoveSplitDns {
                 domain: request.domain.clone(),
             });

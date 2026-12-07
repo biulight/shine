@@ -7,7 +7,7 @@
 use super::app::{
     SelectedRefreshFile, desired_app_hash, installed_strategy_hash, select_refresh_files,
 };
-use super::app_change::{StaticAppRelocation, static_app_relocation};
+use super::app_change::{StaticAppRelocation, static_app_relocation, strategy_conflict};
 use super::command_detection::{command_candidates, observe_command_candidate};
 use super::launcher::{
     prepare_launcher_resources, prepared_launcher_resource_is_exact,
@@ -15,7 +15,6 @@ use super::launcher::{
 };
 use super::managed_json::installed_json_hash;
 use super::review_path::{logical_path, review_path};
-use super::shell::has_template_annotation;
 use super::shell::shell_link_spec_from_manifest_entry;
 use super::{
     AppArtifactAction, AppArtifactRequest, AppCategory, AppFile, AppLifecycleReport,
@@ -39,6 +38,7 @@ use crate::action::{
 use crate::digest::sha256_hex;
 #[cfg(test)]
 use crate::install::manifest::APP_MANIFEST_SCHEMA_VERSION;
+use crate::install::manifest::app_source_parts;
 use crate::install::transforms::MissingTemplateVariables;
 use crate::install::{AppEntry, AppManifest};
 use crate::lifecycle::LifecycleOperation;
@@ -91,6 +91,8 @@ impl PlanningInputVersions {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPlanRequest {
+    /// Explicitly adopt these (App target, source, top-level key) selections.
+    pub adopt_json_keys: BTreeSet<(String, String, String)>,
     pub operation: LifecycleOperation,
     pub target: Option<String>,
     pub force: bool,
@@ -367,10 +369,22 @@ impl PermissionAccumulator {
 }
 
 struct ShellPlanning {
+    claims: super::shell::ShellClaims,
     state: StateCapture,
     permissions: PermissionAccumulator,
     steps: Vec<PlanStepV1>,
     typed_launcher_transaction: bool,
+}
+
+pub(super) struct PreparedAppPlan {
+    pub(super) plan: PlanV1,
+    pub(super) installed_categories: BTreeSet<String>,
+}
+
+struct AppPlanSources<'a> {
+    categories: &'a [AppCategory],
+    manifest: &'a AppManifest,
+    secrets: &'a crate::runtime::secret_files::SecretStore,
 }
 
 struct AppFilePlanInputs<'a> {
@@ -378,6 +392,8 @@ struct AppFilePlanInputs<'a> {
     category: &'a AppCategory,
     manifest: &'a AppManifest,
     active_sources: &'a BTreeSet<String>,
+    declared_targets: &'a BTreeMap<PathBuf, String>,
+    secret_targets: &'a BTreeSet<PathBuf>,
 }
 
 mod app_actions;
@@ -390,6 +406,7 @@ mod app_secrets;
 mod app_specialized;
 mod app_stale_plan;
 mod approved;
+pub use approved::BlockedAppPreview;
 mod code_boundaries;
 mod inputs;
 mod observations;
@@ -403,6 +420,7 @@ mod sys_specialized;
 mod sys_support;
 pub use sys_support::sys_profile_block_paths;
 
+use super::sys::captured_sys_path;
 use app_code::*;
 use app_convergence::generated_relocation_blocker;
 use code_boundaries::*;

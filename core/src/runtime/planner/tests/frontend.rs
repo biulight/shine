@@ -137,12 +137,7 @@ install = { kind = 'package', provider = 'homebrew', package = 'recorded' }
         .env
         .insert("ENABLE".into(), "sentinel-private-env".into());
     let runtime = CoreRuntime::new(host.clone(), reader.context().clone(), snapshot);
-    runtime
-        .install_shells(ShellLifecycleRequest {
-            target: Some("demo/run".into()),
-            dry_run: false,
-            force: false,
-        })
+    crate::runtime::tests::install_reviewed_shell(&runtime, "demo/run")
         .await
         .unwrap();
     let app_dest = runtime

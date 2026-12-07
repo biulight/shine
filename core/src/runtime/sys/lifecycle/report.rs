@@ -4,16 +4,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
     pub(super) async fn record_managed_resource_result(
         &self,
         request: &SysManagedRequest,
-        item: Option<&SysItem>,
+        item_id: &str,
         label: &str,
         resource: Result<ResourceOutcome>,
         manifest: &mut SysRunManifest,
         report: &mut SysManagedReport,
     ) -> Result<()> {
-        let item_id = item
-            .map(|item| item.id.as_str())
-            .or(request.target.as_deref())
-            .context("managed Sys item id")?;
         match resource {
             Ok(resource) => {
                 let mut effects = resource.effects.clone();
@@ -60,7 +56,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 } else {
                     report.summary.skipped += 1;
                 }
-                if !request.dry_run {
+                if !request.dry_run
+                    && (resource.changed || request.action == SysManagedAction::Remove)
+                {
                     if request.action == SysManagedAction::Remove {
                         manifest.entries.retain(|entry| {
                             !(entry.os_id == request.os_id && entry.item_id == item_id)

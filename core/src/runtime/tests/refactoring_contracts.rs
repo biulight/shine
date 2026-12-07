@@ -112,6 +112,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'ENABLE', se
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: Default::default(),
         };
         let plan = runtime.plan_apps(request.clone()).await.unwrap();

@@ -24,6 +24,8 @@ installation and uninstall. The root package is `shine-cli` (sources in `cli/`);
   [invariants](docs/kb/architecture/invariants.md) and search [lessons](docs/kb/lessons.md) for the
   affected behavior. Check [ADRs](docs/kb/decisions/) before proposing a design; consult
   [data flows](docs/kb/architecture/data-flows.md) for changes spanning modules.
+- Match the scope of a fix to the demonstrated risk. A hypothetical workflow
+  alone does not justify expanding supported behavior or adding complexity.
 - Refactoring must reduce total maintenance cost while preserving behavior and safety boundaries.
   Prefer deletion and direct local code; fewer files, less duplication or more tests alone do not
   establish value. Count production, tests/support and docs separately, retain independent risk
@@ -101,9 +103,10 @@ pnpm build
 - Add tests for meaningful behavior or safety regressions. Once required checks pass, repeat or
   broaden them only for changed code, failures, or unresolved concerns.
 - In a sandbox, add `--target-dir target` to Cargo commands that build artifacts.
-- Most CLI commands, including `preset new` and `preset copy`, can initialize config. Keep
-  ad-hoc checks under a fresh temporary `SHINE_CONFIG_DIR`, set per command. `preset validate`,
-  `lint`, `plan`, `test`, and `schema` route before config initialization and do not execute presets.
+- Keep ad-hoc checks under a fresh temporary `SHINE_CONFIG_DIR`, set per command.
+  `preset new` and `preset copy` scaffold files in the working directory before config loading.
+  `preset validate`, `lint`, `plan`, `test`, and `schema` also run before config initialization
+  and do not execute presets.
 - `SHINE_CONFIG_DIR` overrides both Shine state and presets; runtime presets live under
   `$SHINE_CONFIG_DIR/presets/`. `SHINE_PRESETS` overrides only presets. Copy the category under test
   into the isolated tree before runtime list/info/dry-run checks. For pristine embedded metadata,

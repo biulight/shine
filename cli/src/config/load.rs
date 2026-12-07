@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use tokio::fs;
 
 use super::discovery::{
-    find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
-    resolve_config_presets_path, resolve_runtime_config_dirs,
+    PresetRoot, find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
+    resolve_config_path, resolve_runtime_config_dirs,
 };
 use super::env_layer::{deserialize_env_values, parse_env_descriptions};
 use super::{
@@ -47,6 +47,15 @@ struct ProjectOverrides {
     env_proxy: Option<Vec<EnvProxyRule>>,
 }
 
+#[derive(Clone, Copy)]
+enum LoadMode<'a> {
+    Initialize,
+    InitializeWithoutEnv,
+    ReadOnlyWithoutEnv,
+    ReadOnly,
+    ProxyExec(&'a str),
+}
+
 impl Config {
     pub async fn init_current_dir_config() -> Result<PathBuf> {
         let current_dir = std::env::current_dir().context("resolving current directory")?;
@@ -81,25 +90,67 @@ impl Config {
             ..Config::default()
         };
 
-        config.save().await?;
+        let _guard = super::env_write::lock_target(&config_path).await?;
+        let initial = toml::to_string_pretty(&config.serialize_table_for_save()?)?;
+        crate::persist::atomic_write_private_new(&config_path, initial.as_bytes())
+            .await
+            .with_context(|| {
+                format!(
+                    "creating project config {}",
+                    escape_controls(&config_path.display().to_string())
+                )
+            })?;
         Ok(config_path)
     }
 
+    /// Tasks use only the selected registry and effective home. Keep project and
+    /// preset environment layers out of task dispatch, including the run alias.
+    pub(crate) fn for_personal_tasks() -> Self {
+        let defaults = Self::default();
+        let shine_dir = preliminary_shine_dir_from_env(defaults.shine_dir());
+        Self {
+            config_path: shine_dir.join(GLOBAL_CONFIG_FILE),
+            presets_dir: shine_dir.join("presets"),
+            bin_dir: shine_dir.join("bin"),
+            shine_dir,
+            ..defaults
+        }
+    }
+
     pub async fn load_or_init() -> Result<Self> {
-        Self::load_current(true).await
+        Self::load_current(LoadMode::Initialize).await
+    }
+
+    pub(crate) async fn load_or_init_without_env() -> Result<Self> {
+        Self::load_current(LoadMode::InitializeWithoutEnv).await
+    }
+
+    pub(crate) async fn load_read_only_without_env() -> Result<Self> {
+        Self::load_current(LoadMode::ReadOnlyWithoutEnv).await
     }
 
     /// Inspect the same layers without initializing runtime files or directories.
     pub async fn load_read_only() -> Result<Self> {
-        Self::load_current(false).await
+        Self::load_current(LoadMode::ReadOnly).await
     }
 
-    async fn load_current(initialize: bool) -> Result<Self> {
+    pub(crate) async fn load_for_proxy_exec(command: &str) -> Result<Self> {
+        Self::load_current(LoadMode::ProxyExec(command)).await
+    }
+
+    pub(crate) fn enabled_proxy_rule(&self, command: &str) -> Option<&EnvProxyRule> {
+        self.env_proxy
+            .iter()
+            .find(|rule| rule.command == command)
+            .filter(|rule| rule.enabled)
+    }
+
+    async fn load_current(mode: LoadMode<'_>) -> Result<Self> {
         let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
         let current_dir = std::env::current_dir().context("resolving current directory")?;
         let project_config = find_project_config(&current_dir);
         let Some(project_config) = project_config else {
-            return Self::load_global_runtime(initialize).await;
+            return Self::load_global_runtime(mode).await;
         };
         // Initialize the global layer before applying the sparse project layer.
         let (mut config, _) = Self::load_global_runtime_base().await?;
@@ -128,21 +179,20 @@ impl Config {
 
         let project_presets = overrides
             .presets_dir
-            .map(|path| resolve_config_presets_path(&path, &project_config.root));
+            .map(|path| resolve_config_path(&path, &project_config.root));
         if let Some(path) = overrides.presets_overlay_dir {
             config.presets_overlay_dir_override =
-                Some(resolve_config_presets_path(&path, &project_config.root));
+                Some(resolve_config_path(&path, &project_config.root));
         }
         if let Some(mode) = overrides.external_shell_mode {
             config.external_shell_mode = mode;
         }
         if let Some(path) = overrides.app_default_dest_root {
             config.app_default_dest_root_override =
-                Some(resolve_config_presets_path(&path, &project_config.root));
+                Some(resolve_config_path(&path, &project_config.root));
         }
         if let Some(path) = overrides.self_install_dest {
-            config.self_install_dest =
-                Some(resolve_config_presets_path(&path, &project_config.root));
+            config.self_install_dest = Some(resolve_config_path(&path, &project_config.root));
         }
         if !overrides.gpg_recipients.is_empty() {
             config.gpg_recipients = overrides.gpg_recipients;
@@ -192,7 +242,7 @@ impl Config {
         } else {
             effective_presets.clone()
         };
-        let (shine_dir, presets_dir, is_external_presets) = resolve_runtime_config_dirs(
+        let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
             &default_shine_dir,
             &default_presets_dir,
             runtime_presets.as_deref(),
@@ -204,26 +254,19 @@ impl Config {
         config.shine_dir = shine_dir;
         config.presets_dir = presets_dir;
         config.bin_dir = config.shine_dir.join("bin");
-        config.is_external_presets = is_external_presets;
+        config.is_external_presets = root_selection != PresetRoot::Embedded;
+        config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
 
-        config.reject_removed_global_env_file().await?;
-        if initialize {
-            config.initialize_runtime().await?;
-        }
-        config.resolve_env_layers().await?;
+        config.load_runtime_layers(mode).await?;
 
         let loaded = config.serialize_effective_table()?;
         config.save_state = Some(ConfigSaveState { original, loaded });
         Ok(config)
     }
 
-    async fn load_global_runtime(initialize: bool) -> Result<Self> {
+    async fn load_global_runtime(mode: LoadMode<'_>) -> Result<Self> {
         let (mut config, _) = Self::load_global_runtime_base().await?;
-        config.reject_removed_global_env_file().await?;
-        if initialize {
-            config.initialize_runtime().await?;
-        }
-        config.resolve_env_layers().await?;
+        config.load_runtime_layers(mode).await?;
         let original = config
             .config_inputs
             .iter()
@@ -237,9 +280,36 @@ impl Config {
         Ok(config)
     }
 
+    async fn load_runtime_layers(&mut self, mode: LoadMode<'_>) -> Result<()> {
+        match mode {
+            LoadMode::InitializeWithoutEnv => return self.initialize_runtime().await,
+            LoadMode::ReadOnlyWithoutEnv => return Ok(()),
+            LoadMode::ProxyExec(command) if self.enabled_proxy_rule(command).is_none() => {
+                return Ok(());
+            }
+            LoadMode::Initialize => {
+                self.reject_removed_global_env_file().await?;
+                self.initialize_runtime().await?;
+            }
+            _ => {}
+        }
+        self.resolve_env_layers().await
+    }
+
     async fn initialize_runtime(&mut self) -> Result<()> {
+        if let Some(input) = self.initialize_runtime_files().await? {
+            self.config_inputs.retain(|i| i.path != input.path);
+            self.config_inputs.push(input);
+        }
+        Ok(())
+    }
+
+    /// Initialize paths and return the input created by the first global save.
+    pub(crate) async fn initialize_runtime_files(&self) -> Result<Option<super::ConfigInput>> {
         fs::create_dir_all(self.shine_dir()).await?;
-        fs::create_dir_all(self.presets_dir()).await?;
+        if !self.is_external_presets || self.allow_missing_presets_root {
+            fs::create_dir_all(self.presets_dir()).await?;
+        }
         fs::create_dir_all(self.bin_dir()).await?;
         // Empty explicit env table: defaults are runtime-only.
         if !self.global_config_path().exists() {
@@ -253,11 +323,11 @@ impl Config {
                 contents: None,
             });
             initial.save().await?;
-            let input = super::ConfigInput::capture(&self.global_config_path()).await?;
-            self.config_inputs.retain(|i| i.path != input.path);
-            self.config_inputs.push(input);
+            return Ok(Some(
+                super::ConfigInput::capture(&self.global_config_path()).await?,
+            ));
         }
-        Ok(())
+        Ok(None)
     }
 
     // Recovery/theme/identity settings only: deliberately does not resolve env.
@@ -291,9 +361,9 @@ impl Config {
             .and_then(|config| config.presets_dir);
         let toml_presets = toml_presets
             .as_deref()
-            .map(|path| resolve_config_presets_path(path, &config_dir));
+            .map(|path| resolve_config_path(path, &config_dir));
 
-        let (shine_dir, presets_dir, is_external_presets) = resolve_runtime_config_dirs(
+        let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
             &default_shine_dir,
             &default_presets_dir,
             toml_presets.as_deref(),
@@ -331,15 +401,16 @@ impl Config {
             config.presets_dir = presets_dir;
             config.bin_dir = bin_dir;
             config.home_dir = home_dir;
-            config.is_external_presets = is_external_presets;
+            config.is_external_presets = root_selection != PresetRoot::Embedded;
+            config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
             config.resolve_presets_overlay_dir(&config_dir);
             config.resolve_managed_overlay_dir();
             if let Some(path) = config.app_default_dest_root_override.as_deref() {
                 config.app_default_dest_root_override =
-                    Some(resolve_config_presets_path(path, &config_dir));
+                    Some(resolve_config_path(path, &config_dir));
             }
             if let Some(path) = config.self_install_dest.as_deref() {
-                config.self_install_dest = Some(resolve_config_presets_path(path, &config_dir));
+                config.self_install_dest = Some(resolve_config_path(path, &config_dir));
             }
             // Recovery/settings-only loaders also preserve raw unrelated fields.
             config.save_state = Some(ConfigSaveState {
@@ -356,7 +427,8 @@ impl Config {
                 presets_dir,
                 bin_dir,
                 home_dir,
-                is_external_presets,
+                is_external_presets: root_selection != PresetRoot::Embedded,
+                allow_missing_presets_root: root_selection == PresetRoot::StateDefault,
                 config_inputs: vec![global_input],
                 ..Config::default()
             };
@@ -556,7 +628,9 @@ mod tests {
         set_config_dir(&guard, &state_dir);
         std::env::set_current_dir(&child_dir).unwrap();
 
-        let config = Config::load_global_runtime(true).await.unwrap();
+        let config = Config::load_global_runtime(super::LoadMode::Initialize)
+            .await
+            .unwrap();
 
         assert_same_path(config.config_path(), state_dir.join("config.toml")).await;
         assert_eq!(config.schema_version, 0);
@@ -681,6 +755,29 @@ mod tests {
         drop(guard);
         fs::remove_dir_all(&project_dir).await.unwrap();
         fs::remove_dir_all(&state_dir).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn project_init_preserves_a_config_created_while_waiting_for_its_lock() {
+        let _environment = env_lock();
+        let dir = make_temp_dir().await;
+        std::env::set_current_dir(&dir).unwrap();
+        let path = dir.join(PROJECT_CONFIG_FILE);
+        let lock = super::super::env_write::lock_target(&path).await.unwrap();
+        let init = Config::init_current_dir_config();
+        tokio::pin!(init);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut init)
+                .await
+                .is_err()
+        );
+        let winner = "# keep exact bytes\nproject_option = 'existing'\n";
+        fs::write(&path, winner).await.unwrap();
+        drop(lock);
+        assert!(init.await.is_err());
+        assert_eq!(fs::read(&path).await.unwrap(), winner.as_bytes());
+        drop(_environment);
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -37,60 +37,62 @@ async fn handle_profile_state(
         item_id: item_id.to_string(),
         enabled,
     };
-    let (runtime, reviewed) = if dry_run {
-        (crate::core_runtime::from_config(config).await?, None)
-    } else {
-        let reviewed = crate::lifecycle_plan::review_plans(
-            config,
-            [crate::lifecycle_plan::LifecyclePlanRequest::sys_profile(
-                plan_request.clone(),
-            )],
-            yes,
-        )
-        .await?
-        .into_iter()
-        .next()
-        .expect("one reviewed Sys profile Plan");
-        let runtime = crate::lifecycle_plan::prepare_runtime(config, &reviewed).await?;
-        (runtime, Some(reviewed))
-    };
-    let report = if let Some(reviewed) = reviewed {
-        match crate::lifecycle_plan::execute_reviewed(
-            config,
-            runtime,
-            reviewed,
-            shine_core::frontend::ExecutionOptions::default(),
-            &mut shine_core::runtime::NullObserver,
-            &mut crate::presentation::TerminalInteraction,
-        )
-        .await?
-        {
-            shine_core::frontend::OperationDetails::SysProfile(report) => *report,
-            _ => unreachable!("reviewed operation result type"),
-        }
-    } else {
-        runtime
-            .preview_sys_profile(shine_core::runtime::SysProfileStateRequest {
-                os_id,
-                item_id: item_id.to_string(),
-                enabled,
-                dry_run,
-            })
-            .await?
-    };
-    let action = if enabled { "enable" } else { "disable" };
+    let request = crate::lifecycle_plan::LifecyclePlanRequest::sys_profile(plan_request.clone());
     if dry_run {
+        let runtime = crate::core_runtime::from_config(config).await?;
+        let plan = runtime.plan_sys_profile(plan_request).await?;
+        crate::lifecycle_plan::print_sys_profile_preview(&plan)?;
+        let action = profile_preview_action(&plan, enabled);
         println!(
-            "{} sys/{item_id}: would {action} shell integration for {sys_shell}",
+            "{} sys/{item_id}: {action} shell integration for {sys_shell}",
             colors::dim("[dry-run]")
         );
         return Ok(());
     }
+    let reviewed = crate::lifecycle_plan::review_plans(config, [request], yes)
+        .await?
+        .into_iter()
+        .next()
+        .expect("one reviewed Sys profile Plan");
+    let runtime = crate::lifecycle_plan::prepare_runtime(config, &reviewed).await?;
+    let report = match crate::lifecycle_plan::execute_reviewed(
+        config,
+        runtime,
+        reviewed,
+        shine_core::frontend::ExecutionOptions::default(),
+        &mut shine_core::runtime::NullObserver,
+        &mut crate::presentation::TerminalInteraction,
+    )
+    .await?
+    {
+        shine_core::frontend::OperationDetails::SysProfile(report) => *report,
+        _ => unreachable!("reviewed operation result type"),
+    };
     let outcome = report
         .outcome
         .expect("Core profile mutation returns an outcome");
     println!("{}", profile_outcome_text(item_id, enabled, &outcome));
     Ok(())
+}
+
+fn profile_preview_action(plan: &shine_core::plan::PlanV1, enabled: bool) -> &'static str {
+    if plan.steps.iter().any(|step| {
+        step.diagnostic_codes
+            .iter()
+            .any(|code| code == "sys_profile_merge_needs_action")
+    }) {
+        return "needs action to reconcile";
+    }
+    let changes = plan
+        .steps
+        .iter()
+        .any(|step| step.action == shine_core::plan::PlanActionV1::Update);
+    match (enabled, changes) {
+        (true, true) => "would enable",
+        (true, false) => "already enabled",
+        (false, true) => "would disable",
+        (false, false) => "already disabled",
+    }
 }
 
 fn profile_outcome_text(item_id: &str, enabled: bool, outcome: &super::SysItemOutcome) -> String {
@@ -140,6 +142,10 @@ pub async fn handle_profile_init(
     let plan = runtime.plan_sys_init(request.clone()).await?;
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     println!("Sys initialization target: {os_id}/{shell}");
+    println!(
+        "Refresh from {}. Previously generated integrations outside the enabled set will be removed from this account's profile.",
+        crate::output::escape_controls(&runtime.context().shine_dir.display().to_string())
+    );
     for phase in ["pre", "post"] {
         let path = format!("sys/{os_id}/profile/base.{phase}.{ext}");
         println!(
@@ -186,7 +192,7 @@ pub async fn handle_profile_init(
         "An interrupted refresh may leave some files updated. Review and rerun sys init to finish; sys recover cannot undo this refresh."
     );
     if dry_run {
-        crate::lifecycle_plan::print_sys_init_preview(&plan)?;
+        crate::lifecycle_plan::print_sys_profile_preview(&plan)?;
         println!("[dry-run] No initialization code executed or profiles changed.");
         return Ok(());
     }

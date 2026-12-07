@@ -12,10 +12,9 @@ pub use env_write::{EnvWriteOptions, EnvWritePlan};
 mod load;
 mod save;
 
-use discovery::resolve_config_presets_path;
 pub(crate) use discovery::{
-    ReadOnlyRuntimePaths, discover_migration_paths, discover_runtime_paths_read_only,
-    find_project_config,
+    PresetRoot, ReadOnlyRuntimePaths, config_dir_override, discover_migration_paths,
+    discover_runtime_paths_read_only, find_project_config, resolve_config_path,
 };
 use env_layer::deserialize_env_values;
 
@@ -108,6 +107,9 @@ pub struct Config {
     /// Whether the active project explicitly replaces the global age identity set.
     #[serde(skip)]
     project_overrides_age_identities: bool,
+    /// Self uninstall reviews account startup files together after domain cleanup.
+    #[serde(skip)]
+    pub(crate) defer_shell_loaders: bool,
     /// Directory used for shine runtime state.
     #[serde(skip)]
     shine_dir: PathBuf,
@@ -162,12 +164,13 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub app_default_dest_root_override: Option<PathBuf>,
-    /// `true` when the presets directory is provided by the user (via env var or config
-    /// `presets_dir` key) rather than the default `~/.shine/presets/`.
-    /// When `true`, commands resolve desired presets from disk without extracting embedded
-    /// assets. Shell deployment then follows `external_shell_mode`.
+    /// Read presets from disk for an explicit source or the state-local default selected
+    /// by `SHINE_CONFIG_DIR`. Shell deployment then follows `external_shell_mode`.
     #[serde(skip)]
     pub is_external_presets: bool,
+    /// The implicit state-local presets directory can be absent before first use.
+    #[serde(skip)]
+    pub(crate) allow_missing_presets_root: bool,
     /// Retired coarse App trust flag, read only to emit a migration warning.
     #[serde(rename = "allow_app_hooks", default, skip_serializing)]
     pub legacy_allow_app_hooks: bool,
@@ -340,6 +343,7 @@ impl Config {
             is_project_config: false,
             save_state: None,
             project_overrides_age_identities: false,
+            defer_shell_loaders: false,
             shine_dir: dir.to_path_buf(),
             presets_dir: dir.join("presets"),
             bin_dir: dir.join("bin"),
@@ -355,6 +359,7 @@ impl Config {
             managed_overlay_dir: None,
             app_default_dest_root_override: None,
             is_external_presets: false,
+            allow_missing_presets_root: false,
             legacy_allow_app_hooks: false,
             legacy_allow_sys_code: false,
             sync_terminal_theme: default_sync_terminal_theme(),
@@ -459,15 +464,33 @@ impl Config {
     }
 
     pub fn active_presets_overlay_dir(&self) -> Option<&Path> {
+        self.presets_overlay_dir_override.as_deref().or_else(|| {
+            self.managed_overlay_dir
+                .as_deref()
+                .filter(|dir| dir.exists())
+        })
+    }
+
+    pub(crate) fn checked_presets_overlay_dir(&self) -> anyhow::Result<Option<&Path>> {
+        use anyhow::Context;
         if let Some(dir) = self.presets_overlay_dir_override.as_deref() {
-            return Some(dir);
+            return Ok(Some(dir));
         }
-        // A Git-managed overlay only counts as active once its checkout exists
-        // on disk. Until the first `shine preset pull` clones it, resolution falls back
-        // to the base presets source.
-        self.managed_overlay_dir
-            .as_deref()
-            .filter(|dir| dir.exists())
+        let Some(dir) = self.managed_overlay_dir.as_deref() else {
+            return Ok(None);
+        };
+        // Only an unmaterialized checkout is optional. Opening an existing but
+        // broken root alias must report the same error as any manual overlay.
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => Ok(Some(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "inspecting managed overlay {}",
+                    crate::output::escape_controls(&dir.display().to_string())
+                )
+            }),
+        }
     }
 
     /// Git source for a shine-managed overlay, if configured: `(url, branch,
@@ -477,6 +500,14 @@ impl Config {
         let url = self.presets_overlay_git.as_deref()?;
         let dir = self.managed_overlay_dir.as_deref()?;
         Some((url, self.presets_overlay_git_branch.as_deref(), dir))
+    }
+
+    /// Only the selected Git source participates in pull and overlay info.
+    pub(crate) fn active_overlay_git_source(&self) -> Option<(&str, Option<&str>, &Path)> {
+        if self.presets_overlay_dir_override.is_some() {
+            return None;
+        }
+        self.overlay_git_source()
     }
 
     /// Resolve a preset file with the overlay taking precedence over the base source.
@@ -493,7 +524,7 @@ impl Config {
 
     fn resolve_presets_overlay_dir(&mut self, config_dir: &Path) {
         if let Some(path) = self.presets_overlay_dir_override.as_deref() {
-            self.presets_overlay_dir_override = Some(resolve_config_presets_path(path, config_dir));
+            self.presets_overlay_dir_override = Some(resolve_config_path(path, config_dir));
         }
     }
 
@@ -518,13 +549,13 @@ impl AsRef<Path> for Config {
 /// shell deployment mode. This makes built-in, external, and overlay-backed
 /// runs report provenance with the same vocabulary.
 pub fn print_presets_note(config: &Config) {
-    print_presets_note_and_get_overlay(config);
+    print_presets_note_with_overlay(config, config.active_presets_overlay_dir());
 }
 
-pub(crate) fn print_presets_note_and_get_overlay(config: &Config) -> Option<&Path> {
-    let overlay = config.active_presets_overlay_dir();
+pub(crate) fn print_presets_note_and_get_overlay(config: &Config) -> anyhow::Result<Option<&Path>> {
+    let overlay = config.checked_presets_overlay_dir()?;
     print_presets_note_with_overlay(config, overlay);
-    overlay
+    Ok(overlay)
 }
 
 pub(crate) fn print_presets_note_with_overlay(config: &Config, overlay: Option<&Path>) {
@@ -577,6 +608,7 @@ impl Default for Config {
             is_project_config: false,
             save_state: None,
             project_overrides_age_identities: false,
+            defer_shell_loaders: false,
             shine_dir,
             home_dir,
             schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,
@@ -590,6 +622,7 @@ impl Default for Config {
             managed_overlay_dir: None,
             app_default_dest_root_override: None,
             is_external_presets: false,
+            allow_missing_presets_root: false,
             legacy_allow_app_hooks: false,
             legacy_allow_sys_code: false,
             sync_terminal_theme: default_sync_terminal_theme(),

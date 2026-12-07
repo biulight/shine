@@ -211,6 +211,7 @@ fn request(operation: LifecycleOperation) -> AppPlanRequest {
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     }
 }
@@ -265,6 +266,23 @@ async fn secret_status_requires_observation_and_never_needs_decryption() {
     );
 
     let observed = bare().with_secret_file_observer(provider.clone());
+    let mut all = request(LifecycleOperation::Upgrade);
+    all.target = None;
+    let plan = observed.plan_apps(all.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    // An available-only secret declaration has no work or decryption capability
+    // requirement in a global upgrade.
+    observed
+        .upgrade_apps_approved(
+            all,
+            &approval,
+            AppApprovedUpgradeOptions::default(),
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     let service = shine_core::frontend::FrontendService::new(observed);
     for expected in [
         InspectionFileStatus::NotInstalled,
@@ -887,6 +905,102 @@ async fn recovery_preserves_replaced_destination() {
 }
 
 #[tokio::test]
+async fn upgrade_reinstalls_auxiliaries_when_only_the_secret_receipt_remains() {
+    let (root, provider) = setup().await;
+    let first = runtime(&root, provider.clone(), "old", true);
+    install(&first, false).await.unwrap();
+    let target = root.join("service/secrets/password");
+    replace_private_file(&target, b"local edit");
+    let req = request(LifecycleOperation::Uninstall);
+    let plan = first.plan_apps(req.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    first
+        .uninstall_apps_approved(req, &approval, &mut NullObserver, &mut Interaction)
+        .await
+        .unwrap();
+    assert!(!root.join("service/compose.yml").exists());
+    assert_eq!(first.secret_store().unwrap().entries.len(), 1);
+    replace_private_file(&target, b"old");
+    let next = runtime(&root, provider.clone(), "rotated", true);
+    let inspection = next
+        .inspect_apps_with_options(
+            AppInspectionOptions {
+                categories: vec!["demo".into()],
+                run_generators: false,
+            },
+            &mut NullObserver,
+        )
+        .await
+        .unwrap();
+    assert!(
+        inspection
+            .iter()
+            .any(|row| row.file.source_rel == Path::new("compose.yml")
+                && row.status == InspectionFileStatus::UpdateAvail)
+    );
+    for _ in 0..2 {
+        let req = request(LifecycleOperation::Upgrade);
+        let plan = next.plan_apps(req.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        next.upgrade_apps_approved(
+            req,
+            &approval,
+            AppApprovedUpgradeOptions::default(),
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"rotated");
+        assert_eq!(
+            fs::read(root.join("service/compose.yml")).unwrap(),
+            b"services: {}"
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(provider.journal().is_none());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn missing_secret_target_still_blocks_an_ordinary_backup() {
+    let (root, provider) = setup().await;
+    let ordinary = runtime_with_metadata(
+        &root,
+        provider.clone(),
+        "old",
+        "metadata_schema_version=2\ndest='~/service'\n[[files]]\nsource='compose.yml'\ntarget='config'\n",
+    );
+    let secret_runtime = runtime(&root, provider.clone(), "old", true);
+    install(&secret_runtime, false).await.unwrap();
+    let mut store = secret_runtime.secret_store().unwrap();
+    store.entries[0].category = "other".into();
+    store.entries[0].target = root.join("service/config.shine.bak");
+    provider
+        .save_state(
+            "app-secret-manifest.json",
+            Some(&serde_json::to_vec(&store).unwrap()),
+        )
+        .unwrap();
+    let manifest = root.join(".shine/app-manifest.toml");
+    fs::remove_file(&manifest).unwrap();
+    let destination = root.join("service/config");
+    fs::write(&destination, b"original").unwrap();
+    let plan = ordinary
+        .plan_apps(request(LifecycleOperation::Install))
+        .await
+        .unwrap();
+    assert!(!plan.is_ready());
+    assert!(plan.steps.iter().any(|s| {
+        s.diagnostic_codes
+            .iter()
+            .any(|code| code == "app_backup_occupied")
+    }));
+    assert_eq!(fs::read(destination).unwrap(), b"original");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn removed_secret_declaration_requires_explicit_prune() {
     let (root, provider) = setup().await;
     let original = runtime(&root, provider.clone(), "password", true);
@@ -1003,6 +1117,32 @@ async fn secret_and_ordinary_ownership_reject_case_alias_takeover() {
             .unwrap();
         assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
         assert!(install(next, true).await.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_secret_target_cannot_enter_reserved_paths_through_an_alias() {
+    for (dir, diagnostic) in [
+        (".shine/rendered/shell", "shell_output_reserved"),
+        (".shine/tasks.lock", "shine_state_reserved"),
+    ] {
+        let (root, provider) = setup().await;
+        let output = root.join(dir);
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir_all(root.join("service")).unwrap();
+        std::os::unix::fs::symlink(&output, root.join("service/secrets")).unwrap();
+        let runtime = runtime(&root, provider, "password", true);
+        let plan = runtime
+            .plan_apps(request(LifecycleOperation::Install))
+            .await
+            .unwrap();
+        assert!(!plan.is_ready());
+        assert!(plan.steps.iter().any(|s| {
+            s.resource.as_deref() == Some("secret-file")
+                && s.diagnostic_codes.iter().any(|code| code == diagnostic)
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -8,6 +8,7 @@ mod artifact;
 mod assessment;
 #[cfg(test)]
 mod assessment_tests;
+pub(super) mod cache;
 #[cfg(test)]
 mod execution_tests;
 mod generator;
@@ -31,6 +32,7 @@ use crate::env::EnvVarSpec;
 use crate::install::file_ops::{
     InstallOutcome, UninstallOutcome, install_bytes_with_host, uninstall_entry_with_host,
 };
+use crate::install::manifest::app_source_parts;
 use crate::install::{AppEntry, AppInstallStrategy, AppManifest, hash_content};
 use crate::lifecycle::{
     LifecycleEffect, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
@@ -120,6 +122,57 @@ pub struct AppFile {
     pub requires_admin: bool,
     pub restart_hint: Option<String>,
     pub generator: Option<AppGenerator>,
+}
+
+impl AppFile {
+    pub(super) fn logical_source(&self, category: &str) -> String {
+        logical_app_source_key(category, &self.source_rel)
+    }
+}
+
+impl AppEntry {
+    pub(super) fn logical_source(&self) -> String {
+        app_source_parts(&self.source).map_or_else(
+            || self.source.clone(),
+            |(category, resource)| logical_app_source_key(category, Path::new(resource)),
+        )
+    }
+}
+
+impl AppManifest {
+    pub(super) fn installed_categories(
+        &self,
+        secrets: &super::secret_files::SecretStore,
+    ) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                app_source_parts(&entry.source).map(|(category, _)| category.to_owned())
+            })
+            .chain(secrets.entries.iter().map(|entry| entry.category.clone()))
+            .collect()
+    }
+
+    /// Legacy relocations appended a second receipt. Only the newest receipt
+    /// for each logical source authorizes changes to installed files.
+    pub(super) fn effective_entries(&self, category: Option<&str>) -> Vec<&AppEntry> {
+        let mut seen = BTreeSet::new();
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.in_category(category) && seen.insert(entry.logical_source()))
+            .collect();
+        entries.reverse();
+        entries
+    }
+}
+
+fn logical_app_source_key(category: &str, resource: &Path) -> String {
+    format!(
+        "app/{category}/{}",
+        super::review_path::logical_path(resource)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +355,14 @@ struct AssessedAppFile {
     content: AppContentAssessment,
 }
 
+impl AssessedAppFile {
+    fn keeps_personal_file(&self, manifest: &AppManifest) -> bool {
+        manifest
+            .find_by_source(&self.file.logical_source(&self.category.name))
+            .is_some_and(|entry| self.file.keeps_personal_file(entry, &self.destination))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum AppContentAssessment {
     Ready(Vec<u8>),
@@ -345,14 +406,22 @@ impl AppContentAssessment {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AppAssessmentPolicy {
+enum AppAssessmentPolicy<'a> {
     InstallPreview,
     Install,
-    Upgrade,
+    Upgrade(&'a PlanV1),
     InspectEvaluated,
 }
 
-struct ApprovedAppInstall<'a> {
+fn plan_preserves_app_file(plan: &PlanV1, target: &str, resource: &str) -> bool {
+    plan.steps.iter().any(|step| {
+        step.target == target
+            && step.resource.as_deref() == Some(resource)
+            && step.action == PlanActionV1::Preserve
+    })
+}
+
+pub(super) struct ApprovedAppInstall<'a> {
     plan: &'a PlanV1,
     approval: &'a PlanApprovalV1,
     action_irs: Vec<ActionIrV1>,
@@ -381,13 +450,14 @@ where
     /// Execute the complete App install lifecycle from one immutable preset
     /// snapshot. Generators are assessed once before the first mutation and
     /// their result is reused for installation, receipt hashing and hooks.
+    #[cfg(test)]
     pub(crate) async fn install_apps(
         &self,
         request: AppLifecycleRequest,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
-        self.install_apps_inner(request, None, observer, interaction)
+        self.install_apps_inner(request, None, None, observer, interaction)
             .await
     }
 
@@ -402,6 +472,7 @@ where
     ) -> Result<AppLifecycleReport> {
         self.install_apps_inner(
             request,
+            Some(plan),
             Some(ApprovedAppInstall {
                 plan,
                 approval,
@@ -418,10 +489,11 @@ where
     pub(crate) async fn uninstall_apps(
         &self,
         request: AppUninstallLifecycleRequest,
+        plan: &PlanV1,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
-        self.uninstall_apps_inner(request, None, observer, interaction)
+        self.uninstall_apps_inner(request, plan, None, observer, interaction)
             .await
     }
 
@@ -436,6 +508,7 @@ where
     ) -> Result<AppLifecycleReport> {
         self.uninstall_apps_inner(
             request,
+            plan,
             Some(ApprovedAppUninstall {
                 plan,
                 approval,
@@ -447,15 +520,108 @@ where
         .await
     }
 
+    async fn prepare_generated_json_adoption(
+        &self,
+        approved: &mut ApprovedAppInstall<'_>,
+        assessment: &AssessedAppFile,
+        manifest: &AppManifest,
+        content: &[u8],
+    ) -> Result<()> {
+        let file = &assessment.file;
+        if file.generator.is_none() {
+            return Ok(());
+        }
+        let target = format!("app/{}", assessment.category.name);
+        if !file
+            .reviewed_json_keys(approved.plan, &target)
+            .is_some_and(|review| !review.adopted.is_empty() || !review.newly_personal.is_empty())
+        {
+            return Ok(());
+        }
+        let Some(spec) = self
+            .app_json_merge_spec(
+                approved.plan,
+                manifest,
+                &assessment.category,
+                file,
+                desired_app_hash(file, content)?,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let resource = file.source_rel.display().to_string();
+        let action = crate::action::DeclarativeActionV1::merge_managed_json(
+            format!("merge-json:{target}/{resource}"),
+            &target,
+            &resource,
+            spec,
+        );
+        approved.action_irs.push(ActionIrV1::new(
+            format!(
+                "app-json:{}:{target}/{resource}",
+                approved.plan.fingerprint()?.as_hex()
+            ),
+            vec![action],
+        ));
+        Ok(())
+    }
+
+    async fn installed_app_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        match self.host.read(path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error.into_anyhow("reading installed App file")),
+        }
+    }
+
+    async fn installed_app_hash(&self, entry: &AppEntry) -> Result<Option<u64>> {
+        match self.installed_app_bytes(&entry.destination).await? {
+            Some(bytes) => installed_strategy_hash(&entry.install_strategy, &bytes),
+            None => Ok(None),
+        }
+    }
+
     async fn install_app_content(
         &self,
         file: &AppFile,
         content: &[u8],
         destination: &Path,
-        is_managed: bool,
+        previous: Option<(&AppEntry, Option<&crate::plan::AppJsonKeysV1>)>,
         dry_run: bool,
         force: bool,
     ) -> Result<InstallOutcome> {
+        let review = previous.and_then(|(_, review)| review);
+        let previous = previous.map(|(entry, _)| entry);
+        let transition = previous.filter(|entry| entry.install_strategy != file.install_strategy);
+        // Validate new key claims against the same object used to build the merge.
+        let current = if transition.is_some() || (!dry_run && !file.install_strategy.is_copy()) {
+            self.installed_app_bytes(destination).await?
+        } else {
+            None
+        };
+        if let Some(review) = review {
+            review.validate_destination(current.as_deref())?;
+        }
+        if let Some(entry) = transition {
+            if let Some(code) = super::app_change::strategy_conflict(
+                entry,
+                &file.install_strategy,
+                destination,
+                current.as_deref(),
+                review.map(|r| &r.adopted),
+            ) {
+                bail!("App installation strategy conflicts with the installed receipt ({code})");
+            }
+            if !force
+                && let Some(bytes) = current.as_deref()
+                && installed_strategy_hash(&entry.install_strategy, bytes)?
+                    .is_some_and(|hash| hash != entry.content_hash)
+            {
+                bail!("installed App file changed during strategy transition");
+            }
+        }
+        let is_managed = previous.is_some();
         match &file.install_strategy {
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(
@@ -479,8 +645,16 @@ where
                 )
                 .await
             }
-            AppInstallStrategy::JsonMerge { managed_keys } => {
-                install_json_merge(&self.host, content, destination, dry_run, managed_keys).await
+            AppInstallStrategy::JsonMerge { .. } if dry_run => Ok(InstallOutcome::DryRun),
+            AppInstallStrategy::JsonMerge { managed_keys, .. } => {
+                install_json_merge(
+                    &self.host,
+                    content,
+                    destination,
+                    current.as_deref(),
+                    managed_keys,
+                )
+                .await
             }
         }
     }
@@ -491,7 +665,18 @@ where
         dry_run: bool,
         force: bool,
     ) -> Result<UninstallOutcome> {
+        if let Some(code) = entry.removal_conflict() {
+            bail!("cannot remove this App receipt and restore its backup ({code})");
+        }
+        if entry.install_strategy.has_only_personal_keys() {
+            return Ok(UninstallOutcome::NotFound);
+        }
         if dry_run {
+            if let Some(code) =
+                crate::install::file_ops::backup_restore_conflict(&self.host, entry).await?
+            {
+                bail!("cannot preview restoration of the recorded backup ({code})");
+            }
             let current = match self.host.read(&entry.destination).await {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.is_not_found() => None,
@@ -513,7 +698,7 @@ where
             AppInstallStrategy::Copy => {
                 uninstall_entry_with_host(&self.host, entry, dry_run, force).await
             }
-            AppInstallStrategy::JsonMerge { managed_keys } => {
+            AppInstallStrategy::JsonMerge { managed_keys, .. } => {
                 uninstall_json_merge(&self.host, entry, dry_run, force, managed_keys).await
             }
         }
@@ -523,19 +708,27 @@ where
 pub(in crate::runtime) fn validate_app_destinations<H>(
     runtime: &CoreRuntime<H>,
     categories: &[AppCategory],
-) -> Result<()> {
+) -> Result<BTreeMap<PathBuf, String>> {
+    use crate::install::manifest::claim_key;
     let mut destinations = BTreeMap::<PathBuf, String>::new();
     for category in categories {
+        let mut sources = BTreeSet::new();
         for file in &category.files {
             let destination = runtime.app_destination(category, file)?;
-            let source = format!("app/{}/{}", category.name, file.source_rel.display());
-            if let Some(previous) = destinations.insert(destination.clone(), source.clone()) {
+            let source = file.logical_source(&category.name);
+            if let Some(previous) = destinations.insert(claim_key(&destination), source.clone()) {
                 bail!(MetadataDiagnosticError::new(
                     MetadataDiagnosticKind::DuplicateTarget,
                     format!(
                         "app destinations conflict: {previous} and {source} both resolve to {}",
                         destination.display()
                     ),
+                ));
+            }
+            if !sources.insert(&file.source_rel) {
+                bail!(MetadataDiagnosticError::new(
+                    MetadataDiagnosticKind::DuplicateTarget,
+                    format!("app source {source} has multiple effective destinations"),
                 ));
             }
         }
@@ -551,23 +744,25 @@ pub(in crate::runtime) fn validate_app_destinations<H>(
                 bail!("secret destination overlaps another App resource");
             }
             let rollback = super::secret_files::managed::rollback_path(&destination);
-            if destinations.contains_key(&rollback) {
+            if destinations.contains_key(&claim_key(&rollback)) {
                 bail!("secret rollback path overlaps an App resource");
             }
-            destinations.insert(rollback, format!("app/{}/secret-rollback", category.name));
-            destinations.insert(destination, format!("app/{}/secret", category.name));
+            destinations.insert(
+                claim_key(&rollback),
+                format!("app/{}/secret-rollback", category.name),
+            );
+            destinations.insert(
+                claim_key(&destination),
+                format!("app/{}/secret", category.name),
+            );
         }
     }
-    Ok(())
+    Ok(destinations)
 }
 
 fn app_entry(assessment: &AssessedAppFile, content_hash: u64, backup: Option<PathBuf>) -> AppEntry {
     AppEntry {
-        source: format!(
-            "app/{}/{}",
-            assessment.category.name,
-            assessment.file.source_rel.display()
-        ),
+        source: assessment.file.logical_source(&assessment.category.name),
         destination: assessment.destination.clone(),
         backup,
         content_hash,
@@ -580,11 +775,6 @@ fn app_entry(assessment: &AssessedAppFile, content_hash: u64, backup: Option<Pat
             || assessment.file.generator.is_some(),
         requires_admin: assessment.file.requires_admin,
     }
-}
-
-fn app_source_parts(source: &str) -> Option<(&str, &str)> {
-    let mut parts = source.splitn(3, '/');
-    (parts.next()? == "app").then_some((parts.next()?, parts.next()?))
 }
 
 fn app_upgrade_file_report(
@@ -606,7 +796,9 @@ fn app_upgrade_file_report(
 pub(crate) fn desired_app_hash(file: &AppFile, content: &[u8]) -> Result<u64> {
     match &file.install_strategy {
         AppInstallStrategy::Copy => Ok(hash_content(content)),
-        AppInstallStrategy::JsonMerge { managed_keys } => managed_json_hash(content, managed_keys),
+        AppInstallStrategy::JsonMerge { managed_keys, .. } => {
+            managed_json_hash(content, managed_keys)
+        }
     }
 }
 
@@ -616,7 +808,7 @@ pub(in crate::runtime) fn installed_strategy_hash(
 ) -> Result<Option<u64>> {
     match strategy {
         AppInstallStrategy::Copy => Ok(Some(hash_content(content))),
-        AppInstallStrategy::JsonMerge { managed_keys } => {
+        AppInstallStrategy::JsonMerge { managed_keys, .. } => {
             installed_json_hash(content, managed_keys)
         }
     }
@@ -666,23 +858,22 @@ async fn install_json_merge(
     host: &impl FileSystemHost,
     source: &[u8],
     destination: &Path,
-    dry_run: bool,
+    current: Option<&[u8]>,
     managed_keys: &[String],
 ) -> Result<InstallOutcome> {
-    if dry_run {
-        return Ok(InstallOutcome::DryRun);
+    if managed_keys.is_empty() && current.is_none() {
+        return Ok(InstallOutcome::AlreadyManaged);
     }
     let managed = managed_json_payload(source, managed_keys)?;
     let hash = hash_content(&serialize_json_object(&managed)?);
-    let mut destination_object = match host.read(destination).await {
-        Ok(existing) => {
-            if installed_json_hash(&existing, managed_keys)? == Some(hash) {
+    let mut destination_object = match current {
+        Some(existing) => {
+            if installed_json_hash(existing, managed_keys)? == Some(hash) {
                 return Ok(InstallOutcome::AlreadyManaged);
             }
-            parse_json_object(&existing, "json-merge: destination must be a JSON object")?
+            parse_json_object(existing, "json-merge: destination must be a JSON object")?
         }
-        Err(error) if error.is_not_found() => JsonMap::new(),
-        Err(error) => return Err(error.into_anyhow("reading App JSON destination")),
+        None => JsonMap::new(),
     };
     for (key, value) in managed {
         destination_object.insert(key, value);
@@ -733,13 +924,31 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(super) fn validate_app_category_snapshot(&self, category: &str) -> Result<bool> {
         let metadata = format!("app/{category}/shine.toml");
         let has_metadata = self.presets.file(&metadata).is_some();
-        let categories = self.app_categories(Some(category))?;
+        let categories = if has_metadata {
+            // Validate declared scripts even if no installable files were discovered.
+            self.read_app_category(category, true)?
+                .into_iter()
+                .collect()
+        } else {
+            self.app_categories(Some(category))?
+        };
         validate_app_destinations(self, &categories)?;
         for category in &categories {
-            if let Some(artifact) = &category.artifact
-                && artifact.runtime == ArtifactRuntime::Bun
-            {
-                self.bun_dependency_arg(&format!("app/{}/{}", category.name, artifact.script))?;
+            if let Some(artifact) = &category.artifact {
+                self.validate_app_script_reference(
+                    &category.name,
+                    "artifact.script",
+                    Path::new(&artifact.script),
+                    artifact.runtime,
+                )?;
+                if let Some(teardown) = &artifact.teardown {
+                    self.validate_app_script_reference(
+                        &category.name,
+                        "artifact.teardown",
+                        Path::new(teardown),
+                        artifact.runtime,
+                    )?;
+                }
             }
             for file in &category.files {
                 if let Some(generator) = &file.generator {
@@ -749,27 +958,52 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                             self.bun_dependency_arg(&format!(
                                 "app/{}/{}",
                                 category.name,
-                                generator.script.display()
+                                super::path_text::preset_path(&generator.script)
                             ))?;
                         }
                     }
                 }
             }
-            for hook in category.post_install.iter().chain(&category.post_upgrade) {
-                if let AppHookAction::Script {
-                    script,
-                    runtime: ArtifactRuntime::Bun,
-                } = &hook.action
-                {
-                    self.bun_dependency_arg(&format!(
-                        "app/{}/{}",
-                        category.name,
-                        script.display()
-                    ))?;
+            for (field, hooks) in [
+                ("post_install.script", &category.post_install),
+                ("post_upgrade.script", &category.post_upgrade),
+            ] {
+                for hook in hooks {
+                    if let AppHookAction::Script { script, runtime } = &hook.action {
+                        self.validate_app_script_reference(
+                            &category.name,
+                            field,
+                            script,
+                            *runtime,
+                        )?;
+                    }
                 }
             }
         }
         Ok(has_metadata)
+    }
+
+    fn validate_app_script_reference(
+        &self,
+        category: &str,
+        field: &str,
+        script: &Path,
+        runtime: ArtifactRuntime,
+    ) -> Result<()> {
+        let logical = super::path_text::preset_path(&Path::new("app").join(category).join(script));
+        if self.presets.file(&logical).is_none() {
+            bail!(MetadataDiagnosticError::new(
+                MetadataDiagnosticKind::MissingReference,
+                format!(
+                    "app/{category}/shine.toml: {field} references missing script: {}",
+                    super::path_text::preset_path(script)
+                ),
+            ));
+        }
+        if runtime == ArtifactRuntime::Bun {
+            self.bun_dependency_arg(&logical)?;
+        }
+        Ok(())
     }
 
     fn ensure_app_code_allowed(&self, category: &str, capability: &str) -> Result<()> {
@@ -891,14 +1125,13 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn reconcile_app_cache(
         &self,
         request: AppCacheRequest,
+        plan: Option<&PlanV1>,
     ) -> Result<LifecycleOutcomeV1> {
         let target = request.prefix.trim_end_matches('/');
         let mut changed = false;
-        for (logical, bytes) in
-            self.presets.files().iter().filter(|(logical, _)| {
-                *logical == target || logical.starts_with(&format!("{target}/"))
-            })
-        {
+        for (logical, bytes) in self.presets.iter_files().filter(|(logical, _)| {
+            !request.purge && (*logical == target || logical.starts_with(&format!("{target}/")))
+        }) {
             let destination = self.context.presets_dir.join(logical);
             if request.remove {
                 match self.host.metadata(&destination).await {
@@ -915,9 +1148,32 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     Err(error) => return Err(error.into_anyhow("inspecting app preset cache")),
                 }
             } else {
+                let overwrite = if let Some(plan) = plan {
+                    let relative = logical
+                        .strip_prefix(target)
+                        .unwrap_or(logical)
+                        .trim_start_matches('/');
+                    let resource = format!("preset-cache:{relative}");
+                    let step = plan
+                        .steps
+                        .iter()
+                        .find(|step| {
+                            step.target == target
+                                && step.resource.as_deref() == Some(resource.as_str())
+                        })
+                        .context("missing App cache plan step")?;
+                    match step.action {
+                        PlanActionV1::None => continue,
+                        PlanActionV1::Create => false,
+                        PlanActionV1::Update => true,
+                        _ => bail!("App cache write was not approved"),
+                    }
+                } else {
+                    request.overwrite
+                };
                 let current = self.host.read(&destination).await;
                 let differs = match current {
-                    Ok(_) if !request.overwrite => false,
+                    Ok(_) if !overwrite => false,
                     Ok(current) => current != *bytes,
                     Err(error) if error.is_not_found() => true,
                     Err(error) => return Err(error.into_anyhow("reading app preset cache")),
@@ -1006,7 +1262,9 @@ async fn save_manifest(
     shine_dir: &std::path::Path,
     manifest: &AppManifest,
 ) -> Result<()> {
-    let content = toml::to_string_pretty(manifest).context("failed to serialize app manifest")?;
+    let content = manifest
+        .to_receipt_toml()
+        .context("failed to serialize app manifest")?;
     host.write_atomic(&shine_dir.join("app-manifest.toml"), content.as_bytes())
         .await
         .map_err(|error| error.into_anyhow("failed to write app manifest"))
@@ -1226,6 +1484,18 @@ mod lifecycle_tests {
         runtime
             .host()
             .put_file(home_dir.join("other"), b"other".to_vec());
+        let plan = runtime
+            .plan_apps(crate::runtime::AppPlanRequest {
+                operation: LifecycleOperation::Uninstall,
+                target: Some("demo".into()),
+                force: false,
+                purge: false,
+                prune_stale: false,
+                adopt_json_keys: Default::default(),
+                input_versions: Default::default(),
+            })
+            .await
+            .unwrap();
         let removed = runtime
             .uninstall_apps(
                 AppUninstallLifecycleRequest {
@@ -1234,6 +1504,7 @@ mod lifecycle_tests {
                     force: false,
                     purge: false,
                 },
+                &plan,
                 &mut observer,
                 &mut interaction,
             )
@@ -1271,9 +1542,9 @@ mod manifest_reader_tests {
             let loaded = load_manifest(&host, root).await;
             assert_eq!(host.operations(), vec![HostOperation::Read(path.clone())]);
             match input {
-                Some("schema_version = 3\n") => assert_eq!(
+                Some("schema_version = 4\n") => assert_eq!(
                     loaded.unwrap_err().to_string(),
-                    "app manifest schema version 3 is newer than this Shine supports (2)"
+                    "app manifest schema version 4 is newer than this Shine supports (3)"
                 ),
                 Some("schema_version = -1\n" | "[") => {
                     let error = loaded.unwrap_err();
@@ -1283,11 +1554,8 @@ mod manifest_reader_tests {
                 }
                 _ => {
                     let manifest = loaded.unwrap();
-                    assert_eq!(
-                        manifest.schema_version,
-                        crate::install::manifest::APP_MANIFEST_SCHEMA_VERSION
-                    );
                     let parsed: AppManifest = toml::from_str(input.unwrap_or("")).unwrap();
+                    assert_eq!(manifest.schema_version, parsed.schema_version.max(2));
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }

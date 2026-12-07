@@ -10,9 +10,9 @@ journals and protected files available for retry. Independent domain actions can
 another domain stops. Final collection requires an empty managed inventory, empty secret receipts
 and a fresh comparison of the approved files under the lifecycle, trust, broker and config locks.
 Keep persistent lock files so concurrent processes continue to lock the same inode. Preserve
-unrecognized files and personal data. Remove exact generated Sys startup blocks only for the
-default account configuration. A whole-Shell uninstall verifies that the startup block loads
-the selected configuration's profile. Shared markers alone also match other installations.
+unrecognized files and personal data. Account startup cleanup follows
+[ADR 0184](0184-account-startup-cleanup.md). Ordinary whole-Shell uninstall still verifies
+that the startup block loads the selected configuration's profile.
 The legacy service uses its dedicated cleanup routine.
 
 Record each published self-install copy's path, canonical path, native identity and SHA-256 digest.

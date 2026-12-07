@@ -143,26 +143,6 @@ pub(crate) fn verify_optional(
     }
 }
 
-fn git_reports_no_repository(stderr: &[u8]) -> bool {
-    let Ok(message) = std::str::from_utf8(stderr) else {
-        return false;
-    };
-    let message = message.trim();
-    if message == "fatal: not a git repository (or any of the parent directories): .git" {
-        return true;
-    }
-    // Git stops discovery at mount points by default. This is also confirmed absence,
-    // but only when the caller found no repository marker in any ancestor.
-    let mut lines = message.lines();
-    lines.next().is_some_and(|line| {
-        line.strip_prefix("fatal: not a git repository (or any parent up to mount point ")
-            .and_then(|path| path.strip_suffix(')'))
-            .is_some_and(|path| !path.is_empty())
-    }) && lines.next()
-        == Some("Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")
-        && lines.next().is_none()
-}
-
 pub(crate) fn check_git(root: &Path, target: &Path) -> Result<()> {
     // Targets may belong to a nested repository, and their parents may not exist yet.
     check_path(root, target)?;
@@ -194,12 +174,7 @@ pub(crate) fn check_git(root: &Path, target: &Path) -> Result<()> {
     let in_git = match discovery {
         Ok(output) if output.status.success() && output.stdout == b"true\n" => true,
         // Exit 128 alone is ambiguous (bad config, unsafe ownership, broken worktree, etc.).
-        Ok(output)
-            if !repository_marker
-                && output.status.code() == Some(128)
-                && output.stdout.is_empty()
-                && git_reports_no_repository(&output.stderr) =>
-        {
+        Ok(output) if !repository_marker && crate::git_pull::git_reports_no_repository(&output) => {
             false
         }
         Ok(_) => bail!("cannot inspect Git repository"),

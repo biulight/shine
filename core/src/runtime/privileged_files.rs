@@ -74,19 +74,21 @@ where
     H: FileSystemHost + PrivilegedFileSystemHost,
 {
     let _guard = host.acquire_privileged_operation().await?;
+    if let Some(code) = crate::install::file_ops::backup_restore_conflict(host, entry).await? {
+        anyhow::bail!("cannot restore the recorded backup ({code})");
+    }
     let current = match host.read(&entry.destination).await {
         Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => return Ok(UninstallOutcome::NotFound),
+        Err(error) if error.is_not_found() && entry.backup.is_none() => {
+            return Ok(UninstallOutcome::NotFound);
+        }
         Err(error) => return Err(error.into_anyhow(context.read)),
     };
     let user_modified = hash_content(&current) != entry.content_hash;
     if user_modified && !force {
         return Ok(UninstallOutcome::UserModified);
     }
-    host.remove_privileged(&entry.destination).await?;
-    if let Some(backup) = &entry.backup
-        && host.metadata(backup).await.is_ok()
-    {
+    if let Some(backup) = &entry.backup {
         host.move_privileged(backup, &entry.destination).await?;
         return Ok(if user_modified {
             UninstallOutcome::ForceRestoredBackup {
@@ -98,6 +100,7 @@ where
             }
         });
     }
+    host.remove_privileged(&entry.destination).await?;
     Ok(if user_modified {
         UninstallOutcome::ForceRemoved
     } else {

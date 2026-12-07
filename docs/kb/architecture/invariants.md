@@ -75,6 +75,10 @@ bugs. Check this list before changing the modules named in each entry.
   lifecycle outcomes from the inspected rows and queries all domains before printing attention.
   Status prints the Preset note and Shell attention before App/Sys queries; later errors cannot
   erase that output.
+  Canonical installed Shell targets resolve before App inspection. Compact and detailed updates
+  retain warnings for skipped App relocations and missing managed Sys items. An absent OS manifest
+  leaves its managed records visible alongside other updates; invalid metadata still fails inspection.
+  Generator failures and deferred notices use individual file inspections across list modes.
   Diff reads stay at their original presentation boundary. Manual refresh and upgrade hints remain
   distinct, generator evaluation stays opt-in, and evaluation failures render before nonzero exit.
   Detailed Shell update diffs compare the entire category snapshot against the captured effective
@@ -92,7 +96,10 @@ bugs. Check this list before changing the modules named in each entry.
   The available overview captures the base and active overlay once per invocation. It prints
   its Preset notes once and reads Shell, App and Sys metadata from that same snapshot in order.
   A later section's error preserves earlier output. The App-only filter matches `app list`,
-  including its notes.
+  including its notes. Default Sys lists and item lookup parse the current OS manifest; only
+  `sys list --all` parses every OS. Item details compare the selected managed record, while
+  `sys status` reads the saved results independently of preset availability. Sys completion uses
+  the effective current OS manifest for catalog targets and managed records for uninstall.
   Available Shell catalogs use the active snapshot, including built-in-plus-overlay sources.
   Without an external source or active overlay, the embedded catalog retains its state-independent
   metadata path; an invalid trust store must not block listing or change its successful exit.
@@ -184,6 +191,23 @@ bugs. Check this list before changing the modules named in each entry.
   Hook failures retain their non-fatal policy; do not infer file failure from all lifecycle
   failures. Preview installs have their own count rather than being called skipped. This changes
   neither Core execution, approval, receipt persistence nor recovery.
+
+- **App strategy changes preserve the installed ownership boundary.** At the same destination,
+  whole-file copy may replace a merged JSON object only when every remaining key belongs to the
+  installed receipt. Switching to copy lists the retired personal choices and whole-file uninstall effect;
+  retiring saved choices requires human confirmation. A missing personal-only file stays absent until
+  the reviewed strategy has keys to install, including after relocation. Moving only personal choices
+  updates the receipt without rewriting either path or requiring template inputs. If the old
+  location also has managed keys, remove those keys and preserve its personal content. The new
+  location still needs no template inputs or file. Inspection resolves occupied personal keys before rendering a static template. Relocation diffs use the old receipt at the source and the reviewed keys at the new location. A copy receipt with a backup must restore
+  it before switching to JSON merge.
+  Expanding the managed set claims absent keys or keys explicitly adopted in the approved Plan.
+  Record declined occupied keys in the same receipt, exclude them from subset hashes and removal,
+  and retain their personal status even if their value changes or disappears. Key order has no ownership meaning,
+  including in older receipts and journals. Initial adoption of matching JSON keys writes a receipt.
+  A strategy change needs a receipt update even when the desired bytes already match. Refresh
+  compares installed bytes using the recorded strategy. Refresh and artifact apply/remove check
+  both App operation journals again under the lifecycle lock before running code.
 
 - **Protected uninstall is incomplete in the CLI.** App and Shell report preserved/conflicting
   resources and failures explicitly, including partial completion, and actual commands return
@@ -291,7 +315,7 @@ bugs. Check this list before changing the modules named in each entry.
   and current managed Sys items do not contribute operation permissions. Their observations and
   author statements remain bound; generators, hooks, shared transactions, and blocked Sys items
   retain independent requirements. Changes after review still invalidate approval.
-- **Shell profile upgrade permissions follow observed file changes.** A Shell Preset update alone
+- **Shell profile lifecycle permissions follow observed file changes.** A Shell Preset update alone
   does not imply a startup-file or managed-profile rewrite. Upgrade planning compares those files
   using the same read-only preparation as execution, binds the full source-command manifest and
   observed paths, and grants profile write/recovery permissions only for paths that can change.
@@ -332,8 +356,10 @@ bugs. Check this list before changing the modules named in each entry.
 - **Preset source migration is reviewed, metadata-only, and backup-first.** `shine preset migrate`
   derives candidates from one immutable effective snapshot, preserves unchanged TOML formatting,
   uniform LF/CRLF style and final-newline presence on rewritten metadata, validates candidates
-  authoritatively, renders diffs through a CLI-only side channel, and rechecks source SHA-256
-  immediately before backup and apply. Its versioned report contains only logical
+  authoritatively, renders diffs through a CLI-only side channel, and recaptures both layers
+  immediately before backup and apply. An explicit category or manifest limits all three captures to
+  that category while retaining repository-relative file identities. The edited categories must retain the same members, origins,
+  executable flags and bytes, including shadowed files. Its versioned report contains only logical
   targets, source layers, actions, stable codes, schema versions, hashes, and summary counts—never
   file content, diffs, private values, or physical checkout paths. Mixed LF/CRLF blocks rewrites
   until the author chooses a style. Dry-run creates no directory or file. Apply requires default-No
@@ -352,7 +378,7 @@ bugs. Check this list before changing the modules named in each entry.
   `NO_COLOR` and ordinary redirection detection. Display escapes and colors never enter candidates or JSON.
   Control-bearing remediation targets require original operands rather than escaped command aliases.
 - **Preset bundle bytes exclude host identity and author-only state.** `shine preset pack` uses one
-  validation-clean immutable category snapshot plus a read-only physical-tree policy scan. Logical
+  validation-clean immutable category snapshot and exclusion records from the same traversal. Logical
   file order, normalized mode, zero uid/gid/mtime, and a fixed gzip header determine bytes; physical
   checkout roots and enumeration order do not. `shine.test.toml` is excluded. `node_modules`,
   symlinks, private key candidates, private HOME paths, and executable files not referenced by a
@@ -366,7 +392,9 @@ bugs. Check this list before changing the modules named in each entry.
 - **Preset snapshot identity excludes checkout location but includes the trust layer.** The v1
   digest binds sorted effective logical paths, exact bytes, captured executable intent, and each
   file's embedded, external, or overlay origin. Runtime, authoring and export walks reserve every ASCII case spelling of the `.git`
-  component, including worktree pointer files. This keeps bundles portable across filesystems. Other dotfiles remain eligible preset resources.
+  component, including worktree pointer files. Capturing a filesystem layer must reject two native
+  names with the same logical key and retain the native path as each file's origin. An overlay can
+  shadow a base entry. The embedded distribution excludes Finder's `.DS_Store` at every depth.
   It must not include physical source roots: relocating unchanged source is not a
   semantic change, while changing an effective layer is. State observations use the same framed
   SHA-256 contract. Labels use canonical targets and logical resources; request flags, relevant
@@ -578,8 +606,9 @@ bugs. Check this list before changing the modules named in each entry.
   privileged Host operations and self-install fallback share the native UID check. Windows
   drivers own their elevation prompts.
 - **Bootstrap preparation precedes every installer and administrator prompt.** Validate persistent
-  state, preflight all selected items and compose selected profile inputs first. Keep fixed provider
-  invocation/preview policy separate from Host execution; optional version probes belong only to
+  state, preflight all selected items, compose profile inputs and inspect startup files before running
+  installers. A dry-run checks the Plan for the resolved selection. Keep fixed provider invocation
+  and preview policy separate from Host execution; optional version probes belong only to
   execution-time detection. Stop after the first failed item without widening the selection, and
   retain existing successful-item profile/receipt persistence (ADR 0128).
 
@@ -641,7 +670,34 @@ bugs. Check this list before changing the modules named in each entry.
   configuration-scoped lifecycle lock through manifest saves and transaction cleanup. Shell recovery,
   completion, live rendering and standalone receipt updates share the Shell lock; Sys bootstrap,
   profile changes, managed operations and recovery share the Sys lock. Internal helpers reuse the
-  outer guard. Acquire lifecycle locks before privileged transaction locks (ADR 0106).
+  outer guard. Shell install, upgrade, uninstall, recovery and completion take the App lock before
+  the Shell lock. They check profile writes against App and Sys receipts and pending file transactions.
+  Shell cache transactions check both destination and rollback against App and Sys claims
+  during planning, preparation and recovery. App and Sys reserve both entries of pending Shell
+  profile and cache actions. App cache writes follow the reviewed per-file action. App cache
+  cleanup skips overlapping categories based on receipts, recovery paths and overlays at
+  review. Preview and execution keep that decision even after restoring backups and removing
+  receipts. New App targets and their sibling backups cannot enter disposable caches.
+  App files, secret files and managed Sys targets must stay outside the Shell output directory,
+  including directory aliases. Shell validates rendered destinations and rollback siblings below
+  the selected state root without consulting other domains ([ADR 0182](../decisions/0182-shell-output-directory.md)).
+  Reserve Shine control files before creation and protect required directory ancestors
+  ([ADR 0183](../decisions/0183-reserved-control-files.md)). App previews reject blocked
+  file steps and use the reviewed-plan diagnostics. They can still report preserved steps and
+  preview generator fallbacks without trusting or executing external code.
+  Install and upgrade preflight reject file/ancestor collisions across App destinations,
+  backups and rollback paths in either declaration order.
+  For unselected App receipts, resolve a parent for hierarchy checks only when a file name
+  matches a required directory name. Exact ownership checks compare matching normalized entry names.
+  Recursive purge checks every name. Shell cache and profile checks lazily share App and Sys
+  records within one Plan only. Lock-bound replanning, execution and recovery read fresh records.
+  Journaled changes check their rollback paths. Install and uninstall bind the desired profile
+  bytes, including source commands retained from other categories. Uninstall preview checks the
+  same Plan readiness as apply. Completion checks the Shell journal before refreshing any file.
+  Sys initialization, bootstrap, profile switches, managed execution and recovery take the App lock
+  before the Sys lock, so another domain cannot claim a file between approval validation and receipt persistence
+  ([ADR 0179](../decisions/0179-cross-domain-file-ownership.md)). Acquire lifecycle locks before
+  privileged transaction locks (ADR 0106).
 - **Lock timeouts never revoke a live owner's authority.** Operation locks use persistent regular
   files and OS exclusive locks. A 30-second timeout returns an error; neither timeout nor guard
   destruction unlinks the file. Process exit releases ownership through the OS (ADR 0105).
@@ -764,7 +820,7 @@ bugs. Check this list before changing the modules named in each entry.
   exact target/resource. Planning must bind destination, optional persistent backup, canonical
   rollback material, manifest and journal effects with removal permissions even though the outer
   lifecycle operation is Upgrade. User-modified stale state is preserved, forced removal is not
-  inferred, and a missing destination performs receipt-only cleanup without administrator access.
+  inferred. A missing destination permits receipt-only cleanup only when the receipt has no backup.
   Receipt absence still requires the positive journal commit marker before rollback material may
   be discarded.
 - **App static Copy relocation is one receipt replacement, not create plus remove.** An approved
@@ -775,7 +831,7 @@ bugs. Check this list before changing the modules named in each entry.
   restores the exact old path/backup state; after it is durable, recovery preserves the final paths
   and removes only exact rollback material. The new receipt never inherits the old backup path. A
   missing old destination is eligible only without a persistent backup; JSON relocation does not
-  inherit this whole-file proof.
+  inherit this whole-file proof. Static moves without an applicable relocation action block before mutation.
 - **Generated App relocation still binds Core's known effects.** An upgrade Plan captures the old
   destination and exact canonical regular-file backup, declares removal/restoration and both
   privilege identities, and includes new-file rollback removal. Missing or unsupported backup
@@ -791,7 +847,7 @@ bugs. Check this list before changing the modules named in each entry.
   paths. A freshly reviewed recovery Plan requests Administrator only when its exact safe state
   changes one of those paths; receipt-only repair and journal cleanup do not. CLI recovery obtains
   authorization after Plan approval and before mutation.
-- **App JSON merge owns declared keys, never the whole object.** Install/update and ordinary or
+- **App JSON merge owns the managed keys in its receipt.** Install/update and ordinary or
   forced removal bind the exact pre-operation JSON file as same-directory rollback material, but
   recovery reads it only to restore declared unique top-level keys into the current object. It must
   preserve every current unrelated value. Creation at an absent path removes the whole file only
@@ -858,7 +914,8 @@ bugs. Check this list before changing the modules named in each entry.
   launchers are never adopted merely because the operation is an upgrade.
 - **An external Shell snapshot is category-owned, and receipt presence is not its commit marker.**
   `ReplaceShellSnapshot` applies only to approved snapshot-mode selections whose selected commands
-  require no rendering. It binds the whole sorted category tree, deterministic sibling stage and
+  require no rendering. A current tree in this selection skips direct materialization even if
+  its contents subsequently change. The action binds the whole sorted category tree, deterministic sibling stage and
   rollback directories, and all selected command receipt transitions. The journal precedes staging;
   the old tree remains exact rollback material until the selected receipts and a positive
   per-action commit marker are durable. Before that marker, recovery must evaluate launcher actions
@@ -904,11 +961,13 @@ bugs. Check this list before changing the modules named in each entry.
   Before the marker, recovery reconstructs missing receipts and restores only exact rollback
   material; afterward it preserves removal and cleans exact rollback. Unselected consumers,
   unrelated files, changed trees, and changed rollback material are preserved or block mutation.
-- **Shell profile recovery owns sentinel blocks, never the whole current file.**
+- **Shell profile recovery preserves user bytes and loader order.**
   `ReconcileShellProfile` binds the previous and desired Shine-owned sentinel subset for every
-  affected profile. Recovery re-reads the current file, verifies only the owned-block transition,
-  and restores or removes those blocks in place. Unrelated content written before or after the
-  interrupted operation is preserved; a changed Shine block blocks recovery.
+  affected profile. When the destination still contains the exact forward output, restore the
+  original bytes from verified rollback material. A later edit requires a sentinel-level merge.
+  A detached block needs an identifiable insertion point before recovery can proceed.
+  Before writing, record the destination in the journal so a failed cleanup can recognize the
+  restored block and retain subsequent personal edits. A changed owned block blocks recovery.
   After all command receipts have been removed, full uninstall may remove remaining integration
   using the reserved `shell/profile` legacy boundary only. It cannot mix with command boundaries
   or create/replace a whole profile: execution and recovery both require an empty manifest, exact
@@ -922,6 +981,20 @@ bugs. Check this list before changing the modules named in each entry.
   same exact non-managed receipt: its positive journal commit marker, never receipt equality,
   decides rollback versus cleanup (ADR 0168). Committed profile cleanup permits missing rollback
   files but still verifies desired owned blocks and any remaining rollback material.
+  Profile rollback retains the full staged file through restoration. A durable restoration marker
+  permits retrying cleanup after one or more backups have been removed (ADR 0178).
+  Managed-file recovery recognizes the complete path layout after each rename. An intact
+  pre-operation layout needs no file writes, even when original and desired bytes match.
+  After the commit marker the final destinations and persistent backup must match, whether
+  or not cleanup already removed the rollback file.
+  File-backed DNS resources share the managed-file destination, backup and rollback ownership checks.
+  An interrupted DNS move may leave both exact rules present. Restore the previous rule before
+  removing the new one. After receipt commit, cleanup requires the desired resolver layout.
+  Apply, removal and recovery check those claims. Bulk apply selects installed managed items for the current OS.
+  Apply preview and execution report malformed manifests. Removal uses the recorded resource
+  and privilege even if its preset changes mode or loses inputs. A bootstrap or profile selection
+  with the same OS and item ID requires the old managed installation to be uninstalled first.
+  A change to the administrator requirement alone needs approval and updates only the receipt. A converged apply leaves it untouched.
   A conflicting receipt or changed resource blocks all recovery mutation. Core transaction entries acquire the privileged-operation lock exactly once;
   split-DNS host mutation primitives run beneath that boundary and must not reacquire it. Profile
   active/base/new/merge composition and bootstrap execution do not
@@ -938,6 +1011,9 @@ bugs. Check this list before changing the modules named in each entry.
   complete run manifest, preserves the enabled set and reuses profile composition without
   detection or receipt writes. External base needs `sys/profile/<os>` authorization even when
   no item is enabled; every enabled integration retains its own check before publication.
+  Explicit init can switch the account profile to the reviewed configuration. Recovery and
+  implicit changes still check the recorded owner. Self-uninstall uses known program availability
+  to decide whether to detach exact startup blocks (ADR 0184).
   Delivery remains non-transactional and cannot be recovered as a managed Sys action (ADR 0172).
 
 - **Literal encoding does not select shell semantics.** Shared POSIX and PowerShell encoders retain
@@ -951,24 +1027,20 @@ bugs. Check this list before changing the modules named in each entry.
 
 - **Sentinel blocks are the only thing shine writes to user shell configs**
   (`# >>> shine >>>` … `# <<< shine <<<`, Core Shell profile handling; sys uses per-phase sentinels
-  like `# >>> shine <os> sys pre >>>`). Both delegate to the shared primitives in
-  `core/src/sentinel.rs` (`find_block`/`extract_block_with_newline`/`remove_block_bytewise`/
-  `remove_block_linewise`/`insert_block`/`trim_outer_blank_lines`).
-- **Two sentinel removal styles exist and must not be unified without golden-output proof.**
-  `sentinel::remove_block_bytewise` (shells' semantics) consumes one preceding blank line and
-  never rewrites line endings; `sentinel::remove_block_linewise` (sys' semantics) never consumes
-  a preceding blank line but normalizes CRLF to LF unconditionally (via `str::lines`), even when
-  the sentinel isn't present. Canonicalizing them without characterization tests proving neither
-  caller depends on the difference risks a silent formatting regression in a file shine doesn't
-  own.
+  like `# >>> shine <os> sys pre >>>`). Only complete marker lines delimit an owned block.
+  Personal commands and comments may quote markers. An incomplete or duplicate block blocks the edit.
+  A current Shell loader identifies the configuration it sources. Completion and lifecycle refreshes
+  preserve a different configuration's loader. Automatic legacy migration requires a complete generated inline body.
+- **Preserve bytes outside owned blocks.** Shell consumes at most its preceding LF separator.
+  Detaching Sys blocks preserves surrounding whitespace and the startup file itself, even when empty.
+  The legacy hash reader retains its original marker extraction for older journals.
 - **Line-ending differences must not register as changes on the sys path.** Preset templates are
   pinned LF (repo `.gitattributes`: `presets/** text eol=lf`), so the rust-embed'd template is
   byte-deterministic across build hosts. Core Sys reconciliation (`runtime/sys_profile/`) compares
   content line-ending-agnostically via `install::eol_eq`/`normalize_eol`: a pure CRLF↔LF difference
   (e.g. a Windows editor
   re-saving an installed loader file or profile) reports **no update** and leaves the user's file
-  bytes untouched. When on-disk endings differ, the three-way merge skips `git merge-file` (which
-  would see spurious per-line diffs) and uses the pure-Rust fallback over normalized bytes.
+  bytes untouched. Sys merges the composed snapshot with the normalized base and active bytes in memory.
   Genuine content changes still write LF. The two sentinel *removal* styles above are unchanged —
   only the comparison layer normalizes.
   The pure-Rust merge uses `similar::Algorithm::RawMyers` to retain pre-3.2 edit boundaries;
@@ -979,7 +1051,7 @@ bugs. Check this list before changing the modules named in each entry.
 - **Shell sentinel recovery preserves current profile permissions.** Restoring the owned block
   retains unrelated user edits and current Unix mode; when the destination is absent, use the
   recorded previous mode. Atomic replacement stages existing private files with their mode before
-  writing bytes, rather than exposing them until a later chmod.
+  writing bytes, including when the original has already moved to rollback.
 - **PowerShell profiles: preserve a leading BOM** when rewriting the file
   (`core/src/runtime/sys_profile/blocks.rs`, commit `81244f8`), and update **both** `Documents/PowerShell/` and
   `Documents/WindowsPowerShell/` profile files so pwsh and Windows PowerShell stay in sync.
@@ -1016,6 +1088,10 @@ bugs. Check this list before changing the modules named in each entry.
   Drop the original parser error, including its source excerpt, duplicate-key text and Debug chain.
   Preview and apply run the same in-memory recipient conversion for every target before cleanup or
   writes. A GPG key conflict, invalid recipient, or unsupported workspace version stops both modes.
+  Both modes use Env's workspace selector. An explicit workspace replaces the discovered one.
+  For a custom filename, validate the migrated definition in memory with Env's workspace reader
+  before any cleanup or write, so an environment source cannot acquire a workspace version.
+  Only targets with pending edits need recipient writes. Version updates retain TOML field comments.
   Migration action descriptions and current-schema recipient notices encode controls only at
   print sites, keeping the original paths in their apply closures.
   Workspace `env` and `env.encryption` must be table-like when present: scalar, array and
@@ -1136,8 +1212,8 @@ bugs. Check this list before changing the modules named in each entry.
   keys, and all projects share `<shine_dir>/overlay`. Reject `overlay link --git` with an active
   project before saving or synchronizing; route through read-only config loading before runtime
   initialization or advisory work so refusal cannot initialize global state. Project-specific
-  overlays use manual directory links;
-  inherited global Git overlays remain readable and pullable from projects.
+  overlays use manual directory links. A project can read and pull the global Git overlay
+  when it inherits it. A manual project overlay excludes that mirror from the pull.
 - **Config discovery priority is fixed.** Without project config, `SHINE_CONFIG_DIR` >
   `SHINE_PRESETS` > `presets_dir` key > `~/.shine/` default. With project config, an explicit
   project `presets_dir` can override `SHINE_CONFIG_DIR`'s presets default; `SHINE_PRESETS` still
@@ -1223,8 +1299,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 
 ## Personal tasks
 
-- **`tasks.toml` lives under `Config::shine_dir()`**, so it follows `SHINE_CONFIG_DIR` for free.
-  Never resolve it against `presets_dir` or `$HOME` directly — that would break test isolation.
+- **Tasks and their completions use the same registry and schema.** Resolve the effective home and
+  selected state directory without loading project or preset environment layers. A nonblank
+  configuration directory retains its literal whitespace during discovery and runtime lookup.
+  Resolve an explicit `--config-dir` against the caller's directory before exporting it so
+  nested Shine commands keep the selected registry when a task changes working directory.
 - **Task mutations lock before reading the whole manifest.** Save (including duplicate checks)
   and delete hold the persistent `tasks.lock` OS guard through atomic persistence. Reuse the
   bounded operation-lock port; never unlink the lock to resolve contention. Readers need no lock.
@@ -1241,7 +1320,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   terminal controls after home-relative formatting. Preserve stored native path identity, child
   stdout/stderr bytes, exit status and the existing lock, validation and direct-argv policy.
 - **Task displays use the native platform shell.** Reuse program and argument encoders: POSIX on
-  Unix, PowerShell invocation/quoting on Windows. Existing manifest names remain lookup identities;
+  Unix, PowerShell invocation/quoting on Windows. Unix previews use external PATH lookup for
+  zsh builtins and reserved words. An executable named `MODE=test` must stay a quoted program name
+  because `env` would consume it as an assignment. Existing manifest names remain lookup identities;
   encode their controls only for status/error text and measure list columns by display width.
   Startup/cwd failure fields encode controls after raw path lookup and process construction;
   shell-quoted command previews remain independently copyable and never feed execution.
@@ -1251,7 +1332,14 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **CLI asset source selection is instance-scoped.** `PresetAssetReader` borrows the selected
   overlay root from the consuming `Config`; enumeration and reads use that same root. Config
   loading must not register an overlay in process-global state. Pristine copy/bootstrap APIs
-  remain embedded-only, and lifecycle execution still consumes Core's captured immutable snapshot.
+  remain embedded-only. Export finishes enumeration before writing to the destination. It retains the
+  open overlay root for reads, uses each asset's enumerated source, and skips links below the root.
+  When two spellings share a destination entry, the overlay wins over the embedded file on both
+  first and forced export. Reject competing overlay files and file/directory name conflicts
+  before publishing any preset bytes.
+  Lifecycle execution uses Core's immutable snapshot;
+  sharing bytes and the whole-tree digest is scoped to that capture. Fresh captures re-read the source
+  ([ADR 0176](../decisions/0176-preset-snapshot-storage.md)).
 - **Preset copy/export writes replace entries inside a resolved output root.** Reject nested
   symlinks, Windows junctions/reparse points, and special output entries before staging and
   publication. Set final permissions on a complete synced staging file before publishing it.
@@ -1509,7 +1597,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   failures on stderr. Transfer and broker approval waits retain their own policies. SCP preview
   quoting is presentation-only and never feeds argv or path resolution.
   Encode status session/host/directory fields, connection observations and rejection messages only
-  at display sites; retain raw socket/token data, configuration startup and timeout/exit boundaries.
+  at display sites. Dispatch session status before config loading and retain the raw socket/token
+  data and protocol timeout/exit boundaries.
 
 - **SSH diagnostics are encoded independently of transfer frames.** Connection-task errors and
   session cleanup warnings encode terminal controls only at printing. Protocol parsing, task

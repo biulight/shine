@@ -41,6 +41,7 @@ fn install_request(target: &str, force: bool) -> AppPlanRequest {
         force,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: Default::default(),
     }
 }
@@ -92,6 +93,7 @@ async fn reinstall_preserves_modified_copy_json_and_generated_files_before_execu
             install_strategy: if json {
                 AppInstallStrategy::JsonMerge {
                     managed_keys: vec!["owned".into()],
+                    personal_keys: Default::default(),
                 }
             } else {
                 AppInstallStrategy::Copy

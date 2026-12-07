@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::config::Config;
 use crate::presentation::{
@@ -58,6 +58,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result(
         prune_stale,
         verbose,
         true,
+        false,
         sep,
     )
     .await
@@ -69,6 +70,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
     prune_stale: bool,
     verbose: bool,
     yes: bool,
+    review_keys: bool,
     sep: &mut crate::output::SectionSeparator,
 ) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
     let mut renderer = TerminalRenderer::stdio_with_separator(sep);
@@ -78,6 +80,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
         prune_stale,
         verbose,
         yes,
+        review_keys,
         &mut renderer,
     )
     .await
@@ -89,6 +92,7 @@ async fn handle_upgrade_installed_target_with_reporter(
     prune_stale: bool,
     verbose: bool,
     yes: bool,
+    review_keys: bool,
     reporter: &mut dyn LifecycleReporter,
 ) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
     let reviewed = crate::lifecycle_plan::review_upgrade_plans(
@@ -100,17 +104,25 @@ async fn handle_upgrade_installed_target_with_reporter(
                 force: false,
                 purge: false,
                 prune_stale,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             },
             config,
         )],
         yes,
         verbose,
+        review_keys,
     )
     .await?
     .into_iter()
     .next()
     .expect("one reviewed App Plan");
+    if review_keys && reviewed.converged_upgrade {
+        return Ok((
+            AppUpgradeReport::default(),
+            LifecycleResultV1::new(LifecycleOperation::Upgrade, false),
+        ));
+    }
     let prepared = crate::lifecycle_plan::PreparedAppUpgrade::prepare(config, reviewed).await?;
     handle_upgrade_installed_target_with_prepared_reporter(
         config,
@@ -167,12 +179,10 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
         begin(reporter, &mut started);
     }
 
-    let mut updated_files = BTreeMap::<String, usize>::new();
     for file in &core.files {
         let source = format!("app/{}/{}", file.category, file.source.display());
         match file.action {
             AppFileAction::Installed | AppFileAction::BackedUp => {
-                *updated_files.entry(file.category.clone()).or_default() += 1;
                 if verbose {
                     begin(reporter, &mut started);
                     reporter.emit(PresentationEvent::stdout(report::install_success_text(
@@ -184,7 +194,6 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
                 }
             }
             AppFileAction::Removed | AppFileAction::Restored | AppFileAction::Missing => {
-                *updated_files.entry(file.category.clone()).or_default() += 1;
                 begin(reporter, &mut started);
                 reporter.emit(PresentationEvent::stdout(report::stale_removed_text(
                     config,
@@ -221,14 +230,6 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
                 )));
             }
             _ => {}
-        }
-    }
-    if !verbose && !updated_files.is_empty() {
-        begin(reporter, &mut started);
-        for (category, count) in &updated_files {
-            reporter.emit(PresentationEvent::stdout(report::category_updated_text(
-                category, *count,
-            )));
         }
     }
     let changed_categories = core
@@ -333,6 +334,7 @@ mod tests {
             false,
             true,
             true,
+            false,
             &mut reporter,
         )
         .await

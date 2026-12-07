@@ -411,6 +411,136 @@ fn export_without_force_preserves_a_dangling_destination_link() {
 }
 
 #[test]
+fn dotenv_export_protects_workspace_and_selected_source_paths() {
+    let f = Fixture::new();
+    let workspace = f.0.join("custom.toml");
+    let definition = "[env]\nfiles=['source.toml','optional/{mode}.toml']\n";
+    fs::write(&workspace, definition).unwrap();
+    fs::create_dir(f.0.join("subdir")).unwrap();
+    let source = fs::read(f.0.join("source.toml")).unwrap();
+    let mut paths = vec![
+        "subdir/../source.toml",
+        "custom.toml",
+        "optional/dev.toml",
+        "optional",
+        "optional/dev.toml/out.env",
+    ];
+    if cfg!(any(windows, target_os = "macos")) && f.0.join("SOURCE.toml").is_file() {
+        paths.extend(["SOURCE.toml", "OPTIONAL/DEV.toml"]);
+    }
+    for path in paths {
+        for dry_run in [true, false] {
+            let mut export = f.export_to(&f.0.join(path));
+            export.arg("--workspace").arg(&workspace);
+            if !path.starts_with("optional/") {
+                export.arg("--force");
+            }
+            if dry_run {
+                export.arg("--dry-run");
+            }
+            let out = export.output().unwrap();
+            assert!(!out.status.success(), "{path}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("workspace input"),
+                "{out:?}"
+            );
+            assert_eq!(fs::read(&workspace).unwrap(), definition.as_bytes());
+            assert_eq!(fs::read(f.0.join("source.toml")).unwrap(), source);
+            assert!(!f.0.join("optional").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dotenv_export_keeps_dangling_source_links_optional() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let workspace = f.0.join("shine.workspace.toml");
+    fs::write(
+        &workspace,
+        "[env]\nfiles=['source.toml','linked.toml','layers/dev.toml']\n",
+    )
+    .unwrap();
+    symlink("future.env", f.0.join("linked.toml")).unwrap();
+    symlink("future-dir", f.0.join("layers")).unwrap();
+    for path in ["future.env", "future-dir/dev.toml"] {
+        for dry_run in [true, false] {
+            let mut export = f.export_to(&f.0.join(path));
+            if dry_run {
+                export.arg("--dry-run");
+            }
+            let out = export.output().unwrap();
+            assert!(!out.status.success(), "{path}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("workspace input"),
+                "{out:?}"
+            );
+        }
+    }
+    assert!(!f.0.join("future.env").exists());
+    assert!(!f.0.join("future-dir").exists());
+    let out = f.export_to(&f.0.join("unrelated.env")).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn dotenv_export_publishes_to_the_checked_entry_without_creating_discarded_parents() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "[env]\nfiles=['source.toml','optional.toml']\n",
+    )
+    .unwrap();
+    let dest = f.0.join("optional.toml/../out.env");
+    let out = f.export_to(&dest).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.0.join("optional.toml").exists());
+    assert_eq!(
+        fs::read(f.0.join("out.env")).unwrap(),
+        b"PUBLIC=\"visible\"\n"
+    );
+    for suffix in ["out.env/", "out.env/."] {
+        for dry_run in [true, false] {
+            let mut cmd = f.export_to(&f.0.join(suffix));
+            cmd.arg("--force");
+            if dry_run {
+                cmd.arg("--dry-run");
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success(), "{out:?}");
+        }
+    }
+}
+
+#[test]
+fn dotenv_export_force_rejects_directory_in_preview_and_apply() {
+    let f = Fixture::new();
+    let dir = f.0.join("output.env");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("keep"), b"keep").unwrap();
+    for dry_run in [true, false] {
+        for path in [&dir, &f.0.join("missing/../output.env")] {
+            let mut export = f.export_to(path);
+            export.arg("--force");
+            if dry_run {
+                export.arg("--dry-run");
+            }
+            let out = export.output().unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("expected a file"),
+                "{out:?}"
+            );
+            assert_eq!(fs::read(dir.join("keep")).unwrap(), b"keep");
+            assert!(!f.0.join("missing").exists());
+            f.assert_no_staging();
+        }
+    }
+}
+
+#[test]
 fn dotenv_export_quotes_display_paths_without_changing_publication() {
     let fixture = Fixture::new();
     let home = fixture.0.join("home");

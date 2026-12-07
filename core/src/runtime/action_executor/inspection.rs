@@ -3,6 +3,17 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn pending_app_file_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(
+            load_app_operation_journal(self.host(), &self.context().shine_dir)
+                .await?
+                .into_iter()
+                .flat_map(|(journal, _)| journal.action_ir.actions.into_iter())
+                .flat_map(|action| crate::runtime::file_claims::app_action_paths(&action.kind))
+                .map(crate::runtime::file_claims::AppClaim::into_path)
+                .collect(),
+        )
+    }
     pub(crate) async fn app_operation_journal_bytes(&self) -> Result<Option<Vec<u8>>> {
         Ok(
             load_app_operation_journal(self.host(), &self.context().shine_dir)

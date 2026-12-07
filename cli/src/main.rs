@@ -39,6 +39,12 @@ fn run_main() -> Result<()> {
         if config_dir.trim().is_empty() {
             bail!("--config-dir is required when using --config-dir")
         }
+        let path = std::path::absolute(cli::home::tilde_expand(config_dir))
+            .context("resolving --config-dir against the current directory")?;
+        // Discovery reads SHINE_CONFIG_DIR as UTF-8. Never fall back to the default registry.
+        let config_dir = path
+            .to_str()
+            .context("--config-dir path is not valid UTF-8")?;
         // SAFETY: called before the Tokio runtime starts; no other threads exist at
         // this point, so the write cannot race concurrent env reads.
         unsafe { std::env::set_var("SHINE_CONFIG_DIR", config_dir) }

@@ -358,6 +358,35 @@ async fn app_destination_move_can_also_report_content_change() {
 }
 
 #[tokio::test]
+async fn inspection_uses_the_recorded_strategy_to_detect_local_changes() {
+    let runtime = runtime(
+        "~/dest",
+        "[[files]]\nsource='settings.json'\ninstall_mode='json-merge'\nmanaged_keys=['managed']\n",
+        &[("settings.json", br#"{"managed":2}"#)],
+    );
+    let old = br#"{"managed":1,"user":true}"#;
+    let dest = seed_copy(&runtime, "settings.json", "dest", old, Some(old)).await;
+    assert_update(
+        &inspect(&runtime).await,
+        &[
+            InspectionChange::DeploymentChanged {
+                field: "install strategy",
+                from: "copy".into(),
+                to: "json-merge (managed)".into(),
+            },
+            InspectionChange::ContentChanged,
+        ],
+    );
+    runtime
+        .host()
+        .put_file(&dest, br#"{"managed":1,"user":false}"#.to_vec());
+    assert_eq!(
+        inspect(&runtime).await.files[0].status,
+        InspectionFileStatus::UserModified
+    );
+}
+
+#[tokio::test]
 async fn json_inspection_tracks_managed_keys_without_claiming_unrelated_values() {
     use crate::runtime::managed_json::managed_json_hash;
     let desired = br#"{"managed":1}"#;
@@ -388,6 +417,7 @@ async fn json_inspection_tracks_managed_keys_without_claiming_unrelated_values()
             &destination,
             AppInstallStrategy::JsonMerge {
                 managed_keys: keys.clone(),
+                personal_keys: Default::default(),
             },
             managed_json_hash(desired, &keys).unwrap(),
             Some(current),

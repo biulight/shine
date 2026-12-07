@@ -362,6 +362,9 @@ pub struct UpgradeCommand {
     /// Remove stale managed app files whose preset source no longer exists
     #[arg(long)]
     pub prune_stale: bool,
+    /// Revisit saved personal JSON settings interactively during App upgrades
+    #[arg(long, conflicts_with = "yes")]
+    pub review_keys: bool,
     /// Approve every displayed lifecycle Plan without prompting
     #[arg(long)]
     pub yes: bool,

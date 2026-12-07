@@ -44,6 +44,7 @@ async fn invalid_operation_flag_combinations_are_rejected() {
             force: false,
             purge: true,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions: PlanningInputVersions::default(),
         })
         .await;
@@ -70,6 +71,7 @@ async fn force_keeps_unchanged_static_copy_on_the_ordinary_remove_action() {
         force: true,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     let plan = runtime.plan_apps(request.clone()).await.unwrap();

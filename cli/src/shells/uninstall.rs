@@ -71,9 +71,12 @@ async fn handle_uninstall_with_reporter(
     let runtime = if let Some(reviewed) = &reviewed {
         crate::lifecycle_plan::prepare_runtime(config, reviewed).await?
     } else {
-        crate::core_runtime::from_config(config).await?
+        crate::core_runtime::from_config_for_cleanup(config).await?
     };
     let core_report = if let Some(reviewed) = reviewed {
+        if config.defer_shell_loaders {
+            crate::self_install::check_shell_removal(config, &runtime).await?;
+        }
         match crate::lifecycle_plan::execute_reviewed(
             config,
             runtime,
@@ -114,6 +117,17 @@ async fn handle_uninstall_with_reporter(
         )));
     }
     if let Some(profile) = &core_report.profile {
+        for path in &profile.refreshed_paths {
+            reporter.emit(PresentationEvent::stdout(format!(
+                "Shell profile ({}): {}",
+                crate::path_display::format_home(path, &config.home_dir),
+                if dry_run {
+                    "would refresh"
+                } else {
+                    "refreshed"
+                }
+            )));
+        }
         for path in &profile.config_paths {
             reporter.emit(PresentationEvent::stdout(format!(
                 "Shell config ({}): {}",

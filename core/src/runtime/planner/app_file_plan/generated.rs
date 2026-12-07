@@ -27,22 +27,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
         } = planning;
 
-        let manual_implicit = !generator.auto
-            && matches!(
-                request.operation,
-                LifecycleOperation::Update | LifecycleOperation::Upgrade
-            );
-        if manual_implicit {
-            steps.push(
-                PlanStepV1::new(
-                    &target,
-                    Some(file.source_rel.display().to_string()),
-                    PlanActionV1::None,
-                )
-                .with_diagnostic_code("app_manual_refresh_required"),
-            );
-            return Ok(false);
-        }
         add_app_typed_permissions(
             self.context(),
             permissions,

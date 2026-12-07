@@ -17,6 +17,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::RemoveShellLauncher {
                     previous_receipt, ..
@@ -59,7 +60,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     );
                     let mut blocked_file = None;
                     for (index, file) in files.iter().enumerate() {
-                        if assess_shell_profile_file_recovery(self.host(), file, true).await?
+                        if assess_shell_profile_file_recovery(
+                            self.host(),
+                            file,
+                            ShellProfilePhase::Committed,
+                        )
+                        .await?
                             == ShellProfileFileRecoveryAssessment::Blocked
                         {
                             blocked_file = Some(index);
@@ -225,6 +231,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { receipt, resources } => {
                     if matching_shell_receipt(&manifest, &action.target, receipt)
@@ -418,8 +425,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     );
                     let mut blocked = false;
                     for file in files {
-                        blocked |= assess_shell_profile_file_recovery(self.host(), file, true)
-                            .await?
+                        blocked |= assess_shell_profile_file_recovery(
+                            self.host(),
+                            file,
+                            ShellProfilePhase::Committed,
+                        )
+                        .await?
                             == ShellProfileFileRecoveryAssessment::Blocked;
                     }
                     if !journal.receipt_committed.contains(&action.action_id)
@@ -476,6 +487,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         for action in &journal.action_ir.actions {
+            self.validate_rendered_action(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { .. } => {}
                 ShellAction::UpdateShellLauncher { resources, .. } => {

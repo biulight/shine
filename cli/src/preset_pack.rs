@@ -1,9 +1,10 @@
 //! Terminal adapter and explicit output write for deterministic Preset bundles.
 
 use crate::commands::PresetReportFormat;
+use crate::persist::resolved_output_path;
 use anyhow::Result;
 use shine_core::runtime::PresetPackReportV3;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub async fn handle_pack(
     path: &Path,
@@ -12,25 +13,18 @@ pub async fn handle_pack(
     format: PresetReportFormat,
 ) -> Result<bool> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let mut artifact =
-        shine_core::runtime::pack_preset_path(&shine_core::runtime::RealHost, &cwd, path).await;
-    if artifact.report.valid {
-        let category_input = if path.ends_with("shine.toml") {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
-        let output = absolute(&cwd, output);
-        match resolved_output_path(&output).and_then(|output| {
-            Ok((
-                std::fs::canonicalize(absolute(&cwd, category_input))?,
-                output,
-            ))
-        }) {
-            Ok((category, resolved)) if resolved.starts_with(&category) => {
+    let (mut artifact, category) =
+        shine_core::runtime::pack_preset_path_with_root(&shine_core::runtime::RealHost, &cwd, path)
+            .await;
+    if let Some(category) = category
+        && artifact.report.valid
+    {
+        let output = cwd.join(output);
+        match resolved_output_path(&output) {
+            Ok(resolved) if resolved.starts_with(&category) => {
                 invalidate(&mut artifact.report, "output_inside_category");
             }
-            Ok((_, resolved)) => {
+            Ok(resolved) => {
                 let result = if force {
                     shine_core::persist::atomic_write(&resolved, &artifact.bytes).await
                 } else {
@@ -60,50 +54,6 @@ pub async fn handle_pack(
         }
     }
     Ok(artifact.report.valid)
-}
-
-fn absolute(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
-}
-
-// Resolve existing ancestors in order: `link/..` must follow the link before
-// taking its parent. Nonexistent output directories stay virtual until validation.
-fn resolved_output_path(output: &Path) -> std::io::Result<PathBuf> {
-    use std::path::Component;
-    let parent = output
-        .parent()
-        .ok_or_else(|| std::io::Error::other("output has no parent"))?;
-    let name = output
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("output has no filename"))?;
-    let mut resolved = PathBuf::new();
-    for part in parent.components() {
-        match part {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            Component::Prefix(_) | Component::RootDir => resolved.push(part.as_os_str()),
-            Component::Normal(_) => {
-                resolved.push(part.as_os_str());
-                match std::fs::symlink_metadata(&resolved) {
-                    Ok(_) => {
-                        resolved = std::fs::canonicalize(&resolved)?;
-                        if !std::fs::metadata(&resolved)?.is_dir() {
-                            return Err(std::io::ErrorKind::NotADirectory.into());
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-    }
-    Ok(resolved.join(name))
 }
 
 fn invalidate(report: &mut PresetPackReportV3, code: &str) {
@@ -144,6 +94,7 @@ fn print_text_report(report: &PresetPackReportV3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn category_fixture() -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("shine-pack-output-{}", uuid::Uuid::new_v4()));
@@ -224,6 +175,29 @@ mod tests {
         let outside = category.join("../bundles/release.tar.gz");
         assert!(pack(&category.join("../demo/shine.toml"), &outside, false).await);
         assert!(root.join("app/bundles/release.tar.gz").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pack_uses_the_captured_category_for_manifest_aliases() {
+        let (root, category) = category_fixture();
+        let aliases = root.join("aliases");
+        std::fs::create_dir(&aliases).unwrap();
+        let direct = root.join("direct.tar.gz");
+        assert!(pack(&category, &direct, false).await);
+        for name in ["shine.toml", "manifest-link"] {
+            let alias = aliases.join(name);
+            std::os::unix::fs::symlink(category.join("shine.toml"), &alias).unwrap();
+            let output = aliases.join(format!("{name}.tar.gz"));
+            assert!(pack(&alias, &output, false).await);
+            assert_eq!(
+                std::fs::read(&output).unwrap(),
+                std::fs::read(&direct).unwrap()
+            );
+            assert!(!pack(&alias, &category.join("inside.tar.gz"), true).await);
+            assert!(!category.join("inside.tar.gz").exists());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

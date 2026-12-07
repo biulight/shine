@@ -4,7 +4,7 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "2.13.0"
+version = "2.14.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Felix Jiang <biulight007@gmail.com>"]
@@ -16,7 +16,7 @@ anyhow = "1.0.102"
 directories = "6.0.0"
 toml = "1.2.1"
 toml_edit = "0.25.19"
-shine-core = { path = "core", version = "2.13.0" }
+shine-core = { path = "core", version = "2.14.0" }
 
 [package]
 name = "shine-cli"
@@ -44,6 +44,7 @@ include = [
     "/skills/**",
     "/tests/source_package.rs",
     "!**/node_modules/**",
+    "!**/.DS_Store",
 ]
 build = "cli/build.rs"
 
@@ -92,12 +93,12 @@ shellexpand = "3.1.2"
 tokio = { version = "1.52.1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "fs", "process", "sync", "signal", "time"] }
 toml = { workspace = true }
 toml_edit = { workspace = true }
-rust-embed = { version = "8.14.0", features = ["debug-embed", "interpolate-folder-path"] }
+rust-embed = { version = "8.14.0", features = ["debug-embed", "interpolate-folder-path", "include-exclude"] }
 owo-colors = { version = "4", features = ["supports-colors"] }
 similar = "3.2.1"
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls", "socks"] }
 semver = "1.0.28"
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 flate2 = "1.1.4"
 tar = "0.4.44"
 glob = "0.3"
@@ -107,6 +108,8 @@ zeroize = "1.8"
 chacha20poly1305 = "0.11.0"
 getrandom = "0.4.3"
 unicode-normalization = "0.1.24"
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
 
 [dev-dependencies]
 tokio = { version = "1.52.1", features = ["test-util"] }

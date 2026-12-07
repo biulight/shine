@@ -3,7 +3,7 @@ use super::*;
 mod resources;
 struct RecoveryState<'a> {
     manifest: &'a mut ShellManifest,
-    journal: &'a ShellOperationJournalV1,
+    journal: &'a mut ShellOperationJournalV1,
     restored_shared_receipts: &'a BTreeSet<String>,
 }
 
@@ -12,11 +12,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         approval: &PlanApprovalV1,
     ) -> Result<ShellRecoveryReportV1> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shell_operation_recovery().await?)?;
         let _guard = self.host().acquire_privileged_operation().await?;
         approval.validate(&self.plan_shell_operation_recovery().await?)?;
-        let (journal, _) = load_shell_operation_journal(self.host(), &self.context().shine_dir)
+        let (mut journal, _) = load_shell_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .context("no interrupted Shell operation is available for recovery")?;
         let mut manifest =
@@ -104,10 +105,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .save(self.host(), &self.context().shine_dir)
                 .await?;
         }
-        for action in journal.action_ir.actions.iter().rev() {
+        for index in (0..journal.action_ir.actions.len()).rev() {
+            let action = &journal.action_ir.actions[index].clone();
+            self.validate_rendered_action(&action.kind).await?;
             let mut recovery = RecoveryState {
                 manifest: &mut manifest,
-                journal: &journal,
+                journal: &mut journal,
                 restored_shared_receipts: &restored_shared_receipts,
             };
             let changed = match ShellAction::from_kind(&action.kind)? {

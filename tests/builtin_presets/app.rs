@@ -24,6 +24,7 @@ async fn surge_install_plan_binds_only_enabled_subscription_generators() {
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
 

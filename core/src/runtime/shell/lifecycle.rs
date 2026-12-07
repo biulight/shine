@@ -15,7 +15,6 @@ struct ShellDeploymentTargets {
 struct ShellDeploymentSelection {
     targets: ShellDeploymentTargets,
     specs: Vec<LinkSpec>,
-    prefix: String,
 }
 struct PreparedShellDelivery {
     targets: ShellDeploymentTargets,
@@ -24,7 +23,6 @@ struct PreparedShellDelivery {
     transactional_snapshot_categories: BTreeSet<String>,
     snapshots_updated: usize,
     cache: ShellCacheReport,
-    templates: ShellTemplateReport,
     links: LinkReport,
     launcher_creations: Vec<(String, LinkSpec, ShellManifestEntry)>,
     launcher_updates: Vec<(String, ShellManifestEntry, LinkSpec, ShellManifestEntry)>,
@@ -51,6 +49,7 @@ struct PreparedShellRemoval {
     legacy_launcher_removals: Vec<ShellLegacyLauncherRemoval>,
     legacy_targets: Vec<String>,
     rendered_removals: Vec<ShellRenderedFileRemoval>,
+    cache_dirs: BTreeSet<PathBuf>,
     cache_removals: Vec<ShellCacheRemoval>,
     snapshot_removals: Vec<ShellSnapshotRemoval>,
     profile_reconciliations: Vec<ShellProfileReconciliation>,
@@ -64,26 +63,35 @@ struct AppliedShellRemoval {
 }
 
 struct RemovedShellTrees {
+    cache_dirs: BTreeSet<PathBuf>,
     cache_removals: Vec<ShellCacheRemoval>,
     snapshot_removals: Vec<ShellSnapshotRemoval>,
 }
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
-    pub(super) async fn reconcile_shell_deployment(
+    pub async fn preview_install_shells(
+        &self,
+        request: ShellLifecycleRequest,
+    ) -> Result<ShellLifecycleReport> {
+        if !request.dry_run {
+            bail!("Shell install mutation requires snapshot-bound approval");
+        }
+        let selected = self.select_shell_deployment(&request).await?;
+        self.preview_shell_deployment(selected, LifecycleOperation::Install)
+    }
+
+    pub(in crate::runtime) async fn reconcile_shell_deployment(
         &self,
         request: ShellLifecycleRequest,
         operation: LifecycleOperation,
-        approval: Option<&PlanApprovalV1>,
+        approval: &PlanApprovalV1,
     ) -> Result<ShellLifecycleReport> {
         let selected = self.select_shell_deployment(&request).await?;
-        if request.dry_run {
-            return self.preview_shell_deployment(selected, operation);
-        }
         let prepared = self
-            .prepare_shell_delivery(selected, &request, operation, approval)
+            .prepare_shell_delivery(selected, &request, operation)
             .await?;
         let applied = self
-            .apply_shell_delivery(prepared, &request, operation, approval)
+            .apply_shell_delivery(prepared, &request, approval)
             .await?;
         Ok(shell_deployment_report(
             &self.context().bin_dir,
@@ -92,15 +100,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         ))
     }
 
-    pub(super) async fn reconcile_shell_removal(
+    pub(in crate::runtime) async fn reconcile_shell_removal(
         &self,
-        request: ShellUninstallRequest,
+        target: Option<String>,
+        purge: bool,
         approval: Option<&PlanApprovalV1>,
     ) -> Result<ShellUninstallReport> {
+        let request = ShellUninstallRequest {
+            target,
+            purge,
+            dry_run: approval.is_none(),
+        };
         let selected = self.select_shell_removal(&request).await?;
-        let prepared = self
-            .prepare_shell_removal(selected, &request, approval)
-            .await?;
+        let prepared = self.prepare_shell_removal(selected, &request).await?;
         let applied = self
             .apply_shell_removal(prepared, &request, approval)
             .await?;

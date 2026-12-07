@@ -14,7 +14,7 @@ pub async fn handle_seal(
     backend_arg: Option<&str>,
     recipients_arg: &[String],
 ) -> Result<()> {
-    let workspace_path = find_workspace_optional(workspace_arg).await?;
+    let workspace_path = find_workspace_optional(workspace_arg)?;
     let local_config = match &workspace_path {
         Some(path) => local_cache::load_config(config, path).await?,
         None => config.clone(),
@@ -43,28 +43,42 @@ pub async fn handle_seal(
         config,
     )?;
 
-    let files = if let Some(file) = file {
+    let candidates = if let Some(file) = file {
         vec![absolute_from_current(file)?]
     } else {
         let workspace_path = workspace_path
             .as_deref()
             .context("shine.workspace.toml was not found; pass FILE or --workspace")?;
         let workspace = workspace.as_ref().expect("workspace path has workspace");
-        existing_workspace_sources(workspace_path, workspace).await?
+        workspace_sources(workspace_path, workspace)?
     };
-    if files.is_empty() {
-        bail!("no workspace environment source files were found");
-    }
 
     let mut source_locks = Vec::new();
     let scope = std::fs::canonicalize(lock_scope)?;
-    let mut locked_paths = BTreeSet::new();
-    for path in &files {
-        validate_seal_source(path).await?;
-        let canonical = std::fs::canonicalize(path)?;
-        if canonical != scope && locked_paths.insert(canonical.clone()) {
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::new();
+    for path in candidates {
+        if let Err(error) = validate_seal_source(&path).await {
+            if file.is_none()
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            return Err(error);
+        }
+        let canonical = std::fs::canonicalize(&path)?;
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        if canonical != scope {
             source_locks.push(SealLock::acquire(&canonical)?);
         }
+        files.push(path);
+    }
+    if files.is_empty() {
+        bail!("no workspace environment source files were found");
     }
     let captured = capture_sources(&files).await?;
     let mut contains_secrets = false;
@@ -198,10 +212,7 @@ pub(super) fn resolve_backend(
     Ok(BackendKind::default())
 }
 
-pub(super) async fn existing_workspace_sources(
-    path: &Path,
-    workspace: &Workspace,
-) -> Result<Vec<PathBuf>> {
+fn workspace_sources(path: &Path, workspace: &Workspace) -> Result<Vec<PathBuf>> {
     let mut modes = workspace.env.modes.clone();
     if let Some(default_mode) = &workspace.env.default_mode
         && !modes.contains(default_mode)
@@ -223,11 +234,7 @@ pub(super) async fn existing_workspace_sources(
 
     let mut unique = BTreeSet::new();
     for mode in modes {
-        for source in resolve_sources(path, &workspace.env.files, &mode)? {
-            if source.is_file() {
-                unique.insert(source);
-            }
-        }
+        unique.extend(resolve_sources(path, &workspace.env.files, &mode)?);
     }
     Ok(unique.into_iter().collect())
 }

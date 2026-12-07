@@ -6,7 +6,7 @@ pub(super) async fn preflight_sys_action(
     kind: &ActionKindV1,
     desired_content: Option<&[u8]>,
 ) -> Result<()> {
-    let assessment = assess_sys_action(host, kind).await?;
+    let assessment = assess_sys_action(host, kind, SysJournalStateV1::Prepared).await?;
     if assessment != SysRecoveryAssessment::Unchanged {
         bail!("Sys resource changed after Plan approval or transaction material is occupied");
     }
@@ -39,13 +39,26 @@ pub(super) async fn preflight_sys_action(
 pub(super) async fn assess_sys_action(
     host: &(impl FileSystemObservationHost + SplitDnsObservationHost),
     kind: &ActionKindV1,
+    state: SysJournalStateV1,
 ) -> Result<SysRecoveryAssessment> {
+    let committed = state == SysJournalStateV1::ReceiptCommitted;
+    use FileState::Missing;
+    let file = |hash: &u64| FileState::Regular(*hash, None);
     match SysAction::from_kind(kind)? {
         SysAction::CreateManagedFile {
             destination,
             desired_hash,
             ..
-        } => assess_created_file(host, destination, *desired_hash).await,
+        } => {
+            assess_file_steps(
+                host,
+                [Some(destination.as_path())],
+                &[[Missing], [file(desired_hash)]],
+                None,
+                committed,
+            )
+            .await
+        }
         SysAction::CreateManagedFileWithBackup {
             destination,
             backup,
@@ -53,35 +66,42 @@ pub(super) async fn assess_sys_action(
             desired_hash,
             ..
         } => {
-            let destination = observe_file(host, destination).await?;
-            let backup = observe_file(host, backup).await?;
-            Ok(match (destination, backup) {
-                (ObservedFile::Regular(bytes, _), ObservedFile::Missing)
-                    if hash_content(&bytes) == *original_hash =>
-                {
-                    SysRecoveryAssessment::Unchanged
-                }
-                (ObservedFile::Missing, ObservedFile::Regular(bytes, _))
-                    if hash_content(&bytes) == *original_hash =>
-                {
-                    SysRecoveryAssessment::Rollback
-                }
-                (ObservedFile::Regular(current, _), ObservedFile::Regular(original, _))
-                    if hash_content(&current) == *desired_hash
-                        && hash_content(&original) == *original_hash =>
-                {
-                    SysRecoveryAssessment::Rollback
-                }
-                _ => SysRecoveryAssessment::Blocked,
-            })
+            let original = file(original_hash);
+            assess_file_steps(
+                host,
+                [Some(destination.as_path()), Some(backup.as_path())],
+                &[
+                    [original, Missing],
+                    [Missing, original],
+                    [file(desired_hash), original],
+                ],
+                None,
+                committed,
+            )
+            .await
         }
         SysAction::UpdateManagedFile {
             destination,
             rollback,
             original_hash,
+            original_mode,
             desired_hash,
             ..
-        } => assess_staged_file(host, destination, rollback, *original_hash, *desired_hash).await,
+        } => {
+            let original = FileState::Regular(*original_hash, *original_mode);
+            assess_file_steps(
+                host,
+                [Some(destination.as_path()), Some(rollback.as_path())],
+                &[
+                    [original, Missing],
+                    [Missing, original],
+                    [file(desired_hash), original],
+                ],
+                Some(1),
+                committed,
+            )
+            .await
+        }
         SysAction::RelocateManagedFile {
             previous_destination,
             previous_backup,
@@ -89,67 +109,90 @@ pub(super) async fn assess_sys_action(
             desired_destination,
             previous_present,
             previous_hash,
+            previous_mode,
             desired_hash,
             ..
         } => {
-            let old = observe_file(host, previous_destination).await?;
-            let rollback = observe_file(host, previous_rollback).await?;
-            let desired = observe_file(host, desired_destination).await?;
-            let backup = match previous_backup {
-                Some(backup) => Some(observe_file(host, &backup.path).await?),
-                None => None,
-            };
-            let pristine = (!previous_present
-                || matches!(&old, ObservedFile::Regular(bytes, _) if hash_content(bytes) == *previous_hash))
-                && matches!(rollback, ObservedFile::Missing)
-                && matches!(desired, ObservedFile::Missing)
-                && previous_backup.as_ref().is_none_or(|identity| {
-                    matches!(&backup, Some(ObservedFile::Regular(bytes, _)) if hash_content(bytes) == identity.hash)
-                });
-            if pristine {
-                return Ok(SysRecoveryAssessment::Unchanged);
-            }
-            let applied = (!previous_present
-                || matches!(&rollback, ObservedFile::Regular(bytes, _) if hash_content(bytes) == *previous_hash))
-                && matches!(&desired, ObservedFile::Regular(bytes, _) if hash_content(bytes) == *desired_hash)
-                && previous_backup.as_ref().map_or(
-                    matches!(old, ObservedFile::Missing),
-                    |identity| matches!(&old, ObservedFile::Regular(bytes, _) if hash_content(bytes) == identity.hash)
-                        && matches!(backup, Some(ObservedFile::Missing)),
-                );
-            Ok(if applied {
-                SysRecoveryAssessment::Rollback
+            let old = if *previous_present {
+                FileState::Regular(*previous_hash, *previous_mode)
             } else {
-                SysRecoveryAssessment::Blocked
-            })
+                Missing
+            };
+            let backup = previous_backup
+                .as_ref()
+                .map_or(Missing, |b| FileState::Regular(b.hash, b.mode));
+            // Columns: old destination, rollback, backup, new destination.
+            assess_file_steps(
+                host,
+                [
+                    Some(previous_destination.as_path()),
+                    Some(previous_rollback.as_path()),
+                    previous_backup.as_ref().map(|b| b.path.as_path()),
+                    Some(desired_destination.as_path()),
+                ],
+                &[
+                    [old, Missing, backup, Missing],
+                    [Missing, old, backup, Missing],
+                    [backup, old, Missing, Missing],
+                    [backup, old, Missing, file(desired_hash)],
+                ],
+                Some(1),
+                committed,
+            )
+            .await
         }
         SysAction::RemoveManagedFile {
             destination,
             rollback,
             original_hash,
-            ..
-        } => assess_removed_file(host, destination, rollback, *original_hash, None).await,
-        SysAction::RemoveManagedFileWithBackup {
-            destination,
-            backup,
-            rollback,
-            managed_hash,
-            backup_hash,
+            original_mode,
             ..
         } => {
-            assess_removed_file(
+            let original = FileState::Regular(*original_hash, *original_mode);
+            assess_file_steps(
                 host,
-                destination,
-                rollback,
-                *managed_hash,
-                Some((backup, *backup_hash)),
+                [Some(destination.as_path()), Some(rollback.as_path())],
+                &[[original, Missing], [Missing, original]],
+                Some(1),
+                committed,
+            )
+            .await
+        }
+        SysAction::RemoveManagedFileWithBackup {
+            destination,
+            rollback,
+            backup,
+            managed_hash,
+            managed_mode,
+            backup_hash,
+            backup_mode,
+            ..
+        } => {
+            let managed = FileState::Regular(*managed_hash, *managed_mode);
+            let original = FileState::Regular(*backup_hash, *backup_mode);
+            assess_file_steps(
+                host,
+                [
+                    Some(destination.as_path()),
+                    Some(rollback.as_path()),
+                    Some(backup.as_path()),
+                ],
+                &[
+                    [managed, Missing, original],
+                    [Missing, managed, original],
+                    [original, managed, Missing],
+                ],
+                Some(1),
+                committed,
             )
             .await
         }
         SysAction::ReconcileSysSplitDns { previous, desired } => {
-            assess_split_dns(host, previous.as_ref(), desired.as_ref()).await
+            assess_split_dns(host, previous.as_ref(), desired.as_ref(), committed).await
         }
-        SysAction::ReconcileSysProfileBlocks { .. } => assess_sys_profile_blocks(host, kind).await,
+        SysAction::ReconcileSysProfileBlocks { .. } => {
+            assess_sys_profile_blocks(host, kind, state).await
+        }
     }
 }
 
@@ -380,7 +423,9 @@ pub(super) async fn recover_sys_action(
         SysAction::ReconcileSysSplitDns { previous, desired } => {
             recover_split_dns_transition(host, previous.as_ref(), desired.as_ref()).await
         }
-        SysAction::ReconcileSysProfileBlocks { .. } => recover_sys_profile_blocks(host, kind).await,
+        SysAction::ReconcileSysProfileBlocks { .. } => {
+            bail!("Sys profile rollback requires its journal markers")
+        }
     }
 }
 

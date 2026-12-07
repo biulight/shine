@@ -1,6 +1,7 @@
 //! App relocation apply.
 
 use super::*;
+use crate::runtime::AppJsonRelocationContent;
 
 impl<H> CoreRuntime<H>
 where
@@ -83,8 +84,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("App relocation requires its exact previous receipt");
         }
@@ -92,12 +93,12 @@ where
             bail!("another App receipt conflicts with the relocation paths");
         }
         if managed_file_rollback_path(&previous_destination) != previous_rollback
-            || manifest.find_by_dest(&previous_rollback).is_some()
+            || manifest.claims_path(&previous_rollback)
             || path_exists(self.host(), &previous_rollback).await?
         {
             bail!("App relocation rollback path must be absent and unowned");
         }
-        if manifest.find_by_dest(&desired_destination).is_some()
+        if manifest.claims_path(&desired_destination)
             || path_exists(self.host(), &desired_destination).await?
         {
             bail!("App relocation requires an absent, unowned destination");
@@ -261,8 +262,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed JSON relocation requires its exact previous App receipt");
         }
@@ -270,12 +271,12 @@ where
             bail!("another App receipt conflicts with the managed JSON relocation paths");
         }
         if managed_file_rollback_path(&previous_destination) != previous_rollback
-            || manifest.find_by_dest(&previous_rollback).is_some()
+            || manifest.claims_path(&previous_rollback)
             || path_exists(self.host(), &previous_rollback).await?
         {
             bail!("managed JSON relocation rollback path must be absent and unowned");
         }
-        if manifest.find_by_dest(&desired_destination).is_some()
+        if manifest.claims_path(&desired_destination)
             || path_exists(self.host(), &desired_destination).await?
         {
             bail!("managed JSON relocation requires an absent, unowned destination");
@@ -304,20 +305,25 @@ where
         } else {
             if previous_original_hash.is_some()
                 || previous_mode.is_some()
-                || path_exists(self.host(), &previous_destination).await?
+                || (!previous_managed_keys.is_empty()
+                    && path_exists(self.host(), &previous_destination).await?)
             {
                 bail!("managed JSON relocation source appeared after Plan approval");
             }
             None
         };
-        let previous_without_managed = previous
-            .as_deref()
-            .map(|bytes| remove_managed_json_bytes(bytes, &previous_managed_keys))
-            .transpose()?;
-        let desired = merge_managed_json_bytes(None, source, &desired_managed_keys)?;
+        let AppJsonRelocationContent {
+            previous: previous_without_managed,
+            desired,
+        } = AppJsonRelocationContent::from_keys(
+            previous.as_deref(),
+            source,
+            &previous_managed_keys,
+            &desired_managed_keys,
+        )?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
-        if previous.is_some() {
+        if let Some(previous_without_managed) = previous_without_managed {
             move_app_managed_path(
                 self.host(),
                 &previous_destination,
@@ -329,9 +335,7 @@ where
             write_app_managed_path(
                 self.host(),
                 &previous_destination,
-                previous_without_managed
-                    .as_deref()
-                    .expect("previous JSON relocation content prepared above"),
+                &previous_without_managed,
                 false,
                 "failed to remove managed keys from the previous JSON destination",
             )
@@ -347,14 +351,16 @@ where
                 .await?;
             }
         }
-        write_app_managed_path(
-            self.host(),
-            &desired_destination,
-            &desired,
-            false,
-            "failed to create the relocated managed JSON destination",
-        )
-        .await?;
+        if let Some(bytes) = desired {
+            write_app_managed_path(
+                self.host(),
+                &desired_destination,
+                &bytes,
+                false,
+                "failed to create the relocated managed JSON destination",
+            )
+            .await?;
+        }
         journal.mark_applied(&action_id)?;
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);

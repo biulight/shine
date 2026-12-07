@@ -31,7 +31,9 @@ fn config() -> (PathBuf, Config) {
     let root =
         std::env::temp_dir().join(format!("shine-prepared-upgrade-{}", uuid::Uuid::new_v4()));
     let mut config = Config::new_for_test(&root);
+    // Model a fresh SHINE_CONFIG_DIR whose state-local presets have not been created.
     config.is_external_presets = true;
+    config.allow_missing_presets_root = true;
     (root, config)
 }
 fn write_malformed_trust_store(root: &Path) {
@@ -61,6 +63,7 @@ fn request(config: &Config, domain: &str) -> LifecyclePlanRequest {
             force: false,
             purge: false,
             prune_stale: false,
+            adopt_json_keys: Default::default(),
             input_versions,
         }),
         "sys" => LifecyclePlanRequest::Sys(SysManagedPlanRequest {
@@ -77,6 +80,7 @@ async fn reviews(config: &Config, domains: &[&str]) -> Vec<ReviewedLifecyclePlan
         config,
         domains.iter().map(|domain| request(config, domain)),
         true,
+        false,
         false,
     )
     .await

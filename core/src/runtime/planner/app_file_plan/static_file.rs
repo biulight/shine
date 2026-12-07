@@ -30,7 +30,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
         } = planning;
 
-        if !file.transforms.is_empty() {
+        if !file.transforms.is_empty() && !file.install_strategy.has_only_personal_keys() {
             capture_declared_env_inputs(
                 self.context(),
                 &request.input_versions,
@@ -40,11 +40,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 permissions,
             )?;
         }
-        let desired = crate::install::transforms::apply(
-            &file.transforms,
-            self.app_source_bytes(&category.name, file)?,
-            &self.context().env,
-        )?;
+        let desired = self.static_app_content(&category.name, file)?;
         let desired_hash = desired_app_hash(file, &desired)?;
         let action = match entry {
             None if occupied => PlanActionV1::Update,
@@ -53,10 +49,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 if !(request.operation == LifecycleOperation::Install && request.force)
                     && entry.destination == destination
                     && current.as_deref().and_then(|bytes| {
-                        installed_strategy_hash(&file.install_strategy, bytes)
+                        installed_strategy_hash(&entry.install_strategy, bytes)
                             .ok()
                             .flatten()
                     }) == Some(entry.content_hash)
+                    && entry.install_strategy == file.install_strategy
                     && desired_hash == entry.content_hash =>
             {
                 PlanActionV1::None
@@ -85,6 +82,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 })
                 .flatten()
         });
+        if entry.is_some_and(|entry| entry.destination != destination) && relocation.is_none() {
+            steps.push(
+                PlanStepV1::new(
+                    &target,
+                    Some(file.source_rel.display().to_string()),
+                    PlanActionV1::Blocked,
+                )
+                .with_diagnostic_code("app_relocation_unsupported"),
+            );
+            return Ok(false);
+        }
         let relocation_entry = entry.filter(|_| relocation.is_some());
         let relocation_rollback = if let Some(entry) = relocation_entry {
             if current.is_none() && entry.backup.is_some() {
@@ -115,8 +123,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     );
                     return Ok(false);
                 }
-                if let crate::install::AppInstallStrategy::JsonMerge { managed_keys } =
+                if let crate::install::AppInstallStrategy::JsonMerge { managed_keys, .. } =
                     &entry.install_strategy
+                    && !managed_keys.is_empty()
                 {
                     let current = current
                         .as_deref()
@@ -181,9 +190,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 &rollback,
             )
             .await?;
-            if manifest.find_by_dest(&rollback).is_some()
-                || path_exists(self.host(), &rollback).await?
-            {
+            if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
                 steps.push(
                     PlanStepV1::new(
                         &target,
@@ -212,7 +219,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             false
         };
         let update_action_candidate = action == PlanActionV1::Update
-            && entry.is_some_and(|entry| entry.destination == destination)
+            && entry.is_some_and(|entry| {
+                entry.destination == destination && entry.install_strategy.is_copy()
+            })
             && current.as_deref().is_some_and(|bytes| {
                 entry.is_some_and(|entry| crate::install::hash_content(bytes) == entry.content_hash)
             })
@@ -224,10 +233,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             file.install_strategy,
             crate::install::AppInstallStrategy::JsonMerge { .. }
         ) && file.generator.is_none()
+            && !file.requires_admin
             && matches!(action, PlanActionV1::Create | PlanActionV1::Update)
             && entry.is_none_or(|entry| {
                 entry.destination == destination
-                    && entry.install_strategy == file.install_strategy
+                    && !entry.install_strategy.is_copy()
                     && !entry.requires_admin
             });
         let json_destination_regular = if json_action_candidate && current.is_some() {
@@ -266,7 +276,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             );
             return Ok(false);
         }
-        let update_rollback = (update_action_candidate || json_action_candidate)
+        // Older JSON receipts may carry a persistent backup the typed merge cannot represent.
+        let journaled_json =
+            json_action_candidate && entry.is_none_or(|entry| entry.backup.is_none());
+        let update_rollback = (update_action_candidate || journaled_json)
             .then(|| crate::action::managed_file_rollback_path(&destination));
         if let Some(rollback) = &update_rollback {
             capture_path_state(
@@ -276,9 +289,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 rollback,
             )
             .await?;
-            if manifest.find_by_dest(rollback).is_some()
-                || path_exists(self.host(), rollback).await?
-            {
+            if manifest.claims_path(rollback) || path_exists(self.host(), rollback).await? {
                 steps.push(
                     PlanStepV1::new(
                         &target,

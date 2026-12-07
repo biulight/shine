@@ -48,6 +48,7 @@ where
                     previous_receipt_hash,
                     desired_managed_hash,
                     managed_keys,
+                    ..
                 },
                 RollbackSupportV1::RestoreJsonKeysIfUnchanged,
             ) => (
@@ -72,8 +73,8 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if previous_receipt_hash.is_some() {
             if !matching_previous_app_receipt(&manifest, action) {
                 bail!("managed JSON update requires its exact previous App receipt");
@@ -81,13 +82,13 @@ where
         } else {
             let source_identity = action_source_identity(action);
             if manifest.find_by_source(&source_identity).is_some()
-                || manifest.find_by_dest(&destination).is_some()
+                || manifest.claims_path(&destination)
             {
                 bail!("managed JSON creation requires an unowned destination");
             }
         }
         if managed_file_rollback_path(&destination) != rollback
-            || manifest.find_by_dest(&rollback).is_some()
+            || manifest.claims_path(&rollback)
             || path_exists(self.host(), &rollback).await?
         {
             bail!("managed JSON rollback path must be absent and unowned");
@@ -115,6 +116,19 @@ where
                 None
             }
         };
+        if let Some(review) = plan
+            .steps
+            .iter()
+            .find(|s| s.target == action.target && s.resource.as_deref() == Some(&action.resource))
+            .and_then(|s| s.json_keys.as_deref())
+        {
+            review.validate_destination(original.as_deref())?;
+            if managed_keys.iter().any(|key| review.personal.contains(key))
+                || !review.adopted.iter().all(|key| managed_keys.contains(key))
+            {
+                bail!("managed JSON action disagrees with reviewed ownership");
+            }
+        }
         let merged = merge_managed_json_bytes(original.as_deref(), source, &managed_keys)?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
         save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
@@ -220,13 +234,13 @@ where
         {
             bail!("an interrupted App operation must be recovered before starting another one");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let manifest =
+            load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
         if !matching_previous_app_receipt(&manifest, action) {
             bail!("managed JSON removal requires its exact previous App receipt");
         }
         if managed_file_rollback_path(&destination) != rollback
-            || manifest.find_by_dest(&rollback).is_some()
+            || manifest.claims_path(&rollback)
             || path_exists(self.host(), &rollback).await?
         {
             bail!("managed JSON rollback path must be absent and unowned");

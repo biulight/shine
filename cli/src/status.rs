@@ -21,10 +21,29 @@ use shine_core::lifecycle::LifecycleResultV1;
 pub(crate) use shine_core::runtime::InspectionChange as UpdateChange;
 pub use shine_core::runtime::InspectionFileStatus as FileStatus;
 
+pub(crate) fn app_file_label(category: &str, file: &crate::apps::AppFile) -> String {
+    file.display_name
+        .clone()
+        .unwrap_or_else(|| format!("{category}/{}", file.source_rel.display()))
+}
+
+pub(crate) fn skipped_app_relocation(
+    status: FileStatus,
+    entry: Option<&crate::install_core::AppEntry>,
+    destination: Option<&std::path::Path>,
+) -> bool {
+    status == FileStatus::UserModified
+        && entry
+            .zip(destination)
+            .is_some_and(|(entry, dest)| entry.destination != dest)
+}
+
 pub struct AppRow {
     /// App preset category owning this row. Unlike `label`, this is stable
     /// even when a multi-file category supplies custom display names.
     pub category: String,
+    /// Source of a file row. Category rows cover all inspected files in the category.
+    pub(crate) source: Option<std::path::PathBuf>,
     pub sym: &'static str,
     pub label: String,
     pub simple_label: String,
@@ -79,9 +98,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
 
         if category.has_explicit_files && category.list_mode == AppListMode::Files {
             for inspection in files {
-                let label = inspection.file.display_name.clone().unwrap_or_else(|| {
-                    format!("{}/{}", category.name, inspection.file.source_rel.display())
-                });
+                let label = app_file_label(&category.name, &inspection.file);
                 let simple_label = if category.files.len() == 1 {
                     category.name.clone()
                 } else {
@@ -92,6 +109,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                 let refresh_sources = manual_refresh_sources(std::iter::once(inspection));
                 rows.push(AppRow {
                     category: category.name.clone(),
+                    source: Some(inspection.file.source_rel.clone()),
                     sym,
                     label,
                     simple_label,
@@ -127,6 +145,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
             let refresh_sources = manual_refresh_sources(files.iter().copied());
             rows.push(AppRow {
                 category: category.name.clone(),
+                source: None,
                 sym,
                 label: category.name.clone(),
                 simple_label: category.name.clone(),
@@ -181,8 +200,9 @@ fn app_action_status_text(
     }
 }
 
-fn app_status_presentation(status: FileStatus) -> (&'static str, &'static str) {
+pub(crate) fn app_status_presentation(status: FileStatus) -> (&'static str, &'static str) {
     match status {
+        FileStatus::DestinationConflict => ("!", "destination occupied"),
         FileStatus::Missing => ("!", "destination missing"),
         FileStatus::UserModified => ("~", "user modified"),
         FileStatus::UpdateAvail => ("↑", "update available"),
@@ -451,6 +471,7 @@ mod tests {
         let mut old_config =
             Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(old_overlay.clone()));
         old_config.is_external_presets = true;
+        fs::create_dir_all(old_config.presets_dir()).await.unwrap();
         old_config.external_shell_mode = crate::config::ExternalShellMode::Live;
         fs::create_dir_all(old_config.bin_dir()).await.unwrap();
         crate::trust::grant_development_for_test(&old_config, "preset").await;
@@ -501,6 +522,7 @@ mod tests {
         let mut old_config =
             Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(old_overlay.clone()));
         old_config.is_external_presets = true;
+        fs::create_dir_all(old_config.presets_dir()).await.unwrap();
         install_trusted_shell(&old_config, "custom").await;
 
         fs::rename(&old_overlay, &new_overlay).await.unwrap();

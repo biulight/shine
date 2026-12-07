@@ -51,28 +51,29 @@ async fn assert_no_app_journal(runtime: &CoreRuntime<InMemoryHost>) {
     assert!(error.is_not_found(), "{error:?}");
 }
 
+struct DenyAdmin;
+impl RuntimeInteraction for DenyAdmin {
+    fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
+        Ok(default)
+    }
+    fn authorize_admin<'a>(
+        &'a mut self,
+        _count: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn select_many(
+        &mut self,
+        _code: &'static str,
+        _choices: &[String],
+        defaults: &[String],
+    ) -> Result<Vec<String>> {
+        Ok(defaults.to_vec())
+    }
+}
+
 #[tokio::test]
 async fn whole_app_cleanup_retains_failed_receipts_until_approved_retry() {
-    struct DenyAdmin;
-    impl RuntimeInteraction for DenyAdmin {
-        fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
-            Ok(default)
-        }
-        fn authorize_admin<'a>(
-            &'a mut self,
-            _count: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-            Box::pin(async { Ok(false) })
-        }
-        fn select_many(
-            &mut self,
-            _code: &'static str,
-            _choices: &[String],
-            defaults: &[String],
-        ) -> Result<Vec<String>> {
-            Ok(defaults.to_vec())
-        }
-    }
     let runtime = runtime(privileged_static_copy_app_snapshot());
     let (destination, backup) =
         seed_privileged_static_copy_app(&runtime, b"managed", Some(b"original")).await;
@@ -515,6 +516,7 @@ async fn approved_app_upgrade_journals_key_owned_json_relocation() {
             .unwrap(),
             install_strategy: crate::install::AppInstallStrategy::JsonMerge {
                 managed_keys: managed_keys.clone(),
+                personal_keys: Default::default(),
             },
             uses_env: false,
             requires_admin: false,
@@ -729,9 +731,9 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(
                 "app/demo/shine.toml",
-                b"dest = '~/.shine/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'config.toml'\n".to_vec(),
+                b"dest = '~/.shine/demo'\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'sub//config.toml'\ntarget = 'config.toml'\n".to_vec(),
             )
-            .file("app/demo/config.toml", b"next-managed".to_vec())
+            .file("app/demo/sub/config.toml", b"next-managed".to_vec())
             .build();
     let runtime = runtime(snapshot);
     let previous_destination = runtime.context().home_dir.join(".config/demo/config.toml");
@@ -739,8 +741,8 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     for path in [&previous_destination, &destination] {
         runtime.host().put_file(path, b"previous-managed".to_vec());
     }
-    let entry = |destination: PathBuf| AppEntry {
-        source: "app/demo/config.toml".to_string(),
+    let entry = |source: &str, destination: PathBuf| AppEntry {
+        source: source.to_string(),
         destination,
         backup: None,
         content_hash: crate::install::hash_content(b"previous-managed"),
@@ -751,19 +753,26 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     let manifest = AppManifest {
         schema_version: APP_MANIFEST_SCHEMA_VERSION,
         entries: vec![
-            entry(previous_destination.clone()),
-            entry(destination.clone()),
+            entry("app/demo/sub/config.toml", previous_destination.clone()),
+            entry("app/demo/sub/./config.toml", destination.clone()),
         ],
     };
     runtime.host().put_file(
         runtime.context().shine_dir.join("app-manifest.toml"),
         toml::to_string(&manifest).unwrap().into_bytes(),
     );
-    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    let request = AppPlanRequest {
+        prune_stale: true,
+        ..app_request(LifecycleOperation::Upgrade, Some("demo"))
+    };
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
 
+    assert!(matches!(
+        single_approved_action(&runtime, &request, &plan, &approval).await,
+        ActionKindV1::UpdateManagedFile { .. }
+    ));
     let report = upgrade(&runtime, request, &approval).await.unwrap();
 
     assert_eq!(report.updated_categories, vec!["demo"]);
@@ -776,16 +785,154 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
         b"previous-managed"
     );
     let manifest = app_manifest(&runtime).await;
-    let matching = manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.source == "app/demo/config.toml")
-        .collect::<Vec<_>>();
-    assert_eq!(matching.len(), 1);
-    assert_eq!(matching[0].destination, destination);
+    assert_eq!(manifest.entries.len(), 1);
+    let current = &manifest.entries[0];
+    assert_eq!(current.source, "app/demo/sub/config.toml");
+    assert_eq!(current.destination, destination);
+    assert_no_app_journal(&runtime).await;
     assert_eq!(
-        matching[0].content_hash,
+        current.content_hash,
         crate::install::hash_content(b"next-managed")
+    );
+}
+
+#[tokio::test]
+async fn global_upgrade_renders_only_reviewed_static_files() {
+    let runtime = runtime(
+        PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file(
+                "app/demo/shine.toml",
+                b"dest='~/demo'\n[[files]]\nsource='config'\n".to_vec(),
+            )
+            .file("app/demo/config", b"new".to_vec())
+            .file(
+                "app/other/shine.toml",
+                b"dest='~/other'\n[[files]]\nsource='template'\ntransforms=['template']\n".to_vec(),
+            )
+            .file("app/other/template", b"@@UNCONFIGURED@@".to_vec())
+            .file(
+                "app/legacy/config",
+                b"# shine-dest: relative/path\n".to_vec(),
+            )
+            .build(),
+    );
+    let dest = runtime.context().home_dir.join("demo/config");
+    runtime.host().put_file(&dest, b"old".to_vec());
+    let mut manifest = AppManifest::default();
+    manifest.upsert(AppEntry {
+        source: "app/demo/config".into(),
+        destination: dest.clone(),
+        backup: None,
+        content_hash: crate::install::hash_content(b"old"),
+        install_strategy: crate::install::AppInstallStrategy::Copy,
+        uses_env: false,
+        requires_admin: false,
+    });
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let req = app_request(LifecycleOperation::Upgrade, None);
+    let plan = runtime.plan_apps(req.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let report = upgrade(&runtime, req, &approval).await.unwrap();
+    assert_eq!(report.updated_categories, ["demo"]);
+    assert_eq!(runtime.host().read(&dest).await.unwrap(), b"new");
+    assert!(
+        runtime
+            .host()
+            .metadata(&runtime.context().home_dir.join("other/template"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn stale_prune_removes_only_the_latest_legacy_relocation() {
+    let runtime = runtime(
+        PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file(
+                "app/demo/shine.toml",
+                b"dest='~/demo'\n[[files]]\nsource='keep'\n".to_vec(),
+            )
+            .file("app/demo/keep", b"keep".to_vec())
+            .build(),
+    );
+    let dest = runtime.context().home_dir.join("demo");
+    let historical = dest.join("previous");
+    let latest = dest.join("latest");
+    let mut manifest = AppManifest::default();
+    for (resource, path, contents) in [
+        ("sub/./old", historical.clone(), "historical"),
+        ("sub/old", latest.clone(), "latest"),
+        ("keep", dest.join("keep"), "keep"),
+    ] {
+        runtime.host().put_file(&path, contents.as_bytes().to_vec());
+        manifest.entries.push(AppEntry {
+            source: format!("app/demo/{resource}"),
+            destination: path,
+            backup: None,
+            content_hash: crate::install::hash_content(contents.as_bytes()),
+            install_strategy: crate::install::AppInstallStrategy::Copy,
+            uses_env: false,
+            requires_admin: false,
+        });
+    }
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let req = AppPlanRequest {
+        prune_stale: true,
+        ..app_request(LifecycleOperation::Upgrade, Some("demo"))
+    };
+    // A new resource targeting the historical path must not rely on the
+    // latest receipt's prune to make that different path available.
+    let conflict = dest.join("keep");
+    let mut overlap = manifest.clone();
+    overlap.entries.pop();
+    overlap.entries[0].destination = conflict.clone();
+    runtime.host().put_file(&conflict, b"historical".to_vec());
+    overlap
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let blocked = runtime.plan_apps(req.clone()).await.unwrap();
+    assert!(!blocked.is_ready());
+    assert_plan_diagnostic(&blocked, "app_destination_occupied");
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    runtime.host().put_file(&conflict, b"keep".to_vec());
+    let plan = runtime.plan_apps(req.clone()).await.unwrap();
+    assert_eq!(
+        plan.steps
+            .iter()
+            .filter(|s| s.kind == Some(PlanStepKindV1::AppStalePrune))
+            .count(),
+        1
+    );
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    assert!(
+        matches!(single_approved_action(&runtime, &req, &plan, &approval).await, ActionKindV1::RemoveManagedFile { destination, .. } if destination == latest)
+    );
+    upgrade(&runtime, req.clone(), &approval).await.unwrap();
+    assert_eq!(
+        runtime.host().read(&historical).await.unwrap(),
+        b"historical"
+    );
+    assert!(runtime.host().read(&latest).await.is_err());
+    assert_eq!(app_manifest(&runtime).await.entries.len(), 1);
+    assert_no_app_journal(&runtime).await;
+    assert!(
+        !runtime
+            .plan_apps(req)
+            .await
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kind == Some(PlanStepKindV1::AppStalePrune))
     );
 }
 
@@ -1608,6 +1755,86 @@ async fn rendered_uninstall_blocks_an_occupied_rollback_when_destination_is_miss
 }
 
 #[tokio::test]
+async fn uninstall_retires_legacy_receipts_without_removing_historical_files() {
+    for has_source in [true, false] {
+        let mut snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded);
+        if has_source {
+            snapshot = snapshot.file("app/demo/sub/config", b"latest".to_vec());
+        }
+        let runtime = runtime(snapshot.build());
+        let historic = runtime.context().home_dir.join("historical/config");
+        let latest = runtime.context().home_dir.join("current/config");
+        let mut manifest = AppManifest::default();
+        for (path, bytes) in [
+            (&historic, b"old".as_slice()),
+            (&latest, b"latest".as_slice()),
+        ] {
+            runtime.host().put_file(path, bytes.to_vec());
+            manifest.entries.push(AppEntry {
+                source: if !has_source && path == &historic {
+                    "app/demo/sub/./config"
+                } else {
+                    "app/demo/sub/config"
+                }
+                .into(),
+                destination: path.clone(),
+                backup: None,
+                content_hash: crate::install::hash_content(bytes),
+                install_strategy: crate::install::AppInstallStrategy::Copy,
+                uses_env: false,
+                requires_admin: false,
+            });
+        }
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let request = AppPlanRequest {
+            purge: true,
+            ..app_request(LifecycleOperation::Uninstall, Some("demo"))
+        };
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.target == "app/demo"
+                    && s.resource.as_deref() == Some("sub/config")
+                    && s.action == PlanActionV1::Remove)
+                .count(),
+            1
+        );
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        runtime
+            .uninstall_apps_approved(
+                request,
+                &approval,
+                &mut crate::runtime::NullObserver,
+                &mut Interaction,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.host().read(&historic).await.unwrap(), b"old");
+        assert!(
+            runtime
+                .host()
+                .metadata(&latest)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert!(
+            runtime
+                .host()
+                .metadata(&runtime.context().shine_dir.join("app-manifest.toml"))
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert_no_app_journal(&runtime).await;
+    }
+}
+
+#[tokio::test]
 async fn app_uninstall_can_use_manifest_without_original_preset() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
         .file("app/other/config", b"other".to_vec())
@@ -1710,6 +1937,64 @@ async fn approved_app_upgrade_prune_journals_stale_static_copy_removal() {
 }
 
 #[tokio::test]
+async fn prune_only_upgrade_reviews_and_runs_the_hook_once() {
+    let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file("app/demo/shine.toml", b"metadata_schema_version=2\ndest='~/demo'\npost_upgrade={command='reload'}\n[permissions]\nschema_version=1\ncommands=['reload']\n[[files]]\nsource='keep'\n".to_vec())
+        .file("app/demo/keep", b"keep".to_vec()).build());
+    let mut manifest = AppManifest::default();
+    for name in ["keep", "retired"] {
+        let destination = runtime.context().home_dir.join("demo").join(name);
+        runtime
+            .host()
+            .put_file(&destination, name.as_bytes().to_vec());
+        manifest.upsert(AppEntry {
+            source: format!("app/demo/{name}"),
+            destination,
+            backup: None,
+            content_hash: crate::install::hash_content(name.as_bytes()),
+            install_strategy: crate::install::AppInstallStrategy::Copy,
+            uses_env: false,
+            requires_admin: false,
+        });
+    }
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let req = AppPlanRequest {
+        prune_stale: true,
+        ..app_request(LifecycleOperation::Upgrade, Some("demo"))
+    };
+    for expect_hook in [true, false] {
+        let plan = runtime.plan_apps(req.clone()).await.unwrap();
+        assert_eq!(
+            plan.steps.iter().any(|s| s.target == "app/demo"
+                && s.resource.as_deref() == Some("hook:0")
+                && s.action == PlanActionV1::Execute),
+            expect_hook
+        );
+        if expect_hook {
+            runtime
+                .host()
+                .queue_process_output(Ok(crate::runtime::ProcessOutput {
+                    exit_code: Some(0),
+                    ..Default::default()
+                }));
+        }
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let start = runtime.host().operations().len();
+        upgrade(&runtime, req.clone(), &approval).await.unwrap();
+        assert_eq!(
+            runtime.host().operations()[start..]
+                .iter()
+                .filter(|op| matches!(op, HostOperation::Run { .. }))
+                .count(),
+            usize::from(expect_hook)
+        );
+    }
+}
+
+#[tokio::test]
 async fn approved_app_upgrade_prune_journals_stale_json_keys() {
     let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded).build());
     let destination = runtime.context().home_dir.join(".config/demo/config.json");
@@ -1728,7 +2013,10 @@ async fn approved_app_upgrade_prune_journals_stale_json_keys() {
                 &managed_keys,
             )
             .unwrap(),
-            install_strategy: crate::install::AppInstallStrategy::JsonMerge { managed_keys },
+            install_strategy: crate::install::AppInstallStrategy::JsonMerge {
+                managed_keys,
+                personal_keys: Default::default(),
+            },
             uses_env: false,
             requires_admin: false,
         }],
@@ -2054,4 +2342,248 @@ async fn approved_forced_app_uninstall_journals_backup_restoration() {
     );
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
+}
+
+#[tokio::test]
+async fn app_cache_cleanup_respects_initial_receipts_and_continues_other_removals() {
+    for case in ["clean", "modified", "backup", "denied", "json"] {
+        let runtime = runtime(static_copy_app_snapshot(b"managed"));
+        let (outside, _) = seed_static_copy_app(&runtime, b"managed", None).await;
+        let root = runtime.context().presets_dir.join("app");
+        let file = root.join("demo/config.toml");
+        let backup = crate::install::backup_path(&file);
+        let extra = root.join("another/extra");
+        runtime.host().put_file(&extra, b"edited cache".to_vec());
+        let content = match case {
+            "modified" => b"personal".as_slice(),
+            "json" => br#"{"personal":1}"#,
+            _ => b"managed",
+        };
+        runtime.host().put_file(&file, content.to_vec());
+        let mut manifest = app_manifest(&runtime).await;
+        let mut entry = manifest.entries[0].clone();
+        entry.source = "app/demo/legacy".into();
+        entry.destination = file.clone();
+        entry.requires_admin = case == "denied";
+        if case == "backup" {
+            entry.backup = Some(backup.clone());
+            runtime.host().put_file(&backup, b"original".to_vec());
+        }
+        if case == "json" {
+            entry.install_strategy = crate::install::AppInstallStrategy::JsonMerge {
+                managed_keys: vec![],
+                personal_keys: BTreeSet::from(["personal".into()]),
+            };
+        }
+        manifest.entries.push(entry.clone());
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        let cached = root.join("demo/extra");
+        runtime.host().put_file(&cached, b"same category".to_vec());
+        let mut request = app_request(LifecycleOperation::Uninstall, None);
+        request.purge = true;
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert!(plan.is_ready(), "{case}: {plan:?}");
+        assert_plan_diagnostic(&plan, "app_cache_retained_for_app");
+        let report = runtime
+            .uninstall_apps_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &mut crate::runtime::NullObserver,
+                &mut DenyAdmin,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.host().read(&outside).await.is_err(), "{case}");
+        assert!(runtime.host().read(&extra).await.is_err(), "{case}");
+        assert_eq!(
+            runtime.host().read(&cached).await.unwrap(),
+            b"same category"
+        );
+        match case {
+            "clean" => assert!(runtime.host().read(&file).await.is_err()),
+            "backup" => {
+                assert_eq!(runtime.host().read(&file).await.unwrap(), b"original");
+                assert!(runtime.host().read(&backup).await.is_err());
+            }
+            _ => assert_eq!(runtime.host().read(&file).await.unwrap(), content),
+        }
+        if matches!(case, "denied" | "modified") {
+            assert_eq!(app_manifest(&runtime).await.entries, vec![entry]);
+        } else {
+            assert!(app_manifest(&runtime).await.entries.is_empty());
+        }
+        assert!(report.lifecycle.outcomes.iter().any(|s| {
+            s.diagnostic_codes
+                .iter()
+                .any(|c| c == "app_cache_retained_for_app")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn self_uninstall_inventory_still_detects_new_categories_and_receipts() {
+    let runtime = runtime(static_copy_app_snapshot(b"managed"));
+    let root = runtime.context().presets_dir.join("app");
+    let skipped = BTreeSet::from([root.clone(), root.join("demo")]);
+    runtime
+        .host()
+        .put_file(root.join("demo/restored"), b"original".to_vec());
+    let next = runtime
+        .inventory_app_uninstall(&BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(next.steps.iter().any(|s| s.target == "app"
+        && s.action == PlanActionV1::Remove
+        && s.resource.as_deref() == Some("preset-cache")));
+    runtime
+        .host()
+        .put_file(root.join("new/extra"), b"cache".to_vec());
+    seed_static_copy_app(&runtime, b"managed", None).await;
+    let recheck = runtime.inventory_app_uninstall(&skipped).await.unwrap();
+    for (target, resource, action) in [
+        ("app/demo", "preset-cache", PlanActionV1::Preserve),
+        ("app/new", "preset-cache", PlanActionV1::Remove),
+        ("app/demo", "config.toml", PlanActionV1::Remove),
+    ] {
+        assert!(
+            recheck.steps.iter().any(|s| s.target == target
+                && s.resource.as_deref() == Some(resource)
+                && s.action == action),
+            "{recheck:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_and_relocated_app_targets_cannot_enter_cache_through_an_alias() {
+    let snap = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "app/demo/shine.toml",
+            b"dest='~/alias'\n[permissions]\nschema_version=1\n[[files]]\nsource='config.toml'\n"
+                .to_vec(),
+        )
+        .file("app/demo/config.toml", b"managed".to_vec())
+        .build();
+    for rendered in [false, true] {
+        let runtime = runtime(snap.clone());
+        let root = if rendered {
+            runtime.context().shine_dir.join("rendered/shell/another")
+        } else {
+            runtime.context().presets_dir.join("app/another")
+        };
+        runtime.host().create_dir_all(&root).await.unwrap();
+        if rendered {
+            let foreign = runtime.foreign_claims_for_app().await.unwrap();
+            assert_eq!(
+                foreign
+                    .cache_conflict(runtime.host(), &[], Some(&root))
+                    .await
+                    .unwrap(),
+                Some("shell_output_reserved")
+            );
+        }
+        runtime
+            .host()
+            .symlink(&root, &runtime.context().home_dir.join("alias"))
+            .await
+            .unwrap();
+        for operation in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
+            if operation == LifecycleOperation::Upgrade {
+                seed_static_copy_app(&runtime, b"managed", None).await;
+            }
+            let blocked = runtime
+                .plan_apps(app_request(operation, Some("demo")))
+                .await
+                .unwrap();
+            assert!(!blocked.is_ready());
+            assert_plan_diagnostic(
+                &blocked,
+                if rendered {
+                    "shell_output_reserved"
+                } else {
+                    "app_destination_inside_cache"
+                },
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_cache_writes_follow_review_and_respect_sys_claims() {
+    let runtime = runtime(static_copy_app_snapshot(b"managed"));
+    let file = runtime.context().presets_dir.join("app/demo/config.toml");
+    runtime.host().put_file(&file, b"local".to_vec());
+    let mut request = app_request(LifecycleOperation::Install, Some("demo"));
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    assert!(plan.steps.iter().any(
+        |s| s.resource.as_deref() == Some("preset-cache:config.toml")
+            && s.action == PlanActionV1::None
+    ));
+    runtime
+        .install_apps_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"local");
+    request.force = true;
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    runtime
+        .install_apps_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"managed");
+    runtime.host().put_file(&file, b"sys".to_vec());
+    super::sys::record_sys_file_owner(&runtime, &file).await;
+    for request in [
+        request,
+        app_request(LifecycleOperation::Upgrade, Some("demo")),
+    ] {
+        let plan = runtime.plan_apps(request).await.unwrap();
+        assert!(!plan.is_ready());
+        assert_plan_diagnostic(&plan, "app_sys_file_ownership_conflict");
+    }
+}
+
+#[tokio::test]
+async fn app_cache_cleanup_keeps_nested_overlay_and_removes_unrelated_categories() {
+    let mut runtime = runtime(static_copy_app_snapshot(b"managed"));
+    let root = runtime.context().presets_dir.join("app");
+    let overlay = root.join("demo");
+    runtime.context_mut_for_test().overlay_dir = Some(overlay.clone());
+    let blocked = runtime
+        .plan_apps(app_request(LifecycleOperation::Install, Some("demo")))
+        .await
+        .unwrap();
+    assert_plan_diagnostic(&blocked, "app_cache_overlay_conflict");
+    let source = overlay.join("extra");
+    let other = root.join("other/extra");
+    runtime.host().put_file(&source, b"source".to_vec());
+    runtime.host().put_file(&other, b"cache".to_vec());
+    let mut request = app_request(LifecycleOperation::Uninstall, None);
+    request.purge = true;
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    assert_plan_diagnostic(&plan, "app_cache_retained_for_overlay");
+    runtime
+        .uninstall_apps_approved(
+            request,
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&source).await.unwrap(), b"source");
+    assert!(runtime.host().read(&other).await.is_err());
 }

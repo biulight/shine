@@ -6,11 +6,12 @@ use crate::{core_runtime, persist};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use shine_core::runtime::{
-    InMemoryHost, PresetDiagnosticSeverity, PresetMigrationBaseline, PresetMigrationDiagnosticV1,
-    PresetMigrationEdit, PresetMigrationPlan, PresetMigrationSeverityV1, PresetMigrationStatusV1,
-    PresetSnapshot, PresetSnapshotRequest, PresetSnapshotSource, RealHost,
-    capture_embedded_preset_snapshot, capture_preset_snapshot, plan_preset_migration, sha256,
-    validate_preset_path,
+    MissingPresetRoots, PresetDiagnosticSeverity, PresetMigrationBaseline,
+    PresetMigrationDiagnosticV1, PresetMigrationEdit, PresetMigrationPlan,
+    PresetMigrationSeverityV1, PresetMigrationStatusV1, PresetSnapshot, PresetSnapshotRequest,
+    PresetSnapshotSource, RealHost, capture_embedded_preset_snapshot,
+    capture_preset_snapshot_with_policy, plan_preset_migration, sha256,
+    validate_preset_migration_candidate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -23,7 +24,8 @@ mod discovery;
 mod render;
 use apply::*;
 use assessment::*;
-use discovery::*;
+pub(crate) use discovery::canonical_source_root;
+use discovery::{MigrationInputs, migration_inputs};
 use render::*;
 pub use render::{compatibility_failure_message, compatibility_required, print_compatibility};
 
@@ -55,7 +57,7 @@ pub async fn handle_migrate(
             legacy_metadata_sha256: &legacy,
         }),
     );
-    validate_candidate(&snapshot, &mut plan).await;
+    validate_candidate(&snapshot, &mut plan).await?;
     let display_edits = plan.edits.clone();
     if let Some(root) = managed_overlay.as_deref() {
         mark_managed_overlay_read_only(&mut plan, root);
@@ -91,7 +93,7 @@ pub async fn handle_migrate(
         }
     }
 
-    let sources = migration_source_observations(&snapshot, &plan.edits);
+    let sources = ReviewedSources::new(path, &snapshot, managed_overlay.as_deref(), &plan.edits);
     let backup = create_backup_set(&shine_dir, &plan.edits, &sources).await?;
     plan.report.backup_set = backup
         .file_name()
@@ -129,38 +131,77 @@ pub async fn handle_migrate(
 
 pub async fn active_compatibility_plan(target: Option<&str>) -> Result<PresetMigrationPlan> {
     let inputs = migration_inputs(None).await?;
-    compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_deref(), target).await
+    compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_slice(), target).await
+}
+
+fn app_shell_categories_named(snapshot: &PresetSnapshot, name: &str) -> BTreeSet<String> {
+    ["app", "shell"]
+        .into_iter()
+        .map(|kind| format!("{kind}/{name}"))
+        .filter(|target| {
+            let prefix = format!("{target}/");
+            snapshot.paths().any(|path| path.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// Carry the selected namespace into upgrade planning as well as migration assessment.
+pub(crate) async fn prepare_upgrade_target(
+    config: &crate::config::Config,
+    target: Option<&str>,
+) -> Result<(Option<String>, PresetMigrationPlan)> {
+    let inputs = migration_inputs(None).await?;
+    let canonical = match target {
+        Some(name) if !name.contains('/') => {
+            if name.trim().is_empty() {
+                bail!("upgrade target must not be empty");
+            }
+            let mut candidates = app_shell_categories_named(&inputs.snapshot, name).into_iter();
+            // An unambiguous legacy category can require migration before its metadata parses.
+            match (candidates.next(), candidates.next()) {
+                (Some(target), None) => Some(target),
+                _ => {
+                    let (kind, category) = crate::shim::resolve_preset_kind(config, name).await?;
+                    let namespace = match kind {
+                        crate::shim::PresetKind::App => "app",
+                        crate::shim::PresetKind::Shell => "shell",
+                    };
+                    Some(format!("{namespace}/{category}"))
+                }
+            }
+        }
+        _ => target.map(str::to_owned),
+    };
+    let plan = compatibility_from_snapshot(
+        &inputs.snapshot,
+        inputs.managed_overlay.as_slice(),
+        canonical.as_deref(),
+    )
+    .await?;
+    Ok((canonical, plan))
+}
+
+pub(crate) fn qualified_app_shell_category(target: &str) -> Option<String> {
+    let (kind @ ("app" | "shell"), rest) = target.split_once('/')? else {
+        return None;
+    };
+    let category = rest.split('/').next()?;
+    Some(format!("{kind}/{category}"))
 }
 
 pub(crate) async fn compatibility_from_snapshot(
     snapshot: &PresetSnapshot,
-    managed_overlay: Option<&Path>,
+    managed_roots: &[PathBuf],
     target: Option<&str>,
 ) -> Result<PresetMigrationPlan> {
     let selected = if let Some(target) = target {
-        let canonical = if let Some(item) = target.strip_prefix("sys/") {
-            let mut categories = sys_categories_for_item(snapshot, item);
-            if categories.is_empty() {
-                let os_id = crate::sys::detect_os_id().await?;
-                let active = format!("sys/{os_id}");
-                if snapshot.get(&format!("{active}/shine.toml")).is_some() {
-                    categories.insert(active);
-                }
-            }
-            categories
-        } else if target.starts_with("app/") || target.starts_with("shell/") {
-            BTreeSet::from([target.split('/').take(2).collect::<Vec<_>>().join("/")])
+        let canonical = if target.starts_with("sys/") {
+            let os_id = crate::sys::detect_os_id().await?;
+            BTreeSet::from([format!("sys/{os_id}")])
+        } else if let Some(category) = qualified_app_shell_category(target) {
+            BTreeSet::from([category])
         } else {
-            let categories = snapshot
-                .files()
-                .keys()
-                .filter_map(|path| {
-                    let mut parts = path.split('/');
-                    let kind = parts.next()?;
-                    let name = parts.next()?;
-                    (name == target).then(|| format!("{kind}/{name}"))
-                })
-                .collect::<BTreeSet<_>>();
+            let categories = app_shell_categories_named(snapshot, target);
             if categories.len() == 1 {
                 categories
             } else {
@@ -176,19 +217,27 @@ pub(crate) async fn compatibility_from_snapshot(
     } else {
         None
     };
+    compatibility_for_categories(snapshot, managed_roots, selected.as_ref()).await
+}
+
+pub(crate) async fn compatibility_for_categories(
+    snapshot: &PresetSnapshot,
+    managed_roots: &[PathBuf],
+    selected: Option<&BTreeSet<String>>,
+) -> Result<PresetMigrationPlan> {
     let current = capture_embedded_preset_snapshot(core_runtime::embedded_preset_files());
     let legacy = legacy_metadata_hashes();
     let mut plan = plan_preset_migration(
         snapshot,
         "active",
-        selected.as_ref(),
+        selected,
         Some(PresetMigrationBaseline {
             current: &current,
             legacy_metadata_sha256: &legacy,
         }),
     );
-    validate_candidate(snapshot, &mut plan).await;
-    if let Some(root) = managed_overlay {
+    validate_candidate(snapshot, &mut plan).await?;
+    for root in managed_roots {
         mark_managed_overlay_read_only(&mut plan, root);
     }
     Ok(plan)
@@ -636,9 +685,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn backup_refuses_a_source_changed_after_review() {
+        let guard = env_lock();
         let root = make_temp_dir("shine-preset-source-change").await;
-        let source = root.join("shine.toml");
+        // SAFETY: env_lock restores process-global discovery settings after the test.
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", root.join("state"));
+        }
+        std::env::set_current_dir(&root).unwrap();
+        let source_root = root.join("base");
+        let source = source_root.join("app/demo/shine.toml");
+        tokio::fs::create_dir_all(source.parent().unwrap())
+            .await
+            .unwrap();
         let original = b"original\r\n";
         tokio::fs::write(&source, original).await.unwrap();
         let edit = PresetMigrationEdit {
@@ -649,7 +709,13 @@ mod tests {
             original: original.to_vec(),
             candidate: Some(b"candidate".to_vec()),
         };
-        let sources = BTreeMap::from([(source.clone(), original.to_vec())]);
+        let inputs = migration_inputs(Some(&source_root)).await.unwrap();
+        let sources = ReviewedSources::new(
+            Some(&source_root),
+            &inputs.snapshot,
+            inputs.managed_overlay.as_deref(),
+            std::slice::from_ref(&edit),
+        );
         for current in [b"changed\r\n".as_slice(), b"original\n".as_slice()] {
             tokio::fs::write(&source, current).await.unwrap();
             let error =
@@ -661,38 +727,97 @@ mod tests {
             assert_eq!(tokio::fs::read(&source).await.unwrap(), current);
         }
 
+        drop(guard);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
-    #[test]
-    fn migration_observations_include_shadowed_base_files() {
-        let snapshot = PresetSnapshot::builder(shine_core::runtime::PresetSourceKind::External)
-            .base_root("/base")
-            .file("app/demo/shine.toml", b"base metadata".to_vec())
-            .file("app/demo/config.toml", b"base payload".to_vec())
-            .overlay_root("/overlay")
-            .overlay_file("app/demo/shine.toml", b"overlay metadata".to_vec())
+    #[tokio::test]
+    async fn migration_candidate_validates_bun_dependencies_in_the_scripts_layer() {
+        use shine_core::runtime::PresetSourceKind;
+        let metadata = b"[[files]]\nsource='run.ts'\nruntime='bun'\nenv=['DEMO_VALUE=ALIAS']\n[files.permissions]\nschema_version=1\nenvironment=[{name='DEMO_VALUE',sensitivity='plain'}]\n";
+        for same_layer in [false, true] {
+            let mut builder = PresetSnapshot::builder(PresetSourceKind::External)
+                .base_root("/base")
+                .overlay_root("/overlay")
+                .overlay_file("shell/demo/shine.toml", metadata.to_vec())
+                .overlay_file_with_executable("shell/demo/run.ts", b"// fixture".to_vec(), true);
+            builder = if same_layer {
+                builder.overlay_file("shell/demo/package.json", b"{}".to_vec())
+            } else {
+                builder.file("shell/demo/package.json", b"{}".to_vec())
+            };
+            let snapshot = builder.build();
+            let mut plan = plan_preset_migration(&snapshot, "test", None, None);
+            assert_eq!(plan.edits.len(), 1);
+            validate_candidate(&snapshot, &mut plan).await.unwrap();
+            assert_eq!(plan.edits.len(), usize::from(!same_layer));
+            assert_eq!(
+                plan.report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "candidate_bun_dependency_policy"),
+                same_layer
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_candidate_report_omits_private_metadata() {
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
+            .base_root("/presets")
+            .file(
+                "app/demo/shine.toml",
+                [
+                    LEGACY_APP_METADATA,
+                    b"requires_admin = 'private-fixture-value'\n",
+                ]
+                .concat(),
+            )
+            .file("app/demo/config.toml", Vec::new())
             .build();
-        let edits = vec![PresetMigrationEdit {
-            logical_path: "app/demo/shine.toml".to_string(),
-            physical_path: PathBuf::from("/overlay/app/demo/shine.toml"),
-            source_layer: "overlay".to_string(),
-            operations: Vec::new(),
-            original: b"overlay metadata".to_vec(),
-            candidate: None,
-        }];
-
-        let observations = migration_source_observations(&snapshot, &edits);
-
-        assert_eq!(observations.len(), 3);
-        assert_eq!(
-            observations.get(&PathBuf::from("/base/app/demo/shine.toml")),
-            Some(&b"base metadata".to_vec())
+        let mut plan = plan_preset_migration(&snapshot, "test", None, None);
+        validate_candidate(&snapshot, &mut plan).await.unwrap();
+        assert!(plan.edits.is_empty());
+        assert!(
+            plan.report
+                .diagnostics
+                .iter()
+                .any(|d| d.target == "app/demo" && d.code == "candidate_invalid_metadata")
         );
-        assert_eq!(
-            observations.get(&PathBuf::from("/overlay/app/demo/shine.toml")),
-            Some(&b"overlay metadata".to_vec())
+        assert!(
+            !serde_json::to_string(&plan.report)
+                .unwrap()
+                .contains("private-fixture-value")
         );
+    }
+
+    #[tokio::test]
+    async fn qualified_sys_compatibility_uses_only_the_active_os() {
+        let active = crate::sys::detect_os_id().await.unwrap();
+        let legacy = b"version=1\n[[items]]\nid='demo'\n";
+        let current = b"version=2\n[[items]]\nid='demo'\n";
+        for (metadata, blocked) in [(current.as_slice(), false), (legacy.as_slice(), true)] {
+            let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
+                .base_root("/presets")
+                .file(format!("sys/{active}/shine.toml"), metadata.to_vec())
+                .file("sys/inactive-os/shine.toml", legacy.to_vec())
+                .build();
+            let targeted = compatibility_from_snapshot(&snapshot, &[], Some("sys/demo"))
+                .await
+                .unwrap();
+            assert_eq!(compatibility_required(&targeted), blocked);
+            let global = compatibility_from_snapshot(&snapshot, &[], None)
+                .await
+                .unwrap();
+            assert!(
+                global
+                    .report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.target.starts_with("sys/inactive-os")
+                        && d.code == "sys_v1_manual_migration_required")
+            );
+        }
     }
 
     #[test]

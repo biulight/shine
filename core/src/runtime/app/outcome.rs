@@ -116,6 +116,7 @@ impl AppFileReportContext {
 
 /// Successful explicit refresh decisions; other lifecycle actions are not refresh results.
 pub(super) enum RefreshChange {
+    ReceiptUpdated,
     Installed,
     Unchanged,
     UserModified,

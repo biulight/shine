@@ -43,10 +43,6 @@ impl HostError {
         self.kind == std::io::ErrorKind::NotFound
     }
 
-    pub(in crate::runtime) fn is_not_directory(&self) -> bool {
-        self.kind == std::io::ErrorKind::NotADirectory
-    }
-
     pub fn into_anyhow(self, context: &'static str) -> anyhow::Error {
         self.error.context(context)
     }
@@ -90,6 +86,15 @@ pub trait FileSystemObservationHost {
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, HostError>> + Send + 'a>>;
 }
 
+/// Additional read-only capability for consumers that capture preset sources.
+pub trait PresetTreeHost: FileSystemObservationHost {
+    /// Enumerate the selected tree and obtain bytes and executable mode from each open regular file.
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>>;
+}
+
 /// Filesystem mutation capability. Security planners deliberately bind only
 /// [`FileSystemObservationHost`].
 pub trait FileSystemHost: FileSystemObservationHost {
@@ -111,13 +116,12 @@ pub trait FileSystemHost: FileSystemObservationHost {
         &'a self,
         path: &'a Path,
         bytes: &'a [u8],
-        _previous: &'a Path,
+        previous: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
-        self.write_atomic(path, bytes)
+        self.replace_profile_like(path, bytes, previous)
     }
 
-    /// Replace a generated artifact with source-profile security; unlike recovery delivery,
-    /// this may replace an existing destination. Unix callers prepare its mode before writing.
+    /// Publish profile bytes with source-profile security. May replace an existing destination.
     fn replace_profile_like<'a>(
         &'a self,
         path: &'a Path,
@@ -142,6 +146,14 @@ pub trait FileSystemHost: FileSystemObservationHost {
         &'a self,
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>>;
+
+    /// Optional cache cleanup. Hosts without an atomic empty-directory removal leave it in place.
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn remove_dir_all<'a>(
         &'a self,
@@ -372,6 +384,7 @@ pub enum RuntimeEvent {
         source: super::SelectionSource,
     },
     SysBootstrapOutcome(super::SysItemOutcome),
+    SysBootstrapProfileOutcome(super::SysItemOutcome),
     SysBootstrapItemStart {
         item_id: String,
         label: String,
@@ -408,6 +421,20 @@ pub trait RuntimeInteraction {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealHost;
+
+impl crate::runtime::PresetTreeHost for RealHost {
+    fn read_preset_tree<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>> {
+        let root = root.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || super::preset_tree::read_real(&root))
+                .await
+                .map_err(|e| HostError::new(std::io::ErrorKind::Other, e))?
+        })
+    }
+}
 
 impl FileSystemObservationHost for RealHost {
     fn canonicalize<'a>(
@@ -526,7 +553,7 @@ impl FileSystemHost for RealHost {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     fn replace_profile_like<'a>(
         &'a self,
         path: &'a Path,
@@ -574,6 +601,25 @@ impl FileSystemHost for RealHost {
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
         Box::pin(async move { tokio::fs::remove_file(path).await.map_err(HostError::io) })
+    }
+
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            match tokio::fs::remove_dir(path).await {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    Ok(())
+                }
+                result => result.map_err(HostError::io),
+            }
+        })
     }
 
     fn remove_dir_all<'a>(
@@ -1019,23 +1065,22 @@ struct WindowsNrptQuery {
 async fn inspect_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<SplitDnsState> {
     let marker = split_dns_marker(&request.item_id);
     let query = format!(
-        "$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{}'}} | ForEach-Object {{[PSCustomObject]@{{Comment=$_.Comment;Namespace=@($_.Namespace | ForEach-Object {{$_.ToString()}});NameServers=@($_.NameServers | ForEach-Object {{$_.ToString()}})}}}}); [PSCustomObject]@{{Rules=@($rules)}} | ConvertTo-Json -Compress -Depth 3",
+        "$ErrorActionPreference='Stop'; $rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{}'}} | ForEach-Object {{[PSCustomObject]@{{Comment=$_.Comment;Namespace=@($_.Namespace | ForEach-Object {{$_.ToString()}});NameServers=@($_.NameServers | ForEach-Object {{$_.ToString()}})}}}}); [PSCustomObject]@{{Rules=@($rules)}} | ConvertTo-Json -Compress -Depth 3",
         powershell_quote(&marker),
     );
     let output = tokio::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &query])
         .output()
         .await?;
-    if !output.status.success() {
-        return Ok(SplitDnsState::default());
-    }
-    decode_windows_split_dns_state(request, &output.stdout)
+    decode_windows_split_dns_state(request, output.status, &output.stdout)
 }
 
 pub(super) fn decode_windows_split_dns_state(
     request: &SplitDnsRequest,
+    status: std::process::ExitStatus,
     output: &[u8],
 ) -> anyhow::Result<SplitDnsState> {
+    anyhow::ensure!(status.success(), "Windows NRPT query failed ({status})");
     let marker = split_dns_marker(&request.item_id);
     let query: WindowsNrptQuery = serde_json::from_slice(output)?;
     if query.rules.is_empty() {
@@ -1074,7 +1119,7 @@ async fn apply_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
-        "$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -eq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}; Add-DnsClientNrptRule -Namespace '{namespace}' -NameServers @({servers}) -Comment '{marker}' | Out-Null",
+        "$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{marker}'}}); $settings=@{{Namespace='{namespace}';NameServers=@({servers});Comment='{marker}'}}; if($rules.Count -eq 0){{Add-DnsClientNrptRule @settings | Out-Null}} elseif($rules.Count -eq 1){{Set-DnsClientNrptRule -Name $rules[0].Name @settings}} else {{throw 'Multiple NRPT rules have the same Shine marker'}}",
         marker = powershell_quote(&marker),
         namespace = powershell_quote(&request.resource.display().to_string()),
     );
@@ -1083,7 +1128,7 @@ async fn apply_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()
 
 async fn remove_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()> {
     let marker = powershell_quote(&split_dns_marker(&request.item_id));
-    elevated_powershell(&format!("$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -eq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}")).await
+    elevated_powershell(&format!("$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}")).await
 }
 
 async fn elevated_powershell(script: &str) -> anyhow::Result<()> {
@@ -1272,17 +1317,54 @@ mod tests {
         )
         .await
         .expect("snapshot capture opened a FIFO");
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("inspecting preset entry")
-        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("inspecting preset entry"));
         assert!(fifo.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn staged_shell_profile_inherits_private_mode_before_final_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shine-profile-mode-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let rollback = dir.join("profile.rollback");
+        let destination = dir.join("profile");
+        tokio::fs::write(&rollback, b"old").await.unwrap();
+        tokio::fs::set_permissions(&rollback, std::fs::Permissions::from_mode(0o400))
+            .await
+            .unwrap();
+        RealHost
+            .write_profile_like(&destination, b"new", &rollback)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::metadata(&destination)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_directory_cleanup_preserves_a_child_added_after_inspection() {
+        let dir = std::env::temp_dir().join(format!("shine-prune-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        assert!(RealHost.read_dir(&dir).await.unwrap().is_empty());
+        let child = dir.join("personal");
+        tokio::fs::write(&child, b"keep").await.unwrap();
+        RealHost.remove_dir_if_empty(&dir).await.unwrap();
+        assert_eq!(tokio::fs::read(&child).await.unwrap(), b"keep");
+        tokio::fs::remove_file(child).await.unwrap();
+        RealHost.remove_dir_if_empty(&dir).await.unwrap();
+        assert!(!dir.exists());
+        RealHost.remove_dir_if_empty(&dir).await.unwrap();
+    }
 
     fn shell_probe(script: &str, paths: &[&Path]) -> ProcessRequest {
         let mut args = vec!["-c".into(), script.into(), "probe".into()];

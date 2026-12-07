@@ -53,13 +53,27 @@ pub fn extract_block_with_newline<'a>(content: &'a str, sentinel: &Sentinel) -> 
 /// deliberately looks for a literal `"\n\n"` tail. CRLF bytes elsewhere in
 /// `content` are left untouched (this function never rewrites line endings).
 pub fn remove_block_bytewise(content: &str, sentinel: &Sentinel) -> String {
-    let Some(start) = content.find(sentinel.start) else {
-        return content.to_string();
+    let Some(range) = block_removal_range(content, sentinel) else {
+        return content.to_owned();
     };
-    let Some(end_marker) = content.find(sentinel.end) else {
-        return content.to_string();
-    };
-    let end_marker = end_marker + sentinel.end.len();
+    format!("{}{}", &content[..range.start], &content[range.end..])
+}
+
+pub(crate) fn block_removal_range(
+    content: &str,
+    sentinel: &Sentinel,
+) -> Option<std::ops::Range<usize>> {
+    let start = content.find(sentinel.start)?;
+    let end_marker = start + content[start..].find(sentinel.end)? + sentinel.end.len();
+    Some(expand_removal_range(content, start..end_marker))
+}
+
+pub(crate) fn expand_removal_range(
+    content: &str,
+    range: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let start = range.start;
+    let end_marker = range.end;
     let end = if content[end_marker..].starts_with("\r\n") {
         end_marker + 2
     } else if content[end_marker..].starts_with('\n') {
@@ -72,7 +86,7 @@ pub fn remove_block_bytewise(content: &str, sentinel: &Sentinel) -> String {
     } else {
         start
     };
-    format!("{}{}", &content[..block_start], &content[end..])
+    block_start..end
 }
 
 /// Line-based block removal (`sys::profile`'s semantics).
@@ -185,6 +199,19 @@ mod tests {
             remove_block_bytewise(content, &SENTINEL),
             remove_block_linewise(content, &SENTINEL)
         );
+    }
+
+    #[test]
+    fn linewise_removal_preserves_blank_lines_and_final_newline() {
+        for (content, expected) in [
+            ("no sentinel here\n", "no sentinel here\n"),
+            ("before\n\nSTART\nbody\nEND\nafter\n", "before\n\nafter\n"),
+            ("before\r\nafter\r\n", "before\nafter\n"),
+            ("before\nSTART\nbody\nEND\nafter\n", "before\nafter\n"),
+            ("before\nSTART\nbody\nEND\nafter", "before\nafter"),
+        ] {
+            assert_eq!(remove_block_linewise(content, &SENTINEL), expected);
+        }
     }
 
     #[test]

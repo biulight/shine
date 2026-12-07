@@ -1,9 +1,6 @@
 //! Ordered CLI observations. All domains read from the same captured preset source.
 use super::*;
-use shine_core::{
-    lifecycle::LifecycleResultV1,
-    runtime::{AppFileInspection, SysUpdateRow},
-};
+use shine_core::{lifecycle::LifecycleResultV1, runtime::AppFileInspection};
 
 pub(super) struct UpdateInputs {
     pub shell_rows: Vec<ShellRow>,
@@ -11,7 +8,8 @@ pub(super) struct UpdateInputs {
     pub app_rows: Vec<AppRow>,
     pub app_lifecycle: LifecycleResultV1,
     pub app_inspections: Vec<AppFileInspection>,
-    pub update_sys: Vec<SysUpdateRow>,
+    pub destination_conflicts: BTreeMap<String, Vec<std::path::PathBuf>>,
+    pub sys: shine_core::frontend::SysInspection,
     pub missing_sources: Vec<(String, String)>,
 }
 pub(super) struct StatusInputs {
@@ -25,7 +23,7 @@ pub(super) struct InventoryInputs {
     pub installed_shell: Vec<String>,
     pub installed_app: Vec<String>,
     pub installed_sys: Vec<String>,
-    pub missing_sources: Vec<(String, String)>,
+    pub missing_sources: Result<Vec<(String, String)>>,
 }
 
 async fn build_update_app_rows(
@@ -77,10 +75,28 @@ pub(super) async fn collect_update(
         .context("loading active App Presets for update")?;
     let (app_rows, app_lifecycle, app_inspections) =
         build_update_app_rows(service, &cats, run_generators).await?;
-    let update_sys = sys::managed_inspection(service)
+    let conflicts = app_inspections
+        .iter()
+        .filter(|file| file.status == FileStatus::DestinationConflict);
+    // A file without a receipt can be new to an installed category, or belong
+    // to an uninstalled preset that happens to declare the same destination.
+    let installed = if conflicts.clone().any(|file| file.manifest_entry.is_none()) {
+        crate::core_runtime::installed_app_categories(service).await?
+    } else {
+        Vec::new()
+    };
+    let mut destination_conflicts = BTreeMap::<_, Vec<_>>::new();
+    for file in conflicts {
+        if file.manifest_entry.is_some() || installed.contains(&file.category.name) {
+            destination_conflicts
+                .entry(file.category.name.clone())
+                .or_default()
+                .push(file.file.source_rel.clone());
+        }
+    }
+    let sys = sys::managed_inspection(service)
         .await
-        .context("checking managed Sys Presets for update")?
-        .updates;
+        .context("checking managed Sys Presets for update")?;
     let missing_sources = missing_app_sources(service).await?;
     Ok(UpdateInputs {
         shell_rows,
@@ -88,7 +104,8 @@ pub(super) async fn collect_update(
         app_rows,
         app_lifecycle,
         app_inspections,
-        update_sys,
+        destination_conflicts,
+        sys,
         missing_sources,
     })
 }
@@ -125,16 +142,7 @@ pub(super) async fn collect_inventory(service: &ConfiguredFrontend) -> Result<In
         .map_err(FrontendServiceError::into_source)?;
     let installed_shell = installed_shell_categories_from_inventory(&shell_inventory);
 
-    let installed_app = match service
-        .inventory(InventoryRequest::for_kind(CapabilityKindV1::App))
-        .await
-    {
-        Ok(report) => installed_app_categories_from_inventory(&report),
-        Err(error) if error.diagnostic().code == "frontend_inventory_app_source_failed" => {
-            Vec::new()
-        }
-        Err(error) => return Err(error.into_source()),
-    };
+    let installed_app = crate::core_runtime::installed_app_categories(service).await?;
 
     let os_id = sys::detect_os_id().await?;
     let sys_inventory = service
@@ -147,7 +155,7 @@ pub(super) async fn collect_inventory(service: &ConfiguredFrontend) -> Result<In
         .map_err(FrontendServiceError::into_source)?;
     let installed_sys = installed_sys_items_from_inventory(&sys_inventory);
 
-    let missing_sources = missing_app_sources(service).await?;
+    let missing_sources = missing_app_sources(service).await;
     let installed_shell = sorted_names(installed_shell);
     let installed_app = sorted_names(installed_app);
     let installed_sys = sorted_names(installed_sys);

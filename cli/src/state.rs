@@ -10,6 +10,14 @@ use std::pin::Pin;
 const UPDATE_CACHE_FILE: &str = "update-check.json";
 
 pub async fn handle_migrate(config: &Config, dry_run: bool) -> Result<()> {
+    migrate_with_workspace(config, None, dry_run).await
+}
+
+pub(crate) async fn migrate_with_workspace(
+    config: &Config,
+    workspace: Option<&Path>,
+    dry_run: bool,
+) -> Result<()> {
     let schema_version = config.schema_version;
     if schema_version > CURRENT_RUNTIME_SCHEMA_VERSION {
         bail!(
@@ -22,7 +30,8 @@ pub async fn handle_migrate(config: &Config, dry_run: bool) -> Result<()> {
     // Validate every file in the migration scope before applying any cleanup
     // or recipient rewrite so one malformed legacy recipient cannot leave a
     // partially migrated global/project/workspace set.
-    let targets = inspect_recipient_targets(config).await?;
+    let workspace = crate::env::workspace::find_workspace_optional(workspace)?;
+    let targets = inspect_recipient_targets(config, workspace).await?;
 
     let steps = pending_steps(schema_version);
     if steps.is_empty() {
@@ -86,7 +95,9 @@ pub async fn handle_migrate(config: &Config, dry_run: bool) -> Result<()> {
         println!();
         println!(
             "{}",
-            colors::dim("Dry run only. Run `shine state migrate` to apply these changes.")
+            colors::dim(
+                "Dry run only. Repeat this command without --dry-run to apply these changes."
+            )
         );
         return Ok(());
     }
@@ -151,6 +162,7 @@ fn actions_for_step<'a>(
         }
         2 => targets
             .iter()
+            .filter(|target| target.changes.changed)
             .map(|target| {
                 let kind = match target.kind {
                     RecipientFile::Config => "recipient configuration",
@@ -195,25 +207,20 @@ fn config_migration_paths(config: &Config) -> Vec<PathBuf> {
     paths.into_iter().filter(|path| path.is_file()).collect()
 }
 
-fn find_workspace_from_current_dir() -> Option<PathBuf> {
-    let current_dir = std::env::current_dir().ok()?;
-    current_dir
-        .ancestors()
-        .map(|dir| dir.join("shine.workspace.toml"))
-        .find(|path| path.is_file())
-}
-
 struct RecipientTarget {
     kind: RecipientFile,
     path: PathBuf,
     changes: RecipientChanges,
 }
 
-async fn inspect_recipient_targets(config: &Config) -> Result<Vec<RecipientTarget>> {
+async fn inspect_recipient_targets(
+    config: &Config,
+    workspace: Option<PathBuf>,
+) -> Result<Vec<RecipientTarget>> {
     let configs = config_migration_paths(config)
         .into_iter()
         .map(|path| (RecipientFile::Config, path));
-    let workspace = find_workspace_from_current_dir().map(|path| (RecipientFile::Workspace, path));
+    let workspace = workspace.map(|path| (RecipientFile::Workspace, path));
     let mut targets = Vec::new();
     for (kind, path) in configs.chain(workspace) {
         let changes = kind.inspect(&path).await.with_context(|| {
@@ -252,7 +259,11 @@ impl RecipientFile {
         let mut document = parse_migration_document(&contents, path)?;
         let changes = match self {
             Self::Config => migrate_recipients(document.as_table_mut(), "gpg_key_id")?,
-            Self::Workspace => migrate_workspace_document(&mut document)?,
+            Self::Workspace => {
+                let changes = migrate_workspace_document(&mut document)?;
+                crate::env::workspace::validate_migrated_workspace(path, &document)?;
+                changes
+            }
         };
         Ok((document, changes))
     }
@@ -305,7 +316,7 @@ fn migrate_workspace_document(document: &mut toml_edit::DocumentMut) -> Result<R
         }
     }
     if version < 2 {
-        document["version"] = toml_edit::value(2);
+        set_version(document, "version", 2);
         changes.changed = true;
     }
     Ok(changes)
@@ -345,7 +356,8 @@ fn migrate_age_recipients(table: &mut dyn toml_edit::TableLike) -> Result<usize>
     for value in recipients.iter_mut() {
         let recipient = value
             .as_str()
-            .context("age_recipients entries must be strings")?;
+            .context("age_recipients entries must be strings")?
+            .trim();
         if recipient.starts_with("age1se1") {
             let tagged = crate::secret::secure_enclave_recipient_to_tag(recipient)?;
             let decor = value.decor().clone();
@@ -406,10 +418,21 @@ async fn save_runtime_schema_state(config: &Config) -> Result<()> {
             "runtime configuration changed to a newer schema; retry with a compatible Shine version"
         );
     }
-    document["schema_version"] = toml_edit::value(i64::from(CURRENT_RUNTIME_SCHEMA_VERSION));
-    document["last_cleared_schema_version"] =
-        toml_edit::value(i64::from(CURRENT_RUNTIME_SCHEMA_VERSION));
+    let version = i64::from(CURRENT_RUNTIME_SCHEMA_VERSION);
+    set_version(&mut document, "schema_version", version);
+    set_version(&mut document, "last_cleared_schema_version", version);
     crate::persist::atomic_write_private(&path, document.to_string().as_bytes()).await
+}
+
+fn set_version(document: &mut toml_edit::DocumentMut, key: &str, version: i64) {
+    let mut value = toml_edit::Value::from(version);
+    if let Some(old) = document.get(key).and_then(toml_edit::Item::as_value) {
+        if old.as_integer() == Some(version) {
+            return;
+        }
+        *value.decor_mut() = old.decor().clone();
+    }
+    document[key] = toml_edit::Item::Value(value);
 }
 
 #[cfg(test)]
@@ -704,6 +727,26 @@ mod tests {
         assert!(content.contains("age1phone1example"));
         assert!(!content.contains(LEGACY_RECIPIENT));
         fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_recognizes_padded_legacy_age_recipients() {
+        let dir = make_temp_dir().await;
+        let path = dir.join("config.toml");
+        let original = format!(
+            "age_recipients = [\n  ' {LEGACY_RECIPIENT}', # leading\n  '{LEGACY_RECIPIENT} ', # trailing\n  ' other ', # untouched\n]\n"
+        );
+        fs::write(&path, &original).await.unwrap();
+        let target = RecipientFile::Config;
+        assert_eq!(target.inspect(&path).await.unwrap().age_count, 2);
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), original);
+        assert_eq!(target.apply(&path).await.unwrap().age_count, 2);
+        let text = fs::read_to_string(&path).await.unwrap();
+        assert_eq!(text.matches(TAGGED_RECIPIENT).count(), 2);
+        assert!(text.contains("# leading") && text.contains("# trailing"));
+        assert!(text.contains("' other ', # untouched"));
+        assert!(!target.inspect(&path).await.unwrap().changed);
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]

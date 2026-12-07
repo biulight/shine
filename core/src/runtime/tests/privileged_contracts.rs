@@ -104,6 +104,12 @@ impl FileSystemHost for LockedHost {
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
         self.inner.remove_file(path)
     }
+    fn remove_dir_if_empty<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        self.inner.remove_dir_if_empty(path)
+    }
     fn remove_dir_all<'a>(
         &'a self,
         path: &'a Path,
@@ -254,7 +260,7 @@ pub(crate) async fn check_backup_boundaries(
     assert!(!host.held.load(Ordering::SeqCst));
     assert_backup_retained(&host).await;
 
-    // Uninstall restoration errors propagate after removal, preserving backup bytes.
+    // A failed backup replacement preserves both the managed file and its original.
     host.inner.put_file(&destination, b"managed".to_vec());
     host.inner.fail_rename_after(&backup, &destination, 0);
     let entry = AppEntry {
@@ -271,6 +277,7 @@ pub(crate) async fn check_backup_boundaries(
         "privileged move"
     );
     assert!(!host.held.load(Ordering::SeqCst));
-    assert_backup_retained(&host).await;
+    assert_eq!(host.inner.read(&destination).await.unwrap(), b"managed");
+    assert_eq!(host.inner.read(&backup).await.unwrap(), b"original");
     let _guard = host.inner.acquire_privileged_operation().await.unwrap();
 }

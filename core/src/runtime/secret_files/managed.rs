@@ -226,8 +226,7 @@ impl<H> CoreRuntime<H> {
         let snapshot_sha256 = crate::digest::sha256_hex(&serde_json::to_vec(
             &self
                 .presets()
-                .files()
-                .iter()
+                .iter_files()
                 .filter(|(p, _)| p.starts_with(&prefix))
                 .collect::<BTreeMap<_, _>>(),
         )?);
@@ -316,14 +315,21 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &AppPlanRequest,
         plan: &crate::plan::PlanV1,
+        installed_categories: &BTreeSet<String>,
     ) -> Result<Option<PreparedSecrets>> {
         let store = self.observed_secret_store().await?;
-        let categories = if request.operation == LifecycleOperation::Uninstall {
+        let mut categories = if request.operation == LifecycleOperation::Uninstall {
             Vec::new()
         } else {
             self.app_categories(request.target.as_deref())?
         };
-        if store.entries.is_empty() && categories.iter().all(|c| c.secret_files.is_empty()) {
+        if request.operation == LifecycleOperation::Upgrade {
+            categories.retain(|category| installed_categories.contains(&category.name));
+        }
+        let selected = |e: &SecretEntry| request.target.as_ref().is_none_or(|c| c == &e.category);
+        if !store.entries.iter().any(selected)
+            && categories.iter().all(|c| c.secret_files.is_empty())
+        {
             return Ok(None);
         }
         let io = self
@@ -333,11 +339,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             io.state(JOURNAL)?.is_none(),
             "App secret recovery required; run shine app recover"
         );
-        let selected = |e: &&SecretEntry| request.target.as_ref().is_none_or(|c| c == &e.category);
         let mut paths = store
             .entries
             .iter()
-            .filter(selected)
+            .filter(|entry| selected(entry))
             .map(|e| e.target.clone())
             .collect::<Vec<_>>();
         for category in &categories {
@@ -345,6 +350,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 paths.push(self.secret_destination(category, &file.target)?);
             }
         }
+        crate::runtime::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
+            .await?
+            .exclude(self.host(), &paths)
+            .await?;
         let locks = io.lock_paths(&paths)?;
         let mut pending = Vec::new();
         let mut total_plaintext = 0usize;
@@ -496,7 +505,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        for entry in store.entries.iter().filter(selected) {
+        for entry in store.entries.iter().filter(|entry| selected(entry)) {
             if request.operation != LifecycleOperation::Uninstall
                 && (!request.prune_stale
                     || active.contains(&(entry.category.clone(), entry.source.clone())))
@@ -635,7 +644,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         Ok(changed)
     }
 
-    async fn secret_recovery_facts(&self) -> Result<Option<RecoveryFacts>> {
+    async fn pending_secret_journal(&self) -> Result<Option<Journal>> {
         let Some(bytes) = self.secret_journal().await? else {
             return Ok(None);
         };
@@ -647,6 +656,21 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 && journal.rollback == rollback_path(&journal.target),
             "invalid secret recovery contract"
         );
+        Ok(Some(journal))
+    }
+
+    pub(in crate::runtime) async fn pending_secret_file_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .pending_secret_journal()
+            .await?
+            .map(|j| vec![j.target, j.rollback])
+            .unwrap_or_default())
+    }
+
+    async fn secret_recovery_facts(&self) -> Result<Option<RecoveryFacts>> {
+        let Some(journal) = self.pending_secret_journal().await? else {
+            return Ok(None);
+        };
         let store = self.observed_secret_store().await?;
         let receipt = store.entries.iter().find(|e| e.target == journal.target);
         let committed = receipt == journal.desired.as_ref()
@@ -686,18 +710,28 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         // A missing observation is not evidence of ownership. A crash (or failed
         // journal write) after creation leaves an indistinguishable replacement.
         let applied_matches = current == journal.applied;
-        let safe = if committed {
-            desired_matches
-                && applied_matches
-                && (rollback.is_none() || rollback == journal.protected)
-        } else if rollback.is_none() {
-            current == journal.before
-                || current == journal.protected
-                || (journal.before.is_none() && desired_matches && applied_matches)
-        } else {
-            rollback == journal.protected
-                && (current.is_none() || (desired_matches && applied_matches))
-        };
+        let foreign_owner = self
+            .foreign_claims_for_app()
+            .await?
+            .conflict(
+                self.host(),
+                &[journal.target.clone(), journal.rollback.clone()],
+            )
+            .await?
+            .is_some();
+        let safe = !foreign_owner
+            && if committed {
+                desired_matches
+                    && applied_matches
+                    && (rollback.is_none() || rollback == journal.protected)
+            } else if rollback.is_none() {
+                current == journal.before
+                    || current == journal.protected
+                    || (journal.before.is_none() && desired_matches && applied_matches)
+            } else {
+                rollback == journal.protected
+                    && (current.is_none() || (desired_matches && applied_matches))
+            };
         let mut state = SnapshotDigestV1::builder("state:app-secret-recovery-v2");
         state.add_observation(
             "facts",
@@ -891,9 +925,9 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     pub(crate) async fn inspect_secret_files(
         &self,
         categories: &[AppCategory],
+        store: &SecretStore,
     ) -> Result<Vec<crate::runtime::AppFileInspection>> {
         use crate::runtime::{AppFileInspection, InspectionChange, InspectionFileStatus as Status};
-        let store = self.observed_secret_store().await?;
         let mut result = Vec::new();
         for category in categories {
             for file in &category.secret_files {

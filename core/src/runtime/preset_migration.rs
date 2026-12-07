@@ -116,7 +116,7 @@ pub fn plan_preset_migration(
     let mut diagnostics = Vec::new();
     let mut categories = BTreeSet::new();
 
-    for logical in snapshot.files().keys() {
+    for logical in snapshot.paths() {
         let Some(target) = category_target(logical) else {
             continue;
         };
@@ -278,7 +278,8 @@ fn known_builtin_candidate(
     }
     let current = baseline.current.get(logical)?;
     for executable in executable_paths(logical, current) {
-        if snapshot.get(&executable) != baseline.current.get(&executable) {
+        let expected = baseline.current.get(&executable)?;
+        if snapshot.get(&executable) != Some(expected) {
             return None;
         }
     }
@@ -296,7 +297,9 @@ fn executable_paths(logical: &str, current: &[u8]) -> BTreeSet<String> {
     let prefix = logical.trim_end_matches("shine.toml");
     let mut paths = BTreeSet::new();
     let kind = logical.split('/').next().unwrap_or_default();
-    if kind == "shell" {
+    if kind == "app" {
+        collect_app_scripts(&value, prefix, &mut paths);
+    } else if kind == "shell" {
         for file in value
             .get("files")
             .and_then(toml::Value::as_array)
@@ -310,6 +313,39 @@ fn executable_paths(logical: &str, current: &[u8]) -> BTreeSet<String> {
     }
     collect_declared_executables(&value, prefix, &mut paths);
     paths
+}
+
+fn collect_app_scripts(value: &toml::Value, prefix: &str, paths: &mut BTreeSet<String>) {
+    let mut add = |entry: &toml::Value, field: &str| {
+        if let Some(script) = entry.get(field).and_then(toml::Value::as_str) {
+            let path = std::path::Path::new(prefix).join(script);
+            paths.insert(super::path_text::preset_path(&path));
+        }
+    };
+    if let Some(artifact) = value.get("artifact") {
+        add(artifact, "script");
+        add(artifact, "teardown");
+    }
+    for key in ["post_install", "post_upgrade"] {
+        if let Some(hooks) = value.get(key) {
+            match hooks {
+                toml::Value::Array(entries) => {
+                    for entry in entries {
+                        add(entry, "script");
+                    }
+                }
+                entry => add(entry, "script"),
+            }
+        }
+    }
+    if let Some(files) = value.get("files").and_then(toml::Value::as_array) {
+        for generator in files.iter().filter_map(|file| file.get("generator")) {
+            add(generator, "script");
+            if let Some(fallback) = generator.get("fallback") {
+                add(fallback, "script");
+            }
+        }
+    }
 }
 
 fn collect_declared_executables(value: &toml::Value, prefix: &str, paths: &mut BTreeSet<String>) {
@@ -379,65 +415,51 @@ fn plan_app(
         ));
         return;
     };
-    let version = parsed
-        .get("metadata_schema_version")
-        .and_then(toml::Value::as_integer)
-        .unwrap_or(1);
-    if version > 3 {
+    let Some(version) = app_schema_version(&parsed) else {
+        diagnostics.push(diagnostic(
+            PresetMigrationSeverityV1::Blocker,
+            "invalid_app_metadata",
+            target,
+            "metadata_schema_version must be an unsigned integer",
+        ));
+        return;
+    };
+    if !(1..=super::app_metadata::CURRENT_METADATA_SCHEMA_VERSION).contains(&version) {
         diagnostics.push(diagnostic(
             PresetMigrationSeverityV1::Blocker,
             "unsupported_app_metadata_schema",
             target,
-            "App metadata is newer than this Shine supports",
+            "App metadata schema version is outside the supported range",
         ));
         return;
     }
     let category = target.strip_prefix("app/").unwrap_or_default();
-    let mut changed = false;
     let mut operations = Vec::new();
     if version < 2 {
         document
             .as_table_mut()
             .insert("metadata_schema_version", value(2));
-        changed = true;
         operations.push("set_app_metadata_schema_v2".to_string());
     }
     for key in ["post_install", "post_upgrade"] {
-        let hook = parsed.get(key);
-        let single_match = hook
-            .is_some_and(|value| value.is_table() && is_recursive_artifact_hook(value, category));
-        let indices = recursive_hook_indices(hook, category);
-        let has_array_matches = !indices.is_empty();
-        if single_match {
-            document.remove(key);
-            changed = true;
-        } else if has_array_matches
-            && let Some(array) = document
-                .get_mut(key)
-                .and_then(Item::as_value_mut)
-                .and_then(Value::as_array_mut)
-        {
-            for index in indices.into_iter().rev() {
-                array.remove(index);
+        let removed = match remove_recursive_hooks(&mut document, key, category) {
+            Ok(removed) => removed,
+            Err(message) => {
+                diagnostics.push(diagnostic(
+                    PresetMigrationSeverityV1::Blocker,
+                    "invalid_app_metadata",
+                    target,
+                    &format!("{key}: {message}"),
+                ));
+                return;
             }
-            if array.is_empty() {
-                document.remove(key);
-            }
-            changed = true;
-        }
-        if single_match || has_array_matches {
+        };
+        if removed {
             operations.push("remove_recursive_artifact_hook".to_string());
-            diagnostics.push(diagnostic(
-                PresetMigrationSeverityV1::Advisory,
-                "recursive_artifact_hook_removed",
-                target,
-                "the recursive artifact hook was removed; artifact application is now an explicit operation",
-            ));
         }
     }
     match env::migrate("app", &mut document) {
         Ok(true) => {
-            changed = true;
             operations.push("structure_env_declarations".to_string());
         }
         Ok(false) => {}
@@ -447,7 +469,11 @@ fn plan_app(
             return;
         }
     }
-    if changed {
+    if !operations.is_empty() {
+        let removed_hook = operations
+            .iter()
+            .any(|op| op == "remove_recursive_artifact_hook");
+        let before = edits.len();
         push_edit(
             snapshot,
             logical,
@@ -457,31 +483,88 @@ fn plan_app(
             edits,
             diagnostics,
         );
+        if edits.len() > before && removed_hook {
+            diagnostics.push(diagnostic(
+                PresetMigrationSeverityV1::Advisory,
+                "recursive_artifact_hook_removed",
+                target,
+                "the recursive artifact hook was removed; artifact application is now an explicit operation",
+            ));
+        }
     }
 }
 
-fn recursive_hook_indices(value: Option<&toml::Value>, category: &str) -> Vec<usize> {
-    value
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, hook)| is_recursive_artifact_hook(hook, category).then_some(index))
-        .collect()
-}
-
-fn is_recursive_artifact_hook(hook: &toml::Value, category: &str) -> bool {
-    let command = hook.get("command").and_then(toml::Value::as_str);
-    let args = hook
-        .get("args")
-        .and_then(toml::Value::as_array)
-        .map(|args| {
-            args.iter()
-                .filter_map(toml::Value::as_str)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    command == Some("shine") && args == ["app", "artifact", "apply", category]
+fn remove_recursive_hooks(
+    document: &mut DocumentMut,
+    key: &str,
+    category: &str,
+) -> Result<bool, &'static str> {
+    let Some(item) = document.get_mut(key) else {
+        return Ok(false);
+    };
+    let matches = |hook: &dyn toml_edit::TableLike| -> Result<bool, &'static str> {
+        if hook.get("command").and_then(Item::as_str) != Some("shine") {
+            return Ok(false);
+        }
+        super::app_metadata::check_command_hook_fields(
+            hook.contains_key("script"),
+            hook.contains_key("runtime"),
+        )?;
+        let Some(args) = hook.get("args") else {
+            return Ok(false);
+        };
+        let args = args
+            .as_array()
+            .ok_or("App hook args must be an array of strings")?;
+        if args.iter().any(|arg| arg.as_str().is_none()) {
+            return Err("App hook args must be an array of strings");
+        }
+        Ok(args
+            .iter()
+            .map(Value::as_str)
+            .eq(["app", "artifact", "apply", category].map(Some)))
+    };
+    let empty = match item {
+        Item::ArrayOfTables(tables) => {
+            let before = tables.len();
+            for i in (0..before).rev() {
+                if matches(tables.get(i).expect("existing table index"))? {
+                    tables.remove(i);
+                }
+            }
+            if tables.len() == before {
+                return Ok(false);
+            }
+            tables.is_empty()
+        }
+        Item::Value(Value::Array(array)) => {
+            let before = array.len();
+            for i in (0..before).rev() {
+                if let Some(table) = array.get(i).and_then(Value::as_inline_table)
+                    && matches(table)?
+                {
+                    array.remove(i);
+                }
+            }
+            if array.len() == before {
+                return Ok(false);
+            }
+            array.is_empty()
+        }
+        _ => {
+            let Some(table) = item.as_table_like() else {
+                return Ok(false);
+            };
+            if !matches(table)? {
+                return Ok(false);
+            }
+            true
+        }
+    };
+    if empty {
+        document.remove(key);
+    }
+    Ok(true)
 }
 
 fn plan_shell(
@@ -605,15 +688,17 @@ fn preserve_metadata_line_endings(original: &[u8], candidate: &[u8]) -> Option<V
     Some(bytes)
 }
 
+fn app_schema_version(value: &toml::Value) -> Option<u32> {
+    match value.get("metadata_schema_version") {
+        None => Some(1),
+        Some(version) => version.as_integer()?.try_into().ok(),
+    }
+}
+
 fn metadata_schema_version(logical: &str, bytes: &[u8]) -> Option<u32> {
     let value = toml::from_slice::<toml::Value>(bytes).ok()?;
     if logical.starts_with("app/") {
-        return value
-            .get("metadata_schema_version")
-            .and_then(toml::Value::as_integer)
-            .unwrap_or(1)
-            .try_into()
-            .ok();
+        return app_schema_version(&value);
     }
     if logical.starts_with("sys/") {
         return value
@@ -667,7 +752,7 @@ fn diagnostic_source_layer(snapshot: &PresetSnapshot, target: &str) -> Option<St
         return Some(source_layer(snapshot, &direct).to_string());
     }
     if kind == "sys" {
-        for (logical, bytes) in snapshot.files() {
+        for (logical, bytes) in snapshot.iter_files() {
             if !logical.starts_with("sys/") || !logical.ends_with("/shine.toml") {
                 continue;
             }
@@ -957,6 +1042,102 @@ source = 'config.toml'
             remove.report.files[0].action,
             PresetMigrationActionV1::RemoveOverride
         );
+    }
+
+    const RELEASED_APP_SCRIPTS: [&str; 6] = [
+        "build.ts",
+        "remove.ts",
+        "install.ts",
+        "upgrade.ts",
+        "generate.ts",
+        "fallback.ts",
+    ];
+    const CURRENT_SCRIPTED_APP: &[u8] = br#"metadata_schema_version = 2
+dest = '~/.demo'
+post_install = { script = 'install.ts' }
+post_upgrade = [{ command = 'echo' }, { script = 'upgrade.ts' }]
+[artifact]
+script = 'build.ts'
+teardown = 'remove.ts'
+[[files]]
+source = 'config'
+[files.generator]
+script = 'generate.ts'
+when_env = 'PRIMARY'
+env = [{ source = 'PRIMARY', sensitivity = 'plain' }]
+[files.generator.fallback]
+script = 'fallback.ts'
+when_env = 'SECONDARY'
+env = [{ source = 'SECONDARY', sensitivity = 'plain' }]
+"#;
+
+    fn released_scripted_app_plan(
+        active_bytes: impl Fn(&'static str) -> Option<&'static [u8]>,
+    ) -> PresetMigrationPlan {
+        let logical = "app/demo/shine.toml";
+        let old = b"dest = '~/.demo'\n";
+        let mut embedded = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file(logical, CURRENT_SCRIPTED_APP.to_vec());
+        let mut active = PresetSnapshot::builder(PresetSourceKind::External)
+            .base_root("/external")
+            .file(logical, old.to_vec());
+        for script in RELEASED_APP_SCRIPTS {
+            let path = format!("app/demo/{script}");
+            embedded = embedded.file(&path, script.as_bytes().to_vec());
+            if let Some(bytes) = active_bytes(script) {
+                active = active.file(path, bytes.to_vec());
+            }
+        }
+        let hashes = BTreeMap::from([(logical.to_owned(), BTreeSet::from([sha256(old)]))]);
+        plan_preset_migration(
+            &active.build(),
+            "test",
+            None,
+            Some(PresetMigrationBaseline {
+                current: &embedded.build(),
+                legacy_metadata_sha256: &hashes,
+            }),
+        )
+    }
+
+    #[test]
+    fn matching_direct_app_scripts_allow_released_metadata_rebase() {
+        let plan = released_scripted_app_plan(|script| Some(script.as_bytes()));
+        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(
+            plan.edits[0].operations,
+            ["rebase_released_builtin_metadata"]
+        );
+        assert_eq!(
+            plan.edits[0].candidate.as_deref(),
+            Some(CURRENT_SCRIPTED_APP)
+        );
+    }
+
+    #[test]
+    fn changed_or_missing_direct_app_script_retains_structural_migration() {
+        for affected in RELEASED_APP_SCRIPTS {
+            for replacement in [Some(b"edited script".as_slice()), None] {
+                let plan = released_scripted_app_plan(|script| {
+                    if script == affected {
+                        replacement
+                    } else {
+                        Some(script.as_bytes())
+                    }
+                });
+                assert_eq!(plan.edits.len(), 1, "{affected}");
+                assert_eq!(
+                    plan.edits[0].operations,
+                    ["set_app_metadata_schema_v2"],
+                    "{affected}"
+                );
+                let candidate =
+                    toml::from_slice::<toml::Value>(plan.edits[0].candidate.as_ref().unwrap())
+                        .unwrap();
+                assert_eq!(candidate["metadata_schema_version"].as_integer(), Some(2));
+                assert!(candidate.get("artifact").is_none());
+            }
+        }
     }
 
     #[test]

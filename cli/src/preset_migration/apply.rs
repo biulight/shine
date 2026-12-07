@@ -15,53 +15,68 @@ struct BackupEntry<'a> {
     mode: Option<u32>,
 }
 
-pub(super) fn migration_source_observations(
-    snapshot: &PresetSnapshot,
-    edits: &[PresetMigrationEdit],
-) -> BTreeMap<PathBuf, Vec<u8>> {
-    let targets = edits
-        .iter()
-        .map(|edit| {
-            edit.logical_path
-                .split('/')
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .collect::<BTreeSet<_>>();
-    snapshot
-        .source_files()
-        .filter(|(logical, _)| {
-            let target = logical.split('/').take(2).collect::<Vec<_>>().join("/");
-            targets.contains(&target)
-        })
-        .filter_map(|(_, file)| {
-            file.origin
-                .physical_path
-                .as_ref()
-                .map(|path| (path.clone(), file.bytes.clone()))
-        })
-        .collect()
+pub(super) struct ReviewedSources<'a> {
+    path: Option<&'a Path>,
+    snapshot: &'a PresetSnapshot,
+    managed_overlay: Option<&'a Path>,
+    categories: BTreeSet<&'a str>,
 }
 
-pub(super) async fn ensure_sources_unchanged(sources: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
-    for (path, original) in sources {
-        let current = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("reading {} after review", path.display()))?;
-        if current != *original {
-            bail!("Preset source changed after review");
+impl<'a> ReviewedSources<'a> {
+    pub(super) fn new(
+        path: Option<&'a Path>,
+        snapshot: &'a PresetSnapshot,
+        managed_overlay: Option<&'a Path>,
+        edits: &'a [PresetMigrationEdit],
+    ) -> Self {
+        Self {
+            path,
+            snapshot,
+            managed_overlay,
+            categories: edits
+                .iter()
+                .filter_map(|edit| category_key(&edit.logical_path))
+                .collect(),
         }
     }
-    Ok(())
+
+    fn members<'b>(
+        &'b self,
+        snapshot: &'b PresetSnapshot,
+    ) -> impl Iterator<Item = (&'b String, &'b shine_core::runtime::PresetFile)> {
+        snapshot.source_files().filter(|(logical, _)| {
+            category_key(logical).is_some_and(|category| self.categories.contains(category))
+        })
+    }
+
+    async fn recheck(&self) -> Result<()> {
+        let fresh = migration_inputs(self.path)
+            .await
+            .context("rechecking reviewed Preset sources")?;
+        if self.managed_overlay != fresh.managed_overlay.as_deref()
+            || !self
+                .members(self.snapshot)
+                .eq(self.members(&fresh.snapshot))
+        {
+            bail!("Preset source changed after review");
+        }
+        Ok(())
+    }
+}
+
+fn category_key(logical: &str) -> Option<&str> {
+    logical
+        .match_indices('/')
+        .nth(1)
+        .map(|(end, _)| &logical[..end])
 }
 
 pub(super) async fn create_backup_set(
     shine_dir: &Path,
     edits: &[PresetMigrationEdit],
-    sources: &BTreeMap<PathBuf, Vec<u8>>,
+    sources: &ReviewedSources<'_>,
 ) -> Result<PathBuf> {
-    ensure_sources_unchanged(sources).await?;
+    sources.recheck().await?;
     let root = shine_dir
         .join("preset-migration-backups")
         .join(uuid::Uuid::new_v4().to_string());
@@ -89,9 +104,13 @@ pub(super) async fn create_backup_set(
 
 pub(super) async fn apply_edits(
     edits: &[PresetMigrationEdit],
-    sources: &BTreeMap<PathBuf, Vec<u8>>,
+    sources: &ReviewedSources<'_>,
 ) -> Result<()> {
-    ensure_sources_unchanged(sources).await?;
+    sources.recheck().await?;
+    write_reviewed_edits(edits).await
+}
+
+async fn write_reviewed_edits(edits: &[PresetMigrationEdit]) -> Result<()> {
     for edit in edits {
         let current = tokio::fs::read(&edit.physical_path)
             .await

@@ -55,9 +55,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            claims,
         } = planning;
         let root = self.context().presets_dir.join("shell");
         capture_tree_state(self.host(), state, "shell-cache:all".to_string(), &root).await?;
+        let mut paths = Vec::new();
         let mut file_count = 0usize;
         let mut blocked = false;
         if let Some(files) =
@@ -81,6 +83,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     &rollback,
                 )
                 .await?;
+                paths.extend([destination.clone(), rollback.clone()]);
                 blocked |= path_exists(self.host(), &rollback).await?;
                 file_count += 1;
                 if !blocked {
@@ -101,6 +104,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
+        let foreign = claims.conflict(self, &paths).await?.is_some();
+        blocked |= foreign;
         if file_count > 0 && !blocked {
             *typed_launcher_transaction = true;
         }
@@ -116,7 +121,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     PlanActionV1::None
                 },
             )
-            .with_diagnostic_code(if blocked {
+            .with_diagnostic_code(if foreign {
+                "shell_cache_ownership_conflict"
+            } else if blocked {
                 "shell_cache_removal_rollback_occupied"
             } else {
                 "shell_cache_remove_transaction"

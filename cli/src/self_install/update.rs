@@ -37,36 +37,21 @@ async fn handle_captured_update(
     refresh_release: bool,
     run_generators: bool,
 ) -> Result<()> {
+    if let Some(target) = target {
+        return handle_targeted_update(config, &presets, target, verbose, run_generators).await;
+    }
     let compatibility = crate::preset_migration::compatibility_from_snapshot(
         &presets.snapshot,
-        presets.managed_overlay(config),
-        target,
+        &presets.managed_roots,
+        None,
     )
     .await?;
     let migration_required = crate::preset_migration::compatibility_required(&compatibility);
     crate::preset_migration::print_compatibility(&compatibility);
-
-    if target.is_some() || verbose {
+    if verbose {
         crate::config::print_presets_note_with_overlay(config, presets.overlay.as_deref());
     }
-    let frontend = presets.into_frontend(config).await;
-    if let Some(target) = target {
-        info::handle_update_target_with_verbosity(
-            config,
-            frontend?,
-            target,
-            run_generators,
-            verbose,
-        )
-        .await?;
-        if migration_required {
-            bail!(
-                "{}",
-                crate::preset_migration::compatibility_failure_message(&compatibility)
-            );
-        }
-        return Ok(());
-    }
+    let frontend = presets.frontend(config).await;
 
     let generator_overview = verbose && run_generators && !diff;
     let config_updates = async {
@@ -202,6 +187,62 @@ async fn handle_captured_update(
         );
     }
 
+    Ok(())
+}
+
+async fn handle_targeted_update(
+    config: &Config,
+    presets: &UpdatePresets,
+    target: &str,
+    verbose: bool,
+    run_generators: bool,
+) -> Result<()> {
+    use crate::preset_migration::{compatibility_for_categories, compatibility_from_snapshot};
+    // Qualified operands can provide migration guidance even when the installed
+    // source or trust store cannot be loaded. A file alias needs the installed resolver.
+    let early = match crate::preset_migration::qualified_app_shell_category(target) {
+        Some(category) => {
+            let scope = std::collections::BTreeSet::from([category]);
+            let plan = compatibility_for_categories(
+                &presets.snapshot,
+                &presets.managed_roots,
+                Some(&scope),
+            )
+            .await?;
+            Some((scope, plan))
+        }
+        _ => None,
+    };
+    let resolved = async {
+        let frontend = presets.frontend(config).await?;
+        info::ResolvedUpdateTarget::prepare(frontend, target).await
+    }
+    .await;
+    let scope = resolved
+        .as_ref()
+        .ok()
+        .map(info::ResolvedUpdateTarget::categories);
+    let compatibility = match (scope, early) {
+        (Some(scope), Some((hint, plan))) if scope == hint => plan,
+        (Some(scope), _) => {
+            compatibility_for_categories(&presets.snapshot, &presets.managed_roots, Some(&scope))
+                .await?
+        }
+        (None, Some((_, plan))) => plan,
+        (None, None) => {
+            compatibility_from_snapshot(&presets.snapshot, &presets.managed_roots, Some(target))
+                .await?
+        }
+    };
+    crate::preset_migration::print_compatibility(&compatibility);
+    crate::config::print_presets_note_with_overlay(config, presets.overlay.as_deref());
+    info::render_update_target(resolved?, config, target, run_generators, verbose).await?;
+    if crate::preset_migration::compatibility_required(&compatibility) {
+        bail!(
+            "{}",
+            crate::preset_migration::compatibility_failure_message(&compatibility)
+        );
+    }
     Ok(())
 }
 

@@ -5,13 +5,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use shine_core::{
-    lifecycle::LifecycleOperation,
+    lifecycle::{LifecycleOperation, LifecycleStatus},
     plan::{PlanActionV1, PlanV1},
-    runtime::{
-        AppPlanRequest, CoreRuntime, FileSystemHost, RealHost, ShellPlanRequest, SysRunManifest,
-    },
+    runtime::{CoreRuntime, FileSystemHost, RealHost, ShellPlanRequest, SysRunManifest},
 };
 use std::{
+    collections::BTreeSet,
     io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
@@ -82,38 +81,36 @@ fn has_work(plan: PlanV1, domain: &str) -> Result<bool> {
     Ok(plan.steps.iter().any(|s| {
         s.action != PlanActionV1::None
             && !(s.action == PlanActionV1::Preserve
-                && s.target == domain
+                && (s.target == domain
+                    || s.diagnostic_codes
+                        .iter()
+                        .any(|c| c.starts_with("app_cache_retained_for_")))
                 && s.resource.as_deref() == Some("preset-cache"))
     }))
 }
 
-async fn inventory(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -> Result<Work> {
+async fn inventory(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+    os: &str,
+    skipped: &BTreeSet<PathBuf>,
+    keep_shell: bool,
+) -> Result<Work> {
     check_recovery(config)?;
-    let app = has_work(
-        runtime
-            .plan_apps(AppPlanRequest {
-                operation: LifecycleOperation::Uninstall,
-                target: None,
-                purge: true,
-                force: false,
-                prune_stale: false,
-                input_versions: Default::default(),
-            })
-            .await?,
-        "app",
-    )?;
-    let shell = has_work(
-        runtime
-            .plan_shells(ShellPlanRequest {
-                operation: LifecycleOperation::Uninstall,
-                target: None,
-                purge: true,
-                force: false,
-                input_versions: Default::default(),
-            })
-            .await?,
-        "shell",
-    )?;
+    let app = has_work(runtime.inventory_app_uninstall(skipped).await?, "app")?;
+    let shell = !keep_shell
+        && has_work(
+            runtime
+                .plan_shells(ShellPlanRequest {
+                    operation: LifecycleOperation::Uninstall,
+                    target: None,
+                    purge: true,
+                    force: false,
+                    input_versions: Default::default(),
+                })
+                .await?,
+            "shell",
+        )?;
     let mut sys = Vec::new();
     for entry in SysRunManifest::load(&RealHost, config.shine_dir())
         .await?
@@ -136,11 +133,29 @@ async fn inventory(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -
     })
 }
 
-async fn run_domains(config: &Config, work: &Work, dry_run: bool, yes: bool) -> Result<()> {
+async fn run_domains(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+    work: &Work,
+    dry_run: bool,
+    yes: bool,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut skipped = BTreeSet::new();
     if work.app {
-        apps::handle_uninstall_approved(config, None, false, dry_run, yes).await?;
+        let result = apps::uninstall_reviewed(config, None, false, dry_run, yes).await?;
+        for outcome in result.outcomes {
+            if outcome.status == LifecycleStatus::Skipped
+                && outcome.resource.as_deref() == Some("purge")
+                && outcome
+                    .diagnostic_codes
+                    .iter()
+                    .any(|code| code.starts_with("app_cache_retained_for_"))
+            {
+                skipped.insert(runtime.context().presets_dir.join(outcome.target));
+            }
+        }
     }
-    if work.shell {
+    if work.shell && dry_run {
         shells::handle_uninstall_approved(config, None, dry_run, yes).await?;
     }
     for item in &work.sys {
@@ -149,7 +164,7 @@ async fn run_domains(config: &Config, work: &Work, dry_run: bool, yes: bool) -> 
     for proxy in &work.proxies {
         env::proxy::review_self_removal(config, proxy, dry_run, yes).await?;
     }
-    Ok(())
+    Ok(skipped)
 }
 
 // A receipt, grant or fingerprint key is collectible only after its owner is idle.
@@ -157,11 +172,11 @@ async fn run_domains(config: &Config, work: &Work, dry_run: bool, yes: bool) -> 
 const STATE: &[&str] = &[
     "app-secret-manifest.json",
     "app-secret-fingerprint.key",
-    "shell-manifest.toml",
     "sys-manifest.toml",
     "proxy-manifest.toml",
     "trust.toml",
     "ssh-secret-broker.toml",
+    "shell-manifest.toml",
 ];
 const LOCKS: &[&str] = &[
     "app-lifecycle.lock",
@@ -177,7 +192,9 @@ const LOCKS: &[&str] = &[
 struct Cleanup {
     files: Vec<(PathBuf, String)>,
     loaders: Vec<(PathBuf, String, String)>,
-    linked_profiles: Vec<PathBuf>,
+    notices: Vec<String>,
+    programs: receipt::Programs,
+    keep_shell: bool,
     protected_copies: Vec<PathBuf>,
     copies: Vec<receipt::CopyReceipt>,
     config_edits: Vec<(PathBuf, String, String)>,
@@ -215,8 +232,104 @@ impl Cleanup {
     async fn capture(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -> Result<Self> {
         let mut files = Vec::new();
         let mut loaders = Vec::new();
-        let mut linked_profiles = Vec::new();
+        let copies = receipt::load(config)?;
+        let protected_copies = receipt::verify(&copies)?;
+        let programs = receipt::Programs::discover(config, &copies, &protected_copies)?;
+        let mut notices = Vec::new();
+        let mut keep_shell = !programs.last();
+        if programs.last() {
+            runtime.check_previous_sys_profile_recovery(os).await?;
+            let managed = shine_core::runtime::managed_shell_profile_path(
+                &runtime.context().shine_dir,
+                config.shell_type,
+            );
+            if let Some(bytes) = regular_bytes(&managed)?
+                && !runtime.matches_managed_shell_profile(&bytes).await?
+            {
+                keep_shell = true;
+                notices.push(format!(
+                    "Retain modified Shell script: {}. Review manually.",
+                    show(&managed)
+                ));
+            }
+            let sys_paths = shine_core::runtime::sys_profile_block_paths(runtime.context(), os);
+            use shine_core::runtime::ShellType;
+            for shell in ShellType::ALL {
+                for path in shells::shell_config_paths_for_core(&shell, &config.home_dir)? {
+                    if path
+                        .ancestors()
+                        .take_while(|p| *p != config.home_dir)
+                        .any(|p| {
+                            std::fs::symlink_metadata(p).is_ok_and(|m| {
+                                crate::env::workspace::file_groups::platform::is_link(&m)
+                            })
+                        })
+                    {
+                        notices.push(format!(
+                            "Retain linked startup file: {}. Review loading blocks manually.",
+                            show(&path)
+                        ));
+                        keep_shell = true;
+                        continue;
+                    }
+                    let Some(bytes) = regular_bytes(&path)? else {
+                        continue;
+                    };
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        notices.push(format!(
+                            "Retain non-UTF-8 startup file: {}. Review manually.",
+                            show(&path)
+                        ));
+                        keep_shell = true;
+                        continue;
+                    };
+                    let mut desired = text.to_string();
+                    match shine_core::runtime::detach_account_shell_loader(
+                        text,
+                        shell,
+                        &config.home_dir,
+                        config.bin_dir(),
+                    ) {
+                        Ok(Some(clean)) => desired = clean,
+                        Ok(None) => (),
+                        Err(e) => {
+                            keep_shell = true;
+                            notices.push(format!(
+                                "Retain Shell loader in {}: {e}. Review manually.",
+                                show(&path)
+                            ));
+                        }
+                    }
+                    if sys_paths.contains(&path) {
+                        match shine_core::runtime::detach_account_sys_loaders(
+                            &desired,
+                            os,
+                            shell.into(),
+                        ) {
+                            Ok((clean, retained)) => {
+                                desired = clean;
+                                if retained {
+                                    notices.push(format!("Retain modified or legacy Sys loader in {}. Review manually.",show(&path)));
+                                }
+                            }
+                            Err(e) => notices.push(format!(
+                                "Retain Sys loader in {}: {e}. Review manually.",
+                                show(&path)
+                            )),
+                        }
+                    }
+                    if desired != text {
+                        loaders.push((path, shine_core::digest::sha256_hex(&bytes), desired));
+                    }
+                }
+            }
+        }
         for name in STATE {
+            if (keep_shell && matches!(*name, "shell-manifest.toml" | "trust.toml"))
+                || (!programs.last() && *name == "sys-manifest.toml")
+            {
+                continue;
+            }
             let path = config.shine_dir().join(name);
             if let Some(bytes) = regular_bytes(&path)? {
                 if *name == "app-secret-fingerprint.key" {
@@ -234,34 +347,6 @@ impl Cleanup {
         {
             env::broker::load_store(config).await?;
         }
-        // Sys startup loaders always address the default account directory.
-        for path in shine_core::runtime::sys_profile_block_paths(runtime.context(), os)
-            .into_iter()
-            .filter(|_| config.shine_dir() == config.home_dir.join(".shine"))
-        {
-            if std::fs::symlink_metadata(&path)
-                .is_ok_and(|meta| crate::env::workspace::file_groups::platform::is_link(&meta))
-            {
-                linked_profiles.push(path);
-                continue;
-            }
-            if let Some(bytes) = regular_bytes(&path)? {
-                let shell = if path.ends_with(".zshrc") {
-                    "zsh"
-                } else {
-                    "bash"
-                };
-                let text = std::str::from_utf8(&bytes)
-                    .with_context(|| format!("cannot inspect profile {}", show(&path)))?;
-                if let Some(desired) = shine_core::runtime::detach_sys_loader(text, os, Some(shell))
-                    .with_context(|| format!("preserving profile {}", show(&path)))?
-                {
-                    loaders.push((path, shine_core::digest::sha256_hex(&bytes), desired));
-                }
-            }
-        }
-        let copies = receipt::load(config)?;
-        let protected_copies = receipt::verify(&copies)?;
         let mut config_edits = Vec::new();
         let mut paths = vec![config.config_path().to_owned(), config.global_config_path()];
         paths.sort();
@@ -271,10 +356,14 @@ impl Cleanup {
                 let mut doc: toml_edit::DocumentMut = std::str::from_utf8(&bytes)?
                     .parse()
                     .map_err(crate::config::config_parse_error)?;
-                if doc
+                if let Some(dest) = doc
                     .get("self_install_dest")
                     .and_then(toml_edit::Item::as_str)
-                    .is_some_and(|p| copies.iter().any(|c| c.path == Path::new(p)))
+                    && let Some(dir) = path.parent()
+                    && receipt::contains_destination(
+                        &copies,
+                        &crate::config::resolve_config_path(Path::new(dest), dir),
+                    )
                 {
                     doc.remove("self_install_dest");
                     config_edits.push((
@@ -288,21 +377,43 @@ impl Cleanup {
         Ok(Self {
             files,
             loaders,
-            linked_profiles,
+            notices,
+            programs,
+            keep_shell,
             protected_copies,
             copies,
             config_edits,
         })
     }
     fn display(&self) {
-        for path in &self.linked_profiles {
+        for (path, (_, remove)) in &self.programs.paths {
             println!(
-                "Retain linked startup file: {}. Review any Sys loading blocks manually.",
+                "Known program ({}): {}",
+                if *remove { "remove" } else { "retain" },
                 show(path)
             );
         }
+        for warning in &self.programs.warnings {
+            println!(
+                "{}; check the path and retry before removing startup entries.",
+                escape_controls(warning)
+            );
+        }
+        if self.programs.last() {
+            println!("Last known installation: detach recognizable Sys and Shell startup blocks.");
+        } else {
+            println!(
+                "Retain shared startup blocks and scripts. A program remains or discovery is incomplete. After removing the last copy manually, review startup blocks manually."
+            );
+        }
+        if self.keep_shell {
+            println!("Retain Shell installation and its receipts for the preserved startup files.");
+        }
+        for notice in &self.notices {
+            println!("{notice}");
+        }
         for (p, _, _) in &self.loaders {
-            println!("Detach Sys loader: {}", show(p));
+            println!("Detach Shine startup blocks: {}", show(p));
         }
         for (p, _) in &self.files {
             println!(
@@ -329,6 +440,19 @@ impl Cleanup {
     }
 }
 
+// Shell approval can wait for input. Recheck shared dependencies before its first effect.
+pub(crate) async fn check_shell_removal(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+) -> Result<()> {
+    let os = sys::detect_os_id().await?;
+    ensure!(
+        !Cleanup::capture(config, runtime, &os).await?.keep_shell,
+        "shared Shell installation changed during review; retry self uninstall"
+    );
+    Ok(())
+}
+
 async fn legacy_present(config: &Config) -> Result<bool> {
     let os = std::env::consts::OS;
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
@@ -340,7 +464,7 @@ async fn legacy_present(config: &Config) -> Result<bool> {
     )
 }
 
-fn program_handoff(current: &Path, copies: &[receipt::CopyReceipt]) {
+fn program_handoff(current: &Path) {
     // Cargo owns its installation database. A PATH location alone is not provenance.
     let cargo_root = current
         .parent()
@@ -373,24 +497,6 @@ fn program_handoff(current: &Path, copies: &[receipt::CopyReceipt]) {
             show(current)
         );
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        let mut other = std::collections::BTreeSet::new();
-        for dir in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
-            let entry = dir.join(crate::platform::current_executable_name());
-            if let Ok(actual) = entry.canonicalize()
-                && actual != current
-                && actual.is_file()
-                && !copies
-                    .iter()
-                    .any(|c| c.path.canonicalize().is_ok_and(|p| p == actual))
-            {
-                other.insert(entry);
-            }
-        }
-        for entry in other {
-            println!("Additional PATH copy (retained): {}", show(&entry));
-        }
-    }
 }
 
 pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
@@ -399,10 +505,11 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         std::env::var("SUDO_USER").map_or(true, |u| u == "root" || u.is_empty()),
         "run self uninstall as the installation user; domain operations request elevation separately"
     );
-    let config = Config::load_read_only().await?;
-    let runtime = core_runtime::from_config(&config).await?;
+    let mut config = Config::load_read_only().await?;
+    config.defer_shell_loaders = true;
+    check_recovery(&config)?;
+    let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     let os = sys::detect_os_id().await?;
-    let work = inventory(&config, &runtime, &os).await?;
     let preview = Cleanup::capture(&config, &runtime, &os).await?;
     println!(
         "Shine uninstall · configuration {}",
@@ -415,17 +522,16 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         "Keep custom Sys profiles and unrecognized files. Only the listed installation state is collected."
     );
     let legacy = legacy_present(&config).await?;
-    if legacy {
+    let separate_legacy_cleanup = legacy && config.shine_dir() != config.home_dir.join(".shine");
+    if legacy && !separate_legacy_cleanup {
         println!("Stop and remove the retired Shine HTTP user service; keep its published files.");
     }
     preview.display();
-    let current = std::env::current_exe()?.canonicalize()?;
-    let current_tracked = preview
-        .copies
-        .iter()
-        .any(|c| c.path.canonicalize().is_ok_and(|p| p == current));
-    if !current_tracked {
-        program_handoff(&current, &preview.copies);
+    let work = inventory(&config, &runtime, &os, &BTreeSet::new(), preview.keep_shell).await?;
+    let current = &preview.programs.current;
+    let current_tracked = preview.programs.current_tracked;
+    if !current_tracked && preview.protected_copies.is_empty() {
+        program_handoff(current);
     }
     if !preview.protected_copies.is_empty() {
         println!(
@@ -435,7 +541,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             bail!("protected program requires manual removal before cleanup");
         }
     }
-    run_domains(&config, &work, true, false).await?;
+    run_domains(&config, &runtime, &work, true, false).await?;
     #[cfg(windows)]
     if current_tracked {
         println!(
@@ -445,37 +551,68 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             bail!("current program is a removal target; retry from another copy");
         }
     }
+    if separate_legacy_cleanup {
+        let hint = "legacy service is account-wide; verify and run shine clear serve separately";
+        ensure!(dry_run, "{hint}");
+        println!("{hint}");
+    }
     if dry_run {
         return Ok(());
     }
-    if legacy {
-        ensure!(
-            config.shine_dir() == config.home_dir.join(".shine"),
-            "legacy service is account-wide; verify and run shine clear serve separately"
-        );
-    }
-    run_domains(&config, &work, false, yes).await?;
+    let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
     if legacy {
         confirm_removal("Remove the displayed legacy service?", yes)?;
         legacy_serve::handle_uninstall().await?;
     }
-    let runtime = core_runtime::from_config(&config).await?;
+    let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     ensure!(
-        !inventory(&config, &runtime, &os).await?.any(),
+        !inventory(
+            &config,
+            &runtime,
+            &os,
+            &skipped,
+            preview.keep_shell || work.shell
+        )
+        .await?
+        .any(),
         "managed work remains; retry before removing the program"
     );
     ensure!(
         !legacy_present(&config).await?,
         "legacy HTTP service still present; run shine clear serve and retry"
     );
-    let cleanup = Cleanup::capture(&config, &runtime, &os).await?;
+    let mut cleanup = Cleanup::capture(&config, &runtime, &os).await?;
     ensure!(
-        preview.copies == cleanup.copies && cleanup.protected_copies.is_empty(),
+        preview.copies == cleanup.copies
+            && preview.programs == cleanup.programs
+            && preview.keep_shell == cleanup.keep_shell
+            && cleanup.protected_copies.is_empty(),
         "self-installed copies changed; retry"
     );
     if cleanup.any() {
         cleanup.display();
+        if work.shell {
+            println!(
+                "Remove the reviewed Shell installation and its empty receipt before detaching startup blocks."
+            );
+        }
         confirm_removal("Apply the displayed final cleanup?", yes)?;
+        if work.shell {
+            // Never tear down shared dependencies while the final decision is still pending.
+            ensure!(
+                Cleanup::capture(&config, &runtime, &os).await? == cleanup,
+                "installation changed during review; retry"
+            );
+            shells::handle_uninstall_approved(&config, None, false, yes).await?;
+            // The Shell transaction publishes an empty manifest. Allow only that change
+            // to the approved files before rechecking the complete inventory under lock.
+            let path = config.shine_dir().join("shell-manifest.toml");
+            let empty = toml::to_string_pretty(&shine_core::runtime::ShellManifest::default())?;
+            cleanup.files.retain(|(p, _)| *p != path);
+            cleanup
+                .files
+                .push((path, shine_core::digest::sha256_hex(empty.as_bytes())));
+        }
         let mut guards = Vec::new();
         for name in LOCKS {
             guards.push(
@@ -484,18 +621,22 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
                     .await?,
             );
         }
+        let _account_guard = runtime.lock_account_sys_profile().await?;
         let mut config_guards = Vec::new();
         for (path, _, _) in &cleanup.config_edits {
             config_guards.push(crate::config::env_write::lock_target(path).await?);
         }
-        let current_config = Config::load_read_only().await?;
+        let mut current_config = Config::load_read_only().await?;
+        current_config.defer_shell_loaders = true;
         ensure!(
             current_config.shine_dir() == config.shine_dir(),
             "configuration root changed; retry"
         );
-        let runtime = core_runtime::from_config(&current_config).await?;
+        let runtime = core_runtime::from_config_for_cleanup(&current_config).await?;
         ensure!(
-            !inventory(&current_config, &runtime, &os).await?.any()
+            !inventory(&current_config, &runtime, &os, &skipped, cleanup.keep_shell)
+                .await?
+                .any()
                 && Cleanup::capture(&current_config, &runtime, &os).await? == cleanup,
             "installation changed during review; retry"
         );
@@ -531,7 +672,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     } else {
         println!(
             "Recorded installation removed. The invoking copy remains at {}.",
-            show(&current)
+            show(current)
         );
     }
     Ok(())

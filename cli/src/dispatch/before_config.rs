@@ -16,6 +16,13 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     // normal route's diagnostics and approval gates.
     // Explicit --pull retains its separately authorized synchronization behavior.
     if let Commands::Upgrade(command) = &cli.command
+        && command.review_keys
+        && !(std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    {
+        anyhow::bail!("--review-keys requires an interactive terminal");
+    }
+    if let Commands::Upgrade(command) = &cli.command
         && !command.pull
     {
         let config = Config::load_read_only().await?;
@@ -24,12 +31,21 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
             command.target.as_deref(),
             command.prune_stale,
             command.verbose,
+            command.review_keys,
         )
         .await
         .unwrap_or(false)
         {
             return Ok(std::ops::ControlFlow::Break(()));
         }
+    }
+
+    if let Commands::Local {
+        command: LocalCommands::Status,
+    } = &cli.command
+    {
+        ssh::handle_local_status().await?;
+        return Ok(std::ops::ControlFlow::Break(()));
     }
 
     if let Commands::MaintenanceWorker { scope, ticket } = &cli.command {
@@ -66,7 +82,12 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
         // State migration must be able to read retired config fields before
         // normal config loading rejects them, and applies its own writes.
         let config = Box::pin(Config::load_global_runtime_for_dry_run()).await?;
-        Box::pin(state::handle_migrate(&config, cmd.dry_run)).await?;
+        Box::pin(state::migrate_with_workspace(
+            &config,
+            cmd.workspace.as_deref(),
+            cmd.dry_run,
+        ))
+        .await?;
         return Ok(std::ops::ControlFlow::Break(()));
     }
 
@@ -80,6 +101,33 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     } = &cli.command
     {
         theme::handle_sync(*auto, *quiet).await?;
+        return Ok(std::ops::ControlFlow::Break(()));
+    }
+
+    if let Commands::Preset {
+        command:
+            PresetCommands::New {
+                kind,
+                unrestricted,
+                force,
+            },
+    } = &cli.command
+    {
+        match kind {
+            PresetTemplateKind::App => apps::handle_init_template(*force, *unrestricted).await?,
+            PresetTemplateKind::Shell => {
+                shells::handle_init_template(*force, *unrestricted).await?
+            }
+            PresetTemplateKind::Sys => sys::handle_init_template(*force, *unrestricted).await?,
+        }
+        return Ok(std::ops::ControlFlow::Break(()));
+    }
+
+    if let Commands::Preset {
+        command: PresetCommands::Copy(cmd),
+    } = &cli.command
+    {
+        Box::pin(handle_preset_copy(&cmd.target, cmd.force)).await?;
         return Ok(std::ops::ControlFlow::Break(()));
     }
 
@@ -189,7 +237,7 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     } = &cli.command
         && command.git.is_some()
     {
-        let config = Box::pin(Config::load_read_only()).await?;
+        let config = Box::pin(Config::load_read_only_without_env()).await?;
         Box::pin(handle_overlay_link(&config, command.clone())).await?;
         return Ok(std::ops::ControlFlow::Break(()));
     }
@@ -198,6 +246,19 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     // advisory workers, sync overlays, or add output to `env get`.
     if let Commands::Env { command } = &cli.command {
         match command {
+            EnvCommands::Workspace(commands::EnvWorkspaceCommand {
+                command: EnvWorkspaceSubcommand::Init(cmd),
+            }) => {
+                env::workspace::handle_init_from_dotenv(
+                    cmd.from_dotenv,
+                    &cmd.mode,
+                    &cmd.secret,
+                    cmd.force,
+                    cmd.dry_run,
+                )
+                .await?;
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
             EnvCommands::List { reveal } => {
                 env::commands::handle_list(&Config::load_read_only().await?, *reveal).await?;
                 return Ok(std::ops::ControlFlow::Break(()));

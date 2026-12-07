@@ -42,7 +42,7 @@ impl ShellRowStatus {
             FileStatus::NotInstalled => Self::NotInstalled,
             FileStatus::UpToDate => Self::UpToDate,
             FileStatus::UpdateAvail => Self::UpdateAvail,
-            FileStatus::Missing => Self::Attention,
+            FileStatus::DestinationConflict | FileStatus::Missing => Self::Attention,
             FileStatus::Partial
             | FileStatus::UserModified
             | FileStatus::GeneratorNotEvaluated
@@ -115,7 +115,9 @@ impl From<ShellFileInspection> for ShellRow {
 
 /// Build Shell rows without changing inspection capture or observation order.
 pub async fn build_shell_rows(config: &Config) -> Result<Vec<ShellRow>> {
-    let service = crate::core_runtime::frontend_from_config(config).await?;
+    let service =
+        crate::core_runtime::inventory_frontend(config, config.checked_presets_overlay_dir()?)
+            .await?;
     inspect_shell_rows(&service).await
 }
 
@@ -123,7 +125,7 @@ pub(crate) async fn inspect_shell_rows(
     service: &crate::core_runtime::ConfiguredFrontend,
 ) -> Result<Vec<ShellRow>> {
     let inspections = service
-        .inspect_shells()
+        .inspect_shell_statuses()
         .await
         .map_err(shine_core::frontend::FrontendServiceError::into_source)?
         .files;

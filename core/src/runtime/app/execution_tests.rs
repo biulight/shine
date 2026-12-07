@@ -392,6 +392,7 @@ async fn interrupted_teardown_stops_uninstall_before_file_and_receipt_removal() 
         force: false,
         purge: false,
         prune_stale: false,
+        adopt_json_keys: Default::default(),
         input_versions: PlanningInputVersions::default(),
     };
     let plan = runtime.plan_apps(request.clone()).await.unwrap();

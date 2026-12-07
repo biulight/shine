@@ -1,41 +1,34 @@
-//! Profile input observations, phase reconciliation and ordered file publication.
+//! Prepare both profile phases before publishing their ordered file changes.
 use super::reconcile::{
-    apply_force_profile, apply_merge_result, handle_fresh_install, handle_missing_base,
+    profile_backup_path, read_optional_profile, remove_if_exists, write_if_changed,
+    write_profile_artifact,
 };
+use super::three_way::is_initial_user_profile_edit;
 use super::*;
+use crate::runtime::{FileKind, FileSystemObservationHost};
 
-pub(super) async fn install_sys_profile_loader_with_templates(
-    host: &(impl FileSystemHost + ProcessHost),
-    config: &SysProfileRuntimeConfig,
-    os_id: &str,
-    script_dir: &Path,
-    sys_shell: &str,
+pub(super) async fn publish_profile_with_loaders(
+    host: &impl FileSystemHost,
+    phases: Vec<PreparedPhase>,
+    changes: Vec<PlannedSysProfileBlockChange>,
+    loader: String,
     force_profile: bool,
-    templates: Option<&ComposedSysProfiles>,
 ) -> Result<SysItemOutcome> {
-    let update = install_sys_profile_files_with_templates(
-        host,
-        config,
-        os_id,
-        script_dir,
-        force_profile,
-        templates,
-    )
-    .await?;
-    let shell_update = update_sys_shell_profiles(host, config, os_id, sys_shell).await?;
+    let update = publish_profile_files(host, phases).await?;
+    let loaders_updated = publish_startup_changes(host, changes).await?;
     let status = if update.needs_action {
         SysItemStatus::NeedsAction
-    } else if update.updated || shell_update.updated {
+    } else if update.updated || loaders_updated {
         SysItemStatus::Updated
     } else {
         SysItemStatus::Skipped
     };
     let detail = if update.needs_action {
         update.detail
-    } else if shell_update.unsupported_shell {
-        format!("unsupported shell for sys profile: {sys_shell}")
+    } else if force_profile && update.updated {
+        format!("{}; {loader}", update.detail)
     } else {
-        shell_update.detail
+        loader
     };
 
     Ok(SysItemOutcome {
@@ -47,48 +40,82 @@ pub(super) async fn install_sys_profile_loader_with_templates(
     })
 }
 
-pub(super) async fn install_sys_profile_files_with_templates(
-    host: &(impl FileSystemHost + ProcessHost),
+pub(super) async fn publish_startup_changes(
+    host: &impl FileSystemHost,
+    changes: Vec<PlannedSysProfileBlockChange>,
+) -> Result<bool> {
+    let updated = !changes.is_empty();
+    for change in changes {
+        let path = &change.file.destination;
+        if change.previous_bytes.is_none()
+            && let Some(parent) = path.parent()
+        {
+            host.create_dir_all(parent)
+                .await
+                .map_err(|error| error.into_anyhow("creating sys shell profile directory"))?;
+        }
+        let (current, mode) = reconcile::read_profile_with_mode(host, path).await?;
+        anyhow::ensure!(
+            current == change.previous_bytes
+                && mode == change.file.previous.as_ref().and_then(|id| id.unix_mode),
+            "Sys startup file changed before publication: {}. Review and retry.",
+            path.display()
+        );
+        if current.is_some() {
+            host.write_profile_like(path, &change.desired, path).await
+        } else {
+            host.write_atomic(path, &change.desired).await
+        }
+        .map_err(|error| error.into_anyhow("writing Sys startup file"))?;
+    }
+    Ok(updated)
+}
+
+pub(super) async fn prepare_composed_files(
+    host: &impl FileSystemObservationHost,
     config: &SysProfileRuntimeConfig,
     os_id: &str,
-    script_dir: &Path,
-    force_profile: bool,
-    templates: Option<&ComposedSysProfiles>,
-) -> Result<SysProfileFileUpdate> {
+    force: bool,
+    templates: &ComposedSysProfiles,
+) -> Result<Vec<PreparedPhase>> {
+    let dir = config.home_dir.join(".shine/profile");
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
-    let profile_dir = config.home_dir.join(".shine/profile");
-    host.create_dir_all(&profile_dir)
-        .await
-        .map_err(|error| error.into_anyhow("creating sys profile directory"))?;
+    let mut phases = Vec::new();
+    for (phase, template) in SYS_PROFILE_PHASES
+        .into_iter()
+        .zip([&templates.pre, &templates.post])
+    {
+        phases.push(
+            prepare_phase(
+                host,
+                ProfilePhaseInstall {
+                    profile_dir: &dir,
+                    os_id,
+                    phase,
+                    ext,
+                    force_profile: force,
+                    template,
+                },
+            )
+            .await?,
+        );
+    }
+    Ok(phases)
+}
 
+pub(super) async fn publish_profile_files(
+    host: &impl FileSystemHost,
+    phases: Vec<PreparedPhase>,
+) -> Result<SysProfileFileUpdate> {
     let mut updated = false;
     let mut needs_action = false;
     let mut details = Vec::new();
-
-    for phase in SYS_PROFILE_PHASES {
-        let template = templates.map(|templates| match phase {
-            SysProfilePhase::Pre => templates.pre.as_slice(),
-            SysProfilePhase::Post => templates.post.as_slice(),
-        });
-        let phase_update = install_sys_profile_phase_with_template(
-            host,
-            ProfilePhaseInstall {
-                profile_dir: &profile_dir,
-                os_id,
-                script_dir,
-                phase,
-                ext,
-                force_profile,
-                template_override: template,
-            },
-        )
-        .await?;
-
-        updated |= phase_update.updated;
-        needs_action |= phase_update.needs_action;
-        details.push(format!("{}: {}", phase.as_str(), phase_update.detail));
+    for (phase, prepared) in SYS_PROFILE_PHASES.into_iter().zip(phases) {
+        let report = prepared.publish(host).await?;
+        updated |= report.updated;
+        needs_action |= report.needs_action;
+        details.push(format!("{}: {}", phase.as_str(), report.detail));
     }
-
     Ok(SysProfileFileUpdate {
         updated,
         needs_action,
@@ -99,181 +126,234 @@ pub(super) async fn install_sys_profile_files_with_templates(
 pub(super) struct ProfilePhaseInstall<'a> {
     pub(super) profile_dir: &'a Path,
     pub(super) os_id: &'a str,
-    pub(super) script_dir: &'a Path,
     pub(super) phase: SysProfilePhase,
     pub(super) ext: &'a str,
     pub(super) force_profile: bool,
-    pub(super) template_override: Option<&'a [u8]>,
+    pub(super) template: &'a [u8],
 }
 
+#[cfg(test)]
 pub(super) async fn install_sys_profile_phase_with_template(
-    host: &(impl FileSystemHost + ProcessHost),
+    host: &impl FileSystemHost,
     request: ProfilePhaseInstall<'_>,
 ) -> Result<SysProfileFileUpdate> {
+    let prepared = prepare_phase(host, request).await?;
+    prepared.publish(host).await
+}
+
+pub(super) struct PreparedPhase {
+    active: PathBuf,
+    effects: Vec<ProfileEffect>,
+    pub(super) needs_action: bool,
+    detail: String,
+}
+
+enum ProfileEffect {
+    Write(PathBuf, Vec<u8>),
+    WriteBase(PathBuf, Vec<u8>),
+    Artifact(PathBuf, Vec<u8>),
+    Remove(PathBuf),
+}
+
+impl PreparedPhase {
+    pub(super) fn effects(&self) -> impl Iterator<Item = (&Path, crate::plan::FilesystemAccessV1)> {
+        use crate::plan::FilesystemAccessV1::{Remove, Write};
+        self.effects.iter().map(|effect| match effect {
+            ProfileEffect::Write(p, _)
+            | ProfileEffect::WriteBase(p, _)
+            | ProfileEffect::Artifact(p, _) => (p.as_path(), Write),
+            ProfileEffect::Remove(p) => (p.as_path(), Remove),
+        })
+    }
+
+    async fn publish(self, host: &impl FileSystemHost) -> Result<SysProfileFileUpdate> {
+        let mut updated = false;
+        let mut detail = self.detail;
+        for effect in self.effects {
+            updated |= match effect {
+                ProfileEffect::Write(path, bytes) => write_if_changed(host, &path, &bytes).await?,
+                ProfileEffect::WriteBase(path, bytes) => write_if_changed(host, &path, &bytes)
+                    .await
+                    .context("writing sys profile merge base")?,
+                ProfileEffect::Artifact(path, bytes) => {
+                    write_profile_artifact(host, &path, &bytes, &self.active).await?;
+                    true
+                }
+                ProfileEffect::Remove(path) => {
+                    let removed = remove_if_exists(host, &path).await?;
+                    if removed {
+                        detail.push_str(&format!("; removed {}", path.display()));
+                    }
+                    removed
+                }
+            };
+        }
+        Ok(SysProfileFileUpdate {
+            updated,
+            needs_action: self.needs_action,
+            detail,
+        })
+    }
+}
+
+async fn prepare_phase(
+    host: &impl FileSystemObservationHost,
+    request: ProfilePhaseInstall<'_>,
+) -> Result<PreparedPhase> {
     let ProfilePhaseInstall {
         profile_dir,
         os_id,
-        script_dir,
         phase,
         ext,
         force_profile,
-        template_override,
+        template: template_raw,
     } = request;
-    let template_path = script_dir.join(format!("profile.{}.{ext}", phase.as_str()));
-    let template_raw = match template_override {
-        Some(template) => template.to_vec(),
-        None => read_sys_profile_template(host, &template_path, os_id, phase, ext).await?,
-    };
-    // Normalize line endings for all comparisons/merges so a pure CRLF↔LF
-    // difference (e.g. a Windows editor re-saving an installed file) is not
-    // treated as a real change. Files are only ever *written* as the LF
-    // template/merge output, never the raw bytes, so leaving a file "unchanged"
-    // preserves the user's on-disk endings.
-    let template = normalize_eol(&template_raw);
-
-    let active_path = sys_profile_file_path(profile_dir, os_id, phase, ext);
-    let base_path = sys_profile_base_path(profile_dir, os_id, phase, ext);
-    let new_path = sys_profile_new_path(profile_dir, os_id, phase, ext);
-    let merge_path = sys_profile_merge_path(profile_dir, os_id, phase, ext);
-
+    let [active, base, new, merge_path] =
+        profile_phase_paths(profile_dir, os_id, phase.as_str(), ext);
+    let active_raw = read_optional_profile(host, &active).await?;
+    let base_raw = read_optional_profile(host, &base).await?;
+    let active_text = active_raw.as_deref().map(normalize_eol);
+    let base_text = base_raw.as_deref().map(normalize_eol);
+    let template = normalize_eol(template_raw);
+    let mut effects = Vec::new();
+    let mut desired_active = None;
+    let mut write_base = false;
+    let mut new_template = false;
+    let mut conflict = None;
+    let path = active.display();
+    let detail;
     if force_profile {
-        return apply_force_profile(
-            host,
-            &active_path,
-            &base_path,
-            &new_path,
-            &merge_path,
-            ext,
-            &template,
-        )
-        .await;
+        detail = if let Some(bytes) = &active_raw
+            && !eol_eq(bytes, &template)
+        {
+            let backup = profile_backup_path(&active, ext);
+            let detail = format!(
+                "{path} replaced; previous profile backed up to {}",
+                backup.display()
+            );
+            effects.push(ProfileEffect::Artifact(backup, bytes.clone()));
+            detail
+        } else {
+            format!("{path} refreshed")
+        };
+        desired_active = Some(template.clone());
+        write_base = true;
+    } else {
+        match (active_text.as_deref(), base_text.as_deref()) {
+            (None, _) => {
+                desired_active = Some(template.clone());
+                write_base = true;
+                detail = format!("{path} created");
+            }
+            (Some(user), None)
+                if user == template || is_initial_user_profile_edit(&template, user) =>
+            {
+                write_base = true;
+                detail = if user == template {
+                    format!("{path} initialized")
+                } else {
+                    format!("{path} initialized with user edits")
+                };
+            }
+            (Some(_), None) => {
+                new_template = true;
+                detail = format!(
+                    "no merge base for {path}; review new template at {} or rerun with --force-profile",
+                    new.display()
+                );
+            }
+            (Some(user), Some(_)) if user == template => {
+                write_base = true;
+                detail = format!("{path} already current");
+            }
+            (Some(_), Some(old)) if old == template => {
+                detail = format!("{path} already configured");
+            }
+            (Some(user), Some(old)) if user == old => {
+                desired_active = Some(template.clone());
+                write_base = true;
+                detail = format!("{path} updated");
+            }
+            (Some(user), Some(old)) => {
+                match super::three_way::fallback_three_way_merge(old, user, &template) {
+                    Some(merged) => {
+                        desired_active = Some(merged);
+                        write_base = true;
+                        detail = format!("{path} merged");
+                    }
+                    None => {
+                        new_template = true;
+                        conflict = Some(super::three_way::conflict_marker_merge(
+                            old, user, &template,
+                        ));
+                        detail = format!(
+                            "merge conflict for {path}; review {} and {}",
+                            new.display(),
+                            merge_path.display()
+                        );
+                    }
+                }
+            }
+        }
     }
-
-    let active_raw = match host.read(&active_path).await {
-        Ok(active) => active,
-        Err(error) if error.is_not_found() => {
-            return handle_fresh_install(
-                host,
-                &active_path,
-                &base_path,
-                &new_path,
-                &merge_path,
-                &template,
-            )
-            .await;
+    if let Some(bytes) = desired_active
+        && active_raw.as_deref() != Some(&bytes)
+    {
+        effects.push(ProfileEffect::Write(active.clone(), bytes));
+    }
+    if write_base && base_raw.as_deref() != Some(&template) {
+        effects.push(ProfileEffect::WriteBase(base, template.clone()));
+    }
+    for (path, desired) in [
+        (new, new_template.then_some(template)),
+        (merge_path, conflict),
+    ] {
+        let kind = match host.metadata(&path).await {
+            Ok(metadata) => Some(metadata.kind),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => return Err(error.into_anyhow("inspecting sys profile artifact")),
+        };
+        validate_profile_artifact_kind(&path, kind)?;
+        if let Some(bytes) = desired {
+            if kind == Some(FileKind::Symlink) {
+                bail!(
+                    "sys profile artifact is not a regular file: {}",
+                    path.display()
+                );
+            }
+            effects.push(ProfileEffect::Artifact(path, bytes));
+        } else if kind.is_some() {
+            effects.push(ProfileEffect::Remove(path));
         }
-        Err(error) => return Err(error.into_anyhow("reading active sys profile")),
-    };
-    let active = normalize_eol(&active_raw);
-
-    let base_raw = match host.read(&base_path).await {
-        Ok(base) => base,
-        Err(error) if error.is_not_found() => {
-            return handle_missing_base(
-                host,
-                &active_path,
-                &base_path,
-                &new_path,
-                &merge_path,
-                &template,
-                &active,
-            )
-            .await;
-        }
-        Err(error) => return Err(error.into_anyhow("reading sys profile merge base")),
-    };
-    let base = normalize_eol(&base_raw);
-
-    // If any on-disk input carried non-LF endings, `git merge-file` (which reads
-    // the raw files) would see spurious per-line differences, so fall back to the
-    // pure-Rust three-way merge over the already-normalized bytes instead.
-    let allow_git_merge = template_override.is_none()
-        && active == active_raw
-        && base == base_raw
-        && template == template_raw;
-
-    apply_merge_result(
-        host,
-        MergeInputs {
-            active_path: &active_path,
-            base_path: &base_path,
-            template_path: &template_path,
-            new_path: &new_path,
-            merge_path: &merge_path,
-            base: &base,
-            active: &active,
-            template: &template,
-            allow_git_merge,
-        },
-    )
-    .await
+    }
+    Ok(PreparedPhase {
+        active,
+        effects,
+        needs_action: new_template,
+        detail,
+    })
 }
 
-async fn read_sys_profile_template(
-    host: &impl FileSystemHost,
-    template_path: &Path,
-    os_id: &str,
-    phase: SysProfilePhase,
+pub(in crate::runtime) fn validate_profile_artifact_kind(
+    path: &Path,
+    kind: Option<FileKind>,
+) -> Result<()> {
+    anyhow::ensure!(
+        kind != Some(FileKind::Directory),
+        "sys profile artifact is a directory: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(in crate::runtime) fn profile_phase_paths(
+    dir: &Path,
+    os: &str,
+    phase: &str,
     ext: &str,
-) -> Result<Vec<u8>> {
-    let _ = (os_id, phase, ext);
-    host.read(template_path)
-        .await
-        .map_err(|error| error.into_anyhow("reading sys profile template"))
-}
-
-/// Paths and file contents needed to reconcile a single sys profile file
-/// against its base snapshot and the latest template.
-#[derive(Clone, Copy)]
-pub(super) struct MergeInputs<'a> {
-    pub(super) active_path: &'a Path,
-    pub(super) base_path: &'a Path,
-    pub(super) template_path: &'a Path,
-    pub(super) new_path: &'a Path,
-    pub(super) merge_path: &'a Path,
-    pub(super) base: &'a [u8],
-    pub(super) active: &'a [u8],
-    pub(super) template: &'a [u8],
-    /// False when an on-disk input carried non-LF endings; the merge then avoids
-    /// `git merge-file` (which would see spurious per-line diffs) in favor of the
-    /// pure-Rust three-way merge over the normalized bytes.
-    pub(super) allow_git_merge: bool,
-}
-
-pub(super) fn sys_profile_file_path(
-    profile_dir: &Path,
-    os_id: &str,
-    phase: SysProfilePhase,
-    ext: &str,
-) -> PathBuf {
-    profile_dir.join(format!("{os_id}-sys.{}.{ext}", phase.as_str()))
-}
-
-fn sys_profile_base_path(
-    profile_dir: &Path,
-    os_id: &str,
-    phase: SysProfilePhase,
-    ext: &str,
-) -> PathBuf {
-    profile_dir.join(format!("{os_id}-sys.{}.base.{ext}", phase.as_str()))
-}
-
-fn sys_profile_new_path(
-    profile_dir: &Path,
-    os_id: &str,
-    phase: SysProfilePhase,
-    ext: &str,
-) -> PathBuf {
-    profile_dir.join(format!("{os_id}-sys.{}.new.{ext}", phase.as_str()))
-}
-
-fn sys_profile_merge_path(
-    profile_dir: &Path,
-    os_id: &str,
-    phase: SysProfilePhase,
-    ext: &str,
-) -> PathBuf {
-    profile_dir.join(format!("{os_id}-sys.{}.merge.{ext}", phase.as_str()))
+) -> [PathBuf; 4] {
+    ["", ".base", ".new", ".merge"]
+        .map(|suffix| dir.join(format!("{os}-sys.{phase}{suffix}.{ext}")))
 }
 
 #[cfg(test)]

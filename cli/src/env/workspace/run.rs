@@ -54,7 +54,7 @@ pub async fn handle_run(
     let workspace_path = if no_workspace {
         None
     } else {
-        find_workspace_optional(workspace_arg).await?
+        find_workspace_optional(workspace_arg)?
     };
     let (values, override_process_env) = if let Some(workspace_path) = workspace_path {
         load_run_values(config, &workspace_path, mode_arg, false).await?

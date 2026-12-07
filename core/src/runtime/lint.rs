@@ -3,8 +3,7 @@
 use super::path_text::private_absolute_path;
 use super::validation::{load_preset_source_scope, validate_preset_source_scope};
 use super::{
-    AppDestinationRoot, CoreRuntime, FileSystemObservationHost, InMemoryHost, RuntimeContext,
-    RuntimePlatform,
+    AppDestinationRoot, CoreRuntime, InMemoryHost, PresetTreeHost, RuntimeContext, RuntimePlatform,
 };
 use crate::permission::{DeclaredNetworkScopeV1, PermissionDeclarationV1, PermissionPathBaseV1};
 use schemars::JsonSchema;
@@ -51,7 +50,7 @@ pub struct PresetLintReportV1 {
 }
 
 pub async fn lint_preset_path(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
 ) -> PresetLintReportV1 {
@@ -65,7 +64,7 @@ pub async fn lint_preset_path(
 }
 
 pub(super) async fn lint_preset_path_with_analysis(
-    source_host: &impl FileSystemObservationHost,
+    source_host: &impl PresetTreeHost,
     cwd: &Path,
     path: &Path,
     analysis: super::CodeAnalysisSession,

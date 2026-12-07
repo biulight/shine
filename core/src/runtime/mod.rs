@@ -19,6 +19,8 @@ mod inspection;
 mod launcher;
 mod lint;
 mod managed_json;
+pub use managed_json::AppJsonRelocationContent;
+mod file_claims;
 mod memory;
 mod metadata_diagnostic;
 mod operation_lock;
@@ -27,6 +29,7 @@ mod path_text;
 mod planner;
 mod preset;
 mod preset_migration;
+mod preset_tree;
 mod privileged_files;
 mod process_scope;
 mod profile;
@@ -65,9 +68,10 @@ pub use fixture::{
 };
 pub use host::{
     FileKind, FileMetadata, FileSystemHost, FileSystemObservationHost, HostError, HostOperation,
-    NullObserver, PrivilegedFileSystemHost, PrivilegedOperationGuard, ProcessHost, ProcessIo,
-    ProcessOutput, ProcessOutputChunk, ProcessRequest, RealHost, RuntimeEvent, RuntimeInteraction,
-    RuntimeObserver, SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest, SplitDnsState,
+    NullObserver, PresetTreeHost, PrivilegedFileSystemHost, PrivilegedOperationGuard, ProcessHost,
+    ProcessIo, ProcessOutput, ProcessOutputChunk, ProcessRequest, RealHost, RuntimeEvent,
+    RuntimeInteraction, RuntimeObserver, SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest,
+    SplitDnsState,
 };
 pub(crate) use inspection::JournalInspection;
 pub use inspection::{
@@ -86,14 +90,15 @@ pub use memory::InMemoryHost;
 pub use pack::{
     PRESET_BUNDLE_SCHEMA_VERSION, PresetPackArtifactV1, PresetPackArtifactV2, PresetPackArtifactV3,
     PresetPackReportV1, PresetPackReportV2, PresetPackReportV3, pack_preset_path,
+    pack_preset_path_with_root,
 };
-pub use path_text::is_git_metadata_entry;
-pub use planner::sys_profile_block_paths;
+pub use path_text::{is_git_metadata_entry, is_relative_preset_path};
 pub use planner::{
     AppApprovedUpgradeOptions, AppArtifactPlanRequest, AppPlanRequest, AppRefreshPlanRequest,
     OpaqueSecretVersion, PlanningInputVersions, ShellPlanRequest, SysBootstrapPlanRequest,
     SysInitPlanRequest, SysManagedPlanRequest, SysProfilePlanRequest,
 };
+pub use planner::{BlockedAppPreview, sys_profile_block_paths};
 pub use preset::{
     PresetFile, PresetFileOrigin, PresetSnapshot, PresetSourceKind, PresetValidationIssue,
     PresetValidationReport,
@@ -106,8 +111,8 @@ pub use preset_migration::{
 };
 pub use profile::{
     PathUpdateStatus, SHELL_SENTINEL_END, SHELL_SENTINEL_START, ShellConfigUpdate,
-    ShellProfileRemoval, managed_shell_profile_path, shell_source_command,
-    supports_completion_registration,
+    ShellProfileRemoval, detach_account_shell_loader, managed_shell_profile_path,
+    shell_source_command, supports_completion_registration,
 };
 pub use schema::{
     PRESET_SCHEMA_REFERENCE_VERSION, PresetSchemaReferenceV1, PresetSchemaReferenceV2,
@@ -120,6 +125,7 @@ pub use shell::{
     ShellManifestEntry, ShellManifestUpdateScope, ShellScriptTemplate, ShellTarget,
     ShellTemplateReport, ShellType, ShellUninstallReport, ShellUninstallRequest,
     ShellUpgradeLifecycleReport, ShellUpgradeRequest, parse_shell_lifecycle_target,
+    shell_catalog_command_names,
 };
 pub use shell_action_executor::{
     SHELL_OPERATION_JOURNAL_FILE, ShellOperationExecutionV1, ShellRecoveryReportV1,
@@ -145,12 +151,14 @@ pub use sys_model::{
     SysItem, SysItemMode, SysItemOutcome, SysManifest, SysPackageProvider, SysProfile,
     SysProfilePhase, SysShellIntegration, SysShellKind, SysUpdateRow, SysUpgradeReport,
 };
-pub use sys_profile::{SysProfileStateReport, SysProfileStateRequest, detach_sys_loader};
+pub use sys_profile::{
+    SysProfileStateReport, SysProfileStateRequest, detach_account_sys_loaders, detach_sys_loader,
+};
 pub use trust::ExternalCodeRequirementReport;
 pub use validation::{
     PRESET_VALIDATION_SCHEMA_VERSION, PresetCategoryValidation, PresetDiagnostic,
     PresetDiagnosticSeverity, PresetValidationReportV1, PresetValidationSummary,
-    validate_preset_path,
+    capture_preset_migration_path, validate_preset_migration_candidate, validate_preset_path,
 };
 
 /// Fully resolved runtime inputs. Domain code must not rediscover these from
@@ -384,6 +392,7 @@ pub use app::{
     AppUninstallLifecycleRequest, AppUpgradeLifecycleReport, AppUpgradeRequest, ArtifactRuntime,
 };
 pub use bootstrap::{
-    PresetSnapshotRequest, PresetSnapshotSource, capture_embedded_preset_snapshot,
-    capture_preset_snapshot,
+    MissingPresetRoots, PresetSnapshotRequest, PresetSnapshotSource,
+    capture_embedded_preset_snapshot, capture_preset_snapshot, capture_preset_snapshot_with_policy,
 };
+pub use preset_tree::{PresetTree, read_preset_file_at};

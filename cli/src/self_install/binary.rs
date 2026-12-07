@@ -240,9 +240,26 @@ async fn install_binary_with_elevation(
 }
 
 #[cfg(unix)]
+fn privileged_install_command(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> tokio::process::Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(src)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o755);
+    let mut command = crate::admin_fs::sudo_command();
+    command
+        .args(["install", "-m", &format!("{mode:o}"), "--"])
+        .arg(src)
+        .arg(dest);
+    command
+}
+
+#[cfg(unix)]
 async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
     use anyhow::Context as _;
-    use std::os::unix::fs::PermissionsExt;
 
     if !privilege::ensure_admin(1).await? {
         anyhow::bail!("administrator permission was not granted");
@@ -254,10 +271,6 @@ async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path
             escape_controls(&dest.display().to_string())
         )
     })?;
-    let mode = std::fs::metadata(src)
-        .map(|m| m.permissions().mode())
-        .unwrap_or(0o755);
-
     let status = crate::admin_fs::sudo_command()
         .arg("mkdir")
         .arg("-p")
@@ -269,10 +282,7 @@ async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path
         anyhow::bail!("administrator permission was not granted");
     }
 
-    let status = crate::admin_fs::sudo_command()
-        .args(["install", "-m", &format!("{mode:o}"), "--"])
-        .arg(src)
-        .arg(dest)
+    let status = privileged_install_command(src, dest)
         .status()
         .await
         .context("failed to install shine binary with administrator privileges")?;

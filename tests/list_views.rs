@@ -1090,7 +1090,7 @@ async fn upgrade_summaries_keep_sys_preservation_failures_and_partial_success() 
         .lines()
         .find(|line| line.starts_with("Upgrade incomplete"))
         .unwrap_or_else(|| panic!("{partial:?}"));
-    for expected in ["1 updated", "1 user-modified (kept)", "1 failed"] {
+    for expected in ["1 preset updated", "1 user-modified (kept)", "1 failed"] {
         assert!(summary.contains(expected), "{summary}");
     }
     assert_eq!(
@@ -1256,6 +1256,155 @@ fn stale_trust_list_hints_preserve_targets_without_changing_grants() {
         }
         assert!(!fixture.0.join("generator-ran").exists());
     }
+}
+
+#[test]
+fn update_aliases_report_the_resolved_installed_category_migration() {
+    let f = Fixture::new();
+    f.app(false);
+    let manifest = f.0.join("state/presets/app/demo/shine.toml");
+    let current = "metadata_schema_version = 2\ndest='~/.demo'\n[[files]]\nsource='config.txt'\ndisplay_name='User settings'\n[[files]]\nsource='manual.txt'\ndisplay_name='app/other'\n";
+    fs::write(&manifest, current).unwrap();
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let other = f.0.join("state/presets/app/other");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        other.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/.other'\n[[files]]\nsource='canonical.txt'\n",
+    )
+    .unwrap();
+    fs::write(other.join("canonical.txt"), b"other").unwrap();
+    let info = f.run(&["info", "app/other", "--verbose"]);
+    success(&info);
+    assert!(stdout(&info).contains("manual.txt"), "{info:?}");
+    for legacy in [true, false] {
+        fs::write(
+            &manifest,
+            if legacy {
+                current.replace("metadata_schema_version = 2\n", "")
+            } else {
+                current.to_owned()
+            },
+        )
+        .unwrap();
+        for target in [
+            "app/demo/config.txt",
+            "config.txt",
+            "User settings",
+            "demo/config.txt",
+            "app/other",
+        ] {
+            let output = f.run(&["update", target]);
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(legacy)),
+                "{target}: {output:?}"
+            );
+            assert_eq!(
+                stdout(&output).contains("migrate app/demo/shine.toml"),
+                legacy,
+                "{output:?}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).contains("1 automatic change"),
+                legacy,
+                "{output:?}"
+            );
+        }
+    }
+    success(&f.run(&["app", "install", "other", "--yes"]));
+    let canonical = f.run(&["info", "app/other", "--verbose"]);
+    success(&canonical);
+    assert!(
+        stdout(&canonical).contains("canonical.txt"),
+        "{canonical:?}"
+    );
+    assert!(!stdout(&canonical).contains("manual.txt"));
+}
+
+#[test]
+fn installed_inventory_is_independent_of_unrelated_app_metadata() {
+    let f = Fixture::new();
+    f.app(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let receipt = f.app_manifest_bytes();
+    let apps = f.0.join("state/presets/app");
+    let invalid = "metadata_schema_version=900\ndest='~/.other'\n";
+    fs::create_dir(apps.join("other")).unwrap();
+    fs::write(apps.join("other/shine.toml"), invalid).unwrap();
+    let inventory = f.run(&["list"]);
+    success(&inventory);
+    assert!(stdout(&inventory).contains("demo"));
+    assert!(inventory.stderr.is_empty(), "{inventory:?}");
+    fs::write(apps.join("demo/shine.toml"), invalid).unwrap();
+    let failed = f.run(&["list"]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(stdout(&failed).contains("demo"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("app/demo/shine.toml"));
+    assert_eq!(f.app_manifest_bytes(), receipt);
+}
+
+#[test]
+fn missing_sources_use_the_same_logical_key_as_the_install_receipt() {
+    let f = Fixture::new();
+    f.app(false);
+    let app = f.0.join("state/presets/app/demo");
+    fs::create_dir(app.join("sub")).unwrap();
+    fs::rename(app.join("config.txt"), app.join("sub/config.txt")).unwrap();
+    let path = app.join("shine.toml");
+    let metadata = fs::read_to_string(&path)
+        .unwrap()
+        .replace("source = 'config.txt'", "source = 'sub//config.txt'");
+    fs::write(&path, &metadata).unwrap();
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let receipt_path = f.0.join("state/app-manifest.toml");
+    let mut receipt: toml::Table =
+        toml::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    for spelling in ["app/demo/sub//config.txt", "app/demo/sub/config.txt"] {
+        let entry = receipt["entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["source"].as_str().unwrap().ends_with("config.txt"))
+            .unwrap();
+        entry["source"] = spelling.into();
+        let bytes = toml::to_string(&receipt).unwrap();
+        fs::write(&receipt_path, &bytes).unwrap();
+        let inventory = f.run(&["list"]);
+        success(&inventory);
+        assert!(
+            !stdout(&inventory).contains("Preset source missing"),
+            "{inventory:?}"
+        );
+        assert_eq!(f.app_manifest_bytes(), bytes.as_bytes());
+    }
+    let entries = receipt["entries"].as_array_mut().unwrap();
+    let mut historical = entries
+        .iter()
+        .find(|e| e["source"].as_str().unwrap().ends_with("config.txt"))
+        .unwrap()
+        .clone();
+    historical["source"] = "app/demo/sub/./config.txt".into();
+    historical["destination"] = f.0.join("old").to_str().unwrap().into();
+    entries.insert(0, historical);
+    let receipt = toml::to_string(&receipt).unwrap().into_bytes();
+    fs::write(&receipt_path, &receipt).unwrap();
+    fs::write(
+        path,
+        metadata.replace("[[files]]\nsource = 'sub//config.txt'\n", ""),
+    )
+    .unwrap();
+    let inventory = f.run(&["list"]);
+    success(&inventory);
+    assert!(
+        stdout(&inventory).contains("sub/config.txt: Preset source missing")
+            && stdout(&inventory)
+                .matches("config.txt: Preset source missing")
+                .count()
+                == 1,
+        "{inventory:?}"
+    );
+    assert_eq!(f.app_manifest_bytes(), receipt);
 }
 
 #[test]
@@ -2294,7 +2443,8 @@ fn global_generator_notices_escape_labels_and_keep_failure_exit_and_column_align
 
 #[test]
 fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls() {
-    let fixture = Fixture::installed_app_with_generator();
+    let fixture = Fixture::new();
+    fixture.app(true);
     let preset = fixture.0.join("state/presets/app/demo");
     let source = if cfg!(unix) {
         "manual\nFORGED\r\t\u{1b}.txt"
@@ -2310,9 +2460,15 @@ fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls
                 toml::Value::String(source.into())
             ),
         );
-    fs::write(preset.join("shine.toml"), &metadata).unwrap();
     fs::rename(preset.join("manual.txt"), preset.join(source)).unwrap();
+    fs::write(preset.join("shine.toml"), &metadata).unwrap();
+    // Install its fallback with the generator disabled, retaining the exact source identity.
+    let config = fixture.0.join("state/config.toml");
+    let enabled = fs::read(&config).unwrap();
+    fs::write(&config, "schema_version = 2\n").unwrap();
     success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    fs::write(config, enabled).unwrap();
     let manifest = fixture.app_manifest_bytes();
     let deferred = fixture.run(&["update"]);
     success(&deferred);
@@ -2500,6 +2656,124 @@ fn generator_failure_notices_encode_renamed_source_and_remain_read_only() {
         assert_eq!(fixture.0.join("generator-ran").exists(), trusted);
     }
     fixture.assert_manual_app_unchanged(&manifest, &metadata);
+}
+
+#[test]
+fn update_query_generator_failure_survives_category_grouping() {
+    let fixture = Fixture::installed_app_with_generator();
+    let meta = fixture.0.join("state/presets/app/demo/shine.toml");
+    let original = fs::read_to_string(&meta).unwrap();
+    assert!(original.contains("list_mode = 'files'"));
+    let receipt = fixture.app_manifest_bytes();
+    let personal = fixture.0.join("destination/config.txt");
+    fs::write(&personal, "personal change").unwrap();
+    for mode in ["category", "files"] {
+        fs::write(
+            &meta,
+            original.replace("list_mode = 'files'", &format!("list_mode = '{mode}'")),
+        )
+        .unwrap();
+        for flags in [
+            &[][..],
+            &["--diff"],
+            &["--verbose"],
+            &["--verbose", "--diff"],
+        ] {
+            let mut args = vec!["update", "--run-generators"];
+            args.extend_from_slice(flags);
+            let out = fixture.run(&args);
+            let combined = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.status.code(), Some(1), "{args:?} {mode}: {combined}");
+            assert!(combined.contains("generator trust"), "{combined}");
+            assert!(!combined.contains("Nothing to update."), "{combined}");
+        }
+    }
+    assert_eq!(receipt, fixture.app_manifest_bytes());
+    assert_eq!(fs::read(personal).unwrap(), b"personal change");
+    assert!(!fixture.0.join("generator-ran").exists());
+}
+
+#[test]
+fn update_query_qualified_shell_ignores_unrelated_app_metadata_but_keeps_aliases() {
+    let fixture = Fixture::new();
+    let preset = fixture.write_shell_tool("tools", "# original\n");
+    success(&fixture.run(&["trust", "grant", "shell/tools/tool", "--yes"]));
+    success(&fixture.run(&["shell", "install", "tools", "--yes"]));
+    fs::write(preset.join(Fixture::TOOL_SCRIPT), "# updated\n").unwrap();
+    fixture.app(false);
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    let app = fixture.0.join("state/presets/app/demo");
+    let meta = app.join("shine.toml");
+    let aliased = fs::read_to_string(&meta).unwrap().replace(
+        "source = 'config.txt'",
+        "source = 'config.txt'\ndisplay_name = 'shell/alias'",
+    );
+    fs::write(&meta, aliased).unwrap();
+    fs::write(app.join("config.txt"), "app update\n").unwrap();
+    let alias = fixture.run(&["update", "shell/alias"]);
+    success(&alias);
+    assert!(stdout(&alias).contains("+app update"), "{alias:?}");
+
+    fs::write(meta, "metadata_schema_version = [").unwrap();
+    let receipts = fixture.0.join("state/shell-manifest.toml");
+    let before = fs::read(&receipts).unwrap();
+    for target in ["shell/tools", "shell/tools/tool"] {
+        let out = fixture.run(&["update", target]);
+        success(&out);
+        assert!(stdout(&out).contains("+# updated"), "{out:?}");
+    }
+    assert_eq!(fs::read(receipts).unwrap(), before);
+}
+
+#[test]
+fn update_query_reports_only_user_modified_files_that_would_relocate() {
+    let fixture = Fixture::new();
+    fixture.app(false);
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    let receipt = fixture.app_manifest_bytes();
+    let directory = fixture.0.join("destination");
+    let relocated = fixture.0.join("new-settings");
+    let meta = fixture.0.join("state/presets/app/demo/shine.toml");
+    let original = fs::read_to_string(&meta).unwrap();
+    fs::write(
+        &meta,
+        original.replace(
+            "source = 'config.txt'",
+            &format!(
+                "source = 'config.txt'\ndest = {:?}",
+                relocated.to_str().unwrap()
+            ),
+        ),
+    )
+    .unwrap();
+    for name in ["config.txt", "manual.txt"] {
+        fs::write(directory.join(name), "personal edits").unwrap();
+    }
+    for args in [
+        &["update"][..],
+        &["update", "--diff"],
+        &["update", "--verbose"],
+        &["update", "app/demo"],
+    ] {
+        let out = fixture.run(args);
+        success(&out);
+        let text = stdout(&out);
+        let skipped = text
+            .lines()
+            .filter(|line| line.contains("relocation skipped"))
+            .collect::<Vec<_>>();
+        assert_eq!(skipped.len(), 1, "{args:?}: {text}");
+        assert!(skipped[0].contains("demo/config.txt"), "{text}");
+        assert!(
+            !text.contains("Nothing to update.") && !text.contains("Run `shine upgrade"),
+            "{text}"
+        );
+    }
+    assert!(!relocated.exists());
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
+    for name in ["config.txt", "manual.txt"] {
+        assert_eq!(fs::read(directory.join(name)).unwrap(), b"personal edits");
+    }
 }
 
 #[test]
@@ -3253,6 +3527,20 @@ async fn verbose_status_keeps_current_pending_and_missing_managed_sys_entries() 
             fs::write(preset.join("shine.toml"), &remaining_metadata).unwrap();
         }
     }
+    // A removed item is still recorded, but cannot supply a desired state.
+    for args in [&["update"][..], &["update", "--diff"]] {
+        let out = fixture.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains("sys/demo") && text.contains("preset missing"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("sys/other") && !text.contains("Nothing to update."),
+            "{text}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(fixture.0.join("state/sys-manifest.toml")).unwrap(),
         receipt
@@ -3429,11 +3717,11 @@ fn app_info_reports_stale_destination_ownership_before_suggesting_replacement() 
     success(&output);
     let text = stdout(&output);
     assert!(
-        text.contains("  !  renamed.txt  [destination managed by another source]  → manual.txt\n"),
+        text.contains("  !  renamed.txt  [destination occupied]  → manual.txt\n"),
         "{text}"
     );
     assert!(
-        text.contains("  1 user modified · 1 destination managed by another source\n"),
+        text.contains("  1 user modified · 1 destination occupied\n"),
         "{text}"
     );
     assert!(!text.contains("shine install"), "{text}");

@@ -54,8 +54,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check code format
         run: cargo fmt -- --check
+      - name: Verify preview release completion checks
+        run: python3 scripts/test-preview-release.py
+      - name: Verify crate publication against a local registry
+        run: mise exec -- python3 scripts/test-publish-crates.py
       - name: Check the package for errors
         run: cargo check --all
+      - name: Run tests from the standalone Core source package
+        shell: bash
+        run: |
+          cargo package --locked --no-verify -p shine-core
+          core_package=$(mktemp -d)
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          archive="target/package/shine-core-$version.crate"
+          # Cargo archives normalize mtimes. Mark extracted sources fresh in the shared target cache.
+          tar -xmzf "$archive" --strip-components=1 -C "$core_package"
+          cargo test --locked --lib --tests --manifest-path "$core_package/Cargo.toml" --target-dir target
       - name: Run workspace doctests
         run: cargo test --workspace --all-features --doc
       - name: Verify Preset authoring example
@@ -109,6 +123,11 @@ jobs:
       - name: Execute rust tests
         if: runner.os != 'Linux'
         run: mise exec -- cargo nextest run --workspace --all-features --target ${{ matrix.target }} --no-fail-fast
+      - name: Seed ignored files for the embedded bundle test
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p presets/node_modules presets/tooling/node_modules
+          touch presets/.DS_Store presets/app/.DS_Store presets/node_modules/probe presets/tooling/node_modules/probe
       - name: Execute Rust tests with coverage
         if: runner.os == 'Linux'
         env:

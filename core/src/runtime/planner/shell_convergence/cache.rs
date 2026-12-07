@@ -12,6 +12,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             permissions,
             steps,
             typed_launcher_transaction,
+            claims,
         } = planning;
 
         if !self.context().is_external_presets {
@@ -22,7 +23,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let mut cache_updated = false;
             let mut cache_conflict = false;
             let mut cache_rollback_occupied = false;
-            for (logical, desired) in self.presets().files().iter().filter(|(logical, _)| {
+            for (logical, desired) in self.presets().iter_files().filter(|(logical, _)| {
                 logical.starts_with(&prefix) && effective_logicals.contains(*logical)
             }) {
                 let destination = self.context().presets_dir.join(logical);
@@ -81,7 +82,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .any(|(_, rollback)| destination == rollback)
             });
             if cache_conflict || !cache_mutations.is_empty() {
-                let blocked = cache_conflict || cache_rollback_occupied;
+                let paths = cache_mutations
+                    .iter()
+                    .flat_map(|(dest, rollback)| [dest, rollback])
+                    .collect::<Vec<_>>();
+                let foreign = claims.conflict(self, &paths).await?.is_some();
+                let blocked = foreign || cache_conflict || cache_rollback_occupied;
                 if !blocked {
                     *typed_launcher_transaction = true;
                     for (destination, rollback) in &cache_mutations {
@@ -116,7 +122,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             PlanActionV1::Update
                         },
                     )
-                    .with_diagnostic_code(if cache_conflict {
+                    .with_diagnostic_code(if foreign {
+                        "shell_cache_ownership_conflict"
+                    } else if cache_conflict {
                         "shell_cache_destination_conflict"
                     } else if cache_rollback_occupied {
                         "shell_cache_rollback_occupied"

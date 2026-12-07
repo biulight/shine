@@ -2,6 +2,40 @@
 
 use super::*;
 
+/// Carries the original plan so frontends can explain a rejected preview
+/// using the same diagnostics as an approval request.
+#[derive(Debug)]
+pub struct BlockedAppPreview(pub Box<PlanV1>);
+
+impl std::fmt::Display for BlockedAppPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "App preview is blocked")?;
+        for step in self
+            .0
+            .steps
+            .iter()
+            .filter(|s| s.action == PlanActionV1::Blocked)
+        {
+            write!(f, " ({})", step.diagnostic_codes.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BlockedAppPreview {}
+
+fn app_preview_plan(plan: PlanV1) -> Result<PlanV1> {
+    // Dry runs skip hooks and use generator fallbacks without executing code.
+    // Only a trust-only execution blocker is irrelevant to that read-only path.
+    if plan.steps.iter().any(|step| {
+        step.action == PlanActionV1::Blocked
+            && step.diagnostic_codes != ["app_external_code_not_allowed"]
+    }) {
+        return Err(BlockedAppPreview(Box::new(plan)).into());
+    }
+    Ok(plan)
+}
+
 impl<H> CoreRuntime<H>
 where
     H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost,
@@ -22,11 +56,15 @@ where
                 force: request.force,
                 purge: false,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
+        let plan = app_preview_plan(plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
-        let mut report = self.install_apps(request, observer, interaction).await?;
+        let mut report = self
+            .install_apps_inner(request, Some(&plan), None, observer, interaction)
+            .await?;
         for row in &rows {
             report.lifecycle.push(self.secret_report_outcome(row));
         }
@@ -55,11 +93,15 @@ where
                 force: request.force,
                 purge: request.purge,
                 prune_stale: false,
+                adopt_json_keys: Default::default(),
                 input_versions: PlanningInputVersions::default(),
             })
             .await?;
+        let plan = app_preview_plan(plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
-        let mut report = self.uninstall_apps(request, observer, interaction).await?;
+        let mut report = self
+            .uninstall_apps(request, &plan, observer, interaction)
+            .await?;
         self.reconcile_empty_app_manifest(&plan, &mut report, true)
             .await?;
         for row in &rows {
@@ -80,9 +122,16 @@ where
         request: &AppPlanRequest,
         approval: &PlanApprovalV1,
         interaction: &mut impl RuntimeInteraction,
-    ) -> Result<(PlanV1, Vec<ActionIrV1>)> {
-        let plan = self.plan_apps_prepared(request.clone()).await?;
-        approval.validate(&plan)?;
+    ) -> Result<(PreparedAppPlan, Vec<ActionIrV1>)> {
+        let prepared = self.plan_apps_with_scope(request.clone()).await?;
+        let plan = &prepared.plan;
+        approval.validate(plan)?;
+        if request.operation == LifecycleOperation::Upgrade
+            && let Some(target) = &request.target
+            && !prepared.installed_categories.contains(target)
+        {
+            bail!("app preset is not installed: {target}");
+        }
         if plan.steps.iter().any(|s| {
             s.resource
                 .as_deref()
@@ -100,10 +149,12 @@ where
         {
             bail!("administrator permission was not granted");
         }
-        let prepared_secrets = self.prepare_secrets(request, &plan).await?;
+        let prepared_secrets = self
+            .prepare_secrets(request, plan, &prepared.installed_categories)
+            .await?;
         approval.validate(&self.plan_apps_prepared(request.clone()).await?)?;
         let action_irs = self
-            .approved_app_file_action_irs(request, &plan, approval)
+            .approved_app_file_action_irs(request, plan, approval)
             .await?;
         // Secret preparation happens before any category destination mutation. Each
         // secret transaction commits independently and retains durable recovery state.
@@ -119,7 +170,7 @@ where
             .lock()
             .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))? =
             self.apply_secrets(prepared_secrets)?;
-        Ok((plan, action_irs))
+        Ok((prepared, action_irs))
     }
 
     pub async fn install_apps_approved(
@@ -133,7 +184,7 @@ where
             bail!("approved App install requires an install Plan");
         }
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
-        let (plan, action_irs) = self
+        let (PreparedAppPlan { plan, .. }, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -178,7 +229,7 @@ where
             bail!("approved App uninstall requires an uninstall Plan");
         }
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
-        let (plan, action_irs) = self
+        let (PreparedAppPlan { plan, .. }, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -226,7 +277,7 @@ where
             bail!("approved App upgrade requires an upgrade Plan");
         }
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
-        let (plan, action_irs) = self
+        let (prepared, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -238,7 +289,7 @@ where
                     prompt_stale: false,
                     show_hook_success: options.show_hook_success,
                 },
-                &plan,
+                &prepared,
                 approval,
                 action_irs,
                 observer,
@@ -247,7 +298,7 @@ where
             .await;
         self.check_analysis_command()?;
         result.and_then(|mut report| {
-            let rows = self.secret_report_rows(&plan, false)?;
+            let rows = self.secret_report_rows(&prepared.plan, false)?;
             report.user_modified += rows
                 .iter()
                 .filter(|r| r.action == crate::runtime::AppFileAction::UserModified)
@@ -335,18 +386,6 @@ where
 }
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
-    pub async fn preview_install_shells(
-        &self,
-        request: ShellLifecycleRequest,
-    ) -> Result<ShellLifecycleReport> {
-        if !request.dry_run {
-            bail!("Shell install mutation requires snapshot-bound approval");
-        }
-        self.install_shells(request).await
-    }
-}
-
-impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub async fn preview_uninstall_shells(
         &self,
         request: ShellUninstallRequest,
@@ -354,7 +393,42 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if !request.dry_run {
             bail!("Shell uninstall mutation requires snapshot-bound approval");
         }
-        self.uninstall_shells(request).await
+        let plan = self
+            .plan_shells(ShellPlanRequest {
+                operation: LifecycleOperation::Uninstall,
+                target: request.target.clone(),
+                force: false,
+                purge: request.purge,
+                input_versions: PlanningInputVersions::default(),
+            })
+            .await?;
+        if !plan.is_ready() {
+            let mut reasons = Vec::new();
+            for step in plan
+                .steps
+                .iter()
+                .filter(|step| step.action == PlanActionV1::Blocked)
+            {
+                if step
+                    .diagnostic_codes
+                    .iter()
+                    .any(|code| code == "shell_recovery_required")
+                {
+                    bail!(
+                        "An interrupted Shell operation requires 'shine shell recover' before uninstall"
+                    );
+                }
+                reasons.push(format!(
+                    "{}: {}",
+                    step.resource.as_deref().unwrap_or(&step.target),
+                    step.diagnostic_codes.join(", ")
+                ));
+            }
+            reasons.extend(plan.permissions.uncomputable_codes.iter().cloned());
+            bail!("Shell uninstall preview is blocked: {}", reasons.join(", "));
+        }
+        self.reconcile_shell_removal(request.target, request.purge, None)
+            .await
     }
 }
 
@@ -367,14 +441,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Install {
             bail!("approved Shell install requires an install Plan");
         }
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
-        self.install_shells_with_approval(
+        self.reconcile_shell_deployment(
             ShellLifecycleRequest {
                 target: request.target,
                 dry_run: false,
                 force: request.force,
             },
+            LifecycleOperation::Install,
             approval,
         )
         .await
@@ -390,17 +466,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Uninstall {
             bail!("approved Shell uninstall requires an uninstall Plan");
         }
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
-        self.uninstall_shells_with_approval(
-            ShellUninstallRequest {
-                target: request.target,
-                dry_run: false,
-                purge: request.purge,
-            },
-            Some(approval),
-        )
-        .await
+        self.reconcile_shell_removal(request.target, request.purge, Some(approval))
+            .await
     }
 }
 
@@ -413,6 +483,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Upgrade {
             bail!("approved Shell upgrade requires an upgrade Plan");
         }
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
         self.upgrade_shells(
@@ -453,6 +524,7 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysManagedReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let plan = self.plan_managed_sys(request.clone()).await?;
         approval.validate(&plan)?;
@@ -488,7 +560,25 @@ where
         if !request.dry_run {
             bail!("Sys profile mutation requires snapshot-bound approval");
         }
-        self.set_sys_profile_state(request).await
+        let plan = self
+            .plan_sys_profile(SysProfilePlanRequest {
+                os_id: request.os_id,
+                item_id: request.item_id,
+                enabled: request.enabled,
+            })
+            .await?;
+        if !plan.is_ready() {
+            let reasons = plan
+                .steps
+                .iter()
+                .filter(|s| s.action == PlanActionV1::Blocked)
+                .flat_map(|s| &s.diagnostic_codes)
+                .chain(&plan.permissions.uncomputable_codes)
+                .cloned()
+                .collect::<Vec<_>>();
+            bail!("Sys profile Plan is blocked: {reasons:?}");
+        }
+        Ok(SysProfileStateReport { outcome: None })
     }
 }
 
@@ -501,19 +591,13 @@ where
         request: SysProfilePlanRequest,
         approval: &PlanApprovalV1,
     ) -> Result<SysProfileStateReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
+        let _account_guard = self.lock_account_sys_profile().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;
-        self.set_sys_profile_state_with_approval(
-            SysProfileStateRequest {
-                os_id: request.os_id,
-                item_id: request.item_id,
-                enabled: request.enabled,
-                dry_run: false,
-            },
-            Some((&plan, approval)),
-        )
-        .await
+        self.set_sys_profile_state_with_approval(request, &plan, approval)
+            .await
     }
 }
 
@@ -527,11 +611,59 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapBatchReport> {
+        let (report, plan) = self
+            .review_sys_bootstrap_preview(
+                request,
+                PlanningInputVersions::default(),
+                interaction,
+                observer,
+            )
+            .await?;
+        if let Some(plan) = plan
+            && !plan.is_ready()
+        {
+            let reasons = plan
+                .steps
+                .iter()
+                .filter(|s| s.action == PlanActionV1::Blocked)
+                .flat_map(|s| &s.diagnostic_codes)
+                .chain(&plan.permissions.uncomputable_codes)
+                .collect::<Vec<_>>();
+            bail!("Sys bootstrap Plan is blocked: {reasons:?}");
+        }
+        Ok(report)
+    }
+
+    /// Resolve the selection once so a frontend can display the commands and any plan blockers.
+    pub async fn review_sys_bootstrap_preview(
+        &self,
+        request: SysBootstrapBatchRequest,
+        input_versions: PlanningInputVersions,
+        interaction: &mut impl RuntimeInteraction,
+        observer: &mut impl RuntimeObserver,
+    ) -> Result<(SysBootstrapBatchReport, Option<PlanV1>)> {
         if !request.dry_run {
             bail!("Sys bootstrap mutation requires snapshot-bound approval");
         }
-        self.run_sys_bootstrap_batch(request, interaction, observer)
-            .await
+        let os_id = request.os_id.clone();
+        let sys_shell = request.sys_shell.clone();
+        let force_profile = request.force_profile;
+        let report = self
+            .run_sys_bootstrap_batch(request, interaction, observer)
+            .await?;
+        if report.selection.item_ids.is_empty() {
+            return Ok((report, None));
+        }
+        let plan = self
+            .plan_sys_bootstrap(SysBootstrapPlanRequest {
+                os_id,
+                sys_shell,
+                force_profile,
+                item_ids: report.selection.item_ids.clone(),
+                input_versions,
+            })
+            .await?;
+        Ok((report, Some(plan)))
     }
 }
 
@@ -546,7 +678,9 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapBatchReport> {
+        let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
+        let _account_guard = self.lock_account_sys_profile().await?;
         approval.validate(&self.plan_sys_bootstrap(request.clone()).await?)?;
         // Empty exact IDs mean no work. The batch selector interprets an empty
         // request as implicit profile selection, which must never happen after review.
