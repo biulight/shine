@@ -41,6 +41,30 @@ Run `shine app install starship --replace-managed` to use the preset version. Du
 `shine app uninstall starship --force` only when you explicitly want to delete those local changes;
 preview the same command with `--dry-run` first.
 
+## A copy of Shine could not be updated {#copy-update-failed}
+
+The copy at the reported path may still be an older version. If the error reports missing write
+permissions and you want to keep the copy at that path, use a terminal or elevation method with
+write access to that location (on Windows, open a terminal with the necessary permissions).
+After resolving the error, run `<upgraded-shine> self install --dest <PATH>` with the path shown
+in the warning.
+
+## Shine cannot finish uninstalling {#uninstall-blocked}
+
+- **A protected executable needs manual removal on macOS or Linux.** Before removing it, manually
+  copy the executable to a temporary location (do not use `shine self install`). Have an
+  administrator remove the listed executable, then run `<saved-copy> self uninstall` as the
+  original user with the same configuration, and delete the temporary copy afterward.
+- **Windows reports that the running executable must be removed.** Close instances using that
+  executable, manually copy the executable to a temporary location (do not use `shine self install`),
+  and run `<saved-copy> self uninstall` with the same configuration. Delete the temporary copy
+  after cleanup finishes.
+- **An unfinished operation or a modified file blocks cleanup.** Follow the recovery or uninstall
+  instructions in the output, then retry. Cleanup steps that already succeeded stay applied.
+- **Shine reports an old HTTP service.** If the service manager is unavailable, retry from a
+  session that can access it for that account. If Shine requests separate cleanup, follow the
+  [old HTTP service instructions](./guides/upgrading.md#retire-an-older-local-http-service) before retrying.
+
 ## Shine is using an unexpected preset source
 
 External directories, project configuration, and environment variables can change the active

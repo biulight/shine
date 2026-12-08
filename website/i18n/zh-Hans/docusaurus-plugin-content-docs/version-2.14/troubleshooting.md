@@ -36,6 +36,22 @@ shine info app/starship --diff
 
 需要采用预设版本时运行 `shine app install starship --replace-managed`。卸载时，只有明确要删除这些本地修改才使用 `shine app uninstall starship --force`；先运行相同命令并加上 `--dry-run`。
 
+## Shine 副本更新失败 {#copy-update-failed}
+
+提示中列出的副本可能仍是旧版本。如果报错提示缺少写入权限且你想保留该安装位置，请使用有权写入该位置的终端或提权方式（在 Windows 上打开具备相应权限的终端）。
+解决提示中的问题后，用已升级的 Shine 运行 `<已升级的 shine> self install --dest <PATH>`，将 `<PATH>` 替换为提示中的副本路径。
+
+## 卸载 Shine 无法完成 {#uninstall-blocked}
+
+- **macOS 或 Linux 提示需要手动移除受保护的程序。** 删除前，先手动将当前可执行文件复制到临时位置（不要使用
+  `shine self install`）。请管理员删除提示中列出的文件，再以原用户身份、使用原配置运行
+  `<临时副本> self uninstall`，清理完成后删除该临时副本。
+- **Windows 提示需要移除正在运行的程序。** 关闭使用该可执行文件的实例，手动将可执行文件复制到临时位置（不要使用
+  `shine self install`），再用原配置运行 `<临时副本> self uninstall`。清理完成后手动删除该临时副本。
+- **未完成的操作或修改过的文件阻止清理。** 按输出提示完成恢复或卸载，再重试。此前已完成的清理仍然生效。
+- **Shine 提示发现旧 HTTP 服务。** 如果无法访问服务管理器，请在能访问该账户服务管理器的会话中重试。
+  如果提示需要单独清理，请先按[旧 HTTP 服务清理说明](./guides/upgrading.md#清理旧版本的本地-http-服务)处理，再重试卸载。
+
 ## 使用的不是预期预设
 
 外部目录、项目配置和环境变量可能改变当前来源。检查命令输出中的 `Preset Source` 与
