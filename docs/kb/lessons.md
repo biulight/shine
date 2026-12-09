@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-12-10 — Keep upload glob anchors literal
+
+An upload from `project[1]` matched files in its sibling `project1` because glob expansion
+interpreted the session directory as part of the pattern. The same happened with a bracketed
+home in `~/` uploads. Escape the inserted directories before joining the caller's glob suffix.
+
 ## 2026-12-09 — Complete uninstall targets after source removal
 
 An installed category disappeared from uninstall completion when its source was removed,

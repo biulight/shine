@@ -92,14 +92,21 @@ pub enum StoredValue<'a> {
 
 /// Resolve `KEY_SECRET` first, falling back to plaintext `KEY`.
 pub fn resolve_stored_value<'a>(env: &'a EnvConfig, key: &str) -> Result<StoredValue<'a>> {
+    stored_value_from_map(env.as_map(), key)
+}
+
+fn stored_value_from_map<'a>(
+    vars: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Result<StoredValue<'a>> {
     let secret_key = secret_key(key);
-    if let Some(value) = env.get(&secret_key) {
+    if let Some(value) = vars.get(&secret_key) {
         return Ok(StoredValue::Secret {
             key: secret_key,
             value,
         });
     }
-    if let Some(value) = env.get(key) {
+    if let Some(value) = vars.get(key) {
         return Ok(StoredValue::Plaintext(value));
     }
     bail!("{secret_key} or {key} is not set in the active config [env]");

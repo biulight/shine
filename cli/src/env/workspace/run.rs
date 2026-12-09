@@ -6,6 +6,7 @@ use super::{
     read_valid_cache, resolve_seal_encryption, resolve_sources, secret, snapshot_for_broker,
     snapshot_input_hash, validate_mode, write_cache,
 };
+use crate::env::{StoredValue, parse_env_specs, stored_value_from_map};
 
 #[allow(clippy::too_many_arguments)] // Command handler keeps independent Clap options explicit.
 pub async fn handle_run(
@@ -184,21 +185,50 @@ pub(in crate::env) async fn resolve_explicit_values(
     config: &Config,
     specs: &[String],
 ) -> Result<SensitiveValues> {
-    let parsed = crate::env::parse_env_specs(specs)?;
+    materialize_explicit_values(config, select_explicit_values(config, specs)?).await
+}
 
-    let env = crate::env::EnvConfig::from_config(config);
+pub(super) fn select_explicit_values<'a>(
+    config: &'a Config,
+    specs: &[String],
+) -> Result<Vec<(String, StoredValue<'a>)>> {
+    parse_env_specs(specs)?
+        .into_iter()
+        .map(|spec| {
+            Ok((
+                spec.target,
+                stored_value_from_map(&config.env, &spec.source)?,
+            ))
+        })
+        .collect()
+}
+
+pub(super) async fn materialize_explicit_values(
+    config: &Config,
+    selected: Vec<(String, StoredValue<'_>)>,
+) -> Result<SensitiveValues> {
     let mut values = SensitiveValues::default();
-    for spec in parsed {
-        let value = match crate::env::resolve_stored_value(&env, &spec.source)? {
-            crate::env::StoredValue::Secret {
+    // Point later aliases at the first target. SensitiveValues owns all decrypted copies.
+    let mut first_target_by_secret = BTreeMap::<String, String>::new();
+    for (target, stored) in selected {
+        let value = match stored {
+            StoredValue::Secret {
                 key: secret_key,
                 value: ciphertext,
-            } => secret::decrypt_with_config(ciphertext, config)
-                .await
-                .with_context(|| format!("decrypting {secret_key}"))?,
-            crate::env::StoredValue::Plaintext(value) => value.to_string(),
+            } => {
+                if let Some(first_target) = first_target_by_secret.get(&secret_key) {
+                    values[first_target].clone()
+                } else {
+                    let value = secret::decrypt_with_config(ciphertext, config)
+                        .await
+                        .with_context(|| format!("decrypting {secret_key}"))?;
+                    first_target_by_secret.insert(secret_key, target.clone());
+                    value
+                }
+            }
+            StoredValue::Plaintext(value) => value.to_string(),
         };
-        values.insert(spec.target, value);
+        values.insert(target, value);
     }
     Ok(values)
 }

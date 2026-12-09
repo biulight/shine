@@ -1,7 +1,12 @@
 //! Session cleanup through the real CLI, without a network connection.
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 struct Fixture(PathBuf);
 
@@ -84,6 +89,147 @@ fn ssh_nonzero_exit_cleans_session_before_propagating_status() {
     let output = fixture.run(&state);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     Fixture::assert_no_sessions(&state);
+}
+
+#[test]
+fn upload_glob_in_a_bracketed_session_directory_selects_only_its_files() {
+    assert_upload_glob("logs/[ab]/*.txt", "project[1]");
+}
+
+#[test]
+fn upload_glob_in_a_bracketed_home_selects_only_its_files() {
+    assert_upload_glob("~/logs/[ab]/*.txt", "home[1]");
+}
+
+fn assert_upload_glob(pattern: &str, selected: &str) {
+    let fixture = Fixture::new();
+    let root = fixture.0.canonicalize().unwrap();
+    for dir in ["project[1]", "project1", "home[1]", "home1"] {
+        for sub in ["a", "b", "c"] {
+            let logs = root.join(dir).join("logs").join(sub);
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join(format!("{sub}.txt")), dir).unwrap();
+        }
+    }
+    let args = capture_scp_upload(
+        &fixture,
+        &root.join("project[1]"),
+        &root.join("home[1]"),
+        &[],
+        pattern,
+    );
+    let (_, operands) = args.split_at(args.iter().position(|arg| arg == "--").unwrap() + 1);
+    assert_eq!(
+        operands.last().map(String::as_str),
+        Some("fixture.invalid:/fixture")
+    );
+    let sources: Vec<_> = operands[..operands.len() - 1]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let logs = root.join(selected).join("logs");
+    assert_eq!(sources, [logs.join("a/a.txt"), logs.join("b/b.txt")]);
+}
+
+#[test]
+fn scp_upload_reuses_a_separate_ssh_control_socket_option() {
+    assert_user_control_upload(&["-p", "2222", "-S", "/tmp/dev.sock"]);
+}
+
+#[test]
+fn scp_upload_reuses_an_attached_ssh_control_socket_option() {
+    assert_user_control_upload(&["-p", "2222", "-S/tmp/dev.sock"]);
+}
+
+fn assert_user_control_upload(options: &[&str]) {
+    let fixture = Fixture::new();
+    let root = fixture.0.canonicalize().unwrap();
+    let file = root.join("upload.txt");
+    fs::write(&file, "fixture").unwrap();
+    let args = capture_scp_upload(&fixture, &root, &root, options, "upload.txt");
+    assert_eq!(
+        args,
+        [
+            "-r",
+            "-o",
+            "Port=2222",
+            "-o",
+            "ControlPath=/tmp/dev.sock",
+            "--",
+            file.to_str().unwrap(),
+            "fixture.invalid:/fixture"
+        ]
+    );
+    let ssh = fs::read_to_string(root.join("ssh-argv")).unwrap();
+    let initial: Vec<_> = ssh
+        .split_terminator('\0')
+        .take_while(|arg| *arg != "-t")
+        .collect();
+    assert_eq!(initial, options);
+}
+
+fn capture_scp_upload(
+    fixture: &Fixture,
+    cwd: &Path,
+    home: &Path,
+    options: &[&str],
+    source: &str,
+) -> Vec<String> {
+    let root = &fixture.0;
+    let bin = root.join("bin");
+    for (name, script) in [
+        (
+            "ssh",
+            r#"#!/bin/sh
+set -eu
+printf '%s\0' "$@" > "$SSH_CAPTURE"
+while [ "$1" != "-R" ]; do shift; done
+export TEST_LOCAL_SOCKET="${2#*:}"
+shift 3
+exec /bin/sh -c "$1"
+"#,
+        ),
+        (
+            "scp",
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ARGV_CAPTURE\"\n",
+        ),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let state = fixture.0.join("s");
+    fs::create_dir(&state).unwrap();
+    let cache = serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    });
+    fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
+    let capture = root.join("scp-argv");
+    let shine = env!("CARGO_BIN_EXE_shine");
+    let upload = r#"SHINE_SSH_REMOTE_SOCK="$TEST_LOCAL_SOCKET" exec "$SHINE_BIN" local upload "$1" /fixture --scp"#;
+    let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]).unwrap();
+    let output = Command::new(shine)
+        .args(["ssh", "--"])
+        .args(options)
+        .args(["fixture.invalid", "/bin/sh", "-c", upload, "upload", source])
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env_remove("SUDO_USER")
+        .env("SHINE_CONFIG_DIR", &state)
+        .env_remove("SHINE_PRESETS")
+        .env("PATH", path)
+        .env("SHINE_BIN", shine)
+        .env("SHINE_TEST_SCP", bin.join("scp"))
+        .env("SHINE_TEST_RSYNC", "/usr/bin/false")
+        .env("ARGV_CAPTURE", &capture)
+        .env("SSH_CAPTURE", root.join("ssh-argv"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let argv = fs::read_to_string(capture).unwrap();
+    argv.split_terminator('\0').map(str::to_owned).collect()
 }
 
 #[test]

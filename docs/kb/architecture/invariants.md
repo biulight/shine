@@ -1612,7 +1612,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **SSH construction preserves the user option boundary and wrapper bytes.** The named parsed
   result is local input data, not approval. Preserve separate/attached option values, repeated
   option order, `--`, destination and remote argv; POSIX quoting and encoded Windows wrappers stay
-  byte-compatible. Pure builders own no listener, process or broker capability. Session setup,
+  byte-compatible. An explicit `-S`, `-o ControlPath` or `-o ControlMaster` keeps the user's
+  reconnect options authoritative for transfers. Pure builders own no listener, process or broker
+  capability. Session setup,
   broker mode/trust/nonce checks and cleanup remain at the original orchestration boundaries
   (ADR 0130).
 - **IPv6 transfer destinations remain one address.** Bracket IPv6 literals, including user and
@@ -1627,6 +1629,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   Reject unrepresentable local path/home expansions before tool selection, preview or execution;
   String argv and glob patterns must never substitute lossy filesystem aliases. An unused native
   home does not block absolute or literal-relative hints, and `$VAR` stays literal.
+  For upload globs, only the caller's pattern can select multiple paths. The session directory
+  and expanded home remain literal even if a directory name contains glob metacharacters.
 - **Transfer failure and cancellation stop child processes.** Detect a closed control connection
   even while a child is silent or has closed its output pipes. Error paths terminate and reap the
   child; cancellation has a drop guard. On Unix, isolate and terminate the whole process group,

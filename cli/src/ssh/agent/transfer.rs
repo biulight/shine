@@ -148,10 +148,10 @@ fn resolve_local_dest(ctx: &SessionContext, hint: Option<&str>) -> Result<PathBu
 /// nothing is an error rather than a silent no-op.
 fn resolve_local_sources(ctx: &SessionContext, hint: Option<&str>) -> Result<Vec<PathBuf>> {
     let raw = hint.context("upload requires a source path")?;
-    let expanded = expand_hint(&ctx.local_dir, raw)?;
     if !has_glob_metacharacters(raw) {
-        return Ok(vec![expanded]);
+        return Ok(vec![expand_hint(&ctx.local_dir, raw)?]);
     }
+    let expanded = expand_hint_with(&ctx.local_dir, raw, escape_glob_directory)?;
     let pattern = expanded
         .to_str()
         .context("local transfer path is not valid UTF-8")?;
@@ -169,6 +169,17 @@ fn has_glob_metacharacters(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
+fn escape_glob_directory(dir: &str) -> String {
+    // glob uses a Windows drive or UNC prefix as the filesystem root. In
+    // particular the '?' in a verbatim drive prefix is part of its syntax.
+    let prefix_len = match Path::new(dir).components().next() {
+        Some(std::path::Component::Prefix(prefix)) => prefix.as_os_str().len(),
+        _ => 0,
+    };
+    let (prefix, rest) = dir.split_at(prefix_len);
+    format!("{prefix}{}", glob::Pattern::escape(rest))
+}
+
 /// Expands a wire-supplied hint against `base_dir`.
 ///
 /// Deliberately expands only a leading `~` rather than using
@@ -177,25 +188,28 @@ fn has_glob_metacharacters(s: &str) -> bool {
 /// request pull arbitrary values out of the *local* agent process's own
 /// environment into a filesystem path.
 fn expand_hint(base_dir: &Path, raw: &str) -> Result<PathBuf> {
+    expand_hint_with(base_dir, raw, str::to_owned)
+}
+
+fn expand_hint_with(base_dir: &Path, raw: &str, directory: fn(&str) -> String) -> Result<PathBuf> {
     let home = home::effective_home_dir();
     let mut unrepresentable_home = false;
     let expanded = shellexpand::tilde_with_context(raw, || {
         let value = home.to_str();
         unrepresentable_home = value.is_none();
-        value
+        value.map(directory)
     });
     if unrepresentable_home {
         bail!("local transfer home directory is not valid UTF-8");
     }
     let path = PathBuf::from(expanded.as_ref());
-    let path = if path.is_absolute() {
-        path
-    } else {
-        base_dir.join(path)
-    };
-    path.to_str()
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let base = base_dir
+        .to_str()
         .context("local transfer path is not valid UTF-8")?;
-    Ok(path)
+    Ok(Path::new(&directory(base)).join(path))
 }
 
 /// Probes whether rsync is runnable locally (deterministic ENOENT check).

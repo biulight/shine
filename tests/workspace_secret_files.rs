@@ -31,6 +31,9 @@ fn main() {
   if let Some(log)=env::var_os("PROBE_BACKEND_LOG") { fs::write(log,"called").unwrap(); }
   if let Some(path)=env::var_os("PROBE_MUTATE") { fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n# changed\n").unwrap(); }
   if args.iter().any(|a| a=="--decrypt") {
+   if let Some(log)=env::var_os("PROBE_DECRYPT_LOG") {
+    writeln!(fs::OpenOptions::new().append(true).open(log).unwrap(), "decrypt").unwrap();
+   }
    if let Some(ready)=env::var_os("PROBE_READY") {
     fs::write(ready, "ready").unwrap();
     let release=env::var_os("PROBE_RELEASE").unwrap();
@@ -53,6 +56,14 @@ fn main() {
   return;
  }
  match args[0].to_str().unwrap() {
+  "check-aliases" => {
+   assert_eq!(env::var("ONE").unwrap(), "alias-test-value");
+   assert_eq!(env::var("TWO").unwrap(), "alias-test-value");
+  }
+  "read-alias" => {
+   fs::write("child-started", "started").unwrap();
+   println!("{}", env::var("TEST_ALIAS").unwrap());
+  }
   "check" => { assert_eq!(fs::read(".signing/key").unwrap(), [0,255,10,13,128]); assert!(fs::read("other/password").unwrap().is_empty()); }
   "output" => { std::io::stdout().write_all(&[0,255,10,13,128]).unwrap(); }
   "remove" => { fs::remove_file(".signing/key").unwrap(); }
@@ -300,6 +311,127 @@ fn error(output: Output, expected: &str) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn env_run_decrypts_one_source_once_per_command_for_multiple_aliases() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("state/config.toml"),
+        "schema_version=2\n[env]\nSOURCE='alias-test-value'\nDEMO='plaintext-shadow'\n",
+    )
+    .unwrap();
+    good(
+        f.command()
+            .args([
+                "env",
+                "secret",
+                "encrypt",
+                "--from",
+                "SOURCE",
+                "--set",
+                "DEMO_SECRET",
+                "--global",
+                "-r",
+                "test",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let log = f.root.join("decrypt.log");
+    fs::write(&log, "").unwrap();
+    for invocation in 1..=2 {
+        good(
+            f.command()
+                .args([
+                    "env",
+                    "run",
+                    "--no-workspace",
+                    "--with",
+                    "DEMO=ONE",
+                    "--with",
+                    "DEMO=TWO",
+                    "--",
+                ])
+                .arg(PROBE_BINARY.0.join(exe("probe")))
+                .arg("check-aliases")
+                .env_remove("ONE")
+                .env_remove("TWO")
+                .env("PROBE_DECRYPT_LOG", &log)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().count(),
+            invocation
+        );
+    }
+}
+
+#[test]
+fn file_group_run_validates_all_with_mappings_before_decryption() {
+    let f = Fixture::new();
+    fs::write(f.root.join("other/password"), "alias-test-value").unwrap();
+    f.prepare();
+    let cipher = fs::read_to_string(f.root.join(".secrets/test/password.enc")).unwrap();
+    fs::write(
+        f.root.join("state/config.toml"),
+        format!(
+            "schema_version=2\n[env]\nTOKEN_SECRET='{}'\nTOKEN='plaintext-shadow'\nOTHER='other'\n",
+            cipher.trim()
+        ),
+    )
+    .unwrap();
+
+    let log = f.root.join("decrypt.log");
+    fs::write(&log, "").unwrap();
+    let child = f.root.join("child-started");
+    let run = |extra: &[&str], dry_run: bool| {
+        let mut cmd = f.command();
+        cmd.args([
+            "env",
+            "run",
+            "--file-group",
+            "signing",
+            "--with",
+            "TOKEN=TEST_ALIAS",
+        ])
+        .args(extra)
+        .env("PROBE_DECRYPT_LOG", &log)
+        .env_remove("TEST_ALIAS");
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        cmd.arg("--")
+            .arg(PROBE_BINARY.0.join(exe("probe")))
+            .arg("read-alias")
+            .output()
+            .unwrap()
+    };
+    for (spec, expected) in [
+        ("BAD-KEY", "invalid environment variable name"),
+        ("OTHER=TEST_ALIAS", "duplicate target variable"),
+        ("MISSING", "MISSING_SECRET or MISSING is not set"),
+    ] {
+        for dry_run in [true, false] {
+            error(run(&["--with", spec], dry_run), expected);
+            assert_eq!(fs::read(&log).unwrap(), b"", "{spec}, dry_run={dry_run}");
+            assert!(!child.exists());
+        }
+    }
+    good(run(&[], true));
+    assert_eq!(fs::read(&log).unwrap(), b"");
+    assert!(!child.exists());
+
+    let output = run(&[], false);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "alias-test-value"
+    );
+    good(output);
+    assert!(child.exists());
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
+    f.assert_plaintext_dirs_absent();
 }
 
 #[cfg(unix)]

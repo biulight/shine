@@ -26,7 +26,9 @@ Sealing prepares all ciphertext, rechecks snapshots and writes sources atomicall
 optional plaintext removal rereads/decrypts all written sources and verifies snapshots before
 deletion starts. There is no multi-file transaction or automatic build writeback.
 
-Run decrypts all selected sources, compiles ordinary workspace env when present, rechecks inputs,
+Run and dry-run first validate every `--with` target and select its encrypted or plaintext source
+from the active config, preferring the encrypted entry. Run then decrypts selected files,
+compiles ordinary workspace env when present, resolves the selected explicit values, rechecks inputs,
 and creates private absent targets with an ownership guard. It supervises the child process group
 or Windows Job Object, cleans owned files by handle identity and owned empty directories, drops locks
 and captured inputs, then propagates the child status. Preparation cancellation drops guards.
@@ -1334,6 +1336,8 @@ workspace run, instead of the retired test-only export forwarding method (ADR 01
 Compiled/explicit maps own their cleanup through `SensitiveValues`; serialized dotenv and decrypted
 cache plaintext use `Zeroizing`. Errors and cancelled consumers drop the same guards. Child execution
 drops its owned maps before propagating a nonzero process status (ADR 0114).
+Within one `env run`, aliases of the same explicit encrypted source reuse its first target's
+decrypted value. Each invocation performs its own lookup and decryption.
 An early `symlink_metadata` check diagnoses existing output entries. Final publication without
 `--force` uses `atomic_write_new` or `atomic_write_private_new`, which stages and syncs content
 before Core's `finalize_temp_new` atomically rejects any existing destination. A competing writer
