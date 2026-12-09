@@ -9,7 +9,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("shine-dispatch-{}", uuid::Uuid::new_v4()));
-        for path in ["home", "home/AppData/Roaming", "home/AppData/Local"] {
+        for path in ["home", "home/AppData/Roaming", "home/AppData/Local", "tmp"] {
             fs::create_dir_all(root.join(path)).unwrap();
         }
         Self(root)
@@ -50,8 +50,13 @@ impl Fixture {
     }
 
     fn configure(&self, mut command: Command) -> Command {
+        // Keep the real host's temporary operation lock shared only within this fixture.
+        let temp = self.0.join("tmp");
         command
             .current_dir(&self.0)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env("TMPDIR", &temp)
             .env("HOME", self.0.join("home"))
             .env("USERPROFILE", self.0.join("home"))
             .env("APPDATA", self.0.join("home/AppData/Roaming"))
@@ -7350,6 +7355,10 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         assert_eq!(fs::read(&rollback).unwrap(), b"old content\n");
         let output = run(&["shell", "recover", "--yes"]);
         assert!(output.status.success(), "{output:?}");
+        assert!(
+            fixture.0.join("tmp/shine-admin.lockfile").is_file(),
+            "recovery must use the fixture's private operation lock"
+        );
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
             text.contains("recovered 1 Shell resource action(s), including rollback or cleanup"),
