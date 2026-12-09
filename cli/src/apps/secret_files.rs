@@ -85,6 +85,13 @@ fn root_for(path: &Path) -> Result<&Path> {
 fn check(path: &Path) -> Result<()> {
     filesystem::check_path(root_for(path)?, path)
 }
+
+pub(crate) fn recorded_categories(shine_dir: &Path) -> Result<impl Iterator<Item = String>> {
+    let dir = std::path::absolute(shine_dir)?;
+    let store = SecretStore::read_with(|name| private_read(&dir.join(name)))?;
+    Ok(store.entries.into_iter().map(|entry| entry.category))
+}
+
 fn private_read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,

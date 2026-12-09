@@ -1,5 +1,32 @@
 # Lessons Learned
 
+## 2026-12-09 — Complete uninstall targets after source removal
+
+An installed category disappeared from uninstall completion when its source was removed,
+even though its receipt still supported uninstall. Combine source and receipt identities
+before rendering candidates. Each uninstall entry point accepts its own category and
+command forms, while update also accepts individual App files.
+
+## 2026-12-09 — Unlink only settings owned by the active config
+
+With `SHINE_CONFIG_DIR` set, the effective preset directory can be present even when the
+project has no link. Saving after that check replaced the project file and changed its Unix
+permissions. Remove `presets_dir` and `external_shell_mode` from the active layer and write
+only when at least one key existed.
+
+## 2026-12-09 — Select preset sources before Git discovery
+
+With built-in presets, the state directory can sit inside a project checkout. Running Git
+discovery from its preset cache once fast-forwarded that project. Use the resolved base
+source kind to select pull targets. An external source can legitimately be a repository
+subdirectory, so keep ancestor discovery for selected sources.
+
+## 2026-12-09 — Resolve clone destinations in Git's working directory
+
+With a relative state directory, passing the entire staging path to Git created a second
+state directory inside the first and the final rename failed. Clone from the staging parent
+using the directory name. Shine validates, cleans and publishes the full staging path.
+
 ## 2026-12-07 — Permission ownership in batch upgrades
 
 An unchanged App template can contribute environment permissions while another App is upgraded.

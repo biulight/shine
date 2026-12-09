@@ -278,19 +278,17 @@ pub async fn handle_preset_link(
 }
 
 pub async fn handle_preset_unlink(config: &Config) -> Result<()> {
-    if config.presets_dir_override.is_none() {
+    if !config.save_preset_link(None).await? {
         println!(
             "{}",
-            colors::dim("No external presets directory is configured.")
+            colors::dim("No preset link is configured in the active config.")
         );
         return Ok(());
     }
 
-    config.save_preset_link(None).await?;
-
     println!(
         "{}",
-        colors::green("External presets directory removed from the active config.")
+        colors::green("Preset link settings removed from the active config.")
     );
     println!(
         "{}",

@@ -107,10 +107,13 @@ pub async fn handle_pull(config: &Config, verbose: bool) -> Result<()> {
 }
 
 fn configured_targets(config: &Config) -> Vec<PullTarget> {
-    let mut targets = vec![PullTarget {
-        label: "preset source",
-        path: config.presets_dir().to_path_buf(),
-    }];
+    let mut targets = Vec::new();
+    if config.is_external_presets {
+        targets.push(PullTarget {
+            label: "preset source",
+            path: config.presets_dir().to_path_buf(),
+        });
+    }
     // Only a *manually linked* overlay is fast-forward-pulled here. A
     // shine-managed Git overlay (`presets_overlay_git`) is force-mirrored
     // separately by `sync_managed_overlay` and must never go through the
@@ -425,9 +428,13 @@ async fn clone_managed_overlay(
         .with_context(|| format!("failed to create {}", parent.display()))?;
 
     let temp = temp_clone_path(dir)?;
-    let temp_arg = temp
-        .to_str()
+    temp.to_str()
         .context("managed overlay clone path is not valid UTF-8")?;
+    // Git runs in the parent directory, including when that directory is relative.
+    let temp_arg = temp
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid managed overlay clone directory name")?;
     if temp.exists() {
         tokio::fs::remove_dir_all(&temp)
             .await
@@ -576,6 +583,12 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("shine-git-pull-{name}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn external_base_config(state: &Path) -> Config {
+        let mut config = Config::new_for_test(state);
+        config.is_external_presets = true;
+        config
     }
 
     fn read_text(path: impl AsRef<Path>) -> String {
@@ -750,7 +763,7 @@ mod tests {
     fn configured_targets_are_ordered_preset_then_overlay() {
         let dir = std::env::temp_dir().join("shine-pull-targets");
         let config =
-            Config::new_for_test(&dir).with_presets_overlay_dir_override(Some(dir.join("overlay")));
+            external_base_config(&dir).with_presets_overlay_dir_override(Some(dir.join("overlay")));
         assert_eq!(
             configured_targets(&config),
             vec![
@@ -770,7 +783,7 @@ mod tests {
     async fn non_git_directory_has_nothing_to_pull() {
         let root = temp_dir("non-git");
         std::fs::create_dir_all(root.join("presets")).unwrap();
-        let config = Config::new_for_test(&root);
+        let config = external_base_config(&root);
 
         handle_pull(&config, false).await.unwrap();
 
@@ -791,7 +804,7 @@ mod tests {
             let root = temp_dir(label);
             let presets = root.join("presets");
             init_repo(&presets);
-            let config = Config::new_for_test(&root);
+            let config = external_base_config(&root);
 
             let assert_rejected = async |reason: &str| {
                 let head = std::fs::read(presets.join(".git/HEAD")).unwrap();
@@ -829,7 +842,7 @@ mod tests {
         git(&seed, &["add", "overlay.txt"]);
         git(&seed, &["commit", "-m", "update"]);
         git(&seed, &["push"]);
-        let config = Config::new_for_test(&root);
+        let config = external_base_config(&root);
 
         handle_pull(&config, false).await.unwrap();
 

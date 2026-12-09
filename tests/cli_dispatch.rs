@@ -4960,15 +4960,17 @@ fn shell_query(fixture: &Fixture, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn write_shell_query_receipt(fixture: &Fixture, category: &str, command: &str) {
+fn write_shell_query_receipts(fixture: &Fixture, entries: &[(&str, &str)]) {
     let state = fixture.0.join("state");
-    let path = state
-        .join("installed/shell")
-        .join(category)
-        .join(format!("{command}.sh"));
-    let source = toml::Value::try_from(&path).unwrap();
-    let receipt = format!(
-        r#"schema_version = 2
+    let mut receipt = String::from("schema_version = 2\n");
+    for (category, command) in entries {
+        let path = state
+            .join("installed/shell")
+            .join(category)
+            .join(format!("{command}.sh"));
+        let source = toml::Value::try_from(&path).unwrap();
+        receipt.push_str(&format!(
+            r#"
 [[entries]]
 category = '{category}'
 command = '{command}'
@@ -4978,7 +4980,8 @@ rendered_path = {source}
 runtime = 'native'
 content_hash = 0
 "#
-    );
+        ));
+    }
     fs::write(state.join("shell-manifest.toml"), receipt).unwrap();
 }
 
@@ -5171,7 +5174,7 @@ fn shell_query_skips_uninstalled_template_content() {
         let output = shell_query(&fixture, args);
         assert!(output.status.success(), "{output:?}");
     }
-    write_shell_query_receipt(&fixture, "optional", "optional");
+    write_shell_query_receipts(&fixture, &[("optional", "optional")]);
     let output = shell_query(&fixture, &["update", "shell/optional/optional"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -5238,9 +5241,120 @@ fn shell_query_completion_honors_explicit_config_dir() {
 }
 
 #[test]
+fn uninstall_completion_combines_available_and_installed_targets_in_command_syntax() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+    for (root, label) in [("presets", "both"), ("overlay", "new")] {
+        let app = state.join(root).join(format!("app/{label}-app"));
+        let shell = state.join(root).join(format!("shell/{label}-shell"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&shell).unwrap();
+        fs::write(
+            app.join("shine.toml"),
+            "dest='~/.example'\n[[files]]\nsource='config.txt'\n",
+        )
+        .unwrap();
+        fs::write(app.join("config.txt"), "fixture").unwrap();
+        fs::write(
+            shell.join("shine.toml"),
+            format!("[[files]]\nsource='{script}'\ntarget='tool'\n"),
+        )
+        .unwrap();
+        fs::write(shell.join(script), "# fixture").unwrap();
+    }
+    fs::write(state.join("config.toml"), "presets_overlay_dir='overlay'\n").unwrap();
+    let mut app_manifest = String::from("schema_version=2\n");
+    for name in ["both-app", "old-app"] {
+        let destination = toml::Value::try_from(f.0.join(name)).unwrap();
+        app_manifest.push_str(&format!("[[entries]]\nsource='app/{name}/config.txt'\ndestination={destination}\ncontent_hash=0\n"));
+    }
+    fs::write(state.join("app-manifest.toml"), app_manifest).unwrap();
+    write_shell_query_receipts(&f, &[("both-shell", "tool"), ("old-shell", "old-tool")]);
+
+    for verb in ["install", "uninstall"] {
+        let mut apps = vec!["both-app", "new-app"];
+        let mut shells = vec![("both-shell", "tool"), ("new-shell", "tool")];
+        if verb == "uninstall" {
+            apps.push("old-app");
+            shells.push(("old-shell", "old-tool"));
+        }
+        let mut top = Vec::new();
+        let mut shell_targets = Vec::new();
+        for app in &apps {
+            top.extend([app.to_string(), format!("app/{app}")]);
+        }
+        for (category, command) in shells {
+            top.extend([
+                category.to_owned(),
+                format!("shell/{category}"),
+                format!("shell/{category}/{command}"),
+            ]);
+            shell_targets.extend([category.to_owned(), format!("{category}/{command}")]);
+        }
+        for (words, mut expected) in [
+            (vec![verb, ""], top),
+            (
+                vec!["app", verb, ""],
+                apps.into_iter().map(str::to_owned).collect(),
+            ),
+            (vec!["shell", verb, ""], shell_targets),
+        ] {
+            let mut output = complete_words(&f, &words);
+            // An empty operand also offers flags. Keep every target row, including duplicates.
+            output.retain(|name| !name.starts_with('-'));
+            output.sort();
+            expected.sort();
+            assert_eq!(output, expected, "{words:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn uninstall_completion_includes_categories_owned_only_by_private_app_receipts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let receipt = state.join("app-secret-manifest.json");
+    let store = serde_json::json!({"version": 2, "entries": [{
+        "category": "retired-secrets",
+        "source": "private.age",
+        "target": state.join("private-target"),
+        "source_version": "v1",
+        "fingerprint": "fixture",
+        "permissions": { "mode": 0o600 }
+    }]});
+    fs::write(&receipt, store.to_string()).unwrap();
+    let dir = state.to_str().unwrap();
+    let complete = |words: &[&str]| {
+        let mut args = vec!["--config-dir", dir];
+        args.extend_from_slice(words);
+        complete_words(&fixture, &args)
+    };
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        complete(&["uninstall", "app/retired"]),
+        ["app/retired-secrets"]
+    );
+    assert_eq!(
+        complete(&["app", "uninstall", "retired"]),
+        ["retired-secrets"]
+    );
+    assert!(complete(&["app", "install", "retired"]).is_empty());
+    assert!(!state.join("app-secret-fingerprint.key").exists());
+
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(complete(&["app", "uninstall", "retired"]).is_empty());
+}
+
+#[test]
 fn shell_query_update_completion_uses_installed_commands() {
     let fixture = shell_query_fixture();
-    write_shell_query_receipt(&fixture, "retired", "old");
+    write_shell_query_receipts(&fixture, &[("retired", "old")]);
     for verb in ["update", "upgrade"] {
         assert_eq!(
             complete_words(&fixture, &[verb, "shell/"]),
@@ -10299,6 +10413,67 @@ fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim_end(),
             "project"
+        );
+    }
+}
+
+#[test]
+fn preset_unlink_writes_only_when_the_project_has_local_link_settings() {
+    use cap_fs_ext::MetadataExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let project = fixture.0.join("project");
+    fs::create_dir_all(project.join("source")).unwrap();
+    let path = project.join("shine.config.toml");
+    let snapshot = || {
+        let file = fs::File::open(&path).unwrap();
+        let id = cap_std::fs::Metadata::from_file(&file).unwrap();
+        let meta = file.metadata().unwrap();
+        (
+            fs::read(&path).unwrap(),
+            id.dev(),
+            id.ino(),
+            meta.permissions(),
+            meta.modified().unwrap(),
+        )
+    };
+    let unlink = || {
+        let output = fixture
+            .command()
+            .current_dir(&project)
+            .env("NO_COLOR", "1")
+            .args(["preset", "unlink"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let retained = "# keep this comment\ncustom = 'keep' # keep inline comment\n";
+    for keys in [
+        "",
+        "presets_dir = 'source'\n",
+        "external_shell_mode = 'live'\n",
+        "presets_dir = 'source'\nexternal_shell_mode = 'live'\n",
+    ] {
+        fs::write(&path, format!("{retained}{keys}")).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        if !keys.is_empty() {
+            let message = unlink();
+            assert!(
+                message.contains("removed from the active config"),
+                "{message}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), retained, "{keys}");
+        }
+        let before = snapshot();
+        let message = unlink();
+        assert_eq!(snapshot(), before, "{keys:?}");
+        assert_eq!(
+            message.trim(),
+            "No preset link is configured in the active config."
         );
     }
 }

@@ -37,8 +37,11 @@ impl Config {
                 table.remove("external_shell_mode");
             }
         } else {
-            table.remove("presets_dir");
-            table.remove("external_shell_mode");
+            let source = table.remove("presets_dir");
+            let mode = table.remove("external_shell_mode");
+            if source.is_none() && mode.is_none() {
+                return Ok(false);
+            }
         }
         self.write_table(table).await?;
         Ok(true)

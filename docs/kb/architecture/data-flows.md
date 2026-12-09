@@ -1493,9 +1493,10 @@ and synchronization of the configured copy.
 
 ## Git-managed preset pull
 
-`git_pull.rs::handle_pull` resolves the effective `presets_dir` and any *manually linked* overlay
-(`presets_overlay_dir`) to their Git roots, de-duplicates shared repositories, and validates every
-worktree before running `git pull --ff-only`. Dirty worktrees, detached HEADs, missing upstreams,
+`git_pull.rs::handle_pull` selects `presets_dir` only for an external base and independently
+includes any manually linked overlay (`presets_overlay_dir`). It resolves these directories to
+their Git roots, de-duplicates shared repositories, and validates every worktree before running
+`git pull --ff-only`. Dirty worktrees, detached HEADs, missing upstreams,
 and pull failures stop the operation. Pulling, unlinking and replacing an overlay resolve source
 settings without loading environment sidecars. Manual links validate the new overlay's environment
 file before saving. `update --pull` and `upgrade --pull` pull first, reload
@@ -1616,6 +1617,11 @@ only the small preset metadata or runtime manifest needed for the active argumen
 failures are tolerated and never break the user's shell.
 Embedded category enumeration uses pristine APIs, then adds names from the explicitly discovered
 overlay. Loading another `Config` in the same process cannot change those sources.
+App and Shell install candidates come from the active sources. Uninstall also merges App
+categories and Shell category/command pairs from receipts before formatting each command's
+operands. App categories include those recorded only in the private secret-file manifest,
+read with the usual ownership and permission checks. App file aliases remain available for
+targeted inspection and update.
 Full-external mode collects category names from its filesystem base and overlay. App artifact and
 refresh completion use the winning `app/<category>/shine.toml`. An overlay containing only data
 files inherits the base manifest. Sys preset IDs come from the effective manifest for the current OS.

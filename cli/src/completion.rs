@@ -58,7 +58,15 @@ pub fn command() -> clap::Command {
     command_with_workspace(None)
 }
 
+#[derive(Clone, Copy)]
+enum PresetCandidates {
+    Available,
+    AvailableOrInstalled,
+}
+
 fn command_with_workspace(workspace: Option<PathBuf>) -> clap::Command {
+    use PresetCandidates::{Available, AvailableOrInstalled};
+
     let file_groups = ArgValueCandidates::new(move || {
         crate::env::workspace::file_group_names(workspace.as_deref())
             .unwrap_or_default()
@@ -66,10 +74,12 @@ fn command_with_workspace(workspace: Option<PathBuf>) -> clap::Command {
             .map(CompletionCandidate::new)
             .collect()
     });
-    let preset_targets = ArgValueCandidates::new(preset_target_candidates);
-    let shell_lifecycle_targets = ArgValueCandidates::new(shell_lifecycle_candidates);
+    let preset_targets = |scope| ArgValueCandidates::new(move || preset_target_candidates(scope));
+    let shell_lifecycle_targets =
+        |scope| ArgValueCandidates::new(move || shell_lifecycle_candidates(scope));
     let shell_targets = ArgValueCandidates::new(shell_info_candidates);
-    let app_categories = ArgValueCandidates::new(app_category_candidates);
+    let app_categories =
+        |scope| ArgValueCandidates::new(move || completion_candidates(app_category_names(scope)));
     let app_build_categories = ArgValueCandidates::new(app_build_candidates);
     let app_unbuild_categories = ArgValueCandidates::new(app_unbuild_candidates);
     let app_refresh_categories = ArgValueCandidates::new(app_refresh_candidates);
@@ -85,10 +95,12 @@ fn command_with_workspace(workspace: Option<PathBuf>) -> clap::Command {
 
     crate::commands::Cli::command()
         .mut_subcommand("install", |cmd| {
-            cmd.mut_arg("target", |arg| arg.add(preset_targets.clone()))
+            cmd.mut_arg("target", |arg| arg.add(preset_targets(Available)))
         })
         .mut_subcommand("uninstall", |cmd| {
-            cmd.mut_arg("target", |arg| arg.add(preset_targets.clone()))
+            cmd.mut_arg("target", |arg| {
+                arg.add(preset_targets(AvailableOrInstalled))
+            })
         })
         .mut_subcommand("info", |cmd| {
             cmd.mut_arg("target", |arg| arg.add(resource_targets.clone()))
@@ -104,21 +116,25 @@ fn command_with_workspace(workspace: Option<PathBuf>) -> clap::Command {
                 cmd.mut_arg("target", |arg| arg.add(shell_targets.clone()))
             })
             .mut_subcommand("install", |cmd| {
-                cmd.mut_arg("target", |arg| arg.add(shell_lifecycle_targets.clone()))
+                cmd.mut_arg("target", |arg| arg.add(shell_lifecycle_targets(Available)))
             })
             .mut_subcommand("uninstall", |cmd| {
-                cmd.mut_arg("target", |arg| arg.add(shell_lifecycle_targets.clone()))
+                cmd.mut_arg("target", |arg| {
+                    arg.add(shell_lifecycle_targets(AvailableOrInstalled))
+                })
             })
         })
         .mut_subcommand("app", |cmd| {
             cmd.mut_subcommand("info", |cmd| {
-                cmd.mut_arg("category", |arg| arg.add(app_categories.clone()))
+                cmd.mut_arg("category", |arg| arg.add(app_categories(Available)))
             })
             .mut_subcommand("install", |cmd| {
-                cmd.mut_arg("category", |arg| arg.add(app_categories.clone()))
+                cmd.mut_arg("category", |arg| arg.add(app_categories(Available)))
             })
             .mut_subcommand("uninstall", |cmd| {
-                cmd.mut_arg("category", |arg| arg.add(app_categories.clone()))
+                cmd.mut_arg("category", |arg| {
+                    arg.add(app_categories(AvailableOrInstalled))
+                })
             })
             .mut_subcommand("refresh", |cmd| {
                 cmd.mut_arg("category", |arg| {
@@ -215,13 +231,13 @@ fn preset_copy_candidates() -> Vec<CompletionCandidate> {
     completion_candidates(targets)
 }
 
-fn preset_target_candidates() -> Vec<CompletionCandidate> {
+fn preset_target_candidates(scope: PresetCandidates) -> Vec<CompletionCandidate> {
     let mut targets = BTreeSet::new();
-    for category in category_names("app") {
+    for category in app_category_names(scope) {
         targets.insert(category.clone());
         targets.insert(format!("app/{category}"));
     }
-    for (category, commands) in shell_command_names() {
+    for (category, commands) in shell_command_names(scope) {
         targets.insert(category.clone());
         targets.insert(format!("shell/{category}"));
         for command in commands {
@@ -231,9 +247,9 @@ fn preset_target_candidates() -> Vec<CompletionCandidate> {
     completion_candidates(targets)
 }
 
-fn shell_lifecycle_candidates() -> Vec<CompletionCandidate> {
+fn shell_lifecycle_candidates(scope: PresetCandidates) -> Vec<CompletionCandidate> {
     let mut names = BTreeSet::new();
-    for (category, commands) in shell_command_names() {
+    for (category, commands) in shell_command_names(scope) {
         names.insert(category.clone());
         names.extend(
             commands
@@ -246,7 +262,7 @@ fn shell_lifecycle_candidates() -> Vec<CompletionCandidate> {
 
 fn shell_info_candidates() -> Vec<CompletionCandidate> {
     let mut names = BTreeSet::new();
-    for (category, commands) in shell_command_names() {
+    for (category, commands) in shell_command_names(PresetCandidates::Available) {
         names.insert(category.clone());
         for command in commands {
             names.insert(command.clone());
@@ -256,21 +272,42 @@ fn shell_info_candidates() -> Vec<CompletionCandidate> {
     completion_candidates(names)
 }
 
-fn shell_command_names() -> BTreeMap<String, BTreeSet<String>> {
+fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<String>> {
     let Some(paths) = runtime_paths() else {
         return BTreeMap::new();
     };
-    crate::presets::shell_completion_commands(
+    let mut names = crate::presets::shell_completion_commands(
         paths
             .preset_root
             .is_external()
             .then_some(paths.presets_dir.as_path()),
         paths.presets_overlay_dir.as_deref(),
-    )
+    );
+    if matches!(scope, PresetCandidates::AvailableOrInstalled) {
+        for entry in installed_shell_entries(&paths.shine_dir) {
+            names
+                .entry(entry.category)
+                .or_default()
+                .insert(entry.command);
+        }
+    }
+    names
 }
 
-fn app_category_candidates() -> Vec<CompletionCandidate> {
-    completion_candidates(category_names("app"))
+fn app_category_names(scope: PresetCandidates) -> BTreeSet<String> {
+    let Some(paths) = runtime_paths() else {
+        return BTreeSet::new();
+    };
+    let mut names = category_names(&paths, "app");
+    if matches!(scope, PresetCandidates::AvailableOrInstalled) {
+        for_each_installed_app_file(&paths.shine_dir, |category, _| {
+            names.insert(category.to_owned());
+        });
+        if let Ok(categories) = crate::apps::secret_files::recorded_categories(&paths.shine_dir) {
+            names.extend(categories);
+        }
+    }
+    names
 }
 
 fn app_build_candidates() -> Vec<CompletionCandidate> {
@@ -370,11 +407,11 @@ fn installed_target_candidates() -> Vec<CompletionCandidate> {
 
 fn resource_target_candidates() -> Vec<CompletionCandidate> {
     let mut names = installed_target_names();
-    for category in category_names("app") {
+    for category in app_category_names(PresetCandidates::Available) {
         names.insert(category.clone());
         names.insert(format!("app/{category}"));
     }
-    for (category, commands) in shell_command_names() {
+    for (category, commands) in shell_command_names(PresetCandidates::Available) {
         names.insert(category.clone());
         names.insert(format!("shell/{category}"));
         for command in commands {
@@ -402,6 +439,29 @@ fn upgrade_target_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn installed_target_names() -> BTreeSet<String> {
+    let Some(paths) = runtime_paths() else {
+        return BTreeSet::new();
+    };
+    let mut names = BTreeSet::new();
+    for_each_installed_app_file(&paths.shine_dir, |category, file| {
+        names.insert(category.to_owned());
+        names.insert(format!("app/{category}"));
+        names.insert(format!("{category}/{file}"));
+        names.insert(format!("app/{category}/{file}"));
+    });
+    for entry in installed_shell_entries(&paths.shine_dir) {
+        let category = entry.category;
+        let command = entry.command;
+        names.insert(category.clone());
+        names.insert(format!("shell/{category}"));
+        names.insert(format!("{category}/{command}"));
+        names.insert(format!("shell/{category}/{command}"));
+        names.insert(command);
+    }
+    names
+}
+
+fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &str)) {
     #[derive(serde::Deserialize)]
     struct AppManifest {
         #[serde(default)]
@@ -412,11 +472,7 @@ fn installed_target_names() -> BTreeSet<String> {
         source: String,
     }
 
-    let Some(paths) = runtime_paths() else {
-        return BTreeSet::new();
-    };
-    let mut names = BTreeSet::new();
-    if let Ok(content) = std::fs::read_to_string(paths.shine_dir.join("app-manifest.toml"))
+    if let Ok(content) = std::fs::read_to_string(shine_dir.join("app-manifest.toml"))
         && let Ok(manifest) = toml::from_str::<AppManifest>(&content)
     {
         for entry in manifest.entries {
@@ -424,30 +480,21 @@ fn installed_target_names() -> BTreeSet<String> {
             if let (Some("app"), Some(category), Some(file)) =
                 (parts.next(), parts.next(), parts.next())
             {
-                names.insert(category.to_string());
-                names.insert(format!("app/{category}"));
-                names.insert(format!("{category}/{file}"));
-                names.insert(format!("app/{category}/{file}"));
+                visit(category, file);
             }
         }
     }
+}
 
+fn installed_shell_entries(shine_dir: &Path) -> Vec<shine_core::runtime::ShellManifestEntry> {
     use shine_core::runtime::{SHELL_MANIFEST_FILE, SHELL_MANIFEST_SCHEMA_VERSION, ShellManifest};
-    if let Ok(content) = std::fs::read_to_string(paths.shine_dir.join(SHELL_MANIFEST_FILE))
+    if let Ok(content) = std::fs::read_to_string(shine_dir.join(SHELL_MANIFEST_FILE))
         && let Ok(manifest) = toml::from_str::<ShellManifest>(&content)
         && manifest.schema_version <= SHELL_MANIFEST_SCHEMA_VERSION
     {
-        for entry in manifest.entries {
-            let category = entry.category;
-            let command = entry.command;
-            names.insert(category.clone());
-            names.insert(format!("shell/{category}"));
-            names.insert(format!("{category}/{command}"));
-            names.insert(format!("shell/{category}/{command}"));
-            names.insert(command);
-        }
+        return manifest.entries;
     }
-    names
+    Vec::new()
 }
 
 #[derive(Clone, Copy)]
@@ -531,16 +578,13 @@ fn completion_candidates(names: BTreeSet<String>) -> Vec<CompletionCandidate> {
     names.into_iter().map(CompletionCandidate::new).collect()
 }
 
-fn category_names(kind: &str) -> BTreeSet<String> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeSet::new();
-    };
+fn category_names(paths: &crate::config::ReadOnlyRuntimePaths, kind: &str) -> BTreeSet<String> {
     let mut names = if paths.preset_root.is_external() {
         fs_category_names(&paths.presets_dir.join(kind)).unwrap_or_default()
     } else {
         embedded_category_names(kind)
     };
-    if let Some(overlay_dir) = paths.presets_overlay_dir
+    if let Some(overlay_dir) = &paths.presets_overlay_dir
         && let Some(fs_names) = fs_category_names(&overlay_dir.join(kind))
     {
         names.extend(fs_names);
@@ -637,8 +681,9 @@ mod tests {
             std::env::remove_var("SHINE_PRESETS");
         }
 
-        let shell = category_names("shell");
-        let app = category_names("app");
+        let paths = runtime_paths().unwrap();
+        let shell = category_names(&paths, "shell");
+        let app = category_names(&paths, "app");
         let os = crate::sys::completion_os_id().unwrap();
         let has_split_dns = matches!(os.as_str(), "macos" | "windows" | "ubuntu");
 
@@ -710,10 +755,11 @@ mod tests {
             std::env::remove_var("SHINE_PRESETS");
         }
 
-        let shell = category_names("shell");
+        let paths = runtime_paths().unwrap();
+        let shell = category_names(&paths, "shell");
         assert!(!shell.contains(".GiT"));
         assert!(shell.contains("custom-shell"));
-        assert!(category_names("app").contains("custom-app"));
+        assert!(category_names(&paths, "app").contains("custom-app"));
         assert!(sys_item_names(SysCandidates::All).contains("custom-sys"));
         let shell_info = candidate_values(shell_info_candidates());
         assert!(shell_info.contains("custom-tool"));
@@ -843,7 +889,7 @@ mod tests {
             Some(other_overlay.as_path())
         );
         unsafe { std::env::remove_var("SHINE_CONFIG_DIR") };
-        let shell = category_names("shell");
+        let shell = category_names(&runtime_paths().unwrap(), "shell");
         assert!(shell.contains("proxy"));
         assert!(shell.contains("active-item"));
         assert!(!shell.contains("other-item"));

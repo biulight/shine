@@ -115,6 +115,185 @@ impl Fixture {
 }
 
 #[test]
+fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
+    let f = Fixture::new();
+    let upstream = f.0.join("project-upstream");
+    f.git(&["init", "-q", "../project-upstream"]);
+    fs::write(upstream.join("shine.config.toml"), "# embedded presets\n").unwrap();
+    fs::write(upstream.join(".gitignore"), "/state/\n").unwrap();
+    fs::write(upstream.join("notes.txt"), "original project note").unwrap();
+    let commit_project = |message| {
+        f.git(&["-C", "../project-upstream", "add", "."]);
+        f.git(&[
+            "-C",
+            "../project-upstream",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ]);
+    };
+    commit_project("initial project");
+    f.git(&["clone", "-q", "../project-upstream", "../checkout"]);
+    let project_head = || f.git(&["-C", "../checkout", "rev-parse", "HEAD"]);
+    let initial = project_head();
+    fs::write(upstream.join("notes.txt"), "new project note").unwrap();
+    commit_project("update project note");
+    assert_ne!(
+        initial,
+        f.git(&["-C", "../project-upstream", "rev-parse", "HEAD"])
+    );
+
+    let project = f.0.join("checkout");
+    let state = project.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("update-check.json"),
+        serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "checked_at_unix_secs": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = f
+            .command(true)
+            .current_dir(&project)
+            .env("SHINE_CONFIG_DIR", &state)
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    f.git(&["clone", "-q", ".", "../manual"]);
+    f.git(&["clone", "-q", ".", "../checkout/state/overlay"]);
+    fs::write(f.0.join("remote/marker"), "updated overlay").unwrap();
+    f.git(&["commit", "-qam", "update overlay"]);
+    let overlay_head = f.git(&["rev-parse", "HEAD"]);
+    let pull = |overlay: Option<(&str, &str)>| {
+        let mut config = String::from("schema_version = 2\n");
+        if let Some((key, target)) = overlay {
+            let value = toml::Value::try_from(f.0.join(target)).unwrap();
+            config.push_str(&format!("{key} = {value}\n"));
+        }
+        fs::write(state.join("config.toml"), config).unwrap();
+        let list = run(&["app", "list"]);
+        assert!(
+            list.lines()
+                .any(|line| line.contains("Preset Source") && line.contains("built-in")),
+            "{list}"
+        );
+        assert!(
+            f.git(&["-C", "../checkout", "status", "--porcelain"])
+                .is_empty()
+        );
+        let output = run(&["preset", "pull"]);
+        assert_eq!(project_head(), initial, "{overlay:?}: {output}");
+        assert_eq!(
+            fs::read(project.join("notes.txt")).unwrap(),
+            b"original project note"
+        );
+        output
+    };
+    assert_eq!(pull(None).trim(), "Nothing to pull.");
+    for (key, source, checkout) in [
+        ("presets_overlay_dir", "manual", "manual"),
+        ("presets_overlay_git", "remote", "checkout/state/overlay"),
+    ] {
+        let dir = f.0.join(checkout);
+        let head = || f.git(&["-C", dir.to_str().unwrap(), "rev-parse", "HEAD"]);
+        assert_ne!(head(), overlay_head);
+        pull(Some((key, source)));
+        assert_eq!(head(), overlay_head);
+        assert_eq!(fs::read(dir.join("marker")).unwrap(), b"updated overlay");
+    }
+}
+
+#[test]
+fn preset_pull_fast_forwards_an_external_base_in_a_repository_subdirectory() {
+    let f = Fixture::new();
+    let source = f.0.join("remote/presets");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("marker"), "original preset").unwrap();
+    f.git(&["add", "presets"]);
+    f.git(&["commit", "-qm", "add preset subtree"]);
+    f.git(&["clone", "-q", ".", "../external"]);
+    let head = || f.git(&["-C", "../external", "rev-parse", "HEAD"]);
+    fs::write(source.join("marker"), "updated preset").unwrap();
+    f.git(&["commit", "-qam", "update preset subtree"]);
+    let expected = f.git(&["rev-parse", "HEAD"]);
+    assert_ne!(head(), expected);
+    fs::write(
+        f.0.join("project/shine.config.toml"),
+        "presets_dir = '../external/presets'\n",
+    )
+    .unwrap();
+
+    let out = f.run(true, &["preset", "pull"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(head(), expected);
+    assert_eq!(f.read("external/presets/marker"), b"updated preset");
+}
+
+#[test]
+fn managed_overlay_clones_and_updates_with_a_relative_state_directory() {
+    for use_flag in [false, true] {
+        let f = Fixture::new();
+        let remote = toml::Value::try_from(f.0.join("remote")).unwrap();
+        fs::write(
+            f.0.join("state/config.toml"),
+            format!("schema_version = 2\npresets_overlay_git = {remote}\n"),
+        )
+        .unwrap();
+        let pull = |expected_head: &str, expected_marker: &str| {
+            let mut cmd = f.command(false);
+            cmd.current_dir(&f.0);
+            if use_flag {
+                cmd.env_remove("SHINE_CONFIG_DIR")
+                    .args(["--config-dir", "state"]);
+            } else {
+                cmd.env("SHINE_CONFIG_DIR", "state");
+            }
+            let out = cmd.args(["preset", "pull"]).output().unwrap();
+            assert!(out.status.success(), "use_flag={use_flag}: {out:?}");
+            assert_eq!(
+                f.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]),
+                expected_head
+            );
+            assert_eq!(
+                fs::read_to_string(f.0.join("state/overlay/marker"))
+                    .unwrap()
+                    .trim_end(),
+                expected_marker
+            );
+            assert!(!f.0.join("state/state").try_exists().unwrap());
+            assert!(
+                !f.0.join("state/overlay.shine-clone-tmp")
+                    .try_exists()
+                    .unwrap()
+            );
+        };
+
+        assert!(!f.0.join("state/overlay").try_exists().unwrap());
+        let initial = f.git(&["rev-parse", "HEAD"]);
+        pull(&initial, "original");
+        fs::write(f.0.join("remote/marker"), "updated").unwrap();
+        f.git(&["commit", "-qam", "update overlay marker"]);
+        let updated = f.git(&["rev-parse", "HEAD"]);
+        assert_ne!(initial, updated);
+        pull(&updated, "updated");
+    }
+}
+
+#[test]
 fn relative_git_overlay_source_stays_bound_to_the_link_directory() {
     let f = Fixture::new();
     let caller = f.0.join("work/link");

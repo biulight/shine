@@ -73,7 +73,14 @@ impl Default for SecretStore {
 }
 impl SecretStore {
     pub fn load(io: &dyn SecretFileObservation) -> Result<Self> {
-        let Some(bytes) = io.state(STORE)? else {
+        Self::read_with(|name| io.state(name))
+    }
+
+    /// Read the private receipt without requiring access to installed secret files.
+    pub fn read_with(
+        read_state: impl FnOnce(&str) -> Result<Option<Zeroizing<Vec<u8>>>>,
+    ) -> Result<Self> {
+        let Some(bytes) = read_state(STORE)? else {
             return Ok(Self::default());
         };
         let state: Self =
