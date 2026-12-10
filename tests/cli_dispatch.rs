@@ -5244,7 +5244,6 @@ fn shell_query_completion_honors_explicit_config_dir() {
 fn uninstall_completion_combines_available_and_installed_targets_in_command_syntax() {
     let f = Fixture::new();
     let state = f.0.join("state");
-    let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
     for (root, label) in [("presets", "both"), ("overlay", "new")] {
         let app = state.join(root).join(format!("app/{label}-app"));
         let shell = state.join(root).join(format!("shell/{label}-shell"));
@@ -5258,10 +5257,10 @@ fn uninstall_completion_combines_available_and_installed_targets_in_command_synt
         fs::write(app.join("config.txt"), "fixture").unwrap();
         fs::write(
             shell.join("shine.toml"),
-            format!("[[files]]\nsource='{script}'\ntarget='tool'\n"),
+            "[[files]]\nsource='tool.sh'\ntarget='tool'\n",
         )
         .unwrap();
-        fs::write(shell.join(script), "# fixture").unwrap();
+        fs::write(shell.join("tool.sh"), "# fixture").unwrap();
     }
     fs::write(state.join("config.toml"), "presets_overlay_dir='overlay'\n").unwrap();
     let mut app_manifest = String::from("schema_version=2\n");
