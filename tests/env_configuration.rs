@@ -945,6 +945,71 @@ fn shell_export_valid_literals_round_trip_through_native_shell() {
 
 #[cfg(unix)]
 #[test]
+fn theme_sync_preset_propagates_cli_status_and_applies_only_successful_exports() {
+    let f = Fixture::new();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_shine"), f.0.join("tools/shine")).unwrap();
+    let preset =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("presets/shell/utils/shine-theme-sync.sh");
+    for shell in [
+        "/bin/bash",
+        #[cfg(target_os = "macos")]
+        "/bin/zsh",
+    ] {
+        let helper = |args: &[&str]| {
+            Command::new(shell)
+                .current_dir(f.0.join("outside"))
+                .env("HOME", f.0.join("home"))
+                .env("PATH", f.0.join("tools"))
+                .env("SHELL", shell)
+                .env_remove("BASH_ENV")
+                .env_remove("SHINE_SYNC_TERMINAL_THEME")
+                .env("SHINE_CONFIG_DIR", f.0.join("state"))
+                .env("SHINE_TEST_PRESET", &preset)
+                .env("SHINE_TERMINAL_THEME", "caller-theme")
+                .env("COLORFGBG", "0;15")
+                .env("BAT_THEME", "caller-bat")
+                .args([
+                    "-c",
+                    r#"
+shine-theme-sync() { . "$SHINE_TEST_PRESET"; }
+shine-theme-sync "$@"
+result=$?
+printf '%s\n' "$SHINE_TERMINAL_THEME" "$BAT_THEME"
+exit "$result"
+"#,
+                    "test",
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        f.write("state/config.toml", "sync_terminal_theme = [\n");
+        let direct = f.command(false).args(["theme", "sync"]).output().unwrap();
+        let direct_code = direct.status.code().unwrap();
+        assert_ne!(direct_code, 0);
+        let failed = helper(&[]);
+        assert_eq!(
+            failed.status.code(),
+            Some(direct_code),
+            "{shell}: {failed:?}"
+        );
+        assert_eq!(failed.stdout, b"caller-theme\ncaller-bat\n");
+
+        f.write(
+            "state/config.toml",
+            "schema_version = 2\nsync_terminal_theme = false\n",
+        );
+        let disabled = helper(&["--auto"]);
+        assert!(disabled.status.success(), "{shell}: {disabled:?}");
+        assert_eq!(disabled.stdout, b"caller-theme\ncaller-bat\n");
+        let manual = helper(&[]);
+        assert!(manual.status.success(), "{shell}: {manual:?}");
+        assert_eq!(manual.stdout, b"light\ncaller-bat\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn shell_export_preset_preserves_failures_and_only_evaluates_success() {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets/shell/utils/shine-env-export.sh");

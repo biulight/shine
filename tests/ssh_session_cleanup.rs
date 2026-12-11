@@ -91,6 +91,141 @@ fn ssh_nonzero_exit_cleans_session_before_propagating_status() {
     Fixture::assert_no_sessions(&state);
 }
 
+// The master retains the PTY's settings even after macOS revokes the slave on session exit.
+fn tty_settings(master: &fs::File) -> libc::termios {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut settings = MaybeUninit::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) },
+        0
+    );
+    unsafe { settings.assume_init() }
+}
+
+#[test]
+fn sigint_during_osc_restores_termios_and_stops_the_command() {
+    use std::{
+        io::Read,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::process::{CommandExt, ExitStatusExt},
+        },
+    };
+
+    for args in [&["theme", "sync"][..], &["ssh", "fixture.invalid"]] {
+        let fixture = Fixture::new();
+        let state = fixture.0.join("s");
+        fs::create_dir(&state).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        fs::write(
+            state.join("update-check.json"),
+            serde_json::json!({
+                "latest_version": env!("CARGO_PKG_VERSION"), "checked_at_unix_secs": now.as_secs()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ssh = fixture.0.join("bin/ssh");
+        fs::write(&ssh, "#!/bin/sh\n: > ssh-started\n").unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        // SAFETY: each returned descriptor is now owned by one File.
+        let mut master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let mut settings = tty_settings(&master);
+        settings.c_lflag |= libc::ECHO | libc::ICANON;
+        settings.c_cc[libc::VMIN] = 3;
+        settings.c_cc[libc::VTIME] = 7;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) },
+            0
+        );
+        let before = tty_settings(&master);
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
+        command
+            .args(args)
+            .current_dir(&fixture.0)
+            .env("SHINE_CONFIG_DIR", &state)
+            .env("HOME", &fixture.0)
+            .env("PATH", fixture.0.join("bin"))
+            .env("TERM", "xterm-256color")
+            .env_remove("COLORFGBG")
+            .env_remove("SHINE_TERMINAL_THEME")
+            .env_remove("SHINE_PRESETS")
+            .stdin(slave);
+        // SAFETY: only session/TTY and signal syscalls run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0
+                    || libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut pollfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let query = b"\x1b]11;?\x1b\\";
+        for expected in query {
+            assert_eq!(
+                unsafe { libc::poll(&mut pollfd, 1, 5000) },
+                1,
+                "waiting for OSC query: {args:?}"
+            );
+            let mut byte = [0];
+            master.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], *expected);
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as _, libc::SIGINT) }, 0);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{args:?}: {status}");
+        let after = tty_settings(&master);
+        assert_eq!(after.c_iflag, before.c_iflag);
+        assert_eq!(after.c_oflag, before.c_oflag);
+        assert_eq!(after.c_cflag, before.c_cflag);
+        assert_eq!(after.c_lflag, before.c_lflag);
+        assert_eq!(after.c_cc, before.c_cc);
+        #[cfg(target_os = "linux")]
+        assert_eq!(after.c_line, before.c_line);
+        assert_eq!(unsafe { libc::cfgetispeed(&after) }, unsafe {
+            libc::cfgetispeed(&before)
+        });
+        assert_eq!(unsafe { libc::cfgetospeed(&after) }, unsafe {
+            libc::cfgetospeed(&before)
+        });
+        assert!(!fixture.0.join("ssh-started").exists());
+        Fixture::assert_no_sessions(&state);
+    }
+}
+
 #[test]
 fn upload_glob_in_a_bracketed_session_directory_selects_only_its_files() {
     assert_upload_glob("logs/[ab]/*.txt", "project[1]");

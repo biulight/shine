@@ -18,6 +18,8 @@
 //! the reply leaks). `select` reports tty readability correctly on both macOS and
 //! Linux. See `docs/kb/lessons.md` (2026-07-16).
 
+mod interrupt;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
@@ -89,8 +91,10 @@ impl Drop for TtyQueryGuard {
         // `disable`. Best-effort restore: a failure here is unrecoverable and
         // must not panic inside `Drop`, so the result is intentionally
         // discarded (PRD §10: never leave the tty with echo off).
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        while unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.original) } != 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
         }
     }
 }
@@ -100,11 +104,13 @@ impl Drop for TtyQueryGuard {
 /// here"). `select`, not `poll`: macOS `poll(2)` returns `POLLNVAL` for
 /// `/dev/tty` even when readable, which made the prior `revents & POLLIN` check
 /// read nothing and leak the reply (see the module docs).
-fn wait_readable(fd: RawFd, timeout: Duration) -> std::io::Result<bool> {
+fn wait_readable(fd: RawFd, interrupt: Option<RawFd>, timeout: Duration) -> std::io::Result<bool> {
     // `select`'s fd_set is a fixed-size bitset; a fd at/above FD_SETSIZE would be
     // out of range (UB to FD_SET). At shell startup /dev/tty is always a low fd;
     // guard defensively and degrade to "not readable" rather than risk UB.
-    if fd < 0 || (fd as usize) >= libc::FD_SETSIZE {
+    if fd as usize >= libc::FD_SETSIZE
+        || interrupt.is_some_and(|sig| sig as usize >= libc::FD_SETSIZE)
+    {
         return Ok(false);
     }
     // SAFETY: `fd_set` is a plain bitset; zero-initializing then `FD_SET` is the
@@ -113,6 +119,9 @@ fn wait_readable(fd: RawFd, timeout: Duration) -> std::io::Result<bool> {
     // SAFETY: `fd` is in range (checked above) and `read_fds` is a valid, live
     // out-pointer for the duration of this call.
     unsafe { libc::FD_SET(fd, &mut read_fds) };
+    if let Some(sig) = interrupt {
+        unsafe { libc::FD_SET(sig, &mut read_fds) };
+    }
     let mut tv = libc::timeval {
         tv_sec: timeout.as_secs() as libc::time_t,
         tv_usec: timeout.subsec_micros() as libc::suseconds_t,
@@ -122,7 +131,7 @@ fn wait_readable(fd: RawFd, timeout: Duration) -> std::io::Result<bool> {
     // any pointer past the call.
     let ret = unsafe {
         libc::select(
-            fd + 1,
+            fd.max(interrupt.unwrap_or(fd)) + 1,
             &mut read_fds,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -133,7 +142,9 @@ fn wait_readable(fd: RawFd, timeout: Duration) -> std::io::Result<bool> {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `read_fds` is valid and `fd` is in range; `FD_ISSET` only reads it.
-    Ok(ret > 0 && unsafe { libc::FD_ISSET(fd, &read_fds) })
+    Ok(ret > 0
+        && unsafe { libc::FD_ISSET(fd, &read_fds) }
+        && !interrupt.is_some_and(|sig| unsafe { libc::FD_ISSET(sig, &read_fds) }))
 }
 
 /// Reads bytes from `fd` until the OSC terminator (`ESC \`) is seen or
@@ -141,9 +152,13 @@ fn wait_readable(fd: RawFd, timeout: Duration) -> std::io::Result<bool> {
 /// total deadline rather than a per-byte timeout. Silently truncates at
 /// [`MAX_RESPONSE_LEN`] or on any read error; the caller treats a
 /// non-terminated response as invalid (PRD §6.2: "半包...均静默失败").
-pub(super) fn read_until_terminator_or_deadline(fd: RawFd, deadline: Instant) -> Vec<u8> {
+fn read_until_terminator_or_deadline(
+    fd: RawFd,
+    interrupt: Option<RawFd>,
+    deadline: Instant,
+) -> Vec<u8> {
     read_response_until_deadline(deadline, Instant::now, |remaining| {
-        if !wait_readable(fd, remaining).ok()? {
+        if !wait_readable(fd, interrupt, remaining).ok()? {
             return None;
         }
         let mut byte = [0u8; 1];
@@ -211,13 +226,19 @@ pub fn query_terminal_theme(budget: Duration) -> Option<Theme> {
         .open("/dev/tty")
         .ok()?;
     let fd = tty.as_raw_fd();
+    // Reverse drop order restores the terminal before Interrupt replays SIGINT.
+    let interrupt = interrupt::Interrupt::listen().ok()?;
     let _tty_guard = TtyQueryGuard::enter(fd)?;
 
     let deadline = Instant::now() + budget;
     tty.write_all(OSC_QUERY).ok()?;
     tty.flush().ok()?;
 
-    let response = read_until_terminator_or_deadline(fd, deadline);
+    let response = read_until_terminator_or_deadline(
+        fd,
+        interrupt.as_ref().map(|sig| sig.reader.as_raw_fd()),
+        deadline,
+    );
     parse_osc_response(&response)
 }
 
@@ -302,6 +323,7 @@ mod tests {
         drop(tx);
         let result = read_until_terminator_or_deadline(
             rx.as_raw_fd(),
+            None,
             Instant::now() + Duration::from_secs(5),
         );
         assert_eq!(result, &FULL_REPLY[..2]);
@@ -373,7 +395,7 @@ mod tests {
             assert_eq!(n, FULL_REPLY.len() as isize, "short write to pty master");
 
             let deadline = Instant::now() + Duration::from_secs(5);
-            read_until_terminator_or_deadline(slave, deadline)
+            read_until_terminator_or_deadline(slave, None, deadline)
         };
 
         assert_eq!(

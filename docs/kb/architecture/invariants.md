@@ -1524,7 +1524,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **Shell export rejects unrepresentable values before output.** After selecting/decrypting the
   winning stored value, `env secret export` rejects NUL with an error that omits the value. Print no
   partial export code, do not fall back from a selected secret, and preserve raw get/decrypt output.
-  The Unix source helper evaluates only successful output and returns the producer failure code.
+  The Unix `shine-env-export` and `shine-theme-sync` helpers evaluate only successful output
+  and return the producer's failure code. Disabled automatic theme sync succeeds without exports.
   Keep its capture variable inside command substitution so an exported alias cannot be shadowed.
 - **PowerShell exports survive native pipeline transport.** Windows PowerShell 5.1 splits native
   stdout into lines and decodes bytes using its console code page. Encode CR/LF or non-ASCII values

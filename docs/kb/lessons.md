@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-10 — Restore the terminal before replaying SIGINT during OSC queries
+
+The default SIGINT disposition can terminate a query while echo and canonical mode are off.
+Arm the interrupt notification before changing termios, wait for it alongside the terminal,
+and restore the complete saved settings before redelivering the signal. For SSH, query before
+allocating session resources. A PTY regression synchronizes on the actual OSC query bytes.
+
 ## 2026-12-10 — Keep upload glob anchors literal
 
 An upload from `project[1]` matched files in its sibling `project1` because glob expansion

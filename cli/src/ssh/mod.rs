@@ -306,6 +306,9 @@ pub async fn handle_ssh(
     )
     .await?;
 
+    // An interrupt during the local terminal query exits with SIGINT. Query
+    // before creating session resources which would otherwise need cleanup.
+    let local_theme = theme::resolve_local_terminal_theme_for_injection();
     let session_dir = config.shine_dir().join("run").join("ssh").join(&session_id);
     let mut session = SshSession::create(session_dir.clone())
         .await
@@ -342,10 +345,6 @@ pub async fn handle_ssh(
         session.connections.clone(),
     )));
 
-    // Query the *local* terminal — same-host, sub-millisecond round trip,
-    // no fragmentation risk unlike a remote OSC query (PRD §2.2/§6.1) — so
-    // the remote login shell never has to guess at its own theme.
-    let local_theme = theme::resolve_local_terminal_theme_for_injection();
     let wrapped_command = build_wrapped_remote_command(
         &session_id,
         &token,
