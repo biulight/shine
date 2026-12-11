@@ -80,15 +80,34 @@ impl UpdateDiffs {
             return Self::collect_with_app_inspections(frontend, inspections).await;
         }
         if let Some(rest) = target.strip_prefix("shell/") {
-            let shell_files = collect::collect_shell_files(&frontend).await?;
             let (category, command) = rest
                 .split_once('/')
                 .map_or((rest, None), |(cat, cmd)| (cat, Some(cmd)));
-            let canonical = shell_files.iter().any(|file| {
-                file.category.name == category
-                    && command.is_none_or(|cmd| cmd == file.file.command_name)
+            let scoped = frontend
+                .inspect_shell_category_statuses(category)
+                .await
+                .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            let installed = scoped.iter().any(|file| {
+                file.installed && command.is_none_or(|cmd| cmd == file.file.command_name)
             });
-            let app_files = if canonical {
+            let presets = frontend.runtime().presets();
+            let shell_files = if installed || presets.contains_category("shell", category) {
+                let mut files = collect::shell_info_files_from_inspections(scoped);
+                if !installed {
+                    // Installed aliases take precedence over the available-target fallback.
+                    for name in resolve::shell_alias_categories(presets, target, category) {
+                        let aliases = frontend
+                            .inspect_shell_category_statuses(name)
+                            .await
+                            .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+                        files.extend(collect::shell_info_files_from_inspections(aliases));
+                    }
+                }
+                files
+            } else {
+                collect::collect_shell_files(&frontend).await?
+            };
+            let app_files = if installed {
                 Vec::new()
             } else {
                 // A qualified spelling can still be an installed App display alias.

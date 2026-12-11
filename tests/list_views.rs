@@ -872,6 +872,94 @@ fn shell_diff_missing_paths_escape_controls_without_repairing_state() {
 }
 
 #[test]
+fn shell_info_scopes_category_and_command_queries_to_the_requested_preset() {
+    let fixture = Fixture::new();
+    let demo = fixture.write_shell_tool("demo", "# Demo command\n");
+    let wip = fixture.write_shell_tool("wip", "# Work in progress\n");
+    fs::write(wip.join("shine.toml"), "[[files]]\nsource =").unwrap();
+
+    for target in ["demo", "demo/tool"] {
+        let output = fixture.run(&["shell", "info", target]);
+        success(&output);
+        assert!(stdout(&output).contains("Demo command"), "{output:?}");
+    }
+    fs::write(demo.join("shine.toml"), "[[files]]\nsource =").unwrap();
+    let output = fixture.run(&["shell", "info", "demo"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("shell/demo/shine.toml"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn qualified_info_scopes_available_installed_and_receipt_only_shell_queries() {
+    let fixture = Fixture::new();
+    let demo = fixture.write_shell_tool("demo", "# Demo command\n");
+    let wip = fixture
+        .write_shell_tool("wip", "# Work in progress\n")
+        .join("shine.toml");
+    let query = || fixture.run(&["info", "shell/demo/tool"]);
+    let valid = fs::read(&wip).unwrap();
+    fs::write(&wip, "[[files]]\nsource =").unwrap();
+    let available = query();
+    success(&available);
+    assert!(
+        stdout(&available).contains("[not installed]"),
+        "{available:?}"
+    );
+
+    fs::write(&wip, valid).unwrap();
+    success(&fixture.run(&["trust", "grant", "shell/demo/tool", "--yes"]));
+    success(&fixture.run(&["shell", "install", "demo", "--yes"]));
+    fs::write(&wip, "[[files]]\nsource =").unwrap();
+    let installed = query();
+    success(&installed);
+    assert!(
+        stdout(&installed).contains("Shell Preset: demo/tool"),
+        "{installed:?}"
+    );
+
+    fs::write(demo.join("shine.toml"), "[[files]]\nsource =").unwrap();
+    let invalid = query();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("shell/demo/shine.toml"),
+        "{invalid:?}"
+    );
+
+    fs::remove_dir_all(demo).unwrap();
+    let missing = query();
+    success(&missing);
+    assert!(stdout(&missing).contains("preset missing"), "{missing:?}");
+}
+
+#[test]
+fn qualified_info_prefers_an_installed_shell_alias_over_an_available_category() {
+    let fixture = Fixture::new();
+    fixture.write_shell_tool("shell", "# Installed alias\n");
+    success(&fixture.run(&["trust", "grant", "shell/shell/tool", "--yes"]));
+    success(&fixture.run(&["shell", "install", "shell", "--yes"]));
+    let available = fixture.write_shell_tool("tool", "# Available category\n");
+    fs::write(
+        available.join("shine.toml"),
+        format!(
+            "[[files]]\nsource = '{}'\ntarget = 'other'\n",
+            Fixture::TOOL_SCRIPT
+        ),
+    )
+    .unwrap();
+    let wip = fixture.write_shell_tool("wip", "# Under development\n");
+    fs::write(wip.join("shine.toml"), "[[files]]\nsource =").unwrap();
+    let output = fixture.run(&["info", "shell/tool"]);
+    success(&output);
+    assert!(
+        stdout(&output).contains("Shell Preset: shell/tool"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn shell_info_shows_command_status_and_only_relevant_details() {
     let fixture = Fixture::new();
     let preset = fixture.0.join("state/presets/shell/tools");

@@ -55,11 +55,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         {
             bail!("invalid Shell snapshot category");
         }
-        if !self
-            .shell_categories(None)?
-            .iter()
-            .any(|candidate| candidate.name == category)
-        {
+        if self.shell_categories_or_missing(Some(category))?.is_empty() {
             bail!("Shell snapshot category is not present in the active Preset");
         }
         let mut files = self
@@ -154,14 +150,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn inspect_shells(&self) -> Result<Vec<ShellFileInspection>> {
-        self.inspect_shells_with_content(true).await
+        self.inspect_shells_with_content(None, true).await
     }
 
     pub(crate) async fn inspect_shells_with_content(
         &self,
+        category_filter: Option<&str>,
         include_available_content: bool,
     ) -> Result<Vec<ShellFileInspection>> {
-        let categories = self.shell_categories(None)?;
+        let categories = self.shell_categories_or_missing(category_filter)?;
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let mut files = Vec::new();
@@ -190,6 +187,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .map(|file| (file.category.name.clone(), file.file.command_name.clone()))
             .collect::<BTreeSet<_>>();
         for entry in &manifest.entries {
+            if category_filter.is_some_and(|category| category != entry.category) {
+                continue;
+            }
             if present.contains(&(entry.category.clone(), entry.command.clone())) {
                 continue;
             }

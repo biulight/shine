@@ -1,9 +1,7 @@
 mod metadata;
 pub use metadata::shell_catalog_command_names;
-pub(super) use metadata::validate_declared_shell_sources;
-use metadata::{
-    ShellCategoryToml, is_native_shell_script, normalize_shell_metadata_source, shell_logical_path,
-};
+use metadata::{ShellCategoryToml, normalize_shell_metadata_source, shell_logical_path};
+pub(super) use metadata::{is_native_shell_script, validate_declared_shell_sources};
 mod cache;
 mod delivery;
 mod inspect;

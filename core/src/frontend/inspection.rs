@@ -230,17 +230,32 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
         self.inspect_shells_with_content(false).await
     }
 
+    /// Local status details for one category, including commands present only in receipts.
+    pub async fn inspect_shell_category_statuses(
+        &self,
+        category: &str,
+    ) -> Result<Vec<ShellFileInspection>, FrontendServiceError> {
+        self.shell_inspection_files(Some(category), false).await
+    }
+
+    async fn shell_inspection_files(
+        &self,
+        category: Option<&str>,
+        include_available_content: bool,
+    ) -> Result<Vec<ShellFileInspection>, FrontendServiceError> {
+        self.runtime
+            .inspect_shells_with_content(category, include_available_content)
+            .await
+            .map_err(|error| FrontendServiceError::new("frontend_inspection_shell_failed", error))
+    }
+
     async fn inspect_shells_with_content(
         &self,
         include_available_content: bool,
     ) -> Result<ShellInspection, FrontendServiceError> {
         let files = self
-            .runtime
-            .inspect_shells_with_content(include_available_content)
-            .await
-            .map_err(|error| {
-                FrontendServiceError::new("frontend_inspection_shell_failed", error)
-            })?;
+            .shell_inspection_files(None, include_available_content)
+            .await?;
         let mut report = InspectionReportV1::default();
         for file in &files {
             // Inventory supplies the canonical receipt-only item and diagnostic below.
