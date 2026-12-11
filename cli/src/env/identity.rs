@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use zeroize::Zeroizing;
 
 use crate::config::Config;
 use crate::output::escape_controls;
@@ -249,14 +250,87 @@ pub async fn handle_identity_list(config: &Config) -> Result<()> {
         return Ok(());
     }
     for identity in &identities {
-        let recipient = extract_recipient(identity).await?;
-        println!(
-            "{}  {}",
-            escape_controls(&path_display::format(identity)),
-            escape_controls(&recipient)
+        let source = escape_controls(&path_display::format(identity));
+        let contents = Zeroizing::new(
+            tokio::fs::read_to_string(identity)
+                .await
+                .with_context(|| format!("reading {source}"))?,
         );
+        for recipient in list_recipients(&contents)
+            .await
+            .with_context(|| format!("listing recipients in {source}"))?
+        {
+            println!("{source}  {}", escape_controls(&recipient));
+        }
     }
     Ok(())
+}
+
+async fn list_recipients(contents: &str) -> Result<Vec<String>> {
+    let mut native_keys = Zeroizing::new(String::new());
+    let mut recipients = Vec::new();
+    let mut metadata = None;
+    for line in contents.lines().map(str::trim) {
+        if let Some(comment) = line.strip_prefix('#') {
+            let comment = comment.trim();
+            if let Some(value) = comment
+                .strip_prefix("recipient:")
+                .or_else(|| comment.strip_prefix("public key:"))
+            {
+                metadata = value
+                    .split_whitespace()
+                    .next()
+                    .filter(|value| value.starts_with("age1"));
+            }
+        } else if line.starts_with("AGE-SECRET-KEY-") {
+            native_keys.push_str(line);
+            native_keys.push('\n');
+            recipients.push(String::new());
+            metadata = None;
+        } else if !line.is_empty() {
+            anyhow::ensure!(line.starts_with("AGE-PLUGIN-"), "unsupported age identity");
+            recipients.push(
+                metadata
+                    .take()
+                    .context("no public recipient metadata for plugin identity")?
+                    .to_owned(),
+            );
+        }
+    }
+    anyhow::ensure!(!recipients.is_empty(), "no identities found");
+    if native_keys.is_empty() {
+        return Ok(recipients);
+    }
+
+    // Only native identity lines reach keygen, even in a file containing hardware stubs.
+    let child = Command::new("age-keygen")
+        .arg("-y")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting age-keygen -y for native identities")?;
+    let output = crate::secret::write_stdin_and_wait(child, native_keys.as_bytes()).await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "age-keygen -y failed to derive native recipients"
+    );
+    let mut derived = std::str::from_utf8(&output.stdout)
+        .context("invalid age-keygen output encoding")?
+        .lines();
+    for recipient in recipients.iter_mut().filter(|value| value.is_empty()) {
+        *recipient = derived
+            .next()
+            .filter(|line| line.starts_with("age1"))
+            .context("expected a public recipient from age-keygen")?
+            .to_owned();
+    }
+    anyhow::ensure!(
+        derived.next().is_none(),
+        "unexpected extra recipient from age-keygen"
+    );
+    Ok(recipients)
 }
 
 fn ensure_phone_supported(os: &str) -> Result<()> {

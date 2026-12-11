@@ -54,16 +54,7 @@ async fn decrypt_base64_age(
     if encoded_secret.trim().is_empty() {
         bail!("secret is empty");
     }
-    if identities.is_empty() {
-        bail!(
-            "no age identity configured; run `shine env secret identity init` or set age_identity in config.toml"
-        );
-    }
-    let identity_plugins = inspect_identity_plugins(identities).await?;
-    preflight_age().await?;
-    for plugin in &identity_plugins.required {
-        ensure_identity_plugin(plugin)?;
-    }
+    let inspection = inspect_decryption_identities(identities).await?;
 
     let encrypted_file = TempFile::new("shine-age-secret").await?;
     decode_base64_to_file(encoded_secret, encrypted_file.path()).await?;
@@ -74,7 +65,9 @@ async fn decrypt_base64_age(
         bail!("decoded secret is empty");
     }
 
-    decrypt_age_file(encrypted_file.path(), identities, key, &identity_plugins).await
+    decrypt_age_file(encrypted_file.path(), identities, key, &inspection)
+        .await
+        .map_err(|error| inspection.describe_failure(error))
 }
 
 pub(super) async fn encrypt_bytes(plaintext: &[u8], recipients: &[String]) -> Result<String> {
@@ -99,7 +92,7 @@ pub(super) async fn decrypt_bytes(
     identities: &[PathBuf],
     limit: usize,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    let identity_plugins = preflight_identity_inspection(identities).await?;
+    let identity_plugins = inspect_decryption_identities(identities).await?;
     let file = TempFile::new("shine-age-file").await?;
     decode_base64_to_file(encoded, file.path()).await?;
     let mut command = Command::new("age");
@@ -118,22 +111,31 @@ pub(super) async fn decrypt_bytes(
             std::process::Stdio::piped()
         })
         .spawn()?;
-    super::exec::read_bytes_output(child, limit).await
+    super::exec::read_bytes_output(child, limit)
+        .await
+        .map_err(|error| identity_plugins.describe_failure(error))
 }
 
-pub(super) async fn preflight_identities(identities: &[PathBuf]) -> Result<()> {
-    preflight_identity_inspection(identities).await.map(|_| ())
+pub(super) async fn is_decrypt_candidate(identities: &[PathBuf]) -> bool {
+    let Ok(inspection) = inspect_decryption_identities(identities).await else {
+        return false;
+    };
+    inspection.has_other_identity
+        || inspection.plugins.is_empty()
+        || inspection
+            .plugins
+            .iter()
+            .any(|plugin| ensure_command(plugin).is_ok())
 }
 
-async fn preflight_identity_inspection(identities: &[PathBuf]) -> Result<IdentityPluginInspection> {
+async fn inspect_decryption_identities(identities: &[PathBuf]) -> Result<IdentityPluginInspection> {
     if identities.is_empty() {
-        bail!("no age identities configured");
+        bail!(
+            "no age identity configured; run `shine env secret identity init` or set age_identity in config.toml"
+        );
     }
-    preflight_age().await?;
     let inspection = inspect_identity_plugins(identities).await?;
-    for plugin in &inspection.required {
-        ensure_identity_plugin(plugin)?;
-    }
+    preflight_age().await?;
     Ok(inspection)
 }
 
@@ -201,15 +203,6 @@ fn preflight_recipient_plugins(recipients: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn ensure_identity_plugin(plugin: &str) -> Result<()> {
-    if plugin == "age-plugin-se" && ensure_command(plugin).is_err() {
-        bail!(
-            "legacy Secure Enclave identity requires age-plugin-se to decrypt this payload; install the plugin, then upgrade to age 1.3 or newer and run `shine state migrate --dry-run` / `shine state migrate` before resealing"
-        );
-    }
-    ensure_command(plugin)
-}
-
 pub(super) fn secure_enclave_recipient_to_tag(recipient: &str) -> Result<String> {
     let decoded = CheckedHrpstring::new::<crate::secret::AgeBech32>(recipient)
         .context("legacy Secure Enclave recipient is not valid Bech32")?;
@@ -263,22 +256,42 @@ fn validate_recipients(recipients: &[String]) -> Result<Vec<&str>> {
 }
 
 fn phone_terminal_output_enabled(inspection: &IdentityPluginInspection) -> bool {
-    inspection.required.contains(&"age-plugin-phone")
+    inspection.phone_identity_count > 0
         && phone_terminal_output_requested(
             std::env::var_os("AGE_PLUGIN_PHONE_TRANSPORT").as_deref(),
             std::env::var_os("AGE_PLUGIN_PHONE_MESSAGES").as_deref(),
         )
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default)]
 struct IdentityPluginInspection {
-    required: Vec<&'static str>,
+    plugins: Vec<&'static str>,
+    has_other_identity: bool,
     phone_identity_count: usize,
 }
 
+impl IdentityPluginInspection {
+    // Report local availability after age fails without exposing captured backend stderr.
+    fn describe_failure(&self, error: anyhow::Error) -> anyhow::Error {
+        let missing: Vec<_> = self
+            .plugins
+            .iter()
+            .copied()
+            .filter(|plugin| ensure_command(plugin).is_err())
+            .collect();
+        if missing.is_empty() {
+            error
+        } else {
+            error.context(format!(
+                "configured age identity plugins missing from PATH: {}",
+                missing.join(", ")
+            ))
+        }
+    }
+}
+
 async fn inspect_identity_plugins(identities: &[PathBuf]) -> Result<IdentityPluginInspection> {
-    let mut plugins = Vec::new();
-    let mut phone_identity_count = 0;
+    let mut inspection = IdentityPluginInspection::default();
     for identity in identities {
         if !identity.is_file() {
             bail!(
@@ -293,23 +306,28 @@ async fn inspect_identity_plugins(identities: &[PathBuf]) -> Result<IdentityPlug
             )
         })?;
         for line in contents.lines().map(str::trim) {
-            if line.starts_with("AGE-PLUGIN-PHONE-") {
-                phone_identity_count += 1;
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
-        }
-        for (marker, plugin) in [
-            ("AGE-PLUGIN-SE-", "age-plugin-se"),
-            ("AGE-PLUGIN-PHONE-", "age-plugin-phone"),
-        ] {
-            if contents.contains(marker) && !plugins.contains(&plugin) {
-                plugins.push(plugin);
+            // The final Bech32 separator ends the plugin name, including names
+            // with embedded digits or hyphens.
+            let plugin = match line.rsplit_once('1').map(|(prefix, _)| prefix) {
+                Some("AGE-PLUGIN-PHONE-") => {
+                    inspection.phone_identity_count += 1;
+                    "age-plugin-phone"
+                }
+                Some("AGE-PLUGIN-SE-") => "age-plugin-se",
+                _ => {
+                    inspection.has_other_identity = true;
+                    continue;
+                }
+            };
+            if !inspection.plugins.contains(&plugin) {
+                inspection.plugins.push(plugin);
             }
         }
     }
-    Ok(IdentityPluginInspection {
-        required: plugins,
-        phone_identity_count,
-    })
+    Ok(inspection)
 }
 
 async fn decrypt_age_file(
@@ -319,8 +337,7 @@ async fn decrypt_age_file(
     identity_plugins: &IdentityPluginInspection,
 ) -> Result<String> {
     let terminal_output = phone_terminal_output_enabled(identity_plugins);
-    let quiet_phone_progress =
-        identity_plugins.required.contains(&"age-plugin-phone") && !terminal_output;
+    let quiet_phone_progress = identity_plugins.phone_identity_count > 0 && !terminal_output;
     let mut command = Command::new("age");
     command.kill_on_drop(true).arg("-d");
     for identity in identities {
@@ -475,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_recipient_and_identity_plugins_have_actionable_errors() {
+    fn missing_recipient_plugins_have_actionable_errors() {
         let _guard = crate::test_support::env_lock();
         // SAFETY: env_lock serializes process-environment mutation tests.
         unsafe {
@@ -490,12 +507,6 @@ mod tests {
 
         assert!(se.to_string().contains("shine state migrate --dry-run"));
         assert!(phone.to_string().contains("every computer that seals"));
-
-        let err = ensure_identity_plugin("age-plugin-se").unwrap_err();
-
-        assert!(err.to_string().contains("requires age-plugin-se"));
-        assert!(err.to_string().contains("shine state migrate --dry-run"));
-        assert!(err.to_string().contains("before resealing"));
     }
 
     #[tokio::test]
@@ -616,7 +627,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            inspection.required,
+            inspection.plugins,
             vec!["age-plugin-se", "age-plugin-phone"]
         );
         assert_eq!(inspection.phone_identity_count, 2);

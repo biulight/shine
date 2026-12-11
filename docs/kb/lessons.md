@@ -1,5 +1,26 @@
 # Lessons Learned
 
+## 2026-12-12 — Derive the native recipients shown by identity list
+
+One identity file can contain several native keys or omit public comments entirely. An old
+comment can also name a different valid recipient. Use `age-keygen -y` on the native lines.
+Phone and Secure Enclave stubs carry public metadata that can be listed offline.
+
+## 2026-12-12 — Isolate output-path errors during batch image planning
+
+Adding `.compressed` to a valid input name can exceed the filesystem's component limit.
+Record the output lookup failure against that input so other images can finish. Keep every
+input in the source protection set, including images whose own output lookup failed.
+Even a valid final name can be too long to serve as the prefix for a temporary name.
+Use a short, independently named temporary file in the destination directory.
+
+## 2026-12-12 — Let age try the configured identities
+
+A commented Secure Enclave key or an unused SE identity alongside a matching native key
+blocked decryption when the plugin was absent. Reference age could decrypt the same input.
+Keep capability checks in hybrid candidate selection. After selection, pass every configured
+identity to age and preserve its outcome.
+
 ## 2026-12-10 — Restore the terminal before replaying SIGINT during OSC queries
 
 The default SIGINT disposition can terminate a query while echo and canonical mode are off.

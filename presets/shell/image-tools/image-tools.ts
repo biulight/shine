@@ -272,16 +272,22 @@ export async function planImageTasks(
   );
   const outputIdentities = new Map<ImageTask, Awaited<ReturnType<typeof imagePathIdentity>>>();
   const byOutput = new Map<string, ImageTask[]>();
+  const failures: ImageFailure[] = [];
   for (const input of files) {
     const task = { input, output: outputPathFor(input, options) };
-    const identity = await imagePathIdentity(task.output);
+    let identity;
+    try {
+      identity = await imagePathIdentity(task.output);
+    } catch (error) {
+      failures.push({ input, message: errorMessage(error) });
+      continue;
+    }
     outputIdentities.set(task, identity);
     const bucket = byOutput.get(identity.key) ?? [];
     bucket.push(task);
     byOutput.set(identity.key, bucket);
   }
   const tasks: ImageTask[] = [];
-  const failures: ImageFailure[] = [];
   for (const candidates of byOutput.values()) {
     const output = candidates[0]!.output;
     if (candidates.length === 1) {
@@ -345,10 +351,7 @@ async function writeOutput(path: string, bytes: Uint8Array, force: boolean): Pro
   if (!force && (await pathExists(path))) {
     throw new Error("output already exists; pass --force to replace it");
   }
-  const temporary = join(
-    dirname(path),
-    `.${basename(path)}.shine-${process.pid}-${randomUUID()}.tmp`,
-  );
+  const temporary = join(dirname(path), `.shine-image-${randomUUID()}.tmp`);
   try {
     await writeFile(temporary, bytes, { flag: "wx" });
     if (force) {

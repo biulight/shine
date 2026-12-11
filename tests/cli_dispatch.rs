@@ -12305,6 +12305,104 @@ fn identity_generation_passes_native_path_to_failing_backend() {
 }
 
 #[test]
+#[ignore = "requires real age-keygen to derive native recipients"]
+fn identity_list_derives_every_native_recipient_independently_of_comments() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let identity = fixture.0.join("native.txt");
+    let keygen = |args: &[&str]| {
+        let output = fixture
+            .configure(Command::new("age-keygen"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "age-keygen failed");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let first = keygen(&[]);
+    let second = keygen(&[]);
+    let config = "schema_version=2\nage_identity='native.txt'\n";
+    fs::write(state.join("config.toml"), config).unwrap();
+    fs::write(&identity, &second).unwrap();
+    let stale = keygen(&["-y", "native.txt"]);
+    let bare = first
+        .lines()
+        .find(|line| line.starts_with("AGE-SECRET-KEY-"))
+        .unwrap();
+    for (contents, count) in [
+        (format!("{first}{second}"), 2),
+        (format!("{bare}\n"), 1),
+        (format!("# public key: {}\n{bare}\n", stale.trim()), 1),
+    ] {
+        fs::write(&identity, &contents).unwrap();
+        let expected = keygen(&["-y", "native.txt"]);
+        assert_eq!(expected.lines().count(), count);
+        let rows: String = expected
+            .lines()
+            .map(|key| format!("native.txt  {key}\n"))
+            .collect();
+        let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), rows);
+        assert!(fs::read_to_string(&identity).unwrap() == contents);
+    }
+    // Concatenated stubs keep their place. Keygen can only derive the two native entries.
+    fs::write(&identity, &first).unwrap();
+    let first_recipient = keygen(&["-y", "native.txt"]);
+    let phone = "age1phone1qypkk9737tsjcsj8lz7wdetr53q0yacr0kqjm6en5r62zw29mzvv99sa27n9c";
+    let mixed = format!("{first}# recipient: {phone}\nAGE-PLUGIN-PHONE-1EXAMPLE\n{second}");
+    fs::write(&identity, &mixed).unwrap();
+    let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("native.txt  {first_recipient}native.txt  {phone}\nnative.txt  {stale}")
+    );
+    assert!(fs::read_to_string(&identity).unwrap() == mixed);
+    assert_eq!(
+        fs::read_to_string(state.join("config.toml")).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn identity_list_reads_phone_and_secure_enclave_metadata_without_external_tools() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let empty_path = fixture.0.join("empty-bin");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&empty_path).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\nage_identities=['phone.txt','se.txt']\n",
+    )
+    .unwrap();
+    let phone = "age1phone1qypkk9737tsjcsj8lz7wdetr53q0yacr0kqjm6en5r62zw29mzvv99sa27n9c";
+    let se = "age1se1qgg72x2qfk9wg3wh0qg9u0v7l5dkq4jx69fv80p6wdus3ftg6flwg5dz2dp";
+    fs::write(fixture.0.join("phone.txt"), format!("# recipient: {phone}\n# public age-plugin-phone identity stub\nAGE-PLUGIN-PHONE-1EXAMPLE\n")).unwrap();
+    fs::write(
+        fixture.0.join("se.txt"),
+        format!("# public key: {se}\nAGE-PLUGIN-SE-1EXAMPLE\n"),
+    )
+    .unwrap();
+    let output = fixture
+        .command()
+        .env("PATH", empty_path)
+        .args(["env", "secret", "identity", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("phone.txt  {phone}\nse.txt  {se}\n")
+    );
+}
+
+#[test]
 fn identity_list_encodes_display_fields_preserving_source_and_config() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -12315,7 +12413,7 @@ fn identity_list_encodes_display_fields_preserving_source_and_config() {
         "identity中文.txt"
     };
     let identity = fixture.0.join(name);
-    let original = "# recipient: age1review\u{1b}\\literal中文\n";
+    let original = "# recipient: age1review\u{1b}\\literal中文\nAGE-PLUGIN-PHONE-1EXAMPLE\n";
     fs::write(&identity, original).unwrap();
     let config = format!(
         "schema_version = 2\nage_identity = {}\n",
@@ -12376,7 +12474,20 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
     fs::create_dir_all(&bin).unwrap();
     let keygen = bin.join("age-keygen");
     // Public placeholder only: no real keys, device interaction or external keygen.
-    fs::write(&keygen, "#!/bin/sh\n[ \"$1\" = '-o' ] && [ \"$#\" = 2 ] || exit 91\nprintf '# recipient: age1reviewplaceholder\\n' > \"$2\"\nprintf 'called\\n' >> \"$SHINE_TEST_KEYGEN_LOG\"\n").unwrap();
+    fs::write(
+        &keygen,
+        r#"#!/bin/sh
+if [ "$1" = -y ]; then
+    read -r key && [ "$key" = AGE-SECRET-KEY-1FIXTURE ] || exit 92
+    echo age1derived
+    exit 0
+fi
+[ "$1" = -o ] && [ "$#" = 2 ] || exit 91
+printf '%s\n' '# recipient: age1reviewplaceholder' 'AGE-SECRET-KEY-1FIXTURE' > "$2"
+printf 'called\n' >> "$SHINE_TEST_KEYGEN_LOG"
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&keygen, fs::Permissions::from_mode(0o755)).unwrap();
     let log = fixture.0.join("keygen.log");
     let relative = PathBuf::from("keys/space ' quote\" back\\slash $HOME/identity.txt");
@@ -12387,7 +12498,7 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
     .unwrap();
     let output = fixture
         .command()
-        .env("PATH", path)
+        .env("PATH", &path)
         .env("SHINE_TEST_KEYGEN_LOG", &log)
         .env("NO_COLOR", "1")
         .args(["env", "secret", "identity", "init", "--output"])
@@ -12397,7 +12508,10 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let original = fs::read(&expected).unwrap();
-    assert_eq!(original, b"# recipient: age1reviewplaceholder\n");
+    assert_eq!(
+        original,
+        b"# recipient: age1reviewplaceholder\nAGE-SECRET-KEY-1FIXTURE\n"
+    );
     assert_eq!(fs::read_to_string(&log).unwrap(), "called\n");
     let stdout = String::from_utf8(output.stdout).unwrap();
     let assignment = stdout
@@ -12427,6 +12541,7 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
         let listed = fixture
             .command()
             .current_dir(cwd)
+            .env("PATH", &path)
             .env("NO_COLOR", "1")
             .args(["env", "secret", "identity", "list"])
             .output()
@@ -12435,7 +12550,7 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
         assert!(listed.stderr.is_empty(), "{listed:?}");
         assert_eq!(
             String::from_utf8(listed.stdout).unwrap(),
-            format!("{}  age1reviewplaceholder\n", expected.to_string_lossy())
+            format!("{}  age1derived\n", expected.to_string_lossy())
         );
     }
     assert_eq!(fs::read(expected).unwrap(), original);
@@ -12514,7 +12629,22 @@ fn identity_hint_survives_working_directory_removed_by_keygen() {
     fs::create_dir_all(&bin).unwrap();
     let keygen = bin.join("age-keygen");
     // Keep the output outside the directory removed by this isolated substitute.
-    fs::write(&keygen, "#!/bin/sh\n[ \"$1\" = '-o' ] && [ \"$2\" = '../identity.txt' ] && [ \"$#\" = 2 ] || exit 91\nprintf '# recipient: age1reviewplaceholder\\n' > \"$2\"\nprintf 'called\\n' >> \"$SHINE_TEST_KEYGEN_LOG\"\n/bin/rmdir \"$SHINE_TEST_CWD\"\n").unwrap();
+    fs::write(
+        &keygen,
+        r#"#!/bin/sh
+if [ "$1" = -y ]; then
+    read -r key && [ "$key" = AGE-SECRET-KEY-1FIXTURE ] || exit 92
+    echo age1derived
+    exit 0
+fi
+[ "$1" = -o ] && [ "$#" = 2 ] || exit 91
+[ "$2" = ../identity.txt ] || exit 91
+printf '%s\n' '# recipient: age1reviewplaceholder' 'AGE-SECRET-KEY-1FIXTURE' > "$2"
+printf 'called\n' >> "$SHINE_TEST_KEYGEN_LOG"
+/bin/rmdir "$SHINE_TEST_CWD"
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&keygen, fs::Permissions::from_mode(0o755)).unwrap();
     let log = fixture.0.join("keygen.log");
     let output = fixture
@@ -12558,7 +12688,7 @@ fn identity_hint_survives_working_directory_removed_by_keygen() {
     );
     assert_eq!(
         fs::read(hinted).unwrap(),
-        b"# recipient: age1reviewplaceholder\n"
+        b"# recipient: age1reviewplaceholder\nAGE-SECRET-KEY-1FIXTURE\n"
     );
     let state = fixture.0.join("state");
     assert!(!state.join("config.toml").exists());
@@ -12570,12 +12700,13 @@ fn identity_hint_survives_working_directory_removed_by_keygen() {
     .unwrap();
     let listed = fixture
         .command()
+        .env("PATH", &bin)
         .args(["env", "secret", "identity", "list"])
         .output()
         .unwrap();
     assert_eq!(listed.status.code(), Some(0), "{listed:?}");
     assert!(listed.stderr.is_empty(), "{listed:?}");
-    assert!(String::from_utf8_lossy(&listed.stdout).contains("age1reviewplaceholder"));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("age1derived"));
     assert_eq!(fs::read_to_string(log).unwrap(), "called\n");
 }
 

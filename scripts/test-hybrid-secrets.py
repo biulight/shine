@@ -379,6 +379,55 @@ printf '%s' "$input"
         assert b"secret key list does not match encrypted payload" in result.stderr
         assert cache_file.read_bytes() == cached
 
+    # PATH has age only. Candidate selection must inspect every active identity.
+    config_file = config / "config.toml"
+    saved_config = config_file.read_text()
+    plain_age = "age:" + base64.b64encode(expected).decode()
+    auto = saved_config.replace('hybrid_decrypt_backend = "age"\n', "")
+    auto += "PLAIN_AGE=" + json.dumps(plain_age) + "\n"
+    ordinary = ["env", "secret", "decrypt", "PLAIN_AGE"]
+    se = root / "se-identity"
+    se.write_text("AGE-PLUGIN-SE-1EXAMPLE\n")
+    auto = "age_identities = [" + json.dumps(str(se)) + "]\n" + auto
+    config_file.write_text(auto)
+
+    def check_decrypt(args, backend, ok=True, **changes):
+        trace.write_text("")
+        result = call(args, ok, **changes)
+        assert trace.read_text().splitlines() == ["decrypt-" + backend]
+        assert result.stdout == (expected if ok else b"")
+        return result
+
+    identity.write_text("AGE-SECRET-KEY-1EXAMPLE\n")
+    for args in [ordinary, decrypt_args]:
+        check_decrypt(args, "age")
+    se.write_text("# retired AGE-PLUGIN-SE-1EXAMPLE\n")
+    check_decrypt(ordinary, "age")
+
+    (tools / "gpg-disabled").rename(tools / "gpg")
+    identity.write_text("\n  # retired native identity\n")
+    se.write_text("AGE-PLUGIN-SE-1EXAMPLE\n")
+    check_decrypt(decrypt_args, "gpg")
+    # An unknown identity or an available known plugin retains both candidates.
+    for marker in ["AGE-PLUGIN-SE-1OTHER-1EXAMPLE", "AGE-PLUGIN-PHONE-1EXAMPLE"]:
+        if "PHONE" in marker:
+            (tools / "age-plugin-phone").symlink_to(tools / "age")
+        identity.write_text(marker)
+        trace.write_text("")
+        result = call(decrypt_args, False)
+        assert b"both hybrid backends are available" in result.stderr
+        assert trace.read_text() == ""
+    (tools / "age-plugin-phone").unlink()
+
+    identity.write_text("# only the SE identity is active\n")
+    config_file.write_text('hybrid_decrypt_backend = "age"\n' + auto)
+    for args in [ordinary, decrypt_args]:
+        result = check_decrypt(args, "age", False, CASE="fail-decrypt")
+        assert b"age-plugin-se" in result.stderr
+
+    config_file.write_text(saved_config)
+    (tools / "gpg").rename(tools / "gpg-disabled")
+
     # Identity plugins are presence checks here; age itself is the controlled tool.
     for name in ["age-plugin-se", "age-plugin-phone"]:
         plugin = tools / name
@@ -438,5 +487,5 @@ printf '%s' "$input"
             process.kill()
         process.wait()
     print(
-        "PASS: encryption failure; workspace/source edit and removal; partial multi-file reporting; age-only/GPG-only local caches; personal preference; cache hit/miss and cancellation; malformed hybrid rejection; dry-run/default export boundaries; sparse/existing env fixtures; exact decrypt stdout; snapshot boundary attacks and v1 cache rejection (hybrid/ordinary); bounded/redacted diagnostics and live QR"
+        "PASS: encryption failure; workspace/source edit and removal; partial multi-file reporting; age-only/GPG-only local caches; personal preference; cache hit/miss and cancellation; malformed hybrid rejection; dry-run/default export boundaries; sparse/existing env fixtures; exact decrypt stdout; snapshot boundary attacks and v1 cache rejection (hybrid/ordinary); mixed age identities and missing plugins; bounded/redacted diagnostics and live QR"
     )

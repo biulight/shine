@@ -1,5 +1,5 @@
 import { describe, expect, onTestFinished, test } from "bun:test";
-import { link, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -108,7 +108,66 @@ async function writeImagePair(directory: string, jpegName: string) {
   return { input, other, original };
 }
 
+function runCompress(directory: string, ...inputs: string[]) {
+  return Bun.spawnSync({
+    cmd: [process.execPath, join(import.meta.dir, "compress.ts"), ...inputs],
+    cwd: directory,
+  });
+}
+
 describe("image processing", () => {
+  test("img-compress reports an overlong output name and writes the other image", async () => {
+    const directory = await temporaryDirectory();
+    const input = join(directory, "ok.png");
+    const longInput = join(directory, "a".repeat(246) + ".png");
+    await writeFile(input, PNG_1X1);
+    await writeFile(longInput, PNG_1X1);
+
+    const result = runCompress(directory, input, longInput);
+    expect(result.exitCode).toBe(1);
+    const errors = result.stderr.toString().trimEnd().split(/\r?\n/);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toStartWith(`failed: ${longInput}: `);
+    expect(result.stdout.toString().trimEnd()).toEndWith("summary: 1 written, 0 skipped, 1 failed");
+    expect((await new Bun.Image(join(directory, "ok.compressed.png")).metadata()).format).toBe("png");
+    expect(await readFile(longInput)).toEqual(Buffer.from(PNG_1X1));
+  });
+
+  test("img-compress --force protects a source whose own output cannot be planned", async () => {
+    const directory = await temporaryDirectory();
+    const stem = "a".repeat(239);
+    const first = join(directory, `${stem}.png`);
+    const second = join(directory, `${stem}.compressed.png`);
+    await writeFile(first, PNG_1X1);
+    await writeFile(second, PNG_1X1);
+
+    const result = runCompress(directory, "--force", first, second);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain(`failed: ${first}: output would replace another input: ${second}`);
+    expect(result.stderr.toString()).toContain(`failed: ${second}: `);
+    expect(result.stdout.toString().trimEnd()).toEndWith("summary: 0 written, 0 skipped, 2 failed");
+    expect(await readFile(second)).toEqual(Buffer.from(PNG_1X1));
+  });
+
+  test("img-compress publishes the complete 219-byte filename without leaving temporary files", async () => {
+    const directory = await temporaryDirectory();
+    const stem = "a".repeat(204);
+    const input = `${stem}.png`;
+    const output = `${stem}.compressed.png`;
+    await writeFile(join(directory, input), PNG_1X1);
+
+    const result = runCompress(directory, input);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.toString()).toBe("");
+    expect(Buffer.byteLength(output)).toBe(219);
+    expect((await readdir(directory)).sort()).toEqual([input, output].sort());
+    expect(await readFile(join(directory, input))).toEqual(Buffer.from(PNG_1X1));
+    const image = new Bun.Image(join(directory, output));
+    expect((await image.metadata()).format).toBe("png");
+    const jpeg = await image.jpeg().bytes();
+    expect(await new Bun.Image(jpeg).metadata()).toMatchObject({ format: "jpeg", width: 1, height: 1 });
+  });
+
   test.each([
     ["JPEG", 0],
     ["PNG", 1],

@@ -1825,8 +1825,9 @@ to eval, and substitutes a literal numeric return on failure without evaluating 
 (`age-keygen`/`age-plugin-se keygen --recipient-type=tag`), passing native output/staging paths
 without text conversion. Custom-output hints capture the absolute path before keygen runs and
 print a TOML assignment only for UTF-8 paths; generation does not apply the hint to config.
-Every age path verifies age 1.3 or
-newer. `state migrate` rewrites configured `age1se` recipients to equivalent native `age1tag`
+`identity list` derives native recipients with `age-keygen -y` and reads public recipient
+metadata from hardware stubs. Each row identifies its source file. Encryption and decryption
+require age 1.3 or newer. `state migrate` rewrites configured `age1se` recipients to equivalent native `age1tag`
 recipients while preserving their decoded public key and leaving ciphertext untouched. The
 `--phone` form on Windows and experimental macOS instead invokes the standalone plugin's
 transactional setup with explicit `--recipient-type tag` by default (`phone` is opt-in),
@@ -1858,7 +1859,9 @@ Local `hybrid_decrypt_backend` selects one hybrid unwrap after any broker releas
 Local workspace run/seal/export may override the global default from `shine.config.local.toml`
 beside the selected workspace; broker snapshots do not load or transmit this personal file.
 Without a preference, capability-only preflight selects a sole candidate or requires a local TTY
-choice. Failure terminates without backend fallback. Runtime captures mode inputs once; hybrid
+choice. A missing known identity plugin excludes age only when every active identity across the
+configured files needs a missing known plugin. Selected age decryption passes all identity files
+to age. Failure terminates without backend fallback. Runtime captures mode inputs once; hybrid
 policy or consumed tags select the local encrypted cache path. It validates captured hybrid wire
 structure before selecting/decrypting a cache, freezes the backend, and binds the snapshot, backend
 and workspace recipients inside the encrypted cache. Cache writes use only the selected tool;

@@ -201,7 +201,7 @@ pub(crate) async fn select(
         };
     }
     let gpg = crate::proc::ensure_command("gpg").is_ok();
-    let age = age::preflight_identities(identities).await.is_ok();
+    let age = age::is_decrypt_candidate(identities).await;
     match (gpg, age) {
         (true, false) => Ok(BackendKind::Gpg),
         (false, true) => Ok(BackendKind::Age),
