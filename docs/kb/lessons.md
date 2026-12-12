@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-13 — Validate existing GPG recipient lists during migration
+
+`state migrate` could advance the runtime schema and clear the update cache while a project
+or default workspace still contained an unreadable `gpg_recipients` value. Check the final
+string array after legacy key conversion in the shared preflight. Default workspaces may be
+partial, so full workspace parsing cannot provide this check for every target.
+
 ## 2026-12-12 — Keep targeted Sys upgrades within the bulk selection
 
 Matching an explicit ID against the catalog alone let `upgrade sys/<ITEM> --yes` install a

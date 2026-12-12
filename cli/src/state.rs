@@ -327,6 +327,12 @@ fn migrate_recipients(
     legacy_key: &str,
 ) -> Result<RecipientChanges> {
     let gpg_changed = migrate_table_key(table, legacy_key, "gpg_recipients")?;
+    if let Some(item) = table.get("gpg_recipients") {
+        let recipients = item.as_array().context("gpg_recipients must be an array")?;
+        if !recipients.iter().all(toml_edit::Value::is_str) {
+            bail!("gpg_recipients entries must be strings");
+        }
+    }
     let age_count = migrate_age_recipients(table)?;
     Ok(RecipientChanges {
         changed: gpg_changed || age_count > 0,

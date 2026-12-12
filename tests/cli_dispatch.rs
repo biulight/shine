@@ -2140,20 +2140,40 @@ fn state_migration_keeps_comments_on_version_fields() {
 
 #[test]
 fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
+    let legacy_workspace = "[env]\nencryption={recipient='old'}";
     for schema in [0, 2] {
         for (project, workspace, expected) in [
             (
                 "gpg_key_id='project'",
-                "recipient='old',gpg_recipients=['new']",
+                "[env]\nencryption={recipient='old',gpg_recipients=['new']}",
                 "resolve the conflict",
             ),
-            ("gpg_key_id='project'", "recipient=7", "must be a string"),
+            (
+                "gpg_key_id='project'",
+                "[env]\nencryption={recipient=7}",
+                "must be a string",
+            ),
             (
                 "gpg_key_id='project'\ngpg_recipients=['new']",
-                "recipient='old'",
+                legacy_workspace,
                 "resolve the conflict",
             ),
-            ("gpg_key_id=[]", "recipient='old'", "must be a string"),
+            ("gpg_key_id=[]", legacy_workspace, "must be a string"),
+            (
+                "gpg_recipients='PRIVATE_RECIPIENT'",
+                legacy_workspace,
+                "gpg_recipients must be an array",
+            ),
+            (
+                "gpg_key_id='project'",
+                "[env.encryption]\ngpg_recipients=['PRIVATE_RECIPIENT', 7]",
+                "gpg_recipients entries must be strings",
+            ),
+            (
+                "gpg_key_id='project'",
+                "[env]\nencryption={gpg_recipients=['PRIVATE_RECIPIENT', 7]}",
+                "gpg_recipients entries must be strings",
+            ),
         ] {
             let fixture = Fixture::new();
             let state = fixture.0.join("state");
@@ -2167,22 +2187,19 @@ fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
             fs::write(fixture.0.join("shine.config.toml"), project).unwrap();
             fs::write(
                 fixture.0.join("shine.workspace.toml"),
-                format!("version=2\n[env]\nencryption={{{workspace}}}\n"),
+                format!("version=2\n{workspace}\n"),
             )
             .unwrap();
             let before = upgrade_tree_state(&fixture.0);
-            for preview in [true, false] {
-                let mut command = fixture.command();
-                command.args(["state", "migrate"]);
-                if preview {
-                    command.arg("--dry-run");
-                }
-                let output = command.output().unwrap();
-                assert!(!output.status.success(), "{output:?}");
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains(expected),
-                    "{output:?}"
-                );
+            for args in [
+                &["state", "migrate", "--dry-run"][..],
+                &["state", "migrate"],
+            ] {
+                let output = fixture.run_expect_code(args, 1);
+                assert!(output.stdout.is_empty(), "{output:?}");
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert!(error.contains(expected), "{error}");
+                assert!(!error.contains("PRIVATE_RECIPIENT"), "{error}");
                 assert_eq!(upgrade_tree_state(&fixture.0), before);
             }
         }
@@ -2253,9 +2270,17 @@ fn runtime_migration_notices_encode_paths_without_changing_preview_or_apply_scop
                     (f.0.join("shine.config.toml"), "project-key"),
                     (f.0.join("shine.workspace.toml"), "workspace-key"),
                 ] {
-                    let content = fs::read_to_string(path).unwrap();
-                    assert!(content.contains("gpg_recipients"), "{content}");
-                    assert!(content.contains(key));
+                    let doc: toml::Value =
+                        toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                    let recipients = if path.ends_with("shine.workspace.toml") {
+                        &doc["env"]["encryption"]
+                    } else {
+                        &doc
+                    };
+                    assert_eq!(
+                        recipients["gpg_recipients"],
+                        toml::Value::try_from([key]).unwrap()
+                    );
                 }
             }
             assert_eq!(
