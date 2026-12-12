@@ -1016,6 +1016,11 @@ bugs. Check this list before changing the modules named in each entry.
 
 ## Shell profile editing
 
+- **Sys profile writers share one platform and shell check.** Init, nonempty bootstrap and
+  profile toggles that rebuild the profile require macOS/Zsh, Ubuntu or Arch/Bash or Zsh, or
+  Windows/PowerShell. The requested composition shell must match the captured startup shell.
+  Keep inventory, selection, empty batches and unrecorded disable outside this check.
+
 - **Independent Sys initialization never manufactures software state.** `sys-init` observes the
   complete run manifest, preserves the enabled set and reuses profile composition without
   detection or receipt writes. External base needs `sys/profile/<os>` authorization even when

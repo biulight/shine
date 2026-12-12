@@ -151,12 +151,12 @@ async fn automatic_selection_matches_declared_shells_and_preserves_order_and_sou
                     &mut NullObserver,
                 )
                 .await;
-            if matches!(shell, ShellType::Fish | ShellType::Elvish) {
+            if !matches!(shell, ShellType::Bash | ShellType::Zsh) {
                 let error = report.unwrap_err();
                 assert!(
                     error
                         .to_string()
-                        .contains("unsupported shell for composed sys profile")
+                        .contains(&format!("ubuntu/{}", <&str>::from(shell)))
                 );
             } else {
                 let report = report.unwrap();

@@ -35,7 +35,13 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
         if cfg!(windows) && platform != RuntimePlatform::Windows {
             continue;
         }
-        let runtime = super::support::runtime(platform);
+        let embedded = super::support::runtime(platform);
+        let context = bootstrap_context(embedded.context(), shell.parse().unwrap(), "");
+        let runtime = shine_core::runtime::CoreRuntime::new(
+            shine_core::runtime::InMemoryHost::new(),
+            context,
+            embedded.presets().clone(),
+        );
         let loaded = runtime.load_sys_preset(os).await.unwrap();
         for (profile, declared) in &loaded.manifest.profiles {
             let expected = declared
@@ -44,6 +50,19 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
                 .filter(|id| !excluded.contains(&id.as_str()))
                 .cloned()
                 .collect::<Vec<_>>();
+            let selection = runtime
+                .resolve_sys_bootstrap_selection(
+                    os,
+                    &[],
+                    Some(profile),
+                    false,
+                    &mut NoBootstrapInteraction,
+                    &mut NullObserver,
+                )
+                .await
+                .unwrap();
+            assert_eq!(selection.item_ids, expected, "{os}/{shell}/{profile}");
+            assert_eq!(selection.source, SelectionSource::Profile(profile.clone()));
             let report = runtime
                 .preview_sys_bootstrap(
                     SysBootstrapBatchRequest {
@@ -58,16 +77,13 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
                     &mut NoBootstrapInteraction,
                     &mut NullObserver,
                 )
-                .await
-                .unwrap();
-            assert_eq!(
-                report.selection.item_ids, expected,
-                "{os}/{shell}/{profile}"
-            );
-            assert_eq!(
-                report.selection.source,
-                SelectionSource::Profile(profile.clone())
-            );
+                .await;
+            if os == "macos" && shell == "bash" && !expected.is_empty() {
+                assert!(report.unwrap_err().to_string().contains("macos/bash"));
+                continue;
+            }
+            let report = report.unwrap();
+            assert_eq!(report.selection, selection);
             assert_eq!(
                 report.loaded.manifest.items.len(),
                 loaded.manifest.items.len()

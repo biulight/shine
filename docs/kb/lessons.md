@@ -1,5 +1,32 @@
 # Lessons Learned
 
+## 2026-12-13 — Check dotenv import targets against one another
+
+On a case-insensitive directory, two mode spellings could read one source and pass both
+absent-target checks. The second write then failed after earlier files were published.
+Use the existing source directory entries to distinguish aliases from independent names
+before preview or publication. Forced replacement cannot resolve a collision within the batch.
+
+## 2026-12-13 — Check the closing dotenv delimiter
+
+Bun could consume subsequent variables when an odd run of trailing backslashes escaped a
+closing single quote or backtick. Node read the same file correctly. Reject odd runs during
+rendering and round-trip even runs through both readers without changing the value.
+
+## 2026-12-13 — Validate the Sys profile target after item selection
+
+On macOS, bootstrap could render `starship init bash` into a profile loaded by `.zshrc`.
+An item's shell list only determines automatic selection. Check the platform, OS and shell
+before planning any profile rebuild, including batches with no item-specific integration.
+Exercise explicit IDs and filtered selections separately from the empty and unrecorded cases.
+
+## 2026-12-13 — Resolve Homebrew again when starting a package install
+
+Bootstrap could detect `/opt/homebrew/bin/brew` and then fail to start `brew install` with
+a restricted PATH. An earlier item can install Homebrew without changing the parent process's
+PATH. Resolve both formula and cask invocations through the detection lookup at execution time.
+Test a newly present executable and a competing PATH entry in the same runtime.
+
 ## 2026-12-13 — Quote arguments that start with an equals sign
 
 Zsh expanded `=git` in a copied task preview to the Git executable path and rejected unknown

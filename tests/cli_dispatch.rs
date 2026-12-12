@@ -1654,7 +1654,7 @@ fn sys_bootstrap_numbered_review_keeps_color_modes_and_requires_approval() {
             let mut command = fixture.command();
             command
                 .args(["sys", "bootstrap", "--", "--help"])
-                .env("SHELL", "/bin/bash");
+                .env("SHELL", "/bin/zsh");
             configure_color(&mut command, no_color, force_color.then_some("FORCE_COLOR"));
             // stdin stays closed: the real handler must render review and refuse
             // execution, even when stdout is a terminal or color is forced.
@@ -6564,35 +6564,96 @@ async fn sys_shell_selection_filters_all_available_list_routes_but_keeps_full_lo
     assert_eq!(upgrade_tree_state(&fixture.0), before);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sys_profile_writers_reject_macos_bash_before_effects_but_keep_unrecorded_disable() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let run = |args: &[&str], mode: &str| {
+        fixture
+            .command()
+            .env("SHELL", "/bin/bash")
+            .env("NO_COLOR", "1")
+            .arg("sys")
+            .args(args)
+            .arg(mode)
+            .output()
+            .unwrap()
+    };
+    for mode in ["--dry-run", "--yes"] {
+        let out = run(&["profile", "disable", "shared"], mode);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!fixture.0.join("home/.zshrc").exists());
+        assert!(
+            !fixture
+                .0
+                .join("home/.shine/profile/macos-sys.pre.sh")
+                .exists()
+        );
+        assert!(!fixture.0.join("state/sys-manifest.toml").exists());
+    }
+    write_sys_query_records(&fixture, &[(&os, "shared", false)]);
+    let before = upgrade_tree_state(&fixture.0);
+    for args in [
+        &["bootstrap", "plain"][..],
+        &["bootstrap", "--item", "shared"],
+        &["bootstrap", "--item", "zsh-only"],
+        &["bootstrap", "--preset", "recommended"],
+        &["profile", "enable", "zsh-only"],
+        &["profile", "disable", "shared"],
+        &["init"],
+    ] {
+        for mode in ["--dry-run", "--yes"] {
+            let out = run(args, mode);
+            assert!(!out.status.success(), "{args:?} {mode}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("macos/bash"),
+                "{args:?}: {out:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("Explicit installation continues"),
+                "{args:?}: {out:?}"
+            );
+            assert_eq!(upgrade_tree_state(&fixture.0), before);
+        }
+    }
+}
+
 #[tokio::test]
 async fn sys_shell_selection_preview_and_approved_execution_keep_items_order_and_source() {
+    let (shell, matching, excluded) = if cfg!(target_os = "macos") {
+        ("zsh", "zsh-only", "shared")
+    } else if cfg!(windows) {
+        ("powershell", "shared", "zsh-only")
+    } else {
+        ("bash", "shared", "zsh-only")
+    };
     for (args, source, selected) in [
         (
             vec![],
             "default profile `recommended`",
-            vec!["shared", "plain"],
+            vec![matching, "plain"],
         ),
         (
             vec!["--preset", "recommended"],
             "profile `recommended`",
-            vec!["shared", "plain"],
+            vec![matching, "plain"],
         ),
         (
-            vec!["zsh-only", "plain", "zsh-only"],
+            vec![excluded, "plain", excluded],
             "explicit items",
-            vec!["zsh-only", "plain"],
+            vec![excluded, "plain"],
         ),
         (
-            vec!["--item", "zsh-only", "--item", "plain"],
+            vec!["--item", excluded, "--item", "plain"],
             "explicit items",
-            vec!["zsh-only", "plain"],
+            vec![excluded, "plain"],
         ),
     ] {
         let (fixture, _) = sys_shell_selection_fixture().await;
         for dry_run in [true, false] {
             let mut command = fixture.command();
             command
-                .env("SHELL", "/bin/bash")
+                .env("SHELL", shell)
                 .env("NO_COLOR", "1")
                 .args(["sys", "bootstrap"])
                 .args(&args)
@@ -6603,7 +6664,7 @@ async fn sys_shell_selection_preview_and_approved_execution_keep_items_order_and
             assert!(text.contains(&format!("Selection: {source}")), "{text}");
             assert!(text.contains(&selected.join(", ")), "{text}");
             assert_eq!(
-                text.contains("Explicit installation continues for zsh-only"),
+                text.contains(&format!("Explicitly selected {excluded} without a declared shell integration for {shell}.")),
                 source == "explicit items",
                 "{text}"
             );
@@ -7648,6 +7709,88 @@ fn dotenv_import_preflights_every_forced_target() {
         );
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(fs::read_to_string(&source).unwrap(), "hand edited");
+    }
+}
+
+#[test]
+fn dotenv_import_checks_case_aliases_before_preview_or_writes() {
+    let init = &["env", "workspace", "init", "--from-dotenv"][..];
+    for (source, alias, modes) in [
+        (
+            ".env.dev",
+            ".env.DEV",
+            &["--mode", "dev", "--mode", "DEV"][..],
+        ),
+        (".env.dev", ".env.DEV", &[]),
+        (".env.local", ".env.LOCAL", &["--mode", "LOCAL"]),
+    ] {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        fs::write(root.join(".env"), "BASE=unchanged\n").unwrap();
+        fs::write(root.join(source), "VALUE=lower\n").unwrap();
+        if modes.is_empty() {
+            fs::write(root.join(".env.DEV.local"), "LOCAL=upper\n").unwrap();
+        }
+        let first = format!("{source}.shine.toml");
+        let second = format!("{alias}.shine.toml");
+        if !root.join(alias).is_file() {
+            // The missing spelling must stay optional on case-sensitive filesystems.
+            fixture.run_expect_code(&[init, modes].concat(), 0);
+            assert!(root.join(first).is_file());
+            assert!(!root.join(second).exists());
+            if modes.is_empty() {
+                assert!(root.join(".env.DEV.local.shine.toml").is_file());
+            }
+            continue;
+        }
+
+        for force in [false, true] {
+            if force {
+                for path in [".env.shine.toml", &first, "shine.workspace.toml"] {
+                    fs::write(root.join(path), "hand edited").unwrap();
+                }
+            }
+            let before = upgrade_tree_state(root);
+            for flags in [&["--dry-run"][..], &[]] {
+                let mut args = [init, modes, flags].concat();
+                if force {
+                    args.push("--force");
+                }
+                let output = fixture.run_expect_code(&args, 1);
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(error.contains(&first) && error.contains(&second), "{error}");
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert_eq!(upgrade_tree_state(root), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn dotenv_import_preserves_distinct_case_sensitive_mode_files() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::write(root.join(".env.dev"), "VALUE=lower\n").unwrap();
+    if root.join(".env.DEV").exists() {
+        return;
+    }
+    fs::write(root.join(".env.DEV"), "VALUE=upper\n").unwrap();
+    let init = [
+        "env",
+        "workspace",
+        "init",
+        "--from-dotenv",
+        "--mode",
+        "dev",
+        "--mode",
+        "DEV",
+    ];
+    fixture.run_expect_code(&[init.as_slice(), &["--dry-run"]].concat(), 0);
+    fixture.run_expect_code(&init, 0);
+    for (mode, expected) in [("dev", "lower"), ("DEV", "upper")] {
+        let path = root.join(format!(".env.{mode}.shine.toml"));
+        let source: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(source["plain"]["VALUE"].as_str(), Some(expected));
     }
 }
 

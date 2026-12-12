@@ -68,7 +68,7 @@ async fn security_planners_require_only_observation_capabilities() {
         runtime
             .plan_managed_sys(SysManagedPlanRequest {
                 operation: LifecycleOperation::Install,
-                os_id: "test".into(),
+                os_id: "ubuntu".into(),
                 target: Some("managed".into()),
                 input_versions: input_versions.clone(),
             })
@@ -76,7 +76,7 @@ async fn security_planners_require_only_observation_capabilities() {
             .unwrap();
         runtime
             .plan_sys_bootstrap(SysBootstrapPlanRequest {
-                os_id: "test".into(),
+                os_id: "ubuntu".into(),
                 item_ids: vec!["bootstrap".into()],
                 sys_shell: "bash".into(),
                 force_profile: false,
@@ -103,7 +103,7 @@ async fn security_planners_require_only_observation_capabilities() {
             .unwrap_err();
         runtime
             .plan_sys_profile(SysProfilePlanRequest {
-                os_id: "test".into(),
+                os_id: "ubuntu".into(),
                 item_id: "managed".into(),
                 enabled: true,
             })
@@ -120,7 +120,7 @@ async fn security_planners_require_only_observation_capabilities() {
         .file("app/demo/config.toml", b"static data".to_vec())
         .file("shell/demo/shine.toml", b"[[files]]\nsource = 'demo.sh'\ntarget = 'demo'\n".to_vec())
         .file("shell/demo/demo.sh", b"#!/bin/sh\n".to_vec())
-        .file("sys/test/shine.toml", br#"version = 2
+        .file("sys/ubuntu/shine.toml", br#"version = 2
 [[items]]
 id = 'managed'
 label = 'Managed'
@@ -133,8 +133,8 @@ label = 'Bootstrap'
 detect = { kind = 'path', path = '~/detected' }
 install = { kind = 'script', path = 'install.sh' }
 "#.to_vec())
-        .file("sys/test/config.toml", b"managed data".to_vec())
-        .file("sys/test/install.sh", b"#!/bin/sh\n".to_vec()).build();
+        .file("sys/ubuntu/config.toml", b"managed data".to_vec())
+        .file("sys/ubuntu/install.sh", b"#!/bin/sh\n".to_vec()).build();
     let runtime = CoreRuntime::new(host, context, snapshot);
     assess(&runtime).await;
     assert!(

@@ -47,7 +47,7 @@ pub(super) fn print_shell_mismatch(
         println!(
             "  {}",
             colors::dim(&format!(
-                "Explicit installation continues for {}; no shell integration is declared for {sys_shell}.",
+                "Explicitly selected {} without a declared shell integration for {sys_shell}.",
                 escape_controls(&mismatched.join(", "))
             ))
         );

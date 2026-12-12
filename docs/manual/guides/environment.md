@@ -586,7 +586,9 @@ The command reads `.env`, `.env.local`, `.env.<mode>`, and `.env.<mode>.local`, 
 preserves that precedence. To import only selected modes, add repeatable `--mode` options to both
 the preview and import commands, for example `--mode development --mode production`.
 `--dry-run` creates or replaces no files. Existing targets are preserved unless you deliberately
-add `--force` to replace them.
+add `--force` to replace them. If the directory treats `dev` and `DEV` as the same name, use
+one spelling across filenames and `--mode` options. Conflicting output names stop the import
+before any writes, even with `--force`.
 
 After importing, inspect the generated sources for any secrets left in `[plain]`. Configure the
 backend and recipients in `shine.workspace.toml` as described under
@@ -647,10 +649,12 @@ each required mode, add secret-bearing outputs to `.gitignore`, remove `shine en
 only then archive or delete `shine.workspace.toml` and its `*.shine.toml` sources yourself. Export
 never deletes those source files.
 
-Export preserves literal backslashes, quotes, and newlines using dotenv quoting. Values containing
-`$`, carriage returns, NUL bytes, or no safe quote delimiter are rejected before writing or replacing
-the output. For those values, continue using `shine env run`, or prepare an output specifically for
-your target tool. Always test the exported file with that tool before switching over.
+Export preserves literal backslashes, quotes, and newlines using dotenv quoting. A value ending
+in an odd number of consecutive backslashes can cause Bun to read subsequent lines as part of
+that value. Shine rejects such values before creating or replacing the output. The same applies
+to values containing `$`, carriage returns, or NUL bytes, and values with no safe quote delimiter.
+For those values, continue using `shine env run` or prepare a file specifically for your target
+tool. Always test the exported file with that tool before switching over.
 
 ## Share secrets with GPG and age users {#share-a-payload-across-gpg-and-age-members}
 

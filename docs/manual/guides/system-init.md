@@ -67,10 +67,12 @@ Choose one method:
 | Install Neovim, then fzf | `shine sys bootstrap neovim fzf` |
 | Use a named selection | `shine sys bootstrap --preset <PROFILE>` |
 
-Interactive choices and profile selections include only items matching the current shell, plus
-items without declared shell integrations. Explicit IDs, including `--item`, bypass this filter;
-installation can proceed even when no integration is declared for the current shell. Preview with
-`--dry-run` to check the resulting selection.
+Use a [supported shell](#platform-notes) even when installing software alone. Every nonempty
+bootstrap selection also prepares the base shell configuration. On macOS, use Zsh.
+
+Interactive choices and profile selections include items matching the current shell and items
+without declared shell integrations. Explicit IDs, including `--item`, bypass only this item
+filter. Preview with `--dry-run` to check the resulting selection.
 
 Before changing the system, Shine shows a plan and asks for confirmation; the default is No.
 Review the changes, permissions, and recovery limits. Add `--verbose` if you need more detail.

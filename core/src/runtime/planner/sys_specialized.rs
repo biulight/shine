@@ -1,9 +1,35 @@
 //! Sys specialized.
 
 use super::*;
+use crate::runtime::RuntimePlatform;
 use crate::runtime::sys_profile::ProfileWriteReview;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    fn validate_sys_profile_target(&self, os_id: &str, shell: &str) -> Result<()> {
+        let platform = self.context().platform;
+        let supported: &[&str] = match (platform, os_id) {
+            (RuntimePlatform::Macos, "macos") => &["zsh"],
+            (RuntimePlatform::Linux, "ubuntu" | "arch") => &["bash", "zsh"],
+            (RuntimePlatform::Windows, "windows") => &["powershell"],
+            _ => bail!(
+                "unsupported Sys profile target {os_id}/{shell} on {}",
+                platform.as_str()
+            ),
+        };
+        if !supported.contains(&shell) {
+            bail!(
+                "unsupported Sys profile OS/shell combination: {os_id}/{shell}. Use {}.",
+                supported.join(" or ")
+            );
+        }
+        // The composer uses the requested shell, but startup files follow the captured shell.
+        let captured: &str = self.context().shell.into();
+        if shell != captured {
+            bail!("Sys profile shell {shell} does not match the captured shell {captured}");
+        }
+        Ok(())
+    }
+
     pub async fn plan_sys_profile(&self, request: SysProfilePlanRequest) -> Result<PlanV1> {
         validate_sys_profile_request(&request)?;
         let operation = if request.enabled {
@@ -65,6 +91,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )],
             );
         }
+        let sys_shell: &'static str = self.context().shell.into();
+        self.validate_sys_profile_target(&request.os_id, sys_shell)?;
         let detected = if request.enabled {
             let item = item.context("missing profile item to enable")?;
             let detection = item
@@ -114,7 +142,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
             }
         }
-        let sys_shell: &'static str = self.context().shell.into();
         let claim_owner = capture_sys_profile_state(
             self,
             &request.os_id,
@@ -266,8 +293,29 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 }
 
+impl CoreRuntime<crate::runtime::InMemoryHost> {
+    // Authoring can inspect a custom category without a native startup-file target.
+    pub(in crate::runtime) async fn plan_synthetic_sys_bootstrap(
+        &self,
+        request: SysBootstrapPlanRequest,
+    ) -> Result<PlanV1> {
+        let custom_category =
+            !crate::runtime::sys_profile::PROFILE_OSES.contains(&request.os_id.as_str());
+        self.build_sys_bootstrap_plan(request, custom_category)
+            .await
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn plan_sys_bootstrap(&self, request: SysBootstrapPlanRequest) -> Result<PlanV1> {
+        self.build_sys_bootstrap_plan(request, false).await
+    }
+
+    async fn build_sys_bootstrap_plan(
+        &self,
+        request: SysBootstrapPlanRequest,
+        custom_authoring_category: bool,
+    ) -> Result<PlanV1> {
         validate_sys_bootstrap_request(&request)?;
         let loaded = self.load_sys_preset(&request.os_id).await?;
         let mut selected = Vec::with_capacity(request.item_ids.len());
@@ -321,6 +369,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             load_sys_manifest(self.host(), &self.context().shine_dir).await?;
         for item in &selected {
             run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &item.id)?;
+        }
+        if !selected.is_empty() && !custom_authoring_category {
+            self.validate_sys_profile_target(&request.os_id, &request.sys_shell)?;
         }
         capture_manifest_selection(
             &mut state,
@@ -430,7 +481,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
 
         if !selected.is_empty() {
-            crate::runtime::SysShellKind::for_profile(&request.sys_shell)?;
             // Composition preserves integrations outside this batch. Their PATH-only
             // changes need not affect permissions or executable-code boundaries.
             let mut enabled = self
@@ -554,26 +604,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn plan_sys_init(&self, request: SysInitPlanRequest) -> Result<PlanV1> {
         let shell: &'static str = self.context().shell.into();
-        let supported = matches!(
-            (self.context().platform, request.os_id.as_str(), shell),
-            (crate::runtime::RuntimePlatform::Macos, "macos", "zsh")
-                | (
-                    crate::runtime::RuntimePlatform::Linux,
-                    "ubuntu" | "arch",
-                    "bash" | "zsh"
-                )
-                | (
-                    crate::runtime::RuntimePlatform::Windows,
-                    "windows",
-                    "powershell"
-                )
-        );
-        if !supported {
-            bail!(
-                "unsupported Sys init OS/shell combination: {}/{shell}",
-                request.os_id
-            );
-        }
+        self.validate_sys_profile_target(&request.os_id, shell)?;
         let loaded = self.load_sys_preset(&request.os_id).await?;
         let operation = PlanOperationV1::SysInit;
         let mut state = StateCapture::new("sys-init", operation)?;

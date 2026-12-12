@@ -467,7 +467,7 @@ async fn build_sections(
                     "bootstrap",
                     format!("sys/{name}"),
                     runtime
-                        .plan_sys_bootstrap(SysBootstrapPlanRequest {
+                        .plan_synthetic_sys_bootstrap(SysBootstrapPlanRequest {
                             os_id: name.to_string(),
                             item_ids: bootstrap,
                             sys_shell: sys_shell.to_string(),

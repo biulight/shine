@@ -1342,7 +1342,9 @@ and release never load personal preferences. Shared `sources.rs` and `SensitiveV
 own precedence and plaintext lifetimes (ADR 0115).
 
 Dotenv import runs before config loading. Preview and apply check every selected destination
-before the first write, including on forced replacement.
+before the first write, including on forced replacement. After skipping missing sources, compare
+case-only destination variants against the exact source directory entries. Both source lookups
+must have distinct entries to justify writing both names in the same directory.
 `shine env workspace export --format dotenv` captures the same ordered source files as `env run`.
 Both commands skip missing layers and report unreadable or non-regular sources.
 Export excludes inherited process variables and `--with` injection.
@@ -1366,8 +1368,9 @@ during decryption cannot be overwritten. Force uses the corresponding replacing 
 publication cleans its staging file, and secret bytes are private from the first write on Unix.
 Serialization uses literal double, single, or backtick quotes with an absent delimiter, never
 JSON-style escaping. Double quotes are used only without literal backslashes or double quotes.
-Dollar signs, CR, NUL, and values without a safe delimiter fail before output publication because
-Node and Bun dotenv readers cannot preserve them with the same escaping rules. Import likewise
+Dollar signs, CR, NUL, an odd number of consecutive trailing backslashes, and values without
+a safe delimiter fail before publication because Node and Bun dotenv readers cannot preserve
+them with the same escaping rules. Import likewise
 rejects dollar syntax, including bare `$NAME`; unquoted hashes start comments. Import recognizes
 single-line backtick delimiters before comment parsing and preserves their literal content;
 unterminated/multiline quotes and non-comment trailing content fail before publication.
@@ -1387,12 +1390,21 @@ otherwise any integration's `shells` may match. Explicit items bypass this proje
 profiles preserve order and source, including a valid empty result; filtering cannot hide missing
 default profiles or invalid names. The CLI retains the initial selection source for display while
 approved execution still receives only exact reviewed IDs (ADR 0173).
+Every nonempty bootstrap selection prepares a base profile, including software-only items.
+Planning checks the target after selection and recovery checks. Static authoring can still
+describe a custom Sys category in memory without choosing a native startup file.
+
 `sys_bootstrap.rs` retains the batch/item coordinator. Private `selection.rs`, `provider.rs`,
 `detection.rs` and `execution.rs` own selection, named fixed provider invocations, presence probes and
 bounded installer/result handling. Provider preview and administrator requirements use the same
 invocation description. Every selected item and composed profile is preflighted before the first
 probe/installer or administrator prompt; execution stops after the first failed item. Successful
 items retain their existing additive profile and receipt handling (ADR 0128).
+
+Before each Homebrew formula or cask install, execution resolves `brew` using the same executable
+search as command detection. Captured PATH entries take precedence over fallback directories.
+This lets an earlier item in the batch install Homebrew without a shell restart. Preview and
+command permissions keep the fixed provider name `brew`.
 
 `dpkg` detection shares the status-file parser in `sys_dpkg.rs` between planning and execution.
 Planning reads and hashes `/var/lib/dpkg/status` without running package commands; revalidation

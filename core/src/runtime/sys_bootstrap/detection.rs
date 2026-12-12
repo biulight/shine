@@ -98,7 +98,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         Ok(DetectionResult::Present(detail))
     }
 
-    async fn find_command(&self, command: &str) -> Result<Option<PathBuf>> {
+    pub(super) async fn find_command(&self, command: &str) -> Result<Option<PathBuf>> {
         for candidate in command_candidates(self.context(), command) {
             let observation = observe_command_candidate(self.host(), &candidate)
                 .await

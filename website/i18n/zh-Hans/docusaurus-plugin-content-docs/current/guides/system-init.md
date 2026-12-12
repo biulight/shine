@@ -62,9 +62,11 @@ shine sys bootstrap neovim fzf --dry-run
 | 依次安装 Neovim 和 fzf | `shine sys bootstrap neovim fzf` |
 | 使用命名组合 | `shine sys bootstrap --preset <PROFILE>` |
 
+即使只安装软件，也要使用[当前系统支持的 Shell](#平台说明)。只要选中了项目，`bootstrap`
+就会同时准备基础 Shell 配置。macOS 上请使用 Zsh。
+
 交互候选和配置组合只保留匹配当前 Shell 的项目，以及未声明 Shell 集成的项目。
-显式指定项目 ID（包括 `--item`）会跳过此筛选；即使没有为当前 Shell 声明集成，也可以继续安装。
-使用 `--dry-run` 检查实际选中的项目。
+显式指定项目 ID（包括 `--item`）只会跳过这层项目筛选。使用 `--dry-run` 检查实际选中的项目。
 
 实际修改系统前，Shine 会显示操作计划并请求确认，默认为否。请检查改动、所需权限和恢复限制；
 需要更多详情时添加 `--verbose`。自定义脚本会以你的权限运行，没有沙箱隔离；请先审阅外部代码，

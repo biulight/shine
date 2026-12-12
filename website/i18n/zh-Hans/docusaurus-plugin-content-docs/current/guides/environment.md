@@ -547,7 +547,9 @@ shine env run --mode production -- bun run build
 它读取 `.env`、`.env.local`、`.env.<mode>` 与 `.env.<mode>.local`，自动发现 mode，并保持该覆盖顺序。
 只导入指定 mode 时，在预览和导入命令中都添加 `--mode`，可重复使用，
 例如 `--mode development --mode production`。`--dry-run` 不创建或替换文件。
-已有目标默认保留，只有确认要替换时才添加 `--force`。
+已有目标默认保留，只有确认要替换时才添加 `--force`。如果当前目录不区分 `dev` 和 `DEV`，
+请在文件名和 `--mode` 参数中使用同一种拼写。输出文件名冲突时，导入会在写入前停止，
+即使指定了 `--force` 也一样。
 
 导入后，检查生成的环境源是否仍有敏感值落在 `[plain]` 中。
 按[使用分层项目环境](#使用分层项目环境)在 `shine.workspace.toml` 中配置加密后端和 recipient，再封存：
@@ -592,7 +594,9 @@ shine env workspace export \
 
 导出文件不含 Shine 元数据，也不依赖 Shine 运行。若要停用 Shine env，请逐个导出并验证所需 mode，将含 secret 的输出加入 `.gitignore`，移除 `shine env run` 包装，最后再自行归档或删除 `shine.workspace.toml` 与对应的 `*.shine.toml` 环境源。导出命令不会删除这些源文件。
 
-导出使用 dotenv 引号保留反斜杠、引号和换行原值。含 `$`、回车、NUL 字节或无法安全引用的值会在写入或替换输出前被拒绝。遇到这些值时，请继续使用 `shine env run`，或为目标工具单独准备输出文件。切换前务必用该工具验证导出结果。
+导出使用 dotenv 引号保留反斜杠、引号和换行原值。如果值末尾连续的反斜杠有奇数个，Bun 可能会把后续行也读入该值。
+Shine 会在创建或替换输出文件前拒绝这类值，也会拒绝含 `$`、回车、NUL 字节或无法安全引用的值。
+遇到这些值时，请继续使用 `shine env run`，或为目标工具单独准备输出文件。切换前务必用该工具验证导出结果。
 
 ## 与 GPG 和 age 用户共享秘密 {#让-gpg-与-age-成员共享一份-payload}
 

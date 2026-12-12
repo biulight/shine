@@ -220,6 +220,73 @@ async fn provider_invocation_keeps_sudo_proxy_order_limits_and_platform_rejectio
 }
 
 #[tokio::test]
+async fn homebrew_providers_resolve_new_installs_and_prefer_captured_path() {
+    for (provider, args) in [
+        (SysPackageProvider::Homebrew, vec!["install", "pkg"]),
+        (
+            SysPackageProvider::HomebrewCask,
+            vec!["install", "--cask", "pkg"],
+        ),
+    ] {
+        let mut runtime = runtime(false);
+        let context = runtime.context_mut_for_test();
+        context.platform = RuntimePlatform::Macos;
+        context.path_env = Some("/custom/bin".into());
+        let detection = SysDetection::Command {
+            command: "brew".into(),
+            version_args: Vec::new(),
+        };
+        assert!(matches!(
+            runtime.detect_sys_item(&detection).await.unwrap(),
+            DetectionResult::Missing
+        ));
+
+        let host = runtime.host();
+        for directory in ["/opt/homebrew/bin", "/custom/bin"] {
+            let brew = Path::new(directory).join("brew");
+            host.put_file_with_mode(&brew, Vec::new(), 0o100755);
+            host.queue_process_output(Ok(crate::runtime::ProcessOutput {
+                exit_code: Some(0),
+                ..Default::default()
+            }));
+            let result = runtime
+                .run_package("macos", provider, "pkg", false, "pkg", &mut NullObserver)
+                .await
+                .unwrap();
+            assert!(result.success);
+            let requests = host.process_requests();
+            let request = requests.last().unwrap();
+            assert_eq!(Path::new(&request.program), brew);
+            assert_eq!(request.args, args);
+            assert!(!request.env.contains_key("PATH"));
+        }
+        assert_eq!(host.process_requests().len(), 2);
+        assert_eq!(runtime.context().path_env.as_deref(), Some("/custom/bin"));
+    }
+}
+
+#[tokio::test]
+async fn homebrew_requires_an_executable_before_starting_the_installer() {
+    let runtime = runtime(false);
+    runtime
+        .host()
+        .put_file("/home/linuxbrew/.linuxbrew/bin/brew", Vec::new());
+    let result = runtime
+        .run_package(
+            "ubuntu",
+            SysPackageProvider::Homebrew,
+            "pkg",
+            false,
+            "pkg",
+            &mut NullObserver,
+        )
+        .await;
+    let error = result.err().expect("non-executable brew must be rejected");
+    assert!(error.to_string().contains("`brew` not found"), "{error:#}");
+    assert!(runtime.host().process_requests().is_empty());
+}
+
+#[tokio::test]
 async fn pacman_uses_fixed_install_only_argv_with_root_and_sudo_proxy_paths() {
     for admin in [false, true] {
         let mut runtime = runtime(false);
@@ -618,9 +685,6 @@ async fn bootstrap_preview_rejects_unsupported_composition_shell_before_installa
         )
         .await
         .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("unsupported shell for composed sys profile: fish")
-    );
+    assert!(err.to_string().contains("ubuntu/fish"));
     assert!(runtime.host().process_requests().is_empty());
 }
