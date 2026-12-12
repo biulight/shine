@@ -1,33 +1,32 @@
+use crate::install::json;
 use anyhow::{Context, Result};
 
 /// Convert supported JSONC/JSON5 syntax to standard JSON.
-///
-/// Output always ends with a newline so the hash is stable across installs.
 pub(super) fn apply(input: &[u8]) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(input).context("jsonc-to-json: input must be valid UTF-8")?;
-    let value = jsonc_parser::parse_to_serde_value::<serde_json::Value>(
-        text,
-        // Keep the accepted syntax independent of upstream JSON5 defaults.
-        &jsonc_parser::ParseOptions {
-            allow_comments: true,
-            allow_loose_object_property_names: true,
-            allow_trailing_commas: true,
-            allow_missing_commas: true,
-            allow_single_quoted_strings: true,
-            allow_hexadecimal_numbers: true,
-            allow_unary_plus_numbers: true,
-            allow_bare_decimal_point_numbers: true,
-            allow_non_finite_numbers: false,
-            allow_extended_string_escapes: true,
-        },
+    // Keep the accepted syntax independent of upstream JSON5 defaults.
+    let options = jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_loose_object_property_names: true,
+        allow_trailing_commas: true,
+        allow_missing_commas: true,
+        allow_single_quoted_strings: true,
+        allow_hexadecimal_numbers: true,
+        allow_unary_plus_numbers: true,
+        allow_bare_decimal_point_numbers: true,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: true,
+    };
+    // Validate every number before duplicate keys collapse into the token tree.
+    // Discard the serde values so that their rounded numbers cannot reach output.
+    let value = jsonc_parser::parse_to_serde_value::<serde::de::IgnoredAny>(text, &options)
+        .and_then(|_| jsonc_parser::parse_to_value(text, &options))
+        .map_err(|e| anyhow::anyhow!("jsonc-to-json: {e}"))?;
+    json::pretty(
+        value.unwrap_or(jsonc_parser::JsonValue::Null),
+        json::Syntax::Jsonc,
     )
-    .map_err(|e| anyhow::anyhow!("jsonc-to-json: {e}"))?;
-    let mut out =
-        serde_json::to_vec_pretty(&value).context("jsonc-to-json: serialization failed")?;
-    if out.last() != Some(&b'\n') {
-        out.push(b'\n');
-    }
-    Ok(out)
+    .context("jsonc-to-json: serialization failed")
 }
 
 #[cfg(test)]
@@ -90,6 +89,30 @@ mod tests {
             round_trip(b"{unquoted: 'value', hex: 0x10, plus: +2, items: [1 2],}"),
             serde_json::json!({"unquoted": "value", "hex": 16, "plus": 2, "items": [1, 2]})
         );
+    }
+
+    #[test]
+    fn keeps_integer_negative_zero_and_checks_shadowed_numbers() {
+        assert_eq!(apply(b"[-0, -0.0]").unwrap(), b"[\n  0,\n  -0.0\n]\n");
+        for number in ["1e999", "0x10000000000000000"] {
+            let input = format!("{{a: {number}, a: 1}}");
+            assert!(apply(input.as_bytes()).is_err(), "accepted {input}");
+        }
+        assert_eq!(round_trip(b"{a: 2, a: 1}"), serde_json::json!({"a": 1}));
+    }
+
+    #[test]
+    fn jsonc_preserves_exact_decimal_numbers() {
+        let input = b"{ /* comment */ values: [18446744073709551617, +.1234567890123456789, -0.00000000000000001234567890123456789,], }";
+        let out = String::from_utf8(apply(input).unwrap()).unwrap();
+        for number in [
+            "18446744073709551617",
+            "0.1234567890123456789",
+            "-0.00000000000000001234567890123456789",
+        ] {
+            assert!(out.contains(number), "{out}");
+        }
+        assert_eq!(apply(out.as_bytes()).unwrap(), out.as_bytes());
     }
 
     #[test]

@@ -8545,6 +8545,41 @@ fn configure_app_json_keys(f: &Fixture, keys: &[&str]) {
 }
 
 #[test]
+fn app_json_precision_preserves_personal_values_and_guards_edited_keys() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    let source = f.0.join("state/presets/app/demo/data");
+    let dest = f.0.join("home/demo/data");
+    let receipt = f.0.join("state/app-manifest.toml");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(
+        &dest,
+        br#"{"mine":[121.55634378118731,18446744073709551619]}"#,
+    )
+    .unwrap();
+    fs::write(&source, br#"{"a":18446744073709551617}"#).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let installed = fs::read_to_string(&dest).unwrap();
+    assert!(installed.contains("18446744073709551617"));
+    let edited = installed.replace("18446744073709551617", "18446744073709551618");
+    fs::write(&dest, &edited).unwrap();
+    let saved = fs::read(&receipt).unwrap();
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 1);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), edited);
+    assert_eq!(fs::read(&receipt).unwrap(), saved);
+
+    fs::write(&dest, installed).unwrap();
+    fs::write(&source, br#"{"a":18446744073709551618}"#).unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), edited);
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    let remaining = fs::read_to_string(dest).unwrap();
+    assert!(!remaining.contains("\"a\""));
+    assert!(remaining.contains("121.55634378118731"));
+    assert!(remaining.contains("18446744073709551619"));
+}
+
+#[test]
 fn app_json_expansion_remembers_personal_keys_even_when_values_match() {
     for (existing, force) in [(18, false), (14, true)] {
         let f = Fixture::new();

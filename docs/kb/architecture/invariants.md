@@ -865,7 +865,9 @@ bugs. Check this list before changing the modules named in each entry.
   kind/hash/mode, or a receipt conflict blocks without mutation. Prior and desired JSON values never
   enter Action IR or the journal.
 - **Managed JSON helpers preserve byte and subset identity.** The host-free `managed_json` module
-  owns the existing pretty-object serialization with a trailing LF and FNV-1a subset hashing.
+  hashes the sorted, pretty-printed subset with a trailing LF using FNV-1a. JSONC conversion,
+  mutation and recovery use the same number writer. Only reuse a floating-point spelling
+  when its exact decimal value matches the input. Never retry ownership checks with rounded values.
   A present `null` is not an absent key. No managed keys present yields no installed subset hash;
   a partial subset still yields its existing hash. Approval and recovery remain responsible for
   deciding whether an observed subset is admissible; helper extraction adds no write authority

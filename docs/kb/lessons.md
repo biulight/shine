@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## 2026-12-13 — Preserve JSON numbers before comparing managed keys
+
+Rounding a whole JSON object through floating point changed unrelated settings and made
+adjacent large integers share a receipt hash. Keep number tokens through JSONC conversion,
+merge and recovery. Check output text in regressions because parsing both sides through
+the same lossy reader can hide the bug. A legacy rounded hash cannot prove ownership of
+a different exact value.
+
 ## 2026-12-13 — Check dotenv import targets against one another
 
 On a case-insensitive directory, two mode spellings could read one source and pass both

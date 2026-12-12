@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn managed_json_preserves_exact_numbers_through_edits_and_recovery() {
+    let keys = vec!["owned".into()];
+    let original = br#"{"owned":18446744073709551617,"personal":[121.55634378118731,{"id":18446744073709551619}],"nested":{"$serde_json::private::Number":"123"}}"#;
+    let desired = br#"{"owned":18446744073709551618}"#;
+    let merged = merge_managed_json_bytes(Some(original), desired, &keys).unwrap();
+    let removed = remove_managed_json_bytes(&merged, &keys).unwrap();
+    let restored = restore_managed_json_bytes(&removed, original, &keys).unwrap();
+    for bytes in [&merged, &removed, &restored] {
+        // A second lossy parse would mask the same rounding error.
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(text.contains("121.55634378118731"), "{text}");
+        assert!(text.contains("18446744073709551619"), "{text}");
+        assert!(text.contains(r#""$serde_json::private::Number": "123""#));
+    }
+    assert!(
+        std::str::from_utf8(&restored)
+            .unwrap()
+            .contains("18446744073709551617")
+    );
+    assert!(!managed_json_keys_match(&merged, original, &keys).unwrap());
+    assert_eq!(
+        installed_json_hash(&merged, &keys).unwrap(),
+        Some(managed_json_hash(desired, &keys).unwrap())
+    );
+    assert_ne!(
+        installed_json_hash(&merged, &keys).unwrap(),
+        installed_json_hash(original, &keys).unwrap()
+    );
+}
+
+#[test]
+fn compatible_decimal_spellings_keep_receipt_identity_without_rounding() {
+    let keys = vec!["a".into()];
+    assert_eq!(
+        managed_json_hash(br#"{"a":-0}"#, &keys).unwrap(),
+        hash_content(b"{\n  \"a\": -0.0\n}\n")
+    );
+    let old = b"{\n  \"a\": [\n    1.0,\n    0.00001,\n    5000.0\n  ]\n}\n";
+    let equivalent = br#"{"a":[1.00,1e-5,5e3]}"#;
+    assert_eq!(
+        managed_json_hash(equivalent, &keys).unwrap(),
+        hash_content(old)
+    );
+    assert!(managed_json_keys_match(old, equivalent, &keys).unwrap());
+    for changed in [
+        br#"{"a":[1.00000000000000001,1e-5,5e3]}"#.as_slice(),
+        br#"{"a":[1.0,1e-5,5000.00000000000001]}"#,
+    ] {
+        assert_ne!(
+            managed_json_hash(changed, &keys).unwrap(),
+            hash_content(old)
+        );
+        assert!(!managed_json_keys_match(old, changed, &keys).unwrap());
+    }
+}
+
+#[test]
+fn legacy_rounded_receipt_does_not_authorize_a_different_integer() {
+    let keys = vec!["a".into()];
+    let legacy = b"{\n  \"a\": 1.8446744073709552e+19\n}\n";
+    let hash = Some(hash_content(legacy));
+    assert_eq!(installed_json_hash(legacy, &keys).unwrap(), hash);
+    assert_ne!(
+        installed_json_hash(br#"{"a":18446744073709551618}"#, &keys).unwrap(),
+        hash
+    );
+    for invalid in [
+        r#"{"a":1,}"#,
+        "{a:1}",
+        r#"{"a":1e999}"#,
+        "{\"a\":\"raw\nnewline\"}",
+    ] {
+        assert!(
+            managed_json_hash(invalid.as_bytes(), &keys).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn managed_json_subset_bytes_and_receipt_hash_stay_stable() {
     let keys = vec!["zeta".into(), "alpha".into()];
     let source = br#"{"zeta":null,"ignored":"secret","alpha":1}"#;
