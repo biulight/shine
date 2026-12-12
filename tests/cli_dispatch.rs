@@ -1530,6 +1530,107 @@ fn broker_describe_encodes_source_rows_without_decrypting_or_rewriting_snapshot(
 }
 
 #[test]
+fn broker_policy_skips_missing_sources_but_rejects_unreadable_layers() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "version=2\n[env]\nfiles=['base.toml','{mode}.toml','app.toml']\n",
+    )
+    .unwrap();
+    let base = "[secret]\r\nTOKEN=true\r\n[payload]\r\ndata='not-decrypted'\r\n";
+    let app = "[plain]\nSITE='example'\n";
+    fs::write(f.0.join("base.toml"), base).unwrap();
+    fs::write(f.0.join("app.toml"), app).unwrap();
+    let layer = f.0.join("dev.toml");
+    let path = f.0.join("state/ssh-secret-broker.toml");
+    let policy = |action: &str, code| {
+        let out = f
+            .command()
+            .args(["env", "broker", "policy", action])
+            .args(["--name", "demo", "--ssh-target", "dev"])
+            .args(["--workspace", "shine.workspace.toml", "--mode", "dev"])
+            .args(["--release", "TOKEN", "--", "never-run"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if code != 0 {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("dev.toml"),
+                "{out:?}"
+            );
+        }
+    };
+
+    fs::create_dir(&layer).unwrap();
+    policy("add", 1);
+    assert!(!path.exists());
+    fs::remove_dir(&layer).unwrap();
+    policy("add", 0);
+    let original = fs::read(&path).unwrap();
+    let store: cli::env::broker::PolicyStore = toml::from_slice(&original).unwrap();
+    let sources = &store.policies[0].allow[0].sources;
+    assert_eq!(sources.len(), 2);
+    for (source, (name, bytes)) in sources.iter().zip([("base.toml", base), ("app.toml", app)]) {
+        assert_eq!(source.path, name);
+        assert_eq!(
+            source.sha256,
+            shine_core::digest::sha256_hex(bytes.as_bytes())
+        );
+    }
+
+    fs::create_dir(&layer).unwrap();
+    policy("update", 1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::remove_dir(&layer).unwrap();
+    fs::write(&layer, [0xff]).unwrap();
+    policy("update", 1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    #[cfg(unix)]
+    {
+        // A symlink loop fails at open even when the test runner has elevated permissions.
+        fs::remove_file(&layer).unwrap();
+        std::os::unix::fs::symlink("dev.toml", &layer).unwrap();
+        policy("update", 1);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broker_describe_rejects_fifo_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "[env]\nfiles=['base.toml','pipe.toml']\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("base.toml"), "[secret]\nTOKEN=true\n").unwrap();
+    let fifo = std::ffi::CString::new(f.0.join("pipe.toml").as_os_str().as_bytes()).unwrap();
+    // SAFETY: the fixture owns the NUL-terminated path for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut command = tokio::process::Command::from(f.command());
+    command
+        .env_remove("SHINE_SSH_REMOTE_SOCK")
+        .env_remove("SHINE_SSH_TOKEN")
+        .args(["env", "broker", "describe", "--mode", "dev"])
+        .args(["--release", "TOKEN", "--", "never-run"])
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .expect("broker waited for a FIFO writer")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        error.contains("regular file") && error.contains("pipe.toml"),
+        "{error}"
+    );
+}
+
+#[test]
 fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() {
     let f = Fixture::new();
     let state = f.0.join("state");

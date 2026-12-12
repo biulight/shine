@@ -1,5 +1,11 @@
 # Lessons Learned
 
+## 2026-12-13 — Distinguish missing Broker sources from unreadable ones
+
+`Path::is_file()` silently skipped a directory or failed metadata lookup, allowing a policy
+to omit a configured layer. Share `capture_sources` with local execution and check the opened
+handle. Include a valid source in rejection tests so the empty-workspace error cannot mask a skip.
+
 ## 2026-12-13 — Recognize structured Preset inputs in both TOML forms
 
 `preset validate` accepted `[[files.env]]` but migration rejected it, blocking global upgrades

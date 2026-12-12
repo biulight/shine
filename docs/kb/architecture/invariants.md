@@ -1699,7 +1699,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   current immutable snapshot into a sorted explicit release list before policy creation or update.
   A future declared secret/source change must invalidate the old policy and require review; runtime
   matching must never reinterpret the stored list as “whatever exists now.”
-- **Workspace files are read once per broker run.** The remote snapshot sent for authorization and
+- **Workspace files are read once per broker run.** Broker snapshots share source capture with
+  local runs. Skip only sources whose open returns `NotFound`. Non-regular files and other I/O
+  errors stop capture before policy review or release. The remote snapshot sent for authorization and
   the values later merged into the child environment derive from the same in-memory bytes; never
   re-open a source after the local agent approves its hash.
 - **Broker values preserve complete source order across plain and secret declarations.** A later
