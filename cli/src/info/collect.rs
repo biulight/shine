@@ -128,12 +128,10 @@ mod tests {
         let config = Config::new_for_test(&dir);
         tokio::fs::create_dir_all(config.shine_dir()).await.unwrap();
 
-        let mut service = crate::core_runtime::frontend_from_config(&config)
+        let service = crate::core_runtime::frontend_from_config(&config)
             .await
             .unwrap();
-        let files = collect_app_files(&mut service, false, Vec::new())
-            .await
-            .unwrap();
+        let files = service.inspect_apps(Vec::new()).await.unwrap().files;
         assert!(files.iter().all(|file| file.category.name != "docker"));
 
         tokio::fs::remove_dir_all(&dir).await.unwrap();

@@ -9318,17 +9318,46 @@ fn app_inspection_reports_foreign_ownership_without_showing_the_other_receipt() 
     write_app_fixture(&f, "a", "new-a", &["data"]);
     write_app_fixture(&f, "b", "shared", &["data"]);
     fs::write(f.0.join("home/shared/data"), b"foreign-content-marker").unwrap();
-    for args in [
-        vec!["app", "info", "b", "--diff"],
-        vec!["info", "app/b", "--verbose", "--diff"],
-        vec!["update", "app/b"],
-    ] {
+    for args in [vec!["app", "info", "b", "--diff"], vec!["info", "app/b"]] {
         let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
         assert!(stdout.contains("destination occupied"), "{stdout}");
         assert!(
             !stdout.contains("Manifest hash") && !stdout.contains("foreign-content-marker"),
             "{stdout}"
         );
+    }
+    for args in [
+        &["info", "app/b", "--verbose", "--diff"][..],
+        &["update", "app/b"],
+    ] {
+        let out = f.run_expect_code(args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("installed item not found"),
+            "{out:?}"
+        );
+    }
+
+    // A new file in an installed category still needs a visible ownership conflict.
+    write_app_fixture(&f, "b", "shared", &["keep"]);
+    f.run_expect_code(&["install", "app/b", "--yes"], 0);
+    write_app_fixture(&f, "b", "shared", &["keep", "data", "new"]);
+    for args in [
+        &["info", "app/b/data", "--verbose", "--diff"][..],
+        &["update", "app/b"],
+        &["update", "--diff"],
+        &["update", "--verbose", "--diff", "--run-generators"],
+    ] {
+        let stdout = String::from_utf8(f.run_expect_code(args, 0).stdout).unwrap();
+        assert!(stdout.contains("destination occupied"), "{args:?} {stdout}");
+        assert!(!stdout.contains("foreign-content-marker"), "{stdout}");
+        if args[0] == "update" {
+            assert!(
+                stdout.contains("b/new") && !stdout.contains("shine upgrade app/b"),
+                "{stdout}"
+            );
+        } else {
+            assert!(!stdout.contains("Manifest hash"), "{stdout}");
+        }
     }
 }
 

@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-12 — Select installed App categories before assessing content
+
+An unused template could fail global update. A destination conflict could also admit an
+uninstalled category to alias resolution and generator evaluation. Select categories from both
+receipt stores before assessment. Keep new files in selected categories and short-circuit an
+empty selection because Core treats an empty category list as the whole catalog.
+
 ## 2026-12-12 — Check the whole encoding pipeline before sending OSC 52
 
 `copyfile` sent an empty clipboard update after a failed input redirect because `tr` succeeded.

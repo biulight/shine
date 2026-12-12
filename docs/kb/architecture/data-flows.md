@@ -984,8 +984,11 @@ CLI reports only a safe rollback count and journal-cleanup outcome.
 
 ## App update (`shine update`)
 
-App update uses `FrontendService` inspection over the captured active categories, App manifest and
-effective env. The CLI derives `AppRow` values from the same `AppFileInspection` records that Core
+Global update validates the captured App catalog, then limits content inspection and generator
+evaluation to categories in the installed inventory (ordinary and private secret receipts).
+Installed alias resolution uses that same inventory. Explicit `app info` and the available-target
+fallback of `info` can still inspect uninstalled categories. Missing sources are queried separately.
+The CLI derives `AppRow` values from the same `AppFileInspection` records that Core
 projects into `LifecycleOutcomeV1`. Ordinary inspection never runs generators; explicit evaluation
 assesses each file once without a second run solely to build the structured result. No independent
 CLI test-only assessment remains (ADR 0127). Manifest-owned current files are `unchanged`; source,

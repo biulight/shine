@@ -1411,6 +1411,123 @@ fn update_aliases_report_the_resolved_installed_category_migration() {
 }
 
 #[test]
+fn installed_app_queries_skip_unused_templates_but_keep_installed_errors() {
+    let f = Fixture::new();
+    let unused = f.0.join("state/presets/app/unused");
+    fs::create_dir(&unused).unwrap();
+    fs::write(
+        unused.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/unused'\n[[files]]\nsource='prefs'\ntransforms=['template']\n",
+    ).unwrap();
+    let template = unused.join("prefs");
+    fs::write(&template, "@@UNSET@@").unwrap();
+    for args in [
+        &["update"][..],
+        &["update", "--verbose", "--run-generators"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        assert!(!stdout(&out).contains("unused"), "{out:?}");
+    }
+    f.app(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    fs::write(f.0.join("state/presets/app/demo/config.txt"), "changed\n").unwrap();
+    for args in [
+        &["update", "--diff"][..],
+        &["update", "--verbose", "--diff"],
+        &["update", "--run-generators", "--diff"],
+        &["update", "config.txt"],
+        &["info", "config.txt", "--diff"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        assert!(stdout(&out).contains("+changed"), "{args:?} {out:?}");
+    }
+    let assert_missing = |args: &[&str]| {
+        let out = f.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("UNSET"),
+            "{out:?}"
+        );
+    };
+    assert_missing(&["app", "info", "unused"]);
+    assert_missing(&["info", "app/unused"]);
+    fs::write(&template, "before\n").unwrap();
+    success(&f.run(&["app", "install", "unused", "--yes"]));
+    fs::write(&template, "@@UNSET@@").unwrap();
+    assert_missing(&["update"]);
+    assert_missing(&["update", "--verbose", "--run-generators"]);
+    assert_missing(&["info", "app/unused"]);
+    success(&f.run(&["update", "app/demo"]));
+}
+
+#[test]
+fn installed_app_queries_ignore_uninstalled_conflicts_and_their_generators() {
+    let f = Fixture::new();
+    f.app(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let apps = f.0.join("state/presets/app");
+    f.app(true);
+    fs::rename(apps.join("demo"), apps.join("unused")).unwrap();
+    f.app(false);
+    fs::write(apps.join("demo/config.txt"), "changed\n").unwrap();
+    success(&f.run(&["trust", "grant", "app/unused", "--yes"]));
+    let receipt = f.app_manifest_bytes();
+    for args in [
+        &["update", "--run-generators"][..],
+        &["update", "--verbose", "--run-generators"],
+        &["update", "--verbose"],
+        &["update", "--diff"],
+        &["update", "--verbose", "--diff"],
+        &["info", "config.txt", "--verbose"],
+        &["update", "config.txt"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(text.contains("demo"), "{args:?} {text}");
+        assert!(
+            !text.contains("unused") && !text.contains("destination occupied"),
+            "{args:?} {text}"
+        );
+        assert!(!f.0.join("generator-ran").exists(), "{args:?}");
+    }
+    assert_eq!(f.app_manifest_bytes(), receipt);
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_app_queries_include_new_files_with_only_a_private_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    f.0 = f.0.canonicalize().unwrap();
+    f.app(false);
+    let state = f.0.join("state");
+    let path = state.join("app-secret-manifest.json");
+    let store = serde_json::json!({"version": 2, "entries": [{
+        "category": "demo", "source": "private.age", "target": f.0.join("private"),
+        "source_version": "v1", "fingerprint": "fixture", "permissions": {"mode": 0o600}
+    }]})
+    .to_string();
+    fs::write(&path, &store).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for args in [
+        &["update", "--diff"][..],
+        &["update", "--verbose", "--diff", "--run-generators"],
+        &["update", "config.txt"],
+        &["info", "config.txt"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        assert!(stdout(&out).contains("demo/config.txt"), "{args:?} {out:?}");
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), store);
+    assert!(!state.join("app-manifest.toml").exists());
+    assert!(!state.join("app-secret-fingerprint.key").exists());
+}
+
+#[test]
 fn installed_inventory_is_independent_of_unrelated_app_metadata() {
     let f = Fixture::new();
     f.app(false);

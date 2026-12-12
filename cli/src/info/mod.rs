@@ -45,40 +45,6 @@ impl ShellDiffState<'_> {
 
 impl UpdateDiffs {
     async fn for_target(mut frontend: ConfiguredFrontend, target: &str) -> Result<Self> {
-        if let Some(rest) = target.strip_prefix("app/") {
-            let category = rest.split('/').next().unwrap_or_default();
-            let inspections = crate::core_runtime::inspect_app_files(
-                &mut frontend,
-                vec![category.to_owned()],
-                false,
-            )
-            .await?;
-            // A qualified name can also be a display alias. Only a canonical match
-            // establishes the scope without consulting other installed targets.
-            let app_files = collect::app_info_files_from_inspections(inspections);
-            if app_files.iter().any(|file| {
-                target == format!("app/{}", file.category.name)
-                    || target
-                        == format!(
-                            "app/{}/{}",
-                            file.category.name,
-                            file.file.source_rel.display()
-                        )
-            }) {
-                return Ok(Self {
-                    app_files,
-                    shell_files: Vec::new(),
-                    frontend,
-                });
-            }
-            let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
-            let inspections = if categories.is_empty() {
-                Vec::new()
-            } else {
-                crate::core_runtime::inspect_app_files(&mut frontend, categories, false).await?
-            };
-            return Self::collect_with_app_inspections(frontend, inspections).await;
-        }
         if let Some(rest) = target.strip_prefix("shell/") {
             let (category, command) = rest
                 .split_once('/')
@@ -111,7 +77,8 @@ impl UpdateDiffs {
                 Vec::new()
             } else {
                 // A qualified spelling can still be an installed App display alias.
-                collect::collect_app_files(&mut frontend, false, Vec::new()).await?
+                let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
+                collect::collect_app_files(&mut frontend, false, categories).await?
             };
             return Ok(Self {
                 app_files,
@@ -119,8 +86,34 @@ impl UpdateDiffs {
                 frontend,
             });
         }
+        let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
+        if let Some(category) = target
+            .strip_prefix("app/")
+            .and_then(|rest| rest.split('/').next())
+            && categories.iter().any(|name| name == category)
+        {
+            // A qualified name can also be a display alias. Only a canonical match
+            // establishes the scope without consulting other installed targets.
+            let app_files =
+                collect::collect_app_files(&mut frontend, false, vec![category.to_owned()]).await?;
+            if app_files.iter().any(|file| {
+                target == format!("app/{}", file.category.name)
+                    || target
+                        == format!(
+                            "app/{}/{}",
+                            file.category.name,
+                            file.file.source_rel.display()
+                        )
+            }) {
+                return Ok(Self {
+                    app_files,
+                    shell_files: Vec::new(),
+                    frontend,
+                });
+            }
+        }
         let inspections =
-            crate::core_runtime::inspect_app_files(&mut frontend, Vec::new(), false).await?;
+            crate::core_runtime::inspect_app_files(&mut frontend, categories, false).await?;
         Self::collect_with_app_inspections(frontend, inspections).await
     }
 

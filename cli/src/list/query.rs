@@ -28,32 +28,20 @@ pub(super) struct InventoryInputs {
 
 async fn build_update_app_rows(
     service: &mut ConfiguredFrontend,
-    categories: &[crate::apps::AppCategory],
+    mut categories: Vec<crate::apps::AppCategory>,
     run_generators: bool,
 ) -> Result<(
     Vec<AppRow>,
     shine_core::lifecycle::LifecycleResultV1,
     Vec<shine_core::runtime::AppFileInspection>,
 )> {
-    if !run_generators {
-        return build_app_rows_with_lifecycle_options(service, categories, false).await;
+    let installed = crate::core_runtime::installed_app_categories(service).await?;
+    categories.retain(|category| installed.contains(&category.name));
+    if run_generators && !categories.is_empty() {
+        // Finish static checks before running any generator in the selected categories.
+        crate::core_runtime::inspect_app_files(service, installed, false).await?;
     }
-    let (static_rows, static_lifecycle, static_inspections) =
-        build_app_rows_with_lifecycle_options(service, categories, false).await?;
-    let installed = static_rows
-        .iter()
-        .filter(|row| row.file_status != FileStatus::NotInstalled)
-        .map(|row| row.category.as_str())
-        .collect::<BTreeSet<_>>();
-    let selected = categories
-        .iter()
-        .filter(|category| installed.contains(category.name.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return Ok((static_rows, static_lifecycle, static_inspections));
-    }
-    build_app_rows_with_lifecycle_options(service, &selected, true).await
+    build_app_rows_with_lifecycle_options(service, &categories, run_generators).await
 }
 
 async fn missing_app_sources(service: &ConfiguredFrontend) -> Result<Vec<(String, String)>> {
@@ -74,25 +62,16 @@ pub(super) async fn collect_update(
         .app_categories(None)
         .context("loading active App Presets for update")?;
     let (app_rows, app_lifecycle, app_inspections) =
-        build_update_app_rows(service, &cats, run_generators).await?;
+        build_update_app_rows(service, cats, run_generators).await?;
     let conflicts = app_inspections
         .iter()
         .filter(|file| file.status == FileStatus::DestinationConflict);
-    // A file without a receipt can be new to an installed category, or belong
-    // to an uninstalled preset that happens to declare the same destination.
-    let installed = if conflicts.clone().any(|file| file.manifest_entry.is_none()) {
-        crate::core_runtime::installed_app_categories(service).await?
-    } else {
-        Vec::new()
-    };
     let mut destination_conflicts = BTreeMap::<_, Vec<_>>::new();
     for file in conflicts {
-        if file.manifest_entry.is_some() || installed.contains(&file.category.name) {
-            destination_conflicts
-                .entry(file.category.name.clone())
-                .or_default()
-                .push(file.file.source_rel.clone());
-        }
+        destination_conflicts
+            .entry(file.category.name.clone())
+            .or_default()
+            .push(file.file.source_rel.clone());
     }
     let sys = sys::managed_inspection(service)
         .await
@@ -121,7 +100,7 @@ pub(super) async fn collect_status(
         .app_categories(None)
         .context("loading active App Presets for status")?;
     let (app_rows, _, app_inspections) =
-        build_update_app_rows(service, &cats, run_generators).await?;
+        build_update_app_rows(service, cats, run_generators).await?;
     let sys = sys::managed_inspection(service)
         .await
         .context("checking managed Sys Presets for status")?;

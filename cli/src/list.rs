@@ -104,6 +104,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(category.join("file"), "captured").unwrap();
+        std::fs::write(
+            config.shine_dir().join("app-manifest.toml"),
+            format!(
+                "schema_version=2\n[[entries]]\nsource='app/demo/file'\ndestination={:?}\ncontent_hash=0\n",
+                root.join("demo/file").to_str().unwrap()
+            ),
+        )
+        .unwrap();
         let mut service = frontend_from_config(&config).await.unwrap();
         std::fs::write(category.join("shine.toml"), "invalid = [").unwrap();
         let update = query::collect_update(&mut service, false).await.unwrap();
