@@ -307,8 +307,11 @@ continues to recapture inputs and validate a regenerated exact Plan.
 `frontend/inspection.rs` projects Core App/Shell/Sys assessment into `InspectionReportV1` while
 returning local-only domain details for CLI rendering. Physical paths, raw errors and diff contents
 never enter the report. Opaque resource identities hash normalized logical source names. App
-update applicability and update lifecycle outcomes are service-owned; manual generator changes
-remain refresh-only. Sys inspection additionally includes bootstrap receipts as recorded state,
+update applicability and update lifecycle outcomes are service-owned. For manual generators,
+new files require category installation. A changed destination has no supported file move.
+Moving only saved personal JSON choices previews a receipt write through upgrade.
+Only evaluated changes at the latest owned destination can suggest refresh.
+Sys inspection additionally includes bootstrap receipts as recorded state,
 without changing inventory v1's managed-only installed Sys compatibility contract.
 CLI verbose status retains the same inspection's managed installed rows, updates and safe states;
 current and missing-source records remain visible without another query or live probe.
@@ -1122,10 +1125,11 @@ The execution and reporting rules remain:
    generators once, applies transforms in memory, and computes status/diffs without writing.
 3. `auto = false` makes implicit status local-only and excludes the file from upgrade, but explicit
    `--run-generators` evaluation includes it.
-   When that explicit evaluation finds different desired content, the shared inspection result
-   retains `app_manual_refresh_required`; update/status render the exact source-scoped `app refresh`
-   action and do not fold the file into upgrade targets. If other files in the category are
-   upgradeable, both actions remain visible.
+   Core projects manual guidance from the same observations as the inspection report. It checks
+   refresh strategy before new JSON exceptions are proposed, retaining only saved exceptions.
+   A missing trigger on an installed file can make a category install overwrite it with static
+   content. Core withholds that advice before the CLI filters by source. The CLI renders the
+   reason and keeps independent upgrade and source-scoped refresh actions visible.
    `shine app refresh <category> [source]` explicitly refreshes only
    manifest-owned generated files, with an optional `--force` for user changes. Refresh reviews an
    `app-refresh` Plan that binds manifest ownership, live destination state, generator inputs, and

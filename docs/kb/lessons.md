@@ -1,5 +1,15 @@
 # Lessons Learned
 
+## 2026-12-12 — Check manual refresh eligibility separately from file differences
+
+An evaluated manual generator could suggest refresh for a new file or a changed destination.
+Without a trigger it compared the static placeholder with the installed snapshot. Share the
+refresh receipt check, retain destination changes for inspection and report missing trigger
+names without values. Keep upgrade and refresh hints for eligible siblings in the same category.
+Check the whole category before advising installation of a new file. Even a single-file query
+can otherwise recommend an install that overwrites another generated file with static fallback.
+Check JSON refresh against saved exceptions before applying proposed ownership changes.
+
 ## 2026-12-12 — Select installed App categories before assessing content
 
 An unused template could fail global update. A destination conflict could also admit an

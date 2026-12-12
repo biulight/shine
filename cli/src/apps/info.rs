@@ -81,6 +81,9 @@ pub(crate) async fn print_info(
 
     for inspection in &selected {
         print_app_info_file(inspection, destination_root.as_deref(), home);
+        if let Some(hint) = crate::status::manual_generator_hint(inspection) {
+            println!("       {hint}");
+        }
         if diff {
             crate::info::print_app_inspection_diff(config, inspection).await?;
         }
@@ -247,7 +250,9 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
     for file in files {
         if file.status == FileStatus::DestinationConflict {
             conflicts += 1;
-        } else if file.status != FileStatus::GeneratorNotEvaluated {
+        } else if file.status != FileStatus::GeneratorNotEvaluated
+            || file.assessment_diagnostic == Some("app_generator_trigger_missing")
+        {
             *counts.entry(file.status).or_insert(0) += 1;
         }
         // A missing, modified, or uninstalled file can also have deferred generator output.
@@ -305,8 +310,7 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
         println!("  To review personal settings: shine upgrade {target} --review-keys");
     }
 
-    // Install operates on the entire category, including any conflicting file.
-    if conflicts > 0 {
+    if files.iter().any(|file| file.category_install_blocked) {
         return;
     }
     let target_arg = crate::shell_quote::command_arg(&format!("app/{category}"));

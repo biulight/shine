@@ -1,6 +1,7 @@
 //! Terminal presentation; diff reads remain at their original output boundaries.
 use super::*;
 use crate::generator_review::{GeneratorView, file_unit, generator_failed, print_generator_review};
+use crate::status::refresh_command_hint;
 use query::{InventoryInputs, StatusInputs, UpdateInputs};
 use shine_core::frontend::{InspectionStateV1, SysInspection};
 use shine_core::runtime::AppFileInspection;
@@ -39,6 +40,25 @@ fn print_generator_notice(attention: &GeneratorAttention, run_generators: bool) 
             "{}",
             colors::yellow(&format!("! {}: {}", output::escape_controls(label), reason))
         );
+    }
+}
+
+fn print_manual_notices(files: &[AppFileInspection]) {
+    for file in files {
+        // Refresh commands are already grouped with the other actionable updates.
+        if shine_core::frontend::app_update_operation(file)
+            == Some(shine_core::frontend::InspectionOperationV1::Refresh)
+        {
+            continue;
+        }
+        if let Some(hint) = crate::status::manual_generator_hint(file) {
+            let target = format!(
+                "app/{}/{}",
+                file.category.name,
+                file.file.source_rel.display()
+            );
+            println!("  !  {}  {hint}", output::escape_controls(&target));
+        }
     }
 }
 
@@ -190,14 +210,6 @@ pub(super) fn app_status_summary_parts(
     parts
 }
 
-fn refresh_command_hint(command: &str) -> String {
-    if command.chars().any(char::is_control) {
-        "shine app refresh with the original category and source arguments (control characters; copyable command omitted)".to_string()
-    } else {
-        format!("`{command}`")
-    }
-}
-
 fn app_status_run_hint(row: &AppLifecycleStatus, destination_conflict: bool) -> String {
     let mut commands = Vec::new();
     if row.upgrade_available && !destination_conflict {
@@ -295,6 +307,7 @@ pub(super) async fn update(
         }
     }
     print_skipped_app_relocations(relocations);
+    print_manual_notices(&app_inspections);
     print_missing_app_sources(&missing_sources);
     for row in missing_sys {
         println!(
@@ -513,6 +526,7 @@ pub(super) async fn status(
         None
     };
     print_skipped_app_relocations(skipped_app_relocations(&app_inspections));
+    print_manual_notices(&app_inspections);
     let update_diffs = if diff {
         Some(UpdateDiffs::collect_with_app_inspections(service, app_inspections).await?)
     } else {
@@ -665,25 +679,19 @@ pub(super) async fn status(
                 run_hint,
             );
 
-            if diff
-                && row.file_status == FileStatus::UpdateAvail
-                && let Some(diffs) = &update_diffs
-            {
+            if let Some(diffs) = &update_diffs {
                 diffs
                     .print_app_for_row(config, &row.category, row.source.as_deref())
                     .await?;
             }
 
+            // A higher-priority category status can coexist with actionable siblings.
+            update_available += usize::from(row.upgrade_available);
+            refresh_available += usize::from(!row.refresh_sources.is_empty());
             match row.file_status {
                 FileStatus::Missing => missing += 1,
                 FileStatus::UserModified | FileStatus::Partial => user_modified += 1,
                 FileStatus::UpdateAvail => {
-                    if row.upgrade_available {
-                        update_available += 1;
-                    }
-                    if !row.refresh_sources.is_empty() {
-                        refresh_available += 1;
-                    }
                     if !row.upgrade_available && row.refresh_sources.is_empty() {
                         update_available += 1;
                     }

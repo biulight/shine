@@ -291,9 +291,10 @@ pub(super) struct GeneratorAttention {
 impl GeneratorAttention {
     pub fn from_inspections(files: &[shine_core::runtime::AppFileInspection]) -> Self {
         Self {
-            not_evaluated: files
-                .iter()
-                .any(|file| file.status == FileStatus::GeneratorNotEvaluated),
+            not_evaluated: files.iter().any(|file| {
+                file.status == FileStatus::GeneratorNotEvaluated
+                    || file.assessment_diagnostic == Some("app_generator_trigger_missing")
+            }),
             failures: files
                 .iter()
                 .filter(|file| crate::generator_review::generator_failed(file))
@@ -354,7 +355,9 @@ impl<'a> UpdateView<'a> {
         let actionable_app_rows = app_rows
             .iter()
             .filter(|row| {
-                (row.upgrade_available || !row.refresh_sources.is_empty())
+                (row.file_status == FileStatus::UpdateAvail
+                    || row.upgrade_available
+                    || !row.refresh_sources.is_empty())
                     && pending_app.contains(format!("app/{}", row.category).as_str())
             })
             .collect::<Vec<_>>();

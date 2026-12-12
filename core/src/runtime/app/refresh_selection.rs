@@ -46,6 +46,31 @@ pub(in crate::runtime) fn select_refresh_files(
     Ok(candidates)
 }
 
+pub(super) fn refresh_receipt_matches(
+    manifest: &AppManifest,
+    latest: &AppEntry,
+    destination: &Path,
+) -> bool {
+    latest.destination == destination
+        && manifest.receipt_conflict(latest).is_none()
+        && manifest
+            .find_by_dest(destination)
+            .is_some_and(|owner| owner.matches_source(&latest.source))
+}
+
+// Refresh honors saved exceptions. Only install/upgrade can review newly occupied keys.
+pub(super) fn retain_personal_keys(strategy: &mut AppInstallStrategy, entry: &AppEntry) {
+    if let AppInstallStrategy::JsonMerge { personal_keys, .. } = &entry.install_strategy
+        && let AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys: retained,
+        } = strategy
+    {
+        retained.clone_from(personal_keys);
+        managed_keys.retain(|key| !retained.contains(key));
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(in crate::runtime) fn select_installed_refresh_files(
         &self,
@@ -66,13 +91,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
             }
             let Some(entry) = latest
-                .filter(|entry| {
-                    entry.destination == destination
-                        && manifest.receipt_conflict(entry).is_none()
-                        && manifest
-                            .find_by_dest(&destination)
-                            .is_some_and(|owner| owner.matches_source(&entry.source))
-                })
+                .filter(|entry| refresh_receipt_matches(manifest, entry, &destination))
                 .cloned()
             else {
                 if explicit_file {
@@ -83,15 +102,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 continue;
             };
-            if let AppInstallStrategy::JsonMerge { personal_keys, .. } = &entry.install_strategy
-                && let AppInstallStrategy::JsonMerge {
-                    managed_keys,
-                    personal_keys: retained,
-                } = &mut file.install_strategy
-            {
-                retained.clone_from(personal_keys);
-                managed_keys.retain(|key| !retained.contains(key));
-            }
+            retain_personal_keys(&mut file.install_strategy, &entry);
             selected.push(SelectedRefreshFile {
                 file,
                 destination,

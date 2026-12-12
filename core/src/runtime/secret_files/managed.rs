@@ -975,6 +975,8 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     },
                     destination: Some(destination),
                     status,
+                    category_install_blocked: false,
+                    manual: None,
                     manifest_entry: None,
                     desired_content: None,
                     current_content: None,

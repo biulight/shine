@@ -14,6 +14,7 @@ pub(crate) struct AppInfoFile {
     pub(crate) source_path: PathBuf,
     pub(crate) destination: PathBuf,
     pub(crate) status: FileStatus,
+    pub(crate) manual: Option<shine_core::frontend::ManualGeneratorGuidance>,
     pub(crate) manifest_entry: Option<crate::install_core::AppEntry>,
     pub(crate) desired_content: Option<Vec<u8>>,
     pub(crate) current_content: Option<Vec<u8>>,
@@ -59,10 +60,22 @@ pub(super) fn app_info_files_from_inspections(
         .collect()
 }
 
+impl AppInfoFile {
+    pub(super) fn manual_hint(&self) -> Option<String> {
+        Some(crate::status::render_manual_guidance(
+            &self.category.name,
+            &self.file,
+            self.manual.as_ref()?,
+            self.assessment_diagnostic,
+        ))
+    }
+}
+
 pub(crate) fn app_info_file_from_inspection(
     file: shine_core::runtime::AppFileInspection,
 ) -> Option<AppInfoFile> {
     Some(AppInfoFile {
+        manual: file.manual,
         category: file.category,
         file: file.file,
         source_path: file.source_path,

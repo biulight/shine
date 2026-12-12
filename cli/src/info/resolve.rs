@@ -320,6 +320,7 @@ mod tests {
             },
             destination: PathBuf::from(dest),
             status: FileStatus::UpToDate,
+            manual: None,
             manifest_entry: None,
             desired_content: None,
             current_content: None,

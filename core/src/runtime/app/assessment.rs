@@ -137,6 +137,19 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     };
                     let triggered = self.context.env.contains_key(&generator.when_env)
                         && (explicit || generator.auto);
+                    // Install may use the static source. It cannot predict a manual refresh.
+                    if preserve_errors
+                        && !generator.auto
+                        && generator.refresh_input_missing(&self.context.env)
+                    {
+                        assessed.push(AssessedAppFile {
+                            category: category.clone(),
+                            file: file.clone(),
+                            destination,
+                            content: AppContentAssessment::NotEvaluated,
+                        });
+                        continue;
+                    }
                     if preserve_errors && triggered {
                         let binding = self.generator_analysis(
                             category,

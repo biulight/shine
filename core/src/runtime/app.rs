@@ -192,6 +192,12 @@ pub struct AppGenerator {
 }
 
 impl AppGenerator {
+    /// Called on the selected generator. Selection still uses key presence for compatibility.
+    pub(super) fn refresh_input_missing(&self, env: &BTreeMap<String, String>) -> bool {
+        env.get(&self.when_env)
+            .is_none_or(|value| value.trim().is_empty())
+    }
+
     pub(super) fn selected(&self, env: &BTreeMap<String, String>) -> &Self {
         if !env.contains_key(&self.when_env)
             && let Some(fallback) = self.fallback.as_deref()

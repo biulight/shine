@@ -44,6 +44,9 @@ pub(super) async fn print_app_file(
         colors::dim("Status"),
         colored_app_status(item.status)
     );
+    if let Some(hint) = item.manual_hint() {
+        println!("             {hint}");
+    }
     if !item.file.transforms.is_empty() {
         println!(
             "{}   {}",
@@ -70,9 +73,19 @@ pub(super) async fn print_app_file(
     }
     if verbose && item.assessment_diagnostic == Some("app_secret_content_redacted") {
         println!("Secret file content is redacted.");
+    } else if verbose
+        && item.assessment_diagnostic == Some("app_personal_keys_only")
+        && item.current_content.is_none()
+    {
+        println!("Only personal settings are recorded. No installed file is required.");
+    } else if verbose
+        && item.manifest_entry.is_none()
+        && item.file.generator.as_ref().is_some_and(|g| !g.auto)
+    {
+        println!("No installed content for this generated file.");
     } else if verbose {
         print_file_content(
-            &item.destination,
+            &app_current_path(item),
             "Content",
             item.current_content.as_deref(),
         )
@@ -158,8 +171,12 @@ pub(super) async fn print_shell_file(
 }
 
 pub(super) async fn print_app_update_diff(config: &Config, item: &AppInfoFile) -> Result<()> {
+    if item.status != FileStatus::UpdateAvail {
+        return Ok(());
+    }
     print_update_changes(config, &item.changes);
     if UpdateChange::includes_content(&item.changes)
+        || (item.file.generator.as_ref().is_some_and(|g| !g.auto) && item.manifest_entry.is_none())
         || (matches!(
             item.file.install_strategy,
             shine_core::install::AppInstallStrategy::JsonMerge { .. }
@@ -425,6 +442,12 @@ fn colored_shell_status(status: &str) -> String {
 }
 
 async fn app_diff_output(_config: &Config, item: &AppInfoFile) -> Result<String> {
+    if item.assessment_diagnostic == Some("app_personal_keys_only") {
+        return Ok("Only personal settings are recorded. No file content changes.\n".into());
+    }
+    if item.assessment_diagnostic == Some("app_generator_trigger_missing") {
+        return Ok("Generated content unavailable because trigger input is missing.\n".into());
+    }
     if item.assessment_diagnostic == Some("app_secret_content_redacted") {
         return Ok(
             "Secret file content is redacted; status uses protected ownership observations.\n"

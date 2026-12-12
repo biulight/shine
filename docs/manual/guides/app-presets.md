@@ -98,8 +98,13 @@ shine app refresh <CATEGORY> <SOURCE_FILE>
 ```
 
 Choose the category-wide or single-file form. `SOURCE_FILE` is the relative source path listed by
-the preset. Newly added files need `shine app install <CATEGORY>` before they can be refreshed.
-Failure preserves the last successful content; local edits are preserved unless you add `--force`.
+the preset. A failed refresh preserves the last successful content. Local edits are preserved
+unless you add `--force`.
+
+New files need `shine app install <CATEGORY>` before they can be refreshed. **Check the inputs
+for existing generators first.** Installation revisits the whole category. If a generator has
+no configured trigger or usable fallback generator, installation can replace its last generated
+content with the preset's static file.
 
 Automatic generators can also run during install and upgrade. Manual generators run during
 installation, explicit evaluation, or refresh, but not routine upgrade; reinstalling with

@@ -12,7 +12,9 @@ pub use shell::{ShellRow, build_shell_rows};
 use crate::apps::{AppCategory, AppListMode};
 use crate::path_display;
 use anyhow::Result;
+use shine_core::frontend::{InspectionOperationV1, app_update_operation};
 use shine_core::lifecycle::LifecycleResultV1;
+use shine_core::runtime::AppFileInspection;
 
 // ---------------------------------------------------------------------------
 // Shared row types
@@ -152,6 +154,8 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                 dest: destination,
                 status_text: if status == FileStatus::Partial {
                     "partial install"
+                } else if status != FileStatus::UpdateAvail {
+                    status_text
                 } else {
                     app_action_status_text(
                         status_text,
@@ -168,14 +172,87 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
     Ok((rows, lifecycle, inspections))
 }
 
-fn is_manual_generator_update(inspection: &shine_core::runtime::AppFileInspection) -> bool {
-    shine_core::frontend::app_update_operation(inspection)
-        == Some(shine_core::frontend::InspectionOperationV1::Refresh)
+pub(crate) fn refresh_command_hint(command: &str) -> String {
+    if command.chars().any(char::is_control) {
+        "shine app refresh with the original category and source arguments (control characters; copyable command omitted)".to_string()
+    } else {
+        format!("`{command}`")
+    }
+}
+
+pub(crate) fn manual_generator_hint(file: &AppFileInspection) -> Option<String> {
+    Some(render_manual_guidance(
+        &file.category.name,
+        &file.file,
+        file.manual.as_ref()?,
+        file.assessment_diagnostic,
+    ))
+}
+
+pub(crate) fn render_manual_guidance(
+    category: &str,
+    file: &crate::apps::AppFile,
+    guidance: &shine_core::frontend::ManualGeneratorGuidance,
+    diagnostic: Option<&str>,
+) -> String {
+    use crate::output::escape_controls;
+    use crate::shell_quote::command_positionals;
+    use shine_core::frontend::ManualGeneratorGuidance as Guide;
+    use shine_core::runtime::AppInstallBlocker;
+    let mut hints = Vec::new();
+    match guidance {
+        Guide::InstallBlocked(AppInstallBlocker::Destination) =>
+            hints.push("new generated file. Resolve the category's destination changes or conflicts before installation.".to_owned()),
+        Guide::InstallBlocked(AppInstallBlocker::MissingTrigger { source, key }) =>
+            hints.push(format!("new generated file. Configure {} before installation. Installing the category could replace {} with its static fallback.",
+                escape_controls(key), escape_controls(&path_display::format(source)))),
+        Guide::Install => {
+            hints.push(if category.chars().any(char::is_control) {
+                "new generated file. Use shine app install with the original category (control characters; copyable command omitted).".to_owned()
+            } else {
+                format!("new generated file. Run `shine app install {}` to install it.", command_positionals(&[category]))
+            });
+        }
+        Guide::Refresh => {
+            let command = format!("shine app refresh {}", command_positionals(&[category, &file.source_rel.to_string_lossy()]));
+            hints.push(format!("Run {} to refresh generated configuration.", refresh_command_hint(&command)));
+        }
+        Guide::RefreshBlocked(code) => hints.push(match *code {
+            "app_strategy_backup_requires_restore" => "Refresh unavailable. Restore the original backup before switching to JSON merge.",
+            "app_strategy_unowned_json" => "Refresh unavailable. Whole-file copy would replace unmanaged JSON settings.",
+            "app_strategy_json_key_occupied" => "Refresh unavailable. Review ownership of the newly declared JSON settings first.",
+            _ => "Refresh unavailable. Review the installed file's ownership.",
+        }.to_owned()),
+        Guide::ReceiptRelocation { from, to } => {
+            hints.push(format!("destination changed: {} → {}. Upgrade moves only the receipt. Both file paths are left untouched.",
+                escape_controls(&path_display::format(from)), escape_controls(&path_display::format(to))));
+        }
+        Guide::DestinationChanged { from, to } => {
+            hints.push(format!("destination changed: {} → {}. Automatic relocation unavailable. Installed file and receipt retained.",
+                escape_controls(&path_display::format(from)), escape_controls(&path_display::format(to))));
+        }
+        Guide::MissingTrigger => {}
+    }
+    if diagnostic == Some("app_generator_trigger_missing")
+        && let Some(generator) = &file.generator
+    {
+        let key = escape_controls(&generator.when_env);
+        let mut hint = format!(
+            "generator not evaluated: missing trigger input. Configure {key} with a nonblank value."
+        );
+        if let Some(fallback) = &generator.fallback {
+            hint.push_str(&format!(
+                " To use the fallback, unset {key} and configure {}.",
+                escape_controls(&fallback.when_env)
+            ));
+        }
+        hints.push(hint);
+    }
+    hints.join(" ")
 }
 
 fn is_upgrade_available(inspection: &shine_core::runtime::AppFileInspection) -> bool {
-    shine_core::frontend::app_update_operation(inspection)
-        == Some(shine_core::frontend::InspectionOperationV1::Upgrade)
+    app_update_operation(inspection) == Some(InspectionOperationV1::Upgrade)
 }
 
 fn manual_refresh_sources<'a>(
@@ -183,7 +260,9 @@ fn manual_refresh_sources<'a>(
 ) -> Vec<String> {
     inspections
         .into_iter()
-        .filter(|inspection| is_manual_generator_update(inspection))
+        .filter(|inspection| {
+            app_update_operation(inspection) == Some(InspectionOperationV1::Refresh)
+        })
         .map(|inspection| inspection.file.source_rel.display().to_string())
         .collect()
 }

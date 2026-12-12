@@ -172,11 +172,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             )
             .await?;
 
-            let missing_input = self
-                .context()
-                .env
-                .get(&generator.when_env)
-                .is_none_or(|value| value.trim().is_empty());
+            let missing_input = generator.refresh_input_missing(&self.context().env);
             let external_code_blocked = app_code_blocked(self, &category, &generator.script)?;
             let blocked = missing_input || external_code_blocked;
             let mut execution = PlanStepV1::new(

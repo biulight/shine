@@ -477,14 +477,16 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
 }
 
 fn app_update_visible(file: &collect::AppInfoFile) -> bool {
-    matches!(
-        file.status,
-        FileStatus::UpdateAvail | FileStatus::DestinationConflict
-    ) || crate::status::skipped_app_relocation(
-        file.status,
-        file.manifest_entry.as_ref(),
-        Some(&file.destination),
-    )
+    file.manual.is_some()
+        || matches!(
+            file.status,
+            FileStatus::UpdateAvail | FileStatus::DestinationConflict
+        )
+        || crate::status::skipped_app_relocation(
+            file.status,
+            file.manifest_entry.as_ref(),
+            Some(&file.destination),
+        )
 }
 
 fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
@@ -492,25 +494,31 @@ fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
         &file.category.name,
         &file.file,
     ));
-    if file.status == FileStatus::UserModified {
+    if crate::status::skipped_app_relocation(
+        file.status,
+        file.manifest_entry.as_ref(),
+        Some(&file.destination),
+    ) {
         println!("  !  {}  user modified; relocation skipped", label);
-        return;
-    }
-    if file.status == FileStatus::DestinationConflict {
+    } else if file.status == FileStatus::DestinationConflict {
         println!("  !  {}  destination occupied", label);
-        return;
+    } else {
+        let (sym, status) = crate::status::app_status_presentation(file.status);
+        println!(
+            "  {}  {}  {}  {}  {}",
+            colors::symbol(sym),
+            label,
+            colors::dim("→"),
+            colors::dim(&escape_controls(&path_display::format_home(
+                &file.destination,
+                &config.home_dir
+            ))),
+            colors::status_label(status, sym),
+        );
     }
-    println!(
-        "  {}  {}  {}  {}  {}",
-        colors::symbol("↑"),
-        label,
-        colors::dim("→"),
-        colors::dim(&escape_controls(&path_display::format_home(
-            &file.destination,
-            &config.home_dir
-        ))),
-        colors::status_label("update available", "↑"),
-    );
+    if let Some(hint) = file.manual_hint() {
+        println!("     {hint}");
+    }
 }
 
 pub async fn handle_info(
