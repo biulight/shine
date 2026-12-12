@@ -15,7 +15,16 @@ copyfile_main() {
         return 1
     fi
 
-    printf '\033]52;c;%s\a' "$(base64 < "$file" | tr -d '\n')"
+    local encoded
+    if ! encoded="$(
+        set -o pipefail
+        base64 < "$file" | tr -d '\n'
+    )"; then
+        printf 'copyfile: failed to read or encode %s\n' "$file" >&2
+        return 1
+    fi
+
+    printf '\033]52;c;%s\a' "$encoded" || return 1
     echo "Copied file contents to local clipboard via OSC52: $file"
 }
 

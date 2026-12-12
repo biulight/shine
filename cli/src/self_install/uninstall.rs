@@ -464,6 +464,18 @@ async fn legacy_present(config: &Config) -> Result<bool> {
     )
 }
 
+fn uses_default_service_scope(config: &Config) -> bool {
+    let selected = config.shine_dir();
+    let default = config.home_dir.join(".shine");
+    // The default path can be absent. Other spellings need positive evidence
+    // that they resolve to the same account directory.
+    selected == default
+        || matches!(
+            (selected.canonicalize(), default.canonicalize()),
+            (Ok(selected), Ok(default)) if selected == default
+        )
+}
+
 fn program_handoff(current: &Path) {
     // Cargo owns its installation database. A PATH location alone is not provenance.
     let cargo_root = current
@@ -522,7 +534,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         "Keep custom Sys profiles and unrecognized files. Only the listed installation state is collected."
     );
     let legacy = legacy_present(&config).await?;
-    let separate_legacy_cleanup = legacy && config.shine_dir() != config.home_dir.join(".shine");
+    let separate_legacy_cleanup = legacy && !uses_default_service_scope(&config);
     if legacy && !separate_legacy_cleanup {
         println!("Stop and remove the retired Shine HTTP user service; keep its published files.");
     }

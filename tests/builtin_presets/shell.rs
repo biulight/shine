@@ -50,6 +50,72 @@ fn embedded_shell_metadata_includes_utils_and_describes_all_proxy_scripts() {
 
 #[cfg(unix)]
 #[test]
+fn copyfile_sends_only_complete_osc52_payloads() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!("shine-copyfile-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let script = cli::presets::read_embedded_asset_bytes("shell/utils/copyfile.sh").unwrap();
+    fs::write(root.join("copyfile.sh"), script).unwrap();
+    let input = root.join("sample file");
+    let command = || {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.current_dir(&root)
+            .env_clear()
+            .env("PATH", ".:/usr/bin:/bin")
+            .args(["copyfile.sh", "sample file"]);
+        cmd
+    };
+    let assert_rejected = || {
+        let output = command().output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!output.stderr.is_empty(), "{output:?}");
+    };
+    assert_rejected(); // Missing file.
+    let binary: Vec<u8> = (0..=255).collect();
+    for contents in [b"hello\n".as_slice(), &binary, b""] {
+        fs::write(&input, contents).unwrap();
+        let output = command().output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let expected = format!(
+            "\x1b]52;c;{}\x07Copied file contents to local clipboard via OSC52: sample file\n",
+            STANDARD.encode(contents)
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+
+    fs::write(&input, b"data").unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged test runners may still read mode-000 files.
+    if fs::File::open(&input).is_err() {
+        assert_rejected();
+    }
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for tool in ["base64", "tr"] {
+        let stub = root.join(tool);
+        fs::write(&stub, "#!/bin/sh\ncat >/dev/null\nprintf 'cGFy'\nexit 7\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_rejected();
+        fs::remove_file(stub).unwrap();
+    }
+
+    // Give printf a read-only descriptor so it cannot send the OSC sequence.
+    let failed_write = command()
+        .stdout(fs::File::open(&input).unwrap())
+        .output()
+        .unwrap();
+    assert!(!failed_write.status.success(), "{failed_write:?}");
+    assert!(!String::from_utf8_lossy(&failed_write.stderr).contains("echo:"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn proxy_scripts_fail_fast_when_not_sourced() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let preset_dir = manifest_dir.join("presets/shell/proxy");

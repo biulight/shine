@@ -305,6 +305,96 @@ fn self_uninstall_preview_scopes_legacy_service_cleanup() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn self_uninstall_scopes_registered_service_by_account_directory() {
+    let fixture = MaintenanceFixture::new();
+    let root = &fixture.0.0;
+    let home = root.join("fake-root-home");
+    let account = home.join(".shine");
+    let registration = home.join(if cfg!(target_os = "macos") {
+        "Library/LaunchAgents/top.biulight.shine.http.plist"
+    } else {
+        ".config/systemd/user/shine-http.service"
+    });
+    fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    fs::create_dir(home.join("projects")).unwrap();
+    std::os::unix::fs::symlink(&account, home.join("alias")).unwrap();
+    let cleared = root.join("cleared");
+    let removal = "Stop and remove the retired Shine HTTP user service";
+    let handoff = "run shine clear serve separately";
+
+    for (selected, default_scope) in [
+        // Both the selected directory and the default are initially absent.
+        (Some(Path::new("missing")), false),
+        (None, true),
+        (Some(account.as_path()), true),
+        (Some(Path::new(".shine")), true),
+        (Some(Path::new("./.shine")), true),
+        (Some(Path::new("projects/../.shine")), true),
+        (Some(Path::new("alias")), true),
+        (Some(Path::new("projects")), false),
+        (Some(Path::new("missing/../.shine")), false),
+    ] {
+        if default_scope {
+            fs::create_dir_all(&account).unwrap();
+        }
+        fs::write(&registration, "legacy registration").unwrap();
+        let run = |flag| {
+            let mut cmd = fixture.0.command(Path::new(env!("CARGO_BIN_EXE_shine")));
+            cmd.current_dir(&home)
+                .env("SHINE_TEST_MAINTENANCE", root)
+                .env_remove("SHINE_CONFIG_DIR");
+            if let Some(path) = selected {
+                cmd.env("SHINE_CONFIG_DIR", path);
+            }
+            cmd.args(["self", "uninstall", flag]).output().unwrap()
+        };
+        let preview = Fixture::assert_ok(run("--dry-run"));
+        let stdout = String::from_utf8(preview.stdout).unwrap();
+        assert_eq!(
+            stdout.contains(removal),
+            default_scope,
+            "{selected:?}: {stdout}"
+        );
+        assert_eq!(
+            stdout.contains(handoff),
+            !default_scope,
+            "{selected:?}: {stdout}"
+        );
+        assert!(registration.is_file() && !cleared.exists());
+
+        let apply = run("--yes");
+        let stdout = String::from_utf8_lossy(&apply.stdout);
+        let stderr = String::from_utf8_lossy(&apply.stderr);
+        assert_eq!(
+            stdout.contains(removal),
+            default_scope,
+            "{selected:?}: {apply:?}"
+        );
+        assert_eq!(cleared.exists(), default_scope, "{selected:?}: {apply:?}");
+        if default_scope {
+            assert!(!registration.exists());
+            assert!(
+                stdout.contains("Uninstalled legacy Shine HTTP service"),
+                "{apply:?}"
+            );
+            // The Cargo test executable has no self-install receipt.
+            assert!(stderr.contains("managed cleanup complete"), "{apply:?}");
+            fs::remove_file(&cleared).unwrap();
+        } else {
+            assert!(
+                !apply.status.success() && stderr.contains(handoff),
+                "{apply:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&registration).unwrap(),
+                "legacy registration"
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn explicit_maintenance_check_excludes_a_stale_native_finding() {
     let f = MaintenanceFixture::new();
     let args = ["state", "check"];

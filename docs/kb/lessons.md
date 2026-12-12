@@ -1,5 +1,27 @@
 # Lessons Learned
 
+## 2026-12-12 — Check the whole encoding pipeline before sending OSC 52
+
+`copyfile` sent an empty clipboard update after a failed input redirect because `tr` succeeded.
+Capture the payload in a separate assignment with `pipefail` inside the command substitution.
+Use the pipeline status to distinguish valid empty files from failed or partial encodings.
+
+## 2026-12-12 — Serialize first-run configuration creation
+
+Concurrent `shell list` processes treated another process's first save as a stale edit.
+After observing a missing global config, recheck under the target lock. Prepare runtime
+directories before publishing defaults so a blocked directory leaves no new config.
+If another writer wins, reload its settings and resolve project overrides, preset paths and
+environment layers again. Ordinary edits still require the original snapshot.
+
+## 2026-12-12 — Preserve unchanged TOML arrays of tables
+
+`preset unlink` rewrote unrelated `[[env_proxy]]` rules as an inline array and lost their
+comments. `toml_edit` represents an array of tables as a separate item, so checking only
+`Item::as_value()` missed it. Compare tables by key and array elements in order before
+replacing a node during a whole-config save. Skip unchanged tables before pruning empty
+ones so an explicit empty `[env]` section keeps its comments.
+
 ## 2026-12-12 — Reserve final Surge subscription node names
 
 A generated `HK (2)` can collide with a provider's literal `HK (2)` in either input order.
@@ -120,6 +142,9 @@ A failed service-manager query retains the last successful finding for automatic
 Build the explicit check summary from the current probe results so a cached finding cannot
 turn a failed query into a cleanup instruction. Scope the cache to the paths the platform
 actually probes, and use the same account-scope check when previewing and applying service removal.
+Comparing path spellings alone blocked cleanup from a relative path or symlink to the default
+directory. Accept the exact default path even when absent. For any other spelling, require
+both directories to resolve successfully to the same path.
 
 ## 2026-12-06 — Self-installation and release validation
 

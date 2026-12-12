@@ -341,7 +341,7 @@ export tests enter `handle_preset_export` and use each Config's prepared overlay
 Both retain the same shared extraction/publication checks. Removal tests instead enter approved
 Shell uninstall and Core's receipt-aware lifecycle, never asset-reader deletion. Config file
 regressions use `read_minimal_config_file`; global-only initialization uses the production
-`load_global_runtime(true)` owner (ADR 0136).
+`load_runtime(LoadMode::Initialize, None)` owner (ADR 0136).
 
 The CLI list facade delegates ordered observations to `list/query.rs`, pure grouping and action
 selection to `list/projection.rs`, and output to `list/render.rs`. Global and targeted update share
@@ -1562,6 +1562,11 @@ Local Preset/overlay link commands require representable native operands before 
 expand through the captured config home, and reject unrepresentable canonical results before the
 existing config save. Full expansion reports an invalid home only when the input actually uses it;
 neither operand nor home conversion can select a replacement-character sibling.
+
+On first use, initializing loaders recheck a missing global config under the target lock.
+If still absent, they prepare the selected runtime directories before publishing defaults
+with a private create-only write. When another writer wins, loaders reload the global config
+and reapply project overrides. Export also repeats its overlay and destination preflight.
 
 Env resolution captures and validates every selected file, then merges builtin defaults → active
 project-resolved overlay → global `[env]` → global env file → nearest project `[env]` → project env

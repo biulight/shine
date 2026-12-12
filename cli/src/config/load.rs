@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use tokio::fs;
 
 use super::discovery::{
-    PresetRoot, find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
-    resolve_config_path, resolve_runtime_config_dirs,
+    PresetRoot, ProjectConfig, find_project_config, preliminary_shine_dir_from_env,
+    read_minimal_config, resolve_config_path, resolve_runtime_config_dirs,
 };
 use super::env_layer::{deserialize_env_values, parse_env_descriptions};
 use super::{
@@ -54,6 +54,12 @@ enum LoadMode<'a> {
     ReadOnlyWithoutEnv,
     ReadOnly,
     ProxyExec(&'a str),
+}
+
+enum Initialization {
+    Ready,
+    Created(super::ConfigInput),
+    Reload,
 }
 
 impl Config {
@@ -146,29 +152,63 @@ impl Config {
     }
 
     async fn load_current(mode: LoadMode<'_>) -> Result<Self> {
-        let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
         let current_dir = std::env::current_dir().context("resolving current directory")?;
-        let project_config = find_project_config(&current_dir);
-        let Some(project_config) = project_config else {
-            return Self::load_global_runtime(mode).await;
+        let project = find_project_config(&current_dir);
+        Self::load_runtime(mode, project.as_ref()).await
+    }
+
+    async fn load_runtime(mode: LoadMode<'_>, project: Option<&ProjectConfig>) -> Result<Self> {
+        let mut config = Self::load_runtime_base(project).await?;
+        if matches!(mode, LoadMode::Initialize | LoadMode::InitializeWithoutEnv) {
+            if matches!(mode, LoadMode::Initialize) {
+                config.reject_removed_global_env_file().await?;
+            }
+            match config.initialize_runtime_files().await? {
+                Initialization::Ready => {}
+                Initialization::Created(input) => {
+                    config.config_inputs.retain(|i| i.path != input.path);
+                    config.config_inputs.push(input);
+                }
+                Initialization::Reload => {
+                    config = Self::load_runtime_base(project).await?;
+                    config.require_published_global()?;
+                    config.initialize_runtime_dirs().await?;
+                }
+            }
+        }
+        let resolve_env = match mode {
+            LoadMode::Initialize | LoadMode::ReadOnly => true,
+            LoadMode::InitializeWithoutEnv | LoadMode::ReadOnlyWithoutEnv => false,
+            LoadMode::ProxyExec(command) => config.enabled_proxy_rule(command).is_some(),
         };
-        // Initialize the global layer before applying the sparse project layer.
-        let (mut config, _) = Self::load_global_runtime_base().await?;
+        if resolve_env {
+            config.resolve_env_layers().await?;
+        }
+        let original = config
+            .config_inputs
+            .iter()
+            .find(|input| input.path == config.config_path())
+            .and_then(|input| input.contents.as_deref())
+            .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
+            .transpose()?
+            .unwrap_or_default();
+        let loaded = config.serialize_effective_table()?;
+        config.save_state = Some(ConfigSaveState { original, loaded });
+        Ok(config)
+    }
+
+    async fn load_runtime_base(project: Option<&ProjectConfig>) -> Result<Self> {
+        let mut config = Self::load_global_runtime_base().await?;
+        let Some(project_config) = project else {
+            return Ok(config);
+        };
+        let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
         let project_input = super::ConfigInput::capture(&project_config.path).await?;
         let contents = project_input
             .contents
-            .clone()
+            .as_deref()
             .context("project config disappeared; retry")?;
-        config.config_inputs.push(project_input);
-        let original: toml::Table = toml::from_str(&contents)
-            .map_err(super::config_parse_error)
-            .with_context(|| {
-                format!(
-                    "Failed to parse project config file {}",
-                    escape_controls(&project_config.path.display().to_string())
-                )
-            })?;
-        let overrides: ProjectOverrides = toml::from_str(&contents)
+        let overrides: ProjectOverrides = toml::from_str(contents)
             .map_err(super::config_parse_error)
             .with_context(|| {
                 format!(
@@ -223,7 +263,8 @@ impl Config {
         }
         config
             .env_descriptions
-            .extend(parse_env_descriptions(&contents));
+            .extend(parse_env_descriptions(contents));
+        config.config_inputs.push(project_input);
 
         let effective_presets = project_presets.clone().or_else(|| {
             config
@@ -257,86 +298,83 @@ impl Config {
         config.is_external_presets = root_selection != PresetRoot::Embedded;
         config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
 
-        config.load_runtime_layers(mode).await?;
-
-        let loaded = config.serialize_effective_table()?;
-        config.save_state = Some(ConfigSaveState { original, loaded });
         Ok(config)
     }
 
-    async fn load_global_runtime(mode: LoadMode<'_>) -> Result<Self> {
-        let (mut config, _) = Self::load_global_runtime_base().await?;
-        config.load_runtime_layers(mode).await?;
-        let original = config
-            .config_inputs
-            .iter()
-            .find(|input| input.path == config.config_path())
-            .and_then(|input| input.contents.as_deref())
-            .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
-            .transpose()?
-            .unwrap_or_default();
-        let loaded = config.serialize_effective_table()?;
-        config.save_state = Some(ConfigSaveState { original, loaded });
-        Ok(config)
-    }
-
-    async fn load_runtime_layers(&mut self, mode: LoadMode<'_>) -> Result<()> {
-        match mode {
-            LoadMode::InitializeWithoutEnv => return self.initialize_runtime().await,
-            LoadMode::ReadOnlyWithoutEnv => return Ok(()),
-            LoadMode::ProxyExec(command) if self.enabled_proxy_rule(command).is_none() => {
-                return Ok(());
-            }
-            LoadMode::Initialize => {
-                self.reject_removed_global_env_file().await?;
-                self.initialize_runtime().await?;
-            }
-            _ => {}
-        }
-        self.resolve_env_layers().await
-    }
-
-    async fn initialize_runtime(&mut self) -> Result<()> {
-        if let Some(input) = self.initialize_runtime_files().await? {
-            self.config_inputs.retain(|i| i.path != input.path);
-            self.config_inputs.push(input);
-        }
+    fn require_published_global(&self) -> Result<()> {
+        let path = self.global_config_path();
+        anyhow::ensure!(
+            self.config_inputs
+                .iter()
+                .any(|i| i.path == path && i.contents.is_some()),
+            "global config disappeared during initialization; retry"
+        );
         Ok(())
     }
 
-    /// Initialize paths and return the input created by the first global save.
-    pub(crate) async fn initialize_runtime_files(&self) -> Result<Option<super::ConfigInput>> {
+    async fn initialize_runtime_files(&self) -> Result<Initialization> {
+        let path = self.global_config_path();
+        let observed = self.config_inputs.iter().find(|i| i.path == path);
+        if observed.is_some_and(|i| i.contents.is_some()) {
+            self.initialize_runtime_dirs().await?;
+            return Ok(Initialization::Ready);
+        }
+
+        let _guard = super::env_write::lock_target(&path).await?;
+        if super::ConfigInput::capture(&path).await?.contents.is_some() {
+            if observed.is_some() {
+                return Ok(Initialization::Reload);
+            }
+            self.initialize_runtime_dirs().await?;
+            return Ok(Initialization::Ready);
+        }
+        // A blocked bin or preset directory must fail before publishing defaults.
+        self.initialize_runtime_dirs().await?;
+        let initial = toml::to_string_pretty(&Self::default().serialize_table_for_save()?)?;
+        match crate::persist::atomic_write_private_new(&path, initial.as_bytes()).await {
+            Ok(()) => Ok(Initialization::Created(super::ConfigInput {
+                path,
+                contents: Some(initial),
+            })),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                Ok(Initialization::Reload)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A concurrent first writer can change the preflighted overlay or destination.
+    pub(crate) async fn initialize_after_export_preflight(&self) -> Result<Option<Self>> {
+        if matches!(
+            self.initialize_runtime_files().await?,
+            Initialization::Reload
+        ) {
+            let published = Self::load_read_only().await?;
+            published.require_published_global()?;
+            return Ok(Some(published));
+        }
+        Ok(None)
+    }
+
+    async fn initialize_runtime_dirs(&self) -> Result<()> {
         fs::create_dir_all(self.shine_dir()).await?;
         if !self.is_external_presets || self.allow_missing_presets_root {
             fs::create_dir_all(self.presets_dir()).await?;
         }
         fs::create_dir_all(self.bin_dir()).await?;
-        // Empty explicit env table: defaults are runtime-only.
-        if !self.global_config_path().exists() {
-            let mut initial = Self {
-                shine_dir: self.shine_dir.clone(),
-                config_path: self.global_config_path(),
-                ..Self::default()
-            };
-            initial.config_inputs.push(super::ConfigInput {
-                path: self.global_config_path(),
-                contents: None,
-            });
-            initial.save().await?;
-            return Ok(Some(
-                super::ConfigInput::capture(&self.global_config_path()).await?,
-            ));
-        }
-        Ok(None)
+        Ok(())
     }
 
     // Recovery/theme/identity settings only: deliberately does not resolve env.
     pub async fn load_global_runtime_for_dry_run() -> Result<Self> {
-        let (config, _) = Self::load_global_runtime_base().await?;
-        Ok(config)
+        Self::load_global_runtime_base().await
     }
 
-    async fn load_global_runtime_base() -> Result<(Self, bool)> {
+    async fn load_global_runtime_base() -> Result<Self> {
         let home_dir = effective_home_dir();
         let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
         let preliminary_shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
@@ -417,7 +455,7 @@ impl Config {
                 original: toml::from_str(contents).map_err(super::config_parse_error)?,
                 loaded: config.serialize_effective_table()?,
             });
-            Ok((config, true))
+            Ok(config)
         } else {
             let config = Config {
                 config_path: config_path.clone(),
@@ -432,7 +470,7 @@ impl Config {
                 config_inputs: vec![global_input],
                 ..Config::default()
             };
-            Ok((config, false))
+            Ok(config)
         }
     }
 
@@ -509,12 +547,126 @@ mod tests {
         );
         let content = fs::read_to_string(dir.join("config.toml")).await.unwrap();
         let parsed: toml::Table = toml::from_str(&content).unwrap();
-        assert!(
-            parsed.get("env").is_some(),
-            "config.toml should contain [env]"
+        assert_eq!(
+            parsed["schema_version"].as_integer(),
+            Some(CURRENT_RUNTIME_SCHEMA_VERSION.into())
+        );
+        assert!(parsed["env"].as_table().unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = fs::metadata(config.config_path()).await.unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        let snapshot = config
+            .config_inputs
+            .iter()
+            .find(|input| input.path == config.config_path())
+            .unwrap();
+        assert_eq!(snapshot.contents.as_deref(), Some(content.as_str()));
+        Config::load_or_init().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(config.config_path()).await.unwrap(),
+            content
         );
 
         fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_load_does_not_publish_config_when_runtime_directories_are_blocked() {
+        let guard = env_lock();
+        for blocked in ["bin", "presets"] {
+            let dir = make_temp_dir().await;
+            set_config_dir(&guard, &dir);
+            fs::write(dir.join(blocked), "occupied").await.unwrap();
+            assert!(Config::load_or_init().await.is_err());
+            assert!(!dir.join("config.toml").exists());
+            assert_eq!(fs::read(dir.join(blocked)).await.unwrap(), b"occupied");
+            fs::remove_dir_all(dir).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_load_uses_the_configuration_published_while_waiting() {
+        let guard = env_lock();
+        let home = make_temp_dir().await;
+        let state = home.join(".shine");
+        let path = state.join("config.toml");
+        // SAFETY: env_lock restores the isolated home, discovery overrides and cwd.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("SUDO_USER");
+            std::env::remove_var("SHINE_CONFIG_DIR");
+            std::env::remove_var("SHINE_PRESETS");
+        }
+        std::env::set_current_dir(&home).unwrap();
+        let original = "# concurrent writer\nschema_version = 2\npresets_dir = 'source'\n[env]\nFROM_WRITER = 'yes'\n";
+        for (project, contents) in [
+            (false, original),
+            (true, original),
+            (true, "schema_version = 'invalid'\n"),
+        ] {
+            if project {
+                fs::write(home.join("shine.config.toml"), "[env]\nPROJECT = 'yes'\n")
+                    .await
+                    .unwrap();
+            }
+            let writer = super::super::env_write::lock_target(&path).await.unwrap();
+            let load = Config::load_or_init();
+            tokio::pin!(load);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut load)
+                    .await
+                    .is_err()
+            );
+            fs::write(&path, contents).await.unwrap();
+            drop(writer);
+            let result = load.await;
+            if contents == original {
+                let config = result.unwrap();
+                assert_eq!(config.presets_dir(), state.join("source"));
+                assert_eq!(config.env["FROM_WRITER"], "yes");
+                assert_eq!(config.env.contains_key("PROJECT"), project);
+                let snapshot = config
+                    .config_inputs
+                    .iter()
+                    .find(|input| input.path == path)
+                    .unwrap();
+                assert_eq!(snapshot.contents.as_deref(), Some(original));
+                assert!(!state.join("presets").exists());
+            } else {
+                assert!(result.unwrap_err().to_string().contains("Failed to parse"));
+            }
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), contents);
+            fs::remove_file(&path).await.unwrap();
+        }
+        drop(guard);
+        fs::remove_dir_all(home).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ordinary_save_rejects_a_concurrent_creation_or_edit() {
+        let guard = env_lock();
+        let dir = make_temp_dir().await;
+        enter_project(&guard, &dir, &dir);
+        let path = dir.join("config.toml");
+        for replacement in [
+            "# created\nschema_version = 2\n",
+            "# edited\nschema_version = 2\n",
+        ] {
+            let mut config = Config::load_read_only().await.unwrap();
+            config.sync_terminal_theme = false;
+            fs::write(&path, replacement).await.unwrap();
+            let error = config.save().await.unwrap_err();
+            assert!(
+                error.to_string().contains("configuration changed"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), replacement);
+        }
+        drop(guard);
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -628,7 +780,7 @@ mod tests {
         set_config_dir(&guard, &state_dir);
         std::env::set_current_dir(&child_dir).unwrap();
 
-        let config = Config::load_global_runtime(super::LoadMode::Initialize)
+        let config = Config::load_runtime(super::LoadMode::Initialize, None)
             .await
             .unwrap();
 

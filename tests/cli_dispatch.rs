@@ -133,6 +133,45 @@ fn upgrade_tree_state(root: &std::path::Path) -> UpgradeTreeState {
 }
 
 #[test]
+fn concurrent_first_shell_lists_share_one_valid_global_config() {
+    use std::sync::Barrier;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let cache = serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    });
+    fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
+
+    let start = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let mut command = fixture.command();
+                command
+                    .env("TOKIO_WORKER_THREADS", "2")
+                    .args(["shell", "list"]);
+                start.wait();
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            });
+        }
+    });
+    let contents = fs::read_to_string(state.join("config.toml")).unwrap();
+    let config: cli::config::Config = toml::from_str(&contents).unwrap();
+    assert_eq!(
+        config.schema_version,
+        cli::config::CURRENT_RUNTIME_SCHEMA_VERSION
+    );
+    assert!(config.env.is_empty());
+    assert!(state.join("bin").is_dir());
+    assert!(state.join("presets").is_dir());
+}
+
+#[test]
 fn converged_upgrade_does_not_initialize_an_empty_configuration() {
     let fixture = Fixture::new();
     let before = upgrade_tree_state(&fixture.0);
@@ -10699,6 +10738,41 @@ fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim_end(),
             "project"
+        );
+    }
+}
+
+#[test]
+fn preset_unlink_preserves_unrelated_proxy_tables_byte_for_byte() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let path = state.join("config.toml");
+    let schema = "schema_version = 2\n";
+    let link = "presets_dir = 'source'\nexternal_shell_mode = 'live'\n";
+    let proxies = r#"
+# Development proxy
+[[env_proxy]]  # first rule
+  command = 'demo'  # local wrapper
+  with = [
+    "REGION", # forward the default
+  ]
+
+# Production proxy
+[[env_proxy]]  # second rule
+  with = ['REGION=DEPLOY_REGION']  # rename for deploy
+  enabled = false
+  command = "deploy"  # requires opt-in
+"#;
+    for env in [
+        "\n[env]\n  REGION = 'west'  # shared default\n",
+        "\n# User overrides\n[env] # add settings here\n",
+    ] {
+        fs::write(&path, format!("{schema}{link}{env}{proxies}")).unwrap();
+        fixture.run_expect_code(&["preset", "unlink"], 0);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{schema}{env}{proxies}")
         );
     }
 }

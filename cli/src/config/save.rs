@@ -175,6 +175,7 @@ fn apply_table_changes(target: &mut toml::Table, loaded: &toml::Table, current: 
     let keys: std::collections::BTreeSet<_> = loaded.keys().chain(current.keys()).collect();
     for key in keys {
         match (loaded.get(key), current.get(key)) {
+            (before, after) if before == after => {}
             (Some(toml::Value::Table(before)), Some(toml::Value::Table(after))) => {
                 let entry = target
                     .entry(key.clone())
@@ -187,7 +188,6 @@ fn apply_table_changes(target: &mut toml::Table, loaded: &toml::Table, current: 
                     target.remove(key);
                 }
             }
-            (before, after) if before == after => {}
             (_, Some(value)) => {
                 target.insert(key.clone(), value.clone());
             }
