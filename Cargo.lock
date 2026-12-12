@@ -1783,6 +1783,7 @@ dependencies = [
  "owo-colors",
  "reqwest",
  "rust-embed",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

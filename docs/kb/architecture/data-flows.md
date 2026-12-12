@@ -1852,9 +1852,11 @@ The plain-only regression enters `handle_seal` with explicit workspace/file path
 backend tests enter `decrypt_with_config`; no separate test sealing orchestration or config-free
 decryption wrapper remains (ADR 0137).
 
-Hybrid workspace sealing captures policy and source bytes under cooperating workspace/source
-locks, resolves exact GPG public encryption keys with option files disabled, and preflights both
-encryption branches before decrypting old payloads. A fresh OS-random data key encrypts one payload;
+Ordinary source sealing holds one exclusive lock beside the selected workspace or standalone
+source. It captures the workspace under the lock and rejects sources that alias the lock before
+capturing source contents. Hybrid sealing resolves exact GPG public encryption keys with option
+files disabled and preflights both encryption branches before decrypting old payloads.
+A fresh OS-random data key encrypts one payload;
 GPG and age wrap its versioned nonce-bound key record. The complete header and wrappers are AEAD
 associated data. Private temporary output is prepared before final workspace/source comparisons
 and replacing rename. Partial multi-file success is reported, never rolled back over external edits.
@@ -1871,7 +1873,7 @@ structure before selecting/decrypting a cache, freezes the backend, and binds th
 and workspace recipients inside the encrypted cache. Cache writes use only the selected tool;
 cache decryption cancellation never retries from sources. See [ADR 0085](../decisions/0085-local-hybrid-preferences-and-cache.md)
 for local trust and cache boundaries, and [ADR 0084](../decisions/0084-hybrid-secret-envelope.md)
-for the unchanged envelope and sealing concurrency contract.
+for the envelope and [ADR 0185](../decisions/0185-env-seal-lock.md) for the seal lock scope.
 
 Cache snapshot hashing now length-prefixes mode, workspace bytes and native paths, records source
 count and presence, and hashes present source contents with their lengths under the v2 domain.

@@ -2494,9 +2494,10 @@ Newest first. Cite the fixing commit. Add an entry whenever a bug's cause was no
   sealer even when only one process was running.
 - **Root cause**: replacing the source extension mapped both paths to `env.shine-seal.lock`;
   workspace and source filenames with matching stems could collide in the same way.
-- **Fix**: append `.shine-seal.lock` to the complete canonical path. A regression test covers
-  both kinds of collision and confirms an already-held source lock still prevents sealing.
-- **Rule**: sidecar lock names must retain every distinguishing part of the resource filename.
+- **Original fix**: append `.shine-seal.lock` to the complete canonical path to distinguish the locks.
+- **Current rule**: ordinary seal takes one lock beside the selected workspace or standalone source.
+  Acquire it once for the whole batch and reject sources that alias it before any replacement.
+  [ADR 0185](decisions/0185-env-seal-lock.md)
 
 ## 2026-09-09 — Public plugin recipients can still require platform-specific executables
 

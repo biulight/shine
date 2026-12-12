@@ -199,6 +199,177 @@ fn workspace_seal_processes_aliases_of_one_source_once() {
     assert_eq!(source["payload"]["data"].as_str(), Some(""));
 }
 
+const PLAIN_SOURCE: &str = "[plain]\nLABEL='sample'\n";
+
+#[test]
+fn workspace_seal_shares_one_lock_across_sources_and_calling_directories() {
+    let f = Fixture::new();
+    f.write(
+        "project/shine.workspace.toml",
+        "[env]\nfiles=['.env','child/.env.dev']\n",
+    );
+    f.write("project/.env", PLAIN_SOURCE);
+    f.write("project/child/.env.dev", PLAIN_SOURCE);
+    let single = [
+        "secret",
+        "seal",
+        "--workspace",
+        "../project/shine.workspace.toml",
+        "../project/child/.env.dev",
+    ];
+    let lock_path = f.0.join("project/.shine-seal.lock");
+    let lock = fs::File::create_new(&lock_path).unwrap();
+    lock.try_lock().unwrap();
+    f.fail(true, &["secret", "seal"], "another Shine seal is active");
+    f.fail(false, &single, "another Shine seal is active");
+    assert_eq!(f.read("project/.env"), PLAIN_SOURCE);
+    assert_eq!(f.read("project/child/.env.dev"), PLAIN_SOURCE);
+    drop(lock);
+
+    f.ok(false, &single);
+    assert!(f.read("project/child/.env.dev").contains("[payload]"));
+    assert_eq!(f.read("project/.env"), PLAIN_SOURCE);
+    let batch = f
+        .command(true)
+        .current_dir(f.0.join("project"))
+        .args(["env", "secret", "seal"])
+        .output()
+        .unwrap();
+    assert!(batch.status.success(), "{batch:?}");
+    f.ok(true, &["secret", "seal", ".env.dev"]);
+    assert!(f.read("project/.env").contains("[payload]"));
+    assert!(lock_path.is_file());
+    assert_eq!(fs::read_dir(f.0.join("project")).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(f.0.join("project/child")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(f.0.join("outside")).unwrap().count(), 0);
+}
+
+#[test]
+fn standalone_seal_uses_one_lock_beside_the_sources() {
+    let f = Fixture::new();
+    f.fail(
+        false,
+        &["secret", "seal", "../project/.shine-seal.lock"],
+        "resolving seal lock scope",
+    );
+    assert!(!f.0.join("project/.shine-seal.lock").exists());
+    for name in [".env", ".env.dev"] {
+        f.write(&format!("project/{name}"), PLAIN_SOURCE);
+        f.ok(false, &["secret", "seal", &format!("../project/{name}")]);
+        assert!(f.read(&format!("project/{name}")).contains("[payload]"));
+    }
+    assert!(f.0.join("project/.shine-seal.lock").is_file());
+    assert_eq!(fs::read_dir(f.0.join("project")).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(f.0.join("outside")).unwrap().count(), 0);
+}
+
+#[test]
+fn workspace_seal_succeeds_with_legacy_locks_retained_or_cleaned_before_upgrade() {
+    let legacy = [
+        ".env.shine-seal.lock",
+        ".env.dev.shine-seal.lock",
+        "shine.workspace.toml.shine-seal.lock",
+    ];
+    for keep_legacy in [true, false] {
+        let f = Fixture::new();
+        f.write(
+            "project/shine.workspace.toml",
+            "[env]\nfiles=['.env','.env.dev']\n",
+        );
+        for name in [".env", ".env.dev"] {
+            f.write(&format!("project/{name}"), PLAIN_SOURCE);
+        }
+        for name in legacy {
+            let path = f.0.join("project").join(name);
+            fs::write(&path, "legacy").unwrap();
+            if !keep_legacy {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        f.ok(true, &["secret", "seal"]);
+        assert!(f.0.join("project/.shine-seal.lock").is_file());
+        for name in legacy {
+            let path = f.0.join("project").join(name);
+            if keep_legacy {
+                assert_eq!(fs::read_to_string(path).unwrap(), "legacy");
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn seal_rejects_its_own_lock_before_any_replacement() {
+    let f = Fixture::new();
+    f.write(
+        "project/shine.workspace.toml",
+        "[env]\nfiles=['.env','child/../.shine-seal.lock']\n",
+    );
+    for path in [
+        "project/.env",
+        "project/.shine-seal.lock",
+        "project/child/.shine-seal.lock",
+    ] {
+        f.write(path, PLAIN_SOURCE);
+    }
+    for (project, args) in [
+        (true, &["secret", "seal"][..]),
+        (true, &["secret", "seal", "../.shine-seal.lock"][..]),
+        (
+            false,
+            &["secret", "seal", "../project/.shine-seal.lock"][..],
+        ),
+    ] {
+        f.fail(project, args, "rename the source before sealing");
+        assert_eq!(f.read("project/.env"), PLAIN_SOURCE);
+        assert_eq!(f.read("project/.shine-seal.lock"), PLAIN_SOURCE);
+    }
+    f.ok(true, &["secret", "seal", ".shine-seal.lock"]);
+    assert!(
+        f.read("project/child/.shine-seal.lock")
+            .contains("[payload]")
+    );
+}
+
+#[test]
+fn ordinary_workspace_runs_overlap_while_the_seal_lock_is_held() {
+    use std::process::Stdio;
+    let f = Fixture::new();
+    f.write(
+        "project/shine.workspace.toml",
+        "[env]\ndefault_mode='dev'\nfiles=['.env']\n",
+    );
+    f.write("project/.env", PLAIN_SOURCE);
+    let lock = fs::File::create_new(f.0.join("project/.shine-seal.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    // Both commands signal readiness, then wait for EOF on their own stdin.
+    let children = ["first", "second"].map(|name| {
+        let mut cmd = f.command(true);
+        cmd.args(["env", "run", "--"]);
+        #[cfg(unix)]
+        cmd.args(["sh", "-c", r#": > "$SIGNAL"; read -r gate; exit 0"#]);
+        #[cfg(windows)]
+        cmd.args([
+            "cmd",
+            "/d",
+            "/c",
+            r#"echo ready>%SIGNAL% & set /p gate= & exit /b 0"#,
+        ]);
+        cmd.env("SIGNAL", name)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    for name in ["first", "second"] {
+        wait_for(&f.0.join("project/child").join(name));
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn workspace_seal_rejects_invalid_declared_and_default_modes_before_expansion() {
     let f = Fixture::new();

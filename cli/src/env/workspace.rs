@@ -52,8 +52,6 @@ use run::merge_explicit;
 pub(super) use run::resolve_explicit_values;
 #[cfg(test)]
 use run::run_command;
-#[cfg(test)]
-use sealing::SealLock;
 pub use sealing::handle_seal;
 #[cfg(test)]
 use sealing::replace_sealed_file;

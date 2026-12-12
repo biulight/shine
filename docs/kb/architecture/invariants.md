@@ -1553,8 +1553,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   envelope before any tool invocation, and authenticate both wrappers before release.
 - **Hybrid sealing binds the complete workspace and source snapshots.** Resolve and
   preflight exact public recipients before old-payload decryption; both wrappers must
-  succeed. Hold cooperating workspace/source locks through private atomic replacement
-  and compare complete bytes immediately before rename. Noncooperating editor races
+  succeed. Hold the single seal lock beside the workspace (beside the source for a standalone seal)
+  from snapshot capture through private atomic replacement. Compare complete bytes immediately
+  before rename. Noncooperating editor races
   in that final interval are outside the portable lock guarantee (ADR 0084).
 - **Hybrid local caches follow the locally selected backend.** Validate captured source
   structure before cache decryption, and bind source/policy snapshots, backend and workspace

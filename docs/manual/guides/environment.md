@@ -692,8 +692,15 @@ method is used. SSH broker requests use the decrypting machine's own choice.
 Seal regular source files, not symbolic links or, on Unix, files with multiple hard links.
 Do not edit workspace or source files while sealing, including while approving hardware prompts.
 If sealing fails, earlier files may already be updated and pending plaintext may remain. Inspect
-the reported files before retrying or committing. Do not delete `.shine-seal.lock` while sealing
-is active.
+the reported files before retrying or committing.
+
+Seal uses one `.shine-seal.lock` beside the selected workspace, even for a single source in a
+subdirectory. Without a workspace, the lock lives beside the source. Keep this path free for
+Shine. If a source occupies it, rename the source and update any workspace reference.
+A busy lock means another seal is running. Retry when it finishes and leave the lock file
+in place for reuse. After upgrading, once all seals have finished, you may delete old
+per-file locks such as `.env.shine-seal.lock` and `shine.workspace.toml.shine-seal.lock`,
+even before the first seal with the new version.
 
 ## Temporary secret files {#workspace-secret-files}
 

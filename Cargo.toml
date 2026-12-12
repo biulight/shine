@@ -96,6 +96,7 @@ toml_edit = { workspace = true }
 rust-embed = { version = "8.14.0", features = ["debug-embed", "interpolate-folder-path", "include-exclude"] }
 owo-colors = { version = "4", features = ["supports-colors"] }
 similar = "3.2.1"
+same-file = "1.0.6"
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls", "socks"] }
 semver = "1.0.28"
 serde_json = "1.0.157"
