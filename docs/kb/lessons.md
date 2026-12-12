@@ -1,5 +1,20 @@
 # Lessons Learned
 
+## 2026-12-13 — Self-uninstall must review scripts from previous shells
+
+A Zsh completion install left `shell/profile.sh` behind when self-uninstall ran from Fish.
+Account startup discovery already considered every Shell type, but the Shell removal plan selected
+only the current script path. Derive distinct managed paths from all supported Shell types and
+check each file against the renderers for its own path. Keep the existing shared-installation
+protection and bind the approved removals to the Shell transaction.
+
+A copy that appeared on PATH while uninstall waited for the Shell lock previously caused a
+late failure after script deletion. Compare the approved program inventory again before the
+first Shell effect, after lock waits. A new receipt can also change the approved set even if
+every discovered copy now qualifies for removal. Preserve scripts with multiple hard links.
+Recheck rollback destinations after inventory verification and before moving each script,
+since a rename can replace a file that arrived during review.
+
 ## 2026-12-13 — Validate existing GPG recipient lists during migration
 
 `state migrate` could advance the runtime schema and clear the update cache while a project

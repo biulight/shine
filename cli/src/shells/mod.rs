@@ -26,6 +26,7 @@ pub use report::handle_list_with_presets_note;
 pub use report::{ShellUpgradeReport, handle_info, handle_list};
 pub(crate) use report::{print_categories, print_info};
 pub use uninstall::handle_uninstall_approved;
+pub(crate) use uninstall::uninstall_for_self_removal;
 
 use anyhow::{Result, bail};
 pub use shine_core::runtime::ShellType;

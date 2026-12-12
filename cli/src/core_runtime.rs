@@ -292,6 +292,7 @@ async fn context_from_config(
                 .map(|path| absolute(path))
                 .collect::<Result<Vec<_>>>()?
         },
+        self_uninstall_shell_profiles: config.defer_shell_loaders,
         external_shell_mode: config.external_shell_mode,
         is_external_presets,
         trust_grants: crate::trust::load_store(config).await?.grants,

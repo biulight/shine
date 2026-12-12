@@ -78,6 +78,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         selection: ShellRemovalSelection,
         request: &ShellUninstallRequest,
+        self_uninstall_profiles: Option<Vec<ShellProfilePreparedFile>>,
     ) -> Result<PreparedShellRemoval> {
         let ShellRemovalSelection {
             manifest,
@@ -165,11 +166,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             for (category, command) in targets {
                 planned_manifest.remove_target(category, command);
             }
+            let files = match self_uninstall_profiles {
+                Some(files) => files,
+                None => {
+                    self.shell_profile_files_for_manifest(&planned_manifest, whole_shell)
+                        .await?
+                }
+            };
             self.prepare_shell_profile_reconciliation(
                 manifest,
                 &planned_manifest,
                 whole_shell,
                 &legacy_targets,
+                files,
             )
             .await?
         };
@@ -334,7 +343,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 } else if file.ownership == ShellProfileFileOwnershipV1::SentinelBlock {
                     changes.config_paths.push(file.destination.clone());
                 } else {
-                    changes.managed_profile = Some(file.destination.clone());
+                    changes.managed_profiles.push(file.destination.clone());
                 }
             }
             (whole_shell || !changes.refreshed_paths.is_empty()).then_some(changes)

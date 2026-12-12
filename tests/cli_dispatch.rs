@@ -13992,54 +13992,334 @@ fn uninstall_manager_path(fixture: &Fixture) -> std::ffi::OsString {
 }
 
 #[cfg(unix)]
-#[test]
-fn self_uninstall_after_switching_shell_removes_only_a_generated_profile() {
-    for edited in [false, true] {
-        let fixture = Fixture::new();
-        uninstall_manager_path(&fixture);
-        let path =
-            std::env::join_paths([fixture.0.join("tools"), "/usr/bin".into(), "/bin".into()])
-                .unwrap();
-        let run = |exe: &std::path::Path, shell: &str, args: &[&str]| {
-            let output = fixture
-                .configure(Command::new(exe))
-                .env("PATH", &path)
+mod self_uninstall_profiles {
+    use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    // SHELL, generated script, account startup file.
+    type Profile = (&'static str, &'static str, &'static str);
+    const ZSH: Profile = ("/bin/zsh", "profile.sh", ".zshrc");
+    const FISH: Profile = ("/bin/fish", "config.fish", ".config/fish/config.fish");
+    const POWERSHELL: Profile = (
+        "/bin/pwsh",
+        "profile.ps1",
+        ".config/powershell/Microsoft.PowerShell_profile.ps1",
+    );
+
+    struct Installation {
+        fixture: Fixture,
+        copy: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Installation {
+        fn new() -> Self {
+            let fixture = Fixture::new();
+            uninstall_manager_path(&fixture);
+            let installation = Self {
+                copy: fixture.0.join("installed/shine"),
+                state: fixture.0.join("state"),
+                fixture,
+            };
+            installation.install(&installation.copy);
+            installation
+        }
+
+        fn command(&self, exe: &Path, shell: &str) -> Command {
+            let tools = self.fixture.0.join("tools");
+            let path = std::env::join_paths([tools, "/usr/bin".into(), "/bin".into()]).unwrap();
+            let mut command = self.fixture.configure(Command::new(exe));
+            command
+                .env("PATH", path)
                 .env("SHELL", shell)
-                .args(args)
+                .env_remove("SUDO_USER")
+                .env("XDG_CONFIG_HOME", self.fixture.0.join("home/.config"));
+            command
+        }
+
+        fn install(&self, dest: &Path) {
+            let out = self
+                .command(env!("CARGO_BIN_EXE_shine").as_ref(), ZSH.0)
+                .args(["self", "install", "--dest"])
+                .arg(dest)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap()
-        };
-        let copy = fixture.0.join("installed/shine");
-        run(
-            env!("CARGO_BIN_EXE_shine").as_ref(),
-            "/bin/zsh",
-            &["self", "install", "--dest", copy.to_str().unwrap()],
-        );
-        run(&copy, "/bin/zsh", &["completions", "install"]);
-        let managed = fixture.0.join("state/shell/profile.sh");
-        let mut contents = fs::read_to_string(&managed).unwrap();
-        assert!(contents.contains("COMPLETE=zsh"));
-        if edited {
-            contents.push_str("# personal edit\n");
-            fs::write(&managed, &contents).unwrap();
+            assert!(out.status.success(), "{out:?}");
         }
-        let preview = run(&copy, "/bin/bash", &["self", "uninstall", "--dry-run"]);
-        assert!(preview.contains("Last known installation"), "{preview}");
-        assert_eq!(
-            preview.contains("Retain modified Shell script"),
-            edited,
-            "{preview}"
-        );
-        assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
 
-        run(&copy, "/bin/bash", &["self", "uninstall", "--yes"]);
-        assert!(!copy.exists());
-        if edited {
-            assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
-        } else {
-            assert!(!managed.exists());
+        #[track_caller]
+        fn run(&self, shell: &str, args: &[&str]) -> String {
+            let out = self.command(&self.copy, shell).args(args).output().unwrap();
+            assert!(out.status.success(), "{shell} {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        fn completions(&self, profiles: &[Profile]) {
+            for &(shell, script, _) in profiles {
+                self.run(shell, &["completions", "install"]);
+                let contents = fs::read_to_string(self.state.join("shell").join(script)).unwrap();
+                if shell == ZSH.0 {
+                    assert!(contents.contains("COMPLETE=zsh"));
+                }
+            }
+        }
+
+        fn with_source_command() -> Self {
+            let install = Self::new();
+            let preset = install.state.join("presets/shell/demo");
+            fs::create_dir_all(&preset).unwrap();
+            fs::write(preset.join("demo.sh"), "# fixture; never executed\n").unwrap();
+            fs::write(
+                preset.join("shine.toml"),
+                "[[files]]\nsource = 'demo.sh'\ntarget = 'demo-run'\nneeds_source = true\n",
+            )
+            .unwrap();
+            install.run(ZSH.0, &["trust", "grant", "shell/demo/demo-run", "--yes"]);
+            install.run(ZSH.0, &["shell", "install", "demo/demo-run", "--yes"]);
+            install.completions(&[ZSH, FISH]);
+            install
+        }
+
+        fn uninstall(&self, shell: &str, remove: &[Profile], notice: Option<&str>) {
+            let personal = self.state.join("shell/personal-script");
+            fs::write(&personal, "# personal script\n").unwrap();
+            let snapshot = || {
+                ["state", "home", "tmp"].map(|dir| upgrade_tree_state(&self.fixture.0.join(dir)))
+            };
+            let before = snapshot();
+            let copy_mtime = || fs::metadata(&self.copy).unwrap().modified().unwrap();
+            let modified = copy_mtime();
+            let preview = self.run(shell, &["self", "uninstall", "--dry-run"]);
+            assert_eq!(snapshot(), before);
+            assert_eq!(copy_mtime(), modified);
+            assert_eq!(
+                preview.contains("Last known installation"),
+                !self.fixture.0.join("tools/shine").exists(),
+                "{preview}"
+            );
+            let notices: Vec<_> = preview
+                .lines()
+                .filter(|line| line.starts_with("Retain ") && line.contains(" Shell script:"))
+                .filter_map(|line| line.split_once(':').map(|(message, _)| message))
+                .collect();
+            assert_eq!(notices, notice.as_slice(), "{preview}");
+            let removals: Vec<_> = preview
+                .lines()
+                .filter(|line| {
+                    line.starts_with("Shell profile (") && line.ends_with("): would remove")
+                })
+                .collect();
+            assert_eq!(removals.len(), remove.len(), "{preview}");
+            for (_, name, _) in remove {
+                let suffix = format!("/shell/{name}): would remove");
+                assert!(
+                    removals.iter().any(|line| line.ends_with(&suffix)),
+                    "{preview}"
+                );
+            }
+            self.run(shell, &["self", "uninstall", "--yes"]);
+            assert!(!self.copy.exists());
+            assert_eq!(fs::read_to_string(personal).unwrap(), "# personal script\n");
+        }
+    }
+
+    fn check_removal(profiles: &[Profile], current: &str) {
+        let install = Installation::new();
+        install.completions(profiles);
+        install.uninstall(current, profiles, None);
+        assert_detached(&install, profiles);
+        for (_, name, _) in profiles {
+            assert!(!install.state.join("shell").join(name).exists());
+        }
+    }
+
+    #[test]
+    fn removes_previous_shell_script() {
+        check_removal(&[ZSH], FISH.0);
+        check_removal(&[FISH], ZSH.0);
+        check_removal(&[POWERSHELL], ZSH.0);
+    }
+
+    #[test]
+    fn removes_coexisting_scripts_once_each() {
+        check_removal(&[ZSH, FISH, POWERSHELL], FISH.0);
+    }
+
+    #[test]
+    fn bash_recognizes_only_unmodified_zsh_script_at_shared_path() {
+        check_removal(&[ZSH], "/bin/bash");
+        let install = Installation::new();
+        install.completions(&[ZSH]);
+        let path = install.state.join("shell/profile.sh");
+        let edited = format!("{}# personal edit\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &edited).unwrap();
+        install.uninstall("/bin/bash", &[], Some("Retain modified Shell script"));
+        assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn modified_noncurrent_script_keeps_shell_receipts() {
+        let install = Installation::with_source_command();
+        let script = install.state.join("shell/profile.sh");
+        let original = fs::read_to_string(&script).unwrap();
+        fs::write(&script, format!("{original}# personal edit\n")).unwrap();
+        check_preserved(&install, Some("Retain modified Shell script"));
+        assert_detached(&install, &[ZSH, FISH]);
+    }
+
+    #[test]
+    fn linked_scripts_keep_shell_receipts() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        for hard_link in [false, true] {
+            let install = Installation::with_source_command();
+            let script = install.state.join("shell/profile.sh");
+            let other = install.fixture.0.join("linked-original");
+            let notice = if hard_link {
+                fs::hard_link(&script, &other).unwrap();
+                "Retain shared or unverifiable Shell script"
+            } else {
+                fs::rename(&script, &other).unwrap();
+                symlink(&other, &script).unwrap();
+                "Retain linked Shell script"
+            };
+            check_preserved(&install, Some(notice));
+            assert_detached(&install, &[ZSH, FISH]);
+            if hard_link {
+                assert_eq!(
+                    fs::metadata(script).unwrap().ino(),
+                    fs::metadata(other).unwrap().ino()
+                );
+            } else {
+                assert_eq!(fs::read_link(script).unwrap(), other);
+            }
+        }
+    }
+
+    fn assert_detached(install: &Installation, profiles: &[Profile]) {
+        for (_, _, startup) in profiles {
+            let path = install.fixture.0.join("home").join(startup);
+            assert!(
+                !fs::read_to_string(path)
+                    .unwrap()
+                    .contains("# >>> shine >>>")
+            );
+        }
+    }
+
+    fn check_preserved(install: &Installation, notice: Option<&str>) {
+        let files = [
+            "shell/profile.sh",
+            "shell/config.fish",
+            "shell-manifest.toml",
+            "trust.toml",
+        ];
+        let read = || files.map(|path| fs::read(install.state.join(path)).unwrap());
+        let before = read();
+        install.uninstall(FISH.0, &[], notice);
+        assert_eq!(read(), before);
+    }
+
+    #[test]
+    fn surviving_copy_keeps_scripts_loaders_and_receipts() {
+        let install = Installation::with_source_command();
+        let other = install.fixture.0.join("tools/shine");
+        fs::copy(&install.copy, &other).unwrap();
+        let home = install.fixture.0.join("home");
+        let loaders = || [ZSH, FISH].map(|(_, _, startup)| fs::read(home.join(startup)).unwrap());
+        let before = loaders();
+        check_preserved(&install, None);
+        assert_eq!(loaders(), before);
+        assert!(other.is_file());
+    }
+
+    #[test]
+    fn rechecks_scripts_and_programs_after_waiting_for_locks() {
+        enum Change {
+            EditScript,
+            PathCopy,
+            RecordedCopy,
+        }
+        for change in [Change::EditScript, Change::PathCopy, Change::RecordedCopy] {
+            let install = Installation::new();
+            install.completions(&[ZSH]);
+            let state = &install.state;
+            let fixture = &install.fixture;
+            let script = state.join("shell/profile.sh");
+            let startup = fixture.0.join("home/.zshrc");
+            let loader = fs::read(&startup).unwrap();
+            // Hold a later lock and observe the previous one to synchronize after approval.
+            let (block, observe) = match change {
+                Change::PathCopy => (
+                    fixture.0.join("tmp/shine-admin.lockfile"),
+                    "self-install.lock",
+                ),
+                _ => (state.join("shell-lifecycle.lock"), "app-lifecycle.lock"),
+            };
+            let blocker = fs::File::options()
+                .create(true)
+                .append(true)
+                .open(block)
+                .unwrap();
+            blocker.try_lock().unwrap();
+            let probe = fs::File::open(state.join(observe)).unwrap();
+            let mut child = install
+                .command(&install.copy, FISH.0)
+                .args(["self", "uninstall", "--yes"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match probe.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Err(error) => panic!("checking {observe}: {error}"),
+                    Ok(()) => probe.unlock().unwrap(),
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "uninstall exited before locking"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "uninstall did not acquire {observe}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            match change {
+                Change::EditScript => fs::write(&script, "# personal edit\n").unwrap(),
+                Change::PathCopy => {
+                    fs::copy(&install.copy, fixture.0.join("tools/shine")).unwrap();
+                }
+                Change::RecordedCopy => install.install(&fixture.0.join("second/shine")),
+            }
+            let contents = fs::read(&script).unwrap();
+            let receipts = fs::read(state.join("self-installed.json")).unwrap();
+            drop(blocker);
+            let out = child.wait_with_output().unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            let expected = match change {
+                Change::EditScript => "differs from the generated script",
+                _ => "shared Shell installation changed during review",
+            };
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(expected),
+                "{out:?}"
+            );
+            assert!(
+                script.is_file(),
+                "script removed during stale uninstall: {out:?}"
+            );
+            assert_eq!(fs::read(script).unwrap(), contents);
+            assert_eq!(fs::read(startup).unwrap(), loader);
+            assert_eq!(
+                fs::read(state.join("self-installed.json")).unwrap(),
+                receipts
+            );
+            assert!(install.copy.is_file());
+            assert!(!state.join("shell-manifest.toml").exists());
+            assert!(!state.join("shell-operation-journal.toml").exists());
         }
     }
 }

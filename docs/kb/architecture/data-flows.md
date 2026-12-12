@@ -1939,8 +1939,12 @@ previews removal. A custom configuration directs the user to `shine clear serve`
 domain cleanup.
 Linked startup files are left for manual inspection. A verified Unix program in a directory
 the account cannot modify requires manual removal before domain cleanup. Apply uses each domain's approval, lock and recovery path.
-Shell removal waits for final confirmation and a fresh check that shared scripts can be removed.
-Its domain plan excludes account startup files. Final cleanup rechecks the remaining inventory,
-programs and startup edits under the domain and config locks, then removes verified copies last.
+Shell removal waits for final confirmation. Its plan excludes account startup files and covers
+generated scripts for all Shell types in the selected configuration. Core takes the App, Shell
+and self-install locks in that order and rebuilds the plan. After acquiring the transaction lock,
+the CLI rechecks the approved program inventory, startup edits and script hashes before Core writes
+the journal. The self-install lock stays held through Shell commit. Final cleanup rechecks the
+remaining inventory, programs and startup edits under the domain and config locks, then removes
+verified copies last.
 Both final inventories carry forward the exact cache scopes skipped by App removal.
 They still check other categories and all receipts. A retry starts with a fresh inventory. See [ADR 0165](../decisions/0165-self-uninstall.md).
