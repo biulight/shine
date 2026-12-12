@@ -1,5 +1,19 @@
 # Lessons Learned
 
+## 2026-12-13 — Keep Ubuntu eza key conversion retryable
+
+Writing directly to the APT keyring left an empty file after a failed download. On retry,
+GPG prompted before overwriting it, which failed without a terminal. Run GPG in batch mode
+with output redirected to a temporary file. Publish the key with mode `0644` only after both
+download and conversion succeed, and clean up the temporary file on exit.
+
+## 2026-12-13 — Preserve Sys fragment text inside command guards
+
+Indenting every line under `when_command` moved shell here-document and PowerShell here-string
+terminators and changed multiline values. Indent only generated integrations. Keep fragment
+text intact, separate the closing guard with a newline, and supply a no-op for empty or
+comment-only Bash and Zsh bodies. Exercise the composed text in a shell to catch parse errors.
+
 ## 2026-12-13 — Distinguish missing Broker sources from unreadable ones
 
 `Path::is_file()` silently skipped a directory or failed metadata lookup, allowing a policy

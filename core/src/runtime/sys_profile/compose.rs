@@ -143,25 +143,23 @@ async fn render_integration(
         return Err(external_profile_code_error(config, item_id, integration));
     }
 
-    if let Some(fragment) = &integration.fragment {
+    let body = if let Some(fragment) = &integration.fragment {
         let relative = Path::new("sys").join(os_id).join(fragment);
         let path = config.preset_path(&relative);
-        let body = if let Some(bytes) = config.preset_bytes(&relative) {
-            require_external_code_permission(config, &path, "profile fragment")?;
-            String::from_utf8(bytes).with_context(|| {
-                format!("sys profile fragment `{}` is not UTF-8", relative.display())
-            })?
-        } else {
-            bail!("sys profile fragment is missing: {}", path.display());
-        };
-        return Ok(guard_body(body, integration.when_command.as_deref(), shell));
-    }
-
-    let body = match shell {
-        SysShellKind::Bash | SysShellKind::Zsh => render_posix(integration, shell)?,
-        SysShellKind::Powershell => render_powershell(integration)?,
+        let bytes = config
+            .preset_bytes(&relative)
+            .with_context(|| format!("sys profile fragment is missing: {}", path.display()))?;
+        require_external_code_permission(config, &path, "profile fragment")?;
+        String::from_utf8(bytes).with_context(|| {
+            format!("sys profile fragment `{}` is not UTF-8", relative.display())
+        })?
+    } else {
+        match shell {
+            SysShellKind::Bash | SysShellKind::Zsh => render_posix(integration, shell)?,
+            SysShellKind::Powershell => render_powershell(integration)?,
+        }
     };
-    Ok(guard_body(body, integration.when_command.as_deref(), shell))
+    Ok(guard_body(body, integration, shell))
 }
 
 fn external_profile_code_error(
@@ -263,20 +261,39 @@ fn render_powershell(integration: &SysShellIntegration) -> Result<String> {
     bail!("empty PowerShell sys shell integration")
 }
 
-fn guard_body(body: String, command: Option<&str>, shell: SysShellKind) -> String {
-    let Some(command) = command else {
+fn guard_body(mut body: String, integration: &SysShellIntegration, shell: SysShellKind) -> String {
+    let Some(command) = integration.when_command.as_deref() else {
         return body;
     };
+    if integration.fragment.is_some() {
+        // Indentation changes multiline literals and can hide here-doc or here-string terminators.
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        // Bash requires a command even when the fragment contains only comments.
+        if shell != SysShellKind::Powershell
+            && body.lines().all(|line| {
+                let line = line.trim_start_matches([' ', '\t']);
+                line.is_empty() || line.starts_with('#')
+            })
+        {
+            body.push_str("  :\n");
+        }
+    } else {
+        let prefix = match shell {
+            SysShellKind::Bash | SysShellKind::Zsh => "  ",
+            SysShellKind::Powershell => "    ",
+        };
+        body = indent(&body, prefix);
+    }
     match shell {
         SysShellKind::Bash | SysShellKind::Zsh => format!(
-            "if command -v {} >/dev/null 2>&1; then\n{}fi\n",
+            "if command -v {} >/dev/null 2>&1; then\n{body}fi\n",
             posix_quote(command),
-            indent(&body, "  ")
         ),
         SysShellKind::Powershell => format!(
-            "if (Get-Command {} -ErrorAction SilentlyContinue) {{\n{}}}\n",
+            "if (Get-Command {} -ErrorAction SilentlyContinue) {{\n{body}}}\n",
             powershell_quote(command),
-            indent(&body, "    ")
         ),
     }
 }
@@ -356,12 +373,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renders_guarded_eval_with_runtime_shell() {
-        let rendered = render_posix(&integration(), SysShellKind::Zsh).unwrap();
-        let rendered = guard_body(rendered, Some("mise"), SysShellKind::Zsh);
-        assert!(rendered.contains("command -v 'mise'"));
-        assert!(rendered.contains("eval \"$('mise' 'activate' 'zsh')\""));
+    async fn render(shell: SysShellKind, command: Option<&str>, fragment: Option<&str>) -> String {
+        let mut item = integration();
+        item.shells = vec![shell];
+        item.when_command = command.map(str::to_owned);
+        let mut snapshot =
+            crate::runtime::PresetSnapshot::builder(crate::runtime::PresetSourceKind::Embedded);
+        let os = if shell == SysShellKind::Powershell {
+            "windows"
+        } else {
+            "ubuntu"
+        };
+        if let Some(body) = fragment {
+            item.eval_argv.clear();
+            item.fragment = Some("profile/tool".into());
+            snapshot = snapshot.file(format!("sys/{os}/profile/tool"), body.as_bytes().to_vec());
+        }
+        let config = SysProfileRuntimeConfig {
+            home_dir: "home".into(),
+            presets_dir: "presets".into(),
+            overlay_dir: None,
+            shell_type: shell.as_str().parse().unwrap(),
+            is_external_presets: false,
+            external_code_trusted: false,
+            snapshot: snapshot.build(),
+        };
+        render_integration(&config, os, "tool", &item, shell)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn guarded_eval_keeps_generated_indentation() {
+        assert_eq!(
+            render(SysShellKind::Zsh, Some("mise"), None).await,
+            "if command -v 'mise' >/dev/null 2>&1; then\n  eval \"$('mise' 'activate' 'zsh')\"\nfi\n"
+        );
+        assert_eq!(
+            render(SysShellKind::Powershell, Some("mise"), None).await,
+            "if (Get-Command 'mise' -ErrorAction SilentlyContinue) {\n    Invoke-Expression ((& 'mise' 'activate' 'pwsh') | Out-String)\n}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_fragment_preserves_powershell_here_string() {
+        let body = "$text = @'\nfirst\n\n\tsecond\n'@";
+        let shell = SysShellKind::Powershell;
+        assert_eq!(render(shell, None, Some(body)).await, body);
+        let guarded = render(shell, Some("Write-Output"), Some(body)).await;
+        assert_eq!(
+            guarded,
+            format!(
+                "if (Get-Command 'Write-Output' -ErrorAction SilentlyContinue) {{\n{body}\n}}\n"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_fragments_preserve_posix_syntax_values_and_command_checks() {
+        let body = "cat <<'END'\n  first\n\n\tsecond\nEND\nprintf '%s' 'third\nfourth'";
+        for shell in [SysShellKind::Bash, SysShellKind::Zsh] {
+            let guarded = render(shell, Some("printf"), Some(body)).await;
+            assert_eq!(
+                guarded,
+                format!("if command -v 'printf' >/dev/null 2>&1; then\n{body}\nfi\n")
+            );
+            assert_eq!(guarded, render(shell, Some("printf"), Some(body)).await);
+            let skipped = render(shell, Some("shine_absent_command"), Some("exit 42")).await;
+            let empty = render(shell, Some("printf"), Some("")).await;
+            let comment = render(shell, Some("printf"), Some("  # comment\n\t# another")).await;
+            let script = format!("{empty}{comment}{skipped}{guarded}\nprintf ' done'");
+            let output = match std::process::Command::new(shell.as_str())
+                .args(["-f", "-c", &script])
+                .env_remove("BASH_ENV")
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result.unwrap(),
+            };
+            assert!(output.status.success(), "{shell:?}: {output:?}");
+            assert_eq!(
+                output.stdout, b"  first\n\n\tsecond\nthird\nfourth done",
+                "{shell:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -437,14 +533,6 @@ mod tests {
             String::from_utf8(first).unwrap(),
             "base\n\n# shine sys/mise\neval mise\n"
         );
-    }
-
-    #[test]
-    fn powershell_placeholder_uses_pwsh() {
-        let mut value = integration();
-        value.shells = vec![SysShellKind::Powershell];
-        let rendered = render_powershell(&value).unwrap();
-        assert!(rendered.contains("'mise' 'activate' 'pwsh'"));
     }
 
     #[tokio::test]

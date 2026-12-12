@@ -153,7 +153,7 @@ aliases = { cat = "bat" }
 id = "eza"
 label = "eza"
 description = "Install the eza modern ls replacement."
-permissions = { schema_version = 1, administrator = true, filesystem = [{ access = ["execute"], base = "preset", path = "install/eza.sh" }], network = [{ scope = "any" }], commands = ["apt-get", "echo", "gpg", "sudo", "tee", "wget"] }
+permissions = { schema_version = 1, administrator = true, filesystem = [{ access = ["execute"], base = "preset", path = "install/eza.sh" }], network = [{ scope = "any" }], commands = ["apt-get", "echo", "gpg", "install", "mkdir", "mktemp", "rm", "sudo", "tee", "wget"] }
 
 detect = { kind = "command", command = "eza", version_args = ["--version"] }
 install = { kind = "script", path = "install/eza.sh" }

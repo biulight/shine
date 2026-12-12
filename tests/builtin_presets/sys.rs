@@ -450,6 +450,90 @@ async fn docker_bootstrap_skips_complete_packages_but_not_conflicts_or_partial_i
 
 #[cfg(unix)]
 #[test]
+fn eza_apt_installer_preserves_the_keyring_and_retries_without_a_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::temp_dir().join(format!("shine-eza-{}", uuid::Uuid::new_v4()));
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let script = home.join("eza.sh");
+    std::fs::write(
+        &script,
+        cli::presets::read_embedded_asset_bytes("sys/ubuntu/install/eza.sh").unwrap(),
+    )
+    .unwrap();
+    let keyring = home.join("keyring");
+    std::fs::write(&keyring, "previous key").unwrap();
+    for failure in ["download", "dearmor", "install", ""] {
+        let output = std::process::Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                r#"
+umask 077
+wget() {
+    printf 'armored key'
+    [ "$FAILURE" != download ] || return 42
+}
+gpg() {
+    [ "$*" = '--batch --dearmor' ] || return 91
+    [ "$(cat)" = 'armored key' ] || return 92
+    printf 'decoded key'
+    [ "$FAILURE" != dearmor ] || return 42
+}
+sudo() {
+    case "$*" in
+        'apt-get update'|'apt-get install -y gpg wget'|'mkdir -p /etc/apt/keyrings') ;;
+        'install -m 0644 '*)
+            [ "$5" = /etc/apt/keyrings/gierens.gpg ] || return 93
+            command install -m 0644 "$4" "$HOME/keyring" ;;
+        'tee /etc/apt/sources.list.d/gierens.list') command tee "$HOME/source" ;;
+        'apt-get install -y eza')
+            [ "$FAILURE" != install ] || return 42
+            touch "$HOME/installed" ;;
+        *) return 94 ;;
+    esac
+}
+source "$1"
+"#,
+                "eza-fixture",
+            ])
+            .arg(&script)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("FAILURE", failure)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if failure.is_empty() { 0 } else { 42 }),
+            "{failure}: {output:?}"
+        );
+        let published = matches!(failure, "install" | "");
+        assert_eq!(
+            std::fs::read_to_string(&keyring).unwrap(),
+            if published {
+                "decoded key"
+            } else {
+                "previous key"
+            }
+        );
+        assert_eq!(home.join("source").exists(), published);
+        assert_eq!(home.join("installed").exists(), failure.is_empty());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+    assert_eq!(
+        std::fs::metadata(keyring).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn yazi_apt_installer_uses_signed_stable_packages_and_stops_on_failure() {
     let root = std::env::temp_dir().join(format!("shine-yazi-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
