@@ -204,7 +204,9 @@ required contract remains non-ready. Shell/Sys defaults resolve per target befor
 
 Core classifies triggered App, Shell and Sys executable entries independently of permission fields.
 The compatible v2 unrestricted identity is an author statement and cannot alter classification.
-The `preset` trust target enumerates current requirements and persists separate per-target grants.
+The `preset` trust target enumerates current requirements before persisting separate per-target grants.
+A missing current-platform Sys manifest contributes no targets. If the manifest is present, its
+load errors stop both inspection and enrollment before any grants are written.
 Snapshot grants bind the complete effective category files, bytes, executable flags and source layers. An explicit
 `--development` grant binds the target/capability and current local source-root/layer
 identity while allowing content changes. Schema v1 grants require review again.

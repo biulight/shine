@@ -139,6 +139,22 @@ describe("Surge profile artifact", () => {
     expect(second.changed).toBe(false);
   });
 
+  test("moves duplicate managed operands while retaining other operands and standalone comments", async () => {
+    const profile = await makeProfile(
+      '[Proxy]\n#!include "local-proxies.conf", first.conf ,\tsecond.conf, local-proxies.conf // upstream\n' +
+      '[Proxy Group]\n#!include groups.conf\n[Rule]\n#!include local-rules.conf  # keep this note\n',
+    );
+    await applyProfileArtifact("build", profile);
+    expect(await readFile(profile, "utf8")).toContain(
+      "#!include first.conf ,\tsecond.conf, local-proxies.conf // upstream",
+    );
+    await applyProfileArtifact("unbuild", profile);
+    expect(await readFile(profile, "utf8")).toBe(
+      "[Proxy]\n#!include first.conf ,\tsecond.conf // upstream\n" +
+      "[Proxy Group]\n#!include groups.conf\n[Rule]\n  # keep this note\n",
+    );
+  });
+
   test("build refuses to replace a symbolic-link profile", async () => {
     const profile = await makeProfile(
       "[Proxy]\n#!include proxies.conf\n[Proxy Group]\n#!include groups.conf\n[Rule]\n#!include rules.conf\n",

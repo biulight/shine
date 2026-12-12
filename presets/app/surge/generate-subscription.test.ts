@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   SUBSCRIPTION_USER_AGENT,
   convertSubscription,
@@ -137,6 +140,53 @@ describe("Surge subscription conversion", () => {
 
     expect(result.output).toContain("Same = ss");
     expect(result.output).toContain("Same (2) = ss");
+  });
+
+  test.each([
+    {
+      scenario: "generated suffix followed by the same literal name",
+      input: [[1, "HK"], [2, "HK"], [3, "HK (2)"]],
+      names: ["HK", "HK (2)", "HK (2) (2)"],
+      stderr: "",
+    },
+    {
+      scenario: "literal suffix before a repeated base name",
+      input: [[1, "HK"], [2, "HK (2)"], [3, "HK"]],
+      names: ["HK", "HK (2)", "HK (3)"],
+      stderr: "",
+    },
+    {
+      scenario: "duplicate connections reserve neither names nor suffixes",
+      input: [[1, "HK"], [1, "Tokyo"], [2, "Tokyo"], [2, "HK"], [3, "HK"]],
+      names: ["HK", "Tokyo", "HK (2)"],
+      stderr: "surge subscription: imported 3; skipped vless=0, unsupported=0, invalid=0, duplicate=2\n",
+    },
+  ] as const)("generator entry point: $scenario", async ({ input, names, stderr }) => {
+    const dir = await mkdtemp(join(tmpdir(), "shine-surge-subscription-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const preload = join(dir, "offline-fetch.js");
+    await writeFile(preload, `
+      globalThis.fetch = async (url) => {
+        const response = new Response(process.env.TEST_SUBSCRIPTION);
+        Object.defineProperty(response, "url", { value: String(url) });
+        return response;
+      };
+    `);
+    const uris = input.map(([id, name]) =>
+      `trojan://fixture@node${id}.example:443#${encodeURIComponent(name)}`
+    );
+    const result = Bun.spawnSync({
+      cmd: [process.execPath, "--preload", preload, join(import.meta.dir, "generate-subscription.ts")],
+      cwd: dir,
+      env: { SURGE_SUBSCRIPTION_URL: "https://provider.invalid/list", TEST_SUBSCRIPTION: subscription(...uris) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.toString()).toBe(stderr);
+    expect(result.stdout.toString()).toBe(names.map((name, i) =>
+      `${name} = trojan, node${i + 1}.example, 443, password=fixture\n`
+    ).join(""));
   });
 
   test("rejects configuration delimiters and control characters in remote fields", () => {

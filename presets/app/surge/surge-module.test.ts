@@ -52,6 +52,33 @@ async function fixture(shape: typeof inventoryShapes[number] = "with modules") {
 }
 
 describe("Surge native General module", () => {
+  test("artifact apply and remove preserve include operands and comments byte for byte", async () => {
+    const f = await fixture();
+    const url = '"https://provider.invalid/list?groups=HK,JP"';
+    const original = [
+      "\uFEFF[Proxy]",
+      `#!include ${url}`,
+      "[Proxy Group] # provider groups",
+      "#!include provider.conf # upstream",
+      "[Rule]",
+      '#!include\trules.conf ,\t"other, # rules.conf"  ; keep this',
+    ].join("\r\n");
+    const expected = original
+      .replace(url, `${url}, local-proxies.conf`)
+      .replace("provider.conf #", "provider.conf, local-proxy-groups.conf #")
+      .replace("include\trules.conf", "include\tlocal-rules.conf, rules.conf");
+    const before = Buffer.from(original);
+    await writeFile(f.profile, before);
+    await f.run("unbuild");
+    expect(await readFile(f.profile)).toEqual(before);
+    await f.run("build");
+    expect(await readFile(f.profile)).toEqual(Buffer.from(expected));
+    await f.run("build");
+    expect(await readFile(f.profile)).toEqual(Buffer.from(expected));
+    await f.run("unbuild");
+    expect(await readFile(f.profile)).toEqual(before);
+  });
+
   test("raw inventory matches the exact name in summary and detailed responses", () => {
     const other = "shine-general-other";
     expect(generalModuleState(JSON.stringify({ available: [other], enabled: [other] }))).toBeUndefined();

@@ -1,5 +1,23 @@
 # Lessons Learned
 
+## 2026-12-12 — Reserve final Surge subscription node names
+
+A generated `HK (2)` can collide with a provider's literal `HK (2)` in either input order.
+Allocate names after connection-signature deduplication and check each candidate against
+all names already emitted. Skipped connections consume neither names nor suffix numbers.
+
+## 2026-12-12 — Propagate Sys manifest errors during whole-preset trust review
+
+Ignoring a Sys manifest parse failure let `trust inspect preset` report an incomplete inventory
+and `trust grant preset --yes` authorize the Shell requirements collected before the error.
+Use the optional Sys loader so only a missing current-platform manifest skips Sys enumeration.
+
+## 2026-12-12 — Preserve the original text of Surge include directives
+
+Splitting on every comma changed quoted subscription URLs. Appending at the end of a line
+placed local references inside trailing comments. Scan operand boundaries once per directive
+and use the original text for all references and delimiters that the artifact keeps.
+
 ## 2026-12-12 — Derive the native recipients shown by identity list
 
 One identity file can contain several native keys or omit public comments entirely. An old

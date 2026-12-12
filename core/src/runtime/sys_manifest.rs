@@ -131,7 +131,8 @@ impl<H> CoreRuntime<H> {
         let Some(bytes) = self.presets().get(&manifest_path) else {
             return Ok(None);
         };
-        let content = std::str::from_utf8(bytes).context("sys manifest must be UTF-8")?;
+        let content =
+            std::str::from_utf8(bytes).with_context(|| format!("{manifest_path} must be UTF-8"))?;
         let manifest =
             parse_sys_manifest(content).with_context(|| format!("parsing {manifest_path}"))?;
         // This path is presentation-only until an executing path explicitly

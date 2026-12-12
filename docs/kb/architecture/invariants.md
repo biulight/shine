@@ -1278,7 +1278,8 @@ bugs. Check this list before changing the modules named in each entry.
 - **The Surge profile artifact treats `SURGE_PROFILE` as a user-owned file.**
   `profile-artifact.ts` rejects symlinks and invalid UTF-8, computes the full
   desired content before writing, replaces through a same-directory temporary
-  file, and preserves mode and per-line endings. A missing patchable
+  file, and preserves mode and per-line endings. Include edits preserve quoted operands, untouched
+  separators and trailing comments byte for byte. A missing patchable
   `#!include` is an error, never a successful no-op. Keep parsing and filesystem
   behavior shared by build and teardown; do not duplicate it in an overlay.
   Missing, unmatched, or nested legacy proxy-group markers fail before any write; an unterminated

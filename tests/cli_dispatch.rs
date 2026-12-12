@@ -4101,6 +4101,72 @@ fn shell_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
     }
 }
 
+#[tokio::test]
+async fn preset_trust_requires_complete_current_os_requirements_before_granting() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let presets = state.join("presets");
+    let shell = presets.join("shell/demo");
+    fs::create_dir_all(&shell).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    let mut metadata = String::from("metadata_schema_version=2\n");
+    for name in ["tool", "kept"] {
+        metadata.push_str(&format!(
+            "[[files]]\nsource='{name}.{ext}'\ntarget='{name}'\n"
+        ));
+        fs::write(shell.join(format!("{name}.{ext}")), "# fixture\n").unwrap();
+    }
+    fs::write(shell.join("shine.toml"), metadata).unwrap();
+
+    let os = cli::sys::detect_os_id().await.unwrap();
+    let sys = presets.join("sys").join(&os);
+    let manifest = sys.join("shine.toml");
+    let profile_target = format!("sys/profile/{os}");
+    let inspect = ["trust", "inspect", "preset"];
+    let inspect_ok = || String::from_utf8(fixture.run_expect_code(&inspect, 0).stdout).unwrap();
+    let missing = inspect_ok();
+    assert!(
+        missing.contains("shell/demo/tool") && !missing.contains(&profile_target),
+        "{missing}"
+    );
+
+    fs::create_dir_all(sys.join("profile")).unwrap();
+    fs::write(sys.join(format!("profile/base.pre.{ext}")), "# fixture\n").unwrap();
+    fs::write(&manifest, "version=2\nitems=[]\n").unwrap();
+    let valid = inspect_ok();
+    assert!(
+        valid.contains("shell/demo/tool") && valid.contains(&profile_target),
+        "{valid}"
+    );
+
+    fs::write(&manifest, "version=2\nitems=[\n").unwrap();
+    let assert_manifest_error = |args: &[&str], cause: &str| {
+        let failure = fixture.run_expect_code(args, 1);
+        let error = String::from_utf8(failure.stderr).unwrap();
+        assert!(error.contains(&format!("sys/{os}/shine.toml")), "{error}");
+        assert!(error.contains(cause), "{error}");
+    };
+    let grant = ["trust", "grant", "preset", "--yes"];
+    let store = state.join("trust.toml");
+    assert_manifest_error(&inspect, "unclosed array");
+    assert_manifest_error(&grant, "unclosed array");
+    assert!(!store.exists());
+
+    fixture.run_expect_code(&["trust", "grant", "shell/demo/kept", "--yes"], 0);
+    let before = fs::read_to_string(&store).unwrap();
+    let saved: shine_core::trust::TrustStoreV1 = toml::from_str(&before).unwrap();
+    assert_eq!(saved.grants.len(), 1);
+    assert_eq!(saved.grants[0].target, "shell/demo/kept");
+    assert_manifest_error(&grant, "unclosed array");
+    assert_eq!(fs::read_to_string(&store).unwrap(), before);
+
+    fs::write(&manifest, b"version=2\n#\xff\n").unwrap();
+    assert_manifest_error(&inspect, "must be UTF-8");
+    assert_manifest_error(&grant, "must be UTF-8");
+    assert_eq!(fs::read_to_string(store).unwrap(), before);
+}
+
 #[test]
 fn trust_list_and_revoke_escape_display_without_changing_stored_target_identity() {
     use shine_core::plan::{PermissionSetV1, SnapshotDigestV1};
