@@ -1527,6 +1527,176 @@ fn installed_app_queries_include_new_files_with_only_a_private_receipt() {
     assert!(!state.join("app-secret-fingerprint.key").exists());
 }
 
+fn secret_update_fixture() -> (Fixture, impl Fn(bool)) {
+    let mut f = Fixture::new();
+    if cfg!(unix) {
+        f.0 = f.0.canonicalize().unwrap();
+    }
+    let state = f.0.join("state");
+    let preset = state.join("presets/app/demo");
+    fs::create_dir(&preset).unwrap();
+    fs::write(preset.join("shine.workspace.toml"),
+        "version=3\n[env]\ndefault_mode='prod'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='key'\n").unwrap();
+    fs::write(preset.join("key.enc"), "not decryptable").unwrap();
+    let configure = move |auto: bool| {
+        fs::write(preset.join("shine.toml"), format!(
+            "metadata_schema_version=3\ndest='~/service'\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='prod'\nauto_decrypt={auto}\n"
+        )).unwrap();
+    };
+    configure(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    (f, configure)
+}
+
+#[test]
+fn secret_update_checks_follow_auto_decrypt_without_releasing_files() {
+    let (f, configure) = secret_update_fixture();
+    let state = f.0.join("state");
+    let target = f.0.join("home/service/key");
+    let receipt = f.app_manifest_bytes();
+    let check = |args: &[&str], expected: &str| {
+        let out = f.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(text.contains(expected), "{args:?} {text}");
+        for wrong in [
+            "partial install",
+            "user-modified",
+            "shine install app/demo",
+            "private-marker",
+        ] {
+            assert!(
+                !text.contains(wrong) && !String::from_utf8_lossy(&out.stderr).contains(wrong),
+                "{args:?} {out:?}"
+            );
+        }
+        assert_eq!(f.app_manifest_bytes(), receipt);
+        for name in [
+            "app-secret-manifest.json",
+            "app-secret-operation.json",
+            "app-secret-fingerprint.key",
+        ] {
+            assert!(!state.join(name).exists(), "{args:?} {name}");
+        }
+        text
+    };
+    check(&["update"], "Nothing to update");
+    check(&["update", "--verbose"], "manual export");
+    check(&["app", "info", "demo"], "manual export");
+    assert!(!target.exists());
+    configure(true);
+    for (exists, expected) in [(false, "pending creation"), (true, "verification required")] {
+        if exists {
+            fs::write(&target, "private-marker").unwrap();
+        }
+        for args in [
+            &["update"][..],
+            &["update", "--verbose"],
+            &["update", "--diff"],
+            &["update", "--verbose", "--diff", "--run-generators"],
+            &["update", "app/demo"],
+            &["update", "app/demo/secret:key", "--diff"],
+            &["info", "app/demo/secret:key", "--verbose", "--diff"],
+            &["app", "info", "demo", "--diff"],
+        ] {
+            let text = check(args, expected);
+            assert!(
+                !text.contains("Nothing to update") && !text.contains("No update available"),
+                "{text}"
+            );
+            if exists {
+                if args[0] == "update" && args.contains(&"--verbose") {
+                    assert!(text.contains("1 requiring verification"), "{text}");
+                }
+                assert!(
+                    !text.contains("pending creation")
+                        && text.contains("only if")
+                        && !text.contains("update available")
+                        && !text.contains("to apply updates"),
+                    "{text}"
+                );
+                assert_eq!(fs::read(&target).unwrap(), b"private-marker");
+            } else {
+                assert!(!target.exists());
+            }
+        }
+    }
+    // A conditional adoption must not hide an independent update in the same category.
+    fs::write(state.join("presets/app/demo/key.enc"), "rotated ciphertext").unwrap();
+    let mixed = check(&["update", "--diff"], "verification required");
+    assert!(
+        mixed.contains("shine upgrade app/demo") && mixed.contains("key.enc"),
+        "{mixed}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"private-marker");
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_update_checks_preserve_managed_files_receipts_and_local_edits() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (f, configure) = secret_update_fixture();
+    let state = f.0.join("state");
+    let target = f.0.join("home/service/key");
+    let private = state.join("app-secret-manifest.json");
+    let key = state.join("app-secret-fingerprint.key");
+    let original = b"private-marker";
+    let fingerprint =
+        shine_core::runtime::secret_files::keyed_fingerprint(&[7; 32], original).unwrap();
+    fs::write(&target, original).unwrap();
+    let meta = fs::metadata(&target).unwrap();
+    let store = serde_json::json!({"version":2,"entries":[{
+        "category":"demo", "source":"key.enc", "target":target, "source_version":"earlier",
+        "fingerprint":fingerprint, "permissions":{"mode":0o600, "uid":meta.uid(), "gid":meta.gid()}
+    }]})
+    .to_string();
+    fs::write(&private, &store).unwrap();
+    fs::write(&key, [7; 32]).unwrap();
+    for path in [&target, &key, &private] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let receipt = f.app_manifest_bytes();
+    let check = |args: &[&str], expected: &str| {
+        let before = fs::read(&target).ok();
+        let out = f.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(text.contains(expected), "{args:?} {text}");
+        for marker in ["private-marker", &fingerprint] {
+            assert!(
+                !text.contains(marker) && !String::from_utf8_lossy(&out.stderr).contains(marker)
+            );
+        }
+        assert_eq!(fs::read(&target).ok(), before);
+        assert_eq!(fs::read(&key).unwrap(), [7; 32]);
+        assert_eq!(fs::read_to_string(&private).unwrap(), store);
+        assert_eq!(f.app_manifest_bytes(), receipt);
+        assert!(!state.join("app-secret-operation.json").exists());
+    };
+    configure(true);
+    check(&["update"], "shine upgrade app/demo");
+    check(&["update", "--diff"], "managed secret update pending");
+    check(&["update", "app/demo"], "managed secret update pending");
+    check(
+        &["info", "app/demo/secret:key", "--verbose", "--diff"],
+        "redacted",
+    );
+    configure(false);
+    check(&["update"], "Nothing to update");
+    check(&["update", "app/demo"], "No update available");
+    configure(true);
+    fs::write(&target, "edited-private-marker").unwrap();
+    check(&["update", "--diff"], "user modified");
+    check(&["update", "app/demo"], "user modified");
+    fs::remove_file(&target).unwrap();
+    check(&["update", "--verbose"], "managed secret file missing");
+    check(&["update", "app/demo"], "managed secret file missing");
+    configure(false);
+    check(&["app", "info", "demo"], "automatic decryption disabled");
+    let out = f.run(&["app", "info", "demo"]);
+    assert!(!stdout(&out).contains("shine install app/demo"), "{out:?}");
+}
+
 #[test]
 fn installed_inventory_is_independent_of_unrelated_app_metadata() {
     let f = Fixture::new();

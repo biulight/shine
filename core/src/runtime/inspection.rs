@@ -81,6 +81,8 @@ pub struct AppFileInspection {
     pub status: InspectionFileStatus,
     pub category_install_blocked: bool,
     pub manual: Option<ManualGeneratorGuidance>,
+    /// Local-only secret state. Never carries plaintext or fingerprints.
+    pub secret: Option<super::secret_files::SecretFileState>,
     pub manifest_entry: Option<AppEntry>,
     pub desired_content: Option<Vec<u8>>,
     pub current_content: Option<Vec<u8>>,

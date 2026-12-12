@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-12 — Account for private resources in App update checks
+
+Enabling automatic decryption alone can add a pending step while both auxiliary files remain
+current. Include secret assessments in lifecycle outcomes even without an ordinary file receipt.
+Keep conditional adoption distinct from creation and report manual export without suggesting
+reinstallation. Check the same category with an independent pending update as well.
+
 ## 2026-12-12 — Check manual refresh eligibility separately from file differences
 
 An evaluated manual generator could suggest refresh for a new file or a changed destination.

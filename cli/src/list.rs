@@ -160,6 +160,7 @@ mod tests {
             status_text: "up-to-date",
             file_status,
             upgrade_available: file_status == FileStatus::UpdateAvail,
+            verification_only: false,
             refresh_sources: Vec::new(),
         }
     }

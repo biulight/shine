@@ -63,7 +63,9 @@ bugs. Check this list before changing the modules named in each entry.
 - **App secret observation is explicit.** Status for a declared secret file requires a
   fingerprint and private-state reader. Inventory and recovery may establish absent state
   through Host metadata. Existing private state requires its reader. A frontend with only
-  secret observation cannot decrypt or commit secret resources
+  secret observation cannot decrypt or commit secret resources. Native inspection checks
+  unowned targets and rollback paths without generating a key. A pending verification grants
+  no ownership and carries no predicted write effects
   ([ADR 0174](../decisions/0174-app-secret-observation.md)).
 - **Incomplete observations and profile attention keep their CLI meaning.** A failed release
   check cannot produce an unqualified `Nothing to update` footer. Explicit Sys profile commands

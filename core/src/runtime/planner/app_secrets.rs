@@ -1,6 +1,8 @@
 //! Secret planning observes keyed fingerprints, never decrypted desired content.
 use super::*;
-use crate::runtime::secret_files::managed::{matches, rollback_path, source_version};
+use crate::runtime::secret_files::managed::{
+    SecretFileState, matches, rollback_path, source_version,
+};
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_secrets(
@@ -43,36 +45,45 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     format!("secret-source:{}/{resource}", category.name),
                     &version,
                 )?;
-                let (action, diagnostic) = if target.starts_with(&self.context().shine_dir)
-                    || manifest.entries.iter().any(|e| {
-                        e.claimed_paths().any(|p| {
-                            crate::runtime::secret_files::path_key(p)
-                                == crate::runtime::secret_files::path_key(&target)
-                        })
-                    })
-                    || previous.is_some_and(|e| e.target != target)
-                    || store.entries.iter().any(|e| {
-                        crate::runtime::secret_files::path_key(&e.target)
-                            == crate::runtime::secret_files::path_key(&target)
-                            && (e.category != category.name || e.source != file.source)
-                    }) {
-                    (PlanActionV1::Blocked, "app_secret_destination_conflict")
+                let change = if self.secret_destination_conflict(
+                    manifest,
+                    store,
+                    &category.name,
+                    file,
+                    &target,
+                    previous,
+                ) {
+                    SecretFileState::Conflict
                 } else if !file.auto_decrypt {
-                    (PlanActionV1::None, "app_secret_manual_export")
+                    SecretFileState::Manual
                 } else if rollback_state.is_some() {
-                    (PlanActionV1::Blocked, "app_secret_rollback_occupied")
-                } else if let (Some(entry), Some(current)) = (previous, current.as_ref()) {
-                    if !matches(entry, current) && !request.force {
-                        (PlanActionV1::Preserve, "app_secret_user_modified")
-                    } else if matches(entry, current) && entry.source_version == version {
-                        (PlanActionV1::None, "app_secret_current")
-                    } else {
-                        (PlanActionV1::Update, "app_secret_decrypt_update")
-                    }
-                } else if previous.is_none() && current.is_some() {
-                    (PlanActionV1::Update, "app_secret_adopt_only_if_equal")
+                    SecretFileState::RollbackOccupied
+                } else if let Some(entry) = previous {
+                    SecretFileState::owned(entry, current.as_ref(), Some(&version))
                 } else {
-                    (PlanActionV1::Create, "app_secret_decrypt_create")
+                    SecretFileState::unowned(current.is_some())
+                };
+                let change = match change {
+                    SecretFileState::Modified if request.force => SecretFileState::Update,
+                    other => other,
+                };
+                let action = match change {
+                    SecretFileState::Conflict | SecretFileState::RollbackOccupied => {
+                        PlanActionV1::Blocked
+                    }
+                    SecretFileState::Manual
+                    | SecretFileState::Current
+                    | SecretFileState::Missing {
+                        auto_decrypt: false,
+                    } => PlanActionV1::None,
+                    SecretFileState::Modified => PlanActionV1::Preserve,
+                    SecretFileState::Update | SecretFileState::Verify => PlanActionV1::Update,
+                    SecretFileState::Create | SecretFileState::Missing { auto_decrypt: true } => {
+                        PlanActionV1::Create
+                    }
+                    SecretFileState::NotInstalled => {
+                        unreachable!("only selected categories are planned")
+                    }
                 };
                 if matches!(action, PlanActionV1::Create | PlanActionV1::Update) {
                     self.secret_plan_permissions(permissions, &category.name, &target, false);
@@ -106,7 +117,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 steps.push(
                     PlanStepV1::new(format!("app/{}", category.name), Some(resource), action)
-                        .with_diagnostic_code(diagnostic),
+                        .with_diagnostic_code(change.diagnostic()),
                 );
             }
         }

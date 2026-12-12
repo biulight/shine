@@ -478,6 +478,8 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
 
 fn app_update_visible(file: &collect::AppInfoFile) -> bool {
     file.manual.is_some()
+        || (file.secret.is_some()
+            && matches!(file.status, FileStatus::Missing | FileStatus::UserModified))
         || matches!(
             file.status,
             FileStatus::UpdateAvail | FileStatus::DestinationConflict
@@ -500,6 +502,8 @@ fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
         Some(&file.destination),
     ) {
         println!("  !  {}  user modified; relocation skipped", label);
+    } else if file.secret == Some(shine_core::runtime::secret_files::SecretFileState::Verify) {
+        println!("  !  {label}");
     } else if file.status == FileStatus::DestinationConflict {
         println!("  !  {}  destination occupied", label);
     } else {
@@ -517,6 +521,9 @@ fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
         );
     }
     if let Some(hint) = file.manual_hint() {
+        println!("     {hint}");
+    }
+    if let Some(hint) = file.secret.and_then(crate::status::secret_file_notice) {
         println!("     {hint}");
     }
 }

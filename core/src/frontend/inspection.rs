@@ -7,6 +7,7 @@ use crate::digest::sha256_hex;
 use crate::lifecycle::{
     LifecycleEffect, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
 };
+use crate::runtime::secret_files::SecretFileState;
 use crate::runtime::{
     AppFileInspection, AppInspectionOptions, AppInstallBlocker, FileSystemHost,
     InspectionChange as UpdateChange, InspectionFileStatus as FileStatus, PrivilegedFileSystemHost,
@@ -460,7 +461,10 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 .changes
                 .iter()
                 .any(|change| matches!(change, UpdateChange::NewFile { .. }));
-        if manifest_owned || inspection.status == FileStatus::DestinationConflict {
+        if manifest_owned
+            || inspection.secret.is_some()
+            || inspection.status == FileStatus::DestinationConflict
+        {
             let target = format!("app/{}", category.name);
             let resource = Some(inspection.file.source_rel.display().to_string());
             let manual = &inspection.manual;
@@ -473,6 +477,7 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 )),
                 FileStatus::UpdateAvail => {
                     let effects = match manual {
+                        _ if inspection.secret == Some(SecretFileState::Verify) => Vec::new(),
                         Some(guide) if guide.operation().is_none() => Vec::new(),
                         Some(ManualGeneratorGuidance::ReceiptRelocation { .. }) => {
                             vec![LifecycleEffect::ReceiptWritePreviewed]
@@ -516,6 +521,21 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                     LifecycleOutcomeV1::new(target, resource, LifecycleStatus::Failed, [])
                         .with_diagnostic_code("app_generator_trust_required"),
                 ),
+                FileStatus::Missing
+                    if matches!(
+                        inspection.secret,
+                        Some(SecretFileState::Missing {
+                            auto_decrypt: false
+                        })
+                    ) =>
+                {
+                    Some(LifecycleOutcomeV1::new(
+                        target,
+                        resource,
+                        LifecycleStatus::Skipped,
+                        [],
+                    ))
+                }
                 FileStatus::Missing => Some(LifecycleOutcomeV1::new(
                     target,
                     resource,
@@ -540,7 +560,10 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 ),
                 FileStatus::NotInstalled | FileStatus::Partial => None,
             };
-            if let Some(outcome) = outcome {
+            if let Some(mut outcome) = outcome {
+                if let Some(secret) = inspection.secret {
+                    outcome = outcome.with_diagnostic_code(secret.diagnostic());
+                }
                 lifecycle.push(outcome);
             }
         }

@@ -15,6 +15,7 @@ use anyhow::Result;
 use shine_core::frontend::{InspectionOperationV1, app_update_operation};
 use shine_core::lifecycle::LifecycleResultV1;
 use shine_core::runtime::AppFileInspection;
+use shine_core::runtime::secret_files::SecretFileState;
 
 // ---------------------------------------------------------------------------
 // Shared row types
@@ -22,6 +23,27 @@ use shine_core::runtime::AppFileInspection;
 
 pub(crate) use shine_core::runtime::InspectionChange as UpdateChange;
 pub use shine_core::runtime::InspectionFileStatus as FileStatus;
+
+pub(crate) fn secret_file_notice(
+    state: shine_core::runtime::secret_files::SecretFileState,
+) -> Option<&'static str> {
+    use shine_core::runtime::secret_files::SecretFileState::*;
+    Some(match state {
+        Manual => "manual export (automatic decryption disabled)",
+        Create => "pending creation after approval and decryption",
+        Verify => {
+            "verification required (upgrade can adopt this file only if the decrypted content matches)"
+        }
+        Update => "managed secret update pending",
+        Modified => "user modified (file preserved)",
+        Missing { auto_decrypt: true } => "managed secret file missing",
+        Missing {
+            auto_decrypt: false,
+        } => "managed secret file missing (automatic decryption disabled)",
+        RollbackOccupied => "secret rollback path occupied",
+        NotInstalled | Current | Conflict => return None,
+    })
+}
 
 pub(crate) fn app_file_label(category: &str, file: &crate::apps::AppFile) -> String {
     file.display_name
@@ -54,6 +76,7 @@ pub struct AppRow {
     pub file_status: FileStatus,
     /// This row contains desired changes that ordinary App upgrade can apply.
     pub(crate) upgrade_available: bool,
+    pub(crate) verification_only: bool,
     /// Manual-generator sources whose evaluated desired content differs from
     /// the installed receipt and therefore require explicit App refresh.
     pub(crate) refresh_sources: Vec<String>,
@@ -106,7 +129,12 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                 } else {
                     label.clone()
                 };
-                let (sym, status_text) = app_status_presentation(inspection.status);
+                let verification_only = inspection.secret == Some(SecretFileState::Verify);
+                let (sym, status_text) = if verification_only {
+                    ("!", "verification required")
+                } else {
+                    app_status_presentation(inspection.status)
+                };
                 let upgrade_available = is_upgrade_available(inspection);
                 let refresh_sources = manual_refresh_sources(std::iter::once(inspection));
                 rows.push(AppRow {
@@ -125,6 +153,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                         !refresh_sources.is_empty(),
                     ),
                     file_status: inspection.status,
+                    verification_only,
                     upgrade_available,
                     refresh_sources,
                 });
@@ -142,7 +171,16 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
             } else {
                 None
             };
-            let (sym, status_text) = app_status_presentation(status);
+            let verification_only = status == FileStatus::UpdateAvail
+                && files
+                    .iter()
+                    .filter(|file| file.status == FileStatus::UpdateAvail)
+                    .all(|file| file.secret == Some(SecretFileState::Verify));
+            let (sym, status_text) = if verification_only {
+                ("!", "verification required")
+            } else {
+                app_status_presentation(status)
+            };
             let upgrade_available = files.iter().any(|file| is_upgrade_available(file));
             let refresh_sources = manual_refresh_sources(files.iter().copied());
             rows.push(AppRow {
@@ -164,6 +202,7 @@ pub(crate) async fn build_app_rows_with_lifecycle_options(
                     )
                 },
                 file_status: status,
+                verification_only,
                 upgrade_available,
                 refresh_sources,
             });
@@ -252,7 +291,8 @@ pub(crate) fn render_manual_guidance(
 }
 
 fn is_upgrade_available(inspection: &shine_core::runtime::AppFileInspection) -> bool {
-    app_update_operation(inspection) == Some(InspectionOperationV1::Upgrade)
+    inspection.secret != Some(SecretFileState::Verify)
+        && app_update_operation(inspection) == Some(InspectionOperationV1::Upgrade)
 }
 
 fn manual_refresh_sources<'a>(

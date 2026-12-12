@@ -202,12 +202,18 @@ fn write_private(
     result
 }
 impl SecretFileObservation for Provider {
-    fn observe(&self, path: &Path) -> Result<Option<SecretObservation>> {
+    fn exists(&self, path: &Path) -> Result<bool> {
         check(path)?;
         match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            _ => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    fn observe(&self, path: &Path) -> Result<Option<SecretObservation>> {
+        if !self.exists(path)? {
+            return Ok(None);
         }
         let (file, bytes) = filesystem::read_file(path, MAX_FILE)?;
         #[cfg(unix)]

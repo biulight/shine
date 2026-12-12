@@ -13,6 +13,12 @@ commit → unchanged rollback cleanup. Ordinary lifecycle hooks receive only cha
 status. Read-only inspection passes no plaintext into presentation. File export shares release
 requests and crypto but retains exclusive creation and no App receipt. See [ADR 0158](../decisions/0158-managed-app-secret-files-and-file-broker.md).
 
+For installed categories, inspection and planning share destination conflict, ownership and
+source-version checks. Without a private receipt, disabled automatic decryption means manual
+export. When enabled, the native observer checks path presence without reading plaintext.
+An absent target needs creation. An existing one needs verification after approval, with no
+write predicted before comparison. Switching automatic decryption off retains existing ownership.
+
 ## Workspace secret file groups
 
 Version 3 workspace + explicit groups + mode → root-constrained mappings → metadata/Git preflight

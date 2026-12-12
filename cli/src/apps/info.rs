@@ -6,6 +6,7 @@ use crate::path_display;
 use crate::status::FileStatus;
 use anyhow::Result;
 use shine_core::runtime::AppFileInspection;
+use shine_core::runtime::secret_files::SecretFileState;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -81,6 +82,12 @@ pub(crate) async fn print_info(
 
     for inspection in &selected {
         print_app_info_file(inspection, destination_root.as_deref(), home);
+        if let Some(hint) = inspection
+            .secret
+            .and_then(crate::status::secret_file_notice)
+        {
+            println!("       {hint}");
+        }
         if let Some(hint) = crate::status::manual_generator_hint(inspection) {
             println!("       {hint}");
         }
@@ -144,7 +151,11 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
             let target = escape_controls(&path_display::format(relative));
             format!("  {}", colors::dim(&format!("→ {target}")))
         });
-    let (label, symbol) = app_info_status(inspection.status);
+    let (label, symbol) = match inspection.secret {
+        Some(SecretFileState::Verify) => ("verification required", "!"),
+        Some(SecretFileState::Manual) => ("manual export", "·"),
+        _ => app_info_status(inspection.status),
+    };
     let status = colors::status_label(&format!("[{label}]"), symbol);
     println!(
         "  {}  {}  {status}{inline_mapping}",
@@ -247,8 +258,14 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
     let mut counts = BTreeMap::new();
     let mut deferred = 0;
     let mut conflicts = 0;
+    let mut verification = 0;
+    let mut manual = 0;
     for file in files {
-        if file.status == FileStatus::DestinationConflict {
+        if file.secret == Some(SecretFileState::Verify) {
+            verification += 1;
+        } else if file.secret == Some(SecretFileState::Manual) {
+            manual += 1;
+        } else if file.status == FileStatus::DestinationConflict {
             conflicts += 1;
         } else if file.status != FileStatus::GeneratorNotEvaluated
             || file.assessment_diagnostic == Some("app_generator_trigger_missing")
@@ -274,6 +291,12 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
             format!("{count} {label}")
         })
         .collect::<Vec<_>>();
+    if verification > 0 {
+        summary.push(format!("{verification} requiring verification"));
+    }
+    if manual > 0 {
+        summary.push(format!("{manual} for manual export"));
+    }
     if conflicts > 0 {
         let label = if conflicts == 1 {
             "destination occupied"
@@ -315,7 +338,14 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
     }
     let target_arg = crate::shell_quote::command_arg(&format!("app/{category}"));
     let install = format!("shine install {target_arg}");
-    if counts.contains_key(&FileStatus::Missing) || counts.contains_key(&FileStatus::Partial) {
+    let restorable = files.iter().any(|file| {
+        file.status == FileStatus::Missing
+            && file.secret
+                != Some(SecretFileState::Missing {
+                    auto_decrypt: false,
+                })
+    });
+    if restorable || counts.contains_key(&FileStatus::Partial) {
         print_app_install_hint(controls, &install, "restore missing files or managed keys");
     } else if counts.contains_key(&FileStatus::NotInstalled) {
         print_app_install_hint(controls, &install, "install");

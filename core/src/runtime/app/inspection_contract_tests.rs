@@ -134,6 +134,102 @@ fn assert_update(inspection: &AppInspection, changes: &[InspectionChange]) {
 }
 
 #[tokio::test]
+async fn secret_inspection_selects_upgrade_without_opening_unowned_content() {
+    use crate::runtime::secret_files::{SecretFileObservation, SecretObservation};
+    use zeroize::Zeroizing;
+
+    struct NoReceipts(Option<PathBuf>);
+    impl SecretFileObservation for NoReceipts {
+        fn state(&self, _: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Ok(None)
+        }
+        fn exists(&self, path: &Path) -> Result<bool> {
+            Ok(self.0.as_deref() == Some(path))
+        }
+        fn observe(&self, _: &Path) -> Result<Option<SecretObservation>> {
+            panic!("unowned plaintext must not be fingerprinted during inspection")
+        }
+    }
+    let base = static_runtime(b"");
+    let home = &base.context().home_dir;
+    let workspace = b"version=3\n[env]\ndefault_mode='prod'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='key'\n";
+    let configured = |auto: bool, present| {
+        let metadata = format!(
+            "metadata_schema_version=3\ndest='~/dest'\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='prod'\nauto_decrypt={auto}\n"
+        );
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("app/sample/shine.toml", metadata.into_bytes())
+            .file("app/sample/shine.workspace.toml", workspace.to_vec())
+            .file("app/sample/key.enc", b"cipher".to_vec())
+            .build();
+        FrontendService::new(
+            CoreRuntime::new(base.host().clone(), base.context().clone(), snapshot)
+                .with_secret_file_observer(std::sync::Arc::new(NoReceipts(present))),
+        )
+    };
+    let automatic = configured(true, None);
+    let before = automatic.inspect_apps(vec![]).await.unwrap();
+    assert!(
+        before
+            .files
+            .iter()
+            .all(|file| file.status == InspectionFileStatus::NotInstalled)
+    );
+    assert!(before.lifecycle.outcomes.is_empty());
+    seed_copy(
+        &base,
+        "shine.workspace.toml",
+        "dest",
+        workspace,
+        Some(workspace),
+    )
+    .await;
+    let manual = configured(false, None);
+    let manual_file = manual
+        .inspect_apps(vec![])
+        .await
+        .unwrap()
+        .files
+        .into_iter()
+        .find(|file| file.secret.is_some())
+        .unwrap();
+    assert_eq!(manual_file.status, InspectionFileStatus::UpToDate);
+    assert_eq!(app_update_operation(&manual_file), None);
+    for existing in [false, true] {
+        let automatic = configured(true, existing.then(|| home.join("dest/key")));
+        let result = automatic.inspect_apps(vec![]).await.unwrap();
+        let secret = result.files.iter().find(|f| f.secret.is_some()).unwrap();
+        assert_eq!(
+            app_update_operation(secret),
+            Some(InspectionOperationV1::Upgrade)
+        );
+        assert!(secret.desired_content.is_none() && secret.current_content.is_none());
+        let outcome = result
+            .lifecycle
+            .outcomes
+            .iter()
+            .find(|o| o.resource.as_deref() == Some("secret:key"))
+            .unwrap();
+        assert_eq!(outcome.status, LifecycleStatus::Pending);
+        assert_eq!(outcome.effects.is_empty(), existing);
+        assert_eq!(
+            outcome.diagnostic_codes,
+            [if existing {
+                "app_secret_adopt_only_if_equal"
+            } else {
+                "app_secret_decrypt_create"
+            }]
+        );
+    }
+    let automatic = configured(true, Some(home.join("dest/key.shine.secret.rollback")));
+    let result = automatic.inspect_apps(vec![]).await.unwrap();
+    let file = result.files.iter().find(|f| f.secret.is_some()).unwrap();
+    assert_eq!(file.status, InspectionFileStatus::DestinationConflict);
+    assert_eq!(app_update_operation(file), None);
+    assert!(file.category_install_blocked);
+}
+
+#[tokio::test]
 async fn app_entry_status_reports_missing_when_destination_absent() {
     let runtime = static_runtime(b"hello");
     seed_copy(&runtime, "dest.txt", "dest", b"hello", None).await;

@@ -227,7 +227,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             files.push(inspection);
         }
-        files.extend(self.inspect_secret_files(categories, &store).await?);
+        for file in self
+            .inspect_secret_files(categories, manifest, &store, &installed_categories)
+            .await?
+        {
+            if file.status == InspectionFileStatus::DestinationConflict {
+                install_blockers.insert(file.category.name.clone(), AppInstallBlocker::Destination);
+            }
+            files.push(file);
+        }
         for file in &mut files {
             if let Some(blocker) = install_blockers.get(&file.category.name) {
                 file.category_install_blocked = true;
@@ -507,6 +515,7 @@ fn project_app_inspection(
         status,
         category_install_blocked: false,
         manual,
+        secret: None,
         manifest_entry: entry,
         desired_content: content.bytes().map(<[u8]>::to_vec),
         current_content,
