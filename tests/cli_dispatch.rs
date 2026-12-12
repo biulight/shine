@@ -1018,6 +1018,63 @@ fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
 }
 
 #[test]
+fn structured_env_tables_allow_global_upgrade_of_another_category() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let f = Fixture::new();
+    let installed = write_app_fixture(&f, "demo", "demo", &["prefs"]);
+    let cache = serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    });
+    fs::write(f.0.join("state/update-check.json"), cache.to_string()).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    fs::write(installed.with_file_name("prefs"), "updated").unwrap();
+
+    let app = write_app_fixture(&f, "unused", "unused", &["config"]);
+    let metadata = fs::read_to_string(&app).unwrap()
+        + r#"[files.generator]
+script = 'gen.ts'
+runtime = 'bun'
+when_env = 'URL'
+[[files.generator.env]]
+source = 'URL'
+sensitivity = 'plain'
+[artifact]
+script = 'build.ts'
+runtime = 'bun'
+[[artifact.env]]
+source = 'TOKEN'
+sensitivity = 'secret'
+[[post_install]]
+command = 'reload'
+[[post_install.env]]
+source = 'PROFILE'
+sensitivity = 'plain'
+"#;
+    fs::write(&app, &metadata).unwrap();
+    for script in ["gen.ts", "build.ts"] {
+        fs::write(app.with_file_name(script), "// unused").unwrap();
+    }
+    let shell = f.0.join("state/presets/shell/tools");
+    fs::create_dir_all(&shell).unwrap();
+    fs::write(shell.join("run.ts"), "// unused").unwrap();
+    fs::write(
+        shell.join("shine.toml"),
+        "[[files]]\nsource='run.ts'\nruntime='bun'\n[[files.env]]\nsource='TOKEN'\nsensitivity='secret'\n",
+    )
+    .unwrap();
+
+    f.run_expect_code(&["preset", "validate", "state/presets"], 0);
+    let preview = f.run_expect_code(&["preset", "migrate", "--dry-run", "--format", "json"], 0);
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["status"], "current");
+    f.run_expect_code(&["upgrade", "--yes"], 0);
+    assert_eq!(fs::read(f.0.join("home/demo/prefs")).unwrap(), b"updated");
+    assert_eq!(fs::read_to_string(app).unwrap(), metadata);
+}
+
+#[test]
 fn structured_env_migration_is_explicit_backup_first_and_idempotent() {
     let f = Fixture::new();
     let root = f.0.join("presets");

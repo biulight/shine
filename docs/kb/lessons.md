@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-13 — Recognize structured Preset inputs in both TOML forms
+
+`preset validate` accepted `[[files.env]]` but migration rejected it, blocking global upgrades
+even for an uninstalled category. In `toml_edit`, an array of tables cannot contain legacy
+strings. Leave it intact and convert only string arrays. Test both forms alongside legacy
+entries so unrelated mappings and comments survive migration.
+
 ## 2026-12-13 — Include the SSH target in file policy enrollment and review
 
 Two deployments with identical file descriptors shared an automatic policy name. Enrollment

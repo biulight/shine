@@ -35,6 +35,10 @@ fn convert(
 ) -> Result<bool> {
     let mut changed = false;
     if let Some(item) = table.get_mut("env") {
+        // An array of tables can never contain legacy string mappings.
+        if item.is_array_of_tables() {
+            return Ok(false);
+        }
         let array = item.as_array_mut().context("env must be an array")?;
         if array.iter().any(Value::is_str) {
             if !array.iter().all(Value::is_str) {
@@ -278,6 +282,33 @@ generator = { script = 'gen.ts', runtime = 'bun', env = ['TOKEN=ALIAS'], when_en
         let remaining = value["permissions"]["environment"].as_array().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["name"].as_str(), Some("TEMPLATE"));
+    }
+
+    #[test]
+    fn shell_migration_preserves_env_tables_beside_legacy_entries() {
+        let structured = r#"[[files]]
+source = 'current.ts'
+runtime = 'bun'
+[[files.env]] # Keep this mapping.
+source = 'TOKEN'
+target = 'ALIAS'
+sensitivity = 'secret'
+"#;
+        let legacy = r#"[[files]]
+source = 'old.ts'
+runtime = 'bun'
+env = ['VALUE']
+[files.permissions]
+schema_version = 1
+environment = [{ name = 'VALUE', sensitivity = 'plain' }]
+"#;
+        let migrated = migrate_once("shell", &format!("{structured}{legacy}"));
+        assert!(migrated.starts_with(structured), "{migrated}");
+        let value: toml::Value = toml::from_str(&migrated).unwrap();
+        assert_eq!(
+            value["files"][1]["env"][0]["source"].as_str(),
+            Some("VALUE")
+        );
     }
 
     #[test]
