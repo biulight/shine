@@ -679,6 +679,93 @@ target = '$HOME/.config/available.txt'
     assert!(plan.steps.iter().any(|step| step.target == "sys/disabled"));
     assert!(!plan.steps.iter().any(|step| step.target == "sys/available"));
     assert!(!plan.is_converged_upgrade());
+
+    let disabled = managed_request(LifecycleOperation::Upgrade, "test", Some("disabled"));
+    let selected = runtime.plan_managed_sys(disabled.clone()).await.unwrap();
+    assert!(
+        selected
+            .steps
+            .iter()
+            .any(|step| step.target == "sys/disabled")
+    );
+    assert!(
+        !selected
+            .steps
+            .iter()
+            .any(|step| step.target == "sys/enabled")
+    );
+    let approval = PlanApprovalV1::for_reviewed_plan(&selected).unwrap();
+    runtime.host().put_file(
+        runtime.context().shine_dir.join("sys-manifest.toml"),
+        b"schema_version=1\nentries=[]\n".to_vec(),
+    );
+    let err = runtime
+        .run_managed_sys_approved(
+            disabled,
+            &approval,
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("shine sys apply disabled"),
+        "{err:#}"
+    );
+    assert!(
+        runtime
+            .host()
+            .read(&runtime.context().home_dir.join(".config/disabled.txt"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn managed_sys_upgrade_refuses_first_install_in_plan_and_preview() {
+    use crate::runtime::{SysManagedAction, SysManagedRequest};
+    let runtime = runtime(managed_file_snapshot("managed.txt"));
+    let request = managed_request(LifecycleOperation::Upgrade, "test", Some("managed"));
+    let error = runtime.plan_managed_sys(request).await.unwrap_err();
+    assert!(
+        error.to_string().contains("shine sys apply managed"),
+        "{error:#}"
+    );
+    let error = runtime
+        .preview_managed_sys(
+            SysManagedRequest {
+                os_id: "test".into(),
+                target: Some("managed".into()),
+                action: SysManagedAction::Apply,
+                operation: LifecycleOperation::Upgrade,
+                dry_run: true,
+            },
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("shine sys apply managed"),
+        "{error:#}"
+    );
+    assert!(
+        runtime
+            .host()
+            .operations()
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+    let (missing, _, _) = installed_managed_file_without_preset();
+    let error = missing
+        .plan_managed_sys(managed_request(
+            LifecycleOperation::Upgrade,
+            "test",
+            Some("managed"),
+        ))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("preset missing"), "{error:#}");
 }
 
 fn split_dns_runtime(os_id: &str) -> CoreRuntime<InMemoryHost> {

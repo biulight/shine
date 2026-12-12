@@ -1029,8 +1029,12 @@ relocation without creating a duplicate manifest entry.
 
 Managed sys resources participate in the same flow. `shine update` compares the desired built-in
 resource receipt derived from the active env against `sys-manifest.toml`; `shine upgrade` then
-re-applies only recorded managed resources and replaces the receipt after
-convergence. Aggregate upgrade does not implicitly compose the Sys shell profile; use explicit
+re-applies only recorded managed resources and replaces the receipt after convergence.
+Both bulk apply and upgrade intersect the current OS's managed records with its active Managed
+items. The same eligibility check runs for `upgrade sys/<ITEM>` during planning and locked
+revalidation. First installation requires `sys apply <ITEM>`. Uninstall selects records directly
+so removal still works when the preset disappears.
+Aggregate upgrade does not implicitly compose the Sys shell profile; use explicit
 `sys profile enable/disable` for that state. For split DNS,
 the receipt comparison includes the normalized domain, DNS servers, and platform resource path.
 Update and sys-info output render those receipt differences field by field (`old -> new`) so the

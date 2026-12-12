@@ -430,8 +430,10 @@ fn resource_target_candidates() -> Vec<CompletionCandidate> {
 
 fn upgrade_target_candidates() -> Vec<CompletionCandidate> {
     let mut names = installed_target_names();
+    // Upgrade reserves sys/ even when an App or Shell category has the same alias.
+    names.retain(|name| !name.starts_with("sys/"));
     names.extend(
-        sys_item_names(SysCandidates::Managed)
+        sys_item_names(SysCandidates::Upgrade)
             .into_iter()
             .map(|item| format!("sys/{item}")),
     );
@@ -504,6 +506,7 @@ enum SysCandidates {
     Enable,
     Disable,
     Managed,
+    Upgrade,
     Uninstall,
 }
 
@@ -513,7 +516,10 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
     };
     let mut names = BTreeSet::new();
     let mut managed_records = BTreeSet::new();
-    if matches!(kind, SysCandidates::Disable | SysCandidates::Uninstall) {
+    if matches!(
+        kind,
+        SysCandidates::Disable | SysCandidates::Upgrade | SysCandidates::Uninstall
+    ) {
         use shine_core::runtime::{SYS_MANIFEST_FILE, SysRunManifest};
         if let Ok(bytes) = std::fs::read(paths.shine_dir.join(SYS_MANIFEST_FILE))
             && let Ok(manifest) = SysRunManifest::parse(&bytes)
@@ -521,7 +527,7 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
             for entry in manifest.entries.into_iter().filter(|e| e.os_id == os) {
                 if entry.managed {
                     managed_records.insert(entry.item_id);
-                } else {
+                } else if matches!(kind, SysCandidates::Disable) {
                     names.insert(entry.item_id);
                 }
             }
@@ -553,12 +559,17 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
                         item.mode == SysItemMode::Init && !item.shell.is_empty()
                     }
                     SysCandidates::Managed => item.mode == SysItemMode::Managed,
+                    SysCandidates::Upgrade => {
+                        item.mode == SysItemMode::Managed && managed_records.contains(&item.id)
+                    }
                     SysCandidates::Uninstall => false,
                 })
                 .map(|item| item.id),
         );
     }
-    names.retain(|id| !managed_records.contains(id));
+    if matches!(kind, SysCandidates::Disable) {
+        names.retain(|id| !managed_records.contains(id));
+    }
     names
 }
 

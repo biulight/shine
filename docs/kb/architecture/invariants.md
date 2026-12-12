@@ -106,7 +106,9 @@ bugs. Check this list before changing the modules named in each entry.
   including its notes. Default Sys lists and item lookup parse the current OS manifest; only
   `sys list --all` parses every OS. Item details compare the selected managed record, while
   `sys status` reads the saved results independently of preset availability. Sys completion uses
-  the effective current OS manifest for catalog targets and managed records for uninstall.
+  the effective current OS manifest for apply and managed records for uninstall. Upgrade
+  completion reserves `sys/` for the intersection of available Managed items and managed
+  records on this OS, even when an installed App or Shell category is named `sys`.
   Available Shell catalogs use the active snapshot, including built-in-plus-overlay sources.
   Without an external source or active overlay, the embedded catalog retains its state-independent
   metadata path; an invalid trust store must not block listing or change its successful exit.
@@ -1753,8 +1755,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   latest stable `v*` tag (see `conventions.md` § Versioning).
 - **A targeted `shine upgrade <TARGET>` must not mutate other targets.** App filtering happens
   before stale-entry handling, shell filtering happens before link/template reconciliation, and
-  managed sys apply receives the selected item. Filtering only the report after a global upgrade
-  would violate the command's user-visible scope.
+  a Sys selector can only narrow the recorded Managed items available on this OS. Both planning
+  and execution check the record, independent of `profile_enabled` or a typed driver receipt.
+  Only explicit `sys apply <ITEM>` can select a new Managed item.
 - **Preset selectors preserve literal identity.** Install, uninstall, upgrade and inspection must
   retain leading/trailing whitespace in category names rather than selecting a trimmed sibling.
   Reject entirely blank operands without rewriting nonblank ones. Keep existing canonical suffix

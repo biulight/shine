@@ -6374,7 +6374,7 @@ async fn sys_query_completion_matches_current_os_and_subcommand() {
             &["info", "sys/"],
             vec!["sys/managed", "sys/plain", "sys/shared", "sys/zsh-only"],
         ),
-        (&["upgrade", "sys/"], vec!["sys/managed"]),
+        (&["upgrade", "sys/"], vec![]),
     ] {
         let mut names = complete_words(&fixture, args);
         names.retain(|name| !name.starts_with('-'));
@@ -6382,6 +6382,109 @@ async fn sys_query_completion_matches_current_os_and_subcommand() {
         assert_eq!(names, expected, "{args:?}");
     }
     assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
+#[tokio::test]
+async fn sys_upgrade_rejects_uninstalled_unknown_and_bootstrap_targets_without_writes() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let dest = fixture.0.join("home/.config/managed.txt");
+    let state = fixture.0.join("state/sys-manifest.toml");
+    let before = upgrade_tree_state(&fixture.0);
+    for (args, reason) in [
+        (
+            &["upgrade", "sys/managed", "--yes"][..],
+            "shine sys apply managed",
+        ),
+        (&["upgrade", "sys/managed"], "shine sys apply managed"),
+        (&["upgrade", "sys/unknown", "--yes"], "unknown sys item"),
+        (&["upgrade", "sys/plain", "--yes"], "bootstrap"),
+    ] {
+        let out = fixture.run_expect_code(args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{args:?} {out:?}"
+        );
+        assert!(!dest.exists() && !state.exists());
+    }
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+    write_app_fixture(&fixture, "sys", "app", &["other"]);
+    fixture.run_expect_code(&["app", "install", "sys", "--yes"], 0);
+    write_sys_query_records(
+        &fixture,
+        &[
+            ("other", "managed", true),
+            (&os, "managed", false),
+            (&os, "retired", true),
+        ],
+    );
+    let before = upgrade_tree_state(&fixture.0);
+    let out = fixture.run_expect_code(&["upgrade", "sys/retired", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("preset missing"));
+    let out = fixture.run_expect_code(&["upgrade", "sys/managed", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shine sys apply managed"));
+    assert_eq!(
+        complete_words(&fixture, &["upgrade", "app/sys/"]),
+        ["app/sys/other"]
+    );
+    assert!(complete_words(&fixture, &["upgrade", "sys/"]).is_empty());
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+
+    let metadata = fixture
+        .0
+        .join("state/presets/sys")
+        .join(&os)
+        .join("shine.toml");
+    let preset = fs::read_to_string(&metadata)
+        .unwrap()
+        .replace("id = 'managed'", "id = '-custom'");
+    fs::write(metadata, preset).unwrap();
+    let out = fixture.run_expect_code(&["upgrade", "sys/-custom", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shine sys apply -- -custom"));
+}
+
+#[tokio::test]
+async fn sys_upgrade_follows_current_managed_records_and_preserves_removal_without_source() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let dest = fixture.0.join("home/.config/managed.txt");
+    let source = fixture.0.join("state/presets/sys").join(&os);
+    let state = fixture.0.join("state/sys-manifest.toml");
+    fixture.run_expect_code(&["sys", "apply", "--yes"], 0);
+    fixture.run_expect_code(&["upgrade", "--yes"], 0);
+    assert!(!dest.exists() && !state.exists());
+
+    fixture.run_expect_code(&["sys", "apply", "managed", "--yes"], 0);
+    assert_eq!(fs::read(&dest).unwrap(), b"fixture\n");
+    let mut manifest =
+        shine_core::runtime::SysRunManifest::parse(&fs::read(&state).unwrap()).unwrap();
+    assert!(manifest.entries[0].managed);
+    manifest.entries[0].profile_enabled = false;
+    fs::write(&state, toml::to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        complete_words(&fixture, &["upgrade", "sys/"]),
+        ["sys/managed"]
+    );
+    for (args, contents) in [
+        (&["upgrade", "sys/managed", "--yes"][..], "targeted\n"),
+        (&["upgrade", "--yes"], "global\n"),
+        (&["sys", "apply", "--yes"], "reapplied\n"),
+    ] {
+        fs::write(source.join("managed.txt"), contents).unwrap();
+        fixture.run_expect_code(args, 0);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), contents);
+    }
+    fs::remove_file(source.join("shine.toml")).unwrap();
+    let before = upgrade_tree_state(&fixture.0);
+    let out = fixture.run_expect_code(&["upgrade", "sys/managed", "--yes"], 1);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("preset missing") && !error.contains("sys apply"),
+        "{error}"
+    );
+    assert!(!complete_words(&fixture, &["upgrade", "sys/"]).contains(&"sys/managed".into()));
+    assert!(complete_words(&fixture, &["sys", "uninstall", ""]).contains(&"managed".into()));
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+    fixture.run_expect_code(&["sys", "uninstall", "managed", "--yes"], 0);
+    assert!(!dest.exists());
 }
 
 #[tokio::test]

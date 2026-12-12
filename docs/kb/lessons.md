@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-12 — Keep targeted Sys upgrades within the bulk selection
+
+Matching an explicit ID against the catalog alone let `upgrade sys/<ITEM> --yes` install a
+new resource. Pass the operation into the shared selector and check current OS managed records
+again after approval. Exercise completion with a same-named App category, since its short
+aliases can otherwise reintroduce invalid `sys/` candidates.
+
 ## 2026-12-12 — Account for private resources in App update checks
 
 Enabling automatic decryption alone can add a pending step while both auxiliary files remain

@@ -37,22 +37,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             .map(|loaded| loaded.manifest.items.as_slice())
             .unwrap_or_default();
         let selected: Vec<_> = manifest
-            .selected_managed_items(&request.os_id, request.target.as_deref(), available)
+            .selected_managed_items(
+                request.operation,
+                &request.os_id,
+                request.target.as_deref(),
+                available,
+            )?
             .into_iter()
             .cloned()
             .collect();
-        if let Some(target) = &request.target
-            && available
-                .iter()
-                .any(|item| item.id == *target && item.mode != SysItemMode::Managed)
-        {
-            bail!("sys item `{target}` is not managed and cannot be reapplied");
-        }
-        if let Some(target) = &request.target
-            && selected.is_empty()
-        {
-            bail!("unknown sys item `{target}`");
-        }
         Ok(ManagedSysSelection::Current(selected))
     }
 }
