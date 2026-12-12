@@ -10421,6 +10421,9 @@ fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_stat
         "$HOME",
         "`literal`",
         "MODE=test",
+        "--mode=prod",
+        "=git",
+        "=shine-missing-preview-command",
         "if",
     ];
     let expected = format!("{}\0", args.join("\0")).into_bytes();
@@ -10456,27 +10459,40 @@ fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_stat
                 display
             );
         }
-        let direct = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .env("PATH", &path)
-            .args(["task", "run", "literal"])
-            .output()
-            .unwrap();
-        assert_eq!(direct.status.code(), Some(7), "{direct:?}");
-        assert_eq!(direct.stdout, expected);
-        assert_eq!(
-            String::from_utf8(direct.stderr).unwrap(),
-            format!("Running literal: {display}\n")
-        );
-        let copied = Command::new("/bin/sh")
-            .env("PATH", &path)
-            .args(["-c", display])
-            .output()
-            .unwrap();
-        assert_eq!(copied.status.code(), Some(7), "{copied:?}");
-        assert_eq!(copied.stdout, expected);
-        assert!(copied.stderr.is_empty(), "{copied:?}");
+        for invocation in [&["task", "run", "literal"][..], &["run", "literal"]] {
+            let direct = fixture
+                .command()
+                .env("NO_COLOR", "1")
+                .env("PATH", &path)
+                .args(invocation)
+                .output()
+                .unwrap();
+            assert_eq!(direct.status.code(), Some(7), "{direct:?}");
+            assert_eq!(direct.stdout, expected);
+            assert_eq!(
+                String::from_utf8(direct.stderr).unwrap(),
+                format!("Running literal: {display}\n")
+            );
+        }
+        for (shell, flags) in [
+            ("/bin/sh", &["-c"][..]),
+            #[cfg(target_os = "macos")]
+            ("/bin/zsh", &["-f", "-c"]),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ("/bin/bash", &["--noprofile", "--norc", "-c"]),
+        ] {
+            let copied = fixture
+                .configure(Command::new(shell))
+                .env("PATH", &path)
+                .env_remove("BASH_ENV")
+                .args(flags)
+                .arg(display)
+                .output()
+                .unwrap();
+            assert_eq!(copied.status.code(), Some(7), "{shell}: {copied:?}");
+            assert_eq!(copied.stdout, expected, "{shell}: {display}");
+            assert!(copied.stderr.is_empty(), "{shell}: {copied:?}");
+        }
         assert_eq!(fs::read(state.join("tasks.toml")).unwrap(), manifest);
         assert_eq!(fs::read(&update_cache).unwrap(), cached_version);
     }

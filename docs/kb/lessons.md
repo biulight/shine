@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-13 — Quote arguments that start with an equals sign
+
+Zsh expanded `=git` in a copied task preview to the Git executable path and rejected unknown
+names before launching the task. Check the prefix in the Unix argument encoder so ordinary
+`KEY=value` arguments stay readable. Compare the copied command's argv and exit status with
+direct execution in a clean Zsh session.
+
 ## 2026-12-13 — Self-uninstall must review scripts from previous shells
 
 A Zsh completion install left `shell/profile.sh` behind when self-uninstall ran from Fish.
