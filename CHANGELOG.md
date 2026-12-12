@@ -7,11 +7,51 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
-### Compatibility
+## [2.14.1] — 2026-12-13
 
-- The `proxy` shell preset now uses HTTP when you run `setproxy` without arguments.
-  If you relied on the previous SOCKS5 preference, use `setproxy sock5`.
-  Automatic detection and `setproxy auto` have been removed.
+### Bug Fixes
+
+- App upgrades, removal and recovery preserve exact numbers in JSON and JSONC files.
+- App update checks focus on installed categories, include managed secret files and suggest
+  a manual refresh only when the file is eligible. Targeted Sys upgrades no longer install
+  missing items or select items from another OS.
+- `shine preset pull` no longer updates unrelated Git repositories.
+  Unlinking preserves unrelated TOML settings and comments. Preset migration accepts structured
+  environment inputs written as arrays of tables.
+- Preset trust review stops on an invalid Sys manifest. Preset tests distinguish setup failures
+  from failed expectations and use the selected Sys category's platform.
+- SSH file policies stay tied to their original target, even when two hosts use identical files.
+  The broker rejects unreadable workspace sources. SSH preserves connection sharing options,
+  and upload patterns handle literal brackets in working and home directories.
+- Sealing secrets now uses one lock per workspace. Dotenv import catches conflicting filenames
+  before writing. Export rejects values that Bun could misread across multiple lines.
+- `shine env secret identity list` derives native age recipients from the keys. An unused
+  Secure Enclave identity no longer prevents age from trying a matching software key.
+  State migration checks existing GPG recipient lists before writing.
+- Sys bootstrap checks shell compatibility before installation, finds Homebrew outside
+  `PATH` and can retry an interrupted Ubuntu eza installation without prompting.
+  Conditional profile fragments preserve multiline text.
+- Concurrent first launches now share the same initial configuration.
+  Self-uninstall checks generated scripts across shells and preserves shared or edited files.
+  Uninstall completion includes installed targets whose preset sources are gone.
+- Interrupting a terminal theme query restores terminal settings. Task previews quote
+  arguments beginning with `=` for Zsh.
+
+### Built-in Presets
+
+- `setproxy` now defaults to HTTP. Replace `setproxy auto` in scripts with `setproxy http`
+  or `setproxy sock5`. Both `setproxy` and `usetproxy` report Yarn failures.
+- Clash Verge checks for concurrent edits before saving. Surge preserves quoted include URLs
+  and comments and assigns unique names to subscription nodes.
+- `ccenv` stops waiting when input ends during provider selection. Image batches continue
+  when an output filename is too long.
+- `shine-theme-sync` reports failed updates. If encoding fails, `copyfile` leaves the
+  clipboard untouched.
+
+### Docs
+
+- The installation guide separates installation options from upgrade steps and links to
+  recovery instructions for interrupted uninstalls.
 
 ## [2.14.0] — 2026-12-07
 

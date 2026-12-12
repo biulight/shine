@@ -40,10 +40,12 @@ shine sys list
 shine sys info neovim
 ```
 
-The default list hides installation items whose declared shell integrations do not match Shine's
-current target shell. Use `shine sys list --all` to see the complete catalog and integration ranges;
-`shine sys info <ITEM>` also explains whether an item matches. Available items and named selections
-(profiles) are listed in [Built-in presets](../built-in-presets/index.md#system-presets).
+Use a [supported shell](#platform-notes) for `bootstrap`, which also configures shell startup.
+The default list, interactive choices and profiles filter out tools whose declared integrations
+do not match your shell. Use `shine sys list --all` to see all tools and `shine sys info <ITEM>`
+to check compatibility. Specifying an ID directly or with `--item` bypasses the item filter.
+
+See [Built-in presets](../built-in-presets/index.md#system-presets) for available tools and profiles.
 For package managers and prerequisites, see
 [Installation methods by platform](../built-in-presets/system-bootstrap.md#installation-methods).
 
@@ -67,17 +69,8 @@ Choose one method:
 | Install Neovim, then fzf | `shine sys bootstrap neovim fzf` |
 | Use a named selection | `shine sys bootstrap --preset <PROFILE>` |
 
-Use a [supported shell](#platform-notes) even when installing software alone. Every nonempty
-bootstrap selection also prepares the base shell configuration. On macOS, use Zsh.
-
-Interactive choices and profile selections include items matching the current shell and items
-without declared shell integrations. Explicit IDs, including `--item`, bypass only this item
-filter. Preview with `--dry-run` to check the resulting selection.
-
-Before changing the system, Shine shows a plan and asks for confirmation; the default is No.
-Review the changes, permissions, and recovery limits. Add `--verbose` if you need more detail.
-Custom scripts run with your permissions without sandbox isolation; approve external code only
-after reviewing it.
+Review the changes, permissions and recovery limits before approving. Use `--verbose` for
+details. Review external scripts first because they run with your permissions without a sandbox.
 
 Follow any installer prompts and wait for the operation to finish. Items run in order, and Shine
 stops at the first failure or timeout; each installer has a 30-minute limit. Use Shine's final
@@ -190,8 +183,3 @@ approval. Use `shine sys info split-dns` for details and `shine sys status` for 
 Shell integration supports zsh on macOS, bash and zsh on Ubuntu and Arch Linux, and PowerShell on Windows.
 For automatic terminal appearance settings on Ubuntu, Arch Linux, and macOS, see
 [terminal theme synchronization](./terminal-theme-sync.md).
-
-## Retire an older local HTTP service {#retire-legacy-http-service}
-
-If you used Shine's old HTTP service, follow the
-[cleanup steps in Upgrades and migration](./upgrading.md#retire-an-older-local-http-service).

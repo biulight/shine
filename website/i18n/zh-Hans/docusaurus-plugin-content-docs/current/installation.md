@@ -8,7 +8,7 @@ import TabItem from '@theme/TabItem';
 
 # 安装与升级
 
-Shine 支持 macOS、Linux 和 Windows。官方安装脚本从 GitHub Releases 下载当前平台的二进制文件。
+官方脚本从 GitHub Releases 下载适用于 macOS、Linux 或 Windows 的 Shine，支持 x86_64 和 ARM64。
 
 ## macOS 与 Linux
 
@@ -42,7 +42,7 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 
 ```bash
 curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.0 sh install.sh
+SHINE_VERSION=2.14.1 sh install.sh
 ```
 
 </TabItem>
@@ -74,7 +74,7 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 
 ```powershell
 Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.0"
+$env:SHINE_VERSION = "2.14.1"
 .\install.ps1
 ```
 
@@ -100,9 +100,7 @@ Windows PowerShell：
 irm https://github.com/biulight/shine/releases/download/preview/install.ps1 | iex
 ```
 
-安装后运行 `shine --version` 检查版本。
-
-更新预览版请运行 `shine self upgrade --channel preview`（`shine self upgrade` 默认仅检查稳定版）；切回稳定版请运行 `shine self upgrade --channel stable`。
+安装后运行 `shine --version` 检查版本。更新预览版或切回稳定版，请参阅[升级 Shine](#升级-shine)。
 
 ## 使用 cargo-binstall 安装
 
@@ -158,8 +156,7 @@ Shine 自升级时也会更新这个副本。如果提示副本更新失败，�
 在需要清理的账户和配置下，运行 `shine self uninstall --dry-run`，查看将移除哪些内容、哪些 Shine
 程序副本会保留。Shine 会保留个人配置、任务、外部预设、加密身份，以及通过 bootstrap 安装的软件。
 
-运行 `shine self uninstall` 并确认卸载。如需跳过确认，可使用 `shine self uninstall --yes`。
-如果通过 Cargo 安装，先完成受管资源清理，再执行 Shine 提示的 Cargo 卸载命令。如果是手动下载的程序，清理完成后再删除可执行文件。
-如果 Shine 提示有启动项需要检查，请核对 Shell 启动文件中对应的内容。
+运行 `shine self uninstall` 并确认卸载。如需跳过确认，可加 `--yes`。
+清理完成后，按 Shine 的提示处理剩余的可执行文件或启动项。
 
 如果预览提示需要手动移除受保护或正在运行的程序，或清理中断，请参阅[卸载 Shine 无法完成](./troubleshooting.md#uninstall-blocked)。

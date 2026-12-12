@@ -8,8 +8,8 @@ import TabItem from '@theme/TabItem';
 
 # Installation and upgrades
 
-Shine supports macOS, Linux, and Windows. The official install scripts download the binary for the
-current platform from GitHub Releases.
+The official scripts download Shine from GitHub Releases for macOS, Linux or Windows
+on x86_64 and ARM64.
 
 ## macOS and Linux
 
@@ -43,7 +43,7 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 
 ```bash
 curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.0 sh install.sh
+SHINE_VERSION=2.14.1 sh install.sh
 ```
 
 </TabItem>
@@ -75,7 +75,7 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 
 ```powershell
 Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.0"
+$env:SHINE_VERSION = "2.14.1"
 .\install.ps1
 ```
 
@@ -102,11 +102,8 @@ Windows PowerShell:
 irm https://github.com/biulight/shine/releases/download/preview/install.ps1 | iex
 ```
 
-After installation, check the version with `shine --version`.
-
-To update preview, run `shine self upgrade --channel preview` (`shine self upgrade` checks only
-the stable channel by default). To return to the latest stable release, run
-`shine self upgrade --channel stable`.
+Run `shine --version` to verify the installation. To update preview or switch back to stable,
+see [Upgrade Shine](#upgrade-shine).
 
 ## Install with cargo-binstall
 
@@ -116,7 +113,8 @@ With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed:
 cargo binstall shine-cli
 ```
 
-After installation, make sure `$CARGO_HOME/bin` (usually `~/.cargo/bin`) is in `PATH` and run `shine --version` to verify. To upgrade, run `cargo binstall shine-cli` again.
+Make sure `$CARGO_HOME/bin` (usually `~/.cargo/bin`) is in `PATH`. Run `shine --version`
+to verify the installation. Repeat `cargo binstall shine-cli` to upgrade.
 
 ## Install from source
 
@@ -167,10 +165,8 @@ Using the account and configuration you want to clean up, run `shine self uninst
 review what will be removed and which copies of Shine will remain. Shine keeps your personal
 configuration, tasks, external presets, encryption identities, and software installed by bootstrap.
 
-Run `shine self uninstall` to confirm interactively, or use `shine self uninstall --yes` to skip
-the prompt. After managed cleanup, use the Cargo command shown by Shine for a Cargo installation,
-or remove the executable yourself for a manual download. If Shine lists startup entries to review,
-check them in your shell profile.
+Run `shine self uninstall` to confirm interactively, or add `--yes` to skip confirmation.
+After cleanup, follow Shine’s instructions for any remaining executable or startup entries.
 
 If the preview asks you to remove a protected or running program, or cleanup stops, see
 [Troubleshoot an interrupted uninstall](./troubleshooting.md#uninstall-blocked).

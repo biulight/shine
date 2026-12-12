@@ -198,10 +198,14 @@ shine env broker describe --mode development \
 
 ## 在本机授权秘密文件 {#file-secret-broker}
 
-文件 broker 可在本机解密文件，供 POSIX 远端执行获批操作。使用前请升级两端 Shine；版本不匹配
-会阻止释放，已有的环境变量策略也不会授权文件访问。
+文件策略允许本机为 POSIX 远端解密指定文件。每个 SSH 目标的每种操作都需要单独授权，
+环境变量策略不能授权文件访问。
 
-对于开启自动解密的 App，可从可信的本地 overlay 创建精确策略：
+下面以可信本地 overlay 中的 App 安装为例。授权升级时，请另取策略名并使用 `--operation upgrade`。
+如果已有策略文件（默认为 `~/.shine/ssh-secret-broker.toml`），使用 `--migrate-file-policy` 前请先私下备份。
+迁移会保留环境变量策略，但降级 Shine 不会恢复原格式。
+
+在本机执行：
 
 ```bash
 shine env broker policy add --name service-install --ssh-target server \
@@ -210,23 +214,26 @@ shine env broker policy add --name service-install --ssh-target server \
   --mode production --file-group credentials --app example --operation install \
   --migrate-file-policy
 shine ssh --secret-broker server
-# 服务器上执行：
+```
+
+在远端 Shell 中执行：
+
+```bash
 shine app install example
 ```
 
-升级需要另建 `--operation upgrade` 策略。使用 `--migrate-file-policy` 前，请私下备份
-`~/.shine/ssh-secret-broker.toml`：该选项会升级策略格式并保留已有环境策略。降级 Shine 不会
-撤销这项迁移。
+源文件变化后，先用 `shine env broker policy diff` 核对文件、目标路径和权限，
+再用 `shine env broker policy update` 更新策略。更新时不能更换 SSH 目标。
 
-即使文件完全相同，也要为每个 SSH 目标单独创建文件策略。更新策略时不能更换 SSH 目标。
-请求只能使用获准文件。新增或修改来源后，请重新审阅操作、文件、目标路径和权限，再更新策略。
-`policy diff` 和 `policy update` 接受相同的文件参数。
-
-没有可信本地检出时，可使用已有的独立检查／录入会话：
+没有可信的本地副本时，先在本机开启检查会话。
 
 ```bash
 shine ssh --secret-broker-inspect server
-# 服务器上检查，不解密：
+```
+
+在远端 Shell 中检查请求，无需解密文件：
+
+```bash
 shine env broker describe --app example --operation install \
   --mode production --file-group credentials
 ```

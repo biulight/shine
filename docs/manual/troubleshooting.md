@@ -10,24 +10,16 @@ Start by running `shine --version` to record the version. Then use `shine list`,
 
 ## A command is missing after installation
 
-Shell preset commands are exposed through `~/.shine/bin/`. Open a new terminal after installation
-or reload the shell profile:
-
-```bash
-source ~/.zshrc
-# Or: source ~/.bashrc
-```
-
-Then inspect the preset:
+Open a new terminal so your shell can find the commands in `~/.shine/bin/`.
+Check the installed category, using `proxy` here as an example.
 
 ```bash
 shine list
 shine info shell/proxy
 ```
 
-If a command entry is missing, use `shine info shell/<CATEGORY>` to inspect it. Rebuild the
-managed files and command entries with `shine shell install <CATEGORY> --replace-managed` after
-reviewing any local changes.
+If a command is missing, review local edits before rebuilding the managed files and command
+entries with `shine shell install <CATEGORY> --replace-managed`.
 
 ## Application configuration is reported as user-modified
 
@@ -43,27 +35,24 @@ preview the same command with `--dry-run` first.
 
 ## A copy of Shine could not be updated {#copy-update-failed}
 
-The copy at the reported path may still be an older version. If the error reports missing write
-permissions and you want to keep the copy at that path, use a terminal or elevation method with
-write access to that location (on Windows, open a terminal with the necessary permissions).
-After resolving the error, run `<upgraded-shine> self install --dest <PATH>` with the path shown
-in the warning.
+Resolve the reported error and check that you can write to the destination. Use the upgraded
+executable to run `shine self install --dest <PATH>` with the path from the warning.
 
 ## Shine cannot finish uninstalling {#uninstall-blocked}
 
-- **A protected executable needs manual removal on macOS or Linux.** Before removing it, manually
-  copy the executable to a temporary location (do not use `shine self install`). Have an
-  administrator remove the listed executable, then run `<saved-copy> self uninstall` as the
-  original user with the same configuration, and delete the temporary copy afterward.
-- **Windows reports that the running executable must be removed.** Close instances using that
-  executable, manually copy the executable to a temporary location (do not use `shine self install`),
-  and run `<saved-copy> self uninstall` with the same configuration. Delete the temporary copy
-  after cleanup finishes.
-- **An unfinished operation or a modified file blocks cleanup.** Follow the recovery or uninstall
-  instructions in the output, then retry. Cleanup steps that already succeeded stay applied.
-- **Shine reports an old HTTP service.** If the service manager is unavailable, retry from a
-  session that can access it for that account. If Shine requests separate cleanup, follow the
-  [old HTTP service instructions](./guides/upgrading.md#retire-an-older-local-http-service) before retrying.
+If Shine needs a separate copy to finish, manually copy the executable to a temporary
+location. Do not use `shine self install` for this copy.
+
+- **Protected executable on macOS or Linux.** After saving the copy, have an administrator
+  remove the listed executable.
+- **Running executable on Windows.** Close all instances using the listed executable.
+
+Run `<saved-copy> self uninstall` as the original user with the same configuration.
+Delete the temporary copy only after cleanup succeeds.
+
+If a modified file or unfinished operation blocks cleanup, follow the reported recovery steps
+and retry. Completed steps stay applied. If Shine requests separate service cleanup, follow
+[the HTTP service removal steps](./guides/upgrading.md#retire-an-older-local-http-service).
 
 ## Shine is using an unexpected preset source
 
@@ -91,15 +80,14 @@ If a private domain or `192.168.x.x` address is still intercepted by a terminal 
 the Chinese Biulight knowledge-base guide
 [排查终端代理误拦截 ZeroTier 私有域名](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier).
 
-## Shine reports an old configuration file after upgrading to 0.40
+## Shine ignores a project file or reports an old environment file {#shine-reports-an-old-configuration-file-after-upgrading-to-040}
 
-Project `config.toml` and `.env.toml` files are no longer read as Shine configuration. Rename them to
-`shine.config.toml` and `shine.env.toml`, respectively.
+For project settings, use `shine.config.toml` and `shine.env.toml`. Rename `config.toml` or
+`.env.toml` only if they belong to Shine.
 
-If Shine reports a global `~/.shine/env.toml`, do not delete values that are still in use. Move it to
-`~/.shine/shine.env.toml`; if the destination already exists, merge it manually and check for
-duplicate keys. Alternatively, before upgrading, load the configuration once with v0.39 so that the
-old version performs its automatic migration.
+If Shine reports `~/.shine/env.toml`, rename it to `~/.shine/shine.env.toml`. If both files
+exist, merge the values into `shine.env.toml` and resolve duplicate keys before removing
+`env.toml`.
 
 ## Refreshing a generated application file fails
 
@@ -152,8 +140,7 @@ shine sys uninstall <ITEM> --dry-run
 Use `shine sys list` and `shine sys info` to check the items and prerequisites available in your
 installed version.
 
-If an older version left conflict markers in your shell profile, resolve them manually before
-rerunning `shine sys bootstrap --dry-run` or the relevant `upgrade`.
+Resolve any conflict markers in your shell profile before applying changes.
 
 ## A saved task behaves differently from the original command
 
@@ -198,8 +185,7 @@ even without `--force`. Preview paths and back up any destination files you need
 
 Run `shine state check` to check immediately. Automatic reminders may appear on a later
 interactive command; redirected or automated commands skip them. If a check cannot complete,
-confirm that the current user can access the service manager, then retry. To remove an old HTTP
-service, run `shine clear serve`.
+confirm that the current user can access the service manager, then retry.
 
 ## Automatic update checks fail
 

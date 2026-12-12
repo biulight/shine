@@ -29,17 +29,13 @@ Open a new shell after installation, then choose an operation:
 | Use SOCKS5 | `setproxy sock5` |
 | Clear the proxy-related session variables and Yarn proxy entries | `usetproxy` |
 
-If you relied on `setproxy` to prefer SOCKS5, use `setproxy sock5` now. Automatic detection
-has been removed. Replace `setproxy auto` in scripts with the command for your preferred protocol.
+Even in SOCKS5 mode, npm, pnpm and Yarn use the HTTP proxy. `setproxy` sets the npm and
+pnpm registry to `https://registry.npmjs.org/` for this session. `usetproxy` clears proxy and registry
+settings even if you set them yourself. It does not restore earlier values.
 
-When Yarn is installed, `setproxy` also changes its persistent proxy settings. Closing the terminal
-does not clear those settings. If `setproxy` or `usetproxy` reports a Yarn error, the terminal
-changes still apply. Fix the Yarn error and rerun the same command in the same directory.
+Yarn settings persist after the terminal closes. If Yarn reports an error, the session
+changes still apply. Fix the error and rerun the same command in the same directory.
 
-`usetproxy` clears fixed variable and setting names, including npm/pnpm registry variables; it does
-not track who set them or restore previous values. `setproxy` uses the HTTP endpoint for npm/pnpm
-and Yarn even in SOCKS5 mode, and sets npm/pnpm's session registry to `https://registry.npmjs.org/`.
-
-`PROXY_NO_PROXY` controls the `NO_PROXY` and `no_proxy` values set by `setproxy` and defaults to
-`localhost,127.0.0.1,::1`. After changing it or another proxy variable, `shine update` marks the
-installed `proxy` shell preset as updatable; run `shine upgrade` to apply the value.
+`PROXY_NO_PROXY` sets `NO_PROXY` and `no_proxy` (default `localhost,127.0.0.1,::1`).
+After changing a proxy variable, review the changes with `shine update shell/proxy`,
+then apply them with `shine upgrade shell/proxy`.

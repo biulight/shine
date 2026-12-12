@@ -87,8 +87,7 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 
 `delete` 只删除目标文件实际存在的项，不删除其他层或同时删除 `KEY_SECRET`；不存在则报错。
 删除恢复继承，不表示禁用变量，空字符串仍是合法值。Git 托管 overlay 镜像禁止直接写入；
-应修改上游、使用手动关联的 overlay，或选择本地覆盖层。旧脚本若用 `--force` 执行这些写入，
-请改用上面的明确范围参数。
+应修改上游、使用手动关联的 overlay，或选择本地覆盖层。
 
 环境变量写入期间请勿同时编辑配置。若提示文件发生变化，请检查后重试。
 若提示“文件已保存，但有效状态核对失败”，说明写入已发生；再次修改前，请重新查询该值。
@@ -185,7 +184,7 @@ shine env proxy disable cargo
 但不再解密或注入变量。偶尔执行 yank 时，应优先采用上面的单次 `env run`。
 
 Windows 上请使用 `gh`，不要使用 `gh.exe`：安装会拒绝 `.exe`、`.com`、`.bat`、`.cmd` 和
-`.ps1` 后缀。此前安装的带后缀名称仍可用 `shine env proxy uninstall <COMMAND>` 移除。
+`.ps1` 后缀。
 
 安装或卸载时，Shine 会保留发生冲突的文件。重试前请检查提示的冲突。
 操作失败或中断后，请检查代理和配置再继续使用，不要假定恢复已经完成。
@@ -288,8 +287,8 @@ if ($LASTEXITCODE -eq 0) { Invoke-Expression $exportCode }
 
 使用 age 可将项目秘密加密给一个或多个接收者（recipient）。已有 GPG 密文仍可读取，无需转换。
 
-先确认 age 1.3 或更高版本已安装并位于 `PATH` 中。生成一个普通软件 identity，并记录输出中的
-recipient：
+先安装 age 1.3 或更高版本，确认 `age` 和 `age-keygen` 都在 `PATH` 中。
+生成一个普通软件 identity，并记录输出中的 recipient：
 
 ```bash
 shine env secret identity init
@@ -298,7 +297,7 @@ shine env secret identity list
 
 普通 identity 默认写入 `~/.shine/age/identity.txt`。可用 `--output` 选择其他路径，
 再按命令提示将其加入 `age_identity` 或 `age_identities` 配置。TOML 中使用的路径必须为
-有效 UTF-8。`identity list` 显示已配置的身份路径和 recipient。
+有效 UTF-8。
 
 替换已有身份需要 `--force`。若仍需用旧身份解密历史数据，请先妥善备份。
 Unix 身份文件仅允许所有者访问。
@@ -546,8 +545,8 @@ shine env run --mode production -- bun run build
 
 它读取 `.env`、`.env.local`、`.env.<mode>` 与 `.env.<mode>.local`，自动发现 mode，并保持该覆盖顺序。
 只导入指定 mode 时，在预览和导入命令中都添加 `--mode`，可重复使用，
-例如 `--mode development --mode production`。`--dry-run` 不创建或替换文件。
-已有目标默认保留，只有确认要替换时才添加 `--force`。
+例如 `--mode development --mode production`。文件名与 `--mode` 参数中的模式名大小写应一致。
+默认保留已有文件，确认要覆盖时才添加 `--force`。
 
 导入后，检查生成的环境源是否仍有敏感值落在 `[plain]` 中。
 按[使用分层项目环境](#使用分层项目环境)在 `shine.workspace.toml` 中配置加密后端和 recipient，再封存：
@@ -559,11 +558,13 @@ shine env secret seal
 Unix 上，生成的 workspace 与环境源文件仅允许所有者访问。不要提交尚未封存的秘密。
 原 dotenv 文件保持不变，其中的凭据仍是明文；即使 Shine 环境源已经封存，也要继续妥善保管这些原文件。
 
-为避免改变 dotenv 语义，含 `$`（包括 `$BASE_URL` 和 `${BASE_URL}`）或带转义的双引号内容的值会被拒绝，即使它们位于引号内。先解析插值再导入；需要字面量美元符号时，请手动编写 Shine 环境源。单行反引号值会保留其中的 `#`、引号、反斜杠和空白；跨行引号值会被拒绝。未加引号的 `#` 表示注释开始；值本身含 `#` 时请加引号。
+导入前请先展开变量引用。Shine 会拒绝含 `$` 的值、带转义的双引号值和跨行引号值。
+如需保留字面量 `$`，请直接编辑 Shine 环境源。值中含有 `#` 时请加引号，避免后面的内容被当作注释。
 
 ## 将 workspace 导出为 dotenv
 
-当其他工具需要普通 dotenv 文件，或者准备停止使用 Shine env 时，可导出某个 mode 合并后的最终结果：
+为要导出的模式单独指定输出文件。默认只导出工作区中最终生效的 `[plain]` 值，
+跳过被秘密覆盖的同名值，也不包含当前进程的环境变量或 `--with` 指定的值。
 
 ```bash
 shine env workspace export \
@@ -572,34 +573,20 @@ shine env workspace export \
   --output .env.production.local
 ```
 
-`--format` 为必填项。导出包含所选 workspace 环境，不包含当前进程变量或 `--with` 值。默认只导出最终生效的 `[plain]` 项，不会解密 payload；若后层 secret 覆盖了前层 plain，同名旧明文也不会被导出。
+- 只有目标工具需要秘密时才加 `--include-secrets`。**输出文件会包含明文秘密**，请将其排除在版本控制之外并限制访问权限。
+- 用 `--dry-run` 确认输出路径和非敏感变量的数量，不会解密或写入文件。
+- 只有确定要覆盖已有输出文件时才加 `--force`。
 
-请为 `--output` 单独指定一个文件。工作区定义文件和所选模式的输入文件不能用作输出。
-如果输出文件已存在，确认可以覆盖后再加 `--force`。
+请用目标工具验证导出的文件。遇到无法导出的值时，可使用 `shine env run`，或为目标工具单独准备文件。
 
-只有目标确实需要完整可运行环境时，才显式包含已经封存的 secret：
-
-```bash
-shine env workspace export \
-  --format dotenv \
-  --mode production \
-  --output .env.production.local \
-  --include-secrets
-```
-
-这会将密钥以明文写入文件，请将输出排除在版本控制之外。在 Unix 上，只有文件所有者可以读取。
-`--dry-run` 可预览目标和非机密变量。即使指定 `--include-secrets`，预览也不会打印值、解密或写文件。
-
-导出文件不含 Shine 元数据，也不依赖 Shine 运行。若要停用 Shine env，请逐个导出并验证所需 mode，将含 secret 的输出加入 `.gitignore`，移除 `shine env run` 包装，最后再自行归档或删除 `shine.workspace.toml` 与对应的 `*.shine.toml` 环境源。导出命令不会删除这些源文件。
-
-导出使用 dotenv 引号保留反斜杠、引号和换行原值。含 `$`、回车、NUL 字节或无法安全引用的值会在写入或替换输出前被拒绝。遇到这些值时，请继续使用 `shine env run`，或为目标工具单独准备输出文件。切换前务必用该工具验证导出结果。
+如果准备停用 Shine，请先验证所有需要的模式，再移除 `shine env run` 包装、归档工作区和源文件。导出会保留这些文件。
 
 ## 与 GPG 和 age 用户共享秘密 {#让-gpg-与-age-成员共享一份-payload}
 
-从 Shine 2.0.x 转换工作区前，先将所有读取端（包括 SSH broker 所在本机）升级到支持
-hybrid 的版本。旧读取端无法读取 `hybrid:` 密文。封存需要 GnuPG 2.2–2.5 和 age 1.3+，
-读取端只需所选后端。既有未标记 GPG 和 `age:` 密文继续
-可读，普通读取不迁移文件。显式配置工作区，替换以下公钥占位符：
+请先确认所有需要读取秘密的设备（包括运行 SSH broker 的电脑）都使用支持 `hybrid:` 密文的 Shine。
+封存需要 GnuPG 2.2–2.5 和 age 1.3+，读取时只需安装所选后端。
+
+在 `shine.workspace.toml` 中用团队成员的公钥填写两组接收者。
 
 ```toml
 [env.encryption]
@@ -613,7 +600,6 @@ age_recipients = ["age1..."]
 GPG 接收者须使用完整主密钥指纹，不接受组名或不完整名称，也不会加入本机 GPG 设置中隐含的接收者。
 
 每次使用仍须遵循所选后端的授权要求。解密失败或取消时，命令会停止，不会改用另一后端。
-升级或修改工作区配置后，首次运行可能需要授权更多源文件，无需仅为此重新封存已有源文件。
 
 可在选定的 `shine.workspace.toml` 旁创建个人配置 `shine.config.local.toml`，
 使用 `--workspace` 时也以该工作区所在目录为准：
@@ -627,9 +613,8 @@ hybrid_decrypt_backend = "age"
 能够修改该文件的程序也能改变所用授权方式。SSH broker 请求使用实际解密机器自己的选择。
 
 封存只接受普通源文件，拒绝符号链接；Unix 上也拒绝具有多个硬链接的文件。
-封存期间，包括等待硬件授权时，请勿编辑工作区或源文件。失败时，之前的文件可能已更新，
-待封存明文也可能仍在。重试或提交前请检查提示的文件。封存仍在进行时不要删除
-`.shine-seal.lock`。
+封存期间（包括等待硬件授权时），请勿编辑工作区文件或源文件，也不要删除 `.shine-seal.lock`。
+封存失败时，部分文件可能已更新，其他文件中可能仍有明文。重试或提交前请检查提示的文件。
 
 ## 临时机密文件 {#workspace-secret-files}
 

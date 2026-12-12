@@ -221,11 +221,17 @@ or changing recipients, review and update the affected policies.
 
 ## Authorize secret files locally {#file-secret-broker}
 
-Use file brokering to decrypt files locally for an approved operation on a POSIX remote. Upgrade
-both Shine installations before using it. A version mismatch blocks release, and existing
-environment-variable policies do not authorize files.
+File policies let the local machine decrypt selected files for a POSIX remote.
+Create a separate policy for each SSH target and operation. Environment policies alone
+cannot authorize files.
 
-For an App with automatic secret installation, create an exact local policy from your trusted overlay:
+The example below authorizes installation from a trusted local overlay. For upgrades,
+use a different policy name and `--operation upgrade`. If you already have a policy file
+(default `~/.shine/ssh-secret-broker.toml`), save a private copy before using
+`--migrate-file-policy`. The option preserves environment policies, but downgrading Shine
+does not restore the earlier format.
+
+On the local machine:
 
 ```bash
 shine env broker policy add --name service-install --ssh-target server \
@@ -234,24 +240,27 @@ shine env broker policy add --name service-install --ssh-target server \
   --mode production --file-group credentials --app example --operation install \
   --migrate-file-policy
 shine ssh --secret-broker server
-# On the server:
+```
+
+In the remote shell:
+
+```bash
 shine app install example
 ```
 
-Create a separate policy with `--operation upgrade` for upgrades. Before using
-`--migrate-file-policy`, privately back up `~/.shine/ssh-secret-broker.toml`: this option upgrades
-the policy format while preserving existing environment policies. Downgrading Shine does not undo
-that migration.
+When sources change, review the files, destinations and permissions with
+`shine env broker policy diff` before running `shine env broker policy update`.
+An update cannot change the SSH target.
 
-Review the approved host, operation, files, destinations, and permissions. Requests can use only
-the authorized files; new or changed sources require a reviewed policy update. Use the same file
-arguments with `policy update` or `policy diff`.
-
-Without a trusted local checkout, use the existing separate inspect/enroll sessions:
+Without a trusted local checkout, start an inspection session locally.
 
 ```bash
 shine ssh --secret-broker-inspect server
-# On the server, inspect without decrypting:
+```
+
+In the remote shell, inspect the request without decrypting files:
+
+```bash
 shine env broker describe --app example --operation install \
   --mode production --file-group credentials
 ```

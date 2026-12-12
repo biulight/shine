@@ -9,22 +9,14 @@ sidebar_position: 6
 
 ## 安装后找不到命令
 
-Shell 预设的命令入口位于 `~/.shine/bin/`。安装完成后需要打开新终端，或重新加载 shell profile：
-
-```bash
-source ~/.zshrc
-# 或 source ~/.bashrc
-```
-
-然后检查：
+安装后打开新终端，让 Shell 找到 `~/.shine/bin/` 下的命令。检查已安装的类别，以下以 `proxy` 为例。
 
 ```bash
 shine list
 shine info shell/proxy
 ```
 
-命令入口缺失时，先用 `shine info shell/<CATEGORY>` 检查详情。确认本地修改后，执行
-`shine shell install <CATEGORY> --replace-managed` 重建受管文件和命令入口。
+如果缺少命令，先检查本地修改，再用 `shine shell install <CATEGORY> --replace-managed` 重建受管文件和命令入口。
 
 ## 应用配置显示为用户修改
 
@@ -38,19 +30,20 @@ shine info app/starship --diff
 
 ## Shine 副本更新失败 {#copy-update-failed}
 
-提示中列出的副本可能仍是旧版本。如果报错提示缺少写入权限且你想保留该安装位置，请使用有权写入该位置的终端或提权方式（在 Windows 上打开具备相应权限的终端）。
-解决提示中的问题后，用已升级的 Shine 运行 `<已升级的 shine> self install --dest <PATH>`，将 `<PATH>` 替换为提示中的副本路径。
+解决报错并确认有权写入目标位置后，用已升级的 Shine 运行 `shine self install --dest <PATH>`，
+将 `<PATH>` 替换为提示中的副本路径。
 
 ## 卸载 Shine 无法完成 {#uninstall-blocked}
 
-- **macOS 或 Linux 提示需要手动移除受保护的程序。** 删除前，先手动将当前可执行文件复制到临时位置（不要使用
-  `shine self install`）。请管理员删除提示中列出的文件，再以原用户身份、使用原配置运行
-  `<临时副本> self uninstall`，清理完成后删除该临时副本。
-- **Windows 提示需要移除正在运行的程序。** 关闭使用该可执行文件的实例，手动将可执行文件复制到临时位置（不要使用
-  `shine self install`），再用原配置运行 `<临时副本> self uninstall`。清理完成后手动删除该临时副本。
-- **未完成的操作或修改过的文件阻止清理。** 按输出提示完成恢复或卸载，再重试。此前已完成的清理仍然生效。
-- **Shine 提示发现旧 HTTP 服务。** 如果无法访问服务管理器，请在能访问该账户服务管理器的会话中重试。
-  如果提示需要单独清理，请先按[旧 HTTP 服务清理说明](./guides/upgrading.md#清理旧版本的本地-http-服务)处理，再重试卸载。
+如果需要从另一个副本完成卸载，请手动将可执行文件复制到临时位置。不要用 `shine self install` 创建临时副本。
+
+- **macOS 或 Linux 提示程序受保护。** 保存副本后，请管理员删除提示中列出的可执行文件。
+- **Windows 提示程序正在运行。** 关闭所有使用该可执行文件的实例。
+
+然后以原用户身份、使用原配置运行 `<临时副本> self uninstall`。清理成功后再删除临时副本。
+
+如果本地修改或未完成的操作阻止清理，请按提示恢复后重试。已完成的清理仍然生效。
+如果 Shine 要求单独清理服务，请按[移除 HTTP 服务的步骤](./guides/upgrading.md#清理旧版本的本地-http-服务)处理。
 
 ## 使用的不是预期预设
 
@@ -74,11 +67,12 @@ shine info app/starship --diff
 如果问题表现为私有域名或 `192.168.x.x` 地址仍然被终端代理接管，可继续参考知识库中的
 [终端代理误拦截 ZeroTier 私有域名的排查与修复](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier)。
 
-## 升级到 0.40 后提示旧配置文件
+## 项目配置未生效或提示存在旧环境文件 {#升级到-040-后提示旧配置文件}
 
-项目中的 `config.toml` 和 `.env.toml` 已不再作为 Shine 配置读取，请分别改名为 `shine.config.toml` 和 `shine.env.toml`。
+项目配置使用 `shine.config.toml` 和 `shine.env.toml`。只有确认 `config.toml` 或 `.env.toml` 属于 Shine 时，才将其改为对应的文件名。
 
-若提示检测到全局 `~/.shine/env.toml`，不要直接删除仍在使用的值。将它移动为 `~/.shine/shine.env.toml`；若新文件已经存在，先手动合并并检查重复键。也可以在升级前先用 v0.39 运行一次配置加载，让旧版本完成自动迁移。
+如果 Shine 提示存在 `~/.shine/env.toml`，请将其改名为 `~/.shine/shine.env.toml`。
+如果两个文件都存在，先将内容合并到 `shine.env.toml` 并处理重复键，再移除 `env.toml`。
 
 ## 生成式 App 文件刷新失败
 
@@ -126,8 +120,7 @@ shine sys uninstall <ITEM> --dry-run
 
 使用 `shine sys list` 和 `shine sys info` 确认当前版本提供的项目及安装要求。
 
-若旧版本在 shell profile 中留下冲突标记，请先手动处理，再运行
-`shine sys bootstrap --dry-run` 或对应的 `upgrade`。
+应用改动前，请先处理 Shell 启动文件中的冲突标记。
 
 ## 任务运行结果和手动执行不同
 
@@ -168,8 +161,7 @@ SCP（包括自动回退）即使不带 `--force` 也可能覆盖文件。传输
 ## 没有显示维护提醒
 
 运行 `shine state check` 可立即检查。自动提醒可能在后续交互命令中出现，重定向或自动化命令会
-跳过它们。若检查无法完成，请确认当前用户能访问系统服务管理器后重试。清理旧 HTTP 服务使用
-`shine clear serve`。
+跳过它们。若检查无法完成，请确认当前用户能访问系统服务管理器后重试。
 
 ## 自动更新检查失败
 
