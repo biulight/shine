@@ -7,6 +7,12 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+### Compatibility
+
+- The `proxy` shell preset now uses HTTP when you run `setproxy` without arguments.
+  If you relied on the previous SOCKS5 preference, use `setproxy sock5`.
+  Automatic detection and `setproxy auto` have been removed.
+
 ## [2.14.0] — 2026-12-07
 
 ### Features

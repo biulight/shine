@@ -2,47 +2,26 @@
 # Set proxy environment variables for the current PowerShell session.
 # Git, npm, and pnpm inherit these values from the current PowerShell session.
 # Yarn proxy settings are updated in Yarn config because they are not reliably session-scoped.
-# Usage: setproxy [auto|sock5|http]
+# Usage: setproxy [http|sock5] (default: HTTP)
 
-$HttpProxyPort = '@@HTTP_PROXY_PORT@@'
-$Socks5ProxyPort = '@@SOCKS5_PROXY_PORT@@'
-$ProxyHost = '@@PROXY_HOST@@'
-$NoProxy = '@@PROXY_NO_PROXY@@'
-$HttpProxy = "http://${ProxyHost}:${HttpProxyPort}"
-$Socks5Proxy = "socks5://${ProxyHost}:${Socks5ProxyPort}"
-
-function Test-ShineTcpPort {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$HostName,
-        [Parameter(Mandatory = $true)]
-        [int]$Port
-    )
-
-    $client = [System.Net.Sockets.TcpClient]::new()
-    try {
-        $connect = $client.BeginConnect($HostName, $Port, $null, $null)
-        if (-not $connect.AsyncWaitHandle.WaitOne(500)) {
-            return $false
-        }
-        $client.EndConnect($connect)
-        return $true
-    } catch {
-        return $false
-    } finally {
-        $client.Close()
+# Keep temporary variables local even when the caller dot-sources this script.
+& {
+    $Mode = if ($args.Count -eq 0) { 'http' } else { $args[0] }
+    if ($args.Count -gt 1 -or $Mode -notin @('http', 'sock5')) {
+        throw "Invalid argument: $args. Usage: setproxy [http|sock5]"
     }
-}
 
-function Set-ShineProxy {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ProxyAddress,
-        [Parameter(Mandatory = $true)]
-        [string]$ProxyType
-    )
-
+    $HttpProxyPort = '@@HTTP_PROXY_PORT@@'
+    $Socks5ProxyPort = '@@SOCKS5_PROXY_PORT@@'
+    $ProxyHost = '@@PROXY_HOST@@'
+    $NoProxy = '@@PROXY_NO_PROXY@@'
     $ToolProxy = "http://${ProxyHost}:${HttpProxyPort}"
+    $ProxyAddress = $ToolProxy
+    $ProxyType = 'HTTP'
+    if ($Mode -eq 'sock5') {
+        $ProxyAddress = "socks5://${ProxyHost}:${Socks5ProxyPort}"
+        $ProxyType = 'SOCKS5'
+    }
 
     $env:http_proxy = $ProxyAddress
     $env:https_proxy = $ProxyAddress
@@ -60,19 +39,28 @@ function Set-ShineProxy {
     $env:NPM_CONFIG_HTTPS_PROXY = $ToolProxy
     $env:NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org/'
 
-    $YarnConfigured = $false
-
+    $yarnVersion = $null
     if (Get-Command yarn -ErrorAction SilentlyContinue) {
-        $yarnVersion = yarn --version
-        Write-Host "Yarn proxy cannot be reliably scoped to this shell; updating Yarn@$yarnVersion config..."
-        if ($yarnVersion -match '^(2|3|4)\.') {
-            yarn config set httpProxy $ToolProxy
-            yarn config set httpsProxy $ToolProxy
-        } else {
-            yarn config set proxy $ToolProxy
-            yarn config set https-proxy $ToolProxy
+        try {
+            $yarnVersion = yarn --version
+            if (-not $? -or $LASTEXITCODE) { throw 'version detection failed' }
+            if ($yarnVersion -match '^1\.') {
+                $keys = 'proxy', 'https-proxy'
+            } elseif ($yarnVersion -match '^[234]\.') {
+                $keys = 'httpProxy', 'httpsProxy'
+            } else {
+                throw "unsupported version '$yarnVersion'"
+            }
+            Write-Host "Updating persistent Yarn proxy settings..."
+            $failed = @()
+            foreach ($key in $keys) {
+                yarn config set $key $ToolProxy
+                if (-not $? -or $LASTEXITCODE) { $failed += $key }
+            }
+            if ($failed.Count) { throw "failed to set $($failed -join ', ')" }
+        } catch {
+            throw "Session proxies set, but Yarn reported an error: $($_.Exception.Message)"
         }
-        $YarnConfigured = $true
     }
 
     Write-Host "Proxy setup complete."
@@ -82,38 +70,9 @@ function Set-ShineProxy {
     Write-Host "System proxy address: $ProxyAddress"
     Write-Host "Tool proxy address: $ToolProxy"
     Write-Host "Scope: current PowerShell session for Git/npm/pnpm-compatible environment variables"
-    if ($YarnConfigured) {
+    if ($yarnVersion) {
         Write-Host "Yarn config was updated because Yarn proxy settings are not reliably session-scoped."
     }
-}
-
-$Mode = if ($args.Count -gt 0) { $args[0] } else { 'auto' }
-
-switch ($Mode) {
-    'auto' {
-        Write-Host "Auto mode: checking SOCKS5 proxy first..."
-        if (Test-ShineTcpPort -HostName $ProxyHost -Port ([int]$Socks5ProxyPort)) {
-            Write-Host "SOCKS5 proxy is available; using SOCKS5 first"
-            Set-ShineProxy -ProxyAddress $Socks5Proxy -ProxyType 'SOCKS5'
-        } else {
-            Write-Host "SOCKS5 proxy is unavailable; falling back to HTTP proxy"
-            Set-ShineProxy -ProxyAddress $HttpProxy -ProxyType 'HTTP'
-        }
-    }
-    'sock5' {
-        Write-Host "Forcing SOCKS5 proxy..."
-        Set-ShineProxy -ProxyAddress $Socks5Proxy -ProxyType 'SOCKS5'
-    }
-    'http' {
-        Write-Host "Forcing HTTP proxy..."
-        Set-ShineProxy -ProxyAddress $HttpProxy -ProxyType 'HTTP'
-    }
-    default {
-        Write-Error "Invalid argument: $Mode"
-        Write-Host "Usage: setproxy [auto|sock5|http]"
-        return 1
-    }
-}
-
-Write-Host ""
-Write-Host "To remove the proxy settings, run: usetproxy"
+    Write-Host ""
+    Write-Host "To remove the proxy settings, run: usetproxy"
+} @args

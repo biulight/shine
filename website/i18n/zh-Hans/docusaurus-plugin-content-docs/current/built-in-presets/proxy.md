@@ -24,12 +24,16 @@ shine shell install proxy
 
 | 操作 | 命令 |
 | --- | --- |
-| 自动设置代理，优先 SOCKS5 | `setproxy` |
-| 显式使用 HTTP | `setproxy http` |
-| 显式使用 SOCKS5 | `setproxy sock5` |
+| 使用 HTTP（默认） | `setproxy` 或 `setproxy http` |
+| 使用 SOCKS5 | `setproxy sock5` |
 | 清除代理相关的会话变量与 Yarn 代理条目 | `usetproxy` |
 
-安装了 Yarn 时，`setproxy` 还会修改其持久代理设置；关闭终端不会清除这部分设置。
+如果以前依赖无参数的 `setproxy` 优先选择 SOCKS5，现在请改用 `setproxy sock5`。
+自动探测已移除。脚本中的 `setproxy auto` 也需要按所用协议替换为上表中的命令。
+
+安装了 Yarn 时，`setproxy` 还会修改其持久代理设置。关闭终端不会清除这部分设置。
+如果 `setproxy` 或 `usetproxy` 报告 Yarn 错误，当前终端的改动仍然生效。
+解决 Yarn 错误后，请在原目录重新执行同一条命令。
 
 `usetproxy` 按固定名称清除变量和设置，包括 npm/pnpm 的 registry 变量；不会区分是谁设置的，
 也不会恢复原值。即使选择 SOCKS5，`setproxy` 仍为 npm/pnpm 和 Yarn 使用 HTTP 端点，并将

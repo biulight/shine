@@ -297,9 +297,16 @@ async function promptForProvider(config: ProviderConfig): Promise<EnabledProvide
     const defaultNumber = config.providers.findIndex(
       (provider) => provider.id === config.defaultProvider,
     ) + 1;
-    return providerFromChoice(
-      await readline.question(`Provider [${defaultNumber}]: `), config,
-    );
+    const prompt = `Provider [${defaultNumber}]: `;
+    if (process.stdin.isTTY && process.stdout.isTTY) {
+      return providerFromChoice(await readline.question(prompt), config);
+    }
+    // Bun's question() can stay pending at EOF. The iterator also yields a final unterminated line.
+    process.stdout.write(prompt);
+    for await (const line of readline) {
+      return providerFromChoice(line, config);
+    }
+    throw new Error("input ended before a provider was selected");
   } finally {
     readline.close();
   }

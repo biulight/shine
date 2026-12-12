@@ -25,13 +25,16 @@ Open a new shell after installation, then choose an operation:
 
 | Operation | Command |
 | --- | --- |
-| Set proxies automatically, preferring SOCKS5 | `setproxy` |
-| Use HTTP explicitly | `setproxy http` |
-| Use SOCKS5 explicitly | `setproxy sock5` |
+| Use HTTP (default) | `setproxy` or `setproxy http` |
+| Use SOCKS5 | `setproxy sock5` |
 | Clear the proxy-related session variables and Yarn proxy entries | `usetproxy` |
 
-When Yarn is installed, `setproxy` also changes its persistent proxy settings; closing the terminal
-does not clear those settings.
+If you relied on `setproxy` to prefer SOCKS5, use `setproxy sock5` now. Automatic detection
+has been removed. Replace `setproxy auto` in scripts with the command for your preferred protocol.
+
+When Yarn is installed, `setproxy` also changes its persistent proxy settings. Closing the terminal
+does not clear those settings. If `setproxy` or `usetproxy` reports a Yarn error, the terminal
+changes still apply. Fix the Yarn error and rerun the same command in the same directory.
 
 `usetproxy` clears fixed variable and setting names, including npm/pnpm registry variables; it does
 not track who set them or restore previous values. `setproxy` uses the HTTP endpoint for npm/pnpm
