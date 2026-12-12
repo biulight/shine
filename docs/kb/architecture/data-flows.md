@@ -496,8 +496,9 @@ category path + explicit platform
 App and Shell use a first-install lifecycle request. The authoring context explicitly selects Zsh
 for macOS/Linux and PowerShell with synthetic Windows profile paths for Windows; it never inherits
 the compiling host's shell. Missing Shell template inputs become a typed, redacted blocked step,
-not an authoring construction failure. Sys partitions the validated manifest into managed and init
-items, then emits separate managed-install and bootstrap sections. The synthetic
+not an authoring construction failure. For a known Sys OS, the simulated platform must match
+the category (both Arch and Ubuntu use Linux). Sys then partitions the validated manifest into
+managed and init items and emits separate managed-install and bootstrap sections. The synthetic
 context contains no env values, secret versions, trust grants, detected commands, manifests,
 destinations, or administrator state, so related blockers remain visible. The output deliberately
 drops source/state digests and fingerprints: it is not a security Plan approval and cannot enter an
@@ -527,10 +528,11 @@ explicit frontend exit policy and does not change report contents or runtime acc
 `shine preset test` loads one category and its versioned `shine.test.toml` from the same immutable
 snapshot. Each unique named case selects a platform, materializes only declared observations into a
 fresh `InMemoryHost` and isolated context, derives requested trust grants from the exact current code
-requirements, invokes the synthetic authoring Plan flow, and compares only declared structured
-expectations. Missing expectation fields are ignored; explicit lists compare as sorted sets. Opaque
-secret versions feed `PlanningInputVersions`; their text and all synthetic contents stay out of the
-report. Invalid host observations fail their named case and later cases still run. Terminal
+requirements of the selected category (including its OS for Sys), invokes the synthetic authoring
+Plan flow, and compares only declared structured expectations. Missing expectation fields are ignored;
+explicit lists compare as sorted sets. Opaque secret versions feed `PlanningInputVersions`; their
+text and all synthetic contents stay out of the report.
+Invalid host observations fail their named case and later cases still run. Terminal
 analysis failures retain completed results and identify the unfinished cases.
 Fixture parsing exposes no executable or real-host setup path.
 

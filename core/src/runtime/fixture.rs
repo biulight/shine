@@ -3,12 +3,12 @@
 use super::authoring::{PresetAuthoringSyntheticState, plan_preset_source_scope_with_analysis};
 use super::path_text::private_absolute_path as private_absolute_fixture_path;
 use super::validation::load_preset_source_scope;
-use super::{InMemoryHost, PresetTreeHost, RuntimePlatform};
+use super::{CoreRuntime, InMemoryHost, PresetSnapshot, PresetTreeHost, RuntimePlatform};
 use crate::plan::{
     EnvironmentSensitivityV1, FilesystemAccessV1, NetworkScopeV1, OpaqueCodeScopeV1, PermissionV1,
     PlanActionV1,
 };
-use crate::trust::TrustCapabilityV1;
+use crate::trust::{TrustCapabilityV1, TrustGrantV1};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +164,8 @@ pub struct PresetTestCaseResultV1 {
     pub actual_permission_diagnostic_codes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_codes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_trust_target: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
@@ -242,24 +244,27 @@ pub(super) async fn test_preset_path_with_analysis(
     let mut results = Vec::new();
     let mut diagnostics = Vec::new();
     let mut cases = fixture.cases.into_iter();
+    let sys_os_id = (category.kind == "sys").then_some(category.name.as_str());
     while let Some(case) = cases.next() {
         let platform = case.platform.runtime();
-        let state = match materialize_host_state(&case.host) {
-            Ok(state) => state,
-            Err(code) => {
-                let code = code.to_owned();
-                if !diagnostics.contains(&code) {
-                    diagnostics.push(code.clone());
+        let state =
+            match materialize_host_state(&case.host, platform, &scope.snapshot, sys_os_id).await {
+                Ok(state) => state,
+                Err(error) => {
+                    let code = error.code.to_owned();
+                    if !diagnostics.contains(&code) {
+                        diagnostics.push(code.clone());
+                    }
+                    results.push(PresetTestCaseResultV1 {
+                        name: case.name,
+                        platform: platform.as_str().into(),
+                        failure_codes: vec![code],
+                        failed_trust_target: error.trust_target,
+                        ..Default::default()
+                    });
+                    continue;
                 }
-                results.push(PresetTestCaseResultV1 {
-                    name: case.name,
-                    platform: platform.as_str().into(),
-                    failure_codes: vec![code],
-                    ..Default::default()
-                });
-                continue;
-            }
-        };
+            };
         let report = plan_preset_source_scope_with_analysis(
             scope.clone(),
             platform,
@@ -421,6 +426,7 @@ pub(super) async fn test_preset_path_with_analysis(
             actual_missing_permissions,
             actual_permission_diagnostic_codes: actual_permission_diagnostics,
             failure_codes: failures,
+            failed_trust_target: None,
         });
     }
     let passed = results.iter().filter(|case| case.passed).count();
@@ -440,9 +446,26 @@ pub(super) async fn test_preset_path_with_analysis(
     }
 }
 
-fn materialize_host_state(
+struct FixtureSetupError {
+    code: &'static str,
+    trust_target: Option<String>,
+}
+
+impl From<&'static str> for FixtureSetupError {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            trust_target: None,
+        }
+    }
+}
+
+async fn materialize_host_state(
     fixture: &FixtureHostStateV1,
-) -> Result<PresetAuthoringSyntheticState, &'static str> {
+    platform: RuntimePlatform,
+    snapshot: &PresetSnapshot,
+    sys_os_id: Option<&str>,
+) -> Result<PresetAuthoringSyntheticState, FixtureSetupError> {
     let home = super::authoring::synthetic_root().join("home");
     let shine = home.join(".shine");
     let data = home.join(".local/share");
@@ -455,27 +478,27 @@ fn materialize_host_state(
             .insert(name.clone(), "<present>".to_string())
             .is_some()
         {
-            return Err("fixture_environment_duplicate");
+            return Err("fixture_environment_duplicate".into());
         }
     }
     for (name, version) in &fixture.secret_versions {
         crate::env::validate_env_key(name).map_err(|_| "fixture_secret_invalid")?;
         if version.trim().is_empty() || version.len() > 128 {
-            return Err("fixture_secret_invalid");
+            return Err("fixture_secret_invalid".into());
         }
         if environment.contains_key(name) {
-            return Err("fixture_environment_secret_conflict");
+            return Err("fixture_environment_secret_conflict".into());
         }
     }
 
     let mut paths = BTreeSet::new();
     for file in &fixture.files {
         if file.content.len() > 64 * 1024 {
-            return Err("fixture_file_too_large");
+            return Err("fixture_file_too_large".into());
         }
         let path = resolve_fixture_path(file.base, &file.path, &home, &shine, &data, &bin)?;
         if !paths.insert(path.clone()) {
-            return Err("fixture_file_duplicate");
+            return Err("fixture_file_duplicate".into());
         }
         host.put_file(path, file.content.as_bytes().to_vec());
     }
@@ -487,7 +510,7 @@ fn materialize_host_state(
             || command.chars().any(char::is_whitespace)
             || !commands.insert(command)
         {
-            return Err("fixture_command_invalid");
+            return Err("fixture_command_invalid".into());
         }
         host.put_file_with_mode(bin.join(command), Vec::new(), 0o100755);
     }
@@ -505,7 +528,7 @@ fn materialize_host_state(
     ] {
         if let Some(document) = document {
             if document.len() > 64 * 1024 {
-                return Err("fixture_receipt_too_large");
+                return Err("fixture_receipt_too_large".into());
             }
             let expanded = expand_placeholders(document, &placeholders)?;
             validate_receipt_document(name, &expanded)?;
@@ -513,31 +536,60 @@ fn materialize_host_state(
         }
     }
 
-    let mut trusted_capabilities = Vec::new();
-    let mut trust = BTreeSet::new();
-    for selection in &fixture.trust {
-        if !is_canonical_trust_target(&selection.target) {
-            return Err("fixture_trust_target_invalid");
-        }
-        let capability = TrustCapabilityV1::from(selection.capability);
-        if !trust.insert((selection.target.clone(), capability)) {
-            return Err("fixture_trust_duplicate");
-        }
-        trusted_capabilities.push((selection.target.clone(), capability));
-    }
-
-    Ok(PresetAuthoringSyntheticState {
+    let mut state = PresetAuthoringSyntheticState {
         host,
         environment,
         secret_versions: fixture.secret_versions.clone(),
         path_env: (!commands.is_empty()).then(|| bin.to_string_lossy().into_owned()),
         running_as_admin: fixture.administrator,
-        trusted_capabilities,
+        trust_grants: Vec::new(),
         lifecycle_state_present: !fixture.files.is_empty()
             || fixture.receipts.app.is_some()
             || fixture.receipts.shell.is_some()
             || fixture.receipts.sys.is_some(),
-    })
+    };
+    if !fixture.trust.is_empty() {
+        let discovery = CoreRuntime::new(
+            state.host.clone(),
+            state.context(platform),
+            snapshot.clone(),
+        );
+        let mut seen = BTreeSet::new();
+        for selection in &fixture.trust {
+            let target = &selection.target;
+            if !is_canonical_trust_target(target) {
+                return Err("fixture_trust_target_invalid".into());
+            }
+            let capability = TrustCapabilityV1::from(selection.capability);
+            if !seen.insert((target, capability)) {
+                return Err("fixture_trust_duplicate".into());
+            }
+            let requirements = match sys_os_id {
+                Some(os_id) => {
+                    discovery
+                        .external_code_requirements_for_os(target, os_id)
+                        .await
+                }
+                None => discovery.external_code_requirements(target).await,
+            };
+            let requirement = requirements
+                .ok()
+                .and_then(|requirements| {
+                    requirements
+                        .requirements
+                        .into_iter()
+                        .find(|req| req.capability == capability)
+                })
+                .ok_or_else(|| FixtureSetupError {
+                    code: "fixture_trust_requirement_unavailable",
+                    trust_target: Some(target.clone()),
+                })?;
+            state
+                .trust_grants
+                .push(TrustGrantV1::for_reviewed_requirement(&requirement));
+        }
+    }
+    Ok(state)
 }
 
 fn resolve_fixture_path(

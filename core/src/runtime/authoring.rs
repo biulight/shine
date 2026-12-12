@@ -10,7 +10,7 @@ use super::{
 };
 use crate::lifecycle::LifecycleOperation;
 use crate::plan::{CodeBoundaryV2, PermissionResolutionV1, PlanOperationV1, PlanStepV1, PlanV1};
-use crate::trust::{TrustCapabilityV1, TrustGrantV1};
+use crate::trust::TrustGrantV1;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -106,7 +106,7 @@ pub(super) struct PresetAuthoringSyntheticState {
     pub secret_versions: BTreeMap<String, String>,
     pub path_env: Option<String>,
     pub running_as_admin: bool,
-    pub trusted_capabilities: Vec<(String, TrustCapabilityV1)>,
+    pub trust_grants: Vec<TrustGrantV1>,
     pub lifecycle_state_present: bool,
 }
 
@@ -118,9 +118,49 @@ impl PresetAuthoringSyntheticState {
             secret_versions: BTreeMap::new(),
             path_env: None,
             running_as_admin: false,
-            trusted_capabilities: Vec::new(),
+            trust_grants: Vec::new(),
             lifecycle_state_present: false,
         }
+    }
+
+    pub(super) fn context(&self, platform: RuntimePlatform) -> RuntimeContext {
+        let root = synthetic_root();
+        let home = root.join("home");
+        let shine = home.join(".shine");
+        let mut context = RuntimeContext::isolated(
+            home,
+            shine.clone(),
+            root.join("presets"),
+            shine.join("bin"),
+            platform,
+        );
+        // Preview the requested platform, never the compiling host's default shell.
+        context.shell = if platform == RuntimePlatform::Windows {
+            super::ShellType::PowerShell
+        } else {
+            super::ShellType::Zsh
+        };
+        if platform == RuntimePlatform::Windows {
+            context.shell_config_paths = vec![
+                context
+                    .home_dir
+                    .join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+                context
+                    .home_dir
+                    .join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
+            ];
+        }
+        context.is_external_presets = true;
+        context.running_as_admin = self.running_as_admin;
+        context.path_env = self.path_env.clone();
+        context.env = self.environment.clone();
+        context.trust_grants = self.trust_grants.clone();
+        for (name, version) in &self.secret_versions {
+            context
+                .env
+                .insert(name.clone(), format!("<secret-version:{version}>"));
+        }
+        context
     }
 
     fn assumptions(&self) -> PresetAuthoringPlanAssumptionsV1 {
@@ -133,7 +173,7 @@ impl PresetAuthoringSyntheticState {
             .to_string(),
             environment: presence_summary(self.environment.len()),
             secrets: version_summary(self.secret_versions.len()),
-            trust_grants: presence_summary(self.trusted_capabilities.len()),
+            trust_grants: presence_summary(self.trust_grants.len()),
             detected_commands: if self.path_env.is_some() {
                 "provided"
             } else {
@@ -283,68 +323,28 @@ pub(super) async fn plan_preset_source_scope_with_analysis(
             }),
     );
 
-    let root = synthetic_root();
-    let home = root.join("home");
-    let shine = home.join(".shine");
-    let mut context = RuntimeContext::isolated(
-        home,
-        shine.clone(),
-        root.join("presets"),
-        shine.join("bin"),
-        platform,
-    );
-    // Preview the requested platform, never the compiling host's default shell.
-    context.shell = if platform == RuntimePlatform::Windows {
-        super::ShellType::PowerShell
-    } else {
-        super::ShellType::Zsh
+    let sys_platform = match (category.kind, category.name.as_str()) {
+        ("sys", "arch" | "ubuntu") => Some(RuntimePlatform::Linux),
+        ("sys", "macos") => Some(RuntimePlatform::Macos),
+        ("sys", "windows") => Some(RuntimePlatform::Windows),
+        _ => None,
     };
-    if platform == RuntimePlatform::Windows {
-        context.shell_config_paths = vec![
-            context
-                .home_dir
-                .join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
-            context
-                .home_dir
-                .join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
-        ];
+    if let Some(required) = sys_platform
+        && required != platform
+    {
+        report.diagnostics.push(PresetDiagnostic {
+            severity: PresetDiagnosticSeverity::Error,
+            code: "sys_category_platform_mismatch".into(),
+            message: format!(
+                "{target} requires platform {} but the selected platform is {}",
+                required.as_str(),
+                platform.as_str()
+            ),
+            path: None,
+        });
+        return report;
     }
-    context.is_external_presets = true;
-    context.running_as_admin = state.running_as_admin;
-    context.path_env = state.path_env.clone();
-    context.env = state.environment.clone();
-    for (name, version) in &state.secret_versions {
-        context
-            .env
-            .insert(name.clone(), format!("<secret-version:{version}>"));
-    }
-    if !state.trusted_capabilities.is_empty() {
-        let discovery =
-            CoreRuntime::new(state.host.clone(), context.clone(), scope.snapshot.clone());
-        let mut grants = Vec::new();
-        for (trust_target, capability) in &state.trusted_capabilities {
-            let requirement = match discovery.external_code_requirements(trust_target).await {
-                Ok(requirements) => requirements
-                    .requirements
-                    .into_iter()
-                    .find(|requirement| requirement.capability == *capability),
-                Err(_) => None,
-            };
-            let Some(requirement) = requirement else {
-                report.diagnostics.push(PresetDiagnostic {
-                    severity: PresetDiagnosticSeverity::Error,
-                    code: "fixture_trust_requirement_unavailable".to_string(),
-                    message: format!(
-                        "fixture trust selection does not match external code for {trust_target}"
-                    ),
-                    path: None,
-                });
-                return report;
-            };
-            grants.push(TrustGrantV1::for_reviewed_requirement(&requirement));
-        }
-        context.trust_grants = grants;
-    }
+    let context = state.context(platform);
     let mut input_versions = PlanningInputVersions::default();
     for (name, version) in &state.secret_versions {
         input_versions.insert_secret_version(name, OpaqueSecretVersion::new(version));

@@ -7127,6 +7127,227 @@ fn broker_policy_list_escapes_controls_without_changing_stored_values() {
 }
 
 #[test]
+fn preset_test_fails_unmatched_fixture_trust_and_runs_the_blocked_plan_case() {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("shell/demo");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        "metadata_schema_version=2\n[[files]]\nsource='tool.sh'\ntarget='tool'\n",
+    )
+    .unwrap();
+    fs::write(category.join("tool.sh"), "# fixture command\n").unwrap();
+    for (target, capability) in [
+        ("shell/demo/typo", "shell-command"),
+        ("shell/demo/tool", "app-hook"),
+    ] {
+        fs::write(
+            category.join("shine.test.toml"),
+            format!(
+                r#"schema_version=1
+[[cases]]
+name='unmatched grant'
+platform='linux'
+[[cases.host.trust]]
+target='{target}'
+capability='{capability}'
+[cases.expect]
+ready=false
+
+[[cases]]
+name='missing grant'
+platform='linux'
+[cases.expect]
+ready=false
+"#
+            ),
+        )
+        .unwrap();
+        let output =
+            fixture.run_expect_code(&["preset", "test", "shell/demo", "--format", "json"], 1);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true);
+        assert_eq!(
+            report["summary"],
+            serde_json::json!({"cases": 2, "passed": 1, "failed": 1})
+        );
+        let cases = report["cases"].as_array().unwrap();
+        let named = |name: &str| cases.iter().find(|case| case["name"] == name).unwrap();
+        let unmatched = named("unmatched grant");
+        assert_eq!(unmatched["passed"], false);
+        assert_eq!(
+            unmatched["failure_codes"],
+            serde_json::json!(["fixture_trust_requirement_unavailable"])
+        );
+        assert_eq!(unmatched["failed_trust_target"], target);
+        assert_eq!(unmatched["actual_plan_kinds"], serde_json::json!([]));
+        let blocked = named("missing grant");
+        assert_eq!(blocked["passed"], true);
+        assert_eq!(blocked["actual_valid"], true);
+        assert_eq!(blocked["actual_ready"], false);
+        assert_eq!(
+            blocked["actual_plan_kinds"],
+            serde_json::json!(["lifecycle-install"])
+        );
+        assert!(
+            blocked["actual_step_diagnostic_codes"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("shell_external_code_not_allowed"))
+        );
+    }
+}
+
+#[test]
+fn preset_test_resolves_sys_script_trust_from_the_category_under_test() {
+    for (os_id, target, exit_code) in [
+        ("arch", "sys/tool", 0),
+        ("ubuntu", "sys/tool", 0),
+        ("arch", "sys/typo", 1),
+    ] {
+        let fixture = Fixture::new();
+        let path = format!("sys/{os_id}");
+        let category = fixture.0.join(&path);
+        fs::create_dir_all(category.join("install")).unwrap();
+        fs::write(category.join("install/tool.sh"), "#!/bin/sh\n# fixture\n").unwrap();
+        fs::write(
+            category.join("shine.toml"),
+            r#"version = 2
+[[items]]
+id = "tool"
+label = "Tool"
+detect = { kind = "command", command = "tool", version_args = ["--version"] }
+install = { kind = "script", path = "install/tool.sh" }
+permissions = { schema_version = 1, filesystem = [{ access = ["execute"], base = "preset", path = "install/tool.sh" }] }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            category.join("shine.test.toml"),
+            format!(
+                r#"schema_version = 1
+[[cases]]
+name = "bootstrap tool"
+platform = "linux"
+[[cases.host.trust]]
+target = "{target}"
+capability = "sys-bootstrap-script"
+[cases.expect]
+ready = true
+plan_kinds = ["bootstrap"]
+actions = ["execute", "update"]
+"#
+            ),
+        )
+        .unwrap();
+        let output =
+            fixture.run_expect_code(&["preset", "test", &path, "--format", "json"], exit_code);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true);
+        let case = &report["cases"][0];
+        assert_eq!(case["name"], "bootstrap tool");
+        assert_eq!(case["passed"], exit_code == 0, "{case}");
+        if exit_code == 0 {
+            assert_eq!(case["actual_valid"], true);
+            assert_eq!(case["actual_ready"], true);
+            assert_eq!(case["actual_plan_kinds"], serde_json::json!(["bootstrap"]));
+            assert_eq!(
+                case["actual_actions"],
+                serde_json::json!(["execute", "update"])
+            );
+        } else {
+            assert_eq!(
+                case["failure_codes"],
+                serde_json::json!(["fixture_trust_requirement_unavailable"])
+            );
+            assert_eq!(case["failed_trust_target"], target);
+            assert_eq!(case["actual_plan_kinds"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn sys_authoring_checks_the_category_platform_before_planning() {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("sys/arch");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        r#"version = 2
+[[items]]
+id = "neovim"
+label = "Neovim"
+detect = { kind = "command", command = "nvim" }
+install = { kind = "package", provider = "pacman", package = "neovim" }
+"#,
+    )
+    .unwrap();
+    for platform in ["linux", "windows", "macos"] {
+        let linux = platform == "linux";
+        let output = fixture.run_expect_code(
+            &[
+                "preset",
+                "plan",
+                "sys/arch",
+                "--platform",
+                platform,
+                "--format",
+                "json",
+            ],
+            i32::from(!linux),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["target"], "sys/arch");
+        assert_eq!(report["platform"], platform);
+        assert_eq!(report["ready"], linux);
+        if linux {
+            let plan = &report["plans"][0];
+            assert_eq!(plan["kind"], "bootstrap");
+            assert!(
+                plan["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["target"] == "sys/neovim"
+                        && step["action"] == "execute"
+                        && step["diagnostic_codes"]
+                            == serde_json::json!(["sys_pacman_existing_database"]))
+            );
+        } else {
+            assert!(report.get("plans").is_none());
+            let mismatch = report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "sys_category_platform_mismatch")
+                .unwrap();
+            let message = mismatch["message"].as_str().unwrap();
+            assert!(
+                message.contains("sys/arch") && message.contains(platform),
+                "{message}"
+            );
+        }
+    }
+    fs::write(
+        category.join("shine.test.toml"),
+        "schema_version=1\n[[cases]]\nname='Windows bootstrap'\nplatform='windows'\n[cases.expect]\nready=true\n",
+    )
+    .unwrap();
+    let output = fixture.run_expect_code(&["preset", "test", "sys/arch", "--format", "json"], 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let case = &report["cases"][0];
+    assert_eq!(case["name"], "Windows bootstrap");
+    assert_eq!(case["passed"], false);
+    assert_eq!(case["actual_ready"], false);
+    assert_eq!(
+        case["actual_diagnostic_codes"],
+        serde_json::json!(["sys_category_platform_mismatch"])
+    );
+    assert_eq!(case["actual_plan_kinds"], serde_json::json!([]));
+    assert_eq!(case["actual_actions"], serde_json::json!([]));
+}
+
+#[test]
 fn preset_test_text_keeps_control_names_on_one_row_and_preserves_json_and_exit_status() {
     let fixture = Fixture::new();
     let category = fixture.0.join("app/demo");
