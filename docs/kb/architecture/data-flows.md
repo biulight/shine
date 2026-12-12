@@ -1818,6 +1818,12 @@ Local policy updates use the same exact-target recheck after human confirmation.
 acquires `ssh-secret-broker.lock` before its final store read and retains it through persistence;
 unrelated policy changes are merged from that fresh read, never from the review-time store.
 
+For files, `ssh/file_broker.rs` plans local writes and trusted enrollment together. Automatic
+enrollment reuses an exact host and descriptor binding under its existing name, including legacy
+names. New names hash both fields. A repeated description must match the live record before
+reporting that it is current. A changed binding needs a named update on the original host.
+The SSH session keeps the local confirmation guard through the shared locked write.
+
 ## Personal task runner (`shine task run` / `shine run`)
 
 `task::handle_run` loads `<shine_dir>/tasks.toml` (`task::manifest::TaskManifest`) and checks

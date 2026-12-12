@@ -1681,6 +1681,10 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   persistence. Updates recheck the exact reviewed target after confirmation; a changed or removed
   target fails rather than being restored, while unrelated policies retain their latest state.
 
+- **File policy updates retain the SSH target.** A name collision never authorizes replacement.
+  Only explicit same-target updates can change a binding. Local and trusted remote review show the
+  policy name, host, proposed descriptor and changes before confirmation.
+
 - **The session token is transport correlation, not broker authorization.** A remote peer that
   learns `SHINE_SSH_TOKEN` still must satisfy the session's exact direct allow-list or an exact
   local workspace policy. Every broker wire field is bounded, rejects control characters, and is

@@ -481,6 +481,147 @@ fn file_request() -> super::super::file_broker::FileReleaseRequest {
 }
 
 #[tokio::test]
+async fn file_enrollment_keeps_identical_deployments_on_separate_hosts() {
+    let root = crate::test_support::make_temp_dir("file-enroll-hosts").await;
+    let request = file_request();
+    for (host, count) in [("dev", 1), ("prod", 2), ("dev", 2)] {
+        let (mut session, interaction) =
+            test_session(&root, BrokerMode::EnrollTrusted, false).await;
+        Arc::get_mut(&mut session).unwrap().ssh_target = host.into();
+        let path = broker::policy_path(&session.config);
+        let before = std::fs::read(&path).ok();
+        let FileResult::Description(summary) = session
+            .handle_files(&request, true, "enroll-files-0001")
+            .await
+            .unwrap()
+        else {
+            panic!("enrollment returned plaintext")
+        };
+        let store = broker::load_store(&session.config).await.unwrap();
+        assert_eq!(store.file_policies.len(), count);
+        let policy = store
+            .file_policies
+            .iter()
+            .find(|p| p.ssh_target == host)
+            .unwrap();
+        assert_eq!(
+            policy.descriptor,
+            super::super::file_broker::descriptor(&request).unwrap()
+        );
+        if host == "dev" && count == 2 {
+            assert!(summary.contains("current"));
+            assert!(interaction.displays.lock().unwrap()[0].contains(&policy.name));
+            assert_eq!(interaction.confirmation_count(), 0);
+            assert_eq!(Some(std::fs::read(path).unwrap()), before);
+        } else {
+            assert!(summary.contains(&policy.name));
+            let prompt = interaction.prompts.lock().unwrap()[0].clone();
+            assert!(prompt.contains(&policy.name));
+            assert!(prompt.contains(&format!("SSH target: {host}")));
+            assert!(!prompt.contains("opaque"));
+            session
+                .handle_files(&request, true, "enroll-files-0002")
+                .await
+                .unwrap();
+            assert_eq!(interaction.confirmation_count(), 1);
+        }
+    }
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn file_enrollment_preserves_legacy_names_and_requires_same_host_for_updates() {
+    use super::super::file_broker::{FilePolicy, descriptor};
+    let root = crate::test_support::make_temp_dir("file-enroll-legacy").await;
+    let mut request = file_request();
+    let old = descriptor(&request).unwrap();
+    let name = format!("files-{}", &sha256_hex(old.as_bytes())[..16]);
+    let config = Config::new_for_test(&root);
+    let store = PolicyStore {
+        version: 2,
+        file_policies: vec![FilePolicy {
+            name: name.clone(),
+            ssh_target: "dev".into(),
+            descriptor: old,
+        }],
+        ..Default::default()
+    };
+    broker::store::save_store(&config, &store).await.unwrap();
+    let (mut session, interaction) = test_session(&root, BrokerMode::EnrollTrusted, false).await;
+    let FileResult::Description(summary) = session
+        .handle_files(&request, true, "legacy-files-0001")
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(summary.contains("current"));
+    assert!(interaction.displays.lock().unwrap()[0].contains(&name));
+    assert_eq!(interaction.confirmation_count(), 0);
+    let session_mut = Arc::get_mut(&mut session).unwrap();
+    session_mut.enroll_update_policy = Some(name.clone());
+    session_mut.ssh_target = "prod".into();
+    let error = session
+        .handle_files(&request, true, "legacy-files-0002")
+        .await
+        .err()
+        .unwrap();
+    assert!(!error.to_string().contains("dev"));
+    let warning = interaction.displays.lock().unwrap()[1].clone();
+    assert!(warning.contains("dev") && warning.contains("prod"));
+    assert_eq!(interaction.confirmation_count(), 0);
+    assert_eq!(broker::load_store(&config).await.unwrap(), store);
+
+    Arc::get_mut(&mut session).unwrap().ssh_target = "dev".into();
+    request
+        .ciphertexts
+        .insert("key.enc".into(), "changed".into());
+    interaction.reject.store(true, Ordering::SeqCst);
+    assert!(
+        session
+            .handle_files(&request, true, "legacy-files-0003")
+            .await
+            .is_err()
+    );
+    assert_eq!(broker::load_store(&config).await.unwrap(), store);
+    let prompt = interaction.prompts.lock().unwrap()[0].clone();
+    for field in [
+        name.as_str(),
+        "SSH target: dev",
+        &sha256_hex(b"opaque"),
+        &sha256_hex(b"changed"),
+    ] {
+        assert!(prompt.contains(field), "{prompt}");
+    }
+    interaction.reject.store(false, Ordering::SeqCst);
+    session
+        .handle_files(&request, true, "legacy-files-0004")
+        .await
+        .unwrap();
+    let mut expected = store;
+    expected.file_policies[0].descriptor = descriptor(&request).unwrap();
+    assert_eq!(broker::load_store(&config).await.unwrap(), expected);
+    // The session still holds the original descriptor. It cannot report that binding
+    // as current after a successful update or a subsequent local removal.
+    for removed in [false, true] {
+        if removed {
+            expected.file_policies.clear();
+            broker::store::save_store(&config, &expected).await.unwrap();
+        }
+        let nonce = format!("legacy-files-stale-{removed}");
+        assert!(
+            session
+                .handle_files(&file_request(), true, &nonce)
+                .await
+                .is_err()
+        );
+        assert_eq!(interaction.confirmation_count(), 2);
+        assert_eq!(broker::load_store(&config).await.unwrap(), expected);
+    }
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
 async fn file_release_requires_separate_policy_and_rejection_consumes_nonce() {
     let root = crate::test_support::make_temp_dir("file-broker-authorization").await;
     let (mut session, interaction) = test_session(&root, BrokerMode::Serve, false).await;

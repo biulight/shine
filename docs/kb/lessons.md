@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-13 — Include the SSH target in file policy enrollment and review
+
+Two deployments with identical file descriptors shared an automatic policy name. Enrollment
+replaced the first host's policy, and a descriptor-only review hid host changes. Test identical
+deployments on two hosts, legacy names and explicit updates separately. The name identifies a
+record; only an explicit update on its original host can replace it.
+
 ## 2026-12-13 — Preserve JSON numbers before comparing managed keys
 
 Rounding a whole JSON object through floating point changed unrelated settings and made

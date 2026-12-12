@@ -12649,6 +12649,71 @@ fn dotenv_export_preview_counts_only_effective_non_secret_values() {
 }
 
 #[test]
+fn broker_file_policy_updates_pin_the_host_and_review_the_changed_binding() {
+    use base64::Engine;
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.workspace.toml"),
+        "version=3\n[env]\ndefault_mode='dev'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='private/key'\n"
+    ).unwrap();
+    let ciphertext = |value: &str| {
+        let bytes = format!("age-encryption.org/v1\n{value}");
+        let encoded = format!(
+            "age:{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        fs::write(fixture.0.join("key.enc"), &encoded).unwrap();
+        shine_core::digest::sha256_hex(encoded.as_bytes())
+    };
+    let run = |action: &str, target: &str, code| {
+        fixture.run_expect_code(
+            &[
+                "env",
+                "broker",
+                "policy",
+                action,
+                "--name",
+                "deploy",
+                "--ssh-target",
+                target,
+                "--workspace",
+                "shine.workspace.toml",
+                "--remote-workspace",
+                "/srv/shine.workspace.toml",
+                "--file-group",
+                "keys",
+                "--mode",
+                "dev",
+                "--operation",
+                "export",
+                "--migrate-file-policy",
+            ],
+            code,
+        )
+    };
+    let old = ciphertext("first");
+    run("add", "dev-host", 0);
+    let path = fixture.0.join("state/ssh-secret-broker.toml");
+    let original = fs::read(&path).unwrap();
+    run("add", "dev-host", 0);
+    for action in ["add", "update"] {
+        let out = run(action, "prod-host", 1);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains("dev-host") && error.contains("prod-host"),
+            "{error}"
+        );
+    }
+    let new = ciphertext("second");
+    run("add", "dev-host", 1);
+    let out = run("update", "dev-host", 1);
+    let review = String::from_utf8(out.stderr).unwrap();
+    for field in ["deploy", "SSH target: dev-host", &old, &new] {
+        assert!(review.contains(field), "{review}");
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn broker_policy_diffs_encode_controls_and_preserve_update_approval() {
     let fixture = Fixture::new();
     let workspace = fixture.0.join("shine.workspace.toml");

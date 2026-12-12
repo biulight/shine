@@ -243,9 +243,10 @@ Create a separate policy with `--operation upgrade` for upgrades. Before using
 the policy format while preserving existing environment policies. Downgrading Shine does not undo
 that migration.
 
-Review the approved host, operation, files, destinations, and permissions. Requests can use only
-the authorized files; new or changed sources require a reviewed policy update. Use the same file
-arguments with `policy update` or `policy diff`.
+Create a separate file policy for each SSH target, even when the files are identical. Updates
+keep the original SSH target. Requests can use only authorized files. New or changed sources
+require a policy update. Review the operation, files, destinations, and permissions using the
+same file arguments with `policy diff` and `policy update`.
 
 Without a trusted local checkout, use the existing separate inspect/enroll sessions:
 
