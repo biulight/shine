@@ -1,9 +1,9 @@
 ---
-title: 预设配置（shine.toml）
+title: 预设编写规范（shine.toml）
 sidebar_position: 3
 ---
 
-# 预设配置（shine.toml）
+# 预设编写规范（shine.toml）
 
 编写类别的 `shine.toml` 时，可在本页查询字段。创建、关联、授权和验证类别的流程见
 [自定义预设](../guides/custom-presets.md)。全局与项目设置属于[配置参考](./configuration.md)，
@@ -82,11 +82,24 @@ env = [
 中重复。旧的 `env = ["SOURCE=TARGET"]` 字符串数组需要[迁移](../guides/custom-presets.md#迁移-1x-来源)。
 
 Shell 输入注入要求 `PATH` 中有 `shine`，优先读取 `SOURCE_SECRET`，其次是明文 `SOURCE`，
-不会加入工作区的默认秘密绑定。App 输入按 `source` 的准确名称读取 Shine 配置，不会自动查找
+不会加入工作区的默认密钥绑定。App 输入按 `source` 的准确名称读取 Shine 配置，不会自动查找
 `SOURCE_SECRET` 或解密其值。artifact 和脚本 hook 省略未配置的可选输入；生成器和命令 hook
 要求其列出的输入均已配置。声明 `env` 不会将进程与继承的环境隔离。实际值的配置和加密见[环境指南](../guides/environment.md)。
 
 ## App 类别 {#app}
+
+最小 `app/<category>/shine.toml` 示例：
+
+```toml
+metadata_schema_version = 2
+description = "示例应用配置"
+dest = { macos = "~/Library/Application Support/example", linux = "~/.config/example", windows = "~/AppData/Roaming/example" }
+
+[[files]]
+source = "config.jsonc"
+target = "config.json"
+transforms = ["template", "jsonc-to-json"]
+```
 
 ### 类别字段 {#app-category}
 
@@ -97,7 +110,7 @@ Shell 输入注入要求 `PATH` 中有 `shine`，优先读取 `SOURCE_SECRET`，
 | `dest` | 必填 | 默认目标根目录，见[路径规则](#platforms-and-paths)。 |
 | `list_mode` | 显式声明 `files` 时为 `files`，否则为 `category` | 控制 App 状态和更新输出按文件或类别分组。可用目录始终按类别展示。 |
 | `files` | 自动发现类别文件 | 显式文件列表。省略时发现除 `shine.toml` 外的文件；`secret_files` 列表非空时不再隐式发现。使用显式条目避免把辅助脚本作为安装目标。 |
-| `secret_files` | `[]` | 基于 workspace 的加密文件组，见[秘密文件](#secret-files)。 |
+| `secret_files` | `[]` | 基于工作区的加密文件组，见[密钥文件](#secret-files)。 |
 | `artifact` | 无 | 显式 apply/remove 操作使用的脚本。 |
 | `post_install`、`post_upgrade` | 无 | 单个 hook 或非空 hook 数组，见[生命周期 hook](#hooks)。 |
 | `permissions` | 无 | 类别级[能力声明](#permissions)。 |
@@ -169,7 +182,7 @@ JSON 合并要求转换后的内容为对象，且包含所有受管键。每个
 触发时机与失败处理见[应用接入说明](../guides/app-presets.md#构建辅助资源)。
 不要从 hook 调用 artifact 生命周期命令。
 
-### 秘密文件：`[[secret_files]]` {#secret-files}
+### 密钥文件：`[[secret_files]]` {#secret-files}
 
 要求 App 元数据版本 `3`，以及 workspace 版本 `3` 的文件组。
 
@@ -183,7 +196,7 @@ JSON 合并要求转换后的内容为对象，且包含所有受管键。每个
 | `unix_mode` | `"0600"` | Unix 权限字符串，仅支持 `"0400"` 或 `"0600"`。 |
 
 Windows 上省略全部 Unix 字段。明文目标由 workspace 映射提供。不要在 `files` 中重复声明
-workspace/密文文件，不要把明文放入预设，也不能与其他受管目标重叠。秘密文件不支持生成器、
+workspace/密文文件，不要把明文放入预设，也不能与其他受管目标重叠。密钥文件不支持生成器、
 转换、JSON 合并或自动目标迁移。启用明文释放前先阅读[权限与恢复限制](../guides/app-presets.md#managed-secret-files)。
 
 ### App 脚本路径 {#app-script-paths}
@@ -204,6 +217,18 @@ workspace/密文文件，不要把明文放入预设，也不能与其他受管�
 目录，必要时自行创建。
 
 ## Shell 类别 {#shell}
+
+最小 `shell/<category>/shine.toml` 示例：
+
+```toml
+description = "团队常用命令"
+
+[[files]]
+source = "hello.ts"
+target = "team-hello"
+runtime = "bun"
+description = "输出问候语"
+```
 
 | 类别字段 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -231,6 +256,28 @@ Bun 入口必须显式声明 `transforms`。
 Shell 类别不使用 App 的 `metadata_schema_version` 或 Sys 的 `version` 字段。
 
 ## Sys 类别 {#sys}
+
+最小 `sys/<os>/shine.toml` 示例：
+
+```toml
+version = 2
+description = "常用开发工具"
+default_profile = "minimal"
+
+[profiles.minimal]
+items = ["fzf"]
+
+[[items]]
+id = "fzf"
+label = "fzf"
+detect = { kind = "command", command = "fzf" }
+install = { kind = "package", provider = "homebrew", package = "fzf" }
+
+[[items.shell]]
+shells = ["zsh", "bash"]
+phase = "post"
+eval = ["fzf", "--{shell}"]
+```
 
 ### 类别与项目字段 {#sys-items}
 
@@ -294,7 +341,7 @@ Shell 类别不使用 App 的 `metadata_schema_version` 或 Sys 的 `version` �
 | `priority` | `0` | 同一阶段内数字越小越先加载，相同时按声明顺序。 |
 | `when_command` | 无 | 仅在该命令可用时应用此集成。 |
 | `path` | 无 | 向命令搜索路径添加目录。 |
-| `env` | 空表 | 设置字面环境值，不是上文的结构化秘密输入数组。 |
+| `env` | 空表 | 设置字面环境值，不是上文的结构化密钥输入数组。 |
 | `eval` | `[]` | 执行参数数组，并将输出作为 Shell 配置求值；`{shell}` 替换为 `bash`、`zsh` 或 `pwsh`。 |
 | `source` | 无 | 加载已有 Shell 文件。 |
 | `aliases` | 空表 | 为 Bash/Zsh 将别名映射到命令；PowerShell 使用 `fragment`。 |
@@ -314,6 +361,16 @@ Shell 类别不使用 App 的 `metadata_schema_version` 或 Sys 的 `version` �
 前置条件、移除与恢复见[系统设置](../guides/system-init.md#受管系统项目)。
 
 ## 能力声明 {#permissions}
+
+最小 `[permissions]` 示例：
+
+```toml
+[permissions]
+schema_version = 1
+commands = ["curl"]
+network = [{ scope = "host", host = "api.example.com" }]
+filesystem = [{ access = ["read", "write"], base = "home", path = ".config/example" }]
+```
 
 App 使用 `[permissions]`，Shell 命令使用 `[files.permissions]`，Sys 使用 `[items.permissions]`。
 Shell 与 Sys 还支持类别级 `[permission_defaults]`；条目自己的表会整体替换默认表。
@@ -338,5 +395,5 @@ Shell 与 Sys 还支持类别级 `[permission_defaults]`；条目自己的表会
 [外部代码授权](../guides/custom-presets.md#授权外部代码)完成授权。
 
 完成类别后，运行 `shine preset validate <PATH>` 和 `shine preset lint <PATH>` 验证。
-`shine preset schema --format json` 描述报告、测试 fixture 及部分编写契约，并非覆盖所有
+`shine preset schema --format json` 输出机器可读的报告格式定义及部分校验规则，并非覆盖所有
 `shine.toml` 字段的完整 schema。

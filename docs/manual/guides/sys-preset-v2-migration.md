@@ -1,6 +1,6 @@
 ---
 title: Migrate system presets to v2
-sidebar_position: 4
+sidebar_position: 12
 ---
 
 # Migrate system presets to v2

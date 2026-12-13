@@ -23,6 +23,17 @@ The built-in `shine sys bootstrap` presets use the installation method specified
 | Ubuntu | Items use APT or a separate installer. For example, Neovim uses APT and Rust uses the rustup installer. |
 | Arch Linux | The `minimal` profile uses pacman. [Complete a full system update](#arch-linux-preparation) before installing. |
 
+On macOS, Ubuntu, or Windows, preview and install the default `recommended` profile (or pass individual item IDs):
+
+```bash
+shine sys bootstrap --preset recommended --dry-run
+shine sys bootstrap --preset recommended
+```
+
+## Post-install notes (all platforms)
+
+- **Atuin (macOS, Ubuntu, Windows):** open a new shell after installation and run `atuin import auto` to import existing shell history. Run `atuin register` or `atuin login` if you want cross-device history synchronization.
+
 ## Arch Linux preparation {#arch-linux-preparation}
 
 Only official x86_64 Arch Linux is supported. The only preset is `minimal` (the default),
@@ -69,7 +80,7 @@ See [Arch system maintenance](https://wiki.archlinux.org/title/System_maintenanc
   a prompt, the Node.js toolchain, or Homebrew. Review the actual steps with
   `shine sys bootstrap --preset minimal --dry-run` before installing.
 
-## Rust commands missing on an older Ubuntu setup
+## Rust commands missing after an older Shine setup on Ubuntu
 
 Upgrade Shine, run `shine sys bootstrap rust`, and open a new shell. This repairs integration without
 reinstalling detected Rust. In Bash/Zsh, you can also run `. "$HOME/.cargo/env"` for the current session

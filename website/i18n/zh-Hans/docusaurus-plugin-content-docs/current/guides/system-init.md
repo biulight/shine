@@ -8,13 +8,19 @@ sidebar_position: 3
 使用系统预设，可以在 macOS、Ubuntu、Arch Linux 或 Windows 上安装选定的开发工具，并启用相应的 Shell
 集成。Shine 也能单独管理私有 DNS 等系统设置，第三方软件的日常更新仍由包管理器或上游工具负责。
 
+## `shine sys` 四个核心子命令的区别
+
+| 命令 | 作用 | 是否安装或卸载软件 |
+| --- | --- | --- |
+| `shine sys init` | 在 Shell 启动文件（`~/.zshrc`、`~/.bashrc` 或 PowerShell profile）中安装或刷新 Shine 的启动入口 | 否 |
+| `shine sys bootstrap` | 通过系统包管理器安装选定的开发工具，并启用对应的 Shell 集成 | 仅安装 |
+| `shine sys profile enable/disable` | 开启或关闭某个工具的 Shine 受管 Shell 集成 | 否 |
+| `shine sys apply` / `uninstall` | 应用或移除受管系统设置（如 `split-dns` 私有域名解析） | 否（仅系统配置） |
+
 ## 应用系统启动配置 {#refresh-initialization}
 
 安装 Shine 后，先预览，再应用系统预设的启动配置。修改预设后也按这两步刷新。
 Shine 会将个人修改与所选配置及其启用的集成合并。这个操作不会安装或卸载软件。
-
-如需切换配置，请将 `SHINE_CONFIG_DIR` 设为要使用的目录。预览和应用都使用这个目录。
-仅在旧配置中启用的集成会从 Shell 启动配置中移除。后续运行 `shine sys profile` 时也使用所选目录。
 
 ```bash
 shine sys init --dry-run
@@ -24,7 +30,11 @@ shine sys init
 检查预览中的目标 Shell 和改动，确认后打开新的 Shell；此后每次启动 Shell 都会加载这些配置。
 再次修改预设后，需重新运行 `shine sys init`。
 
+如需撤销 Shell 集成，可用 `shine sys profile disable <ITEM>` 关闭单个工具的集成；
+若要卸载 Shine 程序本体，`shine self uninstall` 会一并移除 Shine 的受管启动项（先运行 `shine self uninstall --dry-run` 预览，确认后去掉 `--dry-run`）。
+
 在 Linux 上切换 Bash/Zsh 时，此命令会将 Shine 的 Sys 配置加载入口切换到当前 Shell。
+如果你管理多套 Shine 配置目录，请为 `shine sys init` 及后续 `shine sys profile` 保持相同的 `SHINE_CONFIG_DIR`（仅在旧配置中启用的集成会从启动配置中移除）。
 使用外部预设时，按[代码授权说明](./custom-presets.md#声明权限)审阅代码后再应用。
 
 ## 先查看，再预览 {#先查看再执行}

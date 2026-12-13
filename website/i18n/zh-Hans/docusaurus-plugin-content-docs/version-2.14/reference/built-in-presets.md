@@ -13,7 +13,7 @@ import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 export function CanonicalLink() {
   const {pathname} = useLocation();
   const {siteConfig} = useDocusaurusContext();
-  const target = pathname.replace(/\/reference\/built-in-presets$/, '/built-in-presets');
+  const target = pathname.replace(/\/reference\/built-in-presets\/?$/, '/built-in-presets');
   return <Head><link rel="canonical" href={new URL(target, siteConfig.url).href} /></Head>;
 }
 
@@ -43,6 +43,6 @@ export function CanonicalLink() {
 
 [Ubuntu 安装说明](../built-in-presets/system-bootstrap.md#ubuntu-installation-notes)
 
-## Private split DNS {#private-split-dns}
+## 私有域名解析 {#private-split-dns}
 
-[Private split DNS](../built-in-presets/split-dns.md)
+[私有域名解析](../built-in-presets/split-dns.md)

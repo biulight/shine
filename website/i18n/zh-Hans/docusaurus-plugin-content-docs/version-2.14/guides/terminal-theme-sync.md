@@ -1,6 +1,6 @@
 ---
 title: 同步终端主题
-sidebar_position: 7
+sidebar_position: 8
 ---
 
 # 同步终端主题

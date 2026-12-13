@@ -1,6 +1,6 @@
 ---
 title: Clash Verge Rev
-sidebar_position: 3
+sidebar_position: 7
 ---
 
 # Clash Verge Rev
@@ -43,7 +43,7 @@ For rule lists, choose one of the bundled `rule-providers` examples: local files
 `HomeDir`, HTTP on the same device, or remote HTTPS. Enable the matching policy groups and
 `prepend-rules`. Only the local-file layout uses `HomeDir/ruleset/shine-source/`; customize those
 lists through the overlay. `proxy: DIRECT` affects downloads only; adjust it if the server needs
-a proxy. Private domains relying on system split DNS also need mihomo `dns.nameserver-policy` configuration.
+a proxy. Private domains relying on [system split DNS](./split-dns.md) also need mihomo `dns.nameserver-policy` configuration.
 
 ## Install and apply
 
@@ -80,4 +80,6 @@ it closes current mihomo connections so applications reconnect under the new rul
 interrupt downloads and other long-lived sessions.
 
 `shine app artifact remove clash-verge` does not clear subscription bindings stored by Clash Verge
-Rev. For complete removal, manually clear the four editors as well.
+Rev. For complete removal, manually clear the four editors as well, and remove Shine-managed files
+with `shine app uninstall clash-verge --dry-run` (then remove `--dry-run`; see
+[App uninstall](../guides/app-presets.md#uninstall-and-restore)).

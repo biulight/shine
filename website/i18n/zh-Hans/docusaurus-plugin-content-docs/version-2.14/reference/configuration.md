@@ -9,7 +9,19 @@ Shine 将全局配置和状态保存在 `~/.shine/`，需要时创建 `config.to
 Unix 上，若 `SUDO_USER` 指明发起 sudo 的用户，主目录相对路径使用该用户的主目录。
 
 配置步骤见[环境变量与密钥](../guides/environment.md)或[自定义预设](../guides/custom-presets.md)，
-类别级 `shine.toml` 字段见[预设配置](./preset-configuration.md)。
+类别级 `shine.toml` 字段见[预设编写规范](./preset-configuration.md)。
+
+## 我该修改哪个配置文件？
+
+| 文件 | 作用范围 | 常见用途 | 能否提交到 Git |
+| --- | --- | --- | --- |
+| `~/.shine/config.toml` | 全局（本机用户） | 预设来源/overlay、默认加密设置、全局 `[env]` 与 `[[env_proxy]]` | 否 |
+| `~/.shine/shine.env.toml` | 全局（本机用户） | 全局环境覆盖值（无 `[env]` 表头） | 否 |
+| `shine.config.toml` | 项目根目录 | 项目专属预设来源/overlay、`[env]` 与 `[[env_proxy]]` | 仅限非敏感值 |
+| `shine.env.toml` | 项目根目录 | 项目环境覆盖值（无 `[env]` 表头） | 仅限非敏感值或密文 |
+| `shine.workspace.toml` + `.env*.shine.toml` | 项目根目录 | 分层环境模式（`development`/`production`）、加密密钥与敏感文件组 | 封存密钥后可以提交 |
+| `shine.config.local.toml` | 项目根目录（仅限本机） | 覆盖工作区旁的个人 `hybrid_decrypt_backend` 偏好 | 绝不提交（加入 `.gitignore`） |
+| `<category>/shine.toml` | 预设作者 | 自定义 App、Shell 或 Sys 预设元数据（见[编写规范](./preset-configuration.md)） | 是 |
 
 ## 常用全局字段
 
@@ -57,13 +69,14 @@ enabled = false
 | `presets_overlay_git_branch` | Git overlay 跟踪的分支；省略时使用远端默认分支 |
 | `app_default_dest_root` | 未声明目标路径的旧式 app 预设默认根目录 |
 | `sync_terminal_theme` | 受管 Unix Shell 的自动终端主题同步，默认启用；仅用于全局配置 |
-| `gpg_recipients` | `shine env secret encrypt` 默认 GPG recipient 列表 |
+| `gpg_recipients` | `shine env secret encrypt` 默认 GPG 接收者列表 |
 | `secret_backend` | 默认密钥后端，省略时为 `gpg` |
+| `hybrid_decrypt_backend` | 混合加密工作区首选的本机解密后端（`"gpg"` 或 `"age"`） |
 | `age_recipients` | `age` 后端默认加密接收者列表 |
 | `age_identity` | 解密 `age:` 密文时使用的身份文件路径，省略时可使用 `~/.shine/age/identity.txt` |
-| `age_identities` | 附加 identity 文件路径列表，排在 `age_identity` 之后并自动去重 |
+| `age_identities` | 附加身份文件路径列表，排在 `age_identity` 之后并自动去重 |
 | `[env]` | 模板变量及 shell helper 使用的值 |
-| `[[env_proxy]]` | 一个透明命令代理规则；`command` 为裸命令名，`with` 为允许注入的 `KEY` 或 `KEY=ALIAS` 列表，`enabled` 默认为 `true` |
+| `[[env_proxy]]` | 透明命令包装规则：`command` 为裸命令名，`with` 为允许注入的 `KEY` 或 `KEY=ALIAS` 列表，`enabled` 默认为 `true` |
 
 旧的 `gpg_key_id`、`[env.encryption].recipient` 或 `age1se...` 接收者可用
 `shine state migrate --dry-run` 预览转换，审阅后运行 `shine state migrate`。普通读取不会改写这些配置。
@@ -81,13 +94,13 @@ enabled = false
 
 | 操作 | 命令 |
 | --- | --- |
-| 仅检查，不授予信任 | `shine trust inspect app/example` |
-| 授予快照信任 | `shine trust grant app/example` |
-| 查看授权 | `shine trust list` |
-| 撤销信任 | `shine trust revoke app/example` |
-| 仅检查，不授予信任 | `shine trust inspect shell/tools/my-command` |
-| 授予快照信任 | `shine trust grant preset` |
-| 信任未来的代码变更 | `shine trust grant app/example --development` |
+| 仅检查 App 类别，不授予信任 | `shine trust inspect app/example` |
+| 仅检查 Shell 命令，不授予信任 | `shine trust inspect shell/tools/my-command` |
+| 为单个目标授予快照信任 | `shine trust grant app/example` |
+| 为当前生效的全部目标授予快照信任 | `shine trust grant preset` |
+| 授予开发信任（允许此本地来源后续代码修改） | `shine trust grant app/example --development` |
+| 查看已有授权 | `shine trust list` |
+| 撤销目标信任 | `shine trust revoke app/example` |
 
 快照授权涵盖目标所在的整个预设类别，以及已审阅的目标、来源和能力；变化后需要重新审阅。`--development`
 允许所显示本地来源中的代码继续修改，但目标、能力、来源目录或来源层变化后仍须授权。
@@ -122,7 +135,7 @@ DETAILED_VALUE = { value = "example", description = "供构建任务使用的示
 Shine 从当前目录向上查找最近的 `shine.config.toml`。项目配置覆盖全局配置，未声明的字段继续
 使用全局值；相对路径以声明它的配置文件所在目录为基准。
 
-`[[env_proxy]]` 也遵循项目覆盖规则：项目内同名 `command` 的规则会取代全局规则，其它全局代理规则继续生效。
+`[[env_proxy]]` 也遵循项目覆盖规则：项目内同名 `command` 的规则会取代全局规则，其它全局包装规则继续生效。
 优先用 `shine env proxy install`、`enable` 和 `disable` 管理这些条目，保持配置与
 `~/.shine/bin/` 中已安装的命令入口一致。
 
@@ -154,7 +167,7 @@ Shine 从当前目录向上查找最近的 `shine.config.toml`。项目配置覆
 
 外部 Shell 预设默认使用 `snapshot` 模式：修改来源后，需运行 `shine update` 和
 `shine upgrade` 才能应用。仅在开发时使用 `external_shell_mode = "live"`；该模式下来源修改
-会在下次调用时生效，必须授予 development trust。`target`、`runtime`、`transforms` 或 `env`
+会在下次调用时生效，必须授予开发信任（`--development`）。`target`、`runtime`、`transforms` 或 `env`
 变化后仍需运行 `shine upgrade` 更新已安装命令。切换 snapshot/live 模式也需要更新已安装命令，
 步骤见[外部 Shell 部署方式](../guides/custom-presets.md#选择外部-shell-的部署方式)。
 
@@ -194,9 +207,9 @@ HTTP_PROXY_PORT = "7890"
 PROXY_HOST = { value = "127.0.0.1", description = "本地代理主机" }
 ```
 
-## Workspace 环境
+## 工作区环境 {#workspace-环境}
 
-`shine.workspace.toml` 定义项目可用 mode、环境源文件和项目共享的加密 recipient：
+`shine.workspace.toml` 定义项目可用 mode、环境源文件和项目共享的加密接收者：
 
 ```toml
 version = 2
@@ -219,13 +232,13 @@ gpg_recipients = ["user@example.com", "team-backup@example.com"]
 # age_recipients = ["age1tag1qexample...", "age1qteammate..."]
 ```
 
-环境源按 `files` 顺序合并。默认保留当前进程已经存在的变量；设置 `env.override_process_env = true` 后，改由 workspace 值覆盖。
+环境源按 `files` 顺序合并。默认保留当前进程已经存在的变量；设置 `env.override_process_env = true` 后，改由工作区值覆盖。
 
 工作区加密设置覆盖全局默认值。执行 `shine env secret seal` 时，显式 `--backend` 和
-`--recipient` 选项优先于工作区设置。团队接收者名单放在 `[env.encryption]` 中；recipient
+`--recipient` 选项优先于工作区设置。团队接收者名单放在 `[env.encryption]` 中；接收者
 是公开信息，但私有身份文件及本机 `age_identity`/`age_identities` 路径不能提交到共享仓库。
 
-创建包含普通变量和待封存秘密的环境源文件：
+创建包含普通变量和待封存密钥的环境源文件：
 
 ```toml
 version = 1
@@ -248,7 +261,36 @@ API_TOKEN = false
 封存会加密待处理值，并将对应条目改为 `true`。`shine env run` 按环境源顺序合并普通值和解密值。
 
 `shine env run --with KEY[=ALIAS]` 还可注入当前 Shine 配置 `[env]` 中的值。它优先读取
-`KEY_SECRET`，不存在时读取 `KEY`；显式注入值覆盖 workspace 和当前进程中的同名变量。
+`KEY_SECRET`，不存在时读取 `KEY`；显式注入值覆盖工作区和当前进程中的同名变量。
+
+## 工作区混合加密
+
+`env.encryption.backend = "hybrid"` 要求工作区同时提供 `gpg_recipients` 和
+`age_recipients`，每组至少一个非空项。GPG 项必须是本机已有公钥的完整 40 位十六进制
+主密钥指纹。两组均不合并全局接收者；仅同时配置两组不会启用 hybrid。
+
+在本机全局 `config.toml` 中设置 `hybrid_decrypt_backend = "gpg"` 或 `"age"`。
+本机工作区操作可用工作区旁的 `shine.config.local.toml` 覆盖此字段；文件或字段缺失则继承
+全局设置。共享的 `shine.config.toml` 不能覆盖或保存此偏好。将个人文件加入 `.gitignore`；
+它只接受该字段，格式错误或未知字段会报错。此偏好只影响混合密文的解密选择，不授予密钥访问权限。
+SSH Secret Broker 使用解密机器的选择，不接受远端个人配置。全局 `secret_backend` 只接受 `gpg` 或 `age`。
+
+配置步骤和授权要求见[环境指南](../guides/environment.md)。
+
+## 工作区文件组 {#workspace-文件组}
+
+工作区 version 3 支持 `file_groups.<名称>.files`，version 2 不支持。
+
+| 配置 | 要求 |
+| --- | --- |
+| 组名 | 字母、数字、短横线和下划线；每组必须包含文件 |
+| `source` | 密文文件路径 |
+| `target` | 明文文件路径 |
+| 路径 | 相对工作区目录，可使用 `{mode}` |
+| `env.files` | 声明文件组时可省略 |
+| 加密设置 | 共享 `[env.encryption]`，不提供按组或按环境覆盖 |
+
+封存、运行、导出、路径限制和明文清理步骤见[临时密钥文件](../guides/environment.md#workspace-secret-files)。
 
 ## 受管目录
 
@@ -265,32 +307,3 @@ API_TOKEN = false
 Shine 还在这里保存安装记录和恢复文件。不要手工删除后再期望 Shine 重新识别旧安装，
 请使用对应的 `uninstall --dry-run` 和 `uninstall` 命令。旧服务残留的 `http/` 文件请按
 [HTTP 服务迁移步骤](../guides/upgrading.md#清理旧版本的本地-http-服务)处理。
-
-## 工作区混合加密
-
-`env.encryption.backend = "hybrid"` 要求工作区同时提供 `gpg_recipients` 和
-`age_recipients`，每组至少一个非空项。GPG 项必须是本机已有公钥的完整 40 位十六进制
-主密钥指纹。两组均不合并全局收件人；仅同时配置两组不会启用 hybrid。
-
-在本机全局 `config.toml` 中设置 `hybrid_decrypt_backend = "gpg"` 或 `"age"`。
-本机工作区操作可用工作区旁的 `shine.config.local.toml` 覆盖此字段；文件或字段缺失则继承
-全局设置。共享的 `shine.config.toml` 不能覆盖或保存此偏好。将个人文件加入 `.gitignore`；
-它只接受该字段，格式错误或未知字段会报错。此偏好只影响混合密文的解密选择，不授予秘密访问权限。
-SSH broker 使用解密机器的选择，不接受远端个人配置。全局 `secret_backend` 只接受 `gpg` 或 `age`。
-
-配置步骤和授权要求见[环境指南](../guides/environment.md)。
-
-## Workspace 文件组
-
-Workspace version 3 支持 `file_groups.<名称>.files`，version 2 不支持。
-
-| 配置 | 要求 |
-| --- | --- |
-| 组名 | 字母、数字、短横线和下划线；每组必须包含文件 |
-| `source` | 密文文件路径 |
-| `target` | 明文文件路径 |
-| 路径 | 相对工作区目录，可使用 `{mode}` |
-| `env.files` | 声明文件组时可省略 |
-| 加密设置 | 共享 `[env.encryption]`，不提供按组或按环境覆盖 |
-
-封存、运行、导出、路径限制和明文清理步骤见[临时机密文件](../guides/environment.md#workspace-secret-files)。

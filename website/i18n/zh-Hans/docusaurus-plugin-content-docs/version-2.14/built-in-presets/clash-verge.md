@@ -1,6 +1,6 @@
 ---
 title: Clash Verge Rev
-sidebar_position: 3
+sidebar_position: 7
 ---
 
 # Clash Verge Rev
@@ -42,7 +42,7 @@ prepend-rules:
 需要规则列表时，从内置 `rule-providers` 示例中选择一种来源：mihomo 的 `HomeDir` 内的
 本地文件、同设备 HTTP，或远程 HTTPS，并启用相应策略组与 `prepend-rules`。只有本地文件方式
 使用 `HomeDir/ruleset/shine-source/`，通过 overlay 定制这些列表。`proxy: DIRECT` 只影响下载，
-服务器需要代理时应调整它。私有域名依赖系统 split DNS 时，还需配置 mihomo 的 `dns.nameserver-policy`。
+服务器需要代理时应调整它。私有域名依赖系统[私有域名解析](./split-dns.md)时，还需配置 mihomo 的 `dns.nameserver-policy`。
 
 ## 安装并应用
 
@@ -75,4 +75,5 @@ shine app artifact apply clash-verge
 让应用重连并按新规则匹配，可能短暂中断下载或其他长连接。
 
 `shine app artifact remove clash-verge` 不会清除 Clash Verge Rev 保存的订阅绑定；完全移除时，
-还需手动清空上述四个编辑器。
+还需手动清空上述四个编辑器，并用 `shine app uninstall clash-verge --dry-run`（确认后去掉 `--dry-run`）
+移除 Shine 管理的文件，见[应用卸载](../guides/app-presets.md#卸载与恢复)。

@@ -3,75 +3,109 @@ title: 快速开始
 sidebar_position: 3
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 # 快速开始
 
-下面以代理 Shell 命令为例，完成查看、安装、使用和预览卸载的流程。
-请先[安装 Shine](./installation.md)，并准备一个可用的 HTTP 代理服务。
-这套预设用于配置代理，不会安装或启动代理服务；没有代理服务时，可改从
-[应用预设](./guides/app-presets.md)开始。
+用 2 分钟体验 Shine 的两项核心能力——安装内置预设和按需为单次命令注入变量，无需提前准备本地代理服务或特定应用。
+开始前请先[安装 Shine](./installation.md)，并确认 `shine --version` 正常输出。
 
 ## 1. 查看可用预设
 
 ```bash
-shine shell list
-shine app list
-shine sys list
 shine list --available
 ```
 
-`list --available` 也可追加 `app`、`shell` 或 `sys` 过滤。
+可以追加 `shell`、`app` 或 `sys` 按类型筛选（例如 `shine list --available shell`），或分别运行
+`shine shell list`、`shine app list`、`shine sys list`。
 
-## 2. 安装代理命令
+## 2. 查看并安装一个 Shell 预设
 
-安装前确认代理地址。默认使用 `127.0.0.1:6152`；如果不同，先按
-[环境变量指南](./guides/environment.md)使用 `shine env set PROXY_HOST <HOST>` 和
-`shine env set HTTP_PROXY_PORT <PORT>` 设置实际地址与端口，再安装。
-
-Shine 会显示将要进行的改动和所需权限，默认为不执行。审阅后确认即可安装命令。
+这里以内置的 `utils` 预设为例，它不依赖外部代理或第三方应用。先查看包含的命令，再执行安装：
 
 ```bash
-shine shell install proxy
+shine info shell/utils
+shine shell install utils
 ```
 
-打开一个新终端，或重新加载当前 shell 配置：
+写入任何文件前，`shine shell install` 会完整展示计划中的文件、命令入口、profile 改动与所需权限，
+默认选「否」，审阅后确认即可安装。
+
+打开新终端，或重新加载当前 shell 配置使新命令生效：
+
+<Tabs groupId="os">
+<TabItem value="unix" label="macOS / Linux">
 
 ```bash
-source ~/.zshrc
+source ~/.zshrc   # Bash 用 source ~/.bashrc
 ```
 
-Bash 用户请运行 `source ~/.bashrc`。
+</TabItem>
+<TabItem value="windows" label="Windows PowerShell">
 
-PowerShell 用户可重新打开终端，确保更新后的 profile 生效。
+重新打开终端，使更新后的 PowerShell profile 生效。
 
-## 3. 使用并检查
+</TabItem>
+</Tabs>
+
+查看已安装状态和详情：
 
 ```bash
-setproxy http
 shine list
-shine info shell/proxy
+shine info shell/utils
 ```
 
-`setproxy http` 为当前终端配置 HTTP 代理，供后续命令使用。如果已安装 Yarn，也会修改其持久
-代理设置；关闭终端不会清除这部分设置。
+## 3. 按需向单个命令注入变量
 
-取消当前会话的代理，并清除上述 Yarn 代理设置：
+Shine 可以保存环境变量，并在运行单次命令时临时注入，不污染当前终端环境：
+
+<Tabs groupId="os">
+<TabItem value="unix" label="macOS / Linux">
 
 ```bash
-usetproxy
+shine env set DEMO_GREETING "hello-shine"
+shine env run --no-workspace --with DEMO_GREETING -- printenv DEMO_GREETING
 ```
 
-## 4. 安全预览卸载
+</TabItem>
+<TabItem value="windows" label="Windows PowerShell">
+
+```powershell
+shine env set DEMO_GREETING "hello-shine"
+shine env run --no-workspace --with DEMO_GREETING -- powershell -NoProfile -Command '$env:DEMO_GREETING'
+```
+
+如使用 PowerShell 7，也可将 `powershell` 替换为 `pwsh`。
+
+</TabItem>
+</Tabs>
+
+体验完成后清理演示变量：
 
 ```bash
-shine shell uninstall proxy --dry-run
+shine env delete DEMO_GREETING
 ```
 
-确认输出后去掉 `--dry-run` 即可执行。Shine 只移除自身管理的脚本、命令入口和相关 profile 片段。
+如果要将真实的 API 密钥加密保存并在运行时按需解密，请继续阅读[管理环境变量与密钥](./guides/environment.md)。
 
-接下来可按实际目标继续：
+## 4. 安全预览并卸载
 
-- 把个人脚本或应用配置变成[自定义预设](./guides/custom-presets.md)；
-- 安装[应用配置](./guides/app-presets.md)，例如 Surge 或 Clash Verge Rev；
-- 使用[系统初始化](./guides/system-init.md)初始化机器；
-- 保存[可重复任务](./guides/tasks-and-serve.md)；或
-- 通过 [SSH 环境转发与文件传输](./guides/ssh-transfer.md)延续工作。
+预览移除 `utils` 的影响范围：
+
+```bash
+shine shell uninstall utils --dry-run
+```
+
+确认无误后去掉 `--dry-run` 即可卸载。Shine 只移除自身管理的脚本、命令入口和相关 profile 片段。
+
+## 下一步
+
+按你的实际目标继续探索：
+
+- 用内置[代理命令](./built-in-presets/proxy.md)一键开关终端代理；
+- 管理 Ghostty、Surge 或 Clash Verge Rev 等[应用配置](./guides/app-presets.md)；
+- 了解如何[在 AI 辅助开发中保护密钥](./guides/agent-secret-safety.md)；
+- 使用[初始化与管理系统](./guides/system-init.md)安装常用开发工具并配置 Shell 集成；
+- [保存重复命令](./guides/tasks-and-serve.md)，或使用 [SSH 会话、文件传输与远程密钥授权](./guides/ssh-transfer.md)；
+- 把个人脚本或应用配置整理成[自定义预设](./guides/custom-presets.md)。

@@ -21,6 +21,17 @@ sidebar_position: 8
 | Ubuntu | 按项目使用 APT 或独立安装器。例如，Neovim 使用 APT，Rust 使用 rustup 安装器。 |
 | Arch Linux | `minimal` 组合使用 pacman。安装前请[完成全系统更新](#arch-linux-preparation)。 |
 
+在 macOS、Ubuntu 或 Windows 上，可以先预览再安装默认的 `recommended` 组合（也可改为传入单个项目 ID）：
+
+```bash
+shine sys bootstrap --preset recommended --dry-run
+shine sys bootstrap --preset recommended
+```
+
+## 安装后通用说明（各平台）
+
+- **Atuin（macOS、Ubuntu、Windows）：** 安装后打开新终端，运行 `atuin import auto` 导入已有历史记录；需要跨设备同步历史时，再运行 `atuin register` 或 `atuin login`。
+
 ## Arch Linux 准备工作 {#arch-linux-preparation}
 
 仅支持官方 x86_64 Arch Linux，目前只提供默认的 `minimal` 预设，
@@ -60,7 +71,7 @@ Shine 不会自动升级系统。Arch 不支持部分升级，请勿单独运行
 - **最小服务器配置：** `minimal` 仅包含[组合清单](./index.md#系统预设)中列出的工具，不含历史同步、提示符、Node.js 工具链或
   Homebrew。安装前运行 `shine sys bootstrap --preset minimal --dry-run` 确认实际步骤。
 
-## 旧版 Ubuntu 配置中找不到 Rust 命令
+## 旧版 Shine 在 Ubuntu 上安装后找不到 Rust 命令
 
 升级 Shine，运行 `shine sys bootstrap rust`，然后打开新的 Shell。这会修复集成，不会重装
 已检测到的 Rust。Bash/Zsh 中若存在 `$HOME/.cargo/env`，也可运行 `. "$HOME/.cargo/env"` 使当前会话生效。

@@ -1,6 +1,6 @@
 ---
 title: 在 AI Agent 参与开发时保护环境密钥
-sidebar_position: 7
+sidebar_position: 5
 ---
 
 # 在 AI Agent 参与开发时保护环境密钥
@@ -13,7 +13,7 @@ Shine 的 `env secret seal`、`env run` 和 `age` 后端用于降低这种扩散
 
 Shine workspace 由项目根目录的 `shine.workspace.toml` 和它引用的 `*.shine.toml` 环境源文件组成。前者声明 `development` 等 mode、环境源的合并顺序和共享的加密 recipient，后者保存普通配置和密钥。这些文件用于管理项目环境，创建它们不会隔离 Agent 的访问权限。
 
-如果项目已有 `.env` 文件，由用户在可信终端进入项目根目录，先预览再导入。将 `DATABASE_URL` 替换为项目实际的敏感键；有多个敏感键时，重复指定 `--secret`：
+如果项目已有 `.env` 文件，请在可信终端进入项目根目录，先预览再导入。将 `DATABASE_URL` 替换为项目实际的敏感键；有多个敏感键时，重复指定 `--secret`：
 
 ```bash
 shine env workspace init --from-dotenv --secret DATABASE_URL --dry-run
@@ -29,9 +29,9 @@ shine env secret seal
 shine env run --mode development -- bun run build
 ```
 
-mode 应选用 workspace 已声明的值，`bun run build` 应替换为项目实际命令。初始化和封存都不会修改原 `.env` 文件。确认项目通过 Shine 正常运行后，由用户移除项目中的原始密钥明文，或将其迁移到 Agent 无权读取的位置。将文件加入 `.gitignore` 只能避免误提交，不能阻止 Agent 读取。
+mode 应选用工作区已声明的值，`bun run build` 应替换为项目实际命令。初始化和封存都不会修改原 `.env` 文件。确认项目通过 Shine 正常运行后，请自行移除项目中的原始密钥明文，或将其迁移到 Agent 无权读取的位置。将文件加入 `.gitignore` 只能避免误提交，不能阻止 Agent 读取。
 
-确认敏感值已封存、且没有遗漏在 `[plain]` 中后，可以提交 `shine.workspace.toml` 和共享环境源。identity、未封存明文及个人覆盖文件不能提交；将 `.env.local.shine.toml` 和 `.env.*.local.shine.toml` 加入忽略列表。后续修改对应环境源并重新封存即可，无需重复初始化。其他工具需要 dotenv 时，参见[将 workspace 导出为 dotenv](./environment.md#将-workspace-导出为-dotenv)，并按其中说明处理 `--include-secrets` 产生的明文。
+确认敏感值已封存、且没有遗漏在 `[plain]` 中后，可以提交 `shine.workspace.toml` 和共享环境源。身份文件、未封存明文及个人覆盖文件不能提交；将 `.env.local.shine.toml` 和 `.env.*.local.shine.toml` 加入忽略列表。后续修改对应环境源并重新封存即可，无需重复初始化。其他工具需要 dotenv 时，参见[将工作区导出为 dotenv](./environment.md#将-workspace-导出为-dotenv)，并按其中说明处理 `--include-secrets` 产生的明文。
 
 ## Shine env 保护什么
 
@@ -46,17 +46,17 @@ mode 应选用 workspace 已声明的值，`bun run build` 应替换为项目实
 
 但只要某个 Agent 被允许运行会读取环境变量的命令，它仍可能看到目标命令可见的 secret。`env run` 的安全边界是“按需注入”，不是“让不可信命令无法读取变量”。
 
-偶尔执行一次需要凭据的操作时，建议由用户在可信终端通过单次 `env run --with` 注入。若某个
-CLI 每次调用都需要同一个固定凭据变量，则可以安装透明命令代理，继续使用原来的调用方式：
+偶尔执行一次需要凭据的操作时，建议你在可信终端通过单次 `env run --with` 注入。若某个
+CLI 每次调用都需要同一个固定凭据变量，则可以安装透明命令包装（`shine env proxy`），继续使用原来的调用方式：
 
 ```bash
 shine env proxy install gh --with GH_TOKEN
 gh pr list
 ```
 
-如果 Agent 获准运行 `gh`，它仍然可以使用注入的 token，也能查看命令暴露的信息。透明代理
+如果 Agent 获准运行 `gh`，它仍然可以使用注入的 token，也能查看命令暴露的信息。透明命令包装
 减少的是持久明文和整个 Shell 会话范围的导出，并不会让目标命令变成可信程序。设置方式、
-启停语义和 Cargo 示例见[选择单次注入还是透明代理](./environment.md#选择单次注入还是透明代理)。
+启停语义和 Cargo 示例见[选择单次注入还是透明命令包装](./environment.md#选择单次注入还是透明代理)。
 
 ## age identity 是解密能力
 
@@ -151,7 +151,7 @@ Windows 和 macOS 用户也可以试用 [`age-plugin-phone`](https://github.com/
 
 - 不把 `~/.shine/age/identity.txt`、GPG 私钥、云厂商 credential 文件加入工作区。
 - 不让 Agent 长时间运行带有高权限 secret 的交互式 shell。
-- 需要 secret 时，优先让 Agent 修改代码，由用户在可信终端中执行 `shine env run`。
+- 需要密钥时，优先让 Agent 修改代码，你自己则在可信终端中执行 `shine env run`。
 - 根据上述设备与权限条件选择身份；`age-plugin-phone` 仅限其文档规定的实验范围。
 - 看到非预期的 Touch ID、手机生物验证、PIN 或 YubiKey 触摸提示时取消授权。
 
@@ -165,7 +165,7 @@ shine env secret seal
 
 ## 混合访问边界
 
-混合加密允许获授权的 GPG 或 age 接收者解密同一份秘密，不要求双人批准，也不叠加两种身份的
+混合加密允许获授权的 GPG 或 age 接收者解密同一份密钥，不要求双人批准，也不叠加两种身份的
 安全强度。任一获授权私钥泄露都可能暴露数据。仅凭加密无法确认文件由谁创建，或是否为最新版本。
 
 移除接收者并重新封存不会撤销历史访问，不阻止获授权成员复制值，也不会轮换服务凭据。

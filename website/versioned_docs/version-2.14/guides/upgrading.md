@@ -1,6 +1,6 @@
 ---
 title: Upgrades and migration
-sidebar_position: 0
+sidebar_position: 10
 slug: /upgrading
 ---
 
@@ -15,14 +15,6 @@ When upgrading from **1.x**, also read [Upgrade from Shine 1.x](./upgrade-to-2.m
 
 This page covers advance preparation and manual migration. For new features and fixes, see
 [Release notes](https://github.com/biulight/shine/releases).
-
-## Upgrading Rust integrations to shine-core 2.14
-
-If your Rust application depends on `shine-core`, run `cargo check` after Cargo resolves
-version 2.14. Code that builds plan steps directly can use `PlanStepV1::new` when there
-are no JSON ownership choices. Update direct initializers of managed JSON actions to carry
-the personal keys from the installation record. If you match every `PlanStepKindV1` variant,
-handle `AppPersonalReceiptRelocation` for moves that retain personal settings.
 
 ## Review external App presets when moving to 2.10 {#upgrade-to-shine-210}
 
@@ -116,3 +108,12 @@ Downgrading Shine restores old precedence, but not deleted values or updated app
 configuration. Restore private backups where needed, checking for later edits before replacing
 files; there is no dedicated env rollback command. Older versions may write defaults again,
 but this does not recover deleted custom values.
+
+## For Rust library consumers (`shine-core` 2.14) {#upgrading-rust-integrations-to-shine-core-214}
+
+CLI users can skip this section. If your Rust application depends directly on the `shine-core`
+crate, run `cargo check` after Cargo resolves version 2.14:
+
+- Code that builds plan steps directly can use `PlanStepV1::new` when there are no JSON ownership choices.
+- Update direct initializers of managed JSON actions to carry the personal keys from the installation record.
+- If you match every `PlanStepKindV1` variant, handle `AppPersonalReceiptRelocation` for moves that retain personal settings.

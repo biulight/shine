@@ -14,78 +14,62 @@ harder to maintain over time and leaving you to set them up again on another com
 you manage them in one place. It can also store passwords, access keys, and other sensitive
 information encrypted, then provide it on demand when a selected program runs.
 
-This manual describes the **current development version (Next)** and may include unreleased
-features. Use the version selector to read the stable manual for your installed release.
-For an existing installation, see [Upgrades and migration](./guides/upgrading.md) for your starting version.
-Before upgrading from 1.x, read the [upgrade guide](./guides/upgrade-to-2.md).
-
 [![Shine overview: choose, preview, and install everyday script tools and app settings; store sensitive information encrypted, decrypt it at runtime, and provide it to a program; reduce plaintext secrets in projects when using AI coding tools. Temporary-file cleanup is attempted after use, and programs can read secrets they receive.](/img/shine-overview-en.webp)](/img/shine-overview-en.webp)
+
+**New to Shine?** [Install Shine](./installation.md), then try the [Quick start](./quick-start.md) or browse [Built-in presets](./built-in-presets/index.md). Upgrading an existing installation? See [Upgrades and migration](./guides/upgrading.md) (or [Upgrade from 1.x](./guides/upgrade-to-2.md)).
+
+```bash
+shine list --available                      # See what presets are ready to use
+shine shell install utils                   # Preview changes and install everyday commands
+shine env run --with API_KEY -- my-command  # Decrypt a secret only for one command
+```
 
 ## Everyday script tools and settings
 
-**You can use existing presets without writing scripts yourself.** A **Preset** groups tool scripts,
-application settings, and installation rules so you can select what you need and install it on
-other computers. Shine is a command-line tool, so you use it in a terminal. Applications or runtimes
-required by a preset must also be installed separately.
+**Use existing presets without writing scripts yourself.** A **Preset** bundles tool scripts,
+application settings, and installation rules so you can preview, install, update, or uninstall them
+consistently across machines. Shine runs in your terminal, and applications or runtimes required by a
+preset are installed separately.
 
-Learn how to install and use commands in [shell presets](./guides/shell-presets.md).
-
-You can also try [application presets](./guides/app-presets.md) for tools such as Ghostty, Surge,
-or Clash Verge Rev. They manage configuration; you install the applications separately. Shine backs
-up existing configuration it does not manage before replacing it. During uninstall, it checks the
-files and restores the backup only when removal is safe. By default, modified files and files it
-cannot confirm it manages are kept for you to review.
-
-Before installing, updating, or uninstalling a preset, Shine shows the planned changes for your
-approval. For operations that support recovery, it provides guidance after an interruption;
-conflicts may still need manual handling.
+- **[Shell presets](./guides/shell-presets.md):** install reusable scripts (such as image compression, proxy toggles, or clipboard utilities) as everyday terminal commands.
+- **[Application presets](./guides/app-presets.md):** manage configuration for apps like Ghostty, Surge, or Clash Verge Rev. Shine backs up existing unmanaged files before replacing them, keeps locally modified files for review by default, and restores backups during uninstall when removal is safe.
+- **Safe preview and recovery:** before installing, updating, or uninstalling, Shine shows the planned changes for your approval. Interrupted operations that support recovery provide step-by-step guidance.
 
 ## Use sensitive information on demand
 
-Once encryption is configured, you can store passwords, service access keys, and sensitive files
-encrypted, then decrypt and provide them when a selected program runs. This reduces long-lived
-plaintext in working folders or across an entire terminal session. Give sensitive information only
-to programs you trust.
+Once encryption is configured, Shine stores passwords, API keys, and sensitive files encrypted and
+decrypts them only when a chosen program runs. This avoids leaving long-lived plaintext in working
+folders or across an entire terminal session.
 
-Programs that read files can use [temporary decrypted copies](./guides/environment.md#workspace-secret-files).
-Existing files are not overwritten. Shine attempts to remove the temporary files when the command
-ends. They are plaintext while in use and can be read by other processes with sufficient
-permissions. Cleanup is not guaranteed after an interruption;
-check warnings and remove leftovers. Only give access to programs you trust.
+For programs that must read a file from disk, Shine can provide
+[temporary decrypted copies](./guides/environment.md#workspace-secret-files) without overwriting
+existing files and attempts to remove them when the command exits. Because decrypted values are
+plaintext while in use (and interrupted runs may leave temporary files behind to clean up), only
+provide secrets to programs you trust.
 
-## Let AI help you code, with fewer plaintext secrets in your project
+## Use AI coding tools with fewer plaintext secrets
 
-After encrypting sensitive values and handling the original plaintext, an AI tool reading those
-encrypted files sees ciphertext. Without the corresponding decryption capability, it cannot directly
-obtain the original secrets. This reduces the risk of accidental exposure when scanning, copying,
-or committing project files.
+After you encrypt sensitive values and remove or relocate the original plaintext `.env` files, AI
+tools inspecting your repository see ciphertext rather than raw secrets. Remember that `.gitignore`
+does not stop AI tools from reading local files, and decryption keys need separate protection.
 
-Importing configuration or encrypting it does not automatically delete the original `.env` files.
-Remove the original plaintext yourself, or move it somewhere the AI cannot read. `.gitignore`
-affects which files Git includes; it does not prevent AI tools from reading them. Private keys and
-access to decryption also need separate protection.
-
-Programs that can decrypt or receive secrets can still read, print, or copy the plaintext. If an AI
-can invoke decryption tools, or modify and run a program that receives secrets, it may also access
-them. Shine does not provide sandbox isolation or guarantee prevention of every leak.
-See [protect secrets during AI-assisted development](./guides/agent-secret-safety.md) for setup and
-permission boundaries.
+Shine reduces accidental exposure in project files, but it is not a sandbox: any program or AI agent
+that can invoke decryption or run a command with injected secrets can read the plaintext it receives.
+See [protect secrets during AI-assisted development](./guides/agent-secret-safety.md) for practical
+setup steps and permission boundaries.
 
 ## Explore what you need
 
-- **Environment variables and encryption:** use `shine env` to manage variables and encrypted secrets, provide values to one command, or set up a wrapper for a frequently used command. An enabled wrapper also applies to that command's different subcommands. See [environment variables and secrets](./guides/environment.md).
-- **Project environments:** use `shine.workspace.toml` to declare configuration load order for environments such as development and production, along with encryption recipients. Share configuration and ciphertext after encryption; do not commit private keys, plaintext secrets, or personal override files. See [layered project environments](./guides/environment.md#use-layered-project-environments).
-- **Sensitive file groups:** organize signing certificates or service account files by purpose, with paths for ciphertext and temporary decrypted files. See [temporary secret files](./guides/environment.md#workspace-secret-files).
-- **Custom presets:** organize your own scripts and settings for reuse or sharing. Before using external presets, review the code they will run and authorize it through Shine. See [custom presets](./guides/custom-presets.md).
-- **Common tasks and remote operations:** [save repeated commands](./guides/tasks-and-serve.md), or use [SSH](./guides/ssh-transfer.md) to transfer files and choose which environment variables and secrets remote commands can use.
+- **Environment variables and encryption:** use `shine env` to manage variables and encrypted secrets, provide values to one command, or set up a command wrapper (which applies to all subcommands of that program). See [environment variables and secrets](./guides/environment.md).
+- **Project environments:** use `shine.workspace.toml` to define layered environments (such as development and production) and encryption recipients. Commit config and ciphertext; keep private keys, plaintext secrets, and personal overrides out of Git. See [layered project environments](./guides/environment.md#use-layered-project-environments).
+- **Sensitive file groups:** organize signing certificates or service account files by purpose with encrypted storage and temporary decrypted paths. See [temporary secret files](./guides/environment.md#workspace-secret-files).
+- **Custom presets:** package your own scripts and settings for reuse or sharing. External presets require code review and explicit authorization before running. See [custom presets](./guides/custom-presets.md).
+- **Common tasks and remote operations:** [save repeated commands](./guides/tasks-and-serve.md), or use [SSH](./guides/ssh-transfer.md) to transfer files and forward selected environment variables and secrets to remote commands.
 - **System setup and appearance:** [initialize selected parts of a system](./guides/system-init.md) or [synchronize terminal themes](./guides/terminal-theme-sync.md). Shine does not manage third-party tool versions.
 
-## Start here
+## Next steps
 
-First, [install Shine](./installation.md), then follow the [quick start](./quick-start.md) to install
-your first preset, or browse the [built-in presets](./built-in-presets/index.md) to choose tools
-and settings you need. For encryption features, start with
-[environment variables and secrets](./guides/environment.md).
-
-For help with a problem, see [Troubleshooting](./troubleshooting.md). To look up commands and options,
-use the [command reference](./reference/commands.md).
+- First time here? [Install Shine](./installation.md) and follow the [Quick start](./quick-start.md).
+- Want ready-made tools and configs? Browse the [Built-in presets](./built-in-presets/index.md).
+- Setting up encrypted project secrets? Start with [Environment variables and secrets](./guides/environment.md).
+- Need help or exact syntax? Check [Troubleshooting](./troubleshooting.md) or the [Command reference](./reference/commands.md).

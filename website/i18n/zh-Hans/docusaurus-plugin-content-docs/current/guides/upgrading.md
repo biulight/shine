@@ -1,6 +1,6 @@
 ---
 title: 升级与迁移
-sidebar_position: 0
+sidebar_position: 10
 slug: /upgrading
 ---
 
@@ -14,12 +14,6 @@ slug: /upgrading
 
 本页只记录需要提前准备或人工迁移的事项；新增功能与修复列表见
 [版本说明](https://github.com/biulight/shine/releases)。
-
-## 将 Rust 集成升级到 shine-core 2.14
-
-如果你的 Rust 应用依赖 `shine-core`，请在 Cargo 解析到 2.14 后运行 `cargo check`。直接构造计划步骤时，
-如果没有 JSON 键归属选择，可以使用 `PlanStepV1::new`。直接构造受管 JSON 操作时，请传入安装记录中的个人键。
-如果代码穷举匹配 `PlanStepKindV1`，还需处理 `AppPersonalReceiptRelocation`，以识别保留个人设置的迁移。
 
 ## 升级到 2.10 时检查外部 App 预设 {#upgrade-to-shine-210}
 
@@ -86,9 +80,9 @@ shine clear serve
 项目 `[env]` < 项目 env 文件。旧版 overlay 和 env 文件的位置不同，升级后实际值可能变化，
 不会自动迁移为相同结果。完整规则见[配置参考](../reference/configuration.md#env-值覆盖顺序)。
 
-1. 升级前记录重要项目的变量来源，对准备修改的配置做私有备份，不要把秘密放入公开日志。
+1. 升级前记录重要项目的变量来源，对准备修改的配置做私有备份，不要把密钥放入公开日志。
 2. 更新旧的环境写入 `--force` 用法：全局 env 文件使用 `--global --env-file`，项目 env 文件使用
-   `--project --env-file`，手动覆盖层使用 `--overlay`。Git 管理的覆盖层应在上游修改，或改用本地覆盖。
+   `--project --env-file`，手动 overlay 使用 `--overlay`。Git 管理的 overlay 应在上游修改，或改用本地覆盖。
 3. 升级后，在项目外及每个重要项目内分别运行 `shine env list` 和 `shine env explain KEY`，
    确认实际值的来源。
 4. 旧的显式配置仍然优先，即使它等于过去的默认值。只有确认不再需要时，才指定写入层用
@@ -99,3 +93,11 @@ shine clear serve
 回退 Shine 版本会恢复旧的优先级，但不能恢复已删除的值或已更新的应用配置。
 需要时从私有备份恢复，并检查是否会覆盖后续修改；没有专用的 env 回退命令。
 旧版本可能重新写入默认值，但不会恢复已删除的自定义值。
+
+## 面向 Rust 库集成方（`shine-core` 2.14） {#将-rust-集成升级到-shine-core-214}
+
+普通命令行用户可忽略本节。如果你的 Rust 应用直接依赖 `shine-core` crate，请在 Cargo 解析到 2.14 后运行 `cargo check`：
+
+- 直接构造计划步骤且没有 JSON 键归属选择时，可使用 `PlanStepV1::new`。
+- 直接构造受管 JSON 操作时，需传入安装记录中的个人键。
+- 如果代码穷举匹配 `PlanStepKindV1`，需补充处理 `AppPersonalReceiptRelocation`（用于保留个人设置的迁移）。

@@ -9,15 +9,20 @@ Use system presets to install selected development tools on macOS, Ubuntu, Arch 
 and enable their shell integration. Shine can also manage system settings such as private DNS separately.
 Ongoing software updates remain the responsibility of the package manager or upstream tool.
 
+## How the `shine sys` commands fit together
+
+| Command | What it does | Installs / removes software? |
+| --- | --- | --- |
+| `shine sys init` | Sets up or refreshes Shine's shell startup hook in your shell profile (`~/.zshrc`, `~/.bashrc`, or PowerShell profile) | No |
+| `shine sys bootstrap` | Installs selected development tools via your OS package manager and enables their shell integration | Installs only |
+| `shine sys profile enable/disable` | Turns a tool's Shine-managed shell integration on or off | No |
+| `shine sys apply` / `uninstall` | Applies or removes managed OS settings (such as `split-dns`) | No (OS config only) |
+
 ## Apply shell startup configuration {#refresh-initialization}
 
 After installing Shine, preview and apply the system preset’s startup configuration. Repeat
 these steps after editing the preset. Shine merges your edits with the selected configuration
 and its enabled integrations, without installing or removing software.
-
-To switch configurations, set `SHINE_CONFIG_DIR` to the directory you want to use for both
-commands. Integrations enabled only in the previous configuration drop out of shell startup.
-Use the selected directory for subsequent `shine sys profile` commands.
 
 ```bash
 shine sys init --dry-run
@@ -27,8 +32,14 @@ shine sys init
 Review the target shell and changes, then open a new shell after applying. Each new shell loads
 the configuration; rerun `shine sys init` whenever you change the preset.
 
+To undo shell startup integration later, disable individual tool integrations with
+`shine sys profile disable <ITEM>`. When uninstalling Shine itself, `shine self uninstall` removes
+Shine's managed startup entries along with the program (preview first with `shine self uninstall --dry-run`).
+
 On Linux, switching between Bash and Zsh moves Shine's Sys configuration loading to the current
-shell. For external presets, review the code using the
+shell. If you manage multiple Shine configurations, set `SHINE_CONFIG_DIR` consistently for
+`shine sys init` and subsequent `shine sys profile` commands (integrations enabled only in a
+previous configuration drop out of shell startup). For external presets, review the code using the
 [authorization instructions](./custom-presets.md#declare-permissions) before applying.
 
 ## Inspect before installing {#inspect-before-applying}

@@ -10,7 +10,19 @@ On Unix, when `SUDO_USER` identifies the invoking user, home-relative paths use 
 
 For setup instructions, see [environment variables and secrets](../guides/environment.md) or
 [custom presets](../guides/custom-presets.md). Category-level `shine.toml` fields are in
-[Preset configuration](./preset-configuration.md).
+[Preset authoring schema](./preset-configuration.md).
+
+## Which configuration file do I edit?
+
+| File | Scope | Typical use | Commit to Git? |
+| --- | --- | --- | --- |
+| `~/.shine/config.toml` | Global (user) | Preset source/overlay, encryption defaults, global `[env]` and `[[env_proxy]]` | No |
+| `~/.shine/shine.env.toml` | Global (user) | Global environment overrides (no `[env]` header) | No |
+| `shine.config.toml` | Project root | Project-specific preset source/overlay, `[env]`, and `[[env_proxy]]` | Only non-sensitive values |
+| `shine.env.toml` | Project root | Project environment overrides (no `[env]` header) | Only non-sensitive values / ciphertext |
+| `shine.workspace.toml` + `.env*.shine.toml` | Project root | Layered modes (`development`, `production`), encrypted secrets, and secret file groups | Yes (after sealing secrets) |
+| `shine.config.local.toml` | Project root (machine-local) | Personal `hybrid_decrypt_backend` override next to a workspace | Never (gitignore) |
+| `<category>/shine.toml` | Preset author | Metadata for a custom App, Shell, or Sys preset ([schema](./preset-configuration.md)) | Yes |
 
 ## Common global fields
 
@@ -60,6 +72,7 @@ enabled = false
 | `sync_terminal_theme` | Automatic terminal theme synchronization in managed Unix profiles; defaults on and is global-only |
 | `gpg_recipients` | Default GPG recipients for `shine env secret encrypt` |
 | `secret_backend` | Default secret backend; `gpg` when omitted |
+| `hybrid_decrypt_backend` | Preferred local decryption backend (`"gpg"` or `"age"`) for hybrid workspaces |
 | `age_recipients` | Default encryption recipients for age |
 | `age_identity` | Identity file for `age:` ciphertext; may default to `~/.shine/age/identity.txt` |
 | `age_identities` | Additional identity-file paths, merged after `age_identity` and deduplicated |
@@ -84,13 +97,13 @@ or put grants in project configuration.
 
 | Operation | Command |
 | --- | --- |
-| Inspect without granting trust | `shine trust inspect app/example` |
-| Grant snapshot trust | `shine trust grant app/example` |
-| List grants | `shine trust list` |
-| Revoke trust | `shine trust revoke app/example` |
-| Inspect without granting trust | `shine trust inspect shell/tools/my-command` |
-| Grant snapshot trust | `shine trust grant preset` |
-| Trust future changes | `shine trust grant app/example --development` |
+| Inspect an App category without granting trust | `shine trust inspect app/example` |
+| Inspect a Shell command without granting trust | `shine trust inspect shell/tools/my-command` |
+| Grant snapshot trust for one target | `shine trust grant app/example` |
+| Grant snapshot trust for all currently active targets | `shine trust grant preset` |
+| Grant development trust (allows future edits from this local source) | `shine trust grant app/example --development` |
+| List existing grants | `shine trust list` |
+| Revoke trust for a target | `shine trust revoke app/example` |
 
 A snapshot grant covers the target’s entire preset category and its reviewed target, source, and
 capabilities; changes require review again. `--development` allows future code edits from the displayed local source, while
@@ -270,23 +283,6 @@ plain and decrypted values in source order.
 `shine env run --with KEY[=ALIAS]` injects a value from current Shine `[env]`, preferring
 `KEY_SECRET` and then `KEY`. Explicit injection overrides workspace and process values.
 
-## Managed directories
-
-These paths are under the global root, normally `~/.shine/`:
-
-| Path | Use |
-| --- | --- |
-| `config.toml` | Global settings |
-| `shine.env.toml` | Global environment overrides |
-| `bin/` | Installed command entries; keep this directory on `PATH` |
-| `presets/` | Runtime presets, grouped into `app/`, `shell/`, and `sys/` |
-| `overlay/` | Shine-managed Git overlay; edit its upstream repository, not this copy |
-
-Shine also keeps installation records and recovery files here. Do not delete them manually and
-expect Shine to rediscover old installations. Use the corresponding `uninstall --dry-run` and
-`uninstall` commands. For leftover `http/` files from the retired service, follow
-[HTTP service migration](../guides/upgrading.md#retire-an-older-local-http-service).
-
 ## Hybrid workspace encryption
 
 `env.encryption.backend = "hybrid"` requires both workspace `gpg_recipients` and
@@ -320,3 +316,20 @@ Workspace version 3 supports `file_groups.<name>.files`; version 2 does not.
 
 See [temporary secret files](../guides/environment.md#workspace-secret-files) for sealing,
 execution, export, path restrictions, and plaintext cleanup.
+
+## Managed directories
+
+These paths are under the global root, normally `~/.shine/`:
+
+| Path | Use |
+| --- | --- |
+| `config.toml` | Global settings |
+| `shine.env.toml` | Global environment overrides |
+| `bin/` | Installed command entries; keep this directory on `PATH` |
+| `presets/` | Runtime presets, grouped into `app/`, `shell/`, and `sys/` |
+| `overlay/` | Shine-managed Git overlay; edit its upstream repository, not this copy |
+
+Shine also keeps installation records and recovery files here. Do not delete them manually and
+expect Shine to rediscover old installations. Use the corresponding `uninstall --dry-run` and
+`uninstall` commands. For leftover `http/` files from the retired service, follow
+[HTTP service migration](../guides/upgrading.md#retire-an-older-local-http-service).

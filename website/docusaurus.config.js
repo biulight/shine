@@ -5,7 +5,7 @@ const {themes} = require('prism-react-renderer');
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'Shine',
-  tagline: 'Manage shell commands, application configuration, and system presets',
+  tagline: 'Manage everyday script tools, application configuration, and on-demand encrypted secrets',
   url: 'https://biulight.github.io',
   baseUrl: '/shine/',
   organizationName: 'biulight',

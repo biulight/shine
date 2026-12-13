@@ -8,6 +8,12 @@ slug: /built-in-presets
 
 Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需选用或定制。
 
+| 预设类型 | 查看与检查 | 预览与安装 | 卸载 |
+| --- | --- | --- | --- |
+| Shell | `shine shell list` / `shine info shell/<name>` | `shine shell install <name>`（写入前展示完整计划并默认选「否」） | `shine shell uninstall <name> --dry-run` |
+| 应用（App） | `shine app list` / `shine app info <name>` | `shine app install <name> --dry-run`，确认后去掉 `--dry-run` | `shine app uninstall <name> --dry-run` |
+| 系统（Sys） | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run`（或 `shine sys apply <item> --dry-run`） | `shine sys uninstall <item> --dry-run`（仅受管系统设置） |
+
 ## Shell 预设
 
 <div className="built-in-presets-shell-table" aria-hidden="true" />
@@ -20,7 +26,7 @@ Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需�
 | `image-tools` | [`img-convert`](./image-tools.md) | 批量转换图片格式，保留原图。 |
 | `proxy` | [`setproxy`](./proxy.md) | 设置终端与包管理器代理。需要已有代理服务器，也会修改 Yarn 持久设置。 |
 | `proxy` | [`usetproxy`](./proxy.md) | 清除代理相关的会话变量和 Yarn 代理条目，不恢复原值。 |
-| `utils` | [`copyfile`](./utils.md#复制文件到剪贴板) | 将文件内容复制到本地剪贴板。仅 Unix，终端或终端复用器须允许 OSC 52。 |
+| `utils` | [`copyfile`](./utils.md#copy-a-file-to-the-clipboard) | 将文件内容复制到本地剪贴板（适合 SSH 远端复制到本机）。仅 Unix，终端或终端复用器须允许 OSC 52。 |
 | `utils` | [`shine-env-export`](./utils.md#export-a-value) | 将 Shine 变量导入当前 Shell，需要时解密；导出的值会留在该会话中。 |
 | `utils` | [`shine-theme-sync`](./utils.md#terminal-theme) | 将终端主题变量应用到当前会话。 |
 
@@ -32,19 +38,19 @@ Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需�
 
 <div className="built-in-presets-app-table" aria-hidden="true" />
 
-| 类别 | 内容与选用要点 |
+| 类别 | 目标路径与选用要点 |
 | --- | --- |
-| `archey4` | 主机、CPU、内存、磁盘与网络摘要布局。 |
+| `archey4` | `~/.config/archey4`（macOS/Linux）。主机、CPU、内存、磁盘与网络摘要布局。 |
 | [`clash-verge`](./clash-verge.md) | 订阅之外的本地代理、策略组与规则。需要 Bun；默认示例不生效，需定制后接入订阅编辑器。 |
-| `docker-desktop` | Docker Desktop 及容器代理设置。仅 Windows；替换整个 `proxy` 和 `containersProxy` 配置块，保留块外设置。需重启 Docker Desktop。 |
-| `docker-engine` | 根据 Shine 变量生成 daemon 代理设置。替换整份 `daemon.json`，先审阅现有设置；Unix 需要管理员权限，需重启 daemon。 |
-| `fastfetch` | 硬件、系统、网络与外观摘要布局。 |
-| `ghostty` | 明暗外观与分屏快捷键，包括 Ctrl + H/J/K/L 切换分屏。 |
-| `git` | 状态、分支、图形日志别名与 Git 默认设置。启用拉取时 rebase、推送当前分支。 |
-| `JetBrains` | IdeaVim 编辑与分屏导航映射。需要启用 IdeaVim 插件。 |
-| `starship` | 时间、Git 信息和命令结果等提示符设置。需要在 Shell 中启用 Starship。 |
+| `docker-desktop` | `~/AppData/Roaming/Docker/settings-store.json`（仅 Windows）。读取 `PROXY_HOST` 和 `HTTP_PROXY_PORT`，替换 `proxy` 与 `containersProxy` 配置块并保留块外设置。需重启 Docker Desktop。 |
+| `docker-engine` | `/etc/docker/daemon.json`（Unix，需管理员权限）或 `~/.docker/daemon.json`（Windows）。读取 `PROXY_HOST`、`HTTP_PROXY_PORT`、`PROXY_NO_PROXY`；会替换整份 `daemon.json`，安装前请审阅现有设置（macOS Docker Desktop 用户通常应直接在 Docker Desktop 内配置代理）。需重启 daemon。 |
+| `fastfetch` | `~/.config/fastfetch`。硬件、系统、网络与外观摘要布局。 |
+| `ghostty` | `~/.config/ghostty`（macOS/Linux）。明暗外观（可选 `GHOSTTY_BG_LIGHT` / `GHOSTTY_BG_DARK`）与分屏快捷键（`Ctrl + H/J/K/L`）。 |
+| `git` | `~/.gitconfig`。状态、分支、图形日志别名与常用默认设置（拉取时 rebase、推送当前分支）。 |
+| `JetBrains` | `~/.ideavimrc`。IdeaVim 编辑与分屏导航映射，需要启用 IdeaVim 插件。 |
+| `starship` | `~/.config/starship.toml`。时间、Git 信息和命令结果等提示符设置，需要在 Shell 中启用 Starship。 |
 | [`surge`](./surge.md) | 本地代理、策略组与规则，可选 URI 订阅。macOS；需要 Bun 和正在运行、CLI 支持模块管理的 Surge，应用前需定制本地配置。 |
-| `vim` | 编辑、搜索、缩进、按键配置及本机覆盖文件。需检查主题与插件要求。 |
+| `vim` | `~/.vim`。编辑、搜索、缩进、按键配置及本机覆盖文件；运行 `shine info app/vim` 查看文件并核对主题与插件要求。 |
 
 ## 系统预设
 
@@ -72,6 +78,8 @@ Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需�
 需要管理员权限和可访问的 DNS 服务器。
 
 ## 平台支持 {#platform-support}
+
+系统预设（`shine sys`）支持 **macOS**、**Ubuntu**、**官方 x86_64 Arch Linux** 与 **Windows**（见上文[系统预设](#系统预设)）。以下自动生成的表格列出内置 App 与 Shell 预设的平台支持：
 
 <!-- BEGIN GENERATED PRESET PLATFORM CAPABILITIES -->
 | Preset capability | macOS | Linux | Windows |

@@ -1,6 +1,6 @@
 ---
 title: Claude Code launcher
-sidebar_position: 5
+sidebar_position: 2
 ---
 
 # Claude Code launcher
@@ -23,7 +23,15 @@ The bundled choices use these keys:
 | DeepSeek | DeepSeek API Key | `DEEPSEEK_API_KEY_SECRET` |
 | Qwen | Qwen API Key | `QWEN_API_KEY_SECRET` |
 
-For example, if `DEEPSEEK_API_KEY` is already stored as plaintext in Shine, encrypt it with:
+To encrypt a new key directly from standard input (without storing plaintext in Shine first;
+`encrypt` reads raw stdin bytes until EOF without stripping newlines, so avoid trailing newlines and
+avoid leaving real keys in shell history):
+
+```bash
+printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --set DEEPSEEK_API_KEY_SECRET
+```
+
+Or, if `DEEPSEEK_API_KEY` is already stored as plaintext in Shine, encrypt it from that existing entry:
 
 ```bash
 shine env secret encrypt --from DEEPSEEK_API_KEY --set DEEPSEEK_API_KEY_SECRET
@@ -34,13 +42,17 @@ remove that entry from its [configuration layer](../guides/environment.md#inspec
 along with any plaintext copies in your shell or application settings. Do not put credentials in
 the preset scripts or provider configuration.
 
-For the Codex choice, CLIProxyAPI must be running at `http://127.0.0.1:8317` with the same access
-token configured on both sides. Keep it bound to loopback. `ccenv` manages the token used to access
-that service; it does not manage CLIProxyAPI's own upstream credentials.
+For the default Codex choice, a local CLIProxyAPI proxy service must be running at
+`http://127.0.0.1:8317` with the same access token configured on both sides (if you only use DeepSeek
+or Qwen, select that provider in the menu instead of pressing Enter). Keep CLIProxyAPI bound to loopback.
+`ccenv` manages the token used to access that service; it does not manage CLIProxyAPI's own upstream credentials.
 
 ## Install and launch
 
+Inspect the preset, then install (Shine displays the full plan and defaults to No before writing):
+
 ```bash
+shine info shell/agent
 shine shell install agent
 ```
 
@@ -103,6 +115,9 @@ default snapshot mode, apply the new configuration with:
 shine update shell/agent
 shine upgrade shell/agent
 ```
+
+To remove `ccenv` later, preview with `shine shell uninstall agent --dry-run` (then remove `--dry-run`).
+See [Manage shell presets](../guides/shell-presets.md) for general lifecycle options.
 
 ## Credential behavior and limits
 

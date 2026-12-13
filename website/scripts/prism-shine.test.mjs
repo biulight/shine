@@ -53,7 +53,14 @@ for (const language of ['bash', 'sh', 'shell', 'powershell']) {
 }
 
 test('Bash: assignment prefixes, wrappers and heredocs', () => {
-  for (const source of ['SHINE_CONFIG_DIR=/tmp/demo shine app list', 'command shine --help', 'exec shine --help']) {
+  for (const source of [
+    'SHINE_CONFIG_DIR=/tmp/demo shine app list',
+    'SHINE_CONFIG_DIR="$HOME/tmp" shine app list',
+    'SHINE_CONFIG_DIR="/tmp/a\\"b" shine app list',
+    "SHINE_CONFIG_DIR='/tmp/demo dir' shine app list",
+    'command shine --help',
+    'exec shine --help',
+  ]) {
     assert.deepEqual(commands('bash', source), ['shine']);
   }
   for (const source of ['cat <<EOF\nshine --help\nEOF', "cat <<'EOF'\nshine --help\nEOF"]) {

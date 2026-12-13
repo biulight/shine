@@ -2,7 +2,7 @@
 // their references. Run after strings/comments, but before generic commands.
 module.exports = function includeShine(Prism) {
   const patterns = {
-    bash: /(?<=(?:(?<!\\\r?\n)^|(?<!\\)[;|&])[ \t]*(?:\([ \t]*)?(?:(?:sudo|command|exec)[ \t]+)?(?:[A-Za-z_]\w*=[\w./:-]+[ \t]+)*)shine(?=$|[\s;|&)])/m,
+    bash: /(?<=(?:(?<!\\\r?\n)^|(?<!\\)[;|&])[ \t]*(?:\([ \t]*)?(?:(?:sudo|command|exec)[ \t]+)?(?:[A-Za-z_]\w*=(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[\w./:-]+)[ \t]+)*)shine(?=$|[\s;|&)])/m,
     powershell: /(?<=(?:(?<!`\r?\n)^|(?<!`)[;|&({])[ \t]*(?:\$[\w:]+[ \t]*=[ \t]*)?(?:sudo[ \t]+)?)shine(?:\.exe)?(?=$|[\s;|&)}])/im,
   };
 

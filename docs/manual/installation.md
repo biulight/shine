@@ -20,7 +20,7 @@ supported version. For systems with older glibc, build from source in a compatib
 curl -fsSL https://github.com/biulight/shine/releases/latest/download/install.sh | sh
 ```
 
-The default destination is `~/.local/bin/shine`. If its directory is missing from `PATH`, follow the installer’s instructions to add it.
+The default destination is `~/.local/bin/shine`. If `shine --version` reports `command not found`, follow the installer’s `PATH` instructions (for example, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile) and open a new terminal.
 
 Verify the installation:
 
@@ -84,6 +84,10 @@ $env:SHINE_VERSION = "2.14.1"
 
 These environment variables remain set in the current PowerShell session.
 
+:::tip Next step
+Once `shine --version` works, continue to the [Quick start](./quick-start.md) to try your first commands, or browse [Built-in presets](./built-in-presets/index.md).
+:::
+
 ## Install preview
 
 Installing preview replaces any stable release in the same directory.
@@ -125,8 +129,6 @@ cargo install shine-cli
 ```
 
 To install from your local checkout, run `cargo install --path .` from the root of the Shine repository.
-
-After installing Shine, see the [Quick Start guide](./quick-start.md) if you’d like to install your first preset.
 
 ## Upgrade Shine
 
