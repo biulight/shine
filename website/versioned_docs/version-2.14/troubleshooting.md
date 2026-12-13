@@ -1,46 +1,43 @@
 ---
 title: Troubleshooting
-sidebar_position: 6
+sidebar_position: 7
 ---
 
 # Troubleshooting
 
-Start by running `shine --version` to record the version. Then use `shine list`,
-`shine info <TARGET>`, or the relevant command's `--dry-run` option to collect state.
+Start by running `shine --version` to record your version. Then use `shine list`,
+`shine info <TARGET>`, or the relevant command's `--dry-run` option to inspect current state.
 
-## A command is missing after installation
+## Installation and commands
 
-Open a new terminal so your shell can find the commands in `~/.shine/bin/`.
-Check the installed category, using `proxy` here as an example.
+### A command is missing after installation
+
+First check whether the preset provides a standalone command in `~/.shine/bin/` (such as `img-compress`) or a shell-integrated function loaded from your shell profile (such as `setproxy` from `shell/proxy`):
+
+1. **Open a new terminal** (or run `source ~/.zshrc` / `source ~/.bashrc`) so updated `PATH` and profile entries take effect.
+2. **Verify `PATH` and installation state:**
 
 ```bash
+echo "$PATH"
 shine list
-shine info shell/proxy
+shine info shell/utils
 ```
 
-If a command is missing, review local edits before rebuilding the managed files and command
-entries with `shine shell install <CATEGORY> --replace-managed`.
+If `~/.shine/bin` is missing from `PATH` or shell functions like `setproxy` are still not found, ensure Shine's shell integration is installed (`shine sys init --dry-run` to preview, then `shine sys init`) or add `~/.shine/bin` to your shell `PATH`.
 
-## Application configuration is reported as user-modified
+If a command file is still missing, review local edits before rebuilding the managed files and command entries with `shine shell install <CATEGORY> --replace-managed`.
 
-Shine preserves files changed after installation by default. Inspect the difference first:
+### A copy of Shine could not be updated {#copy-update-failed}
 
-```bash
-shine info app/starship --diff
-```
+Locate all installed copies (`which -a shine` on macOS/Linux or `where.exe shine` on Windows),
+resolve the reported error, and confirm you can write to the target path. Then run
+`shine self install --dest <PATH>` from the upgraded executable using the path shown in the warning.
 
-Run `shine app install starship --replace-managed` to use the preset version. During uninstall, use
-`shine app uninstall starship --force` only when you explicitly want to delete those local changes;
-preview the same command with `--dry-run` first.
+### `shine self uninstall` cannot finish uninstalling Shine {#uninstall-blocked}
 
-## A copy of Shine could not be updated {#copy-update-failed}
+This section applies to uninstalling the **Shine program itself** (`shine self uninstall`). If uninstalling a specific App or Shell preset is blocked because a file was modified locally, see [Application configuration is reported as user-modified](#application-configuration-is-reported-as-user-modified) or run `shine <app|shell> uninstall <CATEGORY> --dry-run`.
 
-Resolve the reported error and check that you can write to the destination. Use the upgraded
-executable to run `shine self install --dest <PATH>` with the path from the warning.
-
-## Shine cannot finish uninstalling {#uninstall-blocked}
-
-If Shine needs a separate copy to finish, manually copy the executable to a temporary
+If `shine self uninstall` needs a separate copy to finish, manually copy the executable to a temporary
 location. Do not use `shine self install` for this copy.
 
 - **Protected executable on macOS or Linux.** After saving the copy, have an administrator
@@ -54,17 +51,66 @@ If a modified file or unfinished operation blocks cleanup, follow the reported r
 and retry. Completed steps stay applied. If Shine requests separate service cleanup, follow
 [the HTTP service removal steps](./guides/upgrading.md#retire-an-older-local-http-service).
 
-## Shine is using an unexpected preset source
+## Configuration and presets
 
-External directories, project configuration, and environment variables can change the active
-source. Check `Preset Source` and `Presets Overlay` in command output and compare the precedence rules in the
-[configuration reference](./reference/configuration.md).
+### Application configuration is reported as user-modified {#application-configuration-is-reported-as-user-modified}
+
+Shine preserves files changed after installation by default. Inspect the difference first:
+
+```bash
+shine info app/starship --diff
+```
+
+Run `shine app install starship --replace-managed` to use the preset version. During uninstall, use
+`shine app uninstall starship --force` only when you explicitly want to delete those local changes;
+preview the same command with `--dry-run` first.
+
+### An interrupted operation blocks later changes
+
+If a previous install, upgrade, or uninstall stopped mid-way, Shine pauses further writes until you
+run the matching recovery command:
+
+```bash
+shine app recover      # For Application presets
+shine shell recover    # For Shell presets
+shine sys recover      # For managed System settings
+```
+
+Review the recovery plan and confirm. Shine preserves any files modified since the interruption;
+do not manually delete recovery records or `*.shine.bak` backup files to bypass an error.
+
+### External preset code is blocked as untrusted
+
+Built-in presets work without extra trust grants, but external presets and overlays require code
+review before running—especially with `--yes`, `--run-generators`, or `live` Shell mode:
+
+```bash
+shine trust inspect <TARGET>    # Review code paths and declared capabilities
+shine trust grant <TARGET>      # Grant snapshot trust after review
+shine trust list                # Inspect active grants
+```
+
+For `live` Shell development mode, grant development trust with `--development`. See
+[External-code trust](./reference/configuration.md#external-code-trust).
+
+### Shine is using an unexpected preset source
+
+External directories, project configuration, and environment variables can change the active source.
+Inspect what Shine currently sees:
+
+```bash
+shine list
+shine preset overlay info
+```
+
+Check `Preset Source` and `Presets Overlay` in the output and compare with the
+[directory and source precedence rules](./reference/configuration.md#directory-and-source-precedence).
 
 To inspect account configuration alone, move outside projects containing `shine.config.toml`
 before checking the source. `SHINE_CONFIG_DIR` changes the account configuration and state directory;
 it does not disable project configuration discovery.
 
-## Installed configuration does not change after updating an environment value
+### Installed configuration does not change after updating an environment value
 
 `shine env set` updates the value but does not automatically rewrite installed templates. Run:
 
@@ -74,13 +120,13 @@ it does not disable project configuration discovery.
 | Apply updates with detailed output | `shine upgrade --verbose` |
 
 If you use a project `shine.config.toml`, project `shine.env.toml`, or overlay, confirm the current
-working directory and override precedence.
+working directory and check which layer wins with `shine env explain <KEY>`.
 
-If a private domain or `192.168.x.x` address is still intercepted by a terminal proxy, continue with
-the Chinese Biulight knowledge-base guide
-[排查终端代理误拦截 ZeroTier 私有域名](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier).
+If a private domain or `192.168.x.x` address is still intercepted by a terminal proxy, verify that
+`PROXY_NO_PROXY` includes the domain or CIDR, run `shine upgrade shell/proxy`, and reopen the
+terminal (Chinese walkthrough: [排查终端代理误拦截 ZeroTier 私有域名](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier)).
 
-## Shine ignores a project file or reports an old environment file {#shine-reports-an-old-configuration-file-after-upgrading-to-040}
+### Shine ignores a project file or reports an old environment file {#shine-reports-an-old-configuration-file-after-upgrading-to-040}
 
 For project settings, use `shine.config.toml` and `shine.env.toml`. Rename `config.toml` or
 `.env.toml` only if they belong to Shine.
@@ -89,9 +135,10 @@ If Shine reports `~/.shine/env.toml`, rename it to `~/.shine/shine.env.toml`. If
 exist, merge the values into `shine.env.toml` and resolve duplicate keys before removing
 `env.toml`.
 
-## Refreshing a generated application file fails
+### Refreshing a generated application file fails
 
-Confirm that the category is installed. Use the relative `[[files]].source` path for `SOURCE_FILE`:
+Confirm that the category is installed and check the file's source name in `shine app info <CATEGORY>`
+output before passing it as `SOURCE_FILE`:
 
 ```bash
 shine app info <CATEGORY>
@@ -108,11 +155,11 @@ those local changes. A failed refresh preserves the last successfully generated 
 For automatic versus manual generation, see [Refresh generated configuration](./guides/app-presets.md#generated-files-and-surge-uri-subscriptions).
 Check error output for secrets before including it in a bug report.
 
-## `shine preset pull` refuses to update a source
+### `shine preset pull` refuses to update a source
 
 First check the source type. An overlay created with `shine preset overlay link --git` is a
 Shine-managed mirror: pulling discards local edits and extra files in that mirror. Edit its
-upstream repository instead. See [Git overlays](./guides/custom-presets.md).
+upstream repository instead. See [Git overlays](./guides/custom-presets.md#mirror-an-overlay-from-git).
 
 For an external source or manually linked overlay that you maintain yourself, `shine preset pull`
 only fast-forwards a clean normal branch with an upstream. Enter the repository shown in the error
@@ -129,7 +176,27 @@ Commit or stash local changes and resolve branch divergence yourself, then rerun
 For these manually maintained sources, Shine does not discard changes or resolve conflicts automatically. If Git is missing, install it and
 make sure `git` is in `PATH`. Non-Git preset directories are skipped normally.
 
-## Preview system initialization effects
+## Encryption and secrets
+
+### Decryption or sealing fails (`age` / GPG)
+
+Check the active backend, available CLI tool, and configured local identities:
+
+```bash
+shine env secret identity list
+shine env explain <KEY>
+```
+
+Common causes:
+
+- **Missing encryption tool:** install `age` (1.3+ for tagged Touch ID / phone recipients) or `gpg` and confirm it is in `PATH`.
+- **Recipient mismatch:** your local identity is not in the ciphertext's `age_recipients` or `gpg_recipients`. Ask a teammate with decryption access to add your recipient and reseal.
+- **Workspace variable seems ignored in `shine env run`:** by default (`override_process_env = false`), variables already exported in your current terminal override workspace values. Unset the shell variable or set `override_process_env = true` in `shine.workspace.toml`.
+- **Legacy `gpg_key_id` or `age1se...` errors:** preview and apply migration with `shine state migrate --dry-run` and `shine state migrate`.
+
+## System initialization and tasks
+
+### Preview system initialization effects
 
 ```bash
 shine sys info <ITEM>
@@ -138,11 +205,10 @@ shine sys uninstall <ITEM> --dry-run
 ```
 
 Use `shine sys list` and `shine sys info` to check the items and prerequisites available in your
-installed version.
+installed version. If a previous merge left conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`)
+in your shell profile, edit the file to resolve them before applying changes.
 
-Resolve any conflict markers in your shell profile before applying changes.
-
-## A saved task behaves differently from the original command
+### A saved task behaves differently from the original command
 
 For tasks that use pipes, redirection, variable expansion, or globs, include a shell explicitly:
 
@@ -156,7 +222,9 @@ Additional arguments are appended to the saved command:
 shine task run my-task -- --verbose
 ```
 
-## SSH file transfer is unavailable
+## SSH and updates
+
+### SSH file transfer is unavailable
 
 `shine local` works only inside a remote shell opened by `shine ssh`. If
 `SHINE_SSH_SESSION`, `SHINE_SSH_TOKEN`, or `SHINE_SSH_REMOTE_SOCK` is missing, exit and reconnect with
@@ -181,13 +249,13 @@ With rsync, existing files are skipped unless you add `--force`; for an existing
 `--force` means merge into the directory. SCP, including automatic fallback, may overwrite files
 even without `--force`. Preview paths and back up any destination files you need before transferring.
 
-## Maintenance reminders are missing
+### Check for pending migrations or maintenance actions {#maintenance-reminders-are-missing}
 
 Run `shine state check` to check immediately. Automatic reminders may appear on a later
 interactive command; redirected or automated commands skip them. If a check cannot complete,
 confirm that the current user can access the service manager, then retry.
 
-## Automatic update checks fail
+### Automatic update checks fail
 
 When the network or GitHub API is unavailable, Shine skips the version check and continues the
 original command. After connectivity returns, bypass the 24-hour cache and check again:

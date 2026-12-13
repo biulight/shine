@@ -1,41 +1,42 @@
 ---
 title: 故障排查
-sidebar_position: 6
+sidebar_position: 7
 ---
 
 # 故障排查
 
-先运行 `shine --version` 记录版本，再使用 `shine list`、`shine info <TARGET>` 或对应命令的 `--dry-run` 收集状态。
+先运行 `shine --version` 记录版本，再使用 `shine list`、`shine info <TARGET>` 或对应命令的 `--dry-run` 收集当前状态。
 
-## 安装后找不到命令
+## 安装与命令
 
-安装后打开新终端，让 Shell 找到 `~/.shine/bin/` 下的命令。检查已安装的类别，以下以 `proxy` 为例。
+### 安装后找不到命令
+
+先确认该预设提供的是 `~/.shine/bin/` 下的独立命令（例如 `img-compress`），还是通过 Shell 启动文件加载的函数（例如 `shell/proxy` 的 `setproxy`）：
+
+1. **重新打开终端**（或运行 `source ~/.zshrc` / `source ~/.bashrc`），让新的 `PATH` 和启动配置生效。
+2. **检查 `PATH` 与已安装状态：**
 
 ```bash
+echo "$PATH"
 shine list
-shine info shell/proxy
+shine info shell/utils
 ```
 
-如果缺少命令，先检查本地修改，再用 `shine shell install <CATEGORY> --replace-managed` 重建受管文件和命令入口。
+如果 `PATH` 中缺少 `~/.shine/bin`，或 `setproxy` 这类 Shell 函数依然找不到，请确认已启用 Shine 的 Shell 集成（运行 `shine sys init --dry-run` 预览后执行 `shine sys init`），或手动将 `~/.shine/bin` 加入 `PATH`。
 
-## 应用配置显示为用户修改
+如果依然缺少命令文件，先检查本地修改，再用 `shine shell install <CATEGORY> --replace-managed` 重建受管文件和命令入口。
 
-Shine 默认保留安装后被修改过的文件。先查看差异：
+### Shine 副本更新失败 {#copy-update-failed}
 
-```bash
-shine info app/starship --diff
-```
-
-需要采用预设版本时运行 `shine app install starship --replace-managed`。卸载时，只有明确要删除这些本地修改才使用 `shine app uninstall starship --force`；先运行相同命令并加上 `--dry-run`。
-
-## Shine 副本更新失败 {#copy-update-failed}
-
+先查找本机所有 Shine 程序副本（macOS/Linux 运行 `which -a shine`，Windows 运行 `where.exe shine`），
 解决报错并确认有权写入目标位置后，用已升级的 Shine 运行 `shine self install --dest <PATH>`，
 将 `<PATH>` 替换为提示中的副本路径。
 
-## 卸载 Shine 无法完成 {#uninstall-blocked}
+### `shine self uninstall` 卸载 Shine 本体无法完成 {#uninstall-blocked}
 
-如果需要从另一个副本完成卸载，请手动将可执行文件复制到临时位置。不要用 `shine self install` 创建临时副本。
+本节仅针对**卸载 Shine 程序本体**（`shine self uninstall`）。如果是卸载某个应用或 Shell 预设时因本地修改被拦截，请查看[应用配置显示为用户修改](#应用配置显示为用户修改)，或先运行 `shine <app|shell> uninstall <CATEGORY> --dry-run`。
+
+如果 `shine self uninstall` 需要从另一个副本完成卸载，请手动将可执行文件复制到临时位置。不要用 `shine self install` 创建临时副本。
 
 - **macOS 或 Linux 提示程序受保护。** 保存副本后，请管理员删除提示中列出的可执行文件。
 - **Windows 提示程序正在运行。** 关闭所有使用该可执行文件的实例。
@@ -45,15 +46,57 @@ shine info app/starship --diff
 如果本地修改或未完成的操作阻止清理，请按提示恢复后重试。已完成的清理仍然生效。
 如果 Shine 要求单独清理服务，请按[移除 HTTP 服务的步骤](./guides/upgrading.md#清理旧版本的本地-http-服务)处理。
 
-## 使用的不是预期预设
+## 配置与预设
 
-外部目录、项目配置和环境变量可能改变当前来源。检查命令输出中的 `Preset Source` 与
-`Presets Overlay`，并按[配置参考](./reference/configuration.md)核对优先级。
+### 应用配置显示为用户修改 {#应用配置显示为用户修改}
+
+Shine 默认保留安装后被修改过的文件。先查看差异：
+
+```bash
+shine info app/starship --diff
+```
+
+需要采用预设版本时运行 `shine app install starship --replace-managed`。卸载时，只有明确要删除这些本地修改才使用 `shine app uninstall starship --force`；先运行相同命令并加上 `--dry-run`。
+
+### 操作中断后阻塞后续修改
+
+如果此前的安装、升级或卸载中途停止，Shine 会暂停后续写入，直到运行对应的恢复命令：
+
+```bash
+shine app recover      # 应用预设
+shine shell recover    # Shell 预设
+shine sys recover      # 受管系统设置
+```
+
+审阅恢复计划后确认即可。中断后被修改过的文件会被保留；不要手动删除恢复记录或 `*.shine.bak` 备份文件来绕过报错。
+
+### 外部预设代码因未受信任被拦截
+
+内置预设无需额外授权，但外部预设和 overlay 在执行前需要审阅代码——尤其在使用 `--yes`、`--run-generators` 或 Shell `live` 模式时：
+
+```bash
+shine trust inspect <TARGET>    # 审阅代码路径与声明的能力
+shine trust grant <TARGET>      # 审阅后授予快照信任
+shine trust list                # 查看当前授权
+```
+
+使用 Shell `live` 开发模式时，需要加 `--development` 授予开发信任。详见[外部代码信任](./reference/configuration.md#外部代码信任)。
+
+### 使用的不是预期预设
+
+外部目录、项目配置和环境变量都可能改变当前预设来源。先查看当前生效状态：
+
+```bash
+shine list
+shine preset overlay info
+```
+
+核对输出中的 `Preset Source` 与 `Presets Overlay`，并与[目录与来源优先级](./reference/configuration.md#目录与来源优先级)对照。
 
 如果只想检查账户配置，请先切换到没有 `shine.config.toml` 的项目之外，再查看来源。
 `SHINE_CONFIG_DIR` 只切换账户配置与状态目录，不会关闭当前项目配置的查找。
 
-## 修改 env 后配置没有变化
+### 修改 env 后配置没有变化
 
 `shine env set` 更新变量，但已安装模板不会自动重写。运行：
 
@@ -62,21 +105,20 @@ shine info app/starship --diff
 | 详细检查待更新内容 | `shine update --verbose` |
 | 更新配置并显示详细输出 | `shine upgrade --verbose` |
 
-如果使用项目 `shine.config.toml`、项目 `shine.env.toml` 或 overlay，请确认当前工作目录和覆盖优先级。
+如果使用项目 `shine.config.toml`、项目 `shine.env.toml` 或 overlay，请确认当前工作目录，并用 `shine env explain <KEY>` 查看实际生效层。
 
-如果问题表现为私有域名或 `192.168.x.x` 地址仍然被终端代理接管，可继续参考知识库中的
-[终端代理误拦截 ZeroTier 私有域名的排查与修复](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier)。
+如果问题表现为私有域名或 `192.168.x.x` 地址仍然被终端代理接管，请确认 `PROXY_NO_PROXY` 包含对应域名或网段，运行 `shine upgrade shell/proxy` 并重新打开终端；完整排查见知识库中的[终端代理误拦截 ZeroTier 私有域名的排查与修复](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier)。
 
-## 项目配置未生效或提示存在旧环境文件 {#升级到-040-后提示旧配置文件}
+### 项目配置未生效或提示存在旧环境文件 {#升级到-040-后提示旧配置文件}
 
 项目配置使用 `shine.config.toml` 和 `shine.env.toml`。只有确认 `config.toml` 或 `.env.toml` 属于 Shine 时，才将其改为对应的文件名。
 
 如果 Shine 提示存在 `~/.shine/env.toml`，请将其改名为 `~/.shine/shine.env.toml`。
 如果两个文件都存在，先将内容合并到 `shine.env.toml` 并处理重复键，再移除 `env.toml`。
 
-## 生成式 App 文件刷新失败
+### 生成式 App 文件刷新失败
 
-先确认类别已经安装，`SOURCE_FILE` 使用 `[[files]].source` 的相对路径：
+先确认类别已经安装，并从 `shine app info <CATEGORY>` 输出中查看对应的源文件名作为 `SOURCE_FILE`：
 
 ```bash
 shine app info <CATEGORY>
@@ -90,15 +132,15 @@ shine app refresh <CATEGORY> <SOURCE_FILE>
 刷新失败会保留上次成功生成的文件。
 
 自动与手动生成的区别见[刷新生成的配置](./guides/app-presets.md#生成式文件与-surge-uri-订阅)。
-提交问题前，请检查报错输出，避免附上秘密。
+提交问题前，请检查报错输出，避免附上密钥。
 
-## `shine preset pull` 拒绝更新来源
+### `shine preset pull` 拒绝更新来源
 
-先区分来源类型：通过 `shine preset overlay link --git` 创建的覆盖层是 Shine 管理的镜像，
+先区分来源类型：通过 `shine preset overlay link --git` 创建的 overlay 是 Shine 管理的镜像，
 拉取时会丢弃镜像内的本地修改和额外文件。请在上游仓库修改，不要直接编辑本机镜像；
-详见[Git 覆盖层](./guides/custom-presets.md)。
+详见[使用 Git 镜像 Overlay](./guides/custom-presets.md#使用-git-镜像-overlay)。
 
-对于自己维护的外部来源或手动链接的覆盖层，`shine preset pull` 只对干净、已设置 upstream
+对于自己维护的外部来源或手动链接的 overlay，`shine preset pull` 只对干净、已设置 upstream
 的普通分支执行快进更新。进入错误信息显示的仓库并检查：
 
 ```bash
@@ -110,7 +152,27 @@ git pull --ff-only
 
 请自行提交、stash 或处理本地改动和分支分歧，再重新运行 `shine preset pull`。对于这些手动维护的来源，Shine 不会自动丢弃改动或解决冲突。若提示找不到 Git，请先安装 Git 并确认 `git` 在 `PATH` 中；非 Git 预设目录被跳过属于正常行为。
 
-## 系统初始化前想确认影响
+## 加密与密钥
+
+### 加密、解密或封存失败（`age` / GPG）
+
+先查看当前配置的本机身份与变量来源：
+
+```bash
+shine env secret identity list
+shine env explain <KEY>
+```
+
+常见原因：
+
+- **缺少加密工具：** 请安装 `age`（使用 tagged Touch ID 或手机接收者需 1.3+）或 `gpg`，并确认已在 `PATH` 中。
+- **接收者不匹配：** 本机身份不在密文的 `age_recipients` 或 `gpg_recipients` 列表中。请有解密权限的协作者添加你的接收者并重新封存。
+- **`shine env run` 中工作区变量看起来没生效：** 默认（`override_process_env = false`）当前终端已导出的同名变量优先于工作区值。请取消终端中的旧变量，或在 `shine.workspace.toml` 中设为 `override_process_env = true`。
+- **旧版 `gpg_key_id` 或 `age1se...` 报错：** 先运行 `shine state migrate --dry-run` 预览，再运行 `shine state migrate` 迁移。
+
+## 系统初始化与任务
+
+### 系统初始化前想确认影响
 
 ```bash
 shine sys info <ITEM>
@@ -119,10 +181,9 @@ shine sys uninstall <ITEM> --dry-run
 ```
 
 使用 `shine sys list` 和 `shine sys info` 确认当前版本提供的项目及安装要求。
+如果此前合并在 Shell 启动文件中留下了冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`），请先手动编辑解决后再应用改动。
 
-应用改动前，请先处理 Shell 启动文件中的冲突标记。
-
-## 任务运行结果和手动执行不同
+### 任务运行结果和手动执行不同
 
 保存的任务需要管道、重定向、变量展开或通配符时，请显式调用 Shell：
 
@@ -136,7 +197,9 @@ shine task save kill-port -- sh -c 'lsof -ti :3000 | xargs kill'
 shine task run my-task -- --verbose
 ```
 
-## SSH 文件传输不可用
+## SSH 与更新
+
+### SSH 文件传输不可用
 
 `shine local` 只能在 `shine ssh` 打开的远端 shell 中使用。若提示缺少 `SHINE_SSH_SESSION`、`SHINE_SSH_TOKEN` 或 `SHINE_SSH_REMOTE_SOCK`，请退出后重新用 `shine ssh <HOST>` 进入。
 
@@ -158,12 +221,12 @@ shine local upload ./local.log /tmp/local.log --dry-run
 使用 rsync 时默认跳过已有文件，添加 `--force` 后才允许覆盖；目录目标已存在时，`--force` 表示合并写入。
 SCP（包括自动回退）即使不带 `--force` 也可能覆盖文件。传输前请预览路径，并备份目标中需要保留的文件。
 
-## 没有显示维护提醒
+### 检查是否有待处理的迁移或维护事项 {#没有显示维护提醒}
 
 运行 `shine state check` 可立即检查。自动提醒可能在后续交互命令中出现，重定向或自动化命令会
 跳过它们。若检查无法完成，请确认当前用户能访问系统服务管理器后重试。
 
-## 自动更新检查失败
+### 自动更新检查失败
 
 网络或 GitHub API 不可用时，Shine 会跳过版本检查并继续执行原命令。恢复网络后可绕过 24 小时缓存重新检查：
 

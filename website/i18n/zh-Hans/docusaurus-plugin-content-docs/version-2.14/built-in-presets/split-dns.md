@@ -10,7 +10,7 @@ sidebar_position: 9
 
 ## 准备与应用
 
-此项目需要管理员权限，不包含在默认安装组合中。DNS 服务器必须已能访问，ZeroTier 是实现连通的一种方式。
+此功能需要管理员权限，且不会随默认系统组合自动安装。DNS 服务器必须已能访问，ZeroTier 是实现连通的一种方式。
 
 在 [Shine 环境设置](../guides/environment.md#查看和设置变量)中配置后缀和服务器地址，替换以下示例值：
 
@@ -19,13 +19,25 @@ shine env set PRIVATE_DNS_DOMAIN home.example.internal
 shine env set PRIVATE_DNS_SERVERS 10.0.0.53
 ```
 
-先预览，再应用或移除：
+先预览再应用：
 
 ```bash
 shine sys info split-dns
 shine sys apply split-dns --dry-run
 shine sys apply split-dns
+```
+
+应用后可按平台检查解析规则是否生效：
+
+- **macOS：** `scutil --dns`
+- **Ubuntu：** `resolvectl status`
+- **Windows PowerShell：** `Get-DnsClientNrptRule`
+
+如需移除配置，同样先预览再执行：
+
+```bash
 shine sys uninstall split-dns --dry-run
+shine sys uninstall split-dns
 ```
 
 Ubuntu 上，`split-dns` 要求本机 DNS 查询经过 `systemd-resolved` 的 `127.0.0.53`。

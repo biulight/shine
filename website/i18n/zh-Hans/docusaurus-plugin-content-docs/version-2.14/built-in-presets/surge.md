@@ -1,6 +1,6 @@
 ---
 title: Surge
-sidebar_position: 2
+sidebar_position: 6
 ---
 
 # Surge
@@ -21,7 +21,8 @@ sidebar_position: 2
 
 ## 添加订阅来源（可选） {#surge-uri-subscriptions}
 
-需要额外的节点时，在安装前设置对应的 Shine 变量。
+需要额外的节点时，在安装前设置对应的 Shine 变量。如果你不使用 wGetCloud，可忽略表中两项
+wGetCloud 变量及下方的离线缓存小节。
 
 | 来源 | Shine 变量 | Surge 策略组 |
 | --- | --- | --- |

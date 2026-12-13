@@ -1,21 +1,28 @@
 ---
 title: 自定义预设
-sidebar_position: 4
+sidebar_position: 9
 ---
 
 # 自定义预设
 
 少量个性化优先使用 overlay；需要完全维护一套预设时，再使用外部 `presets_dir`。
 
-按目标选择起点：
+按你的角色选择起点：
+
+**日常定制（大多数用户）：**
 
 | 需求 | 从这里开始 |
 | --- | --- |
-| 定制少量内置文件 | [关联 Overlay](#使用-overlay-覆盖少量文件) |
+| 微调少量内置文件（例如 Surge 或 Clash 规则） | [关联 Overlay](#使用-overlay-覆盖少量文件) |
 | 维护完整的自有预设集合 | [导出预设](#导出完整预设) |
+
+**编写与测试新预设：**
+
+| 需求 | 从这里开始 |
+| --- | --- |
 | 新建 App、Shell 或 Sys 类别 | [新建类别元数据](#新建类别元数据) |
 | 让 AI 起草预设 | [使用 AI 创建](#使用-ai-创建预设) |
-| 查询元数据字段与默认值 | [预设配置](../reference/preset-configuration.md) |
+| 查询 `shine.toml` 字段与默认值 | [预设编写规范（shine.toml）](../reference/preset-configuration.md) |
 | 试用已写好的类别 | [预览并安装](#预览并安装自己的类别) |
 
 Overlay 覆盖同路径文件，其余内容沿用基础来源。完整外部 `presets_dir` 提供全部 App 与 Shell
@@ -77,14 +84,17 @@ shine preset link ~/dotfiles/shine-presets --create
 shine preset export
 ```
 
-导出内容包括内置预设和当前 overlay 中的覆盖及新增文件。覆盖内置预设时请使用普通文件。
-导出会跳过 overlay 内部的链接，同名的内置文件仍会导出。仅存在于外部基础目录中的文件不参与导出。
-`preset copy` 始终只提取原始内置类别。
+导出内容包括内置预设以及当前 overlay 中的覆盖与新增文件（仅存在于外部基础目录中的文件不参与导出；
+`preset copy` 始终只提取原始内置类别）。未指定 `--force` 时，已有普通文件会保留。
 
-`preset copy` 和 `preset export` 都会拒绝作为输出的链接、特殊文件及链接子目录，即使指定
-`--force` 也不例外。请选择普通目录树作为输出位置。未指定 `--force` 时，已有普通文件会保留。
-如果导出会覆盖 overlay 的源文件，请另选输出目录。如果两个 overlay 文件的名称在目标文件系统上发生冲突，
-请给其中一个改名，或选择能区分这两个名称的目标目录。
+<details>
+<summary>导出与复制的安全限制（符号链接与路径冲突）</summary>
+
+- 覆盖内置预设时请使用普通文件。导出会跳过 overlay 内部的符号链接，同名的内置文件仍会导出。
+- `preset copy` 和 `preset export` 都会拒绝作为输出的符号链接、特殊文件及链接子目录，即使指定 `--force` 也不例外。请选择普通目录树作为输出位置。
+- 如果导出会覆盖 overlay 的源文件，请另选输出目录。如果两个 overlay 文件的名称在目标文件系统上发生冲突，请给其中一个改名，或选择能区分这两个名称的目标目录。
+
+</details>
 
 配置外部目录后，`install`、`list` 和 `update` 都从该目录读取。如果移动了已关联的预设目录或 overlay，
 请在安装或升级前恢复目录，或重新关联到新位置。
@@ -229,7 +239,7 @@ dest = { base = "data-dir", path = "com.example.my-app" }
 目标形式、平台选择与路径限制见 [App 文件参考](../reference/preset-configuration.md#app-files)。
 升级已安装类别前，先预览目标位置变更；冲突或已编辑的文件可能阻止迁移。
 
-### 声明受管秘密文件 {#app-secret-files}
+### 声明受管密钥文件 {#app-secret-files}
 
 先按[管理环境变量](./environment.md)准备 workspace 文件组和加密策略，再在 App 类别中添加
 `secret_files`，并使用 `metadata_schema_version = 3`。明文不得进入预设仓库。
@@ -253,7 +263,7 @@ unix_gid = 1000
 unix_mode = "0400"
 ```
 
-字段默认值与支持的组合见[秘密文件参考](../reference/preset-configuration.md#secret-files)。
+字段默认值与支持的组合见[密钥文件参考](../reference/preset-configuration.md#secret-files)。
 启用释放前，先阅读[权限、冲突和恢复限制](./app-presets.md#managed-secret-files)。
 
 ## 使用 AI 创建预设

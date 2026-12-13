@@ -27,7 +27,19 @@ Preview before applying or removing:
 shine sys info split-dns
 shine sys apply split-dns --dry-run
 shine sys apply split-dns
+```
+
+Verify the active resolver rule after applying:
+
+- **macOS:** `scutil --dns`
+- **Ubuntu:** `resolvectl status`
+- **Windows PowerShell:** `Get-DnsClientNrptRule`
+
+To remove the configuration later, preview first and then apply:
+
+```bash
 shine sys uninstall split-dns --dry-run
+shine sys uninstall split-dns
 ```
 
 On Ubuntu, `split-dns` requires local DNS queries to pass through the `127.0.0.53`

@@ -1,6 +1,6 @@
 ---
 title: Shell utilities
-sidebar_position: 7
+sidebar_position: 5
 ---
 
 # Shell utilities
@@ -10,13 +10,18 @@ and copying file contents to the clipboard.
 
 ## Install
 
-Install the category, then open a new shell:
+Inspect and install the whole category (or install a single command such as `utils/copyfile`; Shine
+displays the full plan and defaults to No before writing), then open a new shell:
 
 ```bash
+shine info shell/utils
 shine shell install utils
 ```
 
-Run the installed command names, not the scripts inside the preset directory.
+Run the installed command names rather than executing scripts directly inside the preset directory:
+commands like `shine-env-export` and `shine-theme-sync` run as shell functions so they can update
+your current terminal session. To remove later, preview with `shine shell uninstall utils --dry-run`.
+See [Manage shell presets](../guides/shell-presets.md) for general lifecycle options.
 
 ## Export a value {#export-a-value}
 
@@ -39,11 +44,12 @@ This applies `SHINE_TERMINAL_THEME` and `BAT_THEME` to the current session witho
 For detection behavior, automatic profile synchronization, and SSH forwarding, see
 [Synchronize the terminal theme](../guides/terminal-theme-sync.md).
 
-## Copy a file to the clipboard
+## Copy a file to the clipboard {#copy-a-file-to-the-clipboard}
 
 ```bash
 copyfile ./notes.txt
 ```
 
-`copyfile` sends file content to the local clipboard through OSC 52. It is Unix-only, and your
-terminal or multiplexer must allow OSC 52.
+`copyfile` sends file content to your local clipboard via OSC 52 escape sequences—useful for copying
+files on a remote SSH host straight to your local clipboard. It is Unix-only (macOS/Linux), and your
+terminal (or multiplexer such as tmux) must allow OSC 52 clipboard writes.

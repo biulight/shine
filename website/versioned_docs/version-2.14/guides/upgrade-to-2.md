@@ -1,6 +1,6 @@
 ---
 title: Upgrade from Shine 1.x
-sidebar_position: 1
+sidebar_position: 11
 ---
 
 # Upgrade from Shine 1.x

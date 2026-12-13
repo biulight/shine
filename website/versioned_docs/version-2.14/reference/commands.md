@@ -41,8 +41,8 @@ shine upgrade app/starship
 | `shine init [--yes]` | Create `shine.config.toml` for the current project |
 | `shine list [--available [KIND]]` | List installed resources or browse the `app`, `shell`, and `sys` catalogs |
 | `shine info <TARGET> [--diff] [--verbose]` | Inspect an available or installed target |
-| `shine install <TARGET> [--verbose] [--dry-run]` | Install or repair an app or shell target. Use `--dry-run` to preview the selected files or links. |
-| `shine uninstall <TARGET> [--verbose]` | Uninstall an app or shell target |
+| `shine install <TARGET> [--dry-run] [--replace-managed] [--yes] [--verbose]` | Install or repair an app or shell target. Use `--dry-run` to preview files or links. |
+| `shine uninstall <TARGET> [--dry-run] [--force] [--yes] [--verbose]` | Uninstall an app or shell target (`--force` applies to App targets only) |
 | `shine update [TARGET]` | Check managed content and Shine releases without applying changes |
 | `shine upgrade [TARGET]` | Apply all or selected managed updates |
 | `shine shell ...` / `shine app ...` / `shine sys ...` | Use resource-specific operations |
@@ -84,9 +84,9 @@ shine shell uninstall [<CATEGORY>|<CATEGORY>/<COMMAND>] [--dry-run] [--yes] [--v
 ```
 
 - Preview installation or uninstall with `--dry-run`.
-- `shell install --dry-run` lists link candidates, not a security Plan. It does not evaluate
+- `shell install --dry-run` lists link candidates, not a security plan. It does not evaluate
   ownership conflicts, `--replace-managed` effects, trust, permissions, or profile changes;
-  `--verbose` does not expand this preview. Run without `--dry-run` to review the Plan before approval.
+  `--verbose` does not expand this preview. Run without `--dry-run` to review the plan before approval.
 - `shell list` shows the active presets, including overlay additions and overridden descriptions.
 - `--replace-managed` may overwrite managed content changed after installation. Inspect the target
   with `shine info <TARGET> --diff` first.
@@ -214,12 +214,23 @@ shine sys info <ITEM>
 shine sys status
 shine sys recover [--yes] [--verbose]
 shine sys init [--dry-run] [--force-profile] [--yes] [--verbose]
-shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] [--dry-run] [--force-profile] [--proxy] [--yes] [--verbose]
+shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] \
+  [--dry-run] [--force-profile] [--proxy] [--yes] [--verbose]
 shine sys profile enable <ITEM> [--dry-run] [--yes] [--verbose]
 shine sys profile disable <ITEM> [--dry-run] [--yes] [--verbose]
 shine sys apply [ITEM] [--dry-run] [--yes] [--verbose]
 shine sys uninstall <ITEM> [--dry-run] [--yes] [--verbose]
 ```
+
+| Subcommand | Purpose |
+| --- | --- |
+| `sys list [--all]` / `sys info <ITEM>` | Browse available items (filtered by current shell unless `--all`) and inspect prerequisites |
+| `sys status` | Show the latest saved result for each system item |
+| `sys init` | Set up or refresh Shine's shell startup hook without installing software |
+| `sys bootstrap` | Install selected development tools (add `--proxy` to use Shine's HTTP proxy settings) and enable their shell integration |
+| `sys profile enable` / `disable` | Turn a tool's Shine-managed shell integration on or off without uninstalling it |
+| `sys apply` / `uninstall` | Apply or remove reversible managed OS settings (such as `split-dns`) |
+| `sys recover` | Resume or roll back an interrupted managed system operation |
 
 `sys init` applies startup configuration from the current system preset for first use or updates
 it after edits, preserving enabled software integrations without installing software.
@@ -276,6 +287,16 @@ shine preset overlay unlink
 shine preset pull
 ```
 
+| Subcommand | Purpose |
+| --- | --- |
+| `preset copy <KIND>/<NAME>` | Copy one built-in category into the current directory to customize in an overlay |
+| `preset export [DIR]` | Export all built-in presets plus active overlay overrides into a full external directory |
+| `preset link <PATH>` / `unlink` | Switch to or stop using a full external presets directory (`--live` enables live Shell development mode) |
+| `preset overlay link` / `info` / `unlink` | Attach, inspect, or remove a local or Git-managed overlay directory |
+| `preset pull` | Update eligible Git-managed preset sources and overlays |
+| `preset new` / `validate` / `lint` / `plan` / `test` | Scaffold, check metadata/code, simulate platform plans, and run preset tests without installing |
+| `preset pack` / `schema` / `migrate` | Package a category archive, inspect JSON report schemas, or migrate legacy metadata |
+
 `preset overlay info` reports the effective overlay, including a project's local overlay in
 preference to an inherited Git overlay. With a project configuration, `SHINE_CONFIG_DIR` alone
 does not override a directory selected by `preset link`; `SHINE_PRESETS` still takes priority.
@@ -300,24 +321,41 @@ shine env set <KEY> <VALUE> [--global|--project|--overlay] [--env-file]
 shine env get <KEY>
 shine env explain <KEY> [--reveal]
 shine env delete <KEY> [--global|--project|--overlay] [--env-file]
-shine env run [--workspace <FILE>] [--mode <MODE>] [--file-group <NAME>]... [--dry-run] [--no-workspace] [--with <KEY[=ALIAS]>]... [--secret-broker [--secret <KEY[=ALIAS]>]...] -- <COMMAND>...
+shine env run [--workspace <FILE>] [--mode <MODE>] [--file-group <NAME>]... \
+  [--dry-run] [--no-workspace] [--with <KEY[=ALIAS]>]... \
+  [--secret-broker [--secret <KEY[=ALIAS]>]...] -- <COMMAND>...
 shine env workspace init --from-dotenv [--mode <MODE>]... [--secret <KEY>]... [--force] [--dry-run]
-shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> --output <FILE> [--include-secrets] [--force] [--dry-run]
-shine env workspace export --format files [--workspace <FILE>] --mode <MODE> --file-group <NAME>... [--secret-broker] [--dry-run]
+shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> \
+  --output <FILE> [--include-secrets] [--force] [--dry-run]
+shine env workspace export --format files [--workspace <FILE>] --mode <MODE> \
+  --file-group <NAME>... [--secret-broker] [--dry-run]
 shine env proxy install <COMMAND> --with <KEY[=ALIAS]>... [--project]
 shine env proxy list
 shine env proxy uninstall <COMMAND>
 shine env proxy enable <COMMAND> [--project]
 shine env proxy disable <COMMAND> [--project]
-shine env secret encrypt [--backend <gpg|age>] [-r <RECIPIENT>]... [--from <KEY>] [--set <KEY>] [--global|--project|--overlay] [--env-file]
+shine env secret encrypt [--backend <gpg|age>] [-r <RECIPIENT>]... \
+  [--from <KEY>] [--set <KEY>] [--global|--project|--overlay] [--env-file]
 shine env secret decrypt <KEY>
 shine env secret export <KEY> [--as <ALIAS>]
 shine env secret seal [FILE] [--workspace <FILE>] [--backend <gpg|age|hybrid>] [-r <RECIPIENT>]...
-shine env secret seal --file-group <NAME>... [--workspace <FILE>] [--mode <MODE>] [--backend <gpg|age|hybrid>] [-r <RECIPIENT>]... [--remove-plaintext] [--dry-run]
+shine env secret seal --file-group <NAME>... [--workspace <FILE>] [--mode <MODE>] \
+  [--backend <gpg|age|hybrid>] [-r <RECIPIENT>]... [--remove-plaintext] [--dry-run]
 shine env secret identity init [--touch-id] [--access-control <POLICY>] [-o <PATH>] [--force]
-shine env secret identity init --phone [--recipient-type <tag|phone>] [--label <LABEL>] [--transport <auto|adb|qr>] [--adb-serial <SERIAL>]
+shine env secret identity init --phone [--recipient-type <tag|phone>] \
+  [--label <LABEL>] [--transport <auto|adb|qr>] [--adb-serial <SERIAL>]
 shine env secret identity list
 ```
+
+| Subcommand group | Purpose |
+| --- | --- |
+| `env list` / `get` / `explain` / `set` / `delete` | Inspect, trace precedence (`explain`), save, or delete stored `[env]` / `shine.env.toml` values |
+| `env run` | Inject selected variables, workspace secrets, or temporary secret files into one command |
+| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | Manage transparent command wrappers that inject fixed credentials automatically |
+| `env workspace init` / `export` | Import `.env` files into a workspace, or export a workspace back to `.env` or decrypted files |
+| `env secret encrypt` / `decrypt` / `export` | Encrypt a single key, print a decrypted value, or emit a shell export snippet |
+| `env secret seal` | Seal pending workspace secret values or encrypted file groups |
+| `env secret identity init` / `list` | Create (standard, Touch ID, or experimental phone) and list local age identities |
 
 Scope options are mutually exclusive; the default is the active project, otherwise global.
 `--env-file` selects that scope's `shine.env.toml`; `--overlay` requires a manual directory.
@@ -354,39 +392,13 @@ Saved tasks execute the stored command, optionally from its stored working direc
 See [Tasks and application artifacts](../guides/tasks-and-serve.md) and
 [Synchronize the terminal theme](../guides/terminal-theme-sync.md).
 
-## Cleanup
-
-### Maintenance reminders
-
-Shine can remind you about maintenance during ordinary interactive use. Checks do not remove
-services or files. To check immediately, including in scripts or when configuration cannot load, run:
-
-```text
-shine state check
-```
-
-Automatic reminders are skipped in noninteractive use and may appear on a later invocation.
-If a check cannot finish, resolve the reported issue and retry `shine state check`.
-
-### Remove the retired HTTP service
-
-```text
-shine clear serve
-```
-
-`clear` requires an explicit target; running it alone does not clean up everything. `clear serve`
-stops and removes an older version's user service without loading Shine configuration or deleting
-published files. Repeating successful cleanup is safe; service-manager errors are reported.
-The `shine serve` namespace is removed. See
-[Upgrades and migration](../guides/upgrading.md#retire-an-older-local-http-service).
-
-`shine state migrate` remains the command for versioned runtime-state migrations.
-
 ## SSH and file transfer
 
 ```text
-shine ssh [--remote-shell <posix|windows>] [--with <KEY[=ALIAS]>]... [--with-secret <KEY[=ALIAS]>]... [SSH_ARGS]... <HOST> [COMMAND]
-shine ssh --secret-broker [--allow-secret <KEY[=ALIAS]>]... [--secret-broker-policy <FILE>]... [--trust-remote-session] <HOST>
+shine ssh [--remote-shell <posix|windows>] [--with <KEY[=ALIAS]>]... \
+  [--with-secret <KEY[=ALIAS]>]... [SSH_ARGS]... <HOST> [COMMAND]
+shine ssh --secret-broker [--allow-secret <KEY[=ALIAS]>]... \
+  [--secret-broker-policy <FILE>]... [--trust-remote-session] <HOST>
 shine ssh --secret-broker-inspect <HOST>
 shine ssh --secret-broker-enroll --trust-remote-metadata [--update-policy <NAME>] <HOST>
 shine local download <REMOTE_SOURCE> [LOCAL_DESTINATION] [--force] [--dry-run] [--scp]
@@ -395,7 +407,7 @@ shine local status
 ```
 
 Place Shine forwarding and broker options before the SSH destination. Direct secret forwarding
-makes plaintext available to the remote session. File transfer is available only in POSIX remote
+makes plaintext available to the remote session. File transfer is available only in macOS/Linux (POSIX) remote
 mode; preview overwrites with `--dry-run`.
 
 See [SSH sessions, secret brokering, and file transfer](../guides/ssh-transfer.md).
@@ -410,3 +422,31 @@ shine self uninstall [--dry-run | --yes]
 
 `stable` follows released versions. `preview` follows the replaceable preview build. See
 [Installation and upgrades](../installation.md).
+
+## Cleanup
+
+### Maintenance reminders
+
+Shine can remind you about maintenance during ordinary interactive use. Checks do not remove
+services or files. To check immediately, including in scripts or when configuration cannot load, run:
+
+```bash
+shine state check
+```
+
+Automatic reminders are skipped in noninteractive use and may appear on a later invocation.
+If a check cannot finish, resolve the reported issue and retry `shine state check`.
+
+### Remove the retired HTTP service
+
+```bash
+shine clear serve
+```
+
+`clear` requires an explicit target; running it alone does not clean up everything. `clear serve`
+stops and removes an older version's user service without loading Shine configuration or deleting
+published files. Repeating successful cleanup is safe; service-manager errors are reported.
+The `shine serve` namespace is removed. See
+[Upgrades and migration](../guides/upgrading.md#retire-an-older-local-http-service).
+
+`shine state migrate` remains the command for versioned runtime-state migrations.

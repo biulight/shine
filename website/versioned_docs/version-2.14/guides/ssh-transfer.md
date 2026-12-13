@@ -5,15 +5,19 @@ sidebar_position: 6
 
 # SSH sessions, secret brokering, and file transfer
 
-`shine ssh` opens a normal SSH session with optional selected environment forwarding, on-demand local
-secret decryption for remote commands, and a file-transfer channel between local and remote hosts.
+`shine ssh` wraps your system `ssh` client to add three optional capabilities:
+
+- **File transfer (`shine local`)** between your local machine and a macOS/Linux remote host.
+- **Selective environment forwarding** (`--with` / `--with-secret`) for a session or single remote command.
+- **SSH Secret Broker** (`--secret-broker`), letting an approved remote command request on-demand local decryption while private keys or YubiKeys stay on your local machine.
+
+:::info Prerequisites
+- Ordinary SSH sessions and `--with` / `--with-secret` environment forwarding work with standard `ssh`.
+- **File transfer (`shine local`) and SSH Secret Broker require a compatible version of Shine installed on the remote macOS or Linux host** (Windows can be the local client; Windows remotes use `--remote-shell windows` for environment forwarding only).
+:::
+
 See [Manage environment variables and secrets](./environment.md#provide-variables-and-secrets-to-remote-commands)
 for local value management.
-
-## Version compatibility {#version-compatibility}
-
-When a Shine channel reports a protocol version mismatch, upgrade the older local or remote
-Shine and reconnect. Coordinate both peers before upgrading automated workflows.
 
 ## Open a session
 
@@ -36,6 +40,67 @@ Default `posix` mode requires a macOS or Linux remote capable of running a compa
 If a transfer is interrupted, files already copied are not rolled back. Check both locations
 before retrying.
 
+## Download from remote to local
+
+Run these commands inside the remote shell opened by `shine ssh`. Preview the destination before
+allowing replacement; SCP may overwrite existing files even without `--force`.
+
+| Operation | Command |
+| --- | --- |
+| Download to the local starting directory | `shine local download ./logs/app.log` |
+| Preview destination | `shine local download ./logs/app.log ./downloaded/app.log --dry-run` |
+| Allow replacement at the destination | `shine local download ./logs/app.log ./downloaded/app.log --force` |
+| Use SCP directly | `shine local download ./logs/app.log --scp` |
+| Download a directory | `shine local download ./dist ./dist-copy` |
+
+The remote side resolves the source; the local side resolves the destination. Without a destination,
+the item is placed in the local directory from which `shine ssh` started, using the source name.
+
+Transfers prefer `rsync` and fall back to `scp`. Both ends need SSH and a common transfer tool
+for directories. Rsync skips existing files unless `--force`
+is supplied; for an existing directory, `--force` merges into it. Use `--scp` to skip rsync probing.
+IPv6 literal SSH destinations use SCP for compatibility with system rsync. SCP may overwrite existing
+files even without `--force`, and Shine prints a warning. Its `--dry-run` shows resolved paths without
+copying files.
+With rsync, quote paths containing spaces and wildcard patterns in the command you enter:
+
+```bash
+shine local download './build output/*.log'
+shine local upload './release notes.txt' '/tmp/release files'
+```
+
+Spaces and shell punctuation remain part of the remote path; `*`, `?`, and bracket patterns still
+select matching remote files.
+
+## Upload from local to remote
+
+Run uploads inside the same remote shell. Preview first, and use `--force` only when replacement
+is intended.
+
+| Operation | Command |
+| --- | --- |
+| Preview upload | `shine local upload ./release.tar.gz /tmp/release.tar.gz --dry-run` |
+| Allow replacement at the destination | `shine local upload ./release.tar.gz /tmp/release.tar.gz --force` |
+| Upload a directory | `shine local upload ./site /tmp/site` |
+
+The local side resolves the source and the remote side resolves the destination. Without a
+destination, Shine places it in the remote current directory using the source name. Directory upload
+refuses file-to-directory or directory-to-file replacement. Preview resolved paths and overwrite
+behavior with `--dry-run`.
+
+Local transfer paths must be valid UTF-8. Local path hints expand only a leading `~`;
+`$VAR` and `${VAR}` remain literal filename text.
+
+## Inspect connection state
+
+```bash
+shine local status
+```
+
+Use the result to check whether the session is reachable and confirm the local default directory.
+If session variables are missing, reconnect with `shine ssh`. Connection or authentication failures
+require checking the SSH session before retrying a transfer.
+
 ## Forward selected environment values
 
 Place forwarding options before the SSH target:
@@ -54,13 +119,29 @@ Forwarding a secret makes plaintext available to the remote host. Privileged loc
 and other same-account processes may also observe process arguments or environments. Forward only
 necessary keys to trusted hosts and never put tokens directly on a command line.
 
+## Connect to a Windows remote
+
+Select the PowerShell wrapper before the target:
+
+```bash
+shine ssh --remote-shell windows --with-secret GH_TOKEN windows-host
+shine ssh --remote-shell windows --with API_URL windows-host Get-ChildItem Env:API_URL
+```
+
+Shine uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. Interactive sessions load
+your normal PowerShell profile; explicit remote commands do not. If a command depends on your
+profile settings, account for that when running it remotely.
+
+Windows remote mode does not support `shine local download`, `upload`, or `status`. Use system
+`scp`, `sftp`, or another transfer tool.
+
 ## Provide secrets to remote commands on demand
 
-Use the Secret Broker when the remote project has sealed workspace ciphertext but the private key or
+Use the SSH Secret Broker when the remote project has sealed workspace ciphertext but the private key or
 YubiKey remains local. Plaintext never enters the login shell: a specifically approved remote child
 requests local decryption and receives it only for that process.
 
-The broker supports POSIX remotes only. It cannot protect a remote controlled by an administrator,
+The broker supports macOS/Linux (POSIX) remotes only. It cannot protect a remote controlled by an administrator,
 root, or malicious same-account process, and the target program can read plaintext while running.
 Prefer short-lived credentials or workload identity for production services that can support them.
 
@@ -69,7 +150,7 @@ Prefer short-lived credentials or workload identity for production services that
 Put Shine options before the SSH target. Use `--secret-broker` for a session that can release
 secrets. Inspection (`--secret-broker-inspect`) and enrollment (`--secret-broker-enroll`) use
 separate sessions and cannot be combined with it or with each other. All broker modes require a
-POSIX remote; they cannot be combined with `--remote-shell windows`.
+macOS/Linux (POSIX) remote; they cannot be combined with `--remote-shell windows`.
 
 The examples below cover each workflow. For the complete option list, run `shine ssh --help`.
 
@@ -202,7 +283,7 @@ When only the remote copy exists and you accept it as the source, update an exis
 shine ssh --secret-broker-enroll --trust-remote-metadata \
   --update-policy dev-api-build dev
 
-# Remote: mode and command must match exactly one allow entry.
+# Remote: mode and command must match exactly one allowed rule in the policy.
 shine env broker describe --mode development \
   --release-all-declared -- bun run build
 ```
@@ -221,7 +302,7 @@ or changing recipients, review and update the affected policies.
 
 ## Authorize secret files locally {#file-secret-broker}
 
-File policies let the local machine decrypt selected files for a POSIX remote.
+File policies let the local machine decrypt selected files for a macOS/Linux (POSIX) remote.
 Create a separate policy for each SSH target and operation. Environment policies alone
 cannot authorize files.
 
@@ -283,79 +364,7 @@ policy match; the private key stays local, but authorized plaintext is transferr
 Manual export refuses to overwrite existing targets. It does not make the exported files
 App-managed; you remain responsible for their permissions and cleanup.
 
-## Connect to a Windows remote
+## Version compatibility {#version-compatibility}
 
-Select the PowerShell wrapper before the target:
-
-```bash
-shine ssh --remote-shell windows --with-secret GH_TOKEN windows-host
-shine ssh --remote-shell windows --with API_URL windows-host Get-ChildItem Env:API_URL
-```
-
-Shine uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. Interactive sessions load
-your normal PowerShell profile; explicit remote commands do not. If a command depends on your
-profile settings, account for that when running it remotely.
-
-Windows remote mode does not support `shine local download`, `upload`, or `status`. Use system
-`scp`, `sftp`, or another transfer tool.
-
-## Download from remote to local
-
-Run these commands inside the remote shell opened by `shine ssh`. Preview the destination before
-allowing replacement; SCP may overwrite existing files even without `--force`.
-
-| Operation | Command |
-| --- | --- |
-| Download to the local starting directory | `shine local download ./logs/app.log` |
-| Preview destination | `shine local download ./logs/app.log ./downloaded/app.log --dry-run` |
-| Allow replacement at the destination | `shine local download ./logs/app.log ./downloaded/app.log --force` |
-| Use SCP directly | `shine local download ./logs/app.log --scp` |
-| Download a directory | `shine local download ./dist ./dist-copy` |
-
-The remote side resolves the source; the local side resolves the destination. Without a destination,
-the item is placed in the local directory from which `shine ssh` started, using the source name.
-
-Transfers prefer `rsync` and fall back to `scp`. Both ends need SSH and a common transfer tool
-for directories. Rsync skips existing files unless `--force`
-is supplied; for an existing directory, `--force` merges into it. Use `--scp` to skip rsync probing.
-IPv6 literal SSH destinations use SCP for compatibility with system rsync. SCP may overwrite existing
-files even without `--force`, and Shine prints a warning. Its `--dry-run` shows resolved paths without
-copying files.
-With rsync, quote paths containing spaces and wildcard patterns in the command you enter:
-
-```bash
-shine local download './build output/*.log'
-shine local upload './release notes.txt' '/tmp/release files'
-```
-
-Spaces and shell punctuation remain part of the remote path; `*`, `?`, and bracket patterns still
-select matching remote files.
-
-## Upload from local to remote
-
-Run uploads inside the same remote shell. Preview first, and use `--force` only when replacement
-is intended.
-
-| Operation | Command |
-| --- | --- |
-| Preview upload | `shine local upload ./release.tar.gz /tmp/release.tar.gz --dry-run` |
-| Allow replacement at the destination | `shine local upload ./release.tar.gz /tmp/release.tar.gz --force` |
-| Upload a directory | `shine local upload ./site /tmp/site` |
-
-The local side resolves the source and the remote side resolves the destination. Without a
-destination, Shine places it in the remote current directory using the source name. Directory upload
-refuses file-to-directory or directory-to-file replacement. Preview resolved paths and overwrite
-behavior with `--dry-run`.
-
-Local transfer paths must be valid UTF-8. Local path hints expand only a leading `~`;
-`$VAR` and `${VAR}` remain literal filename text.
-
-## Inspect connection state
-
-```bash
-shine local status
-```
-
-Use the result to check whether the session is reachable and confirm the local default directory.
-If session variables are missing, reconnect with `shine ssh`. Connection or authentication failures
-require checking the SSH session before retrying a transfer.
+When a Shine channel reports a protocol version mismatch, upgrade the older local or remote
+Shine and reconnect. Coordinate both peers before upgrading automated workflows.

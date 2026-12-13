@@ -39,13 +39,13 @@ shine upgrade app/starship
 | `shine init [--yes]` | 为当前项目创建 `shine.config.toml` |
 | `shine list [--available [KIND]]` | 查看已安装资源或浏览 `app`、`shell`、`sys` 目录 |
 | `shine info <TARGET> [--diff] [--verbose]` | 查看可用或已安装目标的详情 |
-| `shine install <TARGET> [--verbose] [--dry-run]` | 安装或修复 App 或 Shell 目标。使用 `--dry-run` 预览所选文件或链接。 |
-| `shine uninstall <TARGET> [--verbose]` | 卸载 App/Shell 目标 |
+| `shine install <TARGET> [--dry-run] [--replace-managed] [--yes] [--verbose]` | 安装或修复 App 或 Shell 目标。使用 `--dry-run` 预览所选文件或链接。 |
+| `shine uninstall <TARGET> [--dry-run] [--force] [--yes] [--verbose]` | 卸载 App 或 Shell 目标（`--force` 仅适用于 App 目标） |
 | `shine update [TARGET]` | 检查受管内容与 Shine 版本，不应用改动 |
 | `shine upgrade [TARGET]` | 应用全部或指定的受管更新 |
 | `shine shell ...` / `shine app ...` / `shine sys ...` | 使用资源类型专属操作 |
 | `shine preset ...` | 创建、校验和管理预设来源 |
-| `shine env ...` | 管理变量、工作区环境、命令代理和密钥 |
+| `shine env ...` | 管理变量、工作区环境、透明命令包装和密钥 |
 | `shine ssh ...` / `shine local ...` | 建立 SSH 会话与传输文件 |
 | `shine task ...` / `shine run <NAME>` | 保存和运行个人命令 |
 | `shine self ...` | 安装或升级 Shine 程序 |
@@ -196,12 +196,23 @@ shine sys info <ITEM>
 shine sys status
 shine sys recover [--yes] [--verbose]
 shine sys init [--dry-run] [--force-profile] [--yes] [--verbose]
-shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] [--dry-run] [--force-profile] [--proxy] [--yes] [--verbose]
+shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] \
+  [--dry-run] [--force-profile] [--proxy] [--yes] [--verbose]
 shine sys profile enable <ITEM> [--dry-run] [--yes] [--verbose]
 shine sys profile disable <ITEM> [--dry-run] [--yes] [--verbose]
 shine sys apply [ITEM] [--dry-run] [--yes] [--verbose]
 shine sys uninstall <ITEM> [--dry-run] [--yes] [--verbose]
 ```
+
+| 子命令 | 用途 |
+| --- | --- |
+| `sys list [--all]` / `sys info <ITEM>` | 浏览可用项目（默认按当前 Shell 筛选，`--all` 显示全部）并查看前置条件 |
+| `sys status` | 查看每个系统项目最近一次保存的执行结果 |
+| `sys init` | 安装或刷新 Shine 的 Shell 启动入口，不安装软件 |
+| `sys bootstrap` | 安装选定的开发工具（可加 `--proxy` 走 Shine HTTP 代理）并启用 Shell 集成 |
+| `sys profile enable` / `disable` | 开启或关闭某个工具的 Shine 受管 Shell 集成，不卸载软件 |
+| `sys apply` / `uninstall` | 应用或移除可撤销的受管系统设置（如 `split-dns`） |
+| `sys recover` | 恢复或回滚中断的受管系统操作 |
 
 `sys init` 首次应用或更新当前系统预设的启动配置，保留已有的软件集成，不安装软件。
 
@@ -212,7 +223,7 @@ shine sys uninstall <ITEM> [--dry-run] [--yes] [--verbose]
 
 使用 `bootstrap` 确保选中的软件和 Shell 集成存在；使用 `apply` 与 `uninstall` 管理可撤销的系统配置。
 这些操作可能在计划获批后请求管理员权限。`init` 与 `bootstrap` 的 `--force-profile` 会备份并替换
-生成的配置文件，请先查看 dry run。
+生成的配置文件，请先用 `--dry-run` 预览。
 
 应用或删除系统配置前，可用 `--dry-run` 预览变更。它不能与 `--yes` 同时使用。
 `--yes` 用于非交互确认，只跳过提示，不会跳过计划展示、权限检查或执行前复核。
@@ -254,6 +265,16 @@ shine preset overlay unlink
 shine preset pull
 ```
 
+| 子命令 | 用途 |
+| --- | --- |
+| `preset copy <KIND>/<NAME>` | 复制单个内置类别到当前目录，便于在 overlay 中定制 |
+| `preset export [DIR]` | 导出全部内置预设及当前 overlay 覆盖，生成完整外部预设目录 |
+| `preset link <PATH>` / `unlink` | 关联或取消关联完整外部预设目录（`--live` 启用 Shell 开发实时模式） |
+| `preset overlay link` / `info` / `unlink` | 关联、查看或取消本地或 Git 托管的 overlay 目录 |
+| `preset pull` | 拉取更新符合条件的 Git 预设来源与 overlay |
+| `preset new` / `validate` / `lint` / `plan` / `test` | 创建脚手架、检查元数据与脚本、模拟平台计划、运行预设测试（不实际安装） |
+| `preset pack` / `schema` / `migrate` | 打包类别归档、查看 JSON 报告格式定义、迁移旧版元数据 |
+
 `preset overlay info` 展示实际生效的 overlay；项目的本地 overlay 优先于继承的 Git overlay。
 存在项目配置时，仅设置 `SHINE_CONFIG_DIR` 不会覆盖 `preset link` 选定的目录；
 `SHINE_PRESETS` 仍具有更高优先级。`preset unlink` 移除保存的设置，但环境覆盖和继承设置
@@ -275,24 +296,41 @@ shine env set <KEY> <VALUE> [--global|--project|--overlay] [--env-file]
 shine env get <KEY>
 shine env explain <KEY> [--reveal]
 shine env delete <KEY> [--global|--project|--overlay] [--env-file]
-shine env run [--workspace <FILE>] [--mode <MODE>] [--file-group <NAME>]... [--dry-run] [--no-workspace] [--with <KEY[=ALIAS]>]... [--secret-broker [--secret <KEY[=ALIAS]>]...] -- <COMMAND>...
+shine env run [--workspace <FILE>] [--mode <MODE>] [--file-group <NAME>]... \
+  [--dry-run] [--no-workspace] [--with <KEY[=ALIAS]>]... \
+  [--secret-broker [--secret <KEY[=ALIAS]>]...] -- <COMMAND>...
 shine env workspace init --from-dotenv [--mode <MODE>]... [--secret <KEY>]... [--force] [--dry-run]
-shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> --output <FILE> [--include-secrets] [--force] [--dry-run]
-shine env workspace export --format files [--workspace <FILE>] --mode <MODE> --file-group <NAME>... [--secret-broker] [--dry-run]
+shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> \
+  --output <FILE> [--include-secrets] [--force] [--dry-run]
+shine env workspace export --format files [--workspace <FILE>] --mode <MODE> \
+  --file-group <NAME>... [--secret-broker] [--dry-run]
 shine env proxy install <COMMAND> --with <KEY[=ALIAS]>... [--project]
 shine env proxy list
 shine env proxy uninstall <COMMAND>
 shine env proxy enable <COMMAND> [--project]
 shine env proxy disable <COMMAND> [--project]
-shine env secret encrypt [--backend <gpg|age>] [-r <RECIPIENT>]... [--from <KEY>] [--set <KEY>] [--global|--project|--overlay] [--env-file]
+shine env secret encrypt [--backend <gpg|age>] [-r <RECIPIENT>]... \
+  [--from <KEY>] [--set <KEY>] [--global|--project|--overlay] [--env-file]
 shine env secret decrypt <KEY>
 shine env secret export <KEY> [--as <ALIAS>]
 shine env secret seal [FILE] [--workspace <FILE>] [--backend <gpg|age|hybrid>] [-r <RECIPIENT>]...
-shine env secret seal --file-group <NAME>... [--workspace <FILE>] [--mode <MODE>] [--backend <gpg|age|hybrid>] [-r <RECIPIENT>]... [--remove-plaintext] [--dry-run]
+shine env secret seal --file-group <NAME>... [--workspace <FILE>] [--mode <MODE>] \
+  [--backend <gpg|age|hybrid>] [-r <RECIPIENT>]... [--remove-plaintext] [--dry-run]
 shine env secret identity init [--touch-id] [--access-control <POLICY>] [-o <PATH>] [--force]
-shine env secret identity init --phone [--recipient-type <tag|phone>] [--label <LABEL>] [--transport <auto|adb|qr>] [--adb-serial <SERIAL>]
+shine env secret identity init --phone [--recipient-type <tag|phone>] \
+  [--label <LABEL>] [--transport <auto|adb|qr>] [--adb-serial <SERIAL>]
 shine env secret identity list
 ```
+
+| 子命令组 | 用途 |
+| --- | --- |
+| `env list` / `get` / `explain` / `set` / `delete` | 查看、追踪覆盖来源（`explain`）、写入或删除 `[env]` / `shine.env.toml` 变量 |
+| `env run` | 仅向单次命令注入指定变量、工作区密钥或临时密钥文件 |
+| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | 管理透明命令包装器，自动为常用命令注入固定凭据 |
+| `env workspace init` / `export` | 从 `.env` 导入创建工作区，或将工作区导出为 `.env` / 解密文件 |
+| `env secret encrypt` / `decrypt` / `export` | 加密单个变量、输出解密值或生成 Shell 导出语句 |
+| `env secret seal` | 封存工作区中待加密的变量或加密文件组 |
+| `env secret identity init` / `list` | 创建（普通、Touch ID 或实验性手机）及查看本机 age 身份 |
 
 范围参数互斥；省略时选择当前项目，否则全局。`--env-file` 选择该范围的 `shine.env.toml`；
 `--overlay` 只允许手动目录。变量被更高优先级来源覆盖时，请明确选择要修改的位置，并在完成后
@@ -301,11 +339,11 @@ shine env secret identity list
 `env explain --reveal`、`env list --reveal`、`env get`、`env secret decrypt`、带 `--include-secrets` 的导出，以及 `env run`
 启动的子进程都可能接触明文。只在可信终端运行，也不要把密钥直接写入命令参数或文档。
 
-Broker policy 命令及完整远程流程见
-[SSH 会话、密钥代理与文件传输](../guides/ssh-transfer.md)。本地变量、工作区加密、命令包装和 hybrid
+Broker 策略命令及完整远程流程见
+[SSH 会话、文件传输与远程密钥授权](../guides/ssh-transfer.md)。本地变量、工作区加密、透明命令包装和混合加密
 后端见 [管理环境变量与密钥](../guides/environment.md)。
 
-文件组的配置、封存、持久导出、临时执行和清理边界见[临时机密文件](../guides/environment.md#workspace-secret-files)。
+文件组的配置、封存、持久导出、临时执行和清理边界见[临时密钥文件](../guides/environment.md#workspace-secret-files)。
 
 ## 任务与主题
 
@@ -325,38 +363,13 @@ shine theme sync [--auto] [--quiet]
 参见 [任务与应用构建产物](../guides/tasks-and-serve.md)和
 [同步终端主题](../guides/terminal-theme-sync.md)。
 
-## 清理
-
-### 维护提醒
-
-Shine 可在普通交互式使用时提醒维护事项。检查不会删除服务或文件。
-需要立即检查时，包括脚本调用或配置无法加载时，可运行：
-
-```text
-shine state check
-```
-
-非交互调用会跳过自动提醒，部分提醒可能在后续调用时出现。
-检查未完成时，请解决提示中的问题，再运行 `shine state check`。
-
-### 移除旧 HTTP 服务
-
-```text
-shine clear serve
-```
-
-`clear` 必须指定目标；单独运行不会清理所有内容。`clear serve` 会停止并移除旧版用户服务，
-无需加载 Shine 配置，也不会删除已发布的文件。成功后重复清理也是安全的；系统服务管理器
-报错时会报告失败。整个 `shine serve` 命令已移除。参见
-[升级与迁移](../guides/upgrading.md#清理旧版本的本地-http-服务)。
-
-版本化运行时状态迁移仍使用 `shine state migrate`。
-
 ## SSH 与文件传输
 
 ```text
-shine ssh [--remote-shell <posix|windows>] [--with <KEY[=ALIAS]>]... [--with-secret <KEY[=ALIAS]>]... [SSH_ARGS]... <HOST> [COMMAND]
-shine ssh --secret-broker [--allow-secret <KEY[=ALIAS]>]... [--secret-broker-policy <FILE>]... [--trust-remote-session] <HOST>
+shine ssh [--remote-shell <posix|windows>] [--with <KEY[=ALIAS]>]... \
+  [--with-secret <KEY[=ALIAS]>]... [SSH_ARGS]... <HOST> [COMMAND]
+shine ssh --secret-broker [--allow-secret <KEY[=ALIAS]>]... \
+  [--secret-broker-policy <FILE>]... [--trust-remote-session] <HOST>
 shine ssh --secret-broker-inspect <HOST>
 shine ssh --secret-broker-enroll --trust-remote-metadata [--update-policy <NAME>] <HOST>
 shine local download <REMOTE_SOURCE> [LOCAL_DESTINATION] [--force] [--dry-run] [--scp]
@@ -364,10 +377,10 @@ shine local upload <LOCAL_SOURCE> [REMOTE_DESTINATION] [--force] [--dry-run] [--
 shine local status
 ```
 
-Shine 的转发与 broker 选项必须写在 SSH 目标之前。直接转发密钥会让远程会话接触明文。文件传输
-仅适用于 POSIX 远端；覆盖现有内容前先使用 `--dry-run`。
+Shine 的转发与 Broker 选项必须写在 SSH 目标之前。直接转发密钥会让远程会话接触明文。文件传输
+仅适用于 macOS/Linux（POSIX）远端；覆盖现有内容前先使用 `--dry-run`。
 
-参见 [SSH 会话、密钥代理与文件传输](../guides/ssh-transfer.md)。
+参见 [SSH 会话、文件传输与远程密钥授权](../guides/ssh-transfer.md)。
 
 ## 安装和升级 Shine
 
@@ -379,3 +392,30 @@ shine self uninstall [--dry-run | --yes]
 
 `stable` 跟随正式发布，`preview` 跟随会被持续替换的预览构建。参见
 [安装与升级](../installation.md)。
+
+## 清理
+
+### 维护提醒
+
+Shine 可在普通交互式使用时提醒维护事项。检查不会删除服务或文件。
+需要立即检查时，包括脚本调用或配置无法加载时，可运行：
+
+```bash
+shine state check
+```
+
+非交互调用会跳过自动提醒，部分提醒可能在后续调用时出现。
+检查未完成时，请解决提示中的问题，再运行 `shine state check`。
+
+### 移除旧 HTTP 服务
+
+```bash
+shine clear serve
+```
+
+`clear` 必须指定目标；单独运行不会清理所有内容。`clear serve` 会停止并移除旧版用户服务，
+无需加载 Shine 配置，也不会删除已发布的文件。成功后重复清理也是安全的；系统服务管理器
+报错时会报告失败。整个 `shine serve` 命令已移除。参见
+[升级与迁移](../guides/upgrading.md#清理旧版本的本地-http-服务)。
+
+版本化运行时状态迁移仍使用 `shine state migrate`。

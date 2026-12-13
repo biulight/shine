@@ -9,6 +9,12 @@ slug: /built-in-presets
 Shine includes a set of shell scripts, application configurations, and system setup options.
 You can choose or customize them as needed.
 
+| Preset kind | Browse & inspect | Preview & install | Uninstall |
+| --- | --- | --- | --- |
+| Shell | `shine shell list` / `shine info shell/<name>` | `shine shell install <name>` (shows the full plan and defaults to No) | `shine shell uninstall <name> --dry-run` |
+| Application | `shine app list` / `shine app info <name>` | `shine app install <name> --dry-run`, then remove `--dry-run` | `shine app uninstall <name> --dry-run` |
+| System | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run` (or `shine sys apply <item> --dry-run`) | `shine sys uninstall <item> --dry-run` (managed settings only) |
+
 ## Shell presets
 
 <div className="built-in-presets-shell-table" aria-hidden="true" />
@@ -21,7 +27,7 @@ You can choose or customize them as needed.
 | `image-tools` | [`img-convert`](./image-tools.md) | Batch-convert image formats while keeping originals. |
 | `proxy` | [`setproxy`](./proxy.md) | Configure terminal and package-manager proxies. Requires an existing proxy server; also changes persistent Yarn settings. |
 | `proxy` | [`usetproxy`](./proxy.md) | Clear proxy-related session variables and Yarn proxy entries; does not restore previous values. |
-| `utils` | [`copyfile`](./utils.md#copy-a-file-to-the-clipboard) | Copy file contents to the local clipboard. Unix only; terminal or multiplexer must allow OSC 52. |
+| `utils` | [`copyfile`](./utils.md#copy-a-file-to-the-clipboard) | Copy file contents to the local clipboard (useful for copying from a remote SSH host). Unix only; terminal or multiplexer must allow OSC 52. |
 | `utils` | [`shine-env-export`](./utils.md#export-a-value) | Load a Shine value into the current shell, decrypting it when needed. Exported values remain in that session. |
 | `utils` | [`shine-theme-sync`](./utils.md#terminal-theme) | Apply terminal-theme variables to the current session. |
 
@@ -33,19 +39,19 @@ These presets provide application configuration; install the applications separa
 
 <div className="built-in-presets-app-table" aria-hidden="true" />
 
-| Category | Configuration and selection notes |
+| Category | Target path & configuration notes |
 | --- | --- |
-| `archey4` | Host, CPU, memory, disk, and network summary layout. |
+| `archey4` | `~/.config/archey4` (macOS/Linux). Host, CPU, memory, disk, and network summary layout. |
 | [`clash-verge`](./clash-verge.md) | Local proxies, groups, and rules alongside a subscription. Requires Bun; customize the inactive example and connect it to the subscription editors. |
-| `docker-desktop` | Docker Desktop and container proxy settings. Windows only; replaces the complete `proxy` and `containersProxy` sections, preserving settings outside them. Restart Docker Desktop. |
-| `docker-engine` | Daemon proxy settings from Shine variables. Replaces the complete `daemon.json`; review existing settings first. Unix requires administrator access; restart the daemon. |
-| `fastfetch` | Hardware, OS, network, and appearance summary layout. |
-| `ghostty` | Light/dark appearance and split-navigation bindings, including Ctrl + H/J/K/L to switch panes. |
-| `git` | Status, branch, and graph-log aliases with Git defaults. Enables rebasing pulls and pushing the current branch. |
-| `JetBrains` | IdeaVim editing and pane-navigation mappings. Enable the IdeaVim plugin. |
-| `starship` | Prompt settings for time, Git information, and command outcome. Enable Starship in your shell. |
+| `docker-desktop` | `~/AppData/Roaming/Docker/settings-store.json` (Windows only). Uses `PROXY_HOST` and `HTTP_PROXY_PORT`; replaces the `proxy` and `containersProxy` sections while preserving other keys. Restart Docker Desktop. |
+| `docker-engine` | `/etc/docker/daemon.json` (Unix, requires admin) or `~/.docker/daemon.json` (Windows). Uses `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY`; replaces the entire `daemon.json` (review existing settings first; macOS Docker Desktop users should normally configure proxy settings inside Docker Desktop). Restart the daemon. |
+| `fastfetch` | `~/.config/fastfetch`. Hardware, OS, network, and appearance summary layout. |
+| `ghostty` | `~/.config/ghostty` (macOS/Linux). Light/dark appearance (optional `GHOSTTY_BG_LIGHT` / `GHOSTTY_BG_DARK`) and split-navigation bindings (`Ctrl + H/J/K/L`). |
+| `git` | `~/.gitconfig`. Status, branch, and graph-log aliases with portable Git defaults (rebase on pull, push current branch). |
+| `JetBrains` | `~/.ideavimrc`. IdeaVim editing and pane-navigation mappings. Enable the IdeaVim plugin. |
+| `starship` | `~/.config/starship.toml`. Prompt settings for time, Git information, and command outcome. Enable Starship in your shell. |
 | [`surge`](./surge.md) | Local proxies, policy groups, and rules; optional URI subscriptions. macOS; requires Bun and running Surge with CLI module support. Customize the local configuration before applying. |
-| `vim` | Editing, search, indentation, and key mappings, with a machine-specific override file. Review the theme and plugin requirements. |
+| `vim` | `~/.vim`. Editing, search, indentation, and key mappings, with a machine-specific override file. Run `shine info app/vim` to inspect files and review theme/plugin requirements. |
 
 ## System presets
 
@@ -74,6 +80,8 @@ Arch requires a [full system update before installation](./system-bootstrap.md#a
 outside these profiles. It requires administrator access and a reachable DNS server.
 
 ## Platform support {#platform-support}
+
+System presets (`shine sys`) support **macOS**, **Ubuntu**, **official x86_64 Arch Linux**, and **Windows** (see [System presets](#system-presets) above). The generated table below covers built-in App and Shell presets:
 
 <!-- BEGIN GENERATED PRESET PLATFORM CAPABILITIES -->
 | Preset capability | macOS | Linux | Windows |

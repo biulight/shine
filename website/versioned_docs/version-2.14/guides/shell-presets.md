@@ -9,6 +9,11 @@ Shell presets install reusable scripts as commands you can call directly in Bash
 PowerShell. Some commands need an additional runtime such as Bun; check the preset's requirements
 before installing.
 
+:::info What this changes & how to undo
+- **What Shine writes:** standalone command shims under `~/.shine/bin/`, internal preset files under `~/.shine/presets/shell/`, and (for commands that modify your current shell session, such as `setproxy`) managed fragments in your shell startup profile.
+- **How to undo:** run `shine shell uninstall <CATEGORY> --dry-run` to preview removal, then `shine shell uninstall <CATEGORY>` to remove only what Shine installed.
+:::
+
 ## Browse and install
 
 List the presets first, then choose one installation scope:
@@ -101,7 +106,7 @@ Uninstall and recovery do not require trust in the code being removed. If an old
 
 ## Update external presets
 
-In the default snapshot mode, source edits affect installed commands only after you review and
+In the default **snapshot mode** (where installed commands run from a reviewed copy cached at install/upgrade time), source edits affect installed commands only after you review and
 apply an update. Use `shine update shell/<CATEGORY>` to inspect changes, then
 `shine upgrade shell/<CATEGORY>`. Shared-file changes can affect other installed commands in the
 category; review the entire scope in the plan. Commands not already installed are not added.

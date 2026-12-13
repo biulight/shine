@@ -1,6 +1,6 @@
 ---
 title: Manage environment variables and secrets
-sidebar_position: 5
+sidebar_position: 4
 ---
 
 # Manage environment variables and secrets
@@ -17,6 +17,15 @@ Choose the workflow you need:
 - Encrypt secrets with [GPG](#encrypt-values-with-gpg) or [age](#use-age-identities).
 - [Share project environments](#use-layered-project-environments) or [import existing dotenv files](#initialize-a-workspace-from-dotenv).
 - [Use encrypted files during a build](#workspace-secret-files) or [provide secrets remotely](#provide-variables-and-secrets-to-remote-commands).
+
+## Which configuration files are involved?
+
+| Use case | Files | Share in Git? |
+| --- | --- | --- |
+| Machine-wide preset variables & defaults | `~/.shine/config.toml` (`[env]`), `~/.shine/shine.env.toml` | No (personal machine state) |
+| Per-project preset variables | `shine.config.toml` (`[env]`), `shine.env.toml` | Only non-sensitive values or ciphertext |
+| Layered project environments & team secrets | `shine.workspace.toml` + `.env*.shine.toml` | Yes, after sealing sensitive values |
+| Personal machine-only overrides | `shine.config.local.toml` | Never (keep gitignored) |
 
 Keep private identities and unsealed secrets out of version control. Only approve decryption for
 commands you trust; the receiving command and other processes with sufficient permissions can read
@@ -91,17 +100,15 @@ Choose the operation and storage location you need:
 
 The encryption command above preserves the plaintext `MY_TOKEN` in its original layer.
 
-Deletion removes only an existing entry in the selected file; an absent local entry is an error.
-It restores inheritance, never disables a variable, removes other layers, or also deletes
-`KEY_SECRET`. Empty strings remain valid values. Managed Git overlay mirrors reject writes: edit
-upstream, use a manually linked overlay, or choose local overrides.
+<details>
+<summary>Storage rules and write edge cases</summary>
 
-Avoid editing configuration while an env write is in progress. If Shine reports a concurrent
-change, inspect the file and retry. A message saying the file was saved but its effective state
-could not be verified means the write happened; query the value again before making another edit.
+- Deletion removes only an existing entry in the selected file; an absent local entry is an error. It restores inheritance and never disables a variable, removes other layers, or also deletes `KEY_SECRET`. Empty strings remain valid values.
+- Managed Git overlay mirrors reject direct writes: edit upstream, use a manually linked overlay, or choose local overrides.
+- Avoid editing configuration while an env write is in progress. If Shine reports a concurrent change, inspect the file and retry. A message saying the file was saved but its effective state could not be verified means the write happened; query the value again before making another edit.
+- Writes preserve comments and unrelated entries, and reject symbolic links and special files. Unix files use owner-only permissions, but unencrypted values remain plaintext.
 
-Writes preserve comments and unrelated entries, and reject symbolic links and special files.
-Unix files use owner-only permissions, but unencrypted values remain plaintext.
+</details>
 
 Global, overlay, and project `shine.env.toml` files omit the `[env]` header and support both forms:
 
@@ -426,9 +433,14 @@ upstream credentials; rotate exposed credentials at their source when necessary.
 
 ### Experiment with phone authorization on Windows and macOS {#experiment-with-phone-authorization-on-windows}
 
+:::caution Experimental (Beta)
 The [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone) integration is experimental.
 Use synthetic or disposable data, not real or production secrets. Keep an independently tested
 recovery recipient that does not depend on the same phone, computer, or plugin state.
+:::
+
+<details>
+<summary>Show phone pairing, tagged-recipient, and decryption setup steps</summary>
 
 Install age 1.3+ and matching desktop-plugin and phone-app versions that support tagged recipients.
 Follow the plugin's [Windows quick start](https://github.com/biulight/age-plugin-phone/blob/main/docs/windows-beta-quickstart.md)
@@ -496,6 +508,8 @@ matching identity; keep pairing and recovery state intact.
 
 If AI agents can run commands on your machine, read
 [Protect environment secrets when using AI agents](./agent-secret-safety.md) before use.
+
+</details>
 
 ## Use layered project environments
 
