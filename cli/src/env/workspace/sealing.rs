@@ -15,16 +15,16 @@ pub async fn handle_seal(
     recipients_arg: &[String],
 ) -> Result<()> {
     let workspace_path = find_workspace_optional(workspace_arg)?;
+    let lock_scope = workspace_path
+        .as_deref()
+        .or(file)
+        .context("workspace or source file required")?;
+    let lock = acquire_seal_lock(lock_scope)?;
     let local_config = match &workspace_path {
         Some(path) => local_cache::load_config(config, path).await?,
         None => config.clone(),
     };
     let config = &local_config;
-    let lock_scope = workspace_path
-        .as_deref()
-        .or(file)
-        .context("workspace or source file required")?;
-    let _lock = SealLock::acquire(lock_scope)?;
     let workspace_snapshot = match &workspace_path {
         Some(path) => Some(tokio::fs::read_to_string(path).await?),
         None => None,
@@ -53,8 +53,6 @@ pub async fn handle_seal(
         workspace_sources(workspace_path, workspace)?
     };
 
-    let mut source_locks = Vec::new();
-    let scope = std::fs::canonicalize(lock_scope)?;
     let mut seen = BTreeSet::new();
     let mut files = Vec::new();
     for path in candidates {
@@ -68,14 +66,15 @@ pub async fn handle_seal(
             }
             return Err(error);
         }
-        let canonical = std::fs::canonicalize(&path)?;
-        if !seen.insert(canonical.clone()) {
-            continue;
+        if same_file::Handle::from_path(&path)? == lock {
+            bail!(
+                "environment source {} is the active seal lock; rename the source before sealing",
+                crate::output::escape_controls(&path.display().to_string())
+            );
         }
-        if canonical != scope {
-            source_locks.push(SealLock::acquire(&canonical)?);
+        if seen.insert(std::fs::canonicalize(&path)?) {
+            files.push(path);
         }
-        files.push(path);
     }
     if files.is_empty() {
         bail!("no workspace environment source files were found");
@@ -300,32 +299,25 @@ pub(super) async fn prepare_sealed_file(
     Ok(document.to_string())
 }
 
-pub(super) struct SealLock(std::fs::File);
-
-impl SealLock {
-    pub(super) fn acquire(scope: &Path) -> Result<Self> {
-        let scope = std::fs::canonicalize(scope).context("resolving seal lock scope")?;
-        // Preserve the extension: env.dev and env.prod are distinct lock scopes.
-        let mut path = scope.into_os_string();
-        path.push(".shine-seal.lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = options.open(path).context("opening seal lock")?;
-        file.try_lock()
-            .context("another Shine seal is active; retry when it finishes")?;
-        Ok(Self(file))
+fn acquire_seal_lock(scope: &Path) -> Result<same_file::Handle> {
+    // A missing explicit FILE must not be created by opening the lock at the same path.
+    scope.metadata().context("resolving seal lock scope")?;
+    let path = scope
+        .parent()
+        .context("seal lock scope has no parent directory")?
+        .join(".shine-seal.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-}
-
-impl Drop for SealLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
+    let file = options.open(path).context("opening seal lock")?;
+    file.try_lock()
+        .context("another Shine seal is active; retry when it finishes")?;
+    // The identity handle owns the locked file until sealing returns.
+    Ok(same_file::Handle::from_file(file)?)
 }
 
 pub(super) async fn validate_seal_source(path: &Path) -> Result<()> {

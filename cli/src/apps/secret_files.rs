@@ -85,6 +85,13 @@ fn root_for(path: &Path) -> Result<&Path> {
 fn check(path: &Path) -> Result<()> {
     filesystem::check_path(root_for(path)?, path)
 }
+
+pub(crate) fn recorded_categories(shine_dir: &Path) -> Result<impl Iterator<Item = String>> {
+    let dir = std::path::absolute(shine_dir)?;
+    let store = SecretStore::read_with(|name| private_read(&dir.join(name)))?;
+    Ok(store.entries.into_iter().map(|entry| entry.category))
+}
+
 fn private_read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -195,12 +202,18 @@ fn write_private(
     result
 }
 impl SecretFileObservation for Provider {
-    fn observe(&self, path: &Path) -> Result<Option<SecretObservation>> {
+    fn exists(&self, path: &Path) -> Result<bool> {
         check(path)?;
         match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            _ => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    fn observe(&self, path: &Path) -> Result<Option<SecretObservation>> {
+        if !self.exists(path)? {
+            return Ok(None);
         }
         let (file, bytes) = filesystem::read_file(path, MAX_FILE)?;
         #[cfg(unix)]

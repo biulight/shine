@@ -45,17 +45,57 @@ impl ShellDiffState<'_> {
 
 impl UpdateDiffs {
     async fn for_target(mut frontend: ConfiguredFrontend, target: &str) -> Result<Self> {
-        if let Some(rest) = target.strip_prefix("app/") {
-            let category = rest.split('/').next().unwrap_or_default();
-            let inspections = crate::core_runtime::inspect_app_files(
-                &mut frontend,
-                vec![category.to_owned()],
-                false,
-            )
-            .await?;
+        if let Some(rest) = target.strip_prefix("shell/") {
+            let (category, command) = rest
+                .split_once('/')
+                .map_or((rest, None), |(cat, cmd)| (cat, Some(cmd)));
+            let scoped = frontend
+                .inspect_shell_category_statuses(category)
+                .await
+                .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            let installed = scoped.iter().any(|file| {
+                file.installed && command.is_none_or(|cmd| cmd == file.file.command_name)
+            });
+            let presets = frontend.runtime().presets();
+            let shell_files = if installed || presets.contains_category("shell", category) {
+                let mut files = collect::shell_info_files_from_inspections(scoped);
+                if !installed {
+                    // Installed aliases take precedence over the available-target fallback.
+                    for name in resolve::shell_alias_categories(presets, target, category) {
+                        let aliases = frontend
+                            .inspect_shell_category_statuses(name)
+                            .await
+                            .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+                        files.extend(collect::shell_info_files_from_inspections(aliases));
+                    }
+                }
+                files
+            } else {
+                collect::collect_shell_files(&frontend).await?
+            };
+            let app_files = if installed {
+                Vec::new()
+            } else {
+                // A qualified spelling can still be an installed App display alias.
+                let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
+                collect::collect_app_files(&mut frontend, false, categories).await?
+            };
+            return Ok(Self {
+                app_files,
+                shell_files,
+                frontend,
+            });
+        }
+        let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
+        if let Some(category) = target
+            .strip_prefix("app/")
+            .and_then(|rest| rest.split('/').next())
+            && categories.iter().any(|name| name == category)
+        {
             // A qualified name can also be a display alias. Only a canonical match
             // establishes the scope without consulting other installed targets.
-            let app_files = collect::app_info_files_from_inspections(inspections);
+            let app_files =
+                collect::collect_app_files(&mut frontend, false, vec![category.to_owned()]).await?;
             if app_files.iter().any(|file| {
                 target == format!("app/{}", file.category.name)
                     || target
@@ -71,37 +111,9 @@ impl UpdateDiffs {
                     frontend,
                 });
             }
-            let categories = crate::core_runtime::installed_app_categories(&frontend).await?;
-            let inspections = if categories.is_empty() {
-                Vec::new()
-            } else {
-                crate::core_runtime::inspect_app_files(&mut frontend, categories, false).await?
-            };
-            return Self::collect_with_app_inspections(frontend, inspections).await;
-        }
-        if let Some(rest) = target.strip_prefix("shell/") {
-            let shell_files = collect::collect_shell_files(&frontend).await?;
-            let (category, command) = rest
-                .split_once('/')
-                .map_or((rest, None), |(cat, cmd)| (cat, Some(cmd)));
-            let canonical = shell_files.iter().any(|file| {
-                file.category.name == category
-                    && command.is_none_or(|cmd| cmd == file.file.command_name)
-            });
-            let app_files = if canonical {
-                Vec::new()
-            } else {
-                // A qualified spelling can still be an installed App display alias.
-                collect::collect_app_files(&mut frontend, false, Vec::new()).await?
-            };
-            return Ok(Self {
-                app_files,
-                shell_files,
-                frontend,
-            });
         }
         let inspections =
-            crate::core_runtime::inspect_app_files(&mut frontend, Vec::new(), false).await?;
+            crate::core_runtime::inspect_app_files(&mut frontend, categories, false).await?;
         Self::collect_with_app_inspections(frontend, inspections).await
     }
 
@@ -465,14 +477,18 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
 }
 
 fn app_update_visible(file: &collect::AppInfoFile) -> bool {
-    matches!(
-        file.status,
-        FileStatus::UpdateAvail | FileStatus::DestinationConflict
-    ) || crate::status::skipped_app_relocation(
-        file.status,
-        file.manifest_entry.as_ref(),
-        Some(&file.destination),
-    )
+    file.manual.is_some()
+        || (file.secret.is_some()
+            && matches!(file.status, FileStatus::Missing | FileStatus::UserModified))
+        || matches!(
+            file.status,
+            FileStatus::UpdateAvail | FileStatus::DestinationConflict
+        )
+        || crate::status::skipped_app_relocation(
+            file.status,
+            file.manifest_entry.as_ref(),
+            Some(&file.destination),
+        )
 }
 
 fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
@@ -480,25 +496,36 @@ fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
         &file.category.name,
         &file.file,
     ));
-    if file.status == FileStatus::UserModified {
+    if crate::status::skipped_app_relocation(
+        file.status,
+        file.manifest_entry.as_ref(),
+        Some(&file.destination),
+    ) {
         println!("  !  {}  user modified; relocation skipped", label);
-        return;
-    }
-    if file.status == FileStatus::DestinationConflict {
+    } else if file.secret == Some(shine_core::runtime::secret_files::SecretFileState::Verify) {
+        println!("  !  {label}");
+    } else if file.status == FileStatus::DestinationConflict {
         println!("  !  {}  destination occupied", label);
-        return;
+    } else {
+        let (sym, status) = crate::status::app_status_presentation(file.status);
+        println!(
+            "  {}  {}  {}  {}  {}",
+            colors::symbol(sym),
+            label,
+            colors::dim("→"),
+            colors::dim(&escape_controls(&path_display::format_home(
+                &file.destination,
+                &config.home_dir
+            ))),
+            colors::status_label(status, sym),
+        );
     }
-    println!(
-        "  {}  {}  {}  {}  {}",
-        colors::symbol("↑"),
-        label,
-        colors::dim("→"),
-        colors::dim(&escape_controls(&path_display::format_home(
-            &file.destination,
-            &config.home_dir
-        ))),
-        colors::status_label("update available", "↑"),
-    );
+    if let Some(hint) = file.manual_hint() {
+        println!("     {hint}");
+    }
+    if let Some(hint) = file.secret.and_then(crate::status::secret_file_notice) {
+        println!("     {hint}");
+    }
 }
 
 pub async fn handle_info(

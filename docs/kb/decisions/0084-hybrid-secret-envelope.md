@@ -78,7 +78,8 @@ contribute. Existing source/workspace/payload schema versions stay unchanged.
 
 ## Sealing concurrency
 
-Workspace and source-scoped exclusive advisory locks cover snapshot capture, preflight,
+[ADR 0185](0185-env-seal-lock.md) supersedes the lock scope described in this paragraph.
+The original workspace and source-scoped exclusive advisory locks cover snapshot capture, preflight,
 decryption, preparation, final byte comparisons and atomic replacement. File-only
 sealing uses the same lock scheme scoped to its source. Concurrent cooperating Shine
 sealers cannot interleave checks and replacements. Before each replacement, compare

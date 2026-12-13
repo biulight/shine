@@ -36,8 +36,9 @@ pub fn sync_table(doc: &mut toml_edit::Table, target: &toml::Table) {
                     }
                     continue;
                 }
-                if let Some(existing) = doc.get(key).and_then(|t| t.as_value())
-                    && values_equal(existing, target_value)
+                if doc
+                    .get(key)
+                    .is_some_and(|item| item_matches(item, target_value))
                 {
                     continue;
                 }
@@ -50,12 +51,39 @@ pub fn sync_table(doc: &mut toml_edit::Table, target: &toml::Table) {
     }
 }
 
+fn item_matches(item: &toml_edit::Item, target: &toml::Value) -> bool {
+    match (item, target) {
+        (toml_edit::Item::Value(value), _) => values_equal(value, target),
+        (toml_edit::Item::Table(table), _) => table_matches(table, target),
+        (toml_edit::Item::ArrayOfTables(tables), toml::Value::Array(values)) => {
+            tables.len() == values.len()
+                && tables
+                    .iter()
+                    .zip(values)
+                    .all(|(table, value)| table_matches(table, value))
+        }
+        _ => false,
+    }
+}
+
+fn table_matches(table: &dyn toml_edit::TableLike, target: &toml::Value) -> bool {
+    let Some(fields) = target.as_table() else {
+        return false;
+    };
+    table.len() == fields.len()
+        && fields
+            .iter()
+            .all(|(key, value)| table.get(key).is_some_and(|item| item_matches(item, value)))
+}
+
 fn values_equal(edit: &toml_edit::Value, target: &toml::Value) -> bool {
     match (edit, target) {
         (toml_edit::Value::String(a), toml::Value::String(b)) => a.value() == b,
         (toml_edit::Value::Integer(a), toml::Value::Integer(b)) => a.value() == b,
         (toml_edit::Value::Float(a), toml::Value::Float(b)) => a.value() == b,
         (toml_edit::Value::Boolean(a), toml::Value::Boolean(b)) => a.value() == b,
+        (toml_edit::Value::Datetime(a), toml::Value::Datetime(b)) => a.value() == b,
+        (toml_edit::Value::InlineTable(table), _) => table_matches(table, target),
         (toml_edit::Value::Array(a), toml::Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| values_equal(a, b))
         }
@@ -148,6 +176,27 @@ mod tests {
         let before = doc.to_string();
         sync_table(doc.as_table_mut(), &target);
         assert_eq!(doc.to_string(), before);
+    }
+
+    #[test]
+    fn sync_table_applies_rule_changes_and_reordering() {
+        let original = r#"[[env_proxy]]
+command = "demo"
+with = ["REGION"]
+
+[[env_proxy]]
+command = "deploy"
+with = ["TOKEN"]
+"#;
+        let mut changed = parse_table(original);
+        changed["env_proxy"][1]["with"][0] = toml::Value::from("NEW_TOKEN");
+        let mut reordered = parse_table(original);
+        reordered["env_proxy"].as_array_mut().unwrap().swap(0, 1);
+        for target in [changed, reordered] {
+            let mut doc = make_doc(original);
+            sync_table(doc.as_table_mut(), &target);
+            assert_eq!(parse_table(&doc.to_string()), target);
+        }
     }
 
     #[test]

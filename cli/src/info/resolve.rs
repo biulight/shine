@@ -95,6 +95,30 @@ pub(super) fn build_candidates(
     candidates
 }
 
+/// A slash-qualified Shell spelling can also match a relative source or a category/command alias.
+pub(super) fn shell_alias_categories<'a>(
+    presets: &'a shine_core::runtime::PresetSnapshot,
+    target: &str,
+    canonical_category: &str,
+) -> BTreeSet<&'a str> {
+    let mut names: BTreeSet<_> = presets
+        .paths()
+        .filter_map(|path| {
+            let (category, source) = path.strip_prefix("shell/")?.split_once('/')?;
+            (source == target).then_some(category)
+        })
+        .collect();
+    if target
+        .strip_prefix("shell/")
+        .is_some_and(|rest| !rest.contains('/'))
+    {
+        // This alias can survive solely in the installation receipt.
+        names.insert("shell");
+    }
+    names.remove(canonical_category);
+    names
+}
+
 pub(super) fn resolve_target(target: &str, candidates: &[TargetCandidate]) -> Result<Vec<InfoRef>> {
     if target.trim().is_empty() {
         bail!("info target must not be empty");
@@ -264,6 +288,7 @@ mod tests {
 
     fn app_file(category: &str, source: &str, dest: &str) -> AppInfoFile {
         AppInfoFile {
+            secret: None,
             source_path: PathBuf::from(source),
             category: crate::apps::AppCategory {
                 secret_files: Vec::new(),
@@ -296,6 +321,7 @@ mod tests {
             },
             destination: PathBuf::from(dest),
             status: FileStatus::UpToDate,
+            manual: None,
             manifest_entry: None,
             desired_content: None,
             current_content: None,

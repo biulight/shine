@@ -40,6 +40,10 @@ pub(crate) async fn inspect_app_files(
     categories: Vec<String>,
     run_generators: bool,
 ) -> Result<Vec<shine_core::runtime::AppFileInspection>> {
+    // CLI callers select explicit categories. Core interprets an empty list as the entire catalog.
+    if categories.is_empty() {
+        return Ok(Vec::new());
+    }
     let inspection = if run_generators {
         let store = crate::trust::load_store_in(&service.runtime().context().shine_dir).await?;
         service.replace_persistent_trust_grants(store.grants);
@@ -288,6 +292,7 @@ async fn context_from_config(
                 .map(|path| absolute(path))
                 .collect::<Result<Vec<_>>>()?
         },
+        self_uninstall_shell_profiles: config.defer_shell_loaders,
         external_shell_mode: config.external_shell_mode,
         is_external_presets,
         trust_grants: crate::trust::load_store(config).await?.grants,

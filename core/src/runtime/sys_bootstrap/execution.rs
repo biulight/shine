@@ -19,8 +19,23 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         observer: &mut impl RuntimeObserver,
     ) -> Result<ExecutionResult> {
         let ProviderInvocation {
-            program, mut args, ..
+            mut program,
+            mut args,
+            ..
         } = package_command(os_id, provider, package, &self.context().proxy_env)?;
+        if matches!(
+            provider,
+            SysPackageProvider::Homebrew | SysPackageProvider::HomebrewCask
+        ) {
+            // An earlier bootstrap item may have installed brew outside the captured PATH.
+            program = self
+                .find_command(&program)
+                .await?
+                .context("Homebrew executable `brew` not found on PATH or in standard installation directories")?
+                .to_str()
+                .context("Homebrew executable path is not valid UTF-8")?
+                .to_owned();
+        }
         let mut env = self.context().proxy_env.clone();
         self.add_installer_display_env(&mut env);
         let program = if admin && !self.context().running_as_admin {

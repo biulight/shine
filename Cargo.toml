@@ -4,7 +4,7 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "2.14.0"
+version = "2.14.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Felix Jiang <biulight007@gmail.com>"]
@@ -16,7 +16,7 @@ anyhow = "1.0.102"
 directories = "6.0.0"
 toml = "1.2.1"
 toml_edit = "0.25.19"
-shine-core = { path = "core", version = "2.14.0" }
+shine-core = { path = "core", version = "2.14.1" }
 
 [package]
 name = "shine-cli"
@@ -96,6 +96,7 @@ toml_edit = { workspace = true }
 rust-embed = { version = "8.14.0", features = ["debug-embed", "interpolate-folder-path", "include-exclude"] }
 owo-colors = { version = "4", features = ["supports-colors"] }
 similar = "3.2.1"
+same-file = "1.0.6"
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls", "socks"] }
 semver = "1.0.28"
 serde_json = "1.0.157"

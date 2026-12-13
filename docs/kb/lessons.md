@@ -1,5 +1,235 @@
 # Lessons Learned
 
+## 2026-12-13 — Keep Ubuntu eza key conversion retryable
+
+Writing directly to the APT keyring left an empty file after a failed download. On retry,
+GPG prompted before overwriting it, which failed without a terminal. Run GPG in batch mode
+with output redirected to a temporary file. Publish the key with mode `0644` only after both
+download and conversion succeed, and clean up the temporary file on exit.
+
+## 2026-12-13 — Preserve Sys fragment text inside command guards
+
+Indenting every line under `when_command` moved shell here-document and PowerShell here-string
+terminators and changed multiline values. Indent only generated integrations. Keep fragment
+text intact, separate the closing guard with a newline, and supply a no-op for empty or
+comment-only Bash and Zsh bodies. Exercise the composed text in a shell to catch parse errors.
+
+## 2026-12-13 — Distinguish missing Broker sources from unreadable ones
+
+`Path::is_file()` silently skipped a directory or failed metadata lookup, allowing a policy
+to omit a configured layer. Share `capture_sources` with local execution and check the opened
+handle. Include a valid source in rejection tests so the empty-workspace error cannot mask a skip.
+
+## 2026-12-13 — Recognize structured Preset inputs in both TOML forms
+
+`preset validate` accepted `[[files.env]]` but migration rejected it, blocking global upgrades
+even for an uninstalled category. In `toml_edit`, an array of tables cannot contain legacy
+strings. Leave it intact and convert only string arrays. Test both forms alongside legacy
+entries so unrelated mappings and comments survive migration.
+
+## 2026-12-13 — Include the SSH target in file policy enrollment and review
+
+Two deployments with identical file descriptors shared an automatic policy name. Enrollment
+replaced the first host's policy, and a descriptor-only review hid host changes. Test identical
+deployments on two hosts, legacy names and explicit updates separately. The name identifies a
+record; only an explicit update on its original host can replace it.
+
+## 2026-12-13 — Preserve JSON numbers before comparing managed keys
+
+Rounding a whole JSON object through floating point changed unrelated settings and made
+adjacent large integers share a receipt hash. Keep number tokens through JSONC conversion,
+merge and recovery. Check output text in regressions because parsing both sides through
+the same lossy reader can hide the bug. A legacy rounded hash cannot prove ownership of
+a different exact value.
+
+## 2026-12-13 — Check dotenv import targets against one another
+
+On a case-insensitive directory, two mode spellings could read one source and pass both
+absent-target checks. The second write then failed after earlier files were published.
+Use the existing source directory entries to distinguish aliases from independent names
+before preview or publication. Forced replacement cannot resolve a collision within the batch.
+
+## 2026-12-13 — Check the closing dotenv delimiter
+
+Bun could consume subsequent variables when an odd run of trailing backslashes escaped a
+closing single quote or backtick. Node read the same file correctly. Reject odd runs during
+rendering and round-trip even runs through both readers without changing the value.
+
+## 2026-12-13 — Validate the Sys profile target after item selection
+
+On macOS, bootstrap could render `starship init bash` into a profile loaded by `.zshrc`.
+An item's shell list only determines automatic selection. Check the platform, OS and shell
+before planning any profile rebuild, including batches with no item-specific integration.
+Exercise explicit IDs and filtered selections separately from the empty and unrecorded cases.
+
+## 2026-12-13 — Resolve Homebrew again when starting a package install
+
+Bootstrap could detect `/opt/homebrew/bin/brew` and then fail to start `brew install` with
+a restricted PATH. An earlier item can install Homebrew without changing the parent process's
+PATH. Resolve both formula and cask invocations through the detection lookup at execution time.
+Test a newly present executable and a competing PATH entry in the same runtime.
+
+## 2026-12-13 — Quote arguments that start with an equals sign
+
+Zsh expanded `=git` in a copied task preview to the Git executable path and rejected unknown
+names before launching the task. Check the prefix in the Unix argument encoder so ordinary
+`KEY=value` arguments stay readable. Compare the copied command's argv and exit status with
+direct execution in a clean Zsh session.
+
+## 2026-12-13 — Self-uninstall must review scripts from previous shells
+
+A Zsh completion install left `shell/profile.sh` behind when self-uninstall ran from Fish.
+Account startup discovery already considered every Shell type, but the Shell removal plan selected
+only the current script path. Derive distinct managed paths from all supported Shell types and
+check each file against the renderers for its own path. Keep the existing shared-installation
+protection and bind the approved removals to the Shell transaction.
+
+A copy that appeared on PATH while uninstall waited for the Shell lock previously caused a
+late failure after script deletion. Compare the approved program inventory again before the
+first Shell effect, after lock waits. A new receipt can also change the approved set even if
+every discovered copy now qualifies for removal. Preserve scripts with multiple hard links.
+Recheck rollback destinations after inventory verification and before moving each script,
+since a rename can replace a file that arrived during review.
+
+## 2026-12-13 — Validate existing GPG recipient lists during migration
+
+`state migrate` could advance the runtime schema and clear the update cache while a project
+or default workspace still contained an unreadable `gpg_recipients` value. Check the final
+string array after legacy key conversion in the shared preflight. Default workspaces may be
+partial, so full workspace parsing cannot provide this check for every target.
+
+## 2026-12-12 — Keep targeted Sys upgrades within the bulk selection
+
+Matching an explicit ID against the catalog alone let `upgrade sys/<ITEM> --yes` install a
+new resource. Pass the operation into the shared selector and check current OS managed records
+again after approval. Exercise completion with a same-named App category, since its short
+aliases can otherwise reintroduce invalid `sys/` candidates.
+
+## 2026-12-12 — Account for private resources in App update checks
+
+Enabling automatic decryption alone can add a pending step while both auxiliary files remain
+current. Include secret assessments in lifecycle outcomes even without an ordinary file receipt.
+Keep conditional adoption distinct from creation and report manual export without suggesting
+reinstallation. Check the same category with an independent pending update as well.
+
+## 2026-12-12 — Check manual refresh eligibility separately from file differences
+
+An evaluated manual generator could suggest refresh for a new file or a changed destination.
+Without a trigger it compared the static placeholder with the installed snapshot. Share the
+refresh receipt check, retain destination changes for inspection and report missing trigger
+names without values. Keep upgrade and refresh hints for eligible siblings in the same category.
+Check the whole category before advising installation of a new file. Even a single-file query
+can otherwise recommend an install that overwrites another generated file with static fallback.
+Check JSON refresh against saved exceptions before applying proposed ownership changes.
+
+## 2026-12-12 — Select installed App categories before assessing content
+
+An unused template could fail global update. A destination conflict could also admit an
+uninstalled category to alias resolution and generator evaluation. Select categories from both
+receipt stores before assessment. Keep new files in selected categories and short-circuit an
+empty selection because Core treats an empty category list as the whole catalog.
+
+## 2026-12-12 — Check the whole encoding pipeline before sending OSC 52
+
+`copyfile` sent an empty clipboard update after a failed input redirect because `tr` succeeded.
+Capture the payload in a separate assignment with `pipefail` inside the command substitution.
+Use the pipeline status to distinguish valid empty files from failed or partial encodings.
+
+## 2026-12-12 — Serialize first-run configuration creation
+
+Concurrent `shell list` processes treated another process's first save as a stale edit.
+After observing a missing global config, recheck under the target lock. Prepare runtime
+directories before publishing defaults so a blocked directory leaves no new config.
+If another writer wins, reload its settings and resolve project overrides, preset paths and
+environment layers again. Ordinary edits still require the original snapshot.
+
+## 2026-12-12 — Preserve unchanged TOML arrays of tables
+
+`preset unlink` rewrote unrelated `[[env_proxy]]` rules as an inline array and lost their
+comments. `toml_edit` represents an array of tables as a separate item, so checking only
+`Item::as_value()` missed it. Compare tables by key and array elements in order before
+replacing a node during a whole-config save. Skip unchanged tables before pruning empty
+ones so an explicit empty `[env]` section keeps its comments.
+
+## 2026-12-12 — Reserve final Surge subscription node names
+
+A generated `HK (2)` can collide with a provider's literal `HK (2)` in either input order.
+Allocate names after connection-signature deduplication and check each candidate against
+all names already emitted. Skipped connections consume neither names nor suffix numbers.
+
+## 2026-12-12 — Propagate Sys manifest errors during whole-preset trust review
+
+Ignoring a Sys manifest parse failure let `trust inspect preset` report an incomplete inventory
+and `trust grant preset --yes` authorize the Shell requirements collected before the error.
+Use the optional Sys loader so only a missing current-platform manifest skips Sys enumeration.
+
+## 2026-12-12 — Preserve the original text of Surge include directives
+
+Splitting on every comma changed quoted subscription URLs. Appending at the end of a line
+placed local references inside trailing comments. Scan operand boundaries once per directive
+and use the original text for all references and delimiters that the artifact keeps.
+
+## 2026-12-12 — Derive the native recipients shown by identity list
+
+One identity file can contain several native keys or omit public comments entirely. An old
+comment can also name a different valid recipient. Use `age-keygen -y` on the native lines.
+Phone and Secure Enclave stubs carry public metadata that can be listed offline.
+
+## 2026-12-12 — Isolate output-path errors during batch image planning
+
+Adding `.compressed` to a valid input name can exceed the filesystem's component limit.
+Record the output lookup failure against that input so other images can finish. Keep every
+input in the source protection set, including images whose own output lookup failed.
+Even a valid final name can be too long to serve as the prefix for a temporary name.
+Use a short, independently named temporary file in the destination directory.
+
+## 2026-12-12 — Let age try the configured identities
+
+A commented Secure Enclave key or an unused SE identity alongside a matching native key
+blocked decryption when the plugin was absent. Reference age could decrypt the same input.
+Keep capability checks in hybrid candidate selection. After selection, pass every configured
+identity to age and preserve its outcome.
+
+## 2026-12-10 — Restore the terminal before replaying SIGINT during OSC queries
+
+The default SIGINT disposition can terminate a query while echo and canonical mode are off.
+Arm the interrupt notification before changing termios, wait for it alongside the terminal,
+and restore the complete saved settings before redelivering the signal. For SSH, query before
+allocating session resources. A PTY regression synchronizes on the actual OSC query bytes.
+
+## 2026-12-10 — Keep upload glob anchors literal
+
+An upload from `project[1]` matched files in its sibling `project1` because glob expansion
+interpreted the session directory as part of the pattern. The same happened with a bracketed
+home in `~/` uploads. Escape the inserted directories before joining the caller's glob suffix.
+
+## 2026-12-09 — Complete uninstall targets after source removal
+
+An installed category disappeared from uninstall completion when its source was removed,
+even though its receipt still supported uninstall. Combine source and receipt identities
+before rendering candidates. Each uninstall entry point accepts its own category and
+command forms, while update also accepts individual App files.
+
+## 2026-12-09 — Unlink only settings owned by the active config
+
+With `SHINE_CONFIG_DIR` set, the effective preset directory can be present even when the
+project has no link. Saving after that check replaced the project file and changed its Unix
+permissions. Remove `presets_dir` and `external_shell_mode` from the active layer and write
+only when at least one key existed.
+
+## 2026-12-09 — Select preset sources before Git discovery
+
+With built-in presets, the state directory can sit inside a project checkout. Running Git
+discovery from its preset cache once fast-forwarded that project. Use the resolved base
+source kind to select pull targets. An external source can legitimately be a repository
+subdirectory, so keep ancestor discovery for selected sources.
+
+## 2026-12-09 — Resolve clone destinations in Git's working directory
+
+With a relative state directory, passing the entire staging path to Git created a second
+state directory inside the first and the final rename failed. Clone from the staging parent
+using the directory name. Shine validates, cleans and publishes the full staging path.
+
 ## 2026-12-07 — Permission ownership in batch upgrades
 
 An unchanged App template can contribute environment permissions while another App is upgraded.
@@ -41,6 +271,9 @@ A failed service-manager query retains the last successful finding for automatic
 Build the explicit check summary from the current probe results so a cached finding cannot
 turn a failed query into a cleanup instruction. Scope the cache to the paths the platform
 actually probes, and use the same account-scope check when previewing and applying service removal.
+Comparing path spellings alone blocked cleanup from a relative path or symlink to the default
+directory. Accept the exact default path even when absent. For any other spelling, require
+both directories to resolve successfully to the same path.
 
 ## 2026-12-06 — Self-installation and release validation
 
@@ -2415,9 +2648,10 @@ Newest first. Cite the fixing commit. Add an entry whenever a bug's cause was no
   sealer even when only one process was running.
 - **Root cause**: replacing the source extension mapped both paths to `env.shine-seal.lock`;
   workspace and source filenames with matching stems could collide in the same way.
-- **Fix**: append `.shine-seal.lock` to the complete canonical path. A regression test covers
-  both kinds of collision and confirms an already-held source lock still prevents sealing.
-- **Rule**: sidecar lock names must retain every distinguishing part of the resource filename.
+- **Original fix**: append `.shine-seal.lock` to the complete canonical path to distinguish the locks.
+- **Current rule**: ordinary seal takes one lock beside the selected workspace or standalone source.
+  Acquire it once for the whole batch and reject sources that alias it before any replacement.
+  [ADR 0185](decisions/0185-env-seal-lock.md)
 
 ## 2026-09-09 — Public plugin recipients can still require platform-specific executables
 

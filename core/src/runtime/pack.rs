@@ -162,7 +162,11 @@ async fn pack_category(
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     let unrestricted_opaque_code = declares_unrestricted_opaque_code(category.kind, manifest_bytes);
-    let unisolated_code = has_unisolated_code(category.kind, manifest_bytes);
+    let unisolated_code = has_unisolated_code(
+        category.kind,
+        manifest_bytes,
+        files.iter().map(|(path, _, _)| Path::new(path)),
+    );
     let author_capability_source = has_author_capabilities(category.kind, manifest_bytes)
         .then(|| "preset-metadata".to_string());
     let manifest = BundleManifestV3 {
@@ -244,8 +248,7 @@ struct PackGenerator {
 #[derive(Deserialize)]
 struct PackShellManifest {
     permission_defaults: Option<PermissionDeclarationV1>,
-    #[serde(default)]
-    files: Vec<PackShellFile>,
+    files: Option<Vec<PackShellFile>>,
 }
 
 #[derive(Deserialize)]
@@ -285,7 +288,7 @@ fn declared_executable_paths(kind: &str, bytes: &[u8]) -> BTreeSet<String> {
                 return paths;
             };
             collect_permission_executables(&mut paths, manifest.permission_defaults.as_ref());
-            for file in manifest.files {
+            for file in manifest.files.into_iter().flatten() {
                 if let Ok(source) = super::path_text::normalize_source_path(&file.source) {
                     paths.insert(super::path_text::preset_path(&source));
                 }
@@ -346,7 +349,7 @@ fn declares_unrestricted_opaque_code(kind: &str, bytes: &[u8]) -> bool {
                     .permission_defaults
                     .as_ref()
                     .is_some_and(|permissions| permissions.opaque_code.is_some())
-                    || manifest.files.iter().any(|file| {
+                    || manifest.files.iter().flatten().any(|file| {
                         file.permissions
                             .as_ref()
                             .is_some_and(|permissions| permissions.opaque_code.is_some())
@@ -369,7 +372,11 @@ fn declares_unrestricted_opaque_code(kind: &str, bytes: &[u8]) -> bool {
     }
 }
 
-fn has_unisolated_code(kind: &str, bytes: &[u8]) -> bool {
+fn has_unisolated_code<'a>(
+    kind: &str,
+    bytes: &[u8],
+    mut paths: impl Iterator<Item = &'a Path>,
+) -> bool {
     match kind {
         "app" => toml::from_slice::<PackAppManifest>(bytes)
             .ok()
@@ -381,7 +388,10 @@ fn has_unisolated_code(kind: &str, bytes: &[u8]) -> bool {
             }),
         "shell" => toml::from_slice::<PackShellManifest>(bytes)
             .ok()
-            .is_some_and(|manifest| !manifest.files.is_empty()),
+            .is_some_and(|manifest| match manifest.files {
+                Some(files) => !files.is_empty(),
+                None => paths.any(super::shell::is_native_shell_script),
+            }),
         "sys" => toml::from_slice::<SysManifest>(bytes)
             .ok()
             .is_some_and(|manifest| {
@@ -406,7 +416,11 @@ fn has_author_capabilities(kind: &str, bytes: &[u8]) -> bool {
             .ok()
             .is_some_and(|manifest| {
                 manifest.permission_defaults.is_some()
-                    || manifest.files.iter().any(|file| file.permissions.is_some())
+                    || manifest
+                        .files
+                        .iter()
+                        .flatten()
+                        .any(|file| file.permissions.is_some())
             }),
         "sys" => toml::from_slice::<SysManifest>(bytes)
             .ok()
@@ -573,6 +587,31 @@ mod tests {
 
         host.put_file(cwd.join(category).join("report.ps1"), Vec::new());
         assert!(pack_preset_path(&host, cwd, category).await.report.valid);
+    }
+
+    #[tokio::test]
+    async fn shell_bundle_marks_declared_and_auto_discovered_commands() {
+        for (source, metadata, expected) in [
+            ("hello.sh", "", true),
+            ("hello.ps1", "", true),
+            ("hello.sh", "files = []", false),
+            ("hello.sh", "[[files]]\nsource = 'hello.sh'", true),
+            ("notes.txt", "", false),
+        ] {
+            let host = InMemoryHost::new();
+            host.put_file("/repo/shell/demo/shine.toml", metadata.as_bytes().to_vec());
+            host.put_file(format!("/repo/shell/demo/{source}"), b"# demo\n".to_vec());
+            let pack = pack_preset_path(&host, Path::new("/repo"), Path::new("shell/demo")).await;
+            assert!(pack.report.valid, "{:?}", pack.report.diagnostics);
+            assert_eq!(pack.report.unisolated_code, expected, "{source} {metadata}");
+
+            let decoder = flate2::read::GzDecoder::new(pack.bytes.as_slice());
+            let mut archive = tar::Archive::new(decoder);
+            let first = archive.entries().unwrap().next().unwrap().unwrap();
+            assert_eq!(first.path().unwrap(), Path::new("shine.bundle.json"));
+            let manifest: serde_json::Value = serde_json::from_reader(first).unwrap();
+            assert_eq!(manifest["unisolated_code"], expected, "{source} {metadata}");
+        }
     }
 
     #[tokio::test]

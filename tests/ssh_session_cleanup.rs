@@ -1,7 +1,12 @@
 //! Session cleanup through the real CLI, without a network connection.
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 struct Fixture(PathBuf);
 
@@ -84,6 +89,282 @@ fn ssh_nonzero_exit_cleans_session_before_propagating_status() {
     let output = fixture.run(&state);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     Fixture::assert_no_sessions(&state);
+}
+
+// The master retains the PTY's settings even after macOS revokes the slave on session exit.
+fn tty_settings(master: &fs::File) -> libc::termios {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut settings = MaybeUninit::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) },
+        0
+    );
+    unsafe { settings.assume_init() }
+}
+
+#[test]
+fn sigint_during_osc_restores_termios_and_stops_the_command() {
+    use std::{
+        io::Read,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::process::{CommandExt, ExitStatusExt},
+        },
+    };
+
+    for args in [&["theme", "sync"][..], &["ssh", "fixture.invalid"]] {
+        let fixture = Fixture::new();
+        let state = fixture.0.join("s");
+        fs::create_dir(&state).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        fs::write(
+            state.join("update-check.json"),
+            serde_json::json!({
+                "latest_version": env!("CARGO_PKG_VERSION"), "checked_at_unix_secs": now.as_secs()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ssh = fixture.0.join("bin/ssh");
+        fs::write(&ssh, "#!/bin/sh\n: > ssh-started\n").unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        // SAFETY: each returned descriptor is now owned by one File.
+        let mut master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let mut settings = tty_settings(&master);
+        settings.c_lflag |= libc::ECHO | libc::ICANON;
+        settings.c_cc[libc::VMIN] = 3;
+        settings.c_cc[libc::VTIME] = 7;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) },
+            0
+        );
+        let before = tty_settings(&master);
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
+        command
+            .args(args)
+            .current_dir(&fixture.0)
+            .env("SHINE_CONFIG_DIR", &state)
+            .env("HOME", &fixture.0)
+            .env("PATH", fixture.0.join("bin"))
+            .env("TERM", "xterm-256color")
+            .env_remove("COLORFGBG")
+            .env_remove("SHINE_TERMINAL_THEME")
+            .env_remove("SHINE_PRESETS")
+            .stdin(slave);
+        // SAFETY: only session/TTY and signal syscalls run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0
+                    || libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut pollfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let query = b"\x1b]11;?\x1b\\";
+        for expected in query {
+            assert_eq!(
+                unsafe { libc::poll(&mut pollfd, 1, 5000) },
+                1,
+                "waiting for OSC query: {args:?}"
+            );
+            let mut byte = [0];
+            master.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], *expected);
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as _, libc::SIGINT) }, 0);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{args:?}: {status}");
+        let after = tty_settings(&master);
+        assert_eq!(after.c_iflag, before.c_iflag);
+        assert_eq!(after.c_oflag, before.c_oflag);
+        assert_eq!(after.c_cflag, before.c_cflag);
+        assert_eq!(after.c_lflag, before.c_lflag);
+        assert_eq!(after.c_cc, before.c_cc);
+        #[cfg(target_os = "linux")]
+        assert_eq!(after.c_line, before.c_line);
+        assert_eq!(unsafe { libc::cfgetispeed(&after) }, unsafe {
+            libc::cfgetispeed(&before)
+        });
+        assert_eq!(unsafe { libc::cfgetospeed(&after) }, unsafe {
+            libc::cfgetospeed(&before)
+        });
+        assert!(!fixture.0.join("ssh-started").exists());
+        Fixture::assert_no_sessions(&state);
+    }
+}
+
+#[test]
+fn upload_glob_in_a_bracketed_session_directory_selects_only_its_files() {
+    assert_upload_glob("logs/[ab]/*.txt", "project[1]");
+}
+
+#[test]
+fn upload_glob_in_a_bracketed_home_selects_only_its_files() {
+    assert_upload_glob("~/logs/[ab]/*.txt", "home[1]");
+}
+
+fn assert_upload_glob(pattern: &str, selected: &str) {
+    let fixture = Fixture::new();
+    let root = fixture.0.canonicalize().unwrap();
+    for dir in ["project[1]", "project1", "home[1]", "home1"] {
+        for sub in ["a", "b", "c"] {
+            let logs = root.join(dir).join("logs").join(sub);
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join(format!("{sub}.txt")), dir).unwrap();
+        }
+    }
+    let args = capture_scp_upload(
+        &fixture,
+        &root.join("project[1]"),
+        &root.join("home[1]"),
+        &[],
+        pattern,
+    );
+    let (_, operands) = args.split_at(args.iter().position(|arg| arg == "--").unwrap() + 1);
+    assert_eq!(
+        operands.last().map(String::as_str),
+        Some("fixture.invalid:/fixture")
+    );
+    let sources: Vec<_> = operands[..operands.len() - 1]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let logs = root.join(selected).join("logs");
+    assert_eq!(sources, [logs.join("a/a.txt"), logs.join("b/b.txt")]);
+}
+
+#[test]
+fn scp_upload_reuses_a_separate_ssh_control_socket_option() {
+    assert_user_control_upload(&["-p", "2222", "-S", "/tmp/dev.sock"]);
+}
+
+#[test]
+fn scp_upload_reuses_an_attached_ssh_control_socket_option() {
+    assert_user_control_upload(&["-p", "2222", "-S/tmp/dev.sock"]);
+}
+
+fn assert_user_control_upload(options: &[&str]) {
+    let fixture = Fixture::new();
+    let root = fixture.0.canonicalize().unwrap();
+    let file = root.join("upload.txt");
+    fs::write(&file, "fixture").unwrap();
+    let args = capture_scp_upload(&fixture, &root, &root, options, "upload.txt");
+    assert_eq!(
+        args,
+        [
+            "-r",
+            "-o",
+            "Port=2222",
+            "-o",
+            "ControlPath=/tmp/dev.sock",
+            "--",
+            file.to_str().unwrap(),
+            "fixture.invalid:/fixture"
+        ]
+    );
+    let ssh = fs::read_to_string(root.join("ssh-argv")).unwrap();
+    let initial: Vec<_> = ssh
+        .split_terminator('\0')
+        .take_while(|arg| *arg != "-t")
+        .collect();
+    assert_eq!(initial, options);
+}
+
+fn capture_scp_upload(
+    fixture: &Fixture,
+    cwd: &Path,
+    home: &Path,
+    options: &[&str],
+    source: &str,
+) -> Vec<String> {
+    let root = &fixture.0;
+    let bin = root.join("bin");
+    for (name, script) in [
+        (
+            "ssh",
+            r#"#!/bin/sh
+set -eu
+printf '%s\0' "$@" > "$SSH_CAPTURE"
+while [ "$1" != "-R" ]; do shift; done
+export TEST_LOCAL_SOCKET="${2#*:}"
+shift 3
+exec /bin/sh -c "$1"
+"#,
+        ),
+        (
+            "scp",
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ARGV_CAPTURE\"\n",
+        ),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let state = fixture.0.join("s");
+    fs::create_dir(&state).unwrap();
+    let cache = serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    });
+    fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
+    let capture = root.join("scp-argv");
+    let shine = env!("CARGO_BIN_EXE_shine");
+    let upload = r#"SHINE_SSH_REMOTE_SOCK="$TEST_LOCAL_SOCKET" exec "$SHINE_BIN" local upload "$1" /fixture --scp"#;
+    let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]).unwrap();
+    let output = Command::new(shine)
+        .args(["ssh", "--"])
+        .args(options)
+        .args(["fixture.invalid", "/bin/sh", "-c", upload, "upload", source])
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env_remove("SUDO_USER")
+        .env("SHINE_CONFIG_DIR", &state)
+        .env_remove("SHINE_PRESETS")
+        .env("PATH", path)
+        .env("SHINE_BIN", shine)
+        .env("SHINE_TEST_SCP", bin.join("scp"))
+        .env("SHINE_TEST_RSYNC", "/usr/bin/false")
+        .env("ARGV_CAPTURE", &capture)
+        .env("SSH_CAPTURE", root.join("ssh-argv"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let argv = fs::read_to_string(capture).unwrap();
+    argv.split_terminator('\0').map(str::to_owned).collect()
 }
 
 #[test]

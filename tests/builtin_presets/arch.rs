@@ -28,6 +28,7 @@ async fn arch_minimal_is_the_default_and_contains_only_native_packages() {
 fn linux_memory_runtime(configure: impl FnOnce(&mut RuntimeContext)) -> CoreRuntime<InMemoryHost> {
     let embedded = super::support::runtime(RuntimePlatform::Linux);
     let mut context = embedded.context().clone();
+    context.shell = shine_core::runtime::ShellType::Bash;
     configure(&mut context);
     CoreRuntime::new(InMemoryHost::new(), context, embedded.presets().clone())
 }

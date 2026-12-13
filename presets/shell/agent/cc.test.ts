@@ -37,6 +37,52 @@ ANTHROPIC_BASE_URL = "http://127.0.0.1:9999"
 CLAUDE_CODE_MAX_CONTEXT_TOKENS = "983616"
 `;
 
+test.each([
+  ["", "input ended before a provider was selected"],
+  ["glm5", "glm5 is not configured yet"],
+  ["invalid", "invalid provider: invalid"],
+] as const)("provider prompt handles a closed pipe containing %j", async (input, diagnostic) => {
+  const dir = mkdtempSync(join(tmpdir(), "shine-cc-eof-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", join(import.meta.dir, "cc.ts")], {
+    cwd: dir,
+    env: { ...Bun.env, PATH: dir, HOME: dir, SHINE_CONFIG_DIR: dir },
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  const timeout = setTimeout(() => child.kill(), 2500);
+  try {
+    if (input) child.stdin.write(input);
+    child.stdin.end();
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(code).toBe(1);
+    expect(stderr).toContain(diagnostic);
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+test.skipIf(process.platform === "win32")("Ctrl+D exits when ccenv output is redirected", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shine-cc-tty-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const child = Bun.spawn([
+    "/bin/sh", "-c", 'exec "$@" >answer', "ccenv",
+    process.execPath, "--no-install", "--no-env-file", join(import.meta.dir, "cc.ts"),
+  ], {
+    cwd: dir,
+    env: { PATH: dir, HOME: dir, SHINE_CONFIG_DIR: dir },
+    terminal: {},
+  });
+  const timeout = setTimeout(() => child.kill(), 2500);
+  try {
+    child.terminal!.write("\x04");
+    expect(await child.exited).toBe(1);
+    expect(await Bun.file(join(dir, "answer")).text()).toContain("Provider [");
+  } finally {
+    clearTimeout(timeout);
+    child.terminal!.close();
+  }
+});
+
 describe("provider configuration", () => {
   test("custom IDs, menu order, aliases and default are independent", () => {
     const custom = parseProviderConfig(customConfig);

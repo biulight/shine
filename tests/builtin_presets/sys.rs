@@ -35,7 +35,13 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
         if cfg!(windows) && platform != RuntimePlatform::Windows {
             continue;
         }
-        let runtime = super::support::runtime(platform);
+        let embedded = super::support::runtime(platform);
+        let context = bootstrap_context(embedded.context(), shell.parse().unwrap(), "");
+        let runtime = shine_core::runtime::CoreRuntime::new(
+            shine_core::runtime::InMemoryHost::new(),
+            context,
+            embedded.presets().clone(),
+        );
         let loaded = runtime.load_sys_preset(os).await.unwrap();
         for (profile, declared) in &loaded.manifest.profiles {
             let expected = declared
@@ -44,6 +50,19 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
                 .filter(|id| !excluded.contains(&id.as_str()))
                 .cloned()
                 .collect::<Vec<_>>();
+            let selection = runtime
+                .resolve_sys_bootstrap_selection(
+                    os,
+                    &[],
+                    Some(profile),
+                    false,
+                    &mut NoBootstrapInteraction,
+                    &mut NullObserver,
+                )
+                .await
+                .unwrap();
+            assert_eq!(selection.item_ids, expected, "{os}/{shell}/{profile}");
+            assert_eq!(selection.source, SelectionSource::Profile(profile.clone()));
             let report = runtime
                 .preview_sys_bootstrap(
                     SysBootstrapBatchRequest {
@@ -58,16 +77,13 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
                     &mut NoBootstrapInteraction,
                     &mut NullObserver,
                 )
-                .await
-                .unwrap();
-            assert_eq!(
-                report.selection.item_ids, expected,
-                "{os}/{shell}/{profile}"
-            );
-            assert_eq!(
-                report.selection.source,
-                SelectionSource::Profile(profile.clone())
-            );
+                .await;
+            if os == "macos" && shell == "bash" && !expected.is_empty() {
+                assert!(report.unwrap_err().to_string().contains("macos/bash"));
+                continue;
+            }
+            let report = report.unwrap();
+            assert_eq!(report.selection, selection);
             assert_eq!(
                 report.loaded.manifest.items.len(),
                 loaded.manifest.items.len()
@@ -430,6 +446,90 @@ async fn docker_bootstrap_skips_complete_packages_but_not_conflicts_or_partial_i
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn eza_apt_installer_preserves_the_keyring_and_retries_without_a_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::temp_dir().join(format!("shine-eza-{}", uuid::Uuid::new_v4()));
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let script = home.join("eza.sh");
+    std::fs::write(
+        &script,
+        cli::presets::read_embedded_asset_bytes("sys/ubuntu/install/eza.sh").unwrap(),
+    )
+    .unwrap();
+    let keyring = home.join("keyring");
+    std::fs::write(&keyring, "previous key").unwrap();
+    for failure in ["download", "dearmor", "install", ""] {
+        let output = std::process::Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                r#"
+umask 077
+wget() {
+    printf 'armored key'
+    [ "$FAILURE" != download ] || return 42
+}
+gpg() {
+    [ "$*" = '--batch --dearmor' ] || return 91
+    [ "$(cat)" = 'armored key' ] || return 92
+    printf 'decoded key'
+    [ "$FAILURE" != dearmor ] || return 42
+}
+sudo() {
+    case "$*" in
+        'apt-get update'|'apt-get install -y gpg wget'|'mkdir -p /etc/apt/keyrings') ;;
+        'install -m 0644 '*)
+            [ "$5" = /etc/apt/keyrings/gierens.gpg ] || return 93
+            command install -m 0644 "$4" "$HOME/keyring" ;;
+        'tee /etc/apt/sources.list.d/gierens.list') command tee "$HOME/source" ;;
+        'apt-get install -y eza')
+            [ "$FAILURE" != install ] || return 42
+            touch "$HOME/installed" ;;
+        *) return 94 ;;
+    esac
+}
+source "$1"
+"#,
+                "eza-fixture",
+            ])
+            .arg(&script)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("FAILURE", failure)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if failure.is_empty() { 0 } else { 42 }),
+            "{failure}: {output:?}"
+        );
+        let published = matches!(failure, "install" | "");
+        assert_eq!(
+            std::fs::read_to_string(&keyring).unwrap(),
+            if published {
+                "decoded key"
+            } else {
+                "previous key"
+            }
+        );
+        assert_eq!(home.join("source").exists(), published);
+        assert_eq!(home.join("installed").exists(), failure.is_empty());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+    assert_eq!(
+        std::fs::metadata(keyring).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[cfg(unix)]

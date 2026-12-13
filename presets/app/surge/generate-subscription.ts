@@ -307,7 +307,8 @@ export function convertSubscription(input: string): ConversionResult {
   };
   const decoded = decodeOuterSubscription(input);
   const seen = new Set<string>();
-  const names = new Map<string, number>();
+  // Each emitted name is reserved, including names created by suffixing.
+  const nextSuffix = new Map<string, number>();
   const definitions: string[] = [];
 
   for (const rawLine of decoded.split(/\r?\n/)) {
@@ -342,9 +343,16 @@ export function convertSubscription(input: string): ConversionResult {
       continue;
     }
     seen.add(parsed.signature);
-    const occurrence = (names.get(parsed.name) ?? 0) + 1;
-    names.set(parsed.name, occurrence);
-    const uniqueName = occurrence === 1 ? parsed.name : `${parsed.name} (${occurrence})`;
+    let uniqueName = parsed.name;
+    let suffix = nextSuffix.get(parsed.name);
+    if (suffix !== undefined) {
+      do {
+        uniqueName = `${parsed.name} (${suffix})`;
+        suffix += 1;
+      } while (nextSuffix.has(uniqueName));
+      nextSuffix.set(parsed.name, suffix);
+    }
+    nextSuffix.set(uniqueName, 2);
     definitions.push(`${uniqueName} = ${parsed.definition}`);
   }
 

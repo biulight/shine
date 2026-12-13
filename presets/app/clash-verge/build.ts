@@ -5,7 +5,7 @@
 // use { prepend, append, delete } documents. This script treats merge.yaml as a
 // composite shine-owned source and renders it into those CVR-native files.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, readFileSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const CVR_ID = "io.github.clash-verge-rev.clash-verge-rev";
@@ -19,7 +19,7 @@ type ProfileItem = {
   option?: Partial<Record<BindingKind, unknown>> | unknown;
 };
 type ProfilesConfig = { current?: unknown; items?: unknown };
-export type BoundFiles = Record<BindingKind, string>;
+export type BoundFiles = Record<BindingKind | "subscription", string>;
 export type RenderedPayload = Record<BindingKind, string>;
 export type RenderedSource = { payload: RenderedPayload; providers: string[] };
 export type RefreshResult = "refreshed" | "skipped" | "failed";
@@ -51,6 +51,10 @@ function profileItems(config: ProfilesConfig): ProfileItem[] {
     : [];
 }
 
+function isProfileName(file: unknown): file is string {
+  return typeof file === "string" && file !== "" && file !== "." && file !== ".." && basename(file) === file;
+}
+
 export function resolveBoundFiles(profilesPath: string): BoundFiles | null {
   if (!existsSync(profilesPath)) return null;
 
@@ -64,13 +68,13 @@ export function resolveBoundFiles(profilesPath: string): BoundFiles | null {
   const bindings = option as Partial<Record<BindingKind, unknown>>;
 
   const profilesDir = join(dirname(profilesPath), "profiles");
-  const result = {} as BoundFiles;
+  if (!isProfileName(current?.file)) throw new Error("clash-verge: invalid active subscription filename");
+  const result = { subscription: join(profilesDir, current.file) } as BoundFiles;
   for (const kind of BINDING_KINDS) {
     const uid = bindings[kind];
     if (typeof uid !== "string") return null;
     const item = items.find((candidate) => candidate.uid === uid && candidate.type === kind);
-    if (!item || typeof item.file !== "string") return null;
-    if (item.file === "." || item.file === ".." || basename(item.file) !== item.file) return null;
+    if (!isProfileName(item?.file)) return null;
     result[kind] = join(profilesDir, item.file);
   }
   return result;
@@ -155,16 +159,93 @@ function yamlEquivalent(left: string, right: string): boolean {
   }
 }
 
-export function installPayload(payload: RenderedPayload, targets: BoundFiles): "changed" | "current" {
-  let changed = false;
-  for (const kind of BINDING_KINDS) {
-    const content = managedContent(kind, payload[kind]);
-    if (!existsSync(targets[kind]) || !yamlEquivalent(readFileSync(targets[kind], "utf8"), content)) {
-      writeFileSync(targets[kind], content);
-      changed = true;
+function fileId(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}`;
+}
+
+type Edit = { path: string; content: Buffer; original?: { bytes: Buffer; id: string } };
+
+function prepareEdits(payload: RenderedPayload, targets: BoundFiles): Edit[] {
+  const names = new Set<string>();
+  const identities = new Set<string>();
+  const edits: Edit[] = [];
+  for (const kind of ["subscription", ...BINDING_KINDS] as const) {
+    const path = targets[kind];
+    // Missing editors have no inode yet. Also catch aliases on case-insensitive volumes.
+    const stat = fs.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    const name = !stat && process.platform !== "linux" ? path.normalize().toLowerCase() : path;
+    if (stat && (!stat.isFile() || !stat.ino)) {
+      throw new Error(`clash-verge: expected an identifiable regular file at ${path} (no symlinks)`);
     }
+    if (names.has(name) || (stat && identities.has(fileId(stat)))) {
+      throw new Error(`clash-verge: conflicting subscription or editor file at ${path}`);
+    }
+    names.add(name);
+    if (stat) identities.add(fileId(stat));
+    if (kind === "subscription") continue;
+
+    const content = managedContent(kind, payload[kind]);
+    if (!stat) {
+      fs.accessSync(dirname(path), fs.constants.W_OK);
+      edits.push({ path, content: Buffer.from(content) });
+      continue;
+    }
+    const bytes = readFileSync(path);
+    if (yamlEquivalent(bytes.toString("utf8"), content)) continue;
+    if (!(stat.mode & 0o222n)) throw new Error(`clash-verge: read-only editor at ${path}`);
+    edits.push({ path, content: Buffer.from(content), original: { bytes, id: fileId(stat) } });
   }
-  return changed ? "changed" : "current";
+  return edits;
+}
+
+function overwrite(fd: number, bytes: Buffer): void {
+  if (fs.writeSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) {
+    throw new Error("clash-verge: incomplete editor write");
+  }
+  fs.ftruncateSync(fd, bytes.length);
+}
+
+export function installPayload(payload: RenderedPayload, targets: BoundFiles): "changed" | "current" {
+  const edits = prepareEdits(payload, targets);
+  if (!edits.length) return "current";
+
+  // Open without truncating. Keep the same handles for recovery, including a partial write.
+  const opened: (Edit & { fd: number; attempted: boolean })[] = [];
+  try {
+    for (const edit of edits) {
+      const fd = fs.openSync(edit.path, edit.original ? "r+" : "wx");
+      opened.push({ ...edit, fd, attempted: false });
+      if (edit.original && fileId(fs.fstatSync(fd, { bigint: true })) !== edit.original.id) {
+        throw new Error(`clash-verge: editor changed during preparation: ${edit.path}`);
+      }
+    }
+    for (const edit of opened) {
+      edit.attempted = true;
+      overwrite(edit.fd, edit.content);
+    }
+  } catch (error) {
+    const failures: string[] = [];
+    for (const edit of opened) {
+      try {
+        if (edit.original) {
+          if (edit.attempted) overwrite(edit.fd, edit.original.bytes);
+        } else {
+          const current = fs.lstatSync(edit.path, { bigint: true });
+          if (fileId(current) !== fileId(fs.fstatSync(edit.fd, { bigint: true }))) {
+            throw new Error("new editor was replaced");
+          }
+          fs.unlinkSync(edit.path);
+        }
+      } catch (failure) {
+        failures.push(`${edit.path}: ${failure}`);
+      }
+    }
+    if (failures.length) throw new Error(`${error}. Recovery failed for ${failures.join(", ")}`);
+    throw error;
+  } finally {
+    for (const { fd } of opened) fs.closeSync(fd);
+  }
+  return "changed";
 }
 
 export function providerRefreshUrl(controllerUrl: string, name: string): string {

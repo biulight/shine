@@ -3,8 +3,8 @@ use super::source_payload::{SealHint, decrypt_sealed_source, validate_sealed_sou
 use super::sources;
 use super::{
     BTreeMap, BTreeSet, Binding, Config, Context, Path, Result, SensitiveValues, SourceFile,
-    SourceSnapshot, WorkspaceSnapshot, Zeroize, bail, effective_bindings, find_workspace_optional,
-    parse_source, parse_workspace, resolve_sources, validate_mode,
+    SourceSnapshot, WorkspaceSnapshot, Zeroize, bail, capture_sources, effective_bindings,
+    find_workspace_optional, parse_source, parse_workspace, resolve_sources, validate_mode,
 };
 
 /// Reads one workspace/mode exactly once for SSH broker hashing and execution.
@@ -26,13 +26,10 @@ pub async fn snapshot_for_broker(
         .parent()
         .context("workspace path has no parent directory")?;
     let mut sources = Vec::new();
-    for source_path in source_paths {
-        if !source_path.is_file() {
+    for (source_path, contents) in capture_sources(&source_paths).await? {
+        let Some(mut contents) = contents else {
             continue;
-        }
-        let contents = tokio::fs::read_to_string(&source_path)
-            .await
-            .with_context(|| format!("reading {}", source_path.display()))?;
+        };
         // Parse now so malformed/unsealed metadata never reaches the broker.
         let source = parse_source(&source_path, &contents)?;
         validate_sealed_source(&source_path, &source, SealHint::Include)?;
@@ -44,7 +41,7 @@ pub async fn snapshot_for_broker(
             .into_owned();
         sources.push(SourceSnapshot {
             path: display_path,
-            contents,
+            contents: std::mem::take(&mut *contents),
         });
     }
     if sources.is_empty() {

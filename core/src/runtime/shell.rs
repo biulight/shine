@@ -1,9 +1,7 @@
 mod metadata;
 pub use metadata::shell_catalog_command_names;
-pub(super) use metadata::validate_declared_shell_sources;
-use metadata::{
-    ShellCategoryToml, is_native_shell_script, normalize_shell_metadata_source, shell_logical_path,
-};
+use metadata::{ShellCategoryToml, normalize_shell_metadata_source, shell_logical_path};
+pub(super) use metadata::{is_native_shell_script, validate_declared_shell_sources};
 mod cache;
 mod delivery;
 mod inspect;
@@ -388,7 +386,7 @@ impl<H> CoreRuntime<H> {
     }
 }
 
-impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn installed_shell_source_commands(
         &self,
         category: Option<&str>,
@@ -416,7 +414,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         Ok(commands.into_iter().collect())
     }
+}
 
+impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub async fn install_shell_completion(&self, force: bool) -> Result<ShellCompletionReport> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
@@ -1266,6 +1266,7 @@ pub(super) async fn prepare_shell_profile_files(
             destination: managed_profile.clone(),
             desired: desired_profile,
             unix_mode: mode,
+            reviewed_previous_bytes: None,
             ownership: ShellProfileFileOwnershipV1::WholeFile,
             previous_block_hash: None,
             desired_block_hash: None,
@@ -1328,6 +1329,7 @@ pub(super) async fn prepare_shell_profile_files(
                 destination: path.clone(),
                 desired: Some(desired.into_bytes()),
                 unix_mode: mode,
+                reviewed_previous_bytes: None,
                 ownership: ShellProfileFileOwnershipV1::SentinelBlock,
                 previous_block_hash,
                 desired_block_hash,
@@ -1395,6 +1397,35 @@ pub(super) fn profile_transaction_paths<'a>(
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn self_uninstall_profile_files(
+        &self,
+    ) -> Result<Vec<ShellProfilePreparedFile>> {
+        let mut files = Vec::new();
+        for profile in self.managed_shell_profiles().await? {
+            check_managed_profile_parent(self.host(), &profile.path).await?;
+            let Some((bytes, unix_mode)) =
+                read_shell_profile_file(self.host(), &profile.path, false).await?
+            else {
+                continue;
+            };
+            anyhow::ensure!(
+                profile.matches(&bytes),
+                "Shell profile {} differs from the generated script; retry self uninstall",
+                profile.path.display()
+            );
+            files.push(ShellProfilePreparedFile {
+                destination: profile.path,
+                desired: None,
+                unix_mode,
+                reviewed_previous_bytes: Some(bytes),
+                ownership: ShellProfileFileOwnershipV1::WholeFile,
+                previous_block_hash: None,
+                desired_block_hash: None,
+            });
+        }
+        Ok(files)
+    }
+
     pub(in crate::runtime) async fn shell_file_claim_conflict(
         &self,
         paths: &[impl AsRef<Path>],
@@ -1431,6 +1462,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 }
 
+pub(super) async fn check_managed_profile_parent(
+    host: &impl FileSystemObservationHost,
+    path: &Path,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("managed Shell profile has no directory")?;
+    match host.metadata(parent).await {
+        Ok(metadata) if metadata.kind == FileKind::Directory => Ok(()),
+        Err(error) if error.is_not_found() => Ok(()),
+        Ok(_) => bail!(
+            "managed Shell profile directory is not a regular directory: {}",
+            parent.display()
+        ),
+        Err(error) => Err(error.into_anyhow("inspecting managed Shell profile directory")),
+    }
+}
+
 impl<H: FileSystemHost> CoreRuntime<H> {
     async fn prepare_shell_profile_reconciliation(
         &self,
@@ -1438,10 +1487,8 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         manifest_after: &ShellManifest,
         remove_all: bool,
         legacy_targets: &[String],
+        files: Vec<ShellProfilePreparedFile>,
     ) -> Result<Vec<ShellProfileReconciliation>> {
-        let files = self
-            .shell_profile_files_for_manifest(manifest_after, remove_all)
-            .await?;
         if files.is_empty() {
             return Ok(Vec::new());
         }

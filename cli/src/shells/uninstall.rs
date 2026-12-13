@@ -8,7 +8,7 @@ use shine_core::lifecycle::LifecycleOperation;
 use shine_core::lifecycle::LifecycleResultV1;
 #[cfg(test)]
 use shine_core::lifecycle::{LifecycleEffect, LifecycleStatus};
-use shine_core::runtime::{PlanningInputVersions, ShellPlanRequest};
+use shine_core::runtime::{PlanningInputVersions, RealHost, SelfUninstallCheck, ShellPlanRequest};
 
 pub async fn handle_uninstall_approved(
     config: &Config,
@@ -17,9 +17,21 @@ pub async fn handle_uninstall_approved(
     yes: bool,
 ) -> Result<()> {
     let mut renderer = TerminalRenderer::stdio();
-    handle_uninstall_with_reporter(config, target, dry_run, yes, &mut renderer)
+    handle_uninstall_with_reporter(config, target, dry_run, yes, None, &mut renderer)
         .await
         .and_then(|result| crate::uninstall::check_completion(&result, dry_run))
+}
+
+pub(crate) async fn uninstall_for_self_removal(
+    config: &Config,
+    yes: bool,
+    check: Box<dyn SelfUninstallCheck<RealHost>>,
+) -> Result<()> {
+    let mut renderer = TerminalRenderer::stdio();
+    let result =
+        handle_uninstall_with_reporter(config, None, false, yes, Some(check), &mut renderer)
+            .await?;
+    crate::uninstall::check_completion(&result, false)
 }
 
 #[cfg(test)]
@@ -29,7 +41,7 @@ pub(crate) async fn handle_uninstall_with_result(
     dry_run: bool,
 ) -> Result<LifecycleResultV1> {
     let mut renderer = TerminalRenderer::stdio();
-    handle_uninstall_with_reporter(config, target, dry_run, true, &mut renderer).await
+    handle_uninstall_with_reporter(config, target, dry_run, true, None, &mut renderer).await
 }
 
 async fn handle_uninstall_with_reporter(
@@ -37,25 +49,32 @@ async fn handle_uninstall_with_reporter(
     target: Option<&str>,
     dry_run: bool,
     yes: bool,
+    check: Option<Box<dyn SelfUninstallCheck<RealHost>>>,
     reporter: &mut dyn LifecycleReporter,
 ) -> Result<LifecycleResultV1> {
     for line in crate::config::presets_note_lines(config) {
         reporter.emit(PresentationEvent::stdout(line));
     }
-    if dry_run {
+    let target = target.map(str::to_string);
+    let core_report = if dry_run {
         reporter.emit(PresentationEvent::stdout(colors::dim(
             "[dry-run] No files will be modified.",
         )));
-    }
-    let reviewed = if dry_run {
-        None
+        let runtime = crate::core_runtime::from_config_for_cleanup(config).await?;
+        runtime
+            .preview_uninstall_shells(shine_core::runtime::ShellUninstallRequest {
+                target,
+                dry_run,
+                purge: true,
+            })
+            .await?
     } else {
-        crate::lifecycle_plan::review_plans(
+        let reviewed = crate::lifecycle_plan::review_plans(
             config,
             [crate::lifecycle_plan::LifecyclePlanRequest::shell(
                 ShellPlanRequest {
                     operation: LifecycleOperation::Uninstall,
-                    target: target.map(str::to_string),
+                    target,
                     force: false,
                     purge: true,
                     input_versions: PlanningInputVersions::default(),
@@ -67,15 +86,10 @@ async fn handle_uninstall_with_reporter(
         .await?
         .into_iter()
         .next()
-    };
-    let runtime = if let Some(reviewed) = &reviewed {
-        crate::lifecycle_plan::prepare_runtime(config, reviewed).await?
-    } else {
-        crate::core_runtime::from_config_for_cleanup(config).await?
-    };
-    let core_report = if let Some(reviewed) = reviewed {
-        if config.defer_shell_loaders {
-            crate::self_install::check_shell_removal(config, &runtime).await?;
+        .expect("one reviewed Shell uninstall Plan");
+        let mut runtime = crate::lifecycle_plan::prepare_runtime(config, &reviewed).await?;
+        if let Some(check) = check {
+            runtime = runtime.with_self_uninstall_check(check);
         }
         match crate::lifecycle_plan::execute_reviewed(
             config,
@@ -90,14 +104,6 @@ async fn handle_uninstall_with_reporter(
             shine_core::frontend::OperationDetails::ShellUninstall(report) => *report,
             _ => unreachable!("reviewed operation result type"),
         }
-    } else {
-        runtime
-            .preview_uninstall_shells(shine_core::runtime::ShellUninstallRequest {
-                target: target.map(str::to_string),
-                dry_run,
-                purge: true,
-            })
-            .await?
     };
     reporter.emit(PresentationEvent::stdout(output::summary_line_text(
         "Bin Links",
@@ -139,7 +145,7 @@ async fn handle_uninstall_with_reporter(
                 }
             )));
         }
-        if let Some(path) = &profile.managed_profile {
+        for path in &profile.managed_profiles {
             reporter.emit(PresentationEvent::stdout(format!(
                 "Shell profile ({}): {}",
                 crate::path_display::format_home(path, &config.home_dir),
@@ -452,6 +458,7 @@ mod tests {
             Some("utils/shine-env-export"),
             true,
             true,
+            None,
             &mut reporter,
         )
         .await
@@ -469,6 +476,7 @@ mod tests {
             Some("utils/shine-env-export"),
             false,
             true,
+            None,
             &mut reporter,
         )
         .await

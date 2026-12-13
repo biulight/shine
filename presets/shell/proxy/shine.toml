@@ -1,15 +1,14 @@
 description = "Proxy helper commands for the current shell session."
 
+[permission_defaults]
+schema_version = 1
+commands = ["yarn"]
+
 [[files]]
 source = "set_proxy.sh"
 target = "setproxy"
 needs_source = true
 platforms = ["unix"]
-
-[files.permissions]
-schema_version = 1
-network = [{ scope = "any" }]
-commands = ["lsof", "nc", "netstat", "telnet", "timeout"]
 
 [[files]]
 source = "uset_proxy.sh"
@@ -23,14 +22,8 @@ target = "setproxy"
 needs_source = true
 platforms = ["windows"]
 
-network = [{ scope = "any" }]
-commands = ["Get-NetTCPConnection", "Test-NetConnection"]
-
 [[files]]
 source = "uset_proxy.ps1"
 target = "usetproxy"
 needs_source = true
 platforms = ["windows"]
-
-[files.permissions]
-schema_version = 1

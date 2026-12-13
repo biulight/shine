@@ -99,35 +99,27 @@ pub(super) fn add_shell_typed_permissions(
 pub(super) fn add_shell_profile_permissions(
     context: &crate::runtime::RuntimeContext,
     permissions: &mut PermissionAccumulator,
-    paths: &[PathBuf],
+    path: &Path,
+    managed: bool,
 ) {
-    let managed_profile =
-        crate::runtime::managed_shell_profile_path(&context.shine_dir, context.shell);
-    for path in paths {
-        let rollback = managed_file_rollback_path(path);
-        for (access, effect) in [
-            (FilesystemAccessV1::Write, path),
-            (FilesystemAccessV1::Remove, path),
-            (FilesystemAccessV1::Write, &rollback),
-            (FilesystemAccessV1::Remove, &rollback),
-        ] {
+    use FilesystemPurposeV1::{Installation, Recovery, UserTarget};
+
+    let destination = review_path(context, path);
+    let (purpose, target) = if managed {
+        (Installation, "shell/profile".to_string())
+    } else {
+        (UserTarget, destination.clone())
+    };
+    let rollback = review_path(context, &managed_file_rollback_path(path));
+    for (path, purpose) in [(destination, purpose), (rollback, Recovery)] {
+        for access in [FilesystemAccessV1::Write, FilesystemAccessV1::Remove] {
             permissions.implicit_for(
                 PermissionV1::Filesystem {
                     access,
-                    path: review_path(context, effect),
+                    path: path.clone(),
                 },
-                if effect == &rollback {
-                    FilesystemPurposeV1::Recovery
-                } else if path == &managed_profile {
-                    FilesystemPurposeV1::Installation
-                } else {
-                    FilesystemPurposeV1::UserTarget
-                },
-                if path == &managed_profile {
-                    "shell/profile".to_string()
-                } else {
-                    review_path(context, path)
-                },
+                purpose,
+                &target,
             );
         }
     }

@@ -28,6 +28,10 @@ impl std::error::Error for SecretObservationUnavailable {}
 /// Read access to private receipts, journals, and keyed target fingerprints.
 pub trait SecretFileObservation: Send + Sync {
     fn observe(&self, path: &Path) -> Result<Option<SecretObservation>>;
+    /// Observe a candidate or rollback path without requiring a fingerprint key.
+    fn exists(&self, path: &Path) -> Result<bool> {
+        Ok(self.observe(path)?.is_some())
+    }
     fn state(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>>;
 }
 
@@ -73,7 +77,14 @@ impl Default for SecretStore {
 }
 impl SecretStore {
     pub fn load(io: &dyn SecretFileObservation) -> Result<Self> {
-        let Some(bytes) = io.state(STORE)? else {
+        Self::read_with(|name| io.state(name))
+    }
+
+    /// Read the private receipt without requiring access to installed secret files.
+    pub fn read_with(
+        read_state: impl FnOnce(&str) -> Result<Option<Zeroizing<Vec<u8>>>>,
+    ) -> Result<Self> {
+        let Some(bytes) = read_state(STORE)? else {
             return Ok(Self::default());
         };
         let state: Self =
@@ -168,6 +179,82 @@ pub(crate) fn source_version(
 }
 pub(crate) fn matches(entry: &SecretEntry, observation: &SecretObservation) -> bool {
     entry.fingerprint == observation.fingerprint && entry.permissions == observation.permissions
+}
+
+/// Read-only facts used by local inspection. Only the planner can authorize a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretFileState {
+    NotInstalled,
+    Manual,
+    Create,
+    Verify,
+    Current,
+    Update,
+    Modified,
+    Missing { auto_decrypt: bool },
+    Conflict,
+    RollbackOccupied,
+}
+
+impl SecretFileState {
+    pub(crate) fn diagnostic(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "app_secret_not_installed",
+            Self::Conflict => "app_secret_destination_conflict",
+            Self::Manual
+            | Self::Missing {
+                auto_decrypt: false,
+            } => "app_secret_manual_export",
+            Self::RollbackOccupied => "app_secret_rollback_occupied",
+            Self::Modified => "app_secret_user_modified",
+            Self::Current => "app_secret_current",
+            Self::Update => "app_secret_decrypt_update",
+            Self::Verify => "app_secret_adopt_only_if_equal",
+            Self::Create | Self::Missing { auto_decrypt: true } => "app_secret_decrypt_create",
+        }
+    }
+
+    pub(crate) fn unowned(exists: bool) -> Self {
+        if exists { Self::Verify } else { Self::Create }
+    }
+
+    pub(crate) fn owned(
+        entry: &SecretEntry,
+        current: Option<&SecretObservation>,
+        desired_version: Option<&str>,
+    ) -> Self {
+        match current {
+            None => Self::Missing {
+                auto_decrypt: desired_version.is_some(),
+            },
+            Some(observed) if !matches(entry, observed) => Self::Modified,
+            Some(_) if desired_version.is_some_and(|v| entry.source_version != v) => Self::Update,
+            Some(_) => Self::Current,
+        }
+    }
+}
+
+impl<H> CoreRuntime<H> {
+    pub(crate) fn secret_destination_conflict(
+        &self,
+        manifest: &crate::install::AppManifest,
+        store: &SecretStore,
+        category: &str,
+        file: &AppSecretFile,
+        target: &Path,
+        previous: Option<&SecretEntry>,
+    ) -> bool {
+        let key = path_key(target);
+        target.starts_with(&self.context().shine_dir)
+            || manifest
+                .entries
+                .iter()
+                .any(|e| e.claimed_paths().any(|p| path_key(p) == key))
+            || previous.is_some_and(|e| e.target != target)
+            || store.entries.iter().any(|e| {
+                path_key(&e.target) == key && (e.category != category || e.source != file.source)
+            })
+    }
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
@@ -925,9 +1012,16 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     pub(crate) async fn inspect_secret_files(
         &self,
         categories: &[AppCategory],
+        manifest: &crate::install::AppManifest,
         store: &SecretStore,
+        installed: &BTreeSet<String>,
     ) -> Result<Vec<crate::runtime::AppFileInspection>> {
         use crate::runtime::{AppFileInspection, InspectionChange, InspectionFileStatus as Status};
+        use SecretFileState as State;
+        if categories.iter().all(|c| c.secret_files.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let observer = self.secret_observer().ok_or(SecretObservationUnavailable)?;
         let mut result = Vec::new();
         for category in categories {
             for file in &category.secret_files {
@@ -936,19 +1030,41 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     .entries
                     .iter()
                     .find(|e| e.category == category.name && e.source == file.source);
-                let current = self.secret_observe(&destination).await?;
-                let status = match (entry, &current) {
-                    (None, _) => Status::NotInstalled,
-                    (Some(_), None) => Status::Missing,
-                    (Some(e), Some(o)) if !matches(e, o) => Status::UserModified,
-                    (Some(e), Some(_))
-                        if file.auto_decrypt
-                            && e.source_version
-                                != source_version(self.presets(), &category.name, file)? =>
-                    {
-                        Status::UpdateAvail
-                    }
-                    _ => Status::UpToDate,
+                let state = if !installed.contains(&category.name) {
+                    State::NotInstalled
+                } else if self.secret_destination_conflict(
+                    manifest,
+                    store,
+                    &category.name,
+                    file,
+                    &destination,
+                    entry,
+                ) {
+                    State::Conflict
+                } else if file.auto_decrypt && observer.exists(&rollback_path(&destination))? {
+                    State::RollbackOccupied
+                } else if let Some(entry) = entry {
+                    let version = file
+                        .auto_decrypt
+                        .then(|| source_version(self.presets(), &category.name, file))
+                        .transpose()?;
+                    State::owned(
+                        entry,
+                        observer.observe(&destination)?.as_ref(),
+                        version.as_deref(),
+                    )
+                } else if file.auto_decrypt {
+                    State::unowned(observer.exists(&destination)?)
+                } else {
+                    State::Manual
+                };
+                let status = match state {
+                    State::NotInstalled => Status::NotInstalled,
+                    State::Manual | State::Current => Status::UpToDate,
+                    State::Create | State::Verify | State::Update => Status::UpdateAvail,
+                    State::Missing { .. } => Status::Missing,
+                    State::Modified => Status::UserModified,
+                    State::Conflict | State::RollbackOccupied => Status::DestinationConflict,
                 };
                 result.push(AppFileInspection {
                     source_path: self.preset_source_path("app", &category.name, &file.source),
@@ -968,13 +1084,15 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     },
                     destination: Some(destination),
                     status,
+                    category_install_blocked: false,
+                    manual: None,
+                    secret: Some(state),
                     manifest_entry: None,
                     desired_content: None,
                     current_content: None,
-                    changes: if status == Status::UpdateAvail {
-                        vec![InspectionChange::ContentChanged]
-                    } else {
-                        Vec::new()
+                    changes: match state {
+                        State::Update => vec![InspectionChange::ContentChanged],
+                        _ => Vec::new(),
                     },
                     code_analysis: None,
                     generator_trust_sources: Default::default(),

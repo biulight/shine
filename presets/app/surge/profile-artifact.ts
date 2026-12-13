@@ -52,21 +52,69 @@ function joinLines(lines: Line[]): string {
 function sectionName(line: string): string | undefined {
   line = line.replace(/^\uFEFF/, "");
   if (!line.startsWith("[")) return undefined;
-  return line.trimEnd();
+  return line.replace(/[ \t]+(?:#|;|\/\/).*$/, "").trimEnd();
 }
 
-function includeParts(
+type Operand = { start: number; end: number; text: string };
+
+function includeOperands(line: string): Operand[] {
+  const prefix = /^#!include[ \t]+/.exec(line);
+  if (!prefix) return [];
+  const operands: Operand[] = [];
+  let start = prefix[0].length;
+  let quoted = false;
+  for (let i = start; i <= line.length; i++) {
+    const ch = line[i];
+    if (quoted && ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"') quoted = !quoted;
+    if (quoted) continue;
+    const comment = /[ \t]/.test(line[i - 1]!) &&
+      (ch === "#" || ch === ";" || line.startsWith("//", i));
+    if (i < line.length && ch !== "," && !comment) continue;
+
+    const field = line.slice(start, i);
+    const text = field.trim();
+    if (text) {
+      const offset = start + field.indexOf(text);
+      operands.push({ start: offset, end: offset + text.length, text });
+    }
+    if (comment) break;
+    start = i + 1;
+  }
+  if (quoted) throw new Error("unterminated quoted operand in Surge #!include");
+  return operands;
+}
+
+// Keep each surviving operand and its original preceding delimiter. Only the
+// edge where we insert or remove our file needs a different separator.
+function editInclude(
   line: string,
-): { prefix: string; operands: string[] } | undefined {
-  const match = /^(#!include[ \t]+)(.*)$/.exec(line);
-  if (!match) return undefined;
-  return {
-    prefix: match[1] ?? "#!include ",
-    operands: (match[2] ?? "")
-      .split(",")
-      .map((operand) => operand.trim())
-      .filter(Boolean),
-  };
+  operands: Operand[],
+  file: string,
+  action: "append" | "prepend" | "remove",
+): string {
+  const isManaged = (operand: Operand) => operand.text === file || operand.text === `"${file}"`;
+  const managed = operands.filter(isManaged);
+  const first = operands[0]!;
+  const last = operands[operands.length - 1]!;
+  if (action === "remove" && managed.length === 0) return line;
+  const correctEdge = action === "prepend" ? first : last;
+  if (action !== "remove" && managed.length === 1 && managed[0] === correctEdge) return line;
+
+  let body = "";
+  for (const [i, operand] of operands.entries()) {
+    if (isManaged(operand)) continue;
+    if (body) body += line.slice(operands[i - 1]!.end, operand.start);
+    body += operand.text;
+  }
+  const suffix = line.slice(last.end);
+  if (action === "remove" && !body) return suffix.trim() ? suffix : "";
+  if (action === "prepend") body = body ? `${file}, ${body}` : file;
+  if (action === "append") body = body ? `${body}, ${file}` : file;
+  return line.slice(0, first.start) + body + suffix;
 }
 
 function withoutLegacyGroupBlock(lines: Line[]): Line[] {
@@ -100,29 +148,15 @@ export function patchProfile(content: string, local: LocalFiles): string {
 
   const patched = lines.map((line) => {
     section = sectionName(line.text) ?? section;
-    const include = includeParts(line.text);
-    if (!include) return line;
-
-    const target = Object.values(targets).find(
-      (candidate) =>
-        candidate.section === section &&
-        local[
-          candidate.file === targets.proxies.file
-            ? "proxies"
-            : candidate.file === targets.groups.file
-              ? "groups"
-              : "rules"
-        ],
-    );
-    if (!target || completed.has(target.file)) return line;
-
-    const operands = include.operands.filter(
-      (operand) => operand !== target.file,
-    );
-    if (target === targets.rules) operands.unshift(target.file);
-    else operands.push(target.file);
+    const key = (Object.keys(targets) as (keyof LocalFiles)[])
+      .find((key) => local[key] && targets[key].section === section);
+    if (!key) return line;
+    const target = targets[key];
+    if (completed.has(target.file)) return line;
+    const operands = includeOperands(line.text);
+    if (!operands.length) return line;
     completed.add(target.file);
-    return { ...line, text: include.prefix + operands.join(", ") };
+    return { ...line, text: editInclude(line.text, operands, target.file, key === "rules" ? "prepend" : "append") };
   });
 
   const missing = Object.entries(targets)
@@ -140,21 +174,14 @@ export function unpatchProfile(content: string): string {
 
   for (const line of lines) {
     section = sectionName(line.text) ?? section;
-    const include = includeParts(line.text);
-    const target = Object.values(targets).find(
-      (candidate) => candidate.section === section,
-    );
-    if (!include || !target) {
+    const target = Object.values(targets).find((candidate) => candidate.section === section);
+    const operands = target ? includeOperands(line.text) : [];
+    if (!target || !operands.length) {
       result.push(line);
       continue;
     }
-
-    const operands = include.operands.filter(
-      (operand) => operand !== target.file,
-    );
-    if (operands.length > 0) {
-      result.push({ ...line, text: include.prefix + operands.join(", ") });
-    }
+    const text = editInclude(line.text, operands, target.file, "remove");
+    if (text) result.push({ ...line, text });
   }
 
   return joinLines(result);

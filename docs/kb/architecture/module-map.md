@@ -209,6 +209,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `cli/src/install_core/file_ops.rs` | Test-only compatibility coverage for Core host-backed copy, backup, and restore primitives |
 | `cli/src/install_core/manifest.rs` | Compatibility re-export of Core-owned `app-manifest.toml` types |
 | `core/src/install/` | App manifest, file ownership primitives, `jsonc-to-json`/`template`, and EOL helpers |
+| `core/src/install/json.rs` | Sorted pretty JSON output with exact numeric values for JSONC conversion and managed App files |
 
 `install_core` retains CLI manifest aliases and test-only file-operation compatibility coverage;
 execution primitives and transforms live in `core/src/install/`.

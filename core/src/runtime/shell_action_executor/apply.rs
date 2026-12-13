@@ -36,6 +36,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             && removals.is_empty()
             && legacy_removals.is_empty()
         {
+            // A receipt-only removal can still publish an empty manifest.
+            if let Some(check) = &self.self_uninstall_check {
+                check.check(self).await?;
+            }
             return Ok(None);
         }
         let operation_guard = self.host().acquire_privileged_operation().await?;
@@ -110,6 +114,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 })
             {
                 bail!("Shell operation journal permissions exceed the approved security Plan");
+            }
+        }
+        // A new program may have appeared while waiting for a lock or preparing resources.
+        if let Some(check) = &self.self_uninstall_check {
+            check.check(self).await?;
+            // Inventory verification can take time. Reject occupied rollback paths
+            // before starting any part of the transaction.
+            for action in &action_ir.actions {
+                if let ActionKindV1::ReconcileShellProfile { files, .. } = &action.kind {
+                    for file in files {
+                        self.check_profile_rollback(&file.rollback).await?;
+                    }
+                }
             }
         }
         let mut journal = ShellOperationJournalV1::new(action_ir, approval.clone());
@@ -275,6 +292,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     };
                     for prepared in files {
                         let file = &prepared.contract;
+                        if self.context().self_uninstall_shell_profiles {
+                            crate::runtime::shell::check_managed_profile_parent(
+                                self.host(),
+                                &file.destination,
+                            )
+                            .await?;
+                        }
                         let previous = observe_shell_file(self.host(), &file.destination).await?;
                         if file
                             .previous
@@ -286,6 +310,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             bail!("Shell profile changed before transactional reconciliation");
                         }
                         if file.previous.is_some() {
+                            if self.context().self_uninstall_shell_profiles {
+                                self.check_profile_rollback(&file.rollback).await?;
+                            }
                             self.host()
                                 .rename(&file.destination, &file.rollback)
                                 .await

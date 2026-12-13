@@ -505,10 +505,51 @@ impl BrokerSession {
         describe: bool,
         nonce: &str,
     ) -> Result<FileResult> {
-        use super::file_broker::{FilePolicy, descriptor};
+        use super::file_broker::{FilePolicyAction, FilePolicyChange, descriptor};
         self.claim_nonce(nonce).await?;
         let _operation = self.operation_lock.lock().await;
         let descriptor = descriptor(request)?;
+        if describe && self.mode == BrokerMode::EnrollTrusted {
+            let action = self
+                .enroll_update_policy
+                .as_deref()
+                .map_or(FilePolicyAction::Enroll, FilePolicyAction::Update);
+            let change = match FilePolicyChange::plan(
+                &self.policies,
+                action,
+                &self.ssh_target,
+                descriptor,
+            ) {
+                Ok(change) => change,
+                Err(error) => {
+                    self.display_local(format!(
+                        "File policy enrollment refused: {}\n",
+                        escape_display(&error.to_string())
+                    ))
+                    .await?;
+                    bail!("file policy enrollment refused; check the local SSH terminal");
+                }
+            };
+            if change.already_enrolled(&self.config).await? {
+                self.display_local(format!(
+                    "File policy {} is current for SSH target {}\n",
+                    change.name(),
+                    escape_display(&self.ssh_target)
+                ))
+                .await?;
+                return Ok(FileResult::Description(
+                    "file policy is current; no changes made".into(),
+                ));
+            }
+            let review = escape_multiline(&change.review()?);
+            let _confirmation = self.confirm_prompt(format!(
+                "{review}\nMigrate file policies to version 2 and save this exact request? [y/N] "
+            )).await?;
+            let name = change.apply(&self.config).await?;
+            return Ok(FileResult::Description(format!(
+                "saved file policy {name}; reconnect to release files"
+            )));
+        }
         let matches = self
             .policies
             .file_policies
@@ -524,59 +565,17 @@ impl BrokerSession {
             escape_multiline(&serde_json::to_string_pretty(&request.descriptor()?)?)
         );
         if describe {
-            match self.mode {
-                BrokerMode::Serve => bail!("file descriptions require an inspect/enroll session"),
-                BrokerMode::Inspect => {
-                    self.display_local(format!(
-                        "{details}\nExact policy matches: {}",
-                        matches.len()
-                    ))
-                    .await?;
-                    return Ok(FileResult::Description(
-                        "file release inspected; no plaintext released".into(),
-                    ));
-                }
-                BrokerMode::EnrollTrusted => {
-                    let name = self.enroll_update_policy.clone().unwrap_or_else(|| {
-                        format!("files-{}", &sha256_hex(descriptor.as_bytes())[..16])
-                    });
-                    let candidate = FilePolicy {
-                        name: name.clone(),
-                        ssh_target: self.ssh_target.clone(),
-                        descriptor,
-                    };
-                    let previous = self
-                        .policies
-                        .file_policies
-                        .iter()
-                        .find(|p| p.name == name)
-                        .cloned();
-                    if self.enroll_update_policy.is_some() && previous.is_none() {
-                        bail!("file policy to update does not exist");
-                    }
-                    let old = previous
-                        .as_ref()
-                        .map(|p| p.descriptor.as_str())
-                        .unwrap_or("(new policy)");
-                    let _confirmation = self.confirm_prompt(format!("{details}\nPrevious binding: {}\nMigrate file policies to version 2 and save this exact request? [y/N] ", escape_multiline(old))).await?;
-                    let path = self.config.shine_dir().join("ssh-secret-broker.lock");
-                    use shine_core::runtime::FileSystemHost;
-                    let _guard = shine_core::runtime::RealHost
-                        .acquire_operation_lock(&path)
-                        .await?;
-                    let mut store = broker::load_store(&self.config).await?;
-                    if store.file_policies.iter().find(|p| p.name == name) != previous.as_ref() {
-                        bail!("file policy changed after review");
-                    }
-                    store.version = 2;
-                    store.file_policies.retain(|p| p.name != name);
-                    store.file_policies.push(candidate);
-                    broker::store::save_store(&self.config, &store).await?;
-                    return Ok(FileResult::Description(format!(
-                        "saved file policy {name}; reconnect to release files"
-                    )));
-                }
+            if self.mode != BrokerMode::Inspect {
+                bail!("file descriptions require an inspect/enroll session");
             }
+            self.display_local(format!(
+                "{details}\nExact policy matches: {}",
+                matches.len()
+            ))
+            .await?;
+            return Ok(FileResult::Description(
+                "file release inspected; no plaintext released".into(),
+            ));
         }
         if self.mode != BrokerMode::Serve {
             bail!("inspect/enroll sessions cannot release files");

@@ -77,18 +77,18 @@ shine update app/surge --run-generators --diff
 [信任授权](#生命周期钩子)。检查不会安装文件或运行应用后续操作；请先解决失败或未完成的检查，
 再依赖其结果。要检查所有已安装 App 类别，可用 `shine update --run-generators`。
 
-要安装新生成的内容：
+刷新已安装的文件时，可选择整个类别，或指定预设中源文件的相对路径。刷新失败会保留上次成功生成的内容。
+只有确定要覆盖本地修改时才加 `--force`。
 
-```bash
-shine app refresh <CATEGORY>
-shine app refresh <CATEGORY> <SOURCE_FILE>
-```
+| 范围 | 命令 |
+| --- | --- |
+| 整个类别 | `shine app refresh <CATEGORY>` |
+| 单个文件 | `shine app refresh <CATEGORY> <SOURCE_FILE>` |
 
-按需选择整个类别或单个文件。`SOURCE_FILE` 是预设列出的源文件相对路径。新增文件需要先执行
-`shine app install <CATEGORY>` 才能刷新。失败时保留上次成功内容；本地修改也会保留，除非添加 `--force`。
+使用 `shine app install <CATEGORY>` 添加新文件前，请检查该类别中**所有生成器**的输入。
+缺少输入时，安装可能会用预设中的静态文件覆盖已有的生成文件。
 
-自动生成器也可在安装和升级时运行；手动生成器在安装、显式检查或刷新时运行，不随日常升级执行。
-使用 `--replace-managed` 重新安装时也可能运行它们。只有符合预设启用条件的生成器才会执行。
+安装时可以运行自动和手动生成器，日常升级只运行自动生成器。需要重新运行手动生成器时，请使用 `refresh`。
 
 ### 将配置接入应用 {#构建辅助资源}
 

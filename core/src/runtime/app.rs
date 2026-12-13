@@ -1,8 +1,7 @@
 #[cfg(test)]
 mod privileged_tests;
 use super::managed_json::{
-    installed_json_hash, managed_json_hash, managed_json_payload, parse_json_object,
-    serialize_json_object,
+    installed_json_hash, managed_json_hash, merge_managed_json_bytes, remove_managed_json_bytes,
 };
 mod artifact;
 mod assessment;
@@ -46,7 +45,6 @@ use crate::runtime::{
 };
 use crate::trust::TrustCapabilityV1;
 use anyhow::{Context, Result, bail};
-use serde_json::Map as JsonMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::path::PathBuf;
@@ -192,6 +190,12 @@ pub struct AppGenerator {
 }
 
 impl AppGenerator {
+    /// Called on the selected generator. Selection still uses key presence for compatibility.
+    pub(super) fn refresh_input_missing(&self, env: &BTreeMap<String, String>) -> bool {
+        env.get(&self.when_env)
+            .is_none_or(|value| value.trim().is_empty())
+    }
+
     pub(super) fn selected(&self, env: &BTreeMap<String, String>) -> &Self {
         if !env.contains_key(&self.when_env)
             && let Some(fallback) = self.fallback.as_deref()
@@ -864,21 +868,14 @@ async fn install_json_merge(
     if managed_keys.is_empty() && current.is_none() {
         return Ok(InstallOutcome::AlreadyManaged);
     }
-    let managed = managed_json_payload(source, managed_keys)?;
-    let hash = hash_content(&serialize_json_object(&managed)?);
-    let mut destination_object = match current {
-        Some(existing) => {
-            if installed_json_hash(existing, managed_keys)? == Some(hash) {
-                return Ok(InstallOutcome::AlreadyManaged);
-            }
-            parse_json_object(existing, "json-merge: destination must be a JSON object")?
-        }
-        None => JsonMap::new(),
-    };
-    for (key, value) in managed {
-        destination_object.insert(key, value);
+    let hash = managed_json_hash(source, managed_keys)?;
+    if let Some(existing) = current
+        && installed_json_hash(existing, managed_keys)? == Some(hash)
+    {
+        return Ok(InstallOutcome::AlreadyManaged);
     }
-    host.write_atomic(destination, &serialize_json_object(&destination_object)?)
+    let merged = merge_managed_json_bytes(current, source, managed_keys)?;
+    host.write_atomic(destination, &merged)
         .await
         .map_err(|error| error.into_anyhow("writing merged App JSON"))?;
     Ok(InstallOutcome::Installed { hash })
@@ -906,11 +903,8 @@ async fn uninstall_json_merge(
     if user_modified && !force {
         return Ok(UninstallOutcome::UserModified);
     }
-    let mut root = parse_json_object(&existing, "json-merge: destination must be a JSON object")?;
-    for key in managed_keys {
-        root.remove(key);
-    }
-    host.write_atomic(&entry.destination, &serialize_json_object(&root)?)
+    let remaining = remove_managed_json_bytes(&existing, managed_keys)?;
+    host.write_atomic(&entry.destination, &remaining)
         .await
         .map_err(|error| error.into_anyhow("writing App JSON destination"))?;
     Ok(if user_modified {

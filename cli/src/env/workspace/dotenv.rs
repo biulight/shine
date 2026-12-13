@@ -208,6 +208,13 @@ pub(super) fn render_dotenv(values: &BTreeMap<String, String>) -> Result<Zeroizi
                 "{key} contains a dollar sign or carriage return that cannot be exported portably to dotenv; use `shine env run` for this value"
             );
         }
+        // Bun treats the closing single quote or backtick as escaped after an odd run.
+        let trailing_backslashes = value.len() - value.trim_end_matches('\\').len();
+        if !trailing_backslashes.is_multiple_of(2) {
+            bail!(
+                "{key} ends with an odd number of backslashes and cannot be exported portably to dotenv. Use `shine env run` instead."
+            );
+        }
         let quote = if !value.contains(['"', '\\']) {
             '"'
         } else if !value.contains('\'') {
@@ -235,7 +242,7 @@ pub(super) async fn init_from_dotenv_at(
     dry_run: bool,
 ) -> Result<()> {
     let modes = dotenv_modes(root, requested_modes)?;
-    let sources = dotenv_sources(root, &modes);
+    let mut sources = dotenv_sources(root, &modes);
     let mut planned = Vec::new();
     let requested_secrets: BTreeSet<_> = secrets.iter().cloned().collect();
     for key in &requested_secrets {
@@ -243,10 +250,9 @@ pub(super) async fn init_from_dotenv_at(
     }
     let mut seen_keys = BTreeSet::new();
 
+    sources.retain(|(input, _)| input.is_file());
+    check_dotenv_destinations(root, &sources)?;
     for (input, output) in sources {
-        if !input.is_file() {
-            continue;
-        }
         let contents = tokio::fs::read_to_string(&input)
             .await
             .with_context(|| format!("reading {}", input.display()))?;
@@ -323,6 +329,31 @@ pub(super) async fn init_from_dotenv_at(
     }
     if !requested_secrets.is_empty() {
         println!("Run `shine env secret seal` after configuring an encryption recipient.");
+    }
+    Ok(())
+}
+
+fn check_dotenv_destinations(root: &Path, sources: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let mut entries = BTreeSet::new();
+    for (index, (input, output)) in sources.iter().enumerate() {
+        let Some((other_input, other_output)) = sources[..index]
+            .iter()
+            .find(|(_, other)| other.as_os_str().eq_ignore_ascii_case(output.as_os_str()))
+        else {
+            continue;
+        };
+        // Both input lookups succeeded. Their outputs add the same suffix in this
+        // directory, so only two distinct directory entries justify two writes.
+        if entries.is_empty() {
+            for entry in std::fs::read_dir(root).context("checking dotenv source names")? {
+                entries.insert(entry?.path());
+            }
+        }
+        if !entries.contains(input) || !entries.contains(other_input) {
+            bail!(
+                "conflicting dotenv import destinations {other_output:?} and {output:?}. Use one spelling for the mode."
+            );
+        }
     }
     Ok(())
 }

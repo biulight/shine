@@ -54,35 +54,9 @@ impl SessionContext {
     }
 }
 
-/// True if the user already configured ssh connection multiplexing themselves,
-/// in which case shine must not inject its own `ControlMaster`/`ControlPath`
-/// (doing so would fight their settings). Scans for a `-o ControlMaster=`/
-/// `-o ControlPath=` option in either the split (`-o`, `ControlPath=…`) or
-/// glued (`-oControlPath=…`) forms ssh accepts.
-pub fn user_set_control_options(ssh_options: &[String]) -> bool {
-    ssh_options.iter().any(|opt| {
-        let body = opt.strip_prefix("-o").filter(|rest| !rest.is_empty());
-        let value = body.unwrap_or(opt.as_str()).trim();
-        let lower = value.to_ascii_lowercase();
-        lower.starts_with("controlmaster") || lower.starts_with("controlpath")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn detects_only_ssh_control_options() {
-        for (args, expected) in [
-            (&["-o", "ControlPath=/tmp/x", "dev"][..], true),
-            (&["-oControlMaster=auto"][..], true),
-            (&["-p", "2222", "-oPort=22"][..], false),
-        ] {
-            let options: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
-            assert_eq!(user_set_control_options(&options), expected, "{args:?}");
-        }
-    }
 
     #[tokio::test]
     async fn round_trips_through_toml() {

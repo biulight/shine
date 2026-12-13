@@ -134,6 +134,102 @@ fn assert_update(inspection: &AppInspection, changes: &[InspectionChange]) {
 }
 
 #[tokio::test]
+async fn secret_inspection_selects_upgrade_without_opening_unowned_content() {
+    use crate::runtime::secret_files::{SecretFileObservation, SecretObservation};
+    use zeroize::Zeroizing;
+
+    struct NoReceipts(Option<PathBuf>);
+    impl SecretFileObservation for NoReceipts {
+        fn state(&self, _: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Ok(None)
+        }
+        fn exists(&self, path: &Path) -> Result<bool> {
+            Ok(self.0.as_deref() == Some(path))
+        }
+        fn observe(&self, _: &Path) -> Result<Option<SecretObservation>> {
+            panic!("unowned plaintext must not be fingerprinted during inspection")
+        }
+    }
+    let base = static_runtime(b"");
+    let home = &base.context().home_dir;
+    let workspace = b"version=3\n[env]\ndefault_mode='prod'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='key'\n";
+    let configured = |auto: bool, present| {
+        let metadata = format!(
+            "metadata_schema_version=3\ndest='~/dest'\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='prod'\nauto_decrypt={auto}\n"
+        );
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("app/sample/shine.toml", metadata.into_bytes())
+            .file("app/sample/shine.workspace.toml", workspace.to_vec())
+            .file("app/sample/key.enc", b"cipher".to_vec())
+            .build();
+        FrontendService::new(
+            CoreRuntime::new(base.host().clone(), base.context().clone(), snapshot)
+                .with_secret_file_observer(std::sync::Arc::new(NoReceipts(present))),
+        )
+    };
+    let automatic = configured(true, None);
+    let before = automatic.inspect_apps(vec![]).await.unwrap();
+    assert!(
+        before
+            .files
+            .iter()
+            .all(|file| file.status == InspectionFileStatus::NotInstalled)
+    );
+    assert!(before.lifecycle.outcomes.is_empty());
+    seed_copy(
+        &base,
+        "shine.workspace.toml",
+        "dest",
+        workspace,
+        Some(workspace),
+    )
+    .await;
+    let manual = configured(false, None);
+    let manual_file = manual
+        .inspect_apps(vec![])
+        .await
+        .unwrap()
+        .files
+        .into_iter()
+        .find(|file| file.secret.is_some())
+        .unwrap();
+    assert_eq!(manual_file.status, InspectionFileStatus::UpToDate);
+    assert_eq!(app_update_operation(&manual_file), None);
+    for existing in [false, true] {
+        let automatic = configured(true, existing.then(|| home.join("dest/key")));
+        let result = automatic.inspect_apps(vec![]).await.unwrap();
+        let secret = result.files.iter().find(|f| f.secret.is_some()).unwrap();
+        assert_eq!(
+            app_update_operation(secret),
+            Some(InspectionOperationV1::Upgrade)
+        );
+        assert!(secret.desired_content.is_none() && secret.current_content.is_none());
+        let outcome = result
+            .lifecycle
+            .outcomes
+            .iter()
+            .find(|o| o.resource.as_deref() == Some("secret:key"))
+            .unwrap();
+        assert_eq!(outcome.status, LifecycleStatus::Pending);
+        assert_eq!(outcome.effects.is_empty(), existing);
+        assert_eq!(
+            outcome.diagnostic_codes,
+            [if existing {
+                "app_secret_adopt_only_if_equal"
+            } else {
+                "app_secret_decrypt_create"
+            }]
+        );
+    }
+    let automatic = configured(true, Some(home.join("dest/key.shine.secret.rollback")));
+    let result = automatic.inspect_apps(vec![]).await.unwrap();
+    let file = result.files.iter().find(|f| f.secret.is_some()).unwrap();
+    assert_eq!(file.status, InspectionFileStatus::DestinationConflict);
+    assert_eq!(app_update_operation(file), None);
+    assert!(file.category_install_blocked);
+}
+
+#[tokio::test]
 async fn app_entry_status_reports_missing_when_destination_absent() {
     let runtime = static_runtime(b"hello");
     seed_copy(&runtime, "dest.txt", "dest", b"hello", None).await;
@@ -288,24 +384,23 @@ async fn manual_generator_destination_move_preserves_installed_snapshot() {
         Some(b"generated snapshot".as_slice())
     );
     assert!(file.desired_content.is_none());
-    assert!(file.changes.is_empty());
+    assert_eq!(
+        file.changes,
+        [InspectionChange::DestinationRelocated {
+            from: old,
+            to: runtime.context().home_dir.join("new/dest.txt"),
+        }]
+    );
     assert_eq!(app_update_operation(file), None);
 }
 
-#[tokio::test]
-async fn explicit_manual_evaluation_keeps_refresh_identity_and_receipt_unchanged() {
-    use crate::runtime::FileSystemObservationHost;
-    let runtime = manual_runtime();
-    let old = seed_copy(&runtime, "dest.txt", "old", b"previous", Some(b"previous")).await;
-    let receipt_path = runtime.context().shine_dir.join("app-manifest.toml");
-    let receipt = runtime.host().read(&receipt_path).await.unwrap();
-    let before = runtime.host().operations().len();
+async fn evaluate_manual(runtime: &CoreRuntime<InMemoryHost>) -> AppInspection {
     runtime.host().queue_process_output(Ok(ProcessOutput {
         exit_code: Some(0),
-        stdout: b"next".to_vec(),
+        stdout: br#"{"managed":2,"other":3}"#.to_vec(),
         ..Default::default()
     }));
-    let result = service(&runtime)
+    service(runtime)
         .inspect_apps_with_options(
             AppInspectionOptions {
                 run_generators: true,
@@ -314,18 +409,311 @@ async fn explicit_manual_evaluation_keeps_refresh_identity_and_receipt_unchanged
             &mut crate::runtime::NullObserver,
         )
         .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn explicit_manual_evaluation_requires_a_matching_receipt_for_refresh() {
+    for (source, operation, diagnostic) in [
+        (
+            "dest.txt",
+            InspectionOperationV1::Refresh,
+            "app_manual_refresh_required",
+        ),
+        (
+            "other.txt",
+            InspectionOperationV1::Install,
+            "app_manual_install_required",
+        ),
+    ] {
+        let runtime = manual_runtime();
+        seed_copy(&runtime, source, "new", b"previous", Some(b"previous")).await;
+        let result = evaluate_manual(&runtime).await;
+        assert_eq!(app_update_operation(&result.files[0]), Some(operation));
+        assert_eq!(result.report.items[0].operations, [operation]);
+        assert_eq!(dest_file_outcome(&result).diagnostic_codes, [diagnostic]);
+    }
+}
+
+#[tokio::test]
+async fn manual_install_advice_accounts_for_the_whole_category() {
+    let runtime = runtime(
+        "~/new",
+        r#"[[files]]
+source = 'dest.txt'
+generator = { script = 'gen.sh', when_env = 'ENABLE', env = [{ source = 'ENABLE', sensitivity = 'plain' }], auto = false }
+[[files]]
+source = 'installed.txt'
+generator = { script = 'gen.sh', when_env = 'OLD_TRIGGER', env = [{ source = 'OLD_TRIGGER', sensitivity = 'secret' }], auto = false }"#,
+        &[
+            ("dest.txt", b"new"),
+            ("installed.txt", b"fallback"),
+            ("gen.sh", b"echo next"),
+        ],
+    );
+    seed_copy(&runtime, "installed.txt", "new", b"old", Some(b"old")).await;
+    let result = evaluate_manual(&runtime).await;
+    assert!(result.report.items.iter().all(|i| i.operations.is_empty()));
+    let added = result
+        .lifecycle
+        .outcomes
+        .iter()
+        .find(|o| o.resource.as_deref() == Some("dest.txt"))
         .unwrap();
     assert_eq!(
-        app_update_operation(&result.files[0]),
-        Some(InspectionOperationV1::Refresh)
+        added.diagnostic_codes,
+        ["app_install_generator_input_required"]
+    );
+    assert!(added.effects.is_empty());
+    assert!(
+        !serde_json::to_string(&result.report)
+            .unwrap()
+            .contains("OLD_TRIGGER")
+    );
+}
+
+fn manual_json_runtime(strategy: &str) -> CoreRuntime<InMemoryHost> {
+    runtime(
+        "~/new",
+        &format!(
+            "[[files]]\nsource='dest.txt'\n{strategy}\ngenerator = {{ script = 'gen.sh', when_env = 'ENABLE', env = [{{ source = 'ENABLE', sensitivity = 'plain' }}], auto = false }}\n"
+        ),
+        &[("dest.txt", b"{}"), ("gen.sh", b"echo next")],
+    )
+}
+
+#[tokio::test]
+async fn manual_refresh_respects_strategy_conflicts_before_json_review() {
+    let merge = "install_mode='json-merge'\nmanaged_keys=['managed','other']";
+    let recorded = AppInstallStrategy::JsonMerge {
+        managed_keys: vec!["managed".into()],
+        personal_keys: Default::default(),
+    };
+    for (desired, previous, code) in [
+        (
+            merge,
+            AppInstallStrategy::Copy,
+            "app_strategy_backup_requires_restore",
+        ),
+        ("", recorded.clone(), "app_strategy_unowned_json"),
+        (merge, recorded, "app_strategy_json_key_occupied"),
+    ] {
+        let runtime = manual_json_runtime(desired);
+        let dest = runtime.context().home_dir.join("new/dest.txt");
+        let bytes = br#"{"managed":1,"other":99}"#;
+        let hash = installed_strategy_hash(&previous, bytes).unwrap().unwrap();
+        let backup = previous.is_copy();
+        seed(&runtime, "dest.txt", &dest, previous, hash, Some(bytes)).await;
+        if backup {
+            let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
+                .await
+                .unwrap();
+            manifest.entries[0].backup = Some(dest.with_extension("bak"));
+            manifest
+                .save(runtime.host(), &runtime.context().shine_dir)
+                .await
+                .unwrap();
+        }
+        let result = evaluate_manual(&runtime).await;
+        assert!(result.report.items[0].operations.is_empty());
+        let outcome = dest_file_outcome(&result);
+        assert_eq!(outcome.diagnostic_codes, [code]);
+        assert!(outcome.effects.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn manual_personal_only_json_has_no_content_to_refresh_or_move() {
+    for directory in ["new", "old"] {
+        let mut runtime = manual_json_runtime("install_mode='json-merge'\nmanaged_keys=['other']");
+        runtime.context_mut_for_test().env.clear();
+        let dest = runtime.context().home_dir.join(directory).join("dest.txt");
+        seed(
+            &runtime,
+            "dest.txt",
+            &dest,
+            AppInstallStrategy::JsonMerge {
+                managed_keys: Vec::new(),
+                personal_keys: BTreeSet::from(["other".into()]),
+            },
+            hash_content(b"{}"),
+            None,
+        )
+        .await;
+        for result in [inspect(&runtime).await, evaluate_manual(&runtime).await] {
+            let file = &result.files[0];
+            assert_eq!(file.assessment_diagnostic, Some("app_personal_keys_only"));
+            let outcome = dest_file_outcome(&result);
+            if directory == "old" {
+                assert_eq!(
+                    result.report.items[0].operations,
+                    [InspectionOperationV1::Upgrade]
+                );
+                assert_eq!(outcome.effects, [LifecycleEffect::ReceiptWritePreviewed]);
+            } else {
+                assert!(!file.category_install_blocked);
+                assert_eq!(file.status, InspectionFileStatus::UpToDate);
+                assert!(outcome.effects.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_manual_evaluation_selects_enabled_fallback_without_exposing_inputs() {
+    let mut runtime = runtime(
+        "~/new",
+        r#"[[files]]
+source = 'dest.txt'
+[files.generator]
+script = 'primary.sh'
+when_env = 'PRIMARY'
+env = [{ source = 'PRIMARY', sensitivity = 'secret' }]
+auto = false
+[files.generator.fallback]
+script = 'fallback.sh'
+when_env = 'ENABLE'
+env = [{ source = 'ENABLE', sensitivity = 'plain' }]
+auto = false"#,
+        &[
+            ("dest.txt", b"placeholder"),
+            ("primary.sh", b"exit 1"),
+            ("fallback.sh", b"echo next"),
+        ],
+    );
+    runtime
+        .context_mut_for_test()
+        .env
+        .insert("ENABLE".into(), "private-input".into());
+    seed_copy(&runtime, "dest.txt", "new", b"previous", Some(b"previous")).await;
+    let result = evaluate_manual(&runtime).await;
+    let file = &result.files[0];
+    assert_eq!(
+        file.code_analysis.as_ref().unwrap().script.as_deref(),
+        Some("fallback.sh")
     );
     assert_eq!(
+        app_update_operation(file),
+        Some(InspectionOperationV1::Refresh)
+    );
+    assert!(
+        !serde_json::to_string(&result.report)
+            .unwrap()
+            .contains("private-input")
+    );
+    assert!(
+        !serde_json::to_string(&result.lifecycle)
+            .unwrap()
+            .contains("private-input")
+    );
+    // A present primary key still wins selection. Its blank value blocks refresh.
+    runtime
+        .context_mut_for_test()
+        .env
+        .insert("PRIMARY".into(), "  ".into());
+    let before = runtime.host().operations().len();
+    let blocked = evaluate_manual(&runtime).await;
+    assert_eq!(
+        blocked.files[0].status,
+        InspectionFileStatus::GeneratorNotEvaluated
+    );
+    assert!(blocked.report.items[0].operations.is_empty());
+    assert!(
+        runtime.host().operations()[before..]
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+}
+
+#[tokio::test]
+async fn explicit_manual_evaluation_preserves_modification_and_conflict_priority() {
+    let runtime = manual_runtime();
+    seed_copy(&runtime, "dest.txt", "old", b"previous", Some(b"edited")).await;
+    let modified = evaluate_manual(&runtime).await;
+    assert_eq!(modified.files[0].status, InspectionFileStatus::UserModified);
+    assert!(modified.report.items[0].operations.is_empty());
+    runtime.host().put_file(
+        runtime.context().home_dir.join("new/dest.txt"),
+        b"occupied".to_vec(),
+    );
+    let conflict = evaluate_manual(&runtime).await;
+    assert_eq!(
+        conflict.files[0].status,
+        InspectionFileStatus::DestinationConflict
+    );
+    assert!(conflict.report.items[0].operations.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_manual_evaluation_without_trigger_never_compares_static_bytes() {
+    for (input, bytes) in [
+        (None, b"previous".as_slice()),
+        (None, b"fallback"),
+        (Some(""), b"previous"),
+        (Some(" \t "), b"previous"),
+    ] {
+        let mut runtime = manual_runtime();
+        runtime.context_mut_for_test().env.clear();
+        if let Some(value) = input {
+            runtime
+                .context_mut_for_test()
+                .env
+                .insert("ENABLE".into(), value.into());
+        }
+        seed_copy(&runtime, "dest.txt", "new", bytes, Some(bytes)).await;
+        let before = runtime.host().operations().len();
+        let result = evaluate_manual(&runtime).await;
+        let file = &result.files[0];
+        assert_eq!(file.status, InspectionFileStatus::GeneratorNotEvaluated);
+        assert_eq!(
+            file.assessment_diagnostic,
+            Some("app_generator_trigger_missing")
+        );
+        assert!(file.desired_content.is_none() && file.changes.is_empty());
+        assert!(file.code_analysis.is_none());
+        assert!(result.report.items[0].operations.is_empty());
+        assert_eq!(
+            dest_file_outcome(&result).diagnostic_codes,
+            ["app_generator_trigger_missing"]
+        );
+        assert!(dest_file_outcome(&result).effects.is_empty());
+        assert!(
+            runtime.host().operations()[before..]
+                .iter()
+                .all(|op| matches!(op, HostOperation::Read(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_manual_evaluation_reports_relocation_without_refresh_or_writes() {
+    use crate::runtime::FileSystemObservationHost;
+    let runtime = manual_runtime();
+    let old = seed_copy(&runtime, "dest.txt", "old", b"previous", Some(b"previous")).await;
+    let receipt_path = runtime.context().shine_dir.join("app-manifest.toml");
+    let receipt = runtime.host().read(&receipt_path).await.unwrap();
+    let before = runtime.host().operations().len();
+    let result = evaluate_manual(&runtime).await;
+    let new = runtime.context().home_dir.join("new/dest.txt");
+    assert_update(
+        &result,
+        &[
+            InspectionChange::DestinationRelocated {
+                from: old.clone(),
+                to: new.clone(),
+            },
+            InspectionChange::ContentChanged,
+        ],
+    );
+    assert!(result.report.items[0].operations.is_empty());
+    assert!(dest_file_outcome(&result).effects.is_empty());
+    assert_eq!(app_update_operation(&result.files[0]), None);
+    assert_eq!(
         result.lifecycle.outcomes[0].diagnostic_codes,
-        ["app_manual_refresh_required"]
+        ["app_manual_destination_changed"]
     );
     assert_eq!(runtime.host().read(&old).await.unwrap(), b"previous");
     assert_eq!(runtime.host().read(&receipt_path).await.unwrap(), receipt);
-    let new = runtime.context().home_dir.join("new/dest.txt");
     assert!(runtime.host().read(&new).await.unwrap_err().is_not_found());
     let protected = [&old, &new, &receipt_path];
     assert!(!runtime.host().operations()[before..].iter().any(|op| {

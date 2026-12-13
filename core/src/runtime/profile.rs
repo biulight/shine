@@ -3,7 +3,10 @@ use crate::runtime::{CoreRuntime, FileSystemHost, ShellType};
 use crate::shell_quote::posix_single_quote as single_quote;
 use crate::shell_quote::powershell_single_quote_contents;
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub const SHELL_SENTINEL_START: &str = "# >>> shine >>>";
 pub const SHELL_SENTINEL_END: &str = "# <<< shine <<<";
@@ -23,7 +26,7 @@ pub struct ShellConfigUpdate {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellProfileRemoval {
     pub config_paths: Vec<PathBuf>,
-    pub managed_profile: Option<PathBuf>,
+    pub managed_profiles: Vec<PathBuf>,
     /// Profiles rewritten to retain commands outside a targeted uninstall.
     pub refreshed_paths: Vec<PathBuf>,
 }
@@ -49,19 +52,39 @@ fn home_relative_path(path: &Path, home_dir: &Path) -> String {
     }
 }
 
-impl<H: super::FileSystemHost + super::PrivilegedFileSystemHost> super::CoreRuntime<H> {
-    pub async fn matches_managed_shell_profile(&self, bytes: &[u8]) -> Result<bool> {
+pub struct ManagedShellProfile {
+    pub path: PathBuf,
+    generated: Vec<String>,
+}
+
+impl ManagedShellProfile {
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        self.generated
+            .iter()
+            .any(|generated| crate::install::eol_eq(bytes, generated.as_bytes()))
+    }
+}
+
+impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
+    pub async fn managed_shell_profiles(&self) -> Result<Vec<ManagedShellProfile>> {
         let ctx = self.context();
         let commands = self.installed_shell_source_commands(None).await?;
-        // A shared profile may have been installed using another shell.
-        Ok(ShellType::ALL
+        let mut profiles = BTreeMap::<_, Vec<_>>::new();
+        for shell in ShellType::ALL {
+            profiles
+                .entry(managed_shell_profile_path(&ctx.shine_dir, shell))
+                .or_default()
+                .push(managed_profile_snippet(
+                    shell,
+                    &ctx.bin_dir,
+                    &ctx.home_dir,
+                    &commands,
+                ));
+        }
+        Ok(profiles
             .into_iter()
-            .filter(|shell| managed_profile_filename(*shell) == managed_profile_filename(ctx.shell))
-            .any(|shell| {
-                let generated =
-                    managed_profile_snippet(shell, &ctx.bin_dir, &ctx.home_dir, &commands);
-                crate::install::eol_eq(bytes, generated.as_bytes())
-            }))
+            .map(|(path, generated)| ManagedShellProfile { path, generated })
+            .collect())
     }
 }
 

@@ -1,5 +1,7 @@
 //! Bounded binary-file release over the existing authenticated control channel.
 use super::protocol;
+use crate::env::broker::{self, PolicyStore};
+use crate::output::escape_controls;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,157 @@ pub struct FilePolicy {
     pub ssh_target: String,
     /// Canonical JSON containing source hashes and exact public release facts.
     pub descriptor: String,
+}
+
+pub(super) enum FilePolicyAction<'a> {
+    Add(&'a str),
+    Enroll,
+    Update(&'a str),
+}
+
+pub(super) struct FilePolicyChange<'a> {
+    candidate: FilePolicy,
+    previous: Option<&'a FilePolicy>,
+}
+
+impl<'a> FilePolicyChange<'a> {
+    pub(super) fn plan(
+        store: &'a PolicyStore,
+        action: FilePolicyAction<'_>,
+        target: &str,
+        descriptor: String,
+    ) -> Result<Self> {
+        use FilePolicyAction::*;
+        broker::validate_wire_string(target, "SSH target")?;
+        ensure!(!target.trim().is_empty(), "empty SSH target");
+        let name = match action {
+            Add(name) | Update(name) => name.to_owned(),
+            Enroll => {
+                // Recognize existing bindings, including names generated before host scoping.
+                if let Some(policy) = store
+                    .file_policies
+                    .iter()
+                    .find(|p| p.ssh_target == target && p.descriptor == descriptor)
+                {
+                    policy.name.clone()
+                } else {
+                    let key = serde_json::to_vec(&("shine-file-policy-v1", target, &descriptor))?;
+                    format!("files-{}", &broker::sha256(&key)[..16])
+                }
+            }
+        };
+        let previous = store.file_policies.iter().find(|p| p.name == name);
+        if let Some(old) = previous {
+            ensure!(
+                old.ssh_target == target,
+                "file policy {name} is bound to SSH target {}, requested {}. Use a separate policy for each target",
+                escape_controls(&old.ssh_target),
+                escape_controls(target)
+            );
+            ensure!(
+                matches!(action, Update(_)) || old.descriptor == descriptor,
+                "file policy {name} already exists. Update it explicitly or use a different name"
+            );
+        } else {
+            ensure!(
+                !matches!(action, Update(_)),
+                "file policy to update does not exist"
+            );
+            ensure!(
+                !store.policies.iter().any(|p| p.name == name),
+                "policy name already in use"
+            );
+        }
+        Ok(Self {
+            candidate: FilePolicy {
+                name,
+                ssh_target: target.to_owned(),
+                descriptor,
+            },
+            previous,
+        })
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.candidate.name
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.previous == Some(&self.candidate)
+    }
+
+    pub(super) async fn already_enrolled(&self, config: &crate::config::Config) -> Result<bool> {
+        // The session snapshot predates any earlier enrollment in this session.
+        // Only the live record can confirm a no-op. A write still needs the frozen preimage.
+        let store = broker::load_store(config)
+            .await
+            .context("could not recheck local file enrollment")?;
+        let current = store.file_policies.iter().find(|p| p.name == self.name());
+        if current == Some(&self.candidate) {
+            return Ok(true);
+        }
+        ensure!(
+            current == self.previous,
+            "file policy changed during this session. Reconnect and review it again"
+        );
+        Ok(false)
+    }
+
+    pub(super) fn review(&self) -> Result<String> {
+        let candidate: serde_json::Value = serde_json::from_str(&self.candidate.descriptor)?;
+        let action = if self.previous.is_some() {
+            "Update"
+        } else {
+            "Create"
+        };
+        let mut review = format!(
+            "{action} file policy {}\nSSH target: {}\nFile release:\n{}",
+            self.name(),
+            escape_controls(&self.candidate.ssh_target),
+            serde_json::to_string_pretty(&candidate)?
+        );
+        if let Some(old) = self.previous {
+            review.push_str("\nChanges:\n");
+            review.push_str(&file_policy_diff(
+                &serde_json::from_str(&old.descriptor)?,
+                &candidate,
+            )?);
+        }
+        Ok(review)
+    }
+
+    pub(super) async fn apply(self, config: &crate::config::Config) -> Result<String> {
+        use shine_core::runtime::{FileSystemHost, RealHost};
+        let _lock = RealHost
+            .acquire_operation_lock(&config.shine_dir().join("ssh-secret-broker.lock"))
+            .await?;
+        let mut store = broker::load_store(config).await?;
+        let current = store
+            .file_policies
+            .iter_mut()
+            .find(|p| p.name == self.name());
+        ensure!(
+            current.as_deref() == self.previous,
+            "file policy changed after review"
+        );
+        let name = self.candidate.name.clone();
+        if let Some(current) = current {
+            *current = self.candidate;
+        } else {
+            store.file_policies.push(self.candidate);
+        }
+        store.version = 2;
+        broker::store::save_store(config, &store).await?;
+        Ok(name)
+    }
+}
+
+fn file_policy_diff(old: &serde_json::Value, new: &serde_json::Value) -> Result<String> {
+    Ok(crate::output::unified_text_diff(
+        &serde_json::to_string_pretty(old)?,
+        &serde_json::to_string_pretty(new)?,
+        None,
+    ))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -288,8 +441,6 @@ pub async fn save_policy(
     input: &crate::commands::EnvBrokerPolicyInput,
     update: bool,
 ) -> Result<()> {
-    use crate::env::broker;
-    use shine_core::runtime::{FileSystemHost, RealHost};
     ensure!(
         !input.name.is_empty()
             && input
@@ -316,56 +467,36 @@ pub async fn save_policy(
         Some(remote),
     )
     .await?;
-    let candidate = FilePolicy {
-        name: input.name.clone(),
-        ssh_target: input.ssh_target.clone(),
-        descriptor: descriptor(&request)?,
-    };
     let original = broker::load_store(config).await?;
     ensure!(
         original.version == 2 || input.migrate_file_policy,
         "adding file policies requires --migrate-file-policy to explicitly migrate the store to version 2"
     );
-    let previous = original
-        .file_policies
-        .iter()
-        .find(|p| p.name == input.name)
-        .cloned();
-    ensure!(
-        previous.is_some() == update,
-        "file policy already exists or update target is missing"
-    );
-    if update {
-        let details = format!(
-            "Replace file policy {}?\nOld: {}\nNew: {}",
-            input.name,
-            previous
-                .as_ref()
-                .context("previous file policy missing")?
-                .descriptor,
-            candidate.descriptor
-        );
-        if !dialoguer::Confirm::new()
-            .with_prompt(crate::output::escape_controls(&details))
-            .default(false)
-            .interact()?
-        {
-            anyhow::bail!("file policy update cancelled");
-        }
+    let action = if update {
+        FilePolicyAction::Update(&input.name)
+    } else {
+        FilePolicyAction::Add(&input.name)
+    };
+    let change =
+        FilePolicyChange::plan(&original, action, &input.ssh_target, descriptor(&request)?)?;
+    if change.is_current() {
+        println!("file policy {} is current", change.name());
+        return Ok(());
     }
-    let _lock = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("ssh-secret-broker.lock"))
-        .await?;
-    let mut current = broker::load_store(config).await?;
-    ensure!(
-        current.file_policies.iter().find(|p| p.name == input.name) == previous.as_ref(),
-        "file policy changed after review"
-    );
-    current.version = 2;
-    current.file_policies.retain(|p| p.name != input.name);
-    current.file_policies.push(candidate);
-    broker::store::save_store(config, &current).await?;
-    println!("saved file policy {}", input.name);
+    if update {
+        for line in change.review()?.split('\n') {
+            eprintln!("{}", escape_controls(line));
+        }
+        ensure!(
+            dialoguer::Confirm::new()
+                .with_prompt("Apply this file policy update?")
+                .default(false)
+                .interact()?,
+            "file policy update cancelled"
+        );
+    }
+    let name = change.apply(config).await?;
+    println!("saved file policy {name}");
     Ok(())
 }
 
@@ -428,11 +559,7 @@ pub async fn diff_policy(
     let new = candidate.descriptor()?;
     println!(
         "{}",
-        crate::output::colorize_unified_diff(&crate::output::unified_text_diff(
-            &serde_json::to_string_pretty(&old)?,
-            &serde_json::to_string_pretty(&new)?,
-            None
-        ))
+        crate::output::colorize_unified_diff(&file_policy_diff(&old, &new)?)
     );
     Ok(())
 }
@@ -440,6 +567,58 @@ pub async fn diff_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_policy_changes_recheck_creation_replacement_and_revocation() {
+        use FilePolicyAction::*;
+        let root = crate::test_support::make_temp_dir("file-policy-review").await;
+        let config = crate::config::Config::new_for_test(&root);
+        let empty = PolicyStore::default();
+        let create = FilePolicyChange::plan(&empty, Enroll, "dev", "new".into()).unwrap();
+        let name = create.name().to_owned();
+        assert!(FilePolicyChange::plan(&empty, Update(&name), "dev", "new".into()).is_err());
+        // Simulate a collision with the automatic name without relying on a hash collision.
+        let original = PolicyStore {
+            version: 2,
+            file_policies: vec![FilePolicy {
+                name: name.clone(),
+                ssh_target: "dev".into(),
+                descriptor: "old".into(),
+            }],
+            ..Default::default()
+        };
+        broker::store::save_store(&config, &original).await.unwrap();
+        assert!(create.apply(&config).await.is_err());
+        assert!(FilePolicyChange::plan(&original, Enroll, "dev", "new".into()).is_err());
+        let update =
+            || FilePolicyChange::plan(&original, Update(&name), "dev", "new".into()).unwrap();
+        for revoked in [false, true] {
+            let reviewed = update();
+            let mut current = original.clone();
+            if revoked {
+                current.file_policies.clear();
+            } else {
+                current.file_policies[0].descriptor = "edited".into();
+            }
+            broker::store::save_store(&config, &current).await.unwrap();
+            assert!(reviewed.apply(&config).await.is_err());
+            assert_eq!(broker::load_store(&config).await.unwrap(), current);
+        }
+
+        let reviewed = update();
+        let mut current = original.clone();
+        current.file_policies.push(FilePolicy {
+            name: "another".into(),
+            ssh_target: "prod".into(),
+            descriptor: "new".into(),
+        });
+        broker::store::save_store(&config, &current).await.unwrap();
+        reviewed.apply(&config).await.unwrap();
+        current.file_policies[0].descriptor = "new".into();
+        assert_eq!(broker::load_store(&config).await.unwrap(), current);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
     #[tokio::test]
     async fn binary_chunks_preserve_empty_and_large_files() {
         for bytes in [Vec::new(), vec![0xff; CHUNK * 9 + 1]] {

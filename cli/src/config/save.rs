@@ -37,8 +37,11 @@ impl Config {
                 table.remove("external_shell_mode");
             }
         } else {
-            table.remove("presets_dir");
-            table.remove("external_shell_mode");
+            let source = table.remove("presets_dir");
+            let mode = table.remove("external_shell_mode");
+            if source.is_none() && mode.is_none() {
+                return Ok(false);
+            }
         }
         self.write_table(table).await?;
         Ok(true)
@@ -172,6 +175,7 @@ fn apply_table_changes(target: &mut toml::Table, loaded: &toml::Table, current: 
     let keys: std::collections::BTreeSet<_> = loaded.keys().chain(current.keys()).collect();
     for key in keys {
         match (loaded.get(key), current.get(key)) {
+            (before, after) if before == after => {}
             (Some(toml::Value::Table(before)), Some(toml::Value::Table(after))) => {
                 let entry = target
                     .entry(key.clone())
@@ -184,7 +188,6 @@ fn apply_table_changes(target: &mut toml::Table, loaded: &toml::Table, current: 
                     target.remove(key);
                 }
             }
-            (before, after) if before == after => {}
             (_, Some(value)) => {
                 target.insert(key.clone(), value.clone());
             }

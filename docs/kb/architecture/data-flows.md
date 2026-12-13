@@ -13,6 +13,12 @@ commit → unchanged rollback cleanup. Ordinary lifecycle hooks receive only cha
 status. Read-only inspection passes no plaintext into presentation. File export shares release
 requests and crypto but retains exclusive creation and no App receipt. See [ADR 0158](../decisions/0158-managed-app-secret-files-and-file-broker.md).
 
+For installed categories, inspection and planning share destination conflict, ownership and
+source-version checks. Without a private receipt, disabled automatic decryption means manual
+export. When enabled, the native observer checks path presence without reading plaintext.
+An absent target needs creation. An existing one needs verification after approval, with no
+write predicted before comparison. Switching automatic decryption off retains existing ownership.
+
 ## Workspace secret file groups
 
 Version 3 workspace + explicit groups + mode → root-constrained mappings → metadata/Git preflight
@@ -26,7 +32,9 @@ Sealing prepares all ciphertext, rechecks snapshots and writes sources atomicall
 optional plaintext removal rereads/decrypts all written sources and verifies snapshots before
 deletion starts. There is no multi-file transaction or automatic build writeback.
 
-Run decrypts all selected sources, compiles ordinary workspace env when present, rechecks inputs,
+Run and dry-run first validate every `--with` target and select its encrypted or plaintext source
+from the active config, preferring the encrypted entry. Run then decrypts selected files,
+compiles ordinary workspace env when present, resolves the selected explicit values, rechecks inputs,
 and creates private absent targets with an ownership guard. It supervises the child process group
 or Windows Job Object, cleans owned files by handle identity and owned empty directories, drops locks
 and captured inputs, then propagates the child status. Preparation cancellation drops guards.
@@ -202,7 +210,9 @@ required contract remains non-ready. Shell/Sys defaults resolve per target befor
 
 Core classifies triggered App, Shell and Sys executable entries independently of permission fields.
 The compatible v2 unrestricted identity is an author statement and cannot alter classification.
-The `preset` trust target enumerates current requirements and persists separate per-target grants.
+The `preset` trust target enumerates current requirements before persisting separate per-target grants.
+A missing current-platform Sys manifest contributes no targets. If the manifest is present, its
+load errors stop both inspection and enrollment before any grants are written.
 Snapshot grants bind the complete effective category files, bytes, executable flags and source layers. An explicit
 `--development` grant binds the target/capability and current local source-root/layer
 identity while allowing content changes. Schema v1 grants require review again.
@@ -303,8 +313,11 @@ continues to recapture inputs and validate a regenerated exact Plan.
 `frontend/inspection.rs` projects Core App/Shell/Sys assessment into `InspectionReportV1` while
 returning local-only domain details for CLI rendering. Physical paths, raw errors and diff contents
 never enter the report. Opaque resource identities hash normalized logical source names. App
-update applicability and update lifecycle outcomes are service-owned; manual generator changes
-remain refresh-only. Sys inspection additionally includes bootstrap receipts as recorded state,
+update applicability and update lifecycle outcomes are service-owned. For manual generators,
+new files require category installation. A changed destination has no supported file move.
+Moving only saved personal JSON choices previews a receipt write through upgrade.
+Only evaluated changes at the latest owned destination can suggest refresh.
+Sys inspection additionally includes bootstrap receipts as recorded state,
 without changing inventory v1's managed-only installed Sys compatibility contract.
 CLI verbose status retains the same inspection's managed installed rows, updates and safe states;
 current and missing-source records remain visible without another query or live probe.
@@ -337,7 +350,7 @@ export tests enter `handle_preset_export` and use each Config's prepared overlay
 Both retain the same shared extraction/publication checks. Removal tests instead enter approved
 Shell uninstall and Core's receipt-aware lifecycle, never asset-reader deletion. Config file
 regressions use `read_minimal_config_file`; global-only initialization uses the production
-`load_global_runtime(true)` owner (ADR 0136).
+`load_runtime(LoadMode::Initialize, None)` owner (ADR 0136).
 
 The CLI list facade delegates ordered observations to `list/query.rs`, pure grouping and action
 selection to `list/projection.rs`, and output to `list/render.rs`. Global and targeted update share
@@ -492,8 +505,9 @@ category path + explicit platform
 App and Shell use a first-install lifecycle request. The authoring context explicitly selects Zsh
 for macOS/Linux and PowerShell with synthetic Windows profile paths for Windows; it never inherits
 the compiling host's shell. Missing Shell template inputs become a typed, redacted blocked step,
-not an authoring construction failure. Sys partitions the validated manifest into managed and init
-items, then emits separate managed-install and bootstrap sections. The synthetic
+not an authoring construction failure. For a known Sys OS, the simulated platform must match
+the category (both Arch and Ubuntu use Linux). Sys then partitions the validated manifest into
+managed and init items and emits separate managed-install and bootstrap sections. The synthetic
 context contains no env values, secret versions, trust grants, detected commands, manifests,
 destinations, or administrator state, so related blockers remain visible. The output deliberately
 drops source/state digests and fingerprints: it is not a security Plan approval and cannot enter an
@@ -523,10 +537,11 @@ explicit frontend exit policy and does not change report contents or runtime acc
 `shine preset test` loads one category and its versioned `shine.test.toml` from the same immutable
 snapshot. Each unique named case selects a platform, materializes only declared observations into a
 fresh `InMemoryHost` and isolated context, derives requested trust grants from the exact current code
-requirements, invokes the synthetic authoring Plan flow, and compares only declared structured
-expectations. Missing expectation fields are ignored; explicit lists compare as sorted sets. Opaque
-secret versions feed `PlanningInputVersions`; their text and all synthetic contents stay out of the
-report. Invalid host observations fail their named case and later cases still run. Terminal
+requirements of the selected category (including its OS for Sys), invokes the synthetic authoring
+Plan flow, and compares only declared structured expectations. Missing expectation fields are ignored;
+explicit lists compare as sorted sets. Opaque secret versions feed `PlanningInputVersions`; their
+text and all synthetic contents stay out of the report.
+Invalid host observations fail their named case and later cases still run. Terminal
 analysis failures retain completed results and identify the unfinished cases.
 Fixture parsing exposes no executable or real-host setup path.
 
@@ -978,8 +993,11 @@ CLI reports only a safe rollback count and journal-cleanup outcome.
 
 ## App update (`shine update`)
 
-App update uses `FrontendService` inspection over the captured active categories, App manifest and
-effective env. The CLI derives `AppRow` values from the same `AppFileInspection` records that Core
+Global update validates the captured App catalog, then limits content inspection and generator
+evaluation to categories in the installed inventory (ordinary and private secret receipts).
+Installed alias resolution uses that same inventory. Explicit `app info` and the available-target
+fallback of `info` can still inspect uninstalled categories. Missing sources are queried separately.
+The CLI derives `AppRow` values from the same `AppFileInspection` records that Core
 projects into `LifecycleOutcomeV1`. Ordinary inspection never runs generators; explicit evaluation
 assesses each file once without a second run solely to build the structured result. No independent
 CLI test-only assessment remains (ADR 0127). Manifest-owned current files are `unchanged`; source,
@@ -1011,8 +1029,12 @@ relocation without creating a duplicate manifest entry.
 
 Managed sys resources participate in the same flow. `shine update` compares the desired built-in
 resource receipt derived from the active env against `sys-manifest.toml`; `shine upgrade` then
-re-applies only recorded managed resources and replaces the receipt after
-convergence. Aggregate upgrade does not implicitly compose the Sys shell profile; use explicit
+re-applies only recorded managed resources and replaces the receipt after convergence.
+Both bulk apply and upgrade intersect the current OS's managed records with its active Managed
+items. The same eligibility check runs for `upgrade sys/<ITEM>` during planning and locked
+revalidation. First installation requires `sys apply <ITEM>`. Uninstall selects records directly
+so removal still works when the preset disappears.
+Aggregate upgrade does not implicitly compose the Sys shell profile; use explicit
 `sys profile enable/disable` for that state. For split DNS,
 the receipt comparison includes the normalized domain, DNS servers, and platform resource path.
 Update and sys-info output render those receipt differences field by field (`old -> new`) so the
@@ -1113,10 +1135,11 @@ The execution and reporting rules remain:
    generators once, applies transforms in memory, and computes status/diffs without writing.
 3. `auto = false` makes implicit status local-only and excludes the file from upgrade, but explicit
    `--run-generators` evaluation includes it.
-   When that explicit evaluation finds different desired content, the shared inspection result
-   retains `app_manual_refresh_required`; update/status render the exact source-scoped `app refresh`
-   action and do not fold the file into upgrade targets. If other files in the category are
-   upgradeable, both actions remain visible.
+   Core projects manual guidance from the same observations as the inspection report. It checks
+   refresh strategy before new JSON exceptions are proposed, retaining only saved exceptions.
+   A missing trigger on an installed file can make a category install overwrite it with static
+   content. Core withholds that advice before the CLI filters by source. The CLI renders the
+   reason and keeps independent upgrade and source-scoped refresh actions visible.
    `shine app refresh <category> [source]` explicitly refreshes only
    manifest-owned generated files, with an optional `--force` for user changes. Refresh reviews an
    `app-refresh` Plan that binds manifest ownership, live destination state, generator inputs, and
@@ -1319,7 +1342,9 @@ and release never load personal preferences. Shared `sources.rs` and `SensitiveV
 own precedence and plaintext lifetimes (ADR 0115).
 
 Dotenv import runs before config loading. Preview and apply check every selected destination
-before the first write, including on forced replacement.
+before the first write, including on forced replacement. After skipping missing sources, compare
+case-only destination variants against the exact source directory entries. Both source lookups
+must have distinct entries to justify writing both names in the same directory.
 `shine env workspace export --format dotenv` captures the same ordered source files as `env run`.
 Both commands skip missing layers and report unreadable or non-regular sources.
 Export excludes inherited process variables and `--with` injection.
@@ -1334,6 +1359,8 @@ workspace run, instead of the retired test-only export forwarding method (ADR 01
 Compiled/explicit maps own their cleanup through `SensitiveValues`; serialized dotenv and decrypted
 cache plaintext use `Zeroizing`. Errors and cancelled consumers drop the same guards. Child execution
 drops its owned maps before propagating a nonzero process status (ADR 0114).
+Within one `env run`, aliases of the same explicit encrypted source reuse its first target's
+decrypted value. Each invocation performs its own lookup and decryption.
 An early `symlink_metadata` check diagnoses existing output entries. Final publication without
 `--force` uses `atomic_write_new` or `atomic_write_private_new`, which stages and syncs content
 before Core's `finalize_temp_new` atomically rejects any existing destination. A competing writer
@@ -1341,8 +1368,9 @@ during decryption cannot be overwritten. Force uses the corresponding replacing 
 publication cleans its staging file, and secret bytes are private from the first write on Unix.
 Serialization uses literal double, single, or backtick quotes with an absent delimiter, never
 JSON-style escaping. Double quotes are used only without literal backslashes or double quotes.
-Dollar signs, CR, NUL, and values without a safe delimiter fail before output publication because
-Node and Bun dotenv readers cannot preserve them with the same escaping rules. Import likewise
+Dollar signs, CR, NUL, an odd number of consecutive trailing backslashes, and values without
+a safe delimiter fail before publication because Node and Bun dotenv readers cannot preserve
+them with the same escaping rules. Import likewise
 rejects dollar syntax, including bare `$NAME`; unquoted hashes start comments. Import recognizes
 single-line backtick delimiters before comment parsing and preserves their literal content;
 unterminated/multiline quotes and non-comment trailing content fail before publication.
@@ -1362,12 +1390,21 @@ otherwise any integration's `shells` may match. Explicit items bypass this proje
 profiles preserve order and source, including a valid empty result; filtering cannot hide missing
 default profiles or invalid names. The CLI retains the initial selection source for display while
 approved execution still receives only exact reviewed IDs (ADR 0173).
+Every nonempty bootstrap selection prepares a base profile, including software-only items.
+Planning checks the target after selection and recovery checks. Static authoring can still
+describe a custom Sys category in memory without choosing a native startup file.
+
 `sys_bootstrap.rs` retains the batch/item coordinator. Private `selection.rs`, `provider.rs`,
 `detection.rs` and `execution.rs` own selection, named fixed provider invocations, presence probes and
 bounded installer/result handling. Provider preview and administrator requirements use the same
 invocation description. Every selected item and composed profile is preflighted before the first
 probe/installer or administrator prompt; execution stops after the first failed item. Successful
 items retain their existing additive profile and receipt handling (ADR 0128).
+
+Before each Homebrew formula or cask install, execution resolves `brew` using the same executable
+search as command detection. Captured PATH entries take precedence over fallback directories.
+This lets an earlier item in the batch install Homebrew without a shell restart. Preview and
+command permissions keep the fixed provider name `brew`.
 
 `dpkg` detection shares the status-file parser in `sys_dpkg.rs` between planning and execution.
 Planning reads and hashes `/var/lib/dpkg/status` without running package commands; revalidation
@@ -1493,9 +1530,10 @@ and synchronization of the configured copy.
 
 ## Git-managed preset pull
 
-`git_pull.rs::handle_pull` resolves the effective `presets_dir` and any *manually linked* overlay
-(`presets_overlay_dir`) to their Git roots, de-duplicates shared repositories, and validates every
-worktree before running `git pull --ff-only`. Dirty worktrees, detached HEADs, missing upstreams,
+`git_pull.rs::handle_pull` selects `presets_dir` only for an external base and independently
+includes any manually linked overlay (`presets_overlay_dir`). It resolves these directories to
+their Git roots, de-duplicates shared repositories, and validates every worktree before running
+`git pull --ff-only`. Dirty worktrees, detached HEADs, missing upstreams,
 and pull failures stop the operation. Pulling, unlinking and replacing an overlay resolve source
 settings without loading environment sidecars. Manual links validate the new overlay's environment
 file before saving. `update --pull` and `upgrade --pull` pull first, reload
@@ -1553,6 +1591,11 @@ Local Preset/overlay link commands require representable native operands before 
 expand through the captured config home, and reject unrepresentable canonical results before the
 existing config save. Full expansion reports an invalid home only when the input actually uses it;
 neither operand nor home conversion can select a replacement-character sibling.
+
+On first use, initializing loaders recheck a missing global config under the target lock.
+If still absent, they prepare the selected runtime directories before publishing defaults
+with a private create-only write. When another writer wins, loaders reload the global config
+and reapply project overrides. Export also repeats its overlay and destination preflight.
 
 Env resolution captures and validates every selected file, then merges builtin defaults → active
 project-resolved overlay → global `[env]` → global env file → nearest project `[env]` → project env
@@ -1616,6 +1659,11 @@ only the small preset metadata or runtime manifest needed for the active argumen
 failures are tolerated and never break the user's shell.
 Embedded category enumeration uses pristine APIs, then adds names from the explicitly discovered
 overlay. Loading another `Config` in the same process cannot change those sources.
+App and Shell install candidates come from the active sources. Uninstall also merges App
+categories and Shell category/command pairs from receipts before formatting each command's
+operands. App categories include those recorded only in the private secret-file manifest,
+read with the usual ownership and permission checks. App file aliases remain available for
+targeted inspection and update.
 Full-external mode collects category names from its filesystem base and overlay. App artifact and
 refresh completion use the winning `app/<category>/shine.toml`. An overlay containing only data
 files inherits the base manifest. Sys preset IDs come from the effective manifest for the current OS.
@@ -1770,6 +1818,12 @@ Local policy updates use the same exact-target recheck after human confirmation.
 acquires `ssh-secret-broker.lock` before its final store read and retains it through persistence;
 unrelated policy changes are merged from that fresh read, never from the review-time store.
 
+For files, `ssh/file_broker.rs` plans local writes and trusted enrollment together. Automatic
+enrollment reuses an exact host and descriptor binding under its existing name, including legacy
+names. New names hash both fields. A repeated description must match the live record before
+reporting that it is current. A changed binding needs a named update on the original host.
+The SSH session keeps the local confirmation guard through the shared locked write.
+
 ## Personal task runner (`shine task run` / `shine run`)
 
 `task::handle_run` loads `<shine_dir>/tasks.toml` (`task::manifest::TaskManifest`) and checks
@@ -1815,8 +1869,9 @@ to eval, and substitutes a literal numeric return on failure without evaluating 
 (`age-keygen`/`age-plugin-se keygen --recipient-type=tag`), passing native output/staging paths
 without text conversion. Custom-output hints capture the absolute path before keygen runs and
 print a TOML assignment only for UTF-8 paths; generation does not apply the hint to config.
-Every age path verifies age 1.3 or
-newer. `state migrate` rewrites configured `age1se` recipients to equivalent native `age1tag`
+`identity list` derives native recipients with `age-keygen -y` and reads public recipient
+metadata from hardware stubs. Each row identifies its source file. Encryption and decryption
+require age 1.3 or newer. `state migrate` rewrites configured `age1se` recipients to equivalent native `age1tag`
 recipients while preserving their decoded public key and leaving ciphertext untouched. The
 `--phone` form on Windows and experimental macOS instead invokes the standalone plugin's
 transactional setup with explicit `--recipient-type tag` by default (`phone` is opt-in),
@@ -1837,9 +1892,11 @@ The plain-only regression enters `handle_seal` with explicit workspace/file path
 backend tests enter `decrypt_with_config`; no separate test sealing orchestration or config-free
 decryption wrapper remains (ADR 0137).
 
-Hybrid workspace sealing captures policy and source bytes under cooperating workspace/source
-locks, resolves exact GPG public encryption keys with option files disabled, and preflights both
-encryption branches before decrypting old payloads. A fresh OS-random data key encrypts one payload;
+Ordinary source sealing holds one exclusive lock beside the selected workspace or standalone
+source. It captures the workspace under the lock and rejects sources that alias the lock before
+capturing source contents. Hybrid sealing resolves exact GPG public encryption keys with option
+files disabled and preflights both encryption branches before decrypting old payloads.
+A fresh OS-random data key encrypts one payload;
 GPG and age wrap its versioned nonce-bound key record. The complete header and wrappers are AEAD
 associated data. Private temporary output is prepared before final workspace/source comparisons
 and replacing rename. Partial multi-file success is reported, never rolled back over external edits.
@@ -1848,13 +1905,15 @@ Local `hybrid_decrypt_backend` selects one hybrid unwrap after any broker releas
 Local workspace run/seal/export may override the global default from `shine.config.local.toml`
 beside the selected workspace; broker snapshots do not load or transmit this personal file.
 Without a preference, capability-only preflight selects a sole candidate or requires a local TTY
-choice. Failure terminates without backend fallback. Runtime captures mode inputs once; hybrid
+choice. A missing known identity plugin excludes age only when every active identity across the
+configured files needs a missing known plugin. Selected age decryption passes all identity files
+to age. Failure terminates without backend fallback. Runtime captures mode inputs once; hybrid
 policy or consumed tags select the local encrypted cache path. It validates captured hybrid wire
 structure before selecting/decrypting a cache, freezes the backend, and binds the snapshot, backend
 and workspace recipients inside the encrypted cache. Cache writes use only the selected tool;
 cache decryption cancellation never retries from sources. See [ADR 0085](../decisions/0085-local-hybrid-preferences-and-cache.md)
 for local trust and cache boundaries, and [ADR 0084](../decisions/0084-hybrid-secret-envelope.md)
-for the unchanged envelope and sealing concurrency contract.
+for the envelope and [ADR 0185](../decisions/0185-env-seal-lock.md) for the seal lock scope.
 
 Cache snapshot hashing now length-prefixes mode, workspace bytes and native paths, records source
 count and presence, and hashes present source contents with their lengths under the v2 domain.
@@ -1898,8 +1957,12 @@ previews removal. A custom configuration directs the user to `shine clear serve`
 domain cleanup.
 Linked startup files are left for manual inspection. A verified Unix program in a directory
 the account cannot modify requires manual removal before domain cleanup. Apply uses each domain's approval, lock and recovery path.
-Shell removal waits for final confirmation and a fresh check that shared scripts can be removed.
-Its domain plan excludes account startup files. Final cleanup rechecks the remaining inventory,
-programs and startup edits under the domain and config locks, then removes verified copies last.
+Shell removal waits for final confirmation. Its plan excludes account startup files and covers
+generated scripts for all Shell types in the selected configuration. Core takes the App, Shell
+and self-install locks in that order and rebuilds the plan. After acquiring the transaction lock,
+the CLI rechecks the approved program inventory, startup edits and script hashes before Core writes
+the journal. The self-install lock stays held through Shell commit. Final cleanup rechecks the
+remaining inventory, programs and startup edits under the domain and config locks, then removes
+verified copies last.
 Both final inventories carry forward the exact cache scopes skipped by App removal.
 They still check other categories and all receipts. A retry starts with a fresh inventory. See [ADR 0165](../decisions/0165-self-uninstall.md).

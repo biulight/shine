@@ -27,6 +27,7 @@ impl bech32::Checksum for AgeBech32 {
 
 mod age;
 mod exec;
+pub(crate) use exec::write_stdin_and_wait;
 mod gpg;
 pub(crate) mod hybrid;
 

@@ -1,9 +1,7 @@
-//! Exact SSH option/destination boundary and transport argv; never reinterpret options.
+//! SSH option boundaries, multiplexing selection, and transport argv.
 use super::*;
 
 /// Single-letter ssh options that consume a separate value, per ssh(1).
-/// Used only to locate the destination/command boundary in the user's
-/// argument list — never to reinterpret what the options mean.
 pub(super) const VALUE_OPTION_LETTERS: &[char] = &[
     'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S',
     'W', 'w',
@@ -11,62 +9,64 @@ pub(super) const VALUE_OPTION_LETTERS: &[char] = &[
 
 pub(super) struct ParsedSshArgs {
     pub options: Vec<String>,
+    pub user_set_control_options: bool,
     pub host: String,
     pub remote_command: Vec<String>,
 }
 
 /// Splits a raw `shine ssh` argument list into ssh options, the destination,
-/// and an optional remote command — mirroring what `ssh` itself would infer,
-/// without reinterpreting the options' meaning (see module docs). An
+/// and an optional remote command, preserving the user's option tokens. An
 /// explicit `--` may be used to disambiguate; it is consumed here and not
 /// forwarded to the real `ssh` invocation.
 pub(super) fn split_ssh_args(args: &[String]) -> Result<ParsedSshArgs> {
-    let mut ssh_options = Vec::new();
+    let mut user_set_control_options = false;
     let mut i = 0;
     while i < args.len() {
         let token = &args[i];
-        if token == "--" {
-            i += 1;
+        if token == "--" || token == "-" || !token.starts_with('-') {
             break;
         }
-        if token == "-" || !token.starts_with('-') {
-            let host = token.clone();
-            let remote_command = args[i + 1..].to_vec();
-            return Ok(ParsedSshArgs {
-                options: ssh_options,
-                host,
-                remote_command,
-            });
-        }
 
-        ssh_options.push(token.clone());
-        let letters: Vec<char> = token.chars().skip(1).collect();
-        let mut consumes_next = false;
-        for (idx, letter) in letters.iter().enumerate() {
-            if VALUE_OPTION_LETTERS.contains(letter) {
-                consumes_next = idx == letters.len() - 1;
-                break;
-            }
-        }
         i += 1;
-        if consumes_next {
-            let Some(value) = args.get(i) else {
-                bail!("ssh option {token} requires a value");
+        let mut letters = token[1..].chars();
+        if let Some(letter) = letters.find(|letter| VALUE_OPTION_LETTERS.contains(letter)) {
+            let value = if letters.as_str().is_empty() {
+                let value = args
+                    .get(i)
+                    .with_context(|| format!("ssh option {token} requires a value"))?;
+                i += 1;
+                value.as_str()
+            } else {
+                letters.as_str()
             };
-            ssh_options.push(value.clone());
-            i += 1;
+            user_set_control_options |=
+                letter == 'S' || (letter == 'o' && is_control_setting(value));
         }
     }
 
+    let options = args[..i].to_vec();
+    if args.get(i).is_some_and(|token| token == "--") {
+        i += 1;
+    }
     let Some(host) = args.get(i) else {
         bail!("no SSH destination given; usage: shine ssh [SSH_ARGS]... <HOST> [COMMAND]");
     };
     let remote_command = args[i + 1..].to_vec();
     Ok(ParsedSshArgs {
-        options: ssh_options,
+        options,
+        user_set_control_options,
         host: host.clone(),
         remote_command,
     })
+}
+
+fn is_control_setting(value: &str) -> bool {
+    let key = value
+        .trim_start()
+        .split(['=', ' ', '\t'])
+        .next()
+        .unwrap_or_default();
+    key.eq_ignore_ascii_case("ControlMaster") || key.eq_ignore_ascii_case("ControlPath")
 }
 
 /// Assembles the argument list passed to the `ssh` binary: the user's own
@@ -115,4 +115,28 @@ pub(super) fn build_windows_ssh_invocation_args(
     args.push(host.to_string());
     args.push(wrapped_command.to_string());
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_multiplexing_only_at_ssh_option_boundaries() {
+        for (args, expected) in [
+            (&["-vS/tmp/x", "dev"][..], true),
+            (&["-o", "controlpath /tmp/x", "dev"], true),
+            (&["-oControlMaster=auto", "dev"], true),
+            (&["-p", "2222", "-oPort=22", "dev"], false),
+            (&["-i", "-S/tmp/x", "-F", "ControlPathFile", "dev"], false),
+            (&["--", "dev", "-S", "/tmp/x"], false),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            assert_eq!(
+                split_ssh_args(&args).unwrap().user_set_control_options,
+                expected,
+                "{args:?}"
+            );
+        }
+    }
 }

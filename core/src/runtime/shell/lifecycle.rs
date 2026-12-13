@@ -105,6 +105,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         target: Option<String>,
         purge: bool,
         approval: Option<&PlanApprovalV1>,
+        self_uninstall_profiles: Option<Vec<ShellProfilePreparedFile>>,
     ) -> Result<ShellUninstallReport> {
         let request = ShellUninstallRequest {
             target,
@@ -112,7 +113,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             dry_run: approval.is_none(),
         };
         let selected = self.select_shell_removal(&request).await?;
-        let prepared = self.prepare_shell_removal(selected, &request).await?;
+        let prepared = self
+            .prepare_shell_removal(selected, &request, self_uninstall_profiles)
+            .await?;
         let applied = self
             .apply_shell_removal(prepared, &request, approval)
             .await?;

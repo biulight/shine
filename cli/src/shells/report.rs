@@ -231,11 +231,21 @@ pub(crate) async fn print_info(
     use crate::status::{ShellRow, ShellRowStatus};
     use anyhow::bail;
 
-    let categories = service.runtime().shell_categories(None)?;
     if target.trim().is_empty() {
         bail!("shell info target must not be empty");
     }
 
+    let runtime = service.runtime();
+    let name = target
+        .split_once('/')
+        .map_or(target, |(category, _)| category);
+    let categories = if runtime.presets().contains_category("shell", name) {
+        runtime.shell_categories(Some(name))?
+    } else if target.contains('/') {
+        Vec::new()
+    } else {
+        runtime.shell_categories(None)?
+    };
     let (category, files, command) = if let Some(category) =
         categories.iter().find(|cat| cat.name == target)
     {
@@ -291,7 +301,13 @@ pub(crate) async fn print_info(
         }
     };
 
-    let rows = crate::status::inspect_shell_rows(service).await?;
+    let rows: Vec<_> = service
+        .inspect_shell_category_statuses(&category.name)
+        .await
+        .map_err(shine_core::frontend::FrontendServiceError::into_source)?
+        .into_iter()
+        .map(ShellRow::from)
+        .collect();
     let category_name = escape_controls(&category.name);
     if let Some(description) = &category.description {
         println!(

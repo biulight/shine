@@ -872,6 +872,94 @@ fn shell_diff_missing_paths_escape_controls_without_repairing_state() {
 }
 
 #[test]
+fn shell_info_scopes_category_and_command_queries_to_the_requested_preset() {
+    let fixture = Fixture::new();
+    let demo = fixture.write_shell_tool("demo", "# Demo command\n");
+    let wip = fixture.write_shell_tool("wip", "# Work in progress\n");
+    fs::write(wip.join("shine.toml"), "[[files]]\nsource =").unwrap();
+
+    for target in ["demo", "demo/tool"] {
+        let output = fixture.run(&["shell", "info", target]);
+        success(&output);
+        assert!(stdout(&output).contains("Demo command"), "{output:?}");
+    }
+    fs::write(demo.join("shine.toml"), "[[files]]\nsource =").unwrap();
+    let output = fixture.run(&["shell", "info", "demo"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("shell/demo/shine.toml"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn qualified_info_scopes_available_installed_and_receipt_only_shell_queries() {
+    let fixture = Fixture::new();
+    let demo = fixture.write_shell_tool("demo", "# Demo command\n");
+    let wip = fixture
+        .write_shell_tool("wip", "# Work in progress\n")
+        .join("shine.toml");
+    let query = || fixture.run(&["info", "shell/demo/tool"]);
+    let valid = fs::read(&wip).unwrap();
+    fs::write(&wip, "[[files]]\nsource =").unwrap();
+    let available = query();
+    success(&available);
+    assert!(
+        stdout(&available).contains("[not installed]"),
+        "{available:?}"
+    );
+
+    fs::write(&wip, valid).unwrap();
+    success(&fixture.run(&["trust", "grant", "shell/demo/tool", "--yes"]));
+    success(&fixture.run(&["shell", "install", "demo", "--yes"]));
+    fs::write(&wip, "[[files]]\nsource =").unwrap();
+    let installed = query();
+    success(&installed);
+    assert!(
+        stdout(&installed).contains("Shell Preset: demo/tool"),
+        "{installed:?}"
+    );
+
+    fs::write(demo.join("shine.toml"), "[[files]]\nsource =").unwrap();
+    let invalid = query();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("shell/demo/shine.toml"),
+        "{invalid:?}"
+    );
+
+    fs::remove_dir_all(demo).unwrap();
+    let missing = query();
+    success(&missing);
+    assert!(stdout(&missing).contains("preset missing"), "{missing:?}");
+}
+
+#[test]
+fn qualified_info_prefers_an_installed_shell_alias_over_an_available_category() {
+    let fixture = Fixture::new();
+    fixture.write_shell_tool("shell", "# Installed alias\n");
+    success(&fixture.run(&["trust", "grant", "shell/shell/tool", "--yes"]));
+    success(&fixture.run(&["shell", "install", "shell", "--yes"]));
+    let available = fixture.write_shell_tool("tool", "# Available category\n");
+    fs::write(
+        available.join("shine.toml"),
+        format!(
+            "[[files]]\nsource = '{}'\ntarget = 'other'\n",
+            Fixture::TOOL_SCRIPT
+        ),
+    )
+    .unwrap();
+    let wip = fixture.write_shell_tool("wip", "# Under development\n");
+    fs::write(wip.join("shine.toml"), "[[files]]\nsource =").unwrap();
+    let output = fixture.run(&["info", "shell/tool"]);
+    success(&output);
+    assert!(
+        stdout(&output).contains("Shell Preset: shell/tool"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn shell_info_shows_command_status_and_only_relevant_details() {
     let fixture = Fixture::new();
     let preset = fixture.0.join("state/presets/shell/tools");
@@ -1320,6 +1408,293 @@ fn update_aliases_report_the_resolved_installed_category_migration() {
         "{canonical:?}"
     );
     assert!(!stdout(&canonical).contains("manual.txt"));
+}
+
+#[test]
+fn installed_app_queries_skip_unused_templates_but_keep_installed_errors() {
+    let f = Fixture::new();
+    let unused = f.0.join("state/presets/app/unused");
+    fs::create_dir(&unused).unwrap();
+    fs::write(
+        unused.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/unused'\n[[files]]\nsource='prefs'\ntransforms=['template']\n",
+    ).unwrap();
+    let template = unused.join("prefs");
+    fs::write(&template, "@@UNSET@@").unwrap();
+    for args in [
+        &["update"][..],
+        &["update", "--verbose", "--run-generators"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        assert!(!stdout(&out).contains("unused"), "{out:?}");
+    }
+    f.app(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    fs::write(f.0.join("state/presets/app/demo/config.txt"), "changed\n").unwrap();
+    for args in [
+        &["update", "--diff"][..],
+        &["update", "--verbose", "--diff"],
+        &["update", "--run-generators", "--diff"],
+        &["update", "config.txt"],
+        &["info", "config.txt", "--diff"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        assert!(stdout(&out).contains("+changed"), "{args:?} {out:?}");
+    }
+    let assert_missing = |args: &[&str]| {
+        let out = f.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("UNSET"),
+            "{out:?}"
+        );
+    };
+    assert_missing(&["app", "info", "unused"]);
+    assert_missing(&["info", "app/unused"]);
+    fs::write(&template, "before\n").unwrap();
+    success(&f.run(&["app", "install", "unused", "--yes"]));
+    fs::write(&template, "@@UNSET@@").unwrap();
+    assert_missing(&["update"]);
+    assert_missing(&["update", "--verbose", "--run-generators"]);
+    assert_missing(&["info", "app/unused"]);
+    success(&f.run(&["update", "app/demo"]));
+}
+
+#[test]
+fn installed_app_queries_ignore_uninstalled_conflicts_and_their_generators() {
+    let f = Fixture::new();
+    f.app(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    let apps = f.0.join("state/presets/app");
+    f.app(true);
+    fs::rename(apps.join("demo"), apps.join("unused")).unwrap();
+    f.app(false);
+    fs::write(apps.join("demo/config.txt"), "changed\n").unwrap();
+    success(&f.run(&["trust", "grant", "app/unused", "--yes"]));
+    let receipt = f.app_manifest_bytes();
+    for args in [
+        &["update", "--run-generators"][..],
+        &["update", "--verbose", "--run-generators"],
+        &["update", "--verbose"],
+        &["update", "--diff"],
+        &["update", "--verbose", "--diff"],
+        &["info", "config.txt", "--verbose"],
+        &["update", "config.txt"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(text.contains("demo"), "{args:?} {text}");
+        assert!(
+            !text.contains("unused") && !text.contains("destination occupied"),
+            "{args:?} {text}"
+        );
+        assert!(!f.0.join("generator-ran").exists(), "{args:?}");
+    }
+    assert_eq!(f.app_manifest_bytes(), receipt);
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_app_queries_include_new_files_with_only_a_private_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    f.0 = f.0.canonicalize().unwrap();
+    f.app(false);
+    let state = f.0.join("state");
+    let path = state.join("app-secret-manifest.json");
+    let store = serde_json::json!({"version": 2, "entries": [{
+        "category": "demo", "source": "private.age", "target": f.0.join("private"),
+        "source_version": "v1", "fingerprint": "fixture", "permissions": {"mode": 0o600}
+    }]})
+    .to_string();
+    fs::write(&path, &store).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for args in [
+        &["update", "--diff"][..],
+        &["update", "--verbose", "--diff", "--run-generators"],
+        &["update", "config.txt"],
+        &["info", "config.txt"],
+    ] {
+        let out = f.run(args);
+        success(&out);
+        assert!(stdout(&out).contains("demo/config.txt"), "{args:?} {out:?}");
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), store);
+    assert!(!state.join("app-manifest.toml").exists());
+    assert!(!state.join("app-secret-fingerprint.key").exists());
+}
+
+fn secret_update_fixture() -> (Fixture, impl Fn(bool)) {
+    let mut f = Fixture::new();
+    if cfg!(unix) {
+        f.0 = f.0.canonicalize().unwrap();
+    }
+    let state = f.0.join("state");
+    let preset = state.join("presets/app/demo");
+    fs::create_dir(&preset).unwrap();
+    fs::write(preset.join("shine.workspace.toml"),
+        "version=3\n[env]\ndefault_mode='prod'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='key'\n").unwrap();
+    fs::write(preset.join("key.enc"), "not decryptable").unwrap();
+    let configure = move |auto: bool| {
+        fs::write(preset.join("shine.toml"), format!(
+            "metadata_schema_version=3\ndest='~/service'\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='prod'\nauto_decrypt={auto}\n"
+        )).unwrap();
+    };
+    configure(false);
+    success(&f.run(&["app", "install", "demo", "--yes"]));
+    (f, configure)
+}
+
+#[test]
+fn secret_update_checks_follow_auto_decrypt_without_releasing_files() {
+    let (f, configure) = secret_update_fixture();
+    let state = f.0.join("state");
+    let target = f.0.join("home/service/key");
+    let receipt = f.app_manifest_bytes();
+    let check = |args: &[&str], expected: &str| {
+        let out = f.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(text.contains(expected), "{args:?} {text}");
+        for wrong in [
+            "partial install",
+            "user-modified",
+            "shine install app/demo",
+            "private-marker",
+        ] {
+            assert!(
+                !text.contains(wrong) && !String::from_utf8_lossy(&out.stderr).contains(wrong),
+                "{args:?} {out:?}"
+            );
+        }
+        assert_eq!(f.app_manifest_bytes(), receipt);
+        for name in [
+            "app-secret-manifest.json",
+            "app-secret-operation.json",
+            "app-secret-fingerprint.key",
+        ] {
+            assert!(!state.join(name).exists(), "{args:?} {name}");
+        }
+        text
+    };
+    check(&["update"], "Nothing to update");
+    check(&["update", "--verbose"], "manual export");
+    check(&["app", "info", "demo"], "manual export");
+    assert!(!target.exists());
+    configure(true);
+    for (exists, expected) in [(false, "pending creation"), (true, "verification required")] {
+        if exists {
+            fs::write(&target, "private-marker").unwrap();
+        }
+        for args in [
+            &["update"][..],
+            &["update", "--verbose"],
+            &["update", "--diff"],
+            &["update", "--verbose", "--diff", "--run-generators"],
+            &["update", "app/demo"],
+            &["update", "app/demo/secret:key", "--diff"],
+            &["info", "app/demo/secret:key", "--verbose", "--diff"],
+            &["app", "info", "demo", "--diff"],
+        ] {
+            let text = check(args, expected);
+            assert!(
+                !text.contains("Nothing to update") && !text.contains("No update available"),
+                "{text}"
+            );
+            if exists {
+                if args[0] == "update" && args.contains(&"--verbose") {
+                    assert!(text.contains("1 requiring verification"), "{text}");
+                }
+                assert!(
+                    !text.contains("pending creation")
+                        && text.contains("only if")
+                        && !text.contains("update available")
+                        && !text.contains("to apply updates"),
+                    "{text}"
+                );
+                assert_eq!(fs::read(&target).unwrap(), b"private-marker");
+            } else {
+                assert!(!target.exists());
+            }
+        }
+    }
+    // A conditional adoption must not hide an independent update in the same category.
+    fs::write(state.join("presets/app/demo/key.enc"), "rotated ciphertext").unwrap();
+    let mixed = check(&["update", "--diff"], "verification required");
+    assert!(
+        mixed.contains("shine upgrade app/demo") && mixed.contains("key.enc"),
+        "{mixed}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"private-marker");
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_update_checks_preserve_managed_files_receipts_and_local_edits() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (f, configure) = secret_update_fixture();
+    let state = f.0.join("state");
+    let target = f.0.join("home/service/key");
+    let private = state.join("app-secret-manifest.json");
+    let key = state.join("app-secret-fingerprint.key");
+    let original = b"private-marker";
+    let fingerprint =
+        shine_core::runtime::secret_files::keyed_fingerprint(&[7; 32], original).unwrap();
+    fs::write(&target, original).unwrap();
+    let meta = fs::metadata(&target).unwrap();
+    let store = serde_json::json!({"version":2,"entries":[{
+        "category":"demo", "source":"key.enc", "target":target, "source_version":"earlier",
+        "fingerprint":fingerprint, "permissions":{"mode":0o600, "uid":meta.uid(), "gid":meta.gid()}
+    }]})
+    .to_string();
+    fs::write(&private, &store).unwrap();
+    fs::write(&key, [7; 32]).unwrap();
+    for path in [&target, &key, &private] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let receipt = f.app_manifest_bytes();
+    let check = |args: &[&str], expected: &str| {
+        let before = fs::read(&target).ok();
+        let out = f.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(text.contains(expected), "{args:?} {text}");
+        for marker in ["private-marker", &fingerprint] {
+            assert!(
+                !text.contains(marker) && !String::from_utf8_lossy(&out.stderr).contains(marker)
+            );
+        }
+        assert_eq!(fs::read(&target).ok(), before);
+        assert_eq!(fs::read(&key).unwrap(), [7; 32]);
+        assert_eq!(fs::read_to_string(&private).unwrap(), store);
+        assert_eq!(f.app_manifest_bytes(), receipt);
+        assert!(!state.join("app-secret-operation.json").exists());
+    };
+    configure(true);
+    check(&["update"], "shine upgrade app/demo");
+    check(&["update", "--diff"], "managed secret update pending");
+    check(&["update", "app/demo"], "managed secret update pending");
+    check(
+        &["info", "app/demo/secret:key", "--verbose", "--diff"],
+        "redacted",
+    );
+    configure(false);
+    check(&["update"], "Nothing to update");
+    check(&["update", "app/demo"], "No update available");
+    configure(true);
+    fs::write(&target, "edited-private-marker").unwrap();
+    check(&["update", "--diff"], "user modified");
+    check(&["update", "app/demo"], "user modified");
+    fs::remove_file(&target).unwrap();
+    check(&["update", "--verbose"], "managed secret file missing");
+    check(&["update", "app/demo"], "managed secret file missing");
+    configure(false);
+    check(&["app", "info", "demo"], "automatic decryption disabled");
+    let out = f.run(&["app", "info", "demo"]);
+    assert!(!stdout(&out).contains("shine install app/demo"), "{out:?}");
 }
 
 #[test]
@@ -1883,6 +2258,315 @@ fn refresh_summary_distinguishes_preservation_failure_and_partial_progress() {
             );
         }
     }
+}
+
+#[test]
+fn manual_install_hint_protects_existing_generated_siblings_even_for_a_file_target() {
+    let fixture = Fixture::installed_app_with_generator();
+    let preset = fixture.0.join("state/presets/app/demo");
+    let meta = preset.join("shine.toml");
+    let original = fs::read_to_string(&meta).unwrap();
+    let (_, generator) = original.split_once("generator = ").unwrap();
+    let metadata = format!(
+        "{}[[files]]\nsource = 'added.txt'\ngenerator = {generator}",
+        original.replace("ENABLE", "OLD_TRIGGER")
+    );
+    fs::write(&meta, &metadata).unwrap();
+    fs::write(preset.join("manual.txt"), "static placeholder").unwrap();
+    fs::write(preset.join("added.txt"), "new placeholder").unwrap();
+    success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+    let receipt = fixture.app_manifest_bytes();
+    for args in [
+        &["update", "--run-generators"][..],
+        &["update", "app/demo/added.txt", "--run-generators"],
+        &["info", "app/demo/added.txt", "--run-generators"],
+        &["app", "info", "demo", "--run-generators"],
+    ] {
+        let out = fixture.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains("OLD_TRIGGER")
+                && text.contains("manual.txt")
+                && text.contains("static fallback"),
+            "{args:?}: {text}"
+        );
+        assert!(
+            !text.contains("shine app install") && !text.contains("shine install app/demo"),
+            "{text}"
+        );
+    }
+    fixture.assert_manual_app_unchanged(&receipt, &metadata);
+    assert!(!fixture.0.join("destination/added.txt").exists());
+}
+
+#[test]
+fn manual_blank_trigger_never_runs_or_promises_refresh() {
+    let fixture = Fixture::installed_app_with_generator();
+    success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+    let receipt = fixture.app_manifest_bytes();
+    for value in ["", "   "] {
+        fs::write(
+            fixture.0.join("state/config.toml"),
+            format!("schema_version = 2\n[env]\nENABLE = '{value}'\n"),
+        )
+        .unwrap();
+        let out = fixture.run(&["update", "app/demo/manual.txt", "--run-generators"]);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains("missing trigger input") && text.contains("ENABLE"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("shine app refresh") && !text.contains("No update available"),
+            "{text}"
+        );
+        assert!(!fixture.0.join("generator-ran").exists());
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
+    }
+}
+
+#[test]
+fn manual_json_inspection_distinguishes_occupied_keys_and_receipt_only_moves() {
+    let fixture = Fixture::new();
+    let preset = fixture.0.join("state/presets/app/demo");
+    fs::create_dir_all(&preset).unwrap();
+    let meta = preset.join("shine.toml");
+    let header = "metadata_schema_version = 2\ndest = '~/demo'\n[permissions]\nschema_version = 2\nopaque_code = 'unrestricted'\n[[files]]\nsource = 'data'\ninstall_mode = 'json-merge'\n";
+    let generator = "generator = { script = 'gen.ts', runtime = 'bun', when_env = 'ENABLE', env = [{ source = 'ENABLE', sensitivity = 'plain' }], auto = false }\n";
+    fs::write(&meta, format!("{header}managed_keys = ['a']\n")).unwrap();
+    fs::write(preset.join("data"), r#"{"a":1,"b":2}"#).unwrap();
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    let dest = fixture.0.join("home/demo/data");
+    fs::write(&dest, r#"{"a":1,"b":9}"#).unwrap();
+    fs::write(preset.join("gen.ts"), r#"console.log('{"a":2,"b":2}');"#).unwrap();
+    fs::write(
+        &meta,
+        format!("{header}managed_keys = ['a','b']\n{generator}"),
+    )
+    .unwrap();
+    success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+    let receipt = fixture.app_manifest_bytes();
+    for args in [
+        &["update", "--run-generators"][..],
+        &["update", "app/demo", "--run-generators"],
+        &["info", "app/demo", "--run-generators"],
+        &["app", "info", "demo", "--run-generators"],
+    ] {
+        let out = fixture.run(args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains("Review ownership") && !text.contains("shine app refresh"),
+            "{text}"
+        );
+    }
+    assert_eq!(fixture.app_manifest_bytes(), receipt);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), r#"{"a":1,"b":9}"#);
+
+    // Retiring a leaves only b as a saved personal choice.
+    let personal = format!("{header}managed_keys = ['b']\n");
+    fs::write(&meta, &personal).unwrap();
+    success(&fixture.run(&["upgrade", "app/demo", "--yes"]));
+    fs::write(fixture.0.join("state/config.toml"), "schema_version = 2\n").unwrap();
+    let receipt = fixture.app_manifest_bytes();
+    let before = fs::read(&dest).unwrap();
+    for moved in [false, true] {
+        let target = if moved { "target = 'moved'\n" } else { "" };
+        fs::write(&meta, format!("{personal}{target}{generator}")).unwrap();
+        let out = fixture.run(&["update", "--verbose", "--diff", "--run-generators"]);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            !text.contains("missing trigger")
+                && !text.contains("shine app refresh")
+                && !text.contains("Unable to render"),
+            "{text}"
+        );
+        assert_eq!(text.contains("shine upgrade app/demo"), moved, "{text}");
+        assert_eq!(text.contains("moves only the receipt"), moved, "{text}");
+        assert_eq!(fixture.app_manifest_bytes(), receipt);
+        assert_eq!(fs::read(&dest).unwrap(), before);
+        assert!(!fixture.0.join("home/demo/moved").exists());
+    }
+}
+
+#[test]
+fn manual_inspection_distinguishes_new_moved_and_untriggered_files() {
+    for kind in ["new", "moved", "untriggered"] {
+        let fixture = Fixture::installed_app_with_generator();
+        let preset = fixture.0.join("state/presets/app/demo");
+        let meta = preset.join("shine.toml");
+        let original = fs::read_to_string(&meta).unwrap();
+        let metadata = match kind {
+            "new" => {
+                fs::write(preset.join("added.txt"), "placeholder").unwrap();
+                original.replace(
+                    "source = 'manual.txt'",
+                    "source = 'manual.txt'\n[[files]]\nsource = 'added.txt'",
+                )
+            }
+            "moved" => original.replace(
+                "source = 'manual.txt'",
+                "source = 'manual.txt'\ntarget = 'moved.txt'",
+            ),
+            _ => {
+                fs::write(preset.join("manual.txt"), "placeholder").unwrap();
+                original.replace("ENABLE", "SURGE_SUBSCRIPTION_URL")
+            }
+        };
+        fs::write(meta, &metadata).unwrap();
+        success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+        let receipt = fixture.app_manifest_bytes();
+        let target = if kind == "new" {
+            "app/demo/added.txt"
+        } else {
+            "app/demo/manual.txt"
+        };
+        for args in [
+            &["update"][..],
+            &["update", "--diff"],
+            &["update", "--verbose"],
+            &["update", "--verbose", "--diff"],
+            &["update", "app/demo"],
+            &["update", target, "--verbose"],
+            &["info", target, "--diff"],
+            &["info", target, "--verbose"],
+            &["app", "info", "demo", "--diff"],
+        ] {
+            let mut args = args.to_vec();
+            args.push("--run-generators");
+            let out = fixture.run(&args);
+            success(&out);
+            let text = stdout(&out);
+            assert!(
+                !text.contains("shine app refresh")
+                    && !text.contains("shine upgrade app/demo")
+                    && !text.contains("Run `shine upgrade`")
+                    && !text.contains("Nothing to update")
+                    && !text.contains("No update available"),
+                "{args:?}: {text}"
+            );
+            match kind {
+                "new" => assert!(
+                    text.contains("shine app install demo") && text.contains("added.txt"),
+                    "{args:?}: {text}"
+                ),
+                "moved" => assert!(
+                    text.contains("destination changed")
+                        && text.contains("destination/manual.txt")
+                        && text.contains("destination/moved.txt")
+                        && !text.contains("shine app install")
+                        && !text.contains("shine install"),
+                    "{args:?}: {text}"
+                ),
+                _ => assert!(
+                    text.contains("generator not evaluated")
+                        && text.contains("SURGE_SUBSCRIPTION_URL")
+                        && !text.contains("placeholder")
+                        && !text.contains("update available"),
+                    "{args:?}: {text}"
+                ),
+            }
+        }
+        fixture.assert_manual_app_unchanged(&receipt, &metadata);
+        assert_eq!(
+            fixture.0.join("generator-ran").exists(),
+            kind != "untriggered"
+        );
+        assert!(!fixture.0.join("destination/added.txt").exists());
+        assert!(!fixture.0.join("destination/moved.txt").exists());
+    }
+}
+
+#[test]
+fn manual_inspection_keeps_fallback_refresh_and_static_update_beside_unavailable_files() {
+    let fixture = Fixture::new();
+    fixture.app(false);
+    let preset = fixture.0.join("state/presets/app/demo");
+    let meta = preset.join("shine.toml");
+    let mut installed = fs::read_to_string(&meta).unwrap();
+    for name in ["disabled.txt", "old.txt"] {
+        installed.push_str(&format!("[[files]]\nsource = '{name}'\n"));
+        fs::write(preset.join(name), "installed\n").unwrap();
+    }
+    fs::write(&meta, installed).unwrap();
+    success(&fixture.run(&["app", "install", "demo", "--yes"]));
+    let receipt = fixture.app_manifest_bytes();
+    fixture.app(true);
+    fs::write(preset.join("config.txt"), "static-v2\n").unwrap();
+    fs::write(
+        preset.join("primary.ts"),
+        "throw new Error('unexpected primary');\n",
+    )
+    .unwrap();
+    let metadata = fs::read_to_string(&meta)
+        .unwrap()
+        .replace("list_mode = 'files'", "list_mode = 'category'");
+    let (prefix, fallback) = metadata.split_once("generator = ").unwrap();
+    let primary = "{ script = 'primary.ts', runtime = 'bun', when_env = 'URL_KEY', env = [{ source = 'URL_KEY', sensitivity = 'secret' }], auto = false";
+    fs::write(preset.join("added.txt"), "placeholder").unwrap();
+    let metadata = format!(
+        "{prefix}generator = {primary}, fallback = {} }}\n[[files]]\nsource = 'disabled.txt'\ngenerator = {primary} }}\n[[files]]\nsource = 'old.txt'\ntarget = 'new.txt'\ngenerator = {fallback}[[files]]\nsource = 'added.txt'\ngenerator = {fallback}",
+        fallback.trim()
+    );
+    fs::write(&meta, &metadata).unwrap();
+    success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
+    for args in [
+        &["update"][..],
+        &["update", "--diff"],
+        &["update", "--verbose"],
+        &["update", "--verbose", "--diff"],
+        &["update", "app/demo"],
+        &["info", "app/demo"],
+        &["app", "info", "demo"],
+    ] {
+        let mut args = args.to_vec();
+        args.push("--run-generators");
+        let out = fixture.run(&args);
+        success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains("shine app refresh demo manual.txt")
+                && !text.contains("shine app install demo")
+                && !text.contains("shine app refresh demo added.txt")
+                && text.contains("before installation")
+                && !text.contains("shine app refresh demo old.txt")
+                && !text.contains("shine app refresh demo disabled.txt")
+                && text.contains("URL_KEY")
+                && text.contains("destination changed"),
+            "{args:?}: {text}"
+        );
+        if args[0] == "update" && !args.contains(&"app/demo") {
+            assert!(text.contains("shine upgrade app/demo"), "{args:?}: {text}");
+            if args.contains(&"--verbose") {
+                assert!(
+                    text.contains("1 update available") && text.contains("1 refresh available"),
+                    "{args:?}: {text}"
+                );
+            }
+        }
+        if args.contains(&"--diff") || args[0] == "update" && args.contains(&"app/demo") {
+            assert!(
+                text.contains("+static-v2") && text.contains("+manual-v2"),
+                "{args:?}: {text}"
+            );
+        }
+    }
+    fixture.assert_manual_app_unchanged(&receipt, &metadata);
+    for name in ["disabled.txt", "old.txt"] {
+        assert_eq!(
+            fs::read(fixture.0.join("destination").join(name)).unwrap(),
+            b"installed\n"
+        );
+    }
+    assert!(!fixture.0.join("destination/new.txt").exists());
+    assert!(!fixture.0.join("destination/added.txt").exists());
+    assert_eq!(
+        fs::read(fixture.0.join("destination/config.txt")).unwrap(),
+        b"static-v1\n"
+    );
 }
 
 #[test]

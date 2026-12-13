@@ -895,6 +895,171 @@ async fn shell_uninstall_preserves_app_owned_profile_and_rollback_paths() {
     }
 }
 
+mod self_uninstall {
+    use super::*;
+    use crate::runtime::ShellType;
+
+    fn script_paths(runtime: &CoreRuntime<InMemoryHost>) -> [PathBuf; 3] {
+        let root = runtime.context().shine_dir.join("shell");
+        ["config.fish", "profile.ps1", "profile.sh"].map(|name| root.join(name))
+    }
+
+    struct CheckLocks {
+        occupy_rollback: Option<PathBuf>,
+    }
+    impl crate::runtime::SelfUninstallCheck<InMemoryHost> for CheckLocks {
+        fn check<'a>(
+            &'a self,
+            runtime: &'a CoreRuntime<InMemoryHost>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let locks: Vec<_> = runtime
+                    .host()
+                    .operations()
+                    .into_iter()
+                    .filter(|op| {
+                        matches!(
+                            op,
+                            HostOperation::AcquireOperationLock(_)
+                                | HostOperation::AcquirePrivilegedOperation
+                        )
+                    })
+                    .collect();
+                let root = &runtime.context().shine_dir;
+                assert!(locks.ends_with(&[
+                    HostOperation::AcquireOperationLock(root.join("app-lifecycle.lock")),
+                    HostOperation::AcquireOperationLock(root.join("shell-lifecycle.lock")),
+                    HostOperation::AcquireOperationLock(root.join("self-install.lock")),
+                    HostOperation::AcquirePrivilegedOperation,
+                ]));
+                if let Some(path) = &self.occupy_rollback {
+                    runtime.host().put_file(path, b"late arrival".to_vec());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    async fn installed_profiles() -> (CoreRuntime<InMemoryHost>, ShellPlanRequest, PlanApprovalV1) {
+        let mut runtime = runtime(shell_launcher_snapshot());
+        runtime.context_mut_for_test().shell_config_paths.clear();
+        for shell in [ShellType::Fish, ShellType::PowerShell, ShellType::Zsh] {
+            runtime.context_mut_for_test().shell = shell;
+            runtime.install_shell_completion(false).await.unwrap();
+        }
+        runtime.context_mut_for_test().self_uninstall_shell_profiles = true;
+        let mut remove = shell_uninstall_request();
+        remove.target = None;
+        let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        (runtime, remove, approval)
+    }
+
+    #[tokio::test]
+    async fn preview_is_read_only_and_apply_requires_inventory() {
+        let (runtime, remove, approval) = installed_profiles().await;
+        let start = runtime.host().operations().len();
+        let preview = runtime
+            .preview_uninstall_shells(ShellUninstallRequest {
+                target: None,
+                dry_run: true,
+                purge: remove.purge,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.profile.unwrap().managed_profiles,
+            script_paths(&runtime)
+        );
+        assert!(
+            runtime.host().operations()[start..]
+                .iter()
+                .all(|op| matches!(op, HostOperation::Read(_)))
+        );
+        assert!(
+            runtime
+                .uninstall_shells_approved(remove, &approval)
+                .await
+                .is_err(),
+            "self uninstall requires the frontend's installation check"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_conflicts_block_before_and_after_inventory_check() {
+        let (runtime, remove, approval) = installed_profiles().await;
+        let host = runtime.host();
+        let fish = runtime.context().shine_dir.join("shell/config.fish");
+        let original = host.read(&fish).await.unwrap();
+        let rollback = managed_file_rollback_path(&fish);
+        host.put_file(&rollback, b"occupied".to_vec());
+        assert_plan_diagnostic(
+            &runtime.plan_shells(remove.clone()).await.unwrap(),
+            "shell_profile_rollback_occupied",
+        );
+        host.remove_file(&rollback).await.unwrap();
+
+        let runtime = runtime.with_self_uninstall_check(Box::new(CheckLocks {
+            occupy_rollback: Some(rollback.clone()),
+        }));
+        let error = runtime
+            .uninstall_shells_approved(remove, &approval)
+            .await
+            .err()
+            .expect("late rollback conflicts must block removal");
+        assert!(
+            error.to_string().contains("rollback path is occupied"),
+            "{error:#}"
+        );
+        let host = runtime.host();
+        assert_eq!(host.read(&rollback).await.unwrap(), b"late arrival");
+        assert_eq!(host.read(&fish).await.unwrap(), original);
+        assert_eq!(runtime.shell_operation_journal_bytes().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn changed_line_endings_require_fresh_approval_for_all_scripts() {
+        let (runtime, remove, approval) = installed_profiles().await;
+        let runtime = runtime.with_self_uninstall_check(Box::new(CheckLocks {
+            occupy_rollback: None,
+        }));
+        let host = runtime.host();
+        let paths = script_paths(&runtime);
+        // EOL-equivalent bytes still belong to Shine but invalidate exact approval.
+        let fish = &paths[0];
+        let original = String::from_utf8(host.read(fish).await.unwrap()).unwrap();
+        host.put_file(fish, original.replace('\n', "\r\n").into_bytes());
+        let mut before = BTreeMap::new();
+        for path in &paths {
+            before.insert(path, host.read(path).await.unwrap());
+        }
+        let error = runtime
+            .uninstall_shells_approved(remove.clone(), &approval)
+            .await
+            .err()
+            .expect("stale self-uninstall approval");
+        assert_eq!(
+            error.downcast_ref::<crate::plan::PlanApprovalError>(),
+            Some(&crate::plan::PlanApprovalError::PlanChanged)
+        );
+        for (path, bytes) in before {
+            assert_eq!(host.read(path).await.unwrap(), bytes);
+        }
+        assert_eq!(runtime.shell_operation_journal_bytes().await.unwrap(), None);
+
+        let fresh = runtime.plan_shells(remove.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&fresh).unwrap();
+        let report = runtime
+            .uninstall_shells_approved(remove, &approval)
+            .await
+            .unwrap();
+        assert_eq!(report.profile.unwrap().managed_profiles, paths);
+        for path in paths {
+            assert!(host.metadata(&path).await.is_err_and(|e| e.is_not_found()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn targeted_shell_uninstall_reviews_only_profile_changes_for_remaining_commands() {
     let runtime = runtime(shell_launcher_snapshot());
@@ -933,7 +1098,7 @@ async fn targeted_shell_uninstall_reviews_only_profile_changes_for_remaining_com
         .unwrap();
     let expected = preview.profile.unwrap();
     assert_eq!(expected.refreshed_paths, vec![profile.clone()]);
-    assert!(expected.config_paths.is_empty() && expected.managed_profile.is_none());
+    assert!(expected.config_paths.is_empty() && expected.managed_profiles.is_empty());
     app.entries[0].destination = profile;
     app.save(runtime.host(), &runtime.context().shine_dir)
         .await

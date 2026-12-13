@@ -871,26 +871,46 @@ impl SysRunManifest {
         Ok(())
     }
 
-    /// With no selector, apply re-applies only installed managed items for this OS.
+    /// Only explicit apply can select an item without a managed record on this OS.
     pub(in crate::runtime) fn selected_managed_items<'a>(
         &self,
+        operation: LifecycleOperation,
         os_id: &str,
         target: Option<&str>,
         items: &'a [SysItem],
-    ) -> Vec<&'a SysItem> {
-        let enabled: BTreeSet<_> = self
+    ) -> Result<Vec<&'a SysItem>> {
+        let recorded: BTreeSet<_> = self
             .entries
             .iter()
             .filter(|entry| entry.os_id == os_id && entry.managed)
             .map(|entry| entry.item_id.as_str())
             .collect();
-        items
+        if let Some(id) = target {
+            let Some(item) = items.iter().find(|item| item.id == id) else {
+                if recorded.contains(id) {
+                    bail!(
+                        "managed sys item `{id}`: preset missing for {os_id}. Restore the preset before reapplying it."
+                    );
+                }
+                bail!("unknown sys item `{id}` for {os_id}");
+            };
+            if item.mode != SysItemMode::Managed {
+                bail!(
+                    "sys item `{id}` is a bootstrap item and cannot be applied as a managed setting"
+                );
+            }
+            if operation == LifecycleOperation::Upgrade && !recorded.contains(id) {
+                let separator = if id.starts_with('-') { "-- " } else { "" };
+                bail!(
+                    "managed sys item `{id}` is not installed for {os_id}. Run `shine sys apply {separator}{id}` first."
+                );
+            }
+            return Ok(vec![item]);
+        }
+        Ok(items
             .iter()
-            .filter(|item| {
-                item.mode == SysItemMode::Managed
-                    && target.map_or_else(|| enabled.contains(item.id.as_str()), |id| id == item.id)
-            })
-            .collect()
+            .filter(|item| item.mode == SysItemMode::Managed && recorded.contains(item.id.as_str()))
+            .collect())
     }
 }
 

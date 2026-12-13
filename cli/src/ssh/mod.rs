@@ -253,6 +253,7 @@ pub async fn handle_ssh(
 ) -> Result<()> {
     let ParsedSshArgs {
         options: ssh_options,
+        user_set_control_options,
         host,
         remote_command,
     } = split_ssh_args(args)?;
@@ -305,6 +306,9 @@ pub async fn handle_ssh(
     )
     .await?;
 
+    // An interrupt during the local terminal query exits with SIGINT. Query
+    // before creating session resources which would otherwise need cleanup.
+    let local_theme = theme::resolve_local_terminal_theme_for_injection();
     let session_dir = config.shine_dir().join("run").join("ssh").join(&session_id);
     let mut session = SshSession::create(session_dir.clone())
         .await
@@ -320,7 +324,7 @@ pub async fn handle_ssh(
     // child reconnects over it with no second authentication (ADR 0011). Skip
     // if the user already configured their own multiplexing, so we don't fight
     // their settings.
-    let control_options = if session_context::user_set_control_options(&ssh_options) {
+    let control_options = if user_set_control_options {
         None
     } else {
         Some(session_dir.join("ctl.sock"))
@@ -341,10 +345,6 @@ pub async fn handle_ssh(
         session.connections.clone(),
     )));
 
-    // Query the *local* terminal — same-host, sub-millisecond round trip,
-    // no fragmentation risk unlike a remote OSC query (PRD §2.2/§6.1) — so
-    // the remote login shell never has to guess at its own theme.
-    let local_theme = theme::resolve_local_terminal_theme_for_injection();
     let wrapped_command = build_wrapped_remote_command(
         &session_id,
         &token,
@@ -652,7 +652,7 @@ mod tests {
         let ParsedSshArgs {
             options: parsed_options,
             host,
-            remote_command: _command,
+            ..
         } = split_ssh_args(&[args.clone(), vec!["dev".to_string()]].concat()).unwrap();
 
         let invocation = build_ssh_invocation_args(
@@ -706,7 +706,7 @@ mod tests {
         let ParsedSshArgs {
             options: parsed_options,
             host,
-            remote_command: _command,
+            ..
         } = split_ssh_args(&["dev".to_string()]).unwrap();
         let invocation = build_ssh_invocation_args(
             &parsed_options,
@@ -750,6 +750,7 @@ mod tests {
             options: parsed_options,
             host,
             remote_command: command,
+            ..
         } = split_ssh_args(&args).unwrap();
         assert_eq!(command, vec!["ls", "-la"]);
 

@@ -336,6 +336,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         Ok(())
     }
+
+    pub(super) async fn check_profile_rollback(&self, rollback: &Path) -> Result<()> {
+        match self.host().metadata(rollback).await {
+            Err(error) if error.is_not_found() => Ok(()),
+            Ok(_) => bail!(
+                "Shell profile rollback path is occupied: {}",
+                rollback.display()
+            ),
+            Err(error) => Err(error.into_anyhow("revalidating Shell profile rollback path")),
+        }
+    }
+
     pub(super) async fn prepare_profiles(
         &self,
         resources: &[ShellProfileReconciliation],
@@ -344,17 +356,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         for profile in resources {
             let mut prepared_files = Vec::new();
             for file in &profile.files {
-                let rollback = managed_file_rollback_path(&file.destination);
-                match self.host().metadata(&rollback).await {
-                    Err(error) if error.is_not_found() => {}
-                    Ok(_) => bail!(
-                        "Shell profile rollback path is occupied: {}",
-                        rollback.display()
-                    ),
-                    Err(error) => {
-                        return Err(error.into_anyhow("revalidating Shell profile rollback path"));
-                    }
+                if file.reviewed_previous_bytes.is_some() {
+                    crate::runtime::shell::check_managed_profile_parent(
+                        self.host(),
+                        &file.destination,
+                    )
+                    .await?;
                 }
+                let rollback = managed_file_rollback_path(&file.destination);
+                self.check_profile_rollback(&rollback).await?;
                 let previous = match observe_shell_file(self.host(), &file.destination).await? {
                     ShellFileObservation::Missing => None,
                     ShellFileObservation::Regular(identity) => Some(identity),
@@ -369,6 +379,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     content_hash: hash_content(bytes),
                     unix_mode: file.unix_mode,
                 });
+                if file.reviewed_previous_bytes.as_ref().is_some_and(|bytes| {
+                    previous
+                        != Some(ShellFileIdentityV1 {
+                            content_hash: hash_content(bytes),
+                            unix_mode: file.unix_mode,
+                        })
+                }) {
+                    bail!("Shell profile changed after Plan approval");
+                }
                 if previous == desired {
                     bail!("Shell profile action contains no file change");
                 }

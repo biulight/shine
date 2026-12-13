@@ -9,7 +9,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("shine-dispatch-{}", uuid::Uuid::new_v4()));
-        for path in ["home", "home/AppData/Roaming", "home/AppData/Local"] {
+        for path in ["home", "home/AppData/Roaming", "home/AppData/Local", "tmp"] {
             fs::create_dir_all(root.join(path)).unwrap();
         }
         Self(root)
@@ -50,8 +50,16 @@ impl Fixture {
     }
 
     fn configure(&self, mut command: Command) -> Command {
+        // Keep the real host's temporary operation lock shared only within this fixture.
+        let temp = self.0.join("tmp");
+        // macOS Sys profiles require Zsh even when the test runner uses Bash.
+        #[cfg(target_os = "macos")]
+        command.env("SHELL", "/bin/zsh");
         command
             .current_dir(&self.0)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env("TMPDIR", &temp)
             .env("HOME", self.0.join("home"))
             .env("USERPROFILE", self.0.join("home"))
             .env("APPDATA", self.0.join("home/AppData/Roaming"))
@@ -125,6 +133,45 @@ fn upgrade_tree_state(root: &std::path::Path) -> UpgradeTreeState {
     let mut entries = std::collections::BTreeMap::new();
     visit(root, root, &mut entries);
     entries
+}
+
+#[test]
+fn concurrent_first_shell_lists_share_one_valid_global_config() {
+    use std::sync::Barrier;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let cache = serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    });
+    fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
+
+    let start = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let mut command = fixture.command();
+                command
+                    .env("TOKIO_WORKER_THREADS", "2")
+                    .args(["shell", "list"]);
+                start.wait();
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            });
+        }
+    });
+    let contents = fs::read_to_string(state.join("config.toml")).unwrap();
+    let config: cli::config::Config = toml::from_str(&contents).unwrap();
+    assert_eq!(
+        config.schema_version,
+        cli::config::CURRENT_RUNTIME_SCHEMA_VERSION
+    );
+    assert!(config.env.is_empty());
+    assert!(state.join("bin").is_dir());
+    assert!(state.join("presets").is_dir());
 }
 
 #[test]
@@ -974,6 +1021,63 @@ fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
 }
 
 #[test]
+fn structured_env_tables_allow_global_upgrade_of_another_category() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let f = Fixture::new();
+    let installed = write_app_fixture(&f, "demo", "demo", &["prefs"]);
+    let cache = serde_json::json!({
+        "latest_version": env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    });
+    fs::write(f.0.join("state/update-check.json"), cache.to_string()).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    fs::write(installed.with_file_name("prefs"), "updated").unwrap();
+
+    let app = write_app_fixture(&f, "unused", "unused", &["config"]);
+    let metadata = fs::read_to_string(&app).unwrap()
+        + r#"[files.generator]
+script = 'gen.ts'
+runtime = 'bun'
+when_env = 'URL'
+[[files.generator.env]]
+source = 'URL'
+sensitivity = 'plain'
+[artifact]
+script = 'build.ts'
+runtime = 'bun'
+[[artifact.env]]
+source = 'TOKEN'
+sensitivity = 'secret'
+[[post_install]]
+command = 'reload'
+[[post_install.env]]
+source = 'PROFILE'
+sensitivity = 'plain'
+"#;
+    fs::write(&app, &metadata).unwrap();
+    for script in ["gen.ts", "build.ts"] {
+        fs::write(app.with_file_name(script), "// unused").unwrap();
+    }
+    let shell = f.0.join("state/presets/shell/tools");
+    fs::create_dir_all(&shell).unwrap();
+    fs::write(shell.join("run.ts"), "// unused").unwrap();
+    fs::write(
+        shell.join("shine.toml"),
+        "[[files]]\nsource='run.ts'\nruntime='bun'\n[[files.env]]\nsource='TOKEN'\nsensitivity='secret'\n",
+    )
+    .unwrap();
+
+    f.run_expect_code(&["preset", "validate", "state/presets"], 0);
+    let preview = f.run_expect_code(&["preset", "migrate", "--dry-run", "--format", "json"], 0);
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["status"], "current");
+    f.run_expect_code(&["upgrade", "--yes"], 0);
+    assert_eq!(fs::read(f.0.join("home/demo/prefs")).unwrap(), b"updated");
+    assert_eq!(fs::read_to_string(app).unwrap(), metadata);
+}
+
+#[test]
 fn structured_env_migration_is_explicit_backup_first_and_idempotent() {
     let f = Fixture::new();
     let root = f.0.join("presets");
@@ -1429,6 +1533,107 @@ fn broker_describe_encodes_source_rows_without_decrypting_or_rewriting_snapshot(
 }
 
 #[test]
+fn broker_policy_skips_missing_sources_but_rejects_unreadable_layers() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "version=2\n[env]\nfiles=['base.toml','{mode}.toml','app.toml']\n",
+    )
+    .unwrap();
+    let base = "[secret]\r\nTOKEN=true\r\n[payload]\r\ndata='not-decrypted'\r\n";
+    let app = "[plain]\nSITE='example'\n";
+    fs::write(f.0.join("base.toml"), base).unwrap();
+    fs::write(f.0.join("app.toml"), app).unwrap();
+    let layer = f.0.join("dev.toml");
+    let path = f.0.join("state/ssh-secret-broker.toml");
+    let policy = |action: &str, code| {
+        let out = f
+            .command()
+            .args(["env", "broker", "policy", action])
+            .args(["--name", "demo", "--ssh-target", "dev"])
+            .args(["--workspace", "shine.workspace.toml", "--mode", "dev"])
+            .args(["--release", "TOKEN", "--", "never-run"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if code != 0 {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("dev.toml"),
+                "{out:?}"
+            );
+        }
+    };
+
+    fs::create_dir(&layer).unwrap();
+    policy("add", 1);
+    assert!(!path.exists());
+    fs::remove_dir(&layer).unwrap();
+    policy("add", 0);
+    let original = fs::read(&path).unwrap();
+    let store: cli::env::broker::PolicyStore = toml::from_slice(&original).unwrap();
+    let sources = &store.policies[0].allow[0].sources;
+    assert_eq!(sources.len(), 2);
+    for (source, (name, bytes)) in sources.iter().zip([("base.toml", base), ("app.toml", app)]) {
+        assert_eq!(source.path, name);
+        assert_eq!(
+            source.sha256,
+            shine_core::digest::sha256_hex(bytes.as_bytes())
+        );
+    }
+
+    fs::create_dir(&layer).unwrap();
+    policy("update", 1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::remove_dir(&layer).unwrap();
+    fs::write(&layer, [0xff]).unwrap();
+    policy("update", 1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    #[cfg(unix)]
+    {
+        // A symlink loop fails at open even when the test runner has elevated permissions.
+        fs::remove_file(&layer).unwrap();
+        std::os::unix::fs::symlink("dev.toml", &layer).unwrap();
+        policy("update", 1);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broker_describe_rejects_fifo_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "[env]\nfiles=['base.toml','pipe.toml']\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("base.toml"), "[secret]\nTOKEN=true\n").unwrap();
+    let fifo = std::ffi::CString::new(f.0.join("pipe.toml").as_os_str().as_bytes()).unwrap();
+    // SAFETY: the fixture owns the NUL-terminated path for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut command = tokio::process::Command::from(f.command());
+    command
+        .env_remove("SHINE_SSH_REMOTE_SOCK")
+        .env_remove("SHINE_SSH_TOKEN")
+        .args(["env", "broker", "describe", "--mode", "dev"])
+        .args(["--release", "TOKEN", "--", "never-run"])
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .expect("broker waited for a FIFO writer")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        error.contains("regular file") && error.contains("pipe.toml"),
+        "{error}"
+    );
+}
+
+#[test]
 fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() {
     let f = Fixture::new();
     let state = f.0.join("state");
@@ -1610,7 +1815,7 @@ fn sys_bootstrap_numbered_review_keeps_color_modes_and_requires_approval() {
             let mut command = fixture.command();
             command
                 .args(["sys", "bootstrap", "--", "--help"])
-                .env("SHELL", "/bin/bash");
+                .env("SHELL", "/bin/zsh");
             configure_color(&mut command, no_color, force_color.then_some("FORCE_COLOR"));
             // stdin stays closed: the real handler must render review and refuse
             // execution, even when stdout is a terminal or color is forced.
@@ -2096,20 +2301,40 @@ fn state_migration_keeps_comments_on_version_fields() {
 
 #[test]
 fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
+    let legacy_workspace = "[env]\nencryption={recipient='old'}";
     for schema in [0, 2] {
         for (project, workspace, expected) in [
             (
                 "gpg_key_id='project'",
-                "recipient='old',gpg_recipients=['new']",
+                "[env]\nencryption={recipient='old',gpg_recipients=['new']}",
                 "resolve the conflict",
             ),
-            ("gpg_key_id='project'", "recipient=7", "must be a string"),
+            (
+                "gpg_key_id='project'",
+                "[env]\nencryption={recipient=7}",
+                "must be a string",
+            ),
             (
                 "gpg_key_id='project'\ngpg_recipients=['new']",
-                "recipient='old'",
+                legacy_workspace,
                 "resolve the conflict",
             ),
-            ("gpg_key_id=[]", "recipient='old'", "must be a string"),
+            ("gpg_key_id=[]", legacy_workspace, "must be a string"),
+            (
+                "gpg_recipients='PRIVATE_RECIPIENT'",
+                legacy_workspace,
+                "gpg_recipients must be an array",
+            ),
+            (
+                "gpg_key_id='project'",
+                "[env.encryption]\ngpg_recipients=['PRIVATE_RECIPIENT', 7]",
+                "gpg_recipients entries must be strings",
+            ),
+            (
+                "gpg_key_id='project'",
+                "[env]\nencryption={gpg_recipients=['PRIVATE_RECIPIENT', 7]}",
+                "gpg_recipients entries must be strings",
+            ),
         ] {
             let fixture = Fixture::new();
             let state = fixture.0.join("state");
@@ -2123,22 +2348,19 @@ fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
             fs::write(fixture.0.join("shine.config.toml"), project).unwrap();
             fs::write(
                 fixture.0.join("shine.workspace.toml"),
-                format!("version=2\n[env]\nencryption={{{workspace}}}\n"),
+                format!("version=2\n{workspace}\n"),
             )
             .unwrap();
             let before = upgrade_tree_state(&fixture.0);
-            for preview in [true, false] {
-                let mut command = fixture.command();
-                command.args(["state", "migrate"]);
-                if preview {
-                    command.arg("--dry-run");
-                }
-                let output = command.output().unwrap();
-                assert!(!output.status.success(), "{output:?}");
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains(expected),
-                    "{output:?}"
-                );
+            for args in [
+                &["state", "migrate", "--dry-run"][..],
+                &["state", "migrate"],
+            ] {
+                let output = fixture.run_expect_code(args, 1);
+                assert!(output.stdout.is_empty(), "{output:?}");
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert!(error.contains(expected), "{error}");
+                assert!(!error.contains("PRIVATE_RECIPIENT"), "{error}");
                 assert_eq!(upgrade_tree_state(&fixture.0), before);
             }
         }
@@ -2209,9 +2431,17 @@ fn runtime_migration_notices_encode_paths_without_changing_preview_or_apply_scop
                     (f.0.join("shine.config.toml"), "project-key"),
                     (f.0.join("shine.workspace.toml"), "workspace-key"),
                 ] {
-                    let content = fs::read_to_string(path).unwrap();
-                    assert!(content.contains("gpg_recipients"), "{content}");
-                    assert!(content.contains(key));
+                    let doc: toml::Value =
+                        toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                    let recipients = if path.ends_with("shine.workspace.toml") {
+                        &doc["env"]["encryption"]
+                    } else {
+                        &doc
+                    };
+                    assert_eq!(
+                        recipients["gpg_recipients"],
+                        toml::Value::try_from([key]).unwrap()
+                    );
                 }
             }
             assert_eq!(
@@ -4096,6 +4326,72 @@ fn shell_targets_preserve_whitespace_identity_across_lifecycle_and_info() {
     }
 }
 
+#[tokio::test]
+async fn preset_trust_requires_complete_current_os_requirements_before_granting() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let presets = state.join("presets");
+    let shell = presets.join("shell/demo");
+    fs::create_dir_all(&shell).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    let mut metadata = String::from("metadata_schema_version=2\n");
+    for name in ["tool", "kept"] {
+        metadata.push_str(&format!(
+            "[[files]]\nsource='{name}.{ext}'\ntarget='{name}'\n"
+        ));
+        fs::write(shell.join(format!("{name}.{ext}")), "# fixture\n").unwrap();
+    }
+    fs::write(shell.join("shine.toml"), metadata).unwrap();
+
+    let os = cli::sys::detect_os_id().await.unwrap();
+    let sys = presets.join("sys").join(&os);
+    let manifest = sys.join("shine.toml");
+    let profile_target = format!("sys/profile/{os}");
+    let inspect = ["trust", "inspect", "preset"];
+    let inspect_ok = || String::from_utf8(fixture.run_expect_code(&inspect, 0).stdout).unwrap();
+    let missing = inspect_ok();
+    assert!(
+        missing.contains("shell/demo/tool") && !missing.contains(&profile_target),
+        "{missing}"
+    );
+
+    fs::create_dir_all(sys.join("profile")).unwrap();
+    fs::write(sys.join(format!("profile/base.pre.{ext}")), "# fixture\n").unwrap();
+    fs::write(&manifest, "version=2\nitems=[]\n").unwrap();
+    let valid = inspect_ok();
+    assert!(
+        valid.contains("shell/demo/tool") && valid.contains(&profile_target),
+        "{valid}"
+    );
+
+    fs::write(&manifest, "version=2\nitems=[\n").unwrap();
+    let assert_manifest_error = |args: &[&str], cause: &str| {
+        let failure = fixture.run_expect_code(args, 1);
+        let error = String::from_utf8(failure.stderr).unwrap();
+        assert!(error.contains(&format!("sys/{os}/shine.toml")), "{error}");
+        assert!(error.contains(cause), "{error}");
+    };
+    let grant = ["trust", "grant", "preset", "--yes"];
+    let store = state.join("trust.toml");
+    assert_manifest_error(&inspect, "unclosed array");
+    assert_manifest_error(&grant, "unclosed array");
+    assert!(!store.exists());
+
+    fixture.run_expect_code(&["trust", "grant", "shell/demo/kept", "--yes"], 0);
+    let before = fs::read_to_string(&store).unwrap();
+    let saved: shine_core::trust::TrustStoreV1 = toml::from_str(&before).unwrap();
+    assert_eq!(saved.grants.len(), 1);
+    assert_eq!(saved.grants[0].target, "shell/demo/kept");
+    assert_manifest_error(&grant, "unclosed array");
+    assert_eq!(fs::read_to_string(&store).unwrap(), before);
+
+    fs::write(&manifest, b"version=2\n#\xff\n").unwrap();
+    assert_manifest_error(&inspect, "must be UTF-8");
+    assert_manifest_error(&grant, "must be UTF-8");
+    assert_eq!(fs::read_to_string(store).unwrap(), before);
+}
+
 #[test]
 fn trust_list_and_revoke_escape_display_without_changing_stored_target_identity() {
     use shine_core::plan::{PermissionSetV1, SnapshotDigestV1};
@@ -4955,15 +5251,17 @@ fn shell_query(fixture: &Fixture, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn write_shell_query_receipt(fixture: &Fixture, category: &str, command: &str) {
+fn write_shell_query_receipts(fixture: &Fixture, entries: &[(&str, &str)]) {
     let state = fixture.0.join("state");
-    let path = state
-        .join("installed/shell")
-        .join(category)
-        .join(format!("{command}.sh"));
-    let source = toml::Value::try_from(&path).unwrap();
-    let receipt = format!(
-        r#"schema_version = 2
+    let mut receipt = String::from("schema_version = 2\n");
+    for (category, command) in entries {
+        let path = state
+            .join("installed/shell")
+            .join(category)
+            .join(format!("{command}.sh"));
+        let source = toml::Value::try_from(&path).unwrap();
+        receipt.push_str(&format!(
+            r#"
 [[entries]]
 category = '{category}'
 command = '{command}'
@@ -4973,7 +5271,8 @@ rendered_path = {source}
 runtime = 'native'
 content_hash = 0
 "#
-    );
+        ));
+    }
     fs::write(state.join("shell-manifest.toml"), receipt).unwrap();
 }
 
@@ -5166,7 +5465,7 @@ fn shell_query_skips_uninstalled_template_content() {
         let output = shell_query(&fixture, args);
         assert!(output.status.success(), "{output:?}");
     }
-    write_shell_query_receipt(&fixture, "optional", "optional");
+    write_shell_query_receipts(&fixture, &[("optional", "optional")]);
     let output = shell_query(&fixture, &["update", "shell/optional/optional"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -5233,9 +5532,119 @@ fn shell_query_completion_honors_explicit_config_dir() {
 }
 
 #[test]
+fn uninstall_completion_combines_available_and_installed_targets_in_command_syntax() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    for (root, label) in [("presets", "both"), ("overlay", "new")] {
+        let app = state.join(root).join(format!("app/{label}-app"));
+        let shell = state.join(root).join(format!("shell/{label}-shell"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&shell).unwrap();
+        fs::write(
+            app.join("shine.toml"),
+            "dest='~/.example'\n[[files]]\nsource='config.txt'\n",
+        )
+        .unwrap();
+        fs::write(app.join("config.txt"), "fixture").unwrap();
+        fs::write(
+            shell.join("shine.toml"),
+            "[[files]]\nsource='tool.sh'\ntarget='tool'\n",
+        )
+        .unwrap();
+        fs::write(shell.join("tool.sh"), "# fixture").unwrap();
+    }
+    fs::write(state.join("config.toml"), "presets_overlay_dir='overlay'\n").unwrap();
+    let mut app_manifest = String::from("schema_version=2\n");
+    for name in ["both-app", "old-app"] {
+        let destination = toml::Value::try_from(f.0.join(name)).unwrap();
+        app_manifest.push_str(&format!("[[entries]]\nsource='app/{name}/config.txt'\ndestination={destination}\ncontent_hash=0\n"));
+    }
+    fs::write(state.join("app-manifest.toml"), app_manifest).unwrap();
+    write_shell_query_receipts(&f, &[("both-shell", "tool"), ("old-shell", "old-tool")]);
+
+    for verb in ["install", "uninstall"] {
+        let mut apps = vec!["both-app", "new-app"];
+        let mut shells = vec![("both-shell", "tool"), ("new-shell", "tool")];
+        if verb == "uninstall" {
+            apps.push("old-app");
+            shells.push(("old-shell", "old-tool"));
+        }
+        let mut top = Vec::new();
+        let mut shell_targets = Vec::new();
+        for app in &apps {
+            top.extend([app.to_string(), format!("app/{app}")]);
+        }
+        for (category, command) in shells {
+            top.extend([
+                category.to_owned(),
+                format!("shell/{category}"),
+                format!("shell/{category}/{command}"),
+            ]);
+            shell_targets.extend([category.to_owned(), format!("{category}/{command}")]);
+        }
+        for (words, mut expected) in [
+            (vec![verb, ""], top),
+            (
+                vec!["app", verb, ""],
+                apps.into_iter().map(str::to_owned).collect(),
+            ),
+            (vec!["shell", verb, ""], shell_targets),
+        ] {
+            let mut output = complete_words(&f, &words);
+            // An empty operand also offers flags. Keep every target row, including duplicates.
+            output.retain(|name| !name.starts_with('-'));
+            output.sort();
+            expected.sort();
+            assert_eq!(output, expected, "{words:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn uninstall_completion_includes_categories_owned_only_by_private_app_receipts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let receipt = state.join("app-secret-manifest.json");
+    let store = serde_json::json!({"version": 2, "entries": [{
+        "category": "retired-secrets",
+        "source": "private.age",
+        "target": state.join("private-target"),
+        "source_version": "v1",
+        "fingerprint": "fixture",
+        "permissions": { "mode": 0o600 }
+    }]});
+    fs::write(&receipt, store.to_string()).unwrap();
+    let dir = state.to_str().unwrap();
+    let complete = |words: &[&str]| {
+        let mut args = vec!["--config-dir", dir];
+        args.extend_from_slice(words);
+        complete_words(&fixture, &args)
+    };
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        complete(&["uninstall", "app/retired"]),
+        ["app/retired-secrets"]
+    );
+    assert_eq!(
+        complete(&["app", "uninstall", "retired"]),
+        ["retired-secrets"]
+    );
+    assert!(complete(&["app", "install", "retired"]).is_empty());
+    assert!(!state.join("app-secret-fingerprint.key").exists());
+
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(complete(&["app", "uninstall", "retired"]).is_empty());
+}
+
+#[test]
 fn shell_query_update_completion_uses_installed_commands() {
     let fixture = shell_query_fixture();
-    write_shell_query_receipt(&fixture, "retired", "old");
+    write_shell_query_receipts(&fixture, &[("retired", "old")]);
     for verb in ["update", "upgrade"] {
         assert_eq!(
             complete_words(&fixture, &[verb, "shell/"]),
@@ -6151,7 +6560,7 @@ async fn sys_query_completion_matches_current_os_and_subcommand() {
             &["info", "sys/"],
             vec!["sys/managed", "sys/plain", "sys/shared", "sys/zsh-only"],
         ),
-        (&["upgrade", "sys/"], vec!["sys/managed"]),
+        (&["upgrade", "sys/"], vec![]),
     ] {
         let mut names = complete_words(&fixture, args);
         names.retain(|name| !name.starts_with('-'));
@@ -6159,6 +6568,109 @@ async fn sys_query_completion_matches_current_os_and_subcommand() {
         assert_eq!(names, expected, "{args:?}");
     }
     assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
+#[tokio::test]
+async fn sys_upgrade_rejects_uninstalled_unknown_and_bootstrap_targets_without_writes() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let dest = fixture.0.join("home/.config/managed.txt");
+    let state = fixture.0.join("state/sys-manifest.toml");
+    let before = upgrade_tree_state(&fixture.0);
+    for (args, reason) in [
+        (
+            &["upgrade", "sys/managed", "--yes"][..],
+            "shine sys apply managed",
+        ),
+        (&["upgrade", "sys/managed"], "shine sys apply managed"),
+        (&["upgrade", "sys/unknown", "--yes"], "unknown sys item"),
+        (&["upgrade", "sys/plain", "--yes"], "bootstrap"),
+    ] {
+        let out = fixture.run_expect_code(args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{args:?} {out:?}"
+        );
+        assert!(!dest.exists() && !state.exists());
+    }
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+    write_app_fixture(&fixture, "sys", "app", &["other"]);
+    fixture.run_expect_code(&["app", "install", "sys", "--yes"], 0);
+    write_sys_query_records(
+        &fixture,
+        &[
+            ("other", "managed", true),
+            (&os, "managed", false),
+            (&os, "retired", true),
+        ],
+    );
+    let before = upgrade_tree_state(&fixture.0);
+    let out = fixture.run_expect_code(&["upgrade", "sys/retired", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("preset missing"));
+    let out = fixture.run_expect_code(&["upgrade", "sys/managed", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shine sys apply managed"));
+    assert_eq!(
+        complete_words(&fixture, &["upgrade", "app/sys/"]),
+        ["app/sys/other"]
+    );
+    assert!(complete_words(&fixture, &["upgrade", "sys/"]).is_empty());
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+
+    let metadata = fixture
+        .0
+        .join("state/presets/sys")
+        .join(&os)
+        .join("shine.toml");
+    let preset = fs::read_to_string(&metadata)
+        .unwrap()
+        .replace("id = 'managed'", "id = '-custom'");
+    fs::write(metadata, preset).unwrap();
+    let out = fixture.run_expect_code(&["upgrade", "sys/-custom", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shine sys apply -- -custom"));
+}
+
+#[tokio::test]
+async fn sys_upgrade_follows_current_managed_records_and_preserves_removal_without_source() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let dest = fixture.0.join("home/.config/managed.txt");
+    let source = fixture.0.join("state/presets/sys").join(&os);
+    let state = fixture.0.join("state/sys-manifest.toml");
+    fixture.run_expect_code(&["sys", "apply", "--yes"], 0);
+    fixture.run_expect_code(&["upgrade", "--yes"], 0);
+    assert!(!dest.exists() && !state.exists());
+
+    fixture.run_expect_code(&["sys", "apply", "managed", "--yes"], 0);
+    assert_eq!(fs::read(&dest).unwrap(), b"fixture\n");
+    let mut manifest =
+        shine_core::runtime::SysRunManifest::parse(&fs::read(&state).unwrap()).unwrap();
+    assert!(manifest.entries[0].managed);
+    manifest.entries[0].profile_enabled = false;
+    fs::write(&state, toml::to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        complete_words(&fixture, &["upgrade", "sys/"]),
+        ["sys/managed"]
+    );
+    for (args, contents) in [
+        (&["upgrade", "sys/managed", "--yes"][..], "targeted\n"),
+        (&["upgrade", "--yes"], "global\n"),
+        (&["sys", "apply", "--yes"], "reapplied\n"),
+    ] {
+        fs::write(source.join("managed.txt"), contents).unwrap();
+        fixture.run_expect_code(args, 0);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), contents);
+    }
+    fs::remove_file(source.join("shine.toml")).unwrap();
+    let before = upgrade_tree_state(&fixture.0);
+    let out = fixture.run_expect_code(&["upgrade", "sys/managed", "--yes"], 1);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("preset missing") && !error.contains("sys apply"),
+        "{error}"
+    );
+    assert!(!complete_words(&fixture, &["upgrade", "sys/"]).contains(&"sys/managed".into()));
+    assert!(complete_words(&fixture, &["sys", "uninstall", ""]).contains(&"managed".into()));
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+    fixture.run_expect_code(&["sys", "uninstall", "managed", "--yes"], 0);
+    assert!(!dest.exists());
 }
 
 #[tokio::test]
@@ -6213,35 +6725,96 @@ async fn sys_shell_selection_filters_all_available_list_routes_but_keeps_full_lo
     assert_eq!(upgrade_tree_state(&fixture.0), before);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sys_profile_writers_reject_macos_bash_before_effects_but_keep_unrecorded_disable() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let run = |args: &[&str], mode: &str| {
+        fixture
+            .command()
+            .env("SHELL", "/bin/bash")
+            .env("NO_COLOR", "1")
+            .arg("sys")
+            .args(args)
+            .arg(mode)
+            .output()
+            .unwrap()
+    };
+    for mode in ["--dry-run", "--yes"] {
+        let out = run(&["profile", "disable", "shared"], mode);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!fixture.0.join("home/.zshrc").exists());
+        assert!(
+            !fixture
+                .0
+                .join("home/.shine/profile/macos-sys.pre.sh")
+                .exists()
+        );
+        assert!(!fixture.0.join("state/sys-manifest.toml").exists());
+    }
+    write_sys_query_records(&fixture, &[(&os, "shared", false)]);
+    let before = upgrade_tree_state(&fixture.0);
+    for args in [
+        &["bootstrap", "plain"][..],
+        &["bootstrap", "--item", "shared"],
+        &["bootstrap", "--item", "zsh-only"],
+        &["bootstrap", "--preset", "recommended"],
+        &["profile", "enable", "zsh-only"],
+        &["profile", "disable", "shared"],
+        &["init"],
+    ] {
+        for mode in ["--dry-run", "--yes"] {
+            let out = run(args, mode);
+            assert!(!out.status.success(), "{args:?} {mode}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("macos/bash"),
+                "{args:?}: {out:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("Explicit installation continues"),
+                "{args:?}: {out:?}"
+            );
+            assert_eq!(upgrade_tree_state(&fixture.0), before);
+        }
+    }
+}
+
 #[tokio::test]
 async fn sys_shell_selection_preview_and_approved_execution_keep_items_order_and_source() {
+    let (shell, matching, excluded) = if cfg!(target_os = "macos") {
+        ("zsh", "zsh-only", "shared")
+    } else if cfg!(windows) {
+        ("powershell", "shared", "zsh-only")
+    } else {
+        ("bash", "shared", "zsh-only")
+    };
     for (args, source, selected) in [
         (
             vec![],
             "default profile `recommended`",
-            vec!["shared", "plain"],
+            vec![matching, "plain"],
         ),
         (
             vec!["--preset", "recommended"],
             "profile `recommended`",
-            vec!["shared", "plain"],
+            vec![matching, "plain"],
         ),
         (
-            vec!["zsh-only", "plain", "zsh-only"],
+            vec![excluded, "plain", excluded],
             "explicit items",
-            vec!["zsh-only", "plain"],
+            vec![excluded, "plain"],
         ),
         (
-            vec!["--item", "zsh-only", "--item", "plain"],
+            vec!["--item", excluded, "--item", "plain"],
             "explicit items",
-            vec!["zsh-only", "plain"],
+            vec![excluded, "plain"],
         ),
     ] {
         let (fixture, _) = sys_shell_selection_fixture().await;
         for dry_run in [true, false] {
             let mut command = fixture.command();
             command
-                .env("SHELL", "/bin/bash")
+                .env("SHELL", shell)
                 .env("NO_COLOR", "1")
                 .args(["sys", "bootstrap"])
                 .args(&args)
@@ -6252,7 +6825,7 @@ async fn sys_shell_selection_preview_and_approved_execution_keep_items_order_and
             assert!(text.contains(&format!("Selection: {source}")), "{text}");
             assert!(text.contains(&selected.join(", ")), "{text}");
             assert_eq!(
-                text.contains("Explicit installation continues for zsh-only"),
+                text.contains(&format!("Explicitly selected {excluded} without a declared shell integration for {shell}.")),
                 source == "explicit items",
                 "{text}"
             );
@@ -6943,6 +7516,227 @@ fn broker_policy_list_escapes_controls_without_changing_stored_values() {
 }
 
 #[test]
+fn preset_test_fails_unmatched_fixture_trust_and_runs_the_blocked_plan_case() {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("shell/demo");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        "metadata_schema_version=2\n[[files]]\nsource='tool.sh'\ntarget='tool'\n",
+    )
+    .unwrap();
+    fs::write(category.join("tool.sh"), "# fixture command\n").unwrap();
+    for (target, capability) in [
+        ("shell/demo/typo", "shell-command"),
+        ("shell/demo/tool", "app-hook"),
+    ] {
+        fs::write(
+            category.join("shine.test.toml"),
+            format!(
+                r#"schema_version=1
+[[cases]]
+name='unmatched grant'
+platform='linux'
+[[cases.host.trust]]
+target='{target}'
+capability='{capability}'
+[cases.expect]
+ready=false
+
+[[cases]]
+name='missing grant'
+platform='linux'
+[cases.expect]
+ready=false
+"#
+            ),
+        )
+        .unwrap();
+        let output =
+            fixture.run_expect_code(&["preset", "test", "shell/demo", "--format", "json"], 1);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true);
+        assert_eq!(
+            report["summary"],
+            serde_json::json!({"cases": 2, "passed": 1, "failed": 1})
+        );
+        let cases = report["cases"].as_array().unwrap();
+        let named = |name: &str| cases.iter().find(|case| case["name"] == name).unwrap();
+        let unmatched = named("unmatched grant");
+        assert_eq!(unmatched["passed"], false);
+        assert_eq!(
+            unmatched["failure_codes"],
+            serde_json::json!(["fixture_trust_requirement_unavailable"])
+        );
+        assert_eq!(unmatched["failed_trust_target"], target);
+        assert_eq!(unmatched["actual_plan_kinds"], serde_json::json!([]));
+        let blocked = named("missing grant");
+        assert_eq!(blocked["passed"], true);
+        assert_eq!(blocked["actual_valid"], true);
+        assert_eq!(blocked["actual_ready"], false);
+        assert_eq!(
+            blocked["actual_plan_kinds"],
+            serde_json::json!(["lifecycle-install"])
+        );
+        assert!(
+            blocked["actual_step_diagnostic_codes"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("shell_external_code_not_allowed"))
+        );
+    }
+}
+
+#[test]
+fn preset_test_resolves_sys_script_trust_from_the_category_under_test() {
+    for (os_id, target, exit_code) in [
+        ("arch", "sys/tool", 0),
+        ("ubuntu", "sys/tool", 0),
+        ("arch", "sys/typo", 1),
+    ] {
+        let fixture = Fixture::new();
+        let path = format!("sys/{os_id}");
+        let category = fixture.0.join(&path);
+        fs::create_dir_all(category.join("install")).unwrap();
+        fs::write(category.join("install/tool.sh"), "#!/bin/sh\n# fixture\n").unwrap();
+        fs::write(
+            category.join("shine.toml"),
+            r#"version = 2
+[[items]]
+id = "tool"
+label = "Tool"
+detect = { kind = "command", command = "tool", version_args = ["--version"] }
+install = { kind = "script", path = "install/tool.sh" }
+permissions = { schema_version = 1, filesystem = [{ access = ["execute"], base = "preset", path = "install/tool.sh" }] }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            category.join("shine.test.toml"),
+            format!(
+                r#"schema_version = 1
+[[cases]]
+name = "bootstrap tool"
+platform = "linux"
+[[cases.host.trust]]
+target = "{target}"
+capability = "sys-bootstrap-script"
+[cases.expect]
+ready = true
+plan_kinds = ["bootstrap"]
+actions = ["execute", "update"]
+"#
+            ),
+        )
+        .unwrap();
+        let output =
+            fixture.run_expect_code(&["preset", "test", &path, "--format", "json"], exit_code);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true);
+        let case = &report["cases"][0];
+        assert_eq!(case["name"], "bootstrap tool");
+        assert_eq!(case["passed"], exit_code == 0, "{case}");
+        if exit_code == 0 {
+            assert_eq!(case["actual_valid"], true);
+            assert_eq!(case["actual_ready"], true);
+            assert_eq!(case["actual_plan_kinds"], serde_json::json!(["bootstrap"]));
+            assert_eq!(
+                case["actual_actions"],
+                serde_json::json!(["execute", "update"])
+            );
+        } else {
+            assert_eq!(
+                case["failure_codes"],
+                serde_json::json!(["fixture_trust_requirement_unavailable"])
+            );
+            assert_eq!(case["failed_trust_target"], target);
+            assert_eq!(case["actual_plan_kinds"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn sys_authoring_checks_the_category_platform_before_planning() {
+    let fixture = Fixture::new();
+    let category = fixture.0.join("sys/arch");
+    fs::create_dir_all(&category).unwrap();
+    fs::write(
+        category.join("shine.toml"),
+        r#"version = 2
+[[items]]
+id = "neovim"
+label = "Neovim"
+detect = { kind = "command", command = "nvim" }
+install = { kind = "package", provider = "pacman", package = "neovim" }
+"#,
+    )
+    .unwrap();
+    for platform in ["linux", "windows", "macos"] {
+        let linux = platform == "linux";
+        let output = fixture.run_expect_code(
+            &[
+                "preset",
+                "plan",
+                "sys/arch",
+                "--platform",
+                platform,
+                "--format",
+                "json",
+            ],
+            i32::from(!linux),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["target"], "sys/arch");
+        assert_eq!(report["platform"], platform);
+        assert_eq!(report["ready"], linux);
+        if linux {
+            let plan = &report["plans"][0];
+            assert_eq!(plan["kind"], "bootstrap");
+            assert!(
+                plan["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["target"] == "sys/neovim"
+                        && step["action"] == "execute"
+                        && step["diagnostic_codes"]
+                            == serde_json::json!(["sys_pacman_existing_database"]))
+            );
+        } else {
+            assert!(report.get("plans").is_none());
+            let mismatch = report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "sys_category_platform_mismatch")
+                .unwrap();
+            let message = mismatch["message"].as_str().unwrap();
+            assert!(
+                message.contains("sys/arch") && message.contains(platform),
+                "{message}"
+            );
+        }
+    }
+    fs::write(
+        category.join("shine.test.toml"),
+        "schema_version=1\n[[cases]]\nname='Windows bootstrap'\nplatform='windows'\n[cases.expect]\nready=true\n",
+    )
+    .unwrap();
+    let output = fixture.run_expect_code(&["preset", "test", "sys/arch", "--format", "json"], 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let case = &report["cases"][0];
+    assert_eq!(case["name"], "Windows bootstrap");
+    assert_eq!(case["passed"], false);
+    assert_eq!(case["actual_ready"], false);
+    assert_eq!(
+        case["actual_diagnostic_codes"],
+        serde_json::json!(["sys_category_platform_mismatch"])
+    );
+    assert_eq!(case["actual_plan_kinds"], serde_json::json!([]));
+    assert_eq!(case["actual_actions"], serde_json::json!([]));
+}
+
+#[test]
 fn preset_test_text_keeps_control_names_on_one_row_and_preserves_json_and_exit_status() {
     let fixture = Fixture::new();
     let category = fixture.0.join("app/demo");
@@ -7076,6 +7870,88 @@ fn dotenv_import_preflights_every_forced_target() {
         );
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(fs::read_to_string(&source).unwrap(), "hand edited");
+    }
+}
+
+#[test]
+fn dotenv_import_checks_case_aliases_before_preview_or_writes() {
+    let init = &["env", "workspace", "init", "--from-dotenv"][..];
+    for (source, alias, modes) in [
+        (
+            ".env.dev",
+            ".env.DEV",
+            &["--mode", "dev", "--mode", "DEV"][..],
+        ),
+        (".env.dev", ".env.DEV", &[]),
+        (".env.local", ".env.LOCAL", &["--mode", "LOCAL"]),
+    ] {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        fs::write(root.join(".env"), "BASE=unchanged\n").unwrap();
+        fs::write(root.join(source), "VALUE=lower\n").unwrap();
+        if modes.is_empty() {
+            fs::write(root.join(".env.DEV.local"), "LOCAL=upper\n").unwrap();
+        }
+        let first = format!("{source}.shine.toml");
+        let second = format!("{alias}.shine.toml");
+        if !root.join(alias).is_file() {
+            // The missing spelling must stay optional on case-sensitive filesystems.
+            fixture.run_expect_code(&[init, modes].concat(), 0);
+            assert!(root.join(first).is_file());
+            assert!(!root.join(second).exists());
+            if modes.is_empty() {
+                assert!(root.join(".env.DEV.local.shine.toml").is_file());
+            }
+            continue;
+        }
+
+        for force in [false, true] {
+            if force {
+                for path in [".env.shine.toml", &first, "shine.workspace.toml"] {
+                    fs::write(root.join(path), "hand edited").unwrap();
+                }
+            }
+            let before = upgrade_tree_state(root);
+            for flags in [&["--dry-run"][..], &[]] {
+                let mut args = [init, modes, flags].concat();
+                if force {
+                    args.push("--force");
+                }
+                let output = fixture.run_expect_code(&args, 1);
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(error.contains(&first) && error.contains(&second), "{error}");
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert_eq!(upgrade_tree_state(root), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn dotenv_import_preserves_distinct_case_sensitive_mode_files() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::write(root.join(".env.dev"), "VALUE=lower\n").unwrap();
+    if root.join(".env.DEV").exists() {
+        return;
+    }
+    fs::write(root.join(".env.DEV"), "VALUE=upper\n").unwrap();
+    let init = [
+        "env",
+        "workspace",
+        "init",
+        "--from-dotenv",
+        "--mode",
+        "dev",
+        "--mode",
+        "DEV",
+    ];
+    fixture.run_expect_code(&[init.as_slice(), &["--dry-run"]].concat(), 0);
+    fixture.run_expect_code(&init, 0);
+    for (mode, expected) in [("dev", "lower"), ("DEV", "upper")] {
+        let path = root.join(format!(".env.{mode}.shine.toml"));
+        let source: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(source["plain"]["VALUE"].as_str(), Some(expected));
     }
 }
 
@@ -7350,6 +8226,10 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         assert_eq!(fs::read(&rollback).unwrap(), b"old content\n");
         let output = run(&["shell", "recover", "--yes"]);
         assert!(output.status.success(), "{output:?}");
+        assert!(
+            fixture.0.join("tmp/shine-admin.lockfile").is_file(),
+            "recovery must use the fixture's private operation lock"
+        );
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
             text.contains("recovered 1 Shell resource action(s), including rollback or cleanup"),
@@ -7823,6 +8703,41 @@ fn configure_app_json_keys(f: &Fixture, keys: &[&str]) {
     )
     .unwrap();
     fs::write(meta.with_file_name("data"), br#"{"a":1,"b":2}"#).unwrap();
+}
+
+#[test]
+fn app_json_precision_preserves_personal_values_and_guards_edited_keys() {
+    let f = Fixture::new();
+    configure_app_json_keys(&f, &["a"]);
+    let source = f.0.join("state/presets/app/demo/data");
+    let dest = f.0.join("home/demo/data");
+    let receipt = f.0.join("state/app-manifest.toml");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(
+        &dest,
+        br#"{"mine":[121.55634378118731,18446744073709551619]}"#,
+    )
+    .unwrap();
+    fs::write(&source, br#"{"a":18446744073709551617}"#).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let installed = fs::read_to_string(&dest).unwrap();
+    assert!(installed.contains("18446744073709551617"));
+    let edited = installed.replace("18446744073709551617", "18446744073709551618");
+    fs::write(&dest, &edited).unwrap();
+    let saved = fs::read(&receipt).unwrap();
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 1);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), edited);
+    assert_eq!(fs::read(&receipt).unwrap(), saved);
+
+    fs::write(&dest, installed).unwrap();
+    fs::write(&source, br#"{"a":18446744073709551618}"#).unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), edited);
+    f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
+    let remaining = fs::read_to_string(dest).unwrap();
+    assert!(!remaining.contains("\"a\""));
+    assert!(remaining.contains("121.55634378118731"));
+    assert!(remaining.contains("18446744073709551619"));
 }
 
 #[test]
@@ -8870,17 +9785,46 @@ fn app_inspection_reports_foreign_ownership_without_showing_the_other_receipt() 
     write_app_fixture(&f, "a", "new-a", &["data"]);
     write_app_fixture(&f, "b", "shared", &["data"]);
     fs::write(f.0.join("home/shared/data"), b"foreign-content-marker").unwrap();
-    for args in [
-        vec!["app", "info", "b", "--diff"],
-        vec!["info", "app/b", "--verbose", "--diff"],
-        vec!["update", "app/b"],
-    ] {
+    for args in [vec!["app", "info", "b", "--diff"], vec!["info", "app/b"]] {
         let stdout = String::from_utf8(f.run_expect_code(&args, 0).stdout).unwrap();
         assert!(stdout.contains("destination occupied"), "{stdout}");
         assert!(
             !stdout.contains("Manifest hash") && !stdout.contains("foreign-content-marker"),
             "{stdout}"
         );
+    }
+    for args in [
+        &["info", "app/b", "--verbose", "--diff"][..],
+        &["update", "app/b"],
+    ] {
+        let out = f.run_expect_code(args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("installed item not found"),
+            "{out:?}"
+        );
+    }
+
+    // A new file in an installed category still needs a visible ownership conflict.
+    write_app_fixture(&f, "b", "shared", &["keep"]);
+    f.run_expect_code(&["install", "app/b", "--yes"], 0);
+    write_app_fixture(&f, "b", "shared", &["keep", "data", "new"]);
+    for args in [
+        &["info", "app/b/data", "--verbose", "--diff"][..],
+        &["update", "app/b"],
+        &["update", "--diff"],
+        &["update", "--verbose", "--diff", "--run-generators"],
+    ] {
+        let stdout = String::from_utf8(f.run_expect_code(args, 0).stdout).unwrap();
+        assert!(stdout.contains("destination occupied"), "{args:?} {stdout}");
+        assert!(!stdout.contains("foreign-content-marker"), "{stdout}");
+        if args[0] == "update" {
+            assert!(
+                stdout.contains("b/new") && !stdout.contains("shine upgrade app/b"),
+                "{stdout}"
+            );
+        } else {
+            assert!(!stdout.contains("Manifest hash"), "{stdout}");
+        }
     }
 }
 
@@ -9816,6 +10760,9 @@ fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_stat
         "$HOME",
         "`literal`",
         "MODE=test",
+        "--mode=prod",
+        "=git",
+        "=shine-missing-preview-command",
         "if",
     ];
     let expected = format!("{}\0", args.join("\0")).into_bytes();
@@ -9851,27 +10798,40 @@ fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_stat
                 display
             );
         }
-        let direct = fixture
-            .command()
-            .env("NO_COLOR", "1")
-            .env("PATH", &path)
-            .args(["task", "run", "literal"])
-            .output()
-            .unwrap();
-        assert_eq!(direct.status.code(), Some(7), "{direct:?}");
-        assert_eq!(direct.stdout, expected);
-        assert_eq!(
-            String::from_utf8(direct.stderr).unwrap(),
-            format!("Running literal: {display}\n")
-        );
-        let copied = Command::new("/bin/sh")
-            .env("PATH", &path)
-            .args(["-c", display])
-            .output()
-            .unwrap();
-        assert_eq!(copied.status.code(), Some(7), "{copied:?}");
-        assert_eq!(copied.stdout, expected);
-        assert!(copied.stderr.is_empty(), "{copied:?}");
+        for invocation in [&["task", "run", "literal"][..], &["run", "literal"]] {
+            let direct = fixture
+                .command()
+                .env("NO_COLOR", "1")
+                .env("PATH", &path)
+                .args(invocation)
+                .output()
+                .unwrap();
+            assert_eq!(direct.status.code(), Some(7), "{direct:?}");
+            assert_eq!(direct.stdout, expected);
+            assert_eq!(
+                String::from_utf8(direct.stderr).unwrap(),
+                format!("Running literal: {display}\n")
+            );
+        }
+        for (shell, flags) in [
+            ("/bin/sh", &["-c"][..]),
+            #[cfg(target_os = "macos")]
+            ("/bin/zsh", &["-f", "-c"]),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ("/bin/bash", &["--noprofile", "--norc", "-c"]),
+        ] {
+            let copied = fixture
+                .configure(Command::new(shell))
+                .env("PATH", &path)
+                .env_remove("BASH_ENV")
+                .args(flags)
+                .arg(display)
+                .output()
+                .unwrap();
+            assert_eq!(copied.status.code(), Some(7), "{shell}: {copied:?}");
+            assert_eq!(copied.stdout, expected, "{shell}: {display}");
+            assert!(copied.stderr.is_empty(), "{shell}: {copied:?}");
+        }
         assert_eq!(fs::read(state.join("tasks.toml")).unwrap(), manifest);
         assert_eq!(fs::read(&update_cache).unwrap(), cached_version);
     }
@@ -10290,6 +11250,102 @@ fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim_end(),
             "project"
+        );
+    }
+}
+
+#[test]
+fn preset_unlink_preserves_unrelated_proxy_tables_byte_for_byte() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let path = state.join("config.toml");
+    let schema = "schema_version = 2\n";
+    let link = "presets_dir = 'source'\nexternal_shell_mode = 'live'\n";
+    let proxies = r#"
+# Development proxy
+[[env_proxy]]  # first rule
+  command = 'demo'  # local wrapper
+  with = [
+    "REGION", # forward the default
+  ]
+
+# Production proxy
+[[env_proxy]]  # second rule
+  with = ['REGION=DEPLOY_REGION']  # rename for deploy
+  enabled = false
+  command = "deploy"  # requires opt-in
+"#;
+    for env in [
+        "\n[env]\n  REGION = 'west'  # shared default\n",
+        "\n# User overrides\n[env] # add settings here\n",
+    ] {
+        fs::write(&path, format!("{schema}{link}{env}{proxies}")).unwrap();
+        fixture.run_expect_code(&["preset", "unlink"], 0);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{schema}{env}{proxies}")
+        );
+    }
+}
+
+#[test]
+fn preset_unlink_writes_only_when_the_project_has_local_link_settings() {
+    use cap_fs_ext::MetadataExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let project = fixture.0.join("project");
+    fs::create_dir_all(project.join("source")).unwrap();
+    let path = project.join("shine.config.toml");
+    let snapshot = || {
+        let file = fs::File::open(&path).unwrap();
+        let id = cap_std::fs::Metadata::from_file(&file).unwrap();
+        let meta = file.metadata().unwrap();
+        (
+            fs::read(&path).unwrap(),
+            id.dev(),
+            id.ino(),
+            meta.permissions(),
+            meta.modified().unwrap(),
+        )
+    };
+    let unlink = || {
+        let output = fixture
+            .command()
+            .current_dir(&project)
+            .env("NO_COLOR", "1")
+            .args(["preset", "unlink"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let retained = "# keep this comment\ncustom = 'keep' # keep inline comment\n";
+    for keys in [
+        "",
+        "presets_dir = 'source'\n",
+        "external_shell_mode = 'live'\n",
+        "presets_dir = 'source'\nexternal_shell_mode = 'live'\n",
+    ] {
+        fs::write(&path, format!("{retained}{keys}")).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        if !keys.is_empty() {
+            let message = unlink();
+            assert!(
+                message.contains("removed from the active config"),
+                "{message}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), retained, "{keys}");
+        }
+        let before = snapshot();
+        let message = unlink();
+        assert_eq!(snapshot(), before, "{keys:?}");
+        assert_eq!(
+            message.trim(),
+            "No preset link is configured in the active config."
         );
     }
 }
@@ -11754,6 +12810,71 @@ fn dotenv_export_preview_counts_only_effective_non_secret_values() {
 }
 
 #[test]
+fn broker_file_policy_updates_pin_the_host_and_review_the_changed_binding() {
+    use base64::Engine;
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.workspace.toml"),
+        "version=3\n[env]\ndefault_mode='dev'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='private/key'\n"
+    ).unwrap();
+    let ciphertext = |value: &str| {
+        let bytes = format!("age-encryption.org/v1\n{value}");
+        let encoded = format!(
+            "age:{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        fs::write(fixture.0.join("key.enc"), &encoded).unwrap();
+        shine_core::digest::sha256_hex(encoded.as_bytes())
+    };
+    let run = |action: &str, target: &str, code| {
+        fixture.run_expect_code(
+            &[
+                "env",
+                "broker",
+                "policy",
+                action,
+                "--name",
+                "deploy",
+                "--ssh-target",
+                target,
+                "--workspace",
+                "shine.workspace.toml",
+                "--remote-workspace",
+                "/srv/shine.workspace.toml",
+                "--file-group",
+                "keys",
+                "--mode",
+                "dev",
+                "--operation",
+                "export",
+                "--migrate-file-policy",
+            ],
+            code,
+        )
+    };
+    let old = ciphertext("first");
+    run("add", "dev-host", 0);
+    let path = fixture.0.join("state/ssh-secret-broker.toml");
+    let original = fs::read(&path).unwrap();
+    run("add", "dev-host", 0);
+    for action in ["add", "update"] {
+        let out = run(action, "prod-host", 1);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains("dev-host") && error.contains("prod-host"),
+            "{error}"
+        );
+    }
+    let new = ciphertext("second");
+    run("add", "dev-host", 1);
+    let out = run("update", "dev-host", 1);
+    let review = String::from_utf8(out.stderr).unwrap();
+    for field in ["deploy", "SSH target: dev-host", &old, &new] {
+        assert!(review.contains(field), "{review}");
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn broker_policy_diffs_encode_controls_and_preserve_update_approval() {
     let fixture = Fixture::new();
     let workspace = fixture.0.join("shine.workspace.toml");
@@ -12122,6 +13243,104 @@ fn identity_generation_passes_native_path_to_failing_backend() {
 }
 
 #[test]
+#[ignore = "requires real age-keygen to derive native recipients"]
+fn identity_list_derives_every_native_recipient_independently_of_comments() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let identity = fixture.0.join("native.txt");
+    let keygen = |args: &[&str]| {
+        let output = fixture
+            .configure(Command::new("age-keygen"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "age-keygen failed");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let first = keygen(&[]);
+    let second = keygen(&[]);
+    let config = "schema_version=2\nage_identity='native.txt'\n";
+    fs::write(state.join("config.toml"), config).unwrap();
+    fs::write(&identity, &second).unwrap();
+    let stale = keygen(&["-y", "native.txt"]);
+    let bare = first
+        .lines()
+        .find(|line| line.starts_with("AGE-SECRET-KEY-"))
+        .unwrap();
+    for (contents, count) in [
+        (format!("{first}{second}"), 2),
+        (format!("{bare}\n"), 1),
+        (format!("# public key: {}\n{bare}\n", stale.trim()), 1),
+    ] {
+        fs::write(&identity, &contents).unwrap();
+        let expected = keygen(&["-y", "native.txt"]);
+        assert_eq!(expected.lines().count(), count);
+        let rows: String = expected
+            .lines()
+            .map(|key| format!("native.txt  {key}\n"))
+            .collect();
+        let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), rows);
+        assert!(fs::read_to_string(&identity).unwrap() == contents);
+    }
+    // Concatenated stubs keep their place. Keygen can only derive the two native entries.
+    fs::write(&identity, &first).unwrap();
+    let first_recipient = keygen(&["-y", "native.txt"]);
+    let phone = "age1phone1qypkk9737tsjcsj8lz7wdetr53q0yacr0kqjm6en5r62zw29mzvv99sa27n9c";
+    let mixed = format!("{first}# recipient: {phone}\nAGE-PLUGIN-PHONE-1EXAMPLE\n{second}");
+    fs::write(&identity, &mixed).unwrap();
+    let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("native.txt  {first_recipient}native.txt  {phone}\nnative.txt  {stale}")
+    );
+    assert!(fs::read_to_string(&identity).unwrap() == mixed);
+    assert_eq!(
+        fs::read_to_string(state.join("config.toml")).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn identity_list_reads_phone_and_secure_enclave_metadata_without_external_tools() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let empty_path = fixture.0.join("empty-bin");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&empty_path).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\nage_identities=['phone.txt','se.txt']\n",
+    )
+    .unwrap();
+    let phone = "age1phone1qypkk9737tsjcsj8lz7wdetr53q0yacr0kqjm6en5r62zw29mzvv99sa27n9c";
+    let se = "age1se1qgg72x2qfk9wg3wh0qg9u0v7l5dkq4jx69fv80p6wdus3ftg6flwg5dz2dp";
+    fs::write(fixture.0.join("phone.txt"), format!("# recipient: {phone}\n# public age-plugin-phone identity stub\nAGE-PLUGIN-PHONE-1EXAMPLE\n")).unwrap();
+    fs::write(
+        fixture.0.join("se.txt"),
+        format!("# public key: {se}\nAGE-PLUGIN-SE-1EXAMPLE\n"),
+    )
+    .unwrap();
+    let output = fixture
+        .command()
+        .env("PATH", empty_path)
+        .args(["env", "secret", "identity", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("phone.txt  {phone}\nse.txt  {se}\n")
+    );
+}
+
+#[test]
 fn identity_list_encodes_display_fields_preserving_source_and_config() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -12132,7 +13351,7 @@ fn identity_list_encodes_display_fields_preserving_source_and_config() {
         "identity中文.txt"
     };
     let identity = fixture.0.join(name);
-    let original = "# recipient: age1review\u{1b}\\literal中文\n";
+    let original = "# recipient: age1review\u{1b}\\literal中文\nAGE-PLUGIN-PHONE-1EXAMPLE\n";
     fs::write(&identity, original).unwrap();
     let config = format!(
         "schema_version = 2\nage_identity = {}\n",
@@ -12193,7 +13412,20 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
     fs::create_dir_all(&bin).unwrap();
     let keygen = bin.join("age-keygen");
     // Public placeholder only: no real keys, device interaction or external keygen.
-    fs::write(&keygen, "#!/bin/sh\n[ \"$1\" = '-o' ] && [ \"$#\" = 2 ] || exit 91\nprintf '# recipient: age1reviewplaceholder\\n' > \"$2\"\nprintf 'called\\n' >> \"$SHINE_TEST_KEYGEN_LOG\"\n").unwrap();
+    fs::write(
+        &keygen,
+        r#"#!/bin/sh
+if [ "$1" = -y ]; then
+    read -r key && [ "$key" = AGE-SECRET-KEY-1FIXTURE ] || exit 92
+    echo age1derived
+    exit 0
+fi
+[ "$1" = -o ] && [ "$#" = 2 ] || exit 91
+printf '%s\n' '# recipient: age1reviewplaceholder' 'AGE-SECRET-KEY-1FIXTURE' > "$2"
+printf 'called\n' >> "$SHINE_TEST_KEYGEN_LOG"
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&keygen, fs::Permissions::from_mode(0o755)).unwrap();
     let log = fixture.0.join("keygen.log");
     let relative = PathBuf::from("keys/space ' quote\" back\\slash $HOME/identity.txt");
@@ -12204,7 +13436,7 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
     .unwrap();
     let output = fixture
         .command()
-        .env("PATH", path)
+        .env("PATH", &path)
         .env("SHINE_TEST_KEYGEN_LOG", &log)
         .env("NO_COLOR", "1")
         .args(["env", "secret", "identity", "init", "--output"])
@@ -12214,7 +13446,10 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let original = fs::read(&expected).unwrap();
-    assert_eq!(original, b"# recipient: age1reviewplaceholder\n");
+    assert_eq!(
+        original,
+        b"# recipient: age1reviewplaceholder\nAGE-SECRET-KEY-1FIXTURE\n"
+    );
     assert_eq!(fs::read_to_string(&log).unwrap(), "called\n");
     let stdout = String::from_utf8(output.stdout).unwrap();
     let assignment = stdout
@@ -12244,6 +13479,7 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
         let listed = fixture
             .command()
             .current_dir(cwd)
+            .env("PATH", &path)
             .env("NO_COLOR", "1")
             .args(["env", "secret", "identity", "list"])
             .output()
@@ -12252,7 +13488,7 @@ fn identity_hint_round_trips_toml_and_survives_changed_directory() {
         assert!(listed.stderr.is_empty(), "{listed:?}");
         assert_eq!(
             String::from_utf8(listed.stdout).unwrap(),
-            format!("{}  age1reviewplaceholder\n", expected.to_string_lossy())
+            format!("{}  age1derived\n", expected.to_string_lossy())
         );
     }
     assert_eq!(fs::read(expected).unwrap(), original);
@@ -12331,7 +13567,22 @@ fn identity_hint_survives_working_directory_removed_by_keygen() {
     fs::create_dir_all(&bin).unwrap();
     let keygen = bin.join("age-keygen");
     // Keep the output outside the directory removed by this isolated substitute.
-    fs::write(&keygen, "#!/bin/sh\n[ \"$1\" = '-o' ] && [ \"$2\" = '../identity.txt' ] && [ \"$#\" = 2 ] || exit 91\nprintf '# recipient: age1reviewplaceholder\\n' > \"$2\"\nprintf 'called\\n' >> \"$SHINE_TEST_KEYGEN_LOG\"\n/bin/rmdir \"$SHINE_TEST_CWD\"\n").unwrap();
+    fs::write(
+        &keygen,
+        r#"#!/bin/sh
+if [ "$1" = -y ]; then
+    read -r key && [ "$key" = AGE-SECRET-KEY-1FIXTURE ] || exit 92
+    echo age1derived
+    exit 0
+fi
+[ "$1" = -o ] && [ "$#" = 2 ] || exit 91
+[ "$2" = ../identity.txt ] || exit 91
+printf '%s\n' '# recipient: age1reviewplaceholder' 'AGE-SECRET-KEY-1FIXTURE' > "$2"
+printf 'called\n' >> "$SHINE_TEST_KEYGEN_LOG"
+/bin/rmdir "$SHINE_TEST_CWD"
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&keygen, fs::Permissions::from_mode(0o755)).unwrap();
     let log = fixture.0.join("keygen.log");
     let output = fixture
@@ -12375,7 +13626,7 @@ fn identity_hint_survives_working_directory_removed_by_keygen() {
     );
     assert_eq!(
         fs::read(hinted).unwrap(),
-        b"# recipient: age1reviewplaceholder\n"
+        b"# recipient: age1reviewplaceholder\nAGE-SECRET-KEY-1FIXTURE\n"
     );
     let state = fixture.0.join("state");
     assert!(!state.join("config.toml").exists());
@@ -12387,12 +13638,13 @@ fn identity_hint_survives_working_directory_removed_by_keygen() {
     .unwrap();
     let listed = fixture
         .command()
+        .env("PATH", &bin)
         .args(["env", "secret", "identity", "list"])
         .output()
         .unwrap();
     assert_eq!(listed.status.code(), Some(0), "{listed:?}");
     assert!(listed.stderr.is_empty(), "{listed:?}");
-    assert!(String::from_utf8_lossy(&listed.stdout).contains("age1reviewplaceholder"));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("age1derived"));
     assert_eq!(fs::read_to_string(log).unwrap(), "called\n");
 }
 
@@ -13160,54 +14412,334 @@ fn uninstall_manager_path(fixture: &Fixture) -> std::ffi::OsString {
 }
 
 #[cfg(unix)]
-#[test]
-fn self_uninstall_after_switching_shell_removes_only_a_generated_profile() {
-    for edited in [false, true] {
-        let fixture = Fixture::new();
-        uninstall_manager_path(&fixture);
-        let path =
-            std::env::join_paths([fixture.0.join("tools"), "/usr/bin".into(), "/bin".into()])
-                .unwrap();
-        let run = |exe: &std::path::Path, shell: &str, args: &[&str]| {
-            let output = fixture
-                .configure(Command::new(exe))
-                .env("PATH", &path)
+mod self_uninstall_profiles {
+    use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    // SHELL, generated script, account startup file.
+    type Profile = (&'static str, &'static str, &'static str);
+    const ZSH: Profile = ("/bin/zsh", "profile.sh", ".zshrc");
+    const FISH: Profile = ("/bin/fish", "config.fish", ".config/fish/config.fish");
+    const POWERSHELL: Profile = (
+        "/bin/pwsh",
+        "profile.ps1",
+        ".config/powershell/Microsoft.PowerShell_profile.ps1",
+    );
+
+    struct Installation {
+        fixture: Fixture,
+        copy: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Installation {
+        fn new() -> Self {
+            let fixture = Fixture::new();
+            uninstall_manager_path(&fixture);
+            let installation = Self {
+                copy: fixture.0.join("installed/shine"),
+                state: fixture.0.join("state"),
+                fixture,
+            };
+            installation.install(&installation.copy);
+            installation
+        }
+
+        fn command(&self, exe: &Path, shell: &str) -> Command {
+            let tools = self.fixture.0.join("tools");
+            let path = std::env::join_paths([tools, "/usr/bin".into(), "/bin".into()]).unwrap();
+            let mut command = self.fixture.configure(Command::new(exe));
+            command
+                .env("PATH", path)
                 .env("SHELL", shell)
-                .args(args)
+                .env_remove("SUDO_USER")
+                .env("XDG_CONFIG_HOME", self.fixture.0.join("home/.config"));
+            command
+        }
+
+        fn install(&self, dest: &Path) {
+            let out = self
+                .command(env!("CARGO_BIN_EXE_shine").as_ref(), ZSH.0)
+                .args(["self", "install", "--dest"])
+                .arg(dest)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap()
-        };
-        let copy = fixture.0.join("installed/shine");
-        run(
-            env!("CARGO_BIN_EXE_shine").as_ref(),
-            "/bin/zsh",
-            &["self", "install", "--dest", copy.to_str().unwrap()],
-        );
-        run(&copy, "/bin/zsh", &["completions", "install"]);
-        let managed = fixture.0.join("state/shell/profile.sh");
-        let mut contents = fs::read_to_string(&managed).unwrap();
-        assert!(contents.contains("COMPLETE=zsh"));
-        if edited {
-            contents.push_str("# personal edit\n");
-            fs::write(&managed, &contents).unwrap();
+            assert!(out.status.success(), "{out:?}");
         }
-        let preview = run(&copy, "/bin/bash", &["self", "uninstall", "--dry-run"]);
-        assert!(preview.contains("Last known installation"), "{preview}");
-        assert_eq!(
-            preview.contains("Retain modified Shell script"),
-            edited,
-            "{preview}"
-        );
-        assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
 
-        run(&copy, "/bin/bash", &["self", "uninstall", "--yes"]);
-        assert!(!copy.exists());
-        if edited {
-            assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
-        } else {
-            assert!(!managed.exists());
+        #[track_caller]
+        fn run(&self, shell: &str, args: &[&str]) -> String {
+            let out = self.command(&self.copy, shell).args(args).output().unwrap();
+            assert!(out.status.success(), "{shell} {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        fn completions(&self, profiles: &[Profile]) {
+            for &(shell, script, _) in profiles {
+                self.run(shell, &["completions", "install"]);
+                let contents = fs::read_to_string(self.state.join("shell").join(script)).unwrap();
+                if shell == ZSH.0 {
+                    assert!(contents.contains("COMPLETE=zsh"));
+                }
+            }
+        }
+
+        fn with_source_command() -> Self {
+            let install = Self::new();
+            let preset = install.state.join("presets/shell/demo");
+            fs::create_dir_all(&preset).unwrap();
+            fs::write(preset.join("demo.sh"), "# fixture; never executed\n").unwrap();
+            fs::write(
+                preset.join("shine.toml"),
+                "[[files]]\nsource = 'demo.sh'\ntarget = 'demo-run'\nneeds_source = true\n",
+            )
+            .unwrap();
+            install.run(ZSH.0, &["trust", "grant", "shell/demo/demo-run", "--yes"]);
+            install.run(ZSH.0, &["shell", "install", "demo/demo-run", "--yes"]);
+            install.completions(&[ZSH, FISH]);
+            install
+        }
+
+        fn uninstall(&self, shell: &str, remove: &[Profile], notice: Option<&str>) {
+            let personal = self.state.join("shell/personal-script");
+            fs::write(&personal, "# personal script\n").unwrap();
+            let snapshot = || {
+                ["state", "home", "tmp"].map(|dir| upgrade_tree_state(&self.fixture.0.join(dir)))
+            };
+            let before = snapshot();
+            let copy_mtime = || fs::metadata(&self.copy).unwrap().modified().unwrap();
+            let modified = copy_mtime();
+            let preview = self.run(shell, &["self", "uninstall", "--dry-run"]);
+            assert_eq!(snapshot(), before);
+            assert_eq!(copy_mtime(), modified);
+            assert_eq!(
+                preview.contains("Last known installation"),
+                !self.fixture.0.join("tools/shine").exists(),
+                "{preview}"
+            );
+            let notices: Vec<_> = preview
+                .lines()
+                .filter(|line| line.starts_with("Retain ") && line.contains(" Shell script:"))
+                .filter_map(|line| line.split_once(':').map(|(message, _)| message))
+                .collect();
+            assert_eq!(notices, notice.as_slice(), "{preview}");
+            let removals: Vec<_> = preview
+                .lines()
+                .filter(|line| {
+                    line.starts_with("Shell profile (") && line.ends_with("): would remove")
+                })
+                .collect();
+            assert_eq!(removals.len(), remove.len(), "{preview}");
+            for (_, name, _) in remove {
+                let suffix = format!("/shell/{name}): would remove");
+                assert!(
+                    removals.iter().any(|line| line.ends_with(&suffix)),
+                    "{preview}"
+                );
+            }
+            self.run(shell, &["self", "uninstall", "--yes"]);
+            assert!(!self.copy.exists());
+            assert_eq!(fs::read_to_string(personal).unwrap(), "# personal script\n");
+        }
+    }
+
+    fn check_removal(profiles: &[Profile], current: &str) {
+        let install = Installation::new();
+        install.completions(profiles);
+        install.uninstall(current, profiles, None);
+        assert_detached(&install, profiles);
+        for (_, name, _) in profiles {
+            assert!(!install.state.join("shell").join(name).exists());
+        }
+    }
+
+    #[test]
+    fn removes_previous_shell_script() {
+        check_removal(&[ZSH], FISH.0);
+        check_removal(&[FISH], ZSH.0);
+        check_removal(&[POWERSHELL], ZSH.0);
+    }
+
+    #[test]
+    fn removes_coexisting_scripts_once_each() {
+        check_removal(&[ZSH, FISH, POWERSHELL], FISH.0);
+    }
+
+    #[test]
+    fn bash_recognizes_only_unmodified_zsh_script_at_shared_path() {
+        check_removal(&[ZSH], "/bin/bash");
+        let install = Installation::new();
+        install.completions(&[ZSH]);
+        let path = install.state.join("shell/profile.sh");
+        let edited = format!("{}# personal edit\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &edited).unwrap();
+        install.uninstall("/bin/bash", &[], Some("Retain modified Shell script"));
+        assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn modified_noncurrent_script_keeps_shell_receipts() {
+        let install = Installation::with_source_command();
+        let script = install.state.join("shell/profile.sh");
+        let original = fs::read_to_string(&script).unwrap();
+        fs::write(&script, format!("{original}# personal edit\n")).unwrap();
+        check_preserved(&install, Some("Retain modified Shell script"));
+        assert_detached(&install, &[ZSH, FISH]);
+    }
+
+    #[test]
+    fn linked_scripts_keep_shell_receipts() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        for hard_link in [false, true] {
+            let install = Installation::with_source_command();
+            let script = install.state.join("shell/profile.sh");
+            let other = install.fixture.0.join("linked-original");
+            let notice = if hard_link {
+                fs::hard_link(&script, &other).unwrap();
+                "Retain shared or unverifiable Shell script"
+            } else {
+                fs::rename(&script, &other).unwrap();
+                symlink(&other, &script).unwrap();
+                "Retain linked Shell script"
+            };
+            check_preserved(&install, Some(notice));
+            assert_detached(&install, &[ZSH, FISH]);
+            if hard_link {
+                assert_eq!(
+                    fs::metadata(script).unwrap().ino(),
+                    fs::metadata(other).unwrap().ino()
+                );
+            } else {
+                assert_eq!(fs::read_link(script).unwrap(), other);
+            }
+        }
+    }
+
+    fn assert_detached(install: &Installation, profiles: &[Profile]) {
+        for (_, _, startup) in profiles {
+            let path = install.fixture.0.join("home").join(startup);
+            assert!(
+                !fs::read_to_string(path)
+                    .unwrap()
+                    .contains("# >>> shine >>>")
+            );
+        }
+    }
+
+    fn check_preserved(install: &Installation, notice: Option<&str>) {
+        let files = [
+            "shell/profile.sh",
+            "shell/config.fish",
+            "shell-manifest.toml",
+            "trust.toml",
+        ];
+        let read = || files.map(|path| fs::read(install.state.join(path)).unwrap());
+        let before = read();
+        install.uninstall(FISH.0, &[], notice);
+        assert_eq!(read(), before);
+    }
+
+    #[test]
+    fn surviving_copy_keeps_scripts_loaders_and_receipts() {
+        let install = Installation::with_source_command();
+        let other = install.fixture.0.join("tools/shine");
+        fs::copy(&install.copy, &other).unwrap();
+        let home = install.fixture.0.join("home");
+        let loaders = || [ZSH, FISH].map(|(_, _, startup)| fs::read(home.join(startup)).unwrap());
+        let before = loaders();
+        check_preserved(&install, None);
+        assert_eq!(loaders(), before);
+        assert!(other.is_file());
+    }
+
+    #[test]
+    fn rechecks_scripts_and_programs_after_waiting_for_locks() {
+        enum Change {
+            EditScript,
+            PathCopy,
+            RecordedCopy,
+        }
+        for change in [Change::EditScript, Change::PathCopy, Change::RecordedCopy] {
+            let install = Installation::new();
+            install.completions(&[ZSH]);
+            let state = &install.state;
+            let fixture = &install.fixture;
+            let script = state.join("shell/profile.sh");
+            let startup = fixture.0.join("home/.zshrc");
+            let loader = fs::read(&startup).unwrap();
+            // Hold a later lock and observe the previous one to synchronize after approval.
+            let (block, observe) = match change {
+                Change::PathCopy => (
+                    fixture.0.join("tmp/shine-admin.lockfile"),
+                    "self-install.lock",
+                ),
+                _ => (state.join("shell-lifecycle.lock"), "app-lifecycle.lock"),
+            };
+            let blocker = fs::File::options()
+                .create(true)
+                .append(true)
+                .open(block)
+                .unwrap();
+            blocker.try_lock().unwrap();
+            let probe = fs::File::open(state.join(observe)).unwrap();
+            let mut child = install
+                .command(&install.copy, FISH.0)
+                .args(["self", "uninstall", "--yes"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match probe.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Err(error) => panic!("checking {observe}: {error}"),
+                    Ok(()) => probe.unlock().unwrap(),
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "uninstall exited before locking"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "uninstall did not acquire {observe}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            match change {
+                Change::EditScript => fs::write(&script, "# personal edit\n").unwrap(),
+                Change::PathCopy => {
+                    fs::copy(&install.copy, fixture.0.join("tools/shine")).unwrap();
+                }
+                Change::RecordedCopy => install.install(&fixture.0.join("second/shine")),
+            }
+            let contents = fs::read(&script).unwrap();
+            let receipts = fs::read(state.join("self-installed.json")).unwrap();
+            drop(blocker);
+            let out = child.wait_with_output().unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            let expected = match change {
+                Change::EditScript => "differs from the generated script",
+                _ => "shared Shell installation changed during review",
+            };
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(expected),
+                "{out:?}"
+            );
+            assert!(
+                script.is_file(),
+                "script removed during stale uninstall: {out:?}"
+            );
+            assert_eq!(fs::read(script).unwrap(), contents);
+            assert_eq!(fs::read(startup).unwrap(), loader);
+            assert_eq!(
+                fs::read(state.join("self-installed.json")).unwrap(),
+                receipts
+            );
+            assert!(install.copy.is_file());
+            assert!(!state.join("shell-manifest.toml").exists());
+            assert!(!state.join("shell-operation-journal.toml").exists());
         }
     }
 }

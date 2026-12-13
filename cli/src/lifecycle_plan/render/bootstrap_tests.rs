@@ -182,13 +182,15 @@ async fn detected_external_script_still_requires_trust_and_explicit_code_consent
         RuntimeContext, RuntimePlatform, SysBootstrapPlanRequest,
     };
     let home = std::env::temp_dir().join("shine-detected-external");
-    let context = RuntimeContext::isolated(
+    let mut context = RuntimeContext::isolated(
         home.clone(),
         home.join(".shine"),
         home.join(".shine/presets"),
         home.join(".shine/bin"),
         RuntimePlatform::Linux,
     );
+    context.shell = shine_core::runtime::ShellType::Bash;
+    context.shell_config_paths = vec![home.join(".bashrc")];
     let host = InMemoryHost::new();
     host.put_file(home.join(".present"), b"present".to_vec());
     let snapshot = PresetSnapshot::builder(PresetSourceKind::External)

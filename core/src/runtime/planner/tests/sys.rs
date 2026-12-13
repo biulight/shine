@@ -14,9 +14,20 @@ fn managed_request(
     }
 }
 
+fn bootstrap_observation_runtime(
+    snapshot: PresetSnapshot,
+) -> (CoreRuntime<ObservationOnlyHost>, InMemoryHost) {
+    let (mut runtime, host) = observation_runtime(snapshot);
+    let context = runtime.context_mut_for_test();
+    context.platform = RuntimePlatform::Linux;
+    context.shell = crate::runtime::ShellType::Bash;
+    (runtime, host)
+}
+
 #[tokio::test]
 async fn sys_bootstrap_plan_is_observation_only_and_snapshot_bound() {
-    let (runtime, host) = observation_runtime(bootstrap_snapshot(PresetSourceKind::Embedded, true));
+    let (runtime, host) =
+        bootstrap_observation_runtime(bootstrap_snapshot(PresetSourceKind::Embedded, true));
     let missing = runtime
         .plan_sys_bootstrap(bootstrap_request())
         .await
@@ -79,13 +90,12 @@ permissions = { schema_version = 1 }
 "#.to_vec())
             .file("sys/ubuntu/install/tool.sh", b"#!/bin/sh\n".to_vec())
             .build();
-    let (mut runtime, host) = observation_runtime(snapshot);
+    let (mut runtime, host) = bootstrap_observation_runtime(snapshot);
     runtime
         .context_mut_for_test()
         .proxy_env
         .insert("HTTPS_PROXY".to_string(), "private-proxy-value".to_string());
     let mut request = bootstrap_request();
-    request.os_id = "ubuntu".to_string();
     request.item_ids = vec!["script".to_string(), "package".to_string()];
     let plan = runtime.plan_sys_bootstrap(request).await.unwrap();
     assert!(plan.is_ready());
@@ -153,7 +163,7 @@ permissions = { schema_version = 1 }
 
 #[tokio::test]
 async fn sys_bootstrap_plan_detects_an_executable_command_symlink() {
-    let (runtime, host) = observation_runtime(bootstrap_command_snapshot());
+    let (runtime, host) = bootstrap_observation_runtime(bootstrap_command_snapshot());
     let target = runtime.context().home_dir.join("bin/tool-target");
     let other_target = runtime.context().home_dir.join("bin/other-tool-target");
     let command = runtime.context().home_dir.join(".local/bin/tool");
@@ -230,17 +240,17 @@ async fn sys_unrestricted_code_is_triggered_for_scripts_not_managed_resources() 
     };
     let script_snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(
-                "sys/test/shine.toml",
+                "sys/ubuntu/shine.toml",
                 b"version = 2\n[permission_defaults]\nschema_version = 2\nopaque_code = 'unrestricted'\n[[items]]\nid = 'scripted'\nlabel = 'Scripted'\ndetect = { kind = 'path', path = '$HOME/.scripted' }\ninstall = { kind = 'script', path = 'install.sh' }\n".to_vec(),
             )
-            .file("sys/test/install.sh", b"#!/bin/sh\n".to_vec())
+            .file("sys/ubuntu/install.sh", b"#!/bin/sh\n".to_vec())
             .build();
     let script_runtime = runtime(script_snapshot);
     let script_plan = script_runtime
         .plan_sys_bootstrap(SysBootstrapPlanRequest {
-            os_id: "test".to_string(),
+            os_id: "ubuntu".to_string(),
             item_ids: vec!["scripted".to_string()],
-            sys_shell: "zsh".to_string(),
+            sys_shell: "bash".to_string(),
             force_profile: false,
             input_versions: PlanningInputVersions::default(),
         })
@@ -255,9 +265,9 @@ async fn sys_unrestricted_code_is_triggered_for_scripts_not_managed_resources() 
     );
     let current_script_plan = script_runtime
         .plan_sys_bootstrap(SysBootstrapPlanRequest {
-            os_id: "test".to_string(),
+            os_id: "ubuntu".to_string(),
             item_ids: vec!["scripted".to_string()],
-            sys_shell: "zsh".to_string(),
+            sys_shell: "bash".to_string(),
             force_profile: false,
             input_versions: PlanningInputVersions::default(),
         })
@@ -268,15 +278,15 @@ async fn sys_unrestricted_code_is_triggered_for_scripts_not_managed_resources() 
 
     let package_snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(
-                "sys/test/shine.toml",
+                "sys/ubuntu/shine.toml",
                 b"version = 2\n[permission_defaults]\nschema_version = 2\nopaque_code = 'unrestricted'\n[[items]]\nid = 'package'\nlabel = 'Package'\ndetect = { kind = 'path', path = '$HOME/.package' }\ninstall = { kind = 'package', provider = 'homebrew', package = 'package' }\n".to_vec(),
             )
             .build();
     let package_plan = runtime(package_snapshot)
         .plan_sys_bootstrap(SysBootstrapPlanRequest {
-            os_id: "test".to_string(),
+            os_id: "ubuntu".to_string(),
             item_ids: vec!["package".to_string()],
-            sys_shell: "zsh".to_string(),
+            sys_shell: "bash".to_string(),
             force_profile: false,
             input_versions: PlanningInputVersions::default(),
         })
@@ -416,7 +426,7 @@ async fn sys_profile_code_classification_preserves_consumer_selection_boundaries
 async fn sys_profile_plan_is_observation_only_and_rejects_changed_shell_state() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(
-            "sys/test/shine.toml",
+            "sys/ubuntu/shine.toml",
             br#"version = 2
 [[items]]
 id = 'tool'
@@ -432,13 +442,14 @@ path = '$HOME/.tool/bin'
             .to_vec(),
         )
         .build();
-    let runtime = runtime(snapshot);
+    let mut runtime = runtime(snapshot);
+    runtime.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
     runtime.host().put_file(
         runtime.context().home_dir.join(".tool-present"),
         b"present".to_vec(),
     );
     let request = SysProfilePlanRequest {
-        os_id: "test".to_string(),
+        os_id: "ubuntu".to_string(),
         item_id: "tool".to_string(),
         enabled: true,
     };
@@ -514,6 +525,68 @@ path = '$HOME/.tool/bin'
         enabled: true,
     };
     (runtime, request)
+}
+
+#[tokio::test]
+async fn sys_profile_writers_reject_incompatible_targets_before_effects() {
+    use crate::runtime::{NullObserver, ShellType};
+    let (mut runtime, toggle) = profile_toggle_fixture();
+    let bootstrap = bootstrap_request();
+    let approval = PlanApprovalV1::for_reviewed_plan(
+        &runtime.plan_sys_bootstrap(bootstrap.clone()).await.unwrap(),
+    )
+    .unwrap();
+    let init = SysInitPlanRequest {
+        os_id: "ubuntu".into(),
+        force_profile: false,
+    };
+    for (platform, shell) in [
+        (RuntimePlatform::Linux, ShellType::PowerShell),
+        (RuntimePlatform::Macos, ShellType::Zsh),
+        (RuntimePlatform::Windows, ShellType::PowerShell),
+    ] {
+        let context = runtime.context_mut_for_test();
+        context.platform = platform;
+        context.shell = shell;
+        let request = SysBootstrapPlanRequest {
+            sys_shell: <&str>::from(shell).into(),
+            ..bootstrap.clone()
+        };
+        for error in [
+            runtime.plan_sys_init(init.clone()).await.unwrap_err(),
+            runtime.plan_sys_profile(toggle.clone()).await.unwrap_err(),
+            runtime
+                .plan_sys_bootstrap(request.clone())
+                .await
+                .unwrap_err(),
+            runtime
+                .run_sys_bootstrap_approved(
+                    request,
+                    &approval,
+                    &mut NoAdminInteraction,
+                    &mut NullObserver,
+                )
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("ubuntu/{}", <&str>::from(shell))),
+                "{error:#}"
+            );
+        }
+    }
+    // Even two supported Linux shells would compose and load different startup files.
+    let context = runtime.context_mut_for_test();
+    context.platform = RuntimePlatform::Linux;
+    context.shell = ShellType::Zsh;
+    let error = runtime.plan_sys_bootstrap(bootstrap).await.unwrap_err();
+    assert!(error.to_string().contains("captured shell"), "{error:#}");
+    assert!(runtime.host().operations().iter().all(|op| matches!(
+        op,
+        HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+    )));
 }
 
 #[tokio::test]
@@ -679,6 +752,93 @@ target = '$HOME/.config/available.txt'
     assert!(plan.steps.iter().any(|step| step.target == "sys/disabled"));
     assert!(!plan.steps.iter().any(|step| step.target == "sys/available"));
     assert!(!plan.is_converged_upgrade());
+
+    let disabled = managed_request(LifecycleOperation::Upgrade, "test", Some("disabled"));
+    let selected = runtime.plan_managed_sys(disabled.clone()).await.unwrap();
+    assert!(
+        selected
+            .steps
+            .iter()
+            .any(|step| step.target == "sys/disabled")
+    );
+    assert!(
+        !selected
+            .steps
+            .iter()
+            .any(|step| step.target == "sys/enabled")
+    );
+    let approval = PlanApprovalV1::for_reviewed_plan(&selected).unwrap();
+    runtime.host().put_file(
+        runtime.context().shine_dir.join("sys-manifest.toml"),
+        b"schema_version=1\nentries=[]\n".to_vec(),
+    );
+    let err = runtime
+        .run_managed_sys_approved(
+            disabled,
+            &approval,
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("shine sys apply disabled"),
+        "{err:#}"
+    );
+    assert!(
+        runtime
+            .host()
+            .read(&runtime.context().home_dir.join(".config/disabled.txt"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn managed_sys_upgrade_refuses_first_install_in_plan_and_preview() {
+    use crate::runtime::{SysManagedAction, SysManagedRequest};
+    let runtime = runtime(managed_file_snapshot("managed.txt"));
+    let request = managed_request(LifecycleOperation::Upgrade, "test", Some("managed"));
+    let error = runtime.plan_managed_sys(request).await.unwrap_err();
+    assert!(
+        error.to_string().contains("shine sys apply managed"),
+        "{error:#}"
+    );
+    let error = runtime
+        .preview_managed_sys(
+            SysManagedRequest {
+                os_id: "test".into(),
+                target: Some("managed".into()),
+                action: SysManagedAction::Apply,
+                operation: LifecycleOperation::Upgrade,
+                dry_run: true,
+            },
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("shine sys apply managed"),
+        "{error:#}"
+    );
+    assert!(
+        runtime
+            .host()
+            .operations()
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+    let (missing, _, _) = installed_managed_file_without_preset();
+    let error = missing
+        .plan_managed_sys(managed_request(
+            LifecycleOperation::Upgrade,
+            "test",
+            Some("managed"),
+        ))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("preset missing"), "{error:#}");
 }
 
 fn split_dns_runtime(os_id: &str) -> CoreRuntime<InMemoryHost> {

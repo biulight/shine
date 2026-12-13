@@ -75,8 +75,8 @@ pub use host::{
 };
 pub(crate) use inspection::JournalInspection;
 pub use inspection::{
-    AppFileInspection, InspectionChange, InspectionFileStatus, ShellFileInspection,
-    ShellSnapshotFileInspection,
+    AppFileInspection, AppInstallBlocker, InspectionChange, InspectionFileStatus,
+    ManualGeneratorGuidance, ShellFileInspection, ShellSnapshotFileInspection,
 };
 pub use launcher::{
     LinkConflict, LinkConflictKind, LinkReport, LinkSpec, UnlinkReport, command_path_for_name,
@@ -110,9 +110,9 @@ pub use preset_migration::{
     PresetMigrationSummaryV1, plan_preset_migration, sha256,
 };
 pub use profile::{
-    PathUpdateStatus, SHELL_SENTINEL_END, SHELL_SENTINEL_START, ShellConfigUpdate,
-    ShellProfileRemoval, detach_account_shell_loader, managed_shell_profile_path,
-    shell_source_command, supports_completion_registration,
+    ManagedShellProfile, PathUpdateStatus, SHELL_SENTINEL_END, SHELL_SENTINEL_START,
+    ShellConfigUpdate, ShellProfileRemoval, detach_account_shell_loader,
+    managed_shell_profile_path, shell_source_command, supports_completion_registration,
 };
 pub use schema::{
     PRESET_SCHEMA_REFERENCE_VERSION, PresetSchemaReferenceV1, PresetSchemaReferenceV2,
@@ -176,6 +176,8 @@ pub struct RuntimeContext {
     pub platform: RuntimePlatform,
     pub shell: ShellType,
     pub shell_config_paths: Vec<PathBuf>,
+    /// Whole-Shell removal reviews every generated script. Account loaders are handled separately.
+    pub self_uninstall_shell_profiles: bool,
     pub external_shell_mode: ExternalShellMode,
     pub is_external_presets: bool,
     pub trust_grants: Vec<crate::trust::TrustGrantV1>,
@@ -209,6 +211,7 @@ impl RuntimeContext {
             platform,
             shell: ShellType::default(),
             shell_config_paths: vec![home_dir.join(".zshrc")],
+            self_uninstall_shell_profiles: false,
             external_shell_mode: ExternalShellMode::Snapshot,
             is_external_presets: false,
             trust_grants: Vec::new(),
@@ -260,6 +263,14 @@ enum SecretFileAccess {
     Provider(std::sync::Arc<dyn secret_files::SecretFileProvider>),
 }
 
+/// Recheck the frontend's approved installation inventory under the Shell transaction locks.
+pub trait SelfUninstallCheck<H>: Send + Sync {
+    fn check<'a>(
+        &'a self,
+        runtime: &'a CoreRuntime<H>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+}
+
 /// Frontend-neutral runtime facade. Domain executors are added behind this
 /// facade as their Phase 2 slices migrate.
 pub struct CoreRuntime<H> {
@@ -268,6 +279,7 @@ pub struct CoreRuntime<H> {
     pub(crate) operation_code_grants: Vec<crate::trust::TrustGrantV1>,
     secret_changes: std::sync::Mutex<std::collections::BTreeSet<String>>,
     secret_access: Option<SecretFileAccess>,
+    self_uninstall_check: Option<Box<dyn SelfUninstallCheck<H>>>,
     host: H,
     installer_color: bool,
     installer_progress: (bool, Option<u16>),
@@ -280,6 +292,7 @@ impl<H> CoreRuntime<H> {
         Self {
             operation_code_grants: Vec::new(),
             secret_access: None,
+            self_uninstall_check: None,
             secret_changes: std::sync::Mutex::new(Default::default()),
             analysis: CodeAnalysisSession::default(),
             analysis_source: std::sync::OnceLock::new(),
@@ -296,6 +309,11 @@ impl<H> CoreRuntime<H> {
         provider: std::sync::Arc<dyn secret_files::SecretFileProvider>,
     ) -> Self {
         self.secret_access = Some(SecretFileAccess::Provider(provider));
+        self
+    }
+
+    pub fn with_self_uninstall_check(mut self, check: Box<dyn SelfUninstallCheck<H>>) -> Self {
+        self.self_uninstall_check = Some(check);
         self
     }
 

@@ -184,6 +184,7 @@ pub(super) struct AppLifecycleStatus {
     pub file_status: FileStatus,
     pub dest: Option<String>,
     pub upgrade_available: bool,
+    pub verification_only: bool,
     pub refresh_sources: Vec<String>,
 }
 
@@ -198,6 +199,7 @@ impl From<&AppRow> for AppLifecycleStatus {
             file_status: row.file_status,
             dest: row.dest.clone(),
             upgrade_available: row.upgrade_available,
+            verification_only: row.verification_only,
             refresh_sources: row.refresh_sources.clone(),
         }
     }
@@ -234,11 +236,17 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
             } else {
                 installed_max
             };
+            let verification_only = status == FileStatus::UpdateAvail
+                && rows
+                    .iter()
+                    .filter(|row| row.file_status == FileStatus::UpdateAvail)
+                    .all(|row| row.verification_only);
             let (sym, mut status_text) = match status {
                 FileStatus::DestinationConflict => ("!", "destination occupied"),
                 FileStatus::Missing => ("!", "destination missing"),
                 FileStatus::UserModified => ("~", "user modified"),
                 FileStatus::Partial => ("~", "partial install"),
+                FileStatus::UpdateAvail if verification_only => ("!", "verification required"),
                 FileStatus::UpdateAvail => ("↑", "update available"),
                 FileStatus::GeneratorNotEvaluated => ("!", "generator not evaluated"),
                 FileStatus::GeneratorEvaluationFailed => ("!", "generator evaluation failed"),
@@ -267,6 +275,7 @@ pub(super) fn app_category_statuses(rows: &[&AppRow]) -> Vec<AppLifecycleStatus>
                 sym,
                 status_text,
                 file_status: status,
+                verification_only,
                 dest: None,
                 upgrade_available,
                 refresh_sources,
@@ -291,9 +300,10 @@ pub(super) struct GeneratorAttention {
 impl GeneratorAttention {
     pub fn from_inspections(files: &[shine_core::runtime::AppFileInspection]) -> Self {
         Self {
-            not_evaluated: files
-                .iter()
-                .any(|file| file.status == FileStatus::GeneratorNotEvaluated),
+            not_evaluated: files.iter().any(|file| {
+                file.status == FileStatus::GeneratorNotEvaluated
+                    || file.assessment_diagnostic == Some("app_generator_trigger_missing")
+            }),
             failures: files
                 .iter()
                 .filter(|file| crate::generator_review::generator_failed(file))
@@ -354,7 +364,9 @@ impl<'a> UpdateView<'a> {
         let actionable_app_rows = app_rows
             .iter()
             .filter(|row| {
-                (row.upgrade_available || !row.refresh_sources.is_empty())
+                (!row.verification_only && row.file_status == FileStatus::UpdateAvail
+                    || row.upgrade_available
+                    || !row.refresh_sources.is_empty())
                     && pending_app.contains(format!("app/{}", row.category).as_str())
             })
             .collect::<Vec<_>>();

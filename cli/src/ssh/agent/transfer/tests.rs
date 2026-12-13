@@ -712,9 +712,11 @@ fn resolve_local_sources_expands_glob_and_errors_on_no_match() {
         control_path: None,
     };
 
-    let mut matched = resolve_local_sources(&ctx, Some("*.txt")).unwrap();
-    matched.sort();
-    assert_eq!(matched, vec![dir.join("a.txt"), dir.join("b.txt")]);
+    for hint in ["*.txt", "?.txt"] {
+        let mut matched = resolve_local_sources(&ctx, Some(hint)).unwrap();
+        matched.sort();
+        assert_eq!(matched, vec![dir.join("a.txt"), dir.join("b.txt")]);
+    }
 
     // A non-glob source is returned verbatim (resolved), even if missing —
     // rsync/scp reports a missing single source itself.

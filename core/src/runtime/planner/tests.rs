@@ -380,7 +380,7 @@ fn bootstrap_snapshot(source: PresetSourceKind, with_permissions: bool) -> Prese
     };
     PresetSnapshot::builder(source)
         .file(
-            "sys/test/shine.toml",
+            "sys/ubuntu/shine.toml",
             format!(
                 r#"version = 2
 [[items]]
@@ -399,7 +399,7 @@ install = {{ kind = 'package', provider = 'homebrew', package = 'tool' }}
 fn bootstrap_command_snapshot() -> PresetSnapshot {
     PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(
-            "sys/test/shine.toml",
+            "sys/ubuntu/shine.toml",
             br#"version = 2
 [[items]]
 id = 'tool'
@@ -415,9 +415,9 @@ install = { kind = 'package', provider = 'homebrew', package = 'tool' }
 
 fn bootstrap_request() -> SysBootstrapPlanRequest {
     SysBootstrapPlanRequest {
-        os_id: "test".to_string(),
+        os_id: "ubuntu".to_string(),
         item_ids: vec!["tool".to_string()],
-        sys_shell: "zsh".to_string(),
+        sys_shell: "bash".to_string(),
         force_profile: false,
         input_versions: PlanningInputVersions::default(),
     }

@@ -90,20 +90,20 @@ External or overlay generators need an existing [trust grant](#lifecycle-hooks).
 install files or run application follow-up actions. Resolve failed or incomplete checks before
 relying on the result. Use `shine update --run-generators` to check all installed App categories.
 
-To install fresh generated content:
+To refresh installed files, choose the whole category or a source path relative to the preset category.
+A failed refresh keeps the last successful result. Add `--force` only to replace local edits.
 
-```bash
-shine app refresh <CATEGORY>
-shine app refresh <CATEGORY> <SOURCE_FILE>
-```
+| Scope | Command |
+| --- | --- |
+| Entire category | `shine app refresh <CATEGORY>` |
+| One file | `shine app refresh <CATEGORY> <SOURCE_FILE>` |
 
-Choose the category-wide or single-file form. `SOURCE_FILE` is the relative source path listed by
-the preset. Newly added files need `shine app install <CATEGORY>` before they can be refreshed.
-Failure preserves the last successful content; local edits are preserved unless you add `--force`.
+Before adding a new file with `shine app install <CATEGORY>`, check the inputs for **all**
+generators in the category. Missing inputs can cause installation to replace a generated
+file with the preset’s static copy.
 
-Automatic generators can also run during install and upgrade. Manual generators run during
-installation, explicit evaluation, or refresh, but not routine upgrade; reinstalling with
-`--replace-managed` can run them too. Only generators enabled by the preset's conditions run.
+Installation can run both automatic and manual generators. Routine upgrades run only
+automatic generators. Use `refresh` to rerun a manual generator.
 
 ### Connect configuration to the application {#build-helper-resources}
 

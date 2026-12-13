@@ -4,10 +4,9 @@
 /// contain is `'`, which is closed, escaped, and reopened as `'\''`.
 pub(crate) use shine_core::shell_quote::posix_single_quote as single_quote;
 
-/// Renders `value` back into a copy-paste-safe shell argument: left bare when every character
-/// is inert to POSIX shells, single-quoted otherwise.
+/// Zsh expands a leading `=command` to its path even in argument position.
 pub(crate) fn quote_if_needed(value: &str) -> String {
-    if !value.is_empty() && value.chars().all(is_shell_safe) {
+    if !value.is_empty() && !value.starts_with('=') && value.chars().all(is_shell_safe) {
         value.to_string()
     } else {
         single_quote(value)
@@ -114,8 +113,7 @@ pub(crate) fn command_positionals(values: &[&str]) -> String {
     }
 }
 
-/// Characters that never need quoting: alphanumerics plus punctuation that is inert to POSIX
-/// shells and common in paths, URLs, and rsync targets (e.g. `host:/var/www/`).
+/// Characters allowed in a bare argument after checking its prefix.
 fn is_shell_safe(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(c, '_' | '-' | '.' | '/' | ':' | ',' | '=' | '@' | '%' | '+')
@@ -142,6 +140,15 @@ mod tests {
     fn quote_if_needed_leaves_plain_values_unquoted() {
         assert_eq!(quote_if_needed("hello"), "hello");
         assert_eq!(quote_if_needed("host:/var/www/"), "host:/var/www/");
+        assert_eq!(quote_if_needed("KEY=value"), "KEY=value");
+        assert_eq!(quote_if_needed("--mode=prod"), "--mode=prod");
+    }
+
+    #[test]
+    fn quote_if_needed_protects_leading_equals_from_zsh_expansion() {
+        assert_eq!(quote_if_needed("=git"), "'=git'");
+        assert_eq!(quote_if_needed("="), "'='");
+        assert_eq!(quote_if_needed("==1.2.3"), "'==1.2.3'");
     }
 
     #[test]

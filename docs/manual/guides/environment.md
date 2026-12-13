@@ -94,8 +94,7 @@ The encryption command above preserves the plaintext `MY_TOKEN` in its original 
 Deletion removes only an existing entry in the selected file; an absent local entry is an error.
 It restores inheritance, never disables a variable, removes other layers, or also deletes
 `KEY_SECRET`. Empty strings remain valid values. Managed Git overlay mirrors reject writes: edit
-upstream, use a manually linked overlay, or choose local overrides. Old scripts using `--force`
-for these writes must switch to the explicit scope options above.
+upstream, use a manually linked overlay, or choose local overrides.
 
 Avoid editing configuration while an env write is in progress. If Shine reports a concurrent
 change, inspect the file and retry. A message saying the file was saved but its effective state
@@ -199,7 +198,6 @@ the rule lets Cargo run without decrypting or injecting values. For an occasiona
 one-time `env run` form above.
 
 On Windows, use `gh`, not `gh.exe`: `.exe`, `.com`, `.bat`, `.cmd`, and `.ps1` suffixes are rejected.
-Previously installed suffixed names can still be removed with `shine env proxy uninstall <COMMAND>`.
 
 Shine preserves conflicting files during installation or removal. Inspect reported conflicts before
 retrying. If an operation fails or is interrupted, check the wrapper and configuration before using
@@ -310,8 +308,8 @@ Values containing NUL cannot be exported as environment variables.
 Use age to encrypt project secrets for one or more recipients. Existing GPG ciphertext remains
 readable without conversion.
 
-First ensure age 1.3 or newer is installed and available on `PATH`. Create a normal software
-identity and record its recipient:
+Make sure age 1.3 or newer is installed and both `age` and `age-keygen` are on `PATH`.
+Create a software identity and record its recipient:
 
 ```bash
 shine env secret identity init
@@ -320,7 +318,7 @@ shine env secret identity list
 
 A normal identity defaults to `~/.shine/age/identity.txt`. Use `--output` to choose another path,
 then add it to your `age_identity` or `age_identities` configuration as shown by the command.
-Paths used in TOML must be valid UTF-8. `identity list` shows configured identity paths and recipients.
+Use UTF-8 paths in TOML.
 
 Replacing an existing identity requires `--force`. Keep a secure backup if you still need it to
 decrypt older data. Unix identity files are accessible only to their owner.
@@ -585,8 +583,8 @@ The following example marks `DATABASE_URL` as sensitive. Replace it with your ke
 The command reads `.env`, `.env.local`, `.env.<mode>`, and `.env.<mode>.local`, discovers modes, and
 preserves that precedence. To import only selected modes, add repeatable `--mode` options to both
 the preview and import commands, for example `--mode development --mode production`.
-`--dry-run` creates or replaces no files. Existing targets are preserved unless you deliberately
-add `--force` to replace them.
+Match the capitalization of each mode in filenames and `--mode` options.
+Existing files are preserved unless you add `--force`.
 
 After importing, inspect the generated sources for any secrets left in `[plain]`. Configure the
 backend and recipients in `shine.workspace.toml` as described under
@@ -600,17 +598,15 @@ On Unix, generated workspace and source files are accessible only to their owner
 unsealed secrets. Original dotenv files stay unchanged, including any plaintext credentials;
 keep those files private even after sealing the Shine sources.
 
-To preserve dotenv semantics, values containing `$` (including `$BASE_URL` and `${BASE_URL}`) or
-escaped double-quoted content are rejected, even inside quotes. Resolve interpolation before
-importing; keep literal dollar signs in a manually authored Shine source instead. Single-line
-backtick-quoted values preserve literal hashes, quotes, backslashes, and whitespace. Multiline
-quoted values are rejected. An unquoted `#`
-starts a comment; quote values that contain a literal `#`.
+Resolve variable references before importing. Shine rejects values containing `$`, escaped
+double-quoted values and multiline quoted values. For a literal `$`, edit the Shine source
+directly. Quote values containing `#` so the rest of the line is not treated as a comment.
 
 ## Export a workspace to dotenv
 
-Export one fully resolved mode when another tool needs a conventional dotenv file, or when you want
-to stop using Shine env:
+Choose a separate output file for the mode you need. By default, Shine exports only the
+effective `[plain]` values from the workspace. It skips values overridden by secrets and
+does not include process variables or `--with` overrides.
 
 ```bash
 shine env workspace export \
@@ -619,46 +615,25 @@ shine env workspace export \
   --output .env.production.local
 ```
 
-`--format` is required. Export includes the selected workspace mode, without current process
-variables or `--with` values. By default it exports only winning `[plain]` entries and does not decrypt payloads. If a
-later secret declaration shadows an earlier plain value, that old plain value is omitted.
+- Add `--include-secrets` only if the tool needs secrets. **The output will contain plaintext.**
+  Exclude it from version control and restrict access to it.
+- Use `--dry-run` to check the destination and the number of non-secret variables without
+  decrypting secrets or writing files.
+- Use `--force` only to replace an existing output file.
 
-Choose a separate file for `--output`. The workspace definition and the selected mode’s input
-files cannot serve as the output. If the output file already exists, add `--force` only when
-you intend to replace it.
+Test the file with your target tool. If Shine rejects a value, use `shine env run` or
+prepare a file for that tool.
 
-Include sealed secrets only when the destination really needs a complete runnable environment:
-
-```bash
-shine env workspace export \
-  --format dotenv \
-  --mode production \
-  --output .env.production.local \
-  --include-secrets
-```
-
-This writes plaintext secrets. Keep the output out of version control. On Unix, only its owner
-can read it.
-`--dry-run` previews the destination and non-secret variables without printing values, decrypting
-secrets, or writing files, even when `--include-secrets` is present.
-
-The exported file has no Shine metadata or runtime dependency. To leave Shine env, export and test
-each required mode, add secret-bearing outputs to `.gitignore`, remove `shine env run` wrappers, and
-only then archive or delete `shine.workspace.toml` and its `*.shine.toml` sources yourself. Export
-never deletes those source files.
-
-Export preserves literal backslashes, quotes, and newlines using dotenv quoting. Values containing
-`$`, carriage returns, NUL bytes, or no safe quote delimiter are rejected before writing or replacing
-the output. For those values, continue using `shine env run`, or prepare an output specifically for
-your target tool. Always test the exported file with that tool before switching over.
+If you are switching away from Shine, verify every required mode before removing
+`shine env run` wrappers or archiving your workspace and source files. Export leaves them intact.
 
 ## Share secrets with GPG and age users {#share-a-payload-across-gpg-and-age-members}
 
-Before converting a workspace from Shine 2.0.x, upgrade all readers, including the local SSH
-broker machine, to a release supporting hybrid encryption. Older readers cannot read `hybrid:`
-ciphertext. Sealing requires GnuPG 2.2–2.5 and age 1.3+; readers need only the backend they select.
-Existing untagged GPG and `age:` ciphertext stay readable; ordinary reads never migrate
-files. Explicitly configure the workspace (replace the public placeholders):
+Make sure everyone who needs to read these secrets, including anyone running an SSH broker,
+uses a version of Shine that supports `hybrid:` ciphertext. Sealing requires GnuPG 2.2–2.5
+and age 1.3+. Readers need only their chosen backend.
+
+Set both recipient lists in `shine.workspace.toml` using your team’s public keys.
 
 ```toml
 [env.encryption]
@@ -673,9 +648,7 @@ secrets independently. Use full primary-key fingerprints for GPG recipients; gro
 names are not accepted, and implicit recipients from local GPG settings are not included.
 
 Each use still follows the selected backend's authorization requirements. If decryption fails or
-you cancel, the command stops instead of trying another backend. After upgrading or changing
-workspace inputs, the first run may ask you to authorize more source files; you do not need to
-reseal existing sources just for that reason.
+you cancel, the command stops instead of trying another backend.
 
 For a personal project preference, create `shine.config.local.toml` alongside the
 selected `shine.workspace.toml` (also when using `--workspace`):
@@ -690,10 +663,9 @@ to choose an available backend. A program that can edit this file can change whi
 method is used. SSH broker requests use the decrypting machine's own choice.
 
 Seal regular source files, not symbolic links or, on Unix, files with multiple hard links.
-Do not edit workspace or source files while sealing, including while approving hardware prompts.
-If sealing fails, earlier files may already be updated and pending plaintext may remain. Inspect
-the reported files before retrying or committing. Do not delete `.shine-seal.lock` while sealing
-is active.
+Until sealing finishes, leave the workspace file, source files and `.shine-seal.lock` untouched,
+even during hardware authorization. If sealing fails, some files may already have changed and
+others may still contain plaintext. Check the reported files before retrying or committing.
 
 ## Temporary secret files {#workspace-secret-files}
 

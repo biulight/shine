@@ -411,11 +411,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
             }
             planned_manifest.replace_selection(scope, &manifest_categories, planned_entries);
+            let files = self
+                .shell_profile_files_for_manifest(&planned_manifest, false)
+                .await?;
             self.prepare_shell_profile_reconciliation(
                 &manifest_before,
                 &planned_manifest,
                 false,
                 &[],
+                files,
             )
             .await?
         };

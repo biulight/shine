@@ -36,10 +36,12 @@ shine sys list
 shine sys info neovim
 ```
 
-默认列表会隐藏已声明 Shell 集成、但不匹配 Shine 当前目标 Shell 的安装项目。
-使用 `shine sys list --all` 查看完整目录和集成范围，`shine sys info <ITEM>` 也会说明项目是否匹配。
-各平台的项目与配置组合（profile）见
-[内置预设](../built-in-presets/index.md#系统预设)。
+执行 `bootstrap` 时会同时配置 Shell 启动项，请使用[当前系统支持的 Shell](#平台说明)。
+默认列表、交互选择和配置组合都会过滤掉已声明 Shell 集成但与当前 Shell 不匹配的工具。
+用 `shine sys list --all` 查看全部工具，或用 `shine sys info <ITEM>` 检查兼容性。
+直接指定项目 ID 或使用 `--item` 可以跳过项目筛选。
+
+各平台的项目与配置组合（profile）见[内置预设](../built-in-presets/index.md#系统预设)。
 所用的包管理器及准备工作见[各平台的安装方式](../built-in-presets/system-bootstrap.md#installation-methods)。
 
 预览想要安装的项目：
@@ -62,13 +64,8 @@ shine sys bootstrap neovim fzf --dry-run
 | 依次安装 Neovim 和 fzf | `shine sys bootstrap neovim fzf` |
 | 使用命名组合 | `shine sys bootstrap --preset <PROFILE>` |
 
-交互候选和配置组合只保留匹配当前 Shell 的项目，以及未声明 Shell 集成的项目。
-显式指定项目 ID（包括 `--item`）会跳过此筛选；即使没有为当前 Shell 声明集成，也可以继续安装。
-使用 `--dry-run` 检查实际选中的项目。
-
-实际修改系统前，Shine 会显示操作计划并请求确认，默认为否。请检查改动、所需权限和恢复限制；
-需要更多详情时添加 `--verbose`。自定义脚本会以你的权限运行，没有沙箱隔离；请先审阅外部代码，
-再批准执行。
+批准前请检查改动、所需权限和恢复限制。需要详情时加上 `--verbose`。
+外部脚本会以你的权限运行，没有沙箱隔离，请先审阅代码。
 
 安装期间按提示操作，并等待本次操作结束。项目按顺序执行，遇到首个失败或超时便停止，
 每个安装器最多运行 30 分钟。是否成功请以 Shine 的最终结果为准，不要仅凭安装日志中的成功提示判断。
@@ -167,7 +164,3 @@ Shell 集成用于让终端找到工具，或启用提示符、历史搜索等�
 
 macOS 支持 zsh，Ubuntu 和 Arch Linux 支持 bash 和 zsh，Windows 使用 PowerShell。
 Ubuntu、Arch Linux 和 macOS 的终端外观自动设置见[终端主题同步](./terminal-theme-sync.md)。
-
-## 清理旧版本的本地 HTTP 服务 {#retire-legacy-http-service}
-
-如果曾使用 Shine 的旧 HTTP 服务，请按[升级与迁移中的清理步骤](./upgrading.md#清理旧版本的本地-http-服务)处理。

@@ -43,7 +43,7 @@ impl<H> CoreRuntime<H> {
                     requirements.extend(self.shell_external_code_requirements(&category, file)?);
                 }
             }
-            if let Ok(loaded) = self.load_sys_preset(os_id).await {
+            if let Some(loaded) = self.load_optional_sys_preset(os_id)? {
                 requirements.extend(self.sys_base_profile_requirements(os_id)?);
                 for item in &loaded.manifest.items {
                     requirements.extend(self.sys_external_code_requirements(os_id, item)?);

@@ -192,6 +192,10 @@ fn exported_values_round_trip_through_node_and_bun_dotenv_readers() {
     let values = std::collections::BTreeMap::from([
         ("PLAIN", "plain"),
         ("WINDOWS_PATH", r"C:\new\tools\bin"),
+        ("SINGLE_QUOTED_PAIR", r"C:\tools\\"),
+        ("SINGLE_QUOTED_FOUR", r"C:\tools\\\\"),
+        ("BACKTICK_PAIR", r"C:\Sam's tools\\"),
+        ("BACKTICK_FOUR", r"C:\Sam's tools\\\\"),
         ("DOUBLE_QUOTE", "say \"hello\""),
         ("SINGLE_QUOTE", "it's fine"),
         ("BOTH_QUOTES", "it's \"fine\" with a \\path"),
@@ -249,6 +253,10 @@ fn unrepresentable_export_values_fail_before_creating_or_replacing_output() {
         "$BASE/api",
         "cost $5",
         "before\rafter",
+        r"C:\tools\",
+        r"C:\tools\\\",
+        r"C:\Sam's tools\",
+        r"C:\Sam's tools\\\",
         "all '\"` delimiters",
     ] {
         let source =
@@ -256,6 +264,8 @@ fn unrepresentable_export_values_fail_before_creating_or_replacing_output() {
         fs::write(fixture.0.join("source.toml"), source).unwrap();
         let output = fixture.command().output().unwrap();
         assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("TOKEN"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
         assert!(!fixture.0.join("output.env").exists());
         fs::write(fixture.0.join("output.env"), b"original").unwrap();
         let output = fixture.command().arg("--force").output().unwrap();
@@ -265,6 +275,46 @@ fn unrepresentable_export_values_fail_before_creating_or_replacing_output() {
         fixture.assert_no_staging();
         fs::remove_file(fixture.0.join("output.env")).unwrap();
     }
+}
+
+#[test]
+fn dotenv_trailing_backslashes_are_checked_without_decrypting_during_preview() {
+    let fixture = Fixture::new();
+    let ready = fixture.0.join("ready");
+    fixture.release();
+    let export = || {
+        let mut command = fixture.command();
+        command
+            .arg("--include-secrets")
+            .env("EXPORT_READY", &ready)
+            .env("EXPORT_RELEASE", fixture.0.join("release"))
+            .env("EXPORT_VALUE", r"secret-canary's path\");
+        command
+    };
+    let source = fixture.0.join("source.toml");
+    let original = fs::read_to_string(&source).unwrap();
+    fs::write(&source, original.replace("visible", r"plain-canary\")).unwrap();
+    let preview = export().arg("--dry-run").output().unwrap();
+    assert!(!preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("PUBLIC"));
+    assert!(!String::from_utf8_lossy(&preview.stderr).contains("canary"));
+    assert!(preview.stdout.is_empty());
+    assert!(!ready.exists());
+    assert!(!fixture.0.join("output.env").exists());
+
+    fs::write(&source, original).unwrap();
+    assert_export_ok(&export().arg("--dry-run").output().unwrap());
+    assert!(!ready.exists());
+    assert!(!fixture.0.join("output.env").exists());
+    fs::write(fixture.0.join("output.env"), b"original").unwrap();
+    let output = export().arg("--force").output().unwrap();
+    assert!(ready.exists());
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("TOKEN"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(fixture.output(), b"original");
+    fixture.assert_no_staging();
 }
 
 #[test]

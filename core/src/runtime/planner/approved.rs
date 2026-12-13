@@ -393,15 +393,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if !request.dry_run {
             bail!("Shell uninstall mutation requires snapshot-bound approval");
         }
-        let plan = self
-            .plan_shells(ShellPlanRequest {
-                operation: LifecycleOperation::Uninstall,
-                target: request.target.clone(),
-                force: false,
-                purge: request.purge,
-                input_versions: PlanningInputVersions::default(),
-            })
-            .await?;
+        let plan_request = ShellPlanRequest {
+            operation: LifecycleOperation::Uninstall,
+            target: request.target.clone(),
+            force: false,
+            purge: request.purge,
+            input_versions: PlanningInputVersions::default(),
+        };
+        let (plan, profiles) = self.prepare_shell_plan(&plan_request).await?;
         if !plan.is_ready() {
             let mut reasons = Vec::new();
             for step in plan
@@ -427,7 +426,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             reasons.extend(plan.permissions.uncomputable_codes.iter().cloned());
             bail!("Shell uninstall preview is blocked: {}", reasons.join(", "));
         }
-        self.reconcile_shell_removal(request.target, request.purge, None)
+        self.reconcile_shell_removal(request.target, request.purge, None, profiles)
             .await
     }
 }
@@ -468,8 +467,24 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        approval.validate(&self.plan_shells(request.clone()).await?)?;
-        self.reconcile_shell_removal(request.target, request.purge, Some(approval))
+        // Serialize publication of new copies through the entire approved Shell removal.
+        // Self-install can take the privileged operation lock after its receipt lock.
+        let _install_guard = if self.context().self_uninstall_shell_profiles {
+            anyhow::ensure!(
+                request.target.is_none() && self.self_uninstall_check.is_some(),
+                "self uninstall requires a reviewed installation inventory"
+            );
+            Some(
+                self.host()
+                    .acquire_operation_lock(&self.context().shine_dir.join("self-install.lock"))
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let (plan, profiles) = self.prepare_shell_plan(&request).await?;
+        approval.validate(&plan)?;
+        self.reconcile_shell_removal(request.target, request.purge, Some(approval), profiles)
             .await
     }
 }

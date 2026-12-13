@@ -7,10 +7,11 @@ use crate::digest::sha256_hex;
 use crate::lifecycle::{
     LifecycleEffect, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
 };
+use crate::runtime::secret_files::SecretFileState;
 use crate::runtime::{
-    AppFileInspection, AppInspectionOptions, FileSystemHost, InspectionChange as UpdateChange,
-    InspectionFileStatus as FileStatus, PrivilegedFileSystemHost, ProcessHost, RuntimeObserver,
-    ShellFileInspection, SysInstalledRow, SysUpdateRow,
+    AppFileInspection, AppInspectionOptions, AppInstallBlocker, FileSystemHost,
+    InspectionChange as UpdateChange, InspectionFileStatus as FileStatus, PrivilegedFileSystemHost,
+    ProcessHost, RuntimeObserver, ShellFileInspection, SysInstalledRow, SysUpdateRow,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,26 +110,41 @@ fn state(status: FileStatus) -> InspectionStateV1 {
     }
 }
 
-pub fn app_update_operation(file: &AppFileInspection) -> Option<InspectionOperationV1> {
-    if file.status != FileStatus::UpdateAvail {
-        return None;
+pub use crate::runtime::ManualGeneratorGuidance;
+
+impl ManualGeneratorGuidance {
+    fn operation(&self) -> Option<InspectionOperationV1> {
+        match self {
+            Self::Install => Some(InspectionOperationV1::Install),
+            Self::Refresh => Some(InspectionOperationV1::Refresh),
+            Self::ReceiptRelocation { .. } => Some(InspectionOperationV1::Upgrade),
+            _ => None,
+        }
     }
-    Some(
-        if file
-            .file
-            .generator
-            .as_ref()
-            .is_some_and(|generator| !generator.auto)
-        {
-            InspectionOperationV1::Refresh
-        } else {
-            InspectionOperationV1::Upgrade
-        },
-    )
+
+    fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::Install => "app_manual_install_required",
+            Self::InstallBlocked(AppInstallBlocker::Destination) => {
+                "app_install_destination_blocked"
+            }
+            Self::InstallBlocked(AppInstallBlocker::MissingTrigger { .. }) => {
+                "app_install_generator_input_required"
+            }
+            Self::Refresh => "app_manual_refresh_required",
+            Self::RefreshBlocked(code) => code,
+            Self::ReceiptRelocation { .. } => "app_personal_receipt_relocation",
+            Self::DestinationChanged { .. } => "app_manual_destination_changed",
+            Self::MissingTrigger => "app_generator_trigger_missing",
+        }
+    }
 }
 
-fn is_manual_generator_update(file: &AppFileInspection) -> bool {
-    app_update_operation(file) == Some(InspectionOperationV1::Refresh)
+pub fn app_update_operation(file: &AppFileInspection) -> Option<InspectionOperationV1> {
+    if file.file.generator.as_ref().is_some_and(|g| !g.auto) {
+        return file.manual.as_ref()?.operation();
+    }
+    (file.status == FileStatus::UpdateAvail).then_some(InspectionOperationV1::Upgrade)
 }
 
 fn resource_id(source: &std::path::Path) -> String {
@@ -196,7 +212,10 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
         for file in &files {
             report.code_analysis.extend(file.code_analysis.clone());
             let operations = if file.status == FileStatus::NotInstalled {
-                vec![InspectionOperationV1::Install]
+                (!file.category_install_blocked)
+                    .then_some(InspectionOperationV1::Install)
+                    .into_iter()
+                    .collect()
             } else {
                 app_update_operation(file).into_iter().collect()
             };
@@ -230,17 +249,32 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
         self.inspect_shells_with_content(false).await
     }
 
+    /// Local status details for one category, including commands present only in receipts.
+    pub async fn inspect_shell_category_statuses(
+        &self,
+        category: &str,
+    ) -> Result<Vec<ShellFileInspection>, FrontendServiceError> {
+        self.shell_inspection_files(Some(category), false).await
+    }
+
+    async fn shell_inspection_files(
+        &self,
+        category: Option<&str>,
+        include_available_content: bool,
+    ) -> Result<Vec<ShellFileInspection>, FrontendServiceError> {
+        self.runtime
+            .inspect_shells_with_content(category, include_available_content)
+            .await
+            .map_err(|error| FrontendServiceError::new("frontend_inspection_shell_failed", error))
+    }
+
     async fn inspect_shells_with_content(
         &self,
         include_available_content: bool,
     ) -> Result<ShellInspection, FrontendServiceError> {
         let files = self
-            .runtime
-            .inspect_shells_with_content(include_available_content)
-            .await
-            .map_err(|error| {
-                FrontendServiceError::new("frontend_inspection_shell_failed", error)
-            })?;
+            .shell_inspection_files(None, include_available_content)
+            .await?;
         let mut report = InspectionReportV1::default();
         for file in &files {
             // Inventory supplies the canonical receipt-only item and diagnostic below.
@@ -427,9 +461,13 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 .changes
                 .iter()
                 .any(|change| matches!(change, UpdateChange::NewFile { .. }));
-        if manifest_owned || inspection.status == FileStatus::DestinationConflict {
+        if manifest_owned
+            || inspection.secret.is_some()
+            || inspection.status == FileStatus::DestinationConflict
+        {
             let target = format!("app/{}", category.name);
             let resource = Some(inspection.file.source_rel.display().to_string());
+            let manual = &inspection.manual;
             let outcome = match inspection.status {
                 FileStatus::UpToDate => Some(LifecycleOutcomeV1::new(
                     target,
@@ -438,31 +476,42 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                     [],
                 )),
                 FileStatus::UpdateAvail => {
-                    let relocated = inspection
-                        .changes
-                        .iter()
-                        .any(|change| matches!(change, UpdateChange::DestinationRelocated { .. }));
-                    let mut effects = Vec::new();
-                    if relocated {
-                        effects.push(LifecycleEffect::ResourceRemovePreviewed);
-                    }
-                    effects.push(LifecycleEffect::ResourceWritePreviewed);
-                    effects.push(LifecycleEffect::ReceiptWritePreviewed);
+                    let effects = match manual {
+                        _ if inspection.secret == Some(SecretFileState::Verify) => Vec::new(),
+                        Some(guide) if guide.operation().is_none() => Vec::new(),
+                        Some(ManualGeneratorGuidance::ReceiptRelocation { .. }) => {
+                            vec![LifecycleEffect::ReceiptWritePreviewed]
+                        }
+                        _ => {
+                            let mut effects = Vec::new();
+                            if inspection.changes.iter().any(|change| {
+                                matches!(change, UpdateChange::DestinationRelocated { .. })
+                            }) {
+                                effects.push(LifecycleEffect::ResourceRemovePreviewed);
+                            }
+                            effects.push(LifecycleEffect::ResourceWritePreviewed);
+                            effects.push(LifecycleEffect::ReceiptWritePreviewed);
+                            effects
+                        }
+                    };
                     let outcome = LifecycleOutcomeV1::new(
                         target,
                         resource,
                         LifecycleStatus::Pending,
                         effects,
                     );
-                    Some(if is_manual_generator_update(inspection) {
-                        outcome.with_diagnostic_code("app_manual_refresh_required")
-                    } else {
-                        outcome
+                    Some(match manual {
+                        Some(guide) => outcome.with_diagnostic_code(guide.diagnostic()),
+                        None => outcome,
                     })
                 }
                 FileStatus::GeneratorNotEvaluated => Some(
                     LifecycleOutcomeV1::new(target, resource, LifecycleStatus::Pending, [])
-                        .with_diagnostic_code("app_generator_not_evaluated"),
+                        .with_diagnostic_code(
+                            inspection
+                                .assessment_diagnostic
+                                .unwrap_or("app_generator_not_evaluated"),
+                        ),
                 ),
                 FileStatus::GeneratorEvaluationFailed => Some(
                     LifecycleOutcomeV1::new(target, resource, LifecycleStatus::Failed, [])
@@ -472,6 +521,21 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                     LifecycleOutcomeV1::new(target, resource, LifecycleStatus::Failed, [])
                         .with_diagnostic_code("app_generator_trust_required"),
                 ),
+                FileStatus::Missing
+                    if matches!(
+                        inspection.secret,
+                        Some(SecretFileState::Missing {
+                            auto_decrypt: false
+                        })
+                    ) =>
+                {
+                    Some(LifecycleOutcomeV1::new(
+                        target,
+                        resource,
+                        LifecycleStatus::Skipped,
+                        [],
+                    ))
+                }
                 FileStatus::Missing => Some(LifecycleOutcomeV1::new(
                     target,
                     resource,
@@ -496,7 +560,10 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 ),
                 FileStatus::NotInstalled | FileStatus::Partial => None,
             };
-            if let Some(outcome) = outcome {
+            if let Some(mut outcome) = outcome {
+                if let Some(secret) = inspection.secret {
+                    outcome = outcome.with_diagnostic_code(secret.diagnostic());
+                }
                 lifecycle.push(outcome);
             }
         }

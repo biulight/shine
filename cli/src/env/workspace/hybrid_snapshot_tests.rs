@@ -74,17 +74,6 @@ async fn seal_distinguishes_sources_and_workspace_with_matching_stems() {
         tokio::fs::write(dir.join(name), original).await.unwrap();
     }
     let config = Config::new_for_test(&dir);
-    let lock = SealLock::acquire(&dir.join("env.prod")).unwrap();
-    assert!(
-        handle_seal(&config, Some(&workspace), None, None, &[])
-            .await
-            .is_err()
-    );
-    for name in names {
-        assert_file_contents(&dir.join(name), original).await;
-    }
-    drop(lock);
-
     handle_seal(&config, Some(&workspace), None, None, &[])
         .await
         .unwrap();
@@ -106,8 +95,6 @@ async fn replacement_preserves_source_and_policy_edits_and_missing_files() {
     let workspace = dir.join("shine.workspace.toml");
     tokio::fs::write(&source, "original").await.unwrap();
     tokio::fs::write(&workspace, "policy").await.unwrap();
-    let lock = SealLock::acquire(&workspace).unwrap();
-    assert!(SealLock::acquire(&workspace).is_err());
     let replace = |policy| replace_sealed_file(&source, b"sealed", "original", policy);
     tokio::fs::write(&workspace, "edited policy").await.unwrap();
     assert!(replace(Some((&workspace, "policy"))).await.is_err());
@@ -118,8 +105,6 @@ async fn replacement_preserves_source_and_policy_edits_and_missing_files() {
     tokio::fs::remove_file(&source).await.unwrap();
     assert!(replace(None).await.is_err());
     assert!(!source.exists());
-    drop(lock);
-    assert!(SealLock::acquire(&workspace).is_ok());
     tokio::fs::remove_dir_all(dir).await.unwrap();
 }
 

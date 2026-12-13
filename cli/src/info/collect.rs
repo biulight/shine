@@ -9,11 +9,13 @@ use std::path::PathBuf;
 
 #[derive(Clone)]
 pub(crate) struct AppInfoFile {
+    pub(crate) secret: Option<shine_core::runtime::secret_files::SecretFileState>,
     pub(crate) category: AppCategory,
     pub(crate) file: AppFile,
     pub(crate) source_path: PathBuf,
     pub(crate) destination: PathBuf,
     pub(crate) status: FileStatus,
+    pub(crate) manual: Option<shine_core::frontend::ManualGeneratorGuidance>,
     pub(crate) manifest_entry: Option<crate::install_core::AppEntry>,
     pub(crate) desired_content: Option<Vec<u8>>,
     pub(crate) current_content: Option<Vec<u8>>,
@@ -59,10 +61,23 @@ pub(super) fn app_info_files_from_inspections(
         .collect()
 }
 
+impl AppInfoFile {
+    pub(super) fn manual_hint(&self) -> Option<String> {
+        Some(crate::status::render_manual_guidance(
+            &self.category.name,
+            &self.file,
+            self.manual.as_ref()?,
+            self.assessment_diagnostic,
+        ))
+    }
+}
+
 pub(crate) fn app_info_file_from_inspection(
     file: shine_core::runtime::AppFileInspection,
 ) -> Option<AppInfoFile> {
     Some(AppInfoFile {
+        secret: file.secret,
+        manual: file.manual,
         category: file.category,
         file: file.file,
         source_path: file.source_path,
@@ -128,12 +143,10 @@ mod tests {
         let config = Config::new_for_test(&dir);
         tokio::fs::create_dir_all(config.shine_dir()).await.unwrap();
 
-        let mut service = crate::core_runtime::frontend_from_config(&config)
+        let service = crate::core_runtime::frontend_from_config(&config)
             .await
             .unwrap();
-        let files = collect_app_files(&mut service, false, Vec::new())
-            .await
-            .unwrap();
+        let files = service.inspect_apps(Vec::new()).await.unwrap().files;
         assert!(files.iter().all(|file| file.category.name != "docker"));
 
         tokio::fs::remove_dir_all(&dir).await.unwrap();

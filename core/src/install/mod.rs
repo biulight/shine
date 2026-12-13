@@ -1,6 +1,7 @@
 //! Reusable install and content primitives owned by `shine-core`.
 
 pub mod file_ops;
+pub(crate) mod json;
 mod line_endings;
 pub mod manifest;
 pub mod transforms;

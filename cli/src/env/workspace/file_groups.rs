@@ -488,10 +488,11 @@ pub async fn handle_run(config: &Config, command: &EnvRunCommand) -> Result<()> 
         },
     );
     selected.preflight(FileGroupOperation::Run)?;
+    let explicit = run::select_explicit_values(config, &command.with)?;
     if command.dry_run {
         return Ok(());
     }
-    let mut ready = platform::prepare(prepare_run(config, command, &selected)).await?;
+    let mut ready = platform::prepare(prepare_run(config, &selected, explicit)).await?;
     let result = platform::command_status(
         &command.command,
         &ready.values,
@@ -550,8 +551,8 @@ impl Drop for Ready {
 
 async fn prepare_run(
     config: &Config,
-    command: &EnvRunCommand,
     selected: &Selection,
+    explicit: Vec<(String, crate::env::StoredValue<'_>)>,
 ) -> Result<Ready> {
     let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
     selected.preflight(FileGroupOperation::Run)?;
@@ -564,7 +565,7 @@ async fn prepare_run(
         true,
     )
     .await?;
-    let explicit = resolve_explicit_values(&config, &command.with).await?;
+    let explicit = run::materialize_explicit_values(&config, explicit).await?;
     selected.verify()?;
     for file in &captured {
         file.verify(&selected.root)?;

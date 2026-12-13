@@ -33,6 +33,12 @@ fn print_text_report(report: &PresetTestReportV1) {
             case.actual_valid,
             case.actual_ready
         );
+        if let Some(target) = &case.failed_trust_target {
+            println!(
+                "    trust target: {}",
+                crate::output::escape_controls(target)
+            );
+        }
         for failure in &case.failure_codes {
             println!("    ! {failure}");
         }

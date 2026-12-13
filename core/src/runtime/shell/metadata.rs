@@ -347,7 +347,7 @@ pub(super) fn shell_command_name(source: &Path, target: Option<&str>) -> Result<
     Ok(trimmed.to_string())
 }
 
-pub(super) fn is_native_shell_script(path: &Path) -> bool {
+pub(in crate::runtime) fn is_native_shell_script(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|value| value.to_str()),
         Some("sh" | "ps1")

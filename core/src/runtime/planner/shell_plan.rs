@@ -1,6 +1,7 @@
 //! Shell plan.
 
 use super::*;
+use crate::runtime::shell_action_executor::ShellProfilePreparedFile;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn shell_launcher_is_managed(
@@ -23,7 +24,24 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn plan_shells(&self, request: ShellPlanRequest) -> Result<PlanV1> {
-        validate_shell_request(&request)?;
+        let (plan, _) = self.prepare_shell_plan(&request).await?;
+        Ok(plan)
+    }
+
+    // Keep the self-uninstall bytes private and paired with the plan that observed them.
+    pub(super) async fn prepare_shell_plan(
+        &self,
+        request: &ShellPlanRequest,
+    ) -> Result<(PlanV1, Option<Vec<ShellProfilePreparedFile>>)> {
+        let profiles = if self.context().self_uninstall_shell_profiles
+            && request.operation == LifecycleOperation::Uninstall
+            && request.target.is_none()
+        {
+            Some(self.self_uninstall_profile_files().await?)
+        } else {
+            None
+        };
+        validate_shell_request(request)?;
         let selection = request
             .target
             .as_deref()
@@ -118,7 +136,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
                 .with_diagnostic_code("shell_recovery_required"),
             );
-            return finish_plan(self, request.operation, state, permissions, steps);
+            let plan = finish_plan(self, request.operation, state, permissions, steps)?;
+            return Ok((plan, profiles));
         }
 
         if request.operation != LifecycleOperation::Install
@@ -226,11 +245,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             typed_launcher_transaction,
         };
         if request.operation == LifecycleOperation::Uninstall {
-            self.plan_shell_removal(&request, &selection, &manifest, &mut planning)
+            self.plan_shell_removal(request, &selection, &manifest, &mut planning)
                 .await?;
         } else {
             self.plan_shell_convergence(
-                &request,
+                request,
                 &selected_categories,
                 &manifest,
                 &missing_entries,
@@ -239,10 +258,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .await?;
         }
         self.plan_shell_profile(
-            &request,
+            request,
             &selection,
             &manifest,
             &selected_categories,
+            profiles.as_deref(),
             &mut planning,
         )
         .await?;
@@ -256,6 +276,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if typed_launcher_transaction {
             add_shell_journal_permissions(self.context(), &mut permissions);
         }
-        finish_plan(self, request.operation, state, permissions, steps)
+        let plan = finish_plan(self, request.operation, state, permissions, steps)?;
+        Ok((plan, profiles))
     }
 }

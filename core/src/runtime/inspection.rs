@@ -52,6 +52,25 @@ impl InspectionChange {
     }
 }
 
+/// Local reasons to withhold category-wide install advice, even for a single-file query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppInstallBlocker {
+    Destination,
+    MissingTrigger { source: PathBuf, key: String },
+}
+
+/// Local-only advice. Paths and input names stay out of the serialized report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManualGeneratorGuidance {
+    Install,
+    InstallBlocked(AppInstallBlocker),
+    Refresh,
+    RefreshBlocked(&'static str),
+    ReceiptRelocation { from: PathBuf, to: PathBuf },
+    DestinationChanged { from: PathBuf, to: PathBuf },
+    MissingTrigger,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppFileInspection {
     pub category: AppCategory,
@@ -60,6 +79,10 @@ pub struct AppFileInspection {
     pub source_path: PathBuf,
     pub destination: Option<PathBuf>,
     pub status: InspectionFileStatus,
+    pub category_install_blocked: bool,
+    pub manual: Option<ManualGeneratorGuidance>,
+    /// Local-only secret state. Never carries plaintext or fingerprints.
+    pub secret: Option<super::secret_files::SecretFileState>,
     pub manifest_entry: Option<AppEntry>,
     pub desired_content: Option<Vec<u8>>,
     pub current_content: Option<Vec<u8>>,

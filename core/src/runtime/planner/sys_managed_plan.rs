@@ -71,12 +71,22 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
             }) {
                 candidates.push((None, Some(entry.clone())));
             }
-        } else if let Some(loaded) = &loaded {
+            if let Some(target) = &request.target
+                && candidates.is_empty()
+            {
+                bail!("unknown or unrecorded managed sys item `{target}`");
+            }
+        } else {
+            let available = loaded
+                .as_ref()
+                .map(|p| p.manifest.items.as_slice())
+                .unwrap_or_default();
             for item in manifest.selected_managed_items(
+                request.operation,
                 &request.os_id,
                 request.target.as_deref(),
-                &loaded.manifest.items,
-            ) {
+                available,
+            )? {
                 let entry = manifest
                     .entries
                     .iter()
@@ -84,12 +94,6 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                     .cloned();
                 candidates.push((Some(item.clone()), entry));
             }
-        }
-        if request.target.is_some() && candidates.is_empty() {
-            bail!(
-                "unknown or unrecorded managed sys item `{}`",
-                request.target.as_deref().unwrap_or_default()
-            );
         }
 
         let claims = self

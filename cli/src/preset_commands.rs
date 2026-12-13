@@ -79,11 +79,19 @@ pub async fn handle_preset_export(
 ) -> Result<()> {
     use anyhow::Context as _;
 
-    let target = dir.unwrap_or_else(|| config.presets_dir().to_owned());
-    let overlay = config.checked_presets_overlay_dir()?;
-    let export = presets::PresetAssetReader::new(overlay).prepare_export(&target, force)?;
-    config.initialize_runtime_files().await?;
-    tokio::fs::create_dir_all(&target).await.with_context(|| {
+    let mut refreshed = None;
+    let (config, target, overlay, export) = loop {
+        let config = refreshed.as_ref().unwrap_or(config);
+        let target = dir.as_deref().unwrap_or_else(|| config.presets_dir());
+        let overlay = config.checked_presets_overlay_dir()?;
+        let export = presets::PresetAssetReader::new(overlay).prepare_export(target, force)?;
+        if let Some(updated) = config.initialize_after_export_preflight().await? {
+            refreshed = Some(updated);
+            continue;
+        }
+        break (config, target, overlay, export);
+    };
+    tokio::fs::create_dir_all(target).await.with_context(|| {
         format!(
             "creating export directory: {}",
             escape_controls(&target.display().to_string())
@@ -112,7 +120,7 @@ pub async fn handle_preset_export(
 
     if !config.is_external_presets {
         println!();
-        print_activation_hint("shine preset link", &target);
+        print_activation_hint("shine preset link", target);
     }
 
     Ok(())
@@ -278,19 +286,17 @@ pub async fn handle_preset_link(
 }
 
 pub async fn handle_preset_unlink(config: &Config) -> Result<()> {
-    if config.presets_dir_override.is_none() {
+    if !config.save_preset_link(None).await? {
         println!(
             "{}",
-            colors::dim("No external presets directory is configured.")
+            colors::dim("No preset link is configured in the active config.")
         );
         return Ok(());
     }
 
-    config.save_preset_link(None).await?;
-
     println!(
         "{}",
-        colors::green("External presets directory removed from the active config.")
+        colors::green("Preset link settings removed from the active config.")
     );
     println!(
         "{}",
@@ -499,6 +505,39 @@ mod tests {
 
     fn config_in(dir: &std::path::Path) -> Config {
         crate::test_support::test_config(dir)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_rechecks_the_overlay_when_global_config_appears_after_discovery() {
+        let guard = env_lock();
+        let root = make_temp_dir().await;
+        let state = root.join("state");
+        // SAFETY: the guard restores cwd and environment after the export.
+        unsafe { std::env::set_var("SHINE_CONFIG_DIR", &state) };
+        std::env::set_current_dir(&root).unwrap();
+        let config = Config::load_read_only().await.unwrap();
+        assert!(!state.exists());
+        fs::create_dir_all(state.join("overlay")).await.unwrap();
+        fs::write(state.join("overlay/marker.txt"), "winner")
+            .await
+            .unwrap();
+        let contents = "# preserve\nschema_version = 2\npresets_overlay_dir = 'overlay'\n";
+        fs::write(state.join("config.toml"), contents)
+            .await
+            .unwrap();
+
+        handle_preset_export(&config, None, false).await.unwrap();
+
+        assert_eq!(
+            fs::read(state.join("presets/marker.txt")).await.unwrap(),
+            b"winner"
+        );
+        assert_eq!(
+            fs::read_to_string(state.join("config.toml")).await.unwrap(),
+            contents
+        );
+        drop(guard);
+        fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

@@ -28,6 +28,9 @@ impl Fake {
 }
 
 impl SecretFileObservation for Fake {
+    fn exists(&self, p: &Path) -> Result<bool> {
+        self.io.exists(p)
+    }
     fn observe(&self, p: &Path) -> Result<Option<SecretObservation>> {
         self.io.observe(p)
     }
@@ -809,6 +812,60 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
     );
     assert!(!root.join(".shine/app-secret-operation.json").exists());
     install(&new, false).await.unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn secret_update_checks_match_planned_actions_without_decrypting() {
+    use shine_core::plan::PlanActionV1;
+    let (root, provider) = setup().await;
+    install(&runtime(&root, provider.clone(), "cipher", false), false)
+        .await
+        .unwrap();
+    let target = root.join("service/secrets/password");
+    for (existing, action, code) in [
+        (false, PlanActionV1::Create, "app_secret_decrypt_create"),
+        (true, PlanActionV1::Update, "app_secret_adopt_only_if_equal"),
+    ] {
+        if existing {
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            private_replacement(&target, b"unverified");
+        }
+        let service = shine_core::frontend::FrontendService::new(runtime(
+            &root,
+            provider.clone(),
+            "cipher",
+            true,
+        ));
+        let inspection = service.inspect_apps(vec!["demo".into()]).await.unwrap();
+        let plan = service
+            .runtime()
+            .plan_apps(request(LifecycleOperation::Upgrade))
+            .await
+            .unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| {
+                s.resource
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("secret:"))
+            })
+            .unwrap();
+        let pending = inspection
+            .lifecycle
+            .outcomes
+            .iter()
+            .find(|o| o.resource == step.resource)
+            .unwrap();
+        assert_eq!(step.action, action);
+        assert_eq!(step.diagnostic_codes, [code]);
+        assert_eq!(pending.diagnostic_codes, step.diagnostic_codes);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert!(provider.receipt().is_none() && provider.journal().is_none());
+        assert!(!provider.io.key_path().exists());
+        assert_eq!(target.exists(), existing);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1275,7 +1275,7 @@ async fn interrupted_json_update_restores_only_managed_keys() {
     );
     runtime.host().put_file(
         &destination,
-        br#"{"proxy":{"mode":"new"},"containersProxy":{"mode":"new"},"theme":"dark","zoom":2}"#
+        br#"{"proxy":{"mode":"new"},"containersProxy":{"mode":"new"},"theme":"dark","zoom":2,"profile":18446744073709551617}"#
             .to_vec(),
     );
 
@@ -1287,6 +1287,11 @@ async fn interrupted_json_update_restores_only_managed_keys() {
     approve_and_recover(&runtime, &recovery_plan).await;
 
     let restored = runtime.host().read(&destination).await.unwrap();
+    assert!(
+        std::str::from_utf8(&restored)
+            .unwrap()
+            .contains("18446744073709551617")
+    );
     let restored = parse_json_object(&restored, "test JSON").unwrap();
     assert_eq!(restored["proxy"]["mode"], "old");
     assert_eq!(restored["containersProxy"]["mode"], "old");
