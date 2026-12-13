@@ -1115,17 +1115,20 @@ fn shell_export_valid_literals_round_trip_through_native_shell() {
 }
 
 #[cfg(unix)]
+const PRESET_SHELLS: &[&str] = &[
+    "/bin/bash",
+    #[cfg(target_os = "macos")]
+    "/bin/zsh",
+];
+
+#[cfg(unix)]
 #[test]
 fn theme_sync_preset_propagates_cli_status_and_applies_only_successful_exports() {
     let f = Fixture::new();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_shine"), f.0.join("tools/shine")).unwrap();
     let preset =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets/shell/utils/shine-theme-sync.sh");
-    for shell in [
-        "/bin/bash",
-        #[cfg(target_os = "macos")]
-        "/bin/zsh",
-    ] {
+    for &shell in PRESET_SHELLS {
         let helper = |args: &[&str]| {
             Command::new(shell)
                 .current_dir(f.0.join("outside"))
@@ -1184,11 +1187,7 @@ exit "$result"
 fn shell_export_preset_preserves_failures_and_only_evaluates_success() {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets/shell/utils/shine-env-export.sh");
-    for shell in [
-        "/bin/bash",
-        #[cfg(target_os = "macos")]
-        "/bin/zsh",
-    ] {
+    for &shell in PRESET_SHELLS {
         for (mode, expected_code, expected_value) in [
             ("valid", 0, "next\nvalue"),
             ("collision", 0, "next\nvalue"),

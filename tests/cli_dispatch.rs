@@ -52,6 +52,9 @@ impl Fixture {
     fn configure(&self, mut command: Command) -> Command {
         // Keep the real host's temporary operation lock shared only within this fixture.
         let temp = self.0.join("tmp");
+        // macOS Sys profiles require Zsh even when the test runner uses Bash.
+        #[cfg(target_os = "macos")]
+        command.env("SHELL", "/bin/zsh");
         command
             .current_dir(&self.0)
             .env("TMP", &temp)
