@@ -1,6 +1,6 @@
 ---
 title: Claude Code 启动器
-sidebar_position: 5
+sidebar_position: 2
 ---
 
 # Claude Code 启动器
@@ -22,7 +22,14 @@ sidebar_position: 5
 | DeepSeek | DeepSeek API Key | `DEEPSEEK_API_KEY_SECRET` |
 | Qwen | Qwen API Key | `QWEN_API_KEY_SECRET` |
 
-例如，若 Shine 中已经以明文保存了 `DEEPSEEK_API_KEY`，可将其加密：
+首次录入密钥时，可直接通过标准输入加密保存，无需先在 Shine 中存明文（不带 `--from` 时
+会读取标准输入的原始字节直到 EOF 且不会去掉换行符，请注意不要带末尾换行，也避免把真实密钥留进 Shell 历史）：
+
+```bash
+printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --set DEEPSEEK_API_KEY_SECRET
+```
+
+若 Shine 中已经以明文保存了 `DEEPSEEK_API_KEY`，也可以直接将其转存为密文：
 
 ```bash
 shine env secret encrypt --from DEEPSEEK_API_KEY --set DEEPSEEK_API_KEY_SECRET
@@ -32,12 +39,16 @@ shine env secret encrypt --from DEEPSEEK_API_KEY --set DEEPSEEK_API_KEY_SECRET
 [配置层](../guides/environment.md#查看和设置变量)删除明文条目，并清理 Shell 或应用设置中的明文副本。
 不要把凭据写进预设脚本或 provider 配置。
 
-选择 Codex 时，CLIProxyAPI 需已在 `http://127.0.0.1:8317` 运行，客户端与服务端使用相同令牌，
-并保持只监听回环地址。`ccenv` 管理的是访问该服务的令牌，不管理 CLIProxyAPI 自身的上游凭据。
+默认的 Codex 选项需要本机已运行 CLIProxyAPI 代理服务（`http://127.0.0.1:8317`），客户端与服务端使用相同令牌，
+并保持只监听回环地址（如果你只配置了 DeepSeek 或 Qwen，请在菜单中选中对应服务商，不要直接回车）。
+`ccenv` 管理的是访问该服务的令牌，不管理 CLIProxyAPI 自身的上游凭据。
 
 ## 安装与启动
 
+先查看预设详情，再安装（写入前 Shine 会展示完整计划并默认选「否」）：
+
 ```bash
+shine info shell/agent
 shine shell install agent
 ```
 
@@ -96,6 +107,8 @@ CLAUDE_CODE_SUBAGENT_MODEL = "deepseek-flash" # 子代理默认模型
 shine update shell/agent
 shine upgrade shell/agent
 ```
+
+如需卸载，先运行 `shine shell uninstall agent --dry-run` 预览，确认后去掉 `--dry-run`。通用操作见[管理 Shell 预设](../guides/shell-presets.md)。
 
 ## 凭据行为与限制
 

@@ -1,6 +1,6 @@
 ---
 title: Image tools
-sidebar_position: 4
+sidebar_position: 3
 ---
 
 # Image tools
@@ -10,17 +10,17 @@ keeping the original images. Compression does not guarantee a smaller file.
 
 ## Install and use
 
-Every machine that runs these commands needs Bun 1.3.14 or newer in `PATH`; Shine does not bundle
-Bun. No separate image library is needed.
+Install Bun 1.3.14 or newer in `PATH`; Shine does not bundle Bun. No separate image library is needed.
 
-Inspect and install the category:
+Inspect and install the category (equivalent to `shine install shell/image-tools`; Shine displays the
+full plan and defaults to No before writing):
 
 ```bash
 shine info shell/image-tools
-shine install shell/image-tools
+shine shell install image-tools
 ```
 
-If you only need compression, install `shell/image-tools/img-compress` instead. Open a new terminal
+If you only need compression, install `shine shell install image-tools/img-compress` instead. Open a new terminal
 or reload your shell profile, then choose the operation you need:
 
 | Operation | Example |
@@ -29,7 +29,8 @@ or reload your shell profile, then choose the operation you need:
 | Resize to a maximum width of 1280 and save to another directory | `img-resize --width 1280 --output-dir ./resized photos/` |
 | Convert to WebP at quality 75 | `img-convert --format webp --quality 75 --output-dir ./webp hero.png gallery/` |
 
-For updates and removal, follow [Manage shell presets](../guides/shell-presets.md).
+For updates and removal (for example, `shine shell uninstall image-tools --dry-run`), follow
+[Manage shell presets](../guides/shell-presets.md).
 
 Each command accepts multiple file or directory inputs. A directory scan processes direct JPEG,
 PNG, and WebP children only; it never recurses. Without `--output-dir`, output stays beside its

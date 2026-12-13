@@ -1,6 +1,6 @@
 ---
 title: 管理环境变量与密钥
-sidebar_position: 5
+sidebar_position: 4
 ---
 
 # 管理环境变量与密钥
@@ -17,7 +17,16 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 - [共享项目环境](#使用分层项目环境)，或[导入已有 dotenv 文件](#从-dotenv-初始化工作区)。
 - [在构建时使用加密文件](#workspace-secret-files)，或[向远端提供密钥](#向远端命令提供变量与密钥)。
 
-不要把私有 identity 或尚未封存的秘密提交到版本控制。只为可信命令批准解密；接收值的命令
+## 涉及哪些配置文件？
+
+| 使用场景 | 涉及文件 | 能否提交到 Git |
+| --- | --- | --- |
+| 本机全局预设变量与默认值 | `~/.shine/config.toml`（`[env]`）、`~/.shine/shine.env.toml` | 否（本机个人配置） |
+| 单项目预设变量 | `shine.config.toml`（`[env]`）、`shine.env.toml` | 仅限非敏感值或密文 |
+| 分层项目环境与团队密钥 | `shine.workspace.toml` + `.env*.shine.toml` | 加密敏感值后可以提交 |
+| 仅限本机的个人覆盖 | `shine.config.local.toml` | 绝不提交（加入 `.gitignore`） |
+
+不要把私有身份文件或尚未封存的明文密钥提交到版本控制。只为可信命令批准解密；接收值的命令
 及拥有足够权限的其他进程都可能读取明文。
 
 ## 查看和设置变量
@@ -35,7 +44,7 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 预设专属的默认值与用法见[内置预设](../built-in-presets/index.md)。
 
 `shine env list` 隐藏敏感值；`shine env explain KEY` 隐藏所有值，并指出生效值来自哪个文件。
-只在安全终端中使用 `--reveal`；它不会解密秘密。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
+只在安全终端中使用 `--reveal`；它不会解密密钥。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
 因此修改明文值不一定会改变命令收到的值。
 
 如果 `env list` 提示无法读取 `env.toml`，请按报错路径恢复对该文件或其 overlay 目录的访问后重试。
@@ -85,15 +94,15 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 
 上述加密命令会保留原配置层中的明文 `MY_TOKEN`。
 
-`delete` 只删除目标文件实际存在的项，不删除其他层或同时删除 `KEY_SECRET`；不存在则报错。
-删除恢复继承，不表示禁用变量，空字符串仍是合法值。Git 托管 overlay 镜像禁止直接写入；
-应修改上游、使用手动关联的 overlay，或选择本地覆盖层。
+<details>
+<summary>存储规则与写入边界说明</summary>
 
-环境变量写入期间请勿同时编辑配置。若提示文件发生变化，请检查后重试。
-若提示“文件已保存，但有效状态核对失败”，说明写入已发生；再次修改前，请重新查询该值。
+- `delete` 只删除目标文件实际存在的项，不删除其他层或同时删除 `KEY_SECRET`；不存在则报错。删除会恢复继承，不表示禁用变量，空字符串仍是合法值。
+- Git 托管 overlay 镜像禁止直接写入；应修改上游、使用手动关联的 overlay，或选择本地覆盖文件。
+- 环境变量写入期间请勿同时编辑配置。若提示文件发生变化，请检查后重试。若提示“文件已保存，但有效状态核对失败”，说明写入已发生；再次修改前，请重新查询该值。
+- 写入会保留注释和无关条目，拒绝符号链接及特殊文件。Unix 文件仅允许所有者访问，但未加密的值仍然是明文。
 
-写入会保留注释和无关条目，拒绝符号链接及特殊文件。Unix 文件仅允许所有者访问，
-但未加密的值仍然是明文。
+</details>
 
 不带 `[env]` 表头的全局、overlay 和项目 `shine.env.toml` 覆盖文件也支持这两种格式：
 
@@ -128,11 +137,11 @@ shine upgrade
 `--no-workspace` 会完全跳过 `shine.workspace.toml` 查找，只合并当前进程环境和显式
 `--with`；它不能与 `--workspace` 或 `--mode` 同时使用。
 
-## 选择单次注入还是透明代理
+## 选择单次注入还是透明命令包装 {#选择单次注入还是透明代理}
 
 偶尔执行一次敏感操作时，优先使用单次注入。例如，Cargo 的 `cargo:token` credential
 provider 启用时，可以通过 `CARGO_REGISTRY_TOKEN` 读取 crates.io token，因此执行 yank 时
-不必把 token 留在 Shell 中，也不必长期启用命令代理：
+不必把 token 留在 Shell 中，也不必长期启用命令包装器：
 
 ```bash
 shine env run --no-workspace \
@@ -146,28 +155,28 @@ shine env run --no-workspace \
 Shine 注入。详见 [Cargo registry authentication](https://doc.rust-lang.org/stable/cargo/reference/registry-authentication.html)
 和 [`cargo yank`](https://doc.rust-lang.org/stable/cargo/commands/cargo-yank.html)。
 
-### 为固定凭据变量安装透明代理
+### 为固定凭据变量安装透明命令包装 {#为固定凭据变量安装透明代理}
 
-如果一个 CLI 每次调用都需要同一个固定凭据变量，可以安装透明代理。有些 CLI（例如 GitHub
+如果一个 CLI 每次调用都需要同一个固定凭据变量，可以安装透明命令包装（`shine env proxy`）。有些 CLI（例如 GitHub
 CLI）不会接受从命令行传入的 token，而是读取 `GH_TOKEN` 这类环境变量。
 
-只代理你信任的命令，名称只能包含 ASCII 字母、数字、`-`、`_` 或 `.`。
+只包装你信任的命令，名称只能包含 ASCII 字母、数字、`-`、`_` 或 `.`。
 请将 `~/.shine/bin/` 放在 `PATH` 的靠前位置。目标必须是 Shine 命令目录之外的可执行程序，
-不能是另一个 Shine 代理或 Shine 自身。
+不能是另一个 Shine 包装器或 Shine 自身。
 
 ```bash
 shine env proxy install gh --with GH_TOKEN
 gh pr list
 ```
 
-安装后照常调用 `gh`。代理会为命令提供 `GH_TOKEN`，优先解密 `GH_TOKEN_SECRET`，没有密文时
+安装后照常调用 `gh`。包装器会为命令提供 `GH_TOKEN`，优先解密 `GH_TOKEN_SECRET`，没有密文时
 才使用明文 `GH_TOKEN`，不会改变当前终端的环境。需要多个变量时重复使用 `--with`，
 或用 `KEY=ALIAS` 为传给命令的变量改名。
 
-代理始终使用安装时选定的 Shine 配置目录，之后修改 `SHINE_CONFIG_DIR` 也不会切换。
+包装器始终使用安装时选定的 Shine 配置目录，之后修改 `SHINE_CONFIG_DIR` 也不会切换。
 需要改用另一个配置目录时，重新运行 `env proxy install`。项目规则仍按运行命令时所在的目录选择。
 
-代理规则作用于整个命令，不能只匹配某个子命令。如果明确要代理 Cargo，应在不需要 token 时
+包装规则作用于整个命令，不能只匹配某个子命令。如果明确要包装 Cargo，应在不需要 token 时
 停止注入：
 
 ```bash
@@ -187,7 +196,7 @@ Windows 上请使用 `gh`，不要使用 `gh.exe`：安装会拒绝 `.exe`、`.c
 `.ps1` 后缀。
 
 安装或卸载时，Shine 会保留发生冲突的文件。重试前请检查提示的冲突。
-操作失败或中断后，请检查代理和配置再继续使用，不要假定恢复已经完成。
+操作失败或中断后，请检查包装器和配置再继续使用，不要假定恢复已经完成。
 
 默认规则保存在全局 `~/.shine/config.toml`。在含有 `shine.config.toml` 的项目内加入
 `--project`，可将该命令的规则限定到项目；同一命令的项目规则会覆盖全局规则。
@@ -198,24 +207,24 @@ shine env proxy install gh --with GH_TOKEN --project
 shine env proxy list
 ```
 
-需要保留代理、但暂时停止解密和注入时，可禁用规则：
+需要保留包装器、但暂时停止解密和注入时，可禁用规则：
 
 | 操作 | 命令 |
 | --- | --- |
-| 禁用代理 | `shine env proxy disable gh` |
-| 启用代理 | `shine env proxy enable gh` |
-| 禁用项目代理 | `shine env proxy disable gh --project` |
+| 禁用规则 | `shine env proxy disable gh` |
+| 启用规则 | `shine env proxy enable gh` |
+| 禁用项目规则 | `shine env proxy disable gh --project` |
 
 不加 `--project` 时，启用/禁用只修改全局规则，项目规则仍可覆盖它。
 如果提示规则已保存但无法确认生效状态，请检查配置并再次运行 `shine env proxy list`。
 
-不再需要时，卸载命令代理及其全局规则：
+不再需要时，卸载命令包装器及其全局规则：
 
 ```bash
 shine env proxy uninstall gh
 ```
 
-项目规则会保留，重新安装代理前请检查这些规则。
+项目规则会保留，重新安装前请检查这些规则。
 
 如果真实命令被升级、移动或删除，重新执行安装命令以记录新的目标路径。
 
@@ -234,7 +243,7 @@ shine env proxy uninstall gh
 同账号进程仍可能检查该子进程。
 
 设置命令、本机策略、登记流程和完整安全边界见
-[SSH 会话：密钥代理与文件传输](./ssh-transfer.md#按需向远端命令提供密钥)。
+[SSH 会话、文件传输与远程密钥授权](./ssh-transfer.md#按需向远端命令提供密钥)。
 
 ## 使用 GPG 加密值
 
@@ -285,7 +294,7 @@ if ($LASTEXITCODE -eq 0) { Invoke-Expression $exportCode }
 
 ## 使用 age identity
 
-使用 age 可将项目秘密加密给一个或多个接收者（recipient）。已有 GPG 密文仍可读取，无需转换。
+使用 age 可将项目密钥加密给一个或多个接收者（recipient）。已有 GPG 密文仍可读取，无需转换。
 
 先安装 age 1.3 或更高版本，确认 `age` 和 `age-keygen` 都在 `PATH` 中。
 生成一个普通软件 identity，并记录输出中的 recipient：
@@ -398,11 +407,16 @@ shine env secret seal
 
 ### 在 Windows 和 macOS 上实验手机授权 {#在-windows-上实验手机授权}
 
+:::caution 实验性功能（Beta）
 [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone) 集成仍属实验功能，
-只用于合成或可丢弃数据，不用于真实或生产秘密。保留独立验证过的恢复接收者，且恢复路径
+只用于合成或可丢弃数据，不用于真实或生产密钥。请保留独立验证过的恢复接收者，且恢复路径
 不能依赖同一部手机、同一台电脑或同一份插件状态。
+:::
 
-安装 age 1.3+，以及版本匹配且支持 tagged recipient 的桌面插件和手机应用。硬件要求、
+<details>
+<summary>展开查看手机配对、tagged 接收者与解密配置步骤</summary>
+
+安装 age 1.3+，以及版本匹配且支持 tagged 接收者的桌面插件和手机应用。硬件要求、
 支持的传输方式、安装与恢复步骤以插件的
 [Windows 快速入门](https://github.com/biulight/age-plugin-phone/blob/main/docs/windows-beta-quickstart.md)或
 [macOS 快速入门](https://github.com/biulight/age-plugin-phone/blob/main/docs/macos-quickstart.md)为准。
@@ -416,7 +430,7 @@ shine env secret identity init --phone --label "Work laptop" --transport auto
 
 `auto` 先查找 Wi-Fi 手机；没有响应时，Windows 会选择 Developer USB/ADB，macOS 会选择 QR。
 本指南只覆盖 Wi-Fi 和 Android ADB。请保持手机 Wi-Fi 监听就绪，或显式选择 ADB；
-此流程中不要使用 tagged recipient 的 QR 回退方式。USB 配对的顺序相反：先启动桌面命令，等它提示连接手机，
+使用 tagged 接收者时不要通过 QR 回退方式完成配对。USB 配对的顺序相反：先启动桌面命令，等它提示连接手机，
 再在手机选择 **Pair · USB**：
 
 ```sh
@@ -430,7 +444,7 @@ shine env secret identity init --phone --label "Work Mac" --transport adb --adb-
 `age_identity` 或 `age_identities`，请先处理覆盖配置再配对。若配对成功但保存配置失败，
 按 Shine 输出的配置手工补充即可，已有配对仍然有效。
 
-该命令不会修改 `secret_backend` 或添加接收者。将输出的 recipient 和验证过的恢复 recipient
+该命令不会修改 `secret_backend` 或添加接收者。将输出的接收者和验证过的恢复接收者
 加入项目的 `shine.workspace.toml`：
 
 ```toml
@@ -439,19 +453,19 @@ backend = "age"
 age_recipients = ["age1tag...", "age1..."]
 ```
 
-默认 tagged recipient 允许其他电脑仅用 age 1.3+ 加密，无需手机插件，也不会触发手机提示。
-解密仍需要插件、匹配的手机应用和新的手机生物验证。知道 tagged recipient 的人可以判断密文是否
+默认 tagged 接收者允许其他电脑仅用 age 1.3+ 加密，无需手机插件，也不会触发手机提示。
+解密仍需要插件、匹配的手机应用和新的手机生物验证。知道 tagged 接收者的人可以判断密文是否
 发给它。如需插件的 `age1phone...` 格式，使用
 `shine env secret identity init --phone --recipient-type phone`；该格式也要求每台加密电脑安装插件。
 
-已有配对无需重建。先确认桌面插件与手机应用支持 tag，再导出公开 tagged recipient：
+已有配对无需重建。先确认桌面插件与手机应用支持 tag，再导出公开 tagged 接收者：
 
 ```powershell
 age-plugin-phone recipients -i <IDENTITY_STUB> --recipient-type tag
 ```
 
-替换配置中对应的 recipient，保留恢复 recipient，再[重新封存工作区秘密](#为已有-workspace-密钥添加接收者)。
-仅导出 recipient 不会更新已有密文；`shine state migrate` 不转换手机 recipient。
+替换配置中对应的接收者，保留恢复接收者，再[重新封存工作区密钥](#为已有-workspace-密钥添加接收者)。
+仅导出接收者不会更新已有密文；`shine state migrate` 不转换手机接收者。
 重新封存可能需要手机授权，也不会撤销对历史密文的访问。
 
 后续通过 Wi-Fi 解密时，启用 **Wi-Fi auto-listen** 并保持手机应用在前台。需要插件提示时设置
@@ -460,6 +474,8 @@ age-plugin-phone recipients -i <IDENTITY_STUB> --recipient-type tag
 
 如果 AI Agent 能在本机执行命令，使用前请阅读
 [在 AI Agent 参与开发时保护环境密钥](./agent-secret-safety.md)。
+
+</details>
 
 ## 使用分层项目环境
 
@@ -525,7 +541,7 @@ shine env run --mode production -- bun run build
 .env.*.local.shine.toml
 ```
 
-不要提交含有尚未封存字符串的环境文件。可在提交前搜索 `[secret]` 项并确认它们都已变为
+不要提交含有尚未封存字符串的环境文件。提交前请检查 `[secret]` 项，确认它们都已变为
 `true`。
 
 环境文件结构和覆盖顺序见[配置参考](../reference/configuration.md)。
@@ -555,16 +571,16 @@ shine env run --mode production -- bun run build
 shine env secret seal
 ```
 
-Unix 上，生成的 workspace 与环境源文件仅允许所有者访问。不要提交尚未封存的秘密。
+Unix 上，生成的工作区与环境源文件仅允许所有者访问。不要提交尚未封存的密钥。
 原 dotenv 文件保持不变，其中的凭据仍是明文；即使 Shine 环境源已经封存，也要继续妥善保管这些原文件。
 
 导入前请先展开变量引用。Shine 会拒绝含 `$` 的值、带转义的双引号值和跨行引号值。
 如需保留字面量 `$`，请直接编辑 Shine 环境源。值中含有 `#` 时请加引号，避免后面的内容被当作注释。
 
-## 将 workspace 导出为 dotenv
+## 将工作区导出为 dotenv {#将-workspace-导出为-dotenv}
 
 为要导出的模式单独指定输出文件。默认只导出工作区中最终生效的 `[plain]` 值，
-跳过被秘密覆盖的同名值，也不包含当前进程的环境变量或 `--with` 指定的值。
+跳过被密钥覆盖的同名值，也不包含当前进程的环境变量或 `--with` 指定的值。
 
 ```bash
 shine env workspace export \
@@ -573,7 +589,7 @@ shine env workspace export \
   --output .env.production.local
 ```
 
-- 只有目标工具需要秘密时才加 `--include-secrets`。**输出文件会包含明文秘密**，请将其排除在版本控制之外并限制访问权限。
+- 只有目标工具需要密钥时才加 `--include-secrets`。**输出文件会包含明文密钥**，请将其排除在版本控制之外并限制访问权限。
 - 用 `--dry-run` 确认输出路径和非敏感变量的数量，不会解密或写入文件。
 - 只有确定要覆盖已有输出文件时才加 `--force`。
 
@@ -581,9 +597,9 @@ shine env workspace export \
 
 如果准备停用 Shine，请先验证所有需要的模式，再移除 `shine env run` 包装、归档工作区和源文件。导出会保留这些文件。
 
-## 与 GPG 和 age 用户共享秘密 {#让-gpg-与-age-成员共享一份-payload}
+## 与 GPG 和 age 用户共享密钥 {#让-gpg-与-age-成员共享一份-payload}
 
-请先确认所有需要读取秘密的设备（包括运行 SSH broker 的电脑）都使用支持 `hybrid:` 密文的 Shine。
+请先确认所有需要读取密钥的设备（包括运行 SSH Secret Broker 的电脑）都使用支持 `hybrid:` 密文的 Shine。
 封存需要 GnuPG 2.2–2.5 和 age 1.3+，读取时只需安装所选后端。
 
 在 `shine.workspace.toml` 中用团队成员的公钥填写两组接收者。
@@ -595,8 +611,8 @@ gpg_recipients = ["<full 40-hex primary fingerprint>"]
 age_recipients = ["age1..."]
 ```
 
-在能够解密已有秘密、并已安装两种加密工具的电脑上运行
-`shine env secret seal --workspace shine.workspace.toml`。之后任一接收者组都可独立解密共享秘密。
+在能够解密已有密钥、并已安装两种加密工具的电脑上运行
+`shine env secret seal --workspace shine.workspace.toml`。之后任一接收者组都可独立解密共享密钥。
 GPG 接收者须使用完整主密钥指纹，不接受组名或不完整名称，也不会加入本机 GPG 设置中隐含的接收者。
 
 每次使用仍须遵循所选后端的授权要求。解密失败或取消时，命令会停止，不会改用另一后端。
@@ -616,9 +632,9 @@ hybrid_decrypt_backend = "age"
 封存期间（包括等待硬件授权时），请勿编辑工作区文件或源文件，也不要删除 `.shine-seal.lock`。
 封存失败时，部分文件可能已更新，其他文件中可能仍有明文。重试或提交前请检查提示的文件。
 
-## 临时机密文件 {#workspace-secret-files}
+## 临时密钥文件 {#workspace-secret-files}
 
-启用临时机密文件前，请将所有读取同一工作区的客户端升级到 Shine 2.5 或更高版本。
+启用临时密钥文件前，请将所有读取同一工作区的客户端升级到 Shine 2.5 或更高版本。
 
 使用 workspace version 3，可将签名 keystore、密码文件和服务凭据加密后保存在 Git 中。
 按用途为文件分组：`source` 是密文文件，`target` 是普通工具读取解密内容的位置。
@@ -723,7 +739,7 @@ shine env workspace export --format files --mode production --file-group android
 `shine ssh --secret-broker` 的会话中请求本机授权和解密。该选项要求明确选择文件组，
 并匹配文件策略，不适用于 dotenv 导出。未指定时，手动导出仍使用执行机器的后端。
 参见 [SSH 文件授权](ssh-transfer.md#file-secret-broker)和
-[App 自动秘密文件安装](app-presets.md#managed-secret-files)。
+[App 自动密钥文件安装](app-presets.md#managed-secret-files)。
 
 ## Env 分层变更的人工升级与回退
 

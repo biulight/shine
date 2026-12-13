@@ -1,6 +1,6 @@
 ---
 title: Customize presets
-sidebar_position: 4
+sidebar_position: 9
 ---
 
 # Customize presets
@@ -8,15 +8,22 @@ sidebar_position: 4
 Use an overlay for a small number of customizations. Use an external `presets_dir` when you need to
 maintain a complete preset collection.
 
-Choose a starting point:
+Choose a starting point based on your role:
+
+**Everyday customization (most users):**
 
 | Goal | Start here |
 | --- | --- |
-| Customize a few built-in files | [Link an overlay](#override-selected-files-with-an-overlay) |
-| Maintain your own complete collection | [Export presets](#export-the-complete-preset-collection) |
+| Tweak a few built-in files (e.g., Surge or Clash rules) | [Link an overlay](#override-selected-files-with-an-overlay) |
+| Maintain your own full preset collection | [Export presets](#export-the-complete-preset-collection) |
+
+**Authoring and testing new presets:**
+
+| Goal | Start here |
+| --- | --- |
 | Create a new App, Shell, or Sys category | [Create category metadata](#create-category-metadata) |
 | Use an AI assistant to draft a preset | [Create with AI](#create-a-preset-with-ai) |
-| Look up metadata fields and defaults | [Preset configuration](../reference/preset-configuration.md) |
+| Look up `shine.toml` schema fields and defaults | [Preset authoring schema](../reference/preset-configuration.md) |
 | Try a category you have written | [Preview and install](#preview-and-install-your-category) |
 
 An overlay overrides matching paths and inherits the rest from its base. A full external
@@ -83,17 +90,18 @@ shine preset link ~/dotfiles/shine-presets --create
 shine preset export
 ```
 
-Export includes built-in presets plus overrides and additions from the active overlay. Use regular
-files for overrides. Export skips links inside the overlay and keeps any matching built-in file.
-Files found only in the external base directory are excluded. `preset copy` always extracts the
-original built-in category.
+Export includes built-in presets plus overrides and additions from the active overlay (files found
+only in an external base directory are excluded; `preset copy` always extracts the original built-in
+category). Without `--force`, existing regular files are preserved.
 
-Both `preset copy` and `preset export` reject linked or special output files and linked
-subdirectories, including with `--force`. Choose an ordinary directory tree for the output.
-Without `--force`, existing regular files are preserved.
-If an export would overwrite an overlay source file, choose a separate output directory.
-If two overlay filenames collide on the destination filesystem, rename one or choose a
-destination that distinguishes their names.
+<details>
+<summary>Export and copy safety rules (symlinks and collisions)</summary>
+
+- Use regular files for overrides. Export skips symbolic links inside the overlay and keeps any matching built-in file.
+- Both `preset copy` and `preset export` reject linked or special output files and linked subdirectories, including with `--force`. Choose an ordinary directory tree for the output.
+- If an export would overwrite an overlay source file, choose a separate output directory. If two overlay filenames collide on the destination filesystem, rename one or choose a destination that distinguishes their names.
+
+</details>
 
 After linking an external directory, `install`, `list`, and `update` read from it. If you move
 a linked source or overlay, restore it or link its new location before installing or upgrading.

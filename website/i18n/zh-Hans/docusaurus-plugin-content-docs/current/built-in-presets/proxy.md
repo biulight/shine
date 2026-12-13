@@ -1,6 +1,6 @@
 ---
 title: 代理命令
-sidebar_position: 6
+sidebar_position: 4
 ---
 
 # 代理命令
@@ -25,7 +25,8 @@ shine shell install proxy
 | 操作 | 命令 |
 | --- | --- |
 | 使用 HTTP（默认） | `setproxy` 或 `setproxy http` |
-| 使用 SOCKS5 | `setproxy sock5` |
+| 使用 SOCKS5（注意拼写为 `sock5`，没有第二个 `s`） | `setproxy sock5` |
+| 检查当前会话代理变量 | `printenv http_proxy https_proxy all_proxy` |
 | 清除代理相关的会话变量与 Yarn 代理条目 | `usetproxy` |
 
 即使选择 SOCKS5，npm、pnpm 和 Yarn 仍使用 HTTP 代理。`setproxy` 会将当前会话中 npm 和
@@ -37,3 +38,5 @@ pnpm 的 registry 设为 `https://registry.npmjs.org/`。`usetproxy` 会清除�
 
 `PROXY_NO_PROXY` 用于设置 `NO_PROXY` 和 `no_proxy`，默认为 `localhost,127.0.0.1,::1`。
 修改代理变量后，先用 `shine update shell/proxy` 查看变化，再用 `shine upgrade shell/proxy` 应用更新。
+
+如需预览或卸载，运行 `shine shell uninstall proxy --dry-run`（确认后去掉 `--dry-run`）。通用管理说明见[管理 Shell 预设](../guides/shell-presets.md)。

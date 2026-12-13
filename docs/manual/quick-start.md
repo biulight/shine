@@ -3,80 +3,114 @@ title: Quick start
 sidebar_position: 3
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 # Quick start
 
-This walkthrough uses the proxy shell preset to browse, install, use, and preview removal of a
-preset. First [install Shine](./installation.md) and have an HTTP proxy service available.
-This preset configures access to a proxy; it does not install or start one. If you do not use a
-proxy, start with [application presets](./guides/app-presets.md) instead.
+This 2-minute walkthrough covers both core parts of Shine—installing a preset and injecting an
+environment variable for a single command—with no external proxy service or extra app required.
+First [install Shine](./installation.md) and confirm `shine --version` works.
 
 ## 1. Browse available presets
 
 ```bash
-shine shell list
-shine app list
-shine sys list
 shine list --available
 ```
 
-`list --available` also accepts `app`, `shell`, or `sys` to filter it.
+Add `shell`, `app`, or `sys` to filter by kind (for example, `shine list --available shell`), or
+run `shine shell list`, `shine app list`, and `shine sys list`.
 
-## 2. Install the proxy commands
+## 2. Inspect and install a Shell preset
 
-Check the proxy address before installing. The default is `127.0.0.1:6152`; if yours differs,
-set the actual host and port with `shine env set PROXY_HOST <HOST>` and
-`shine env set HTTP_PROXY_PORT <PORT>` first, then install. See the
-[environment guide](./guides/environment.md) for configuration details.
-
-Shine shows the intended changes and required permissions and defaults to No. Review them and
-confirm to install the commands.
+We’ll use `utils`, a built-in Shell preset that works out of the box without extra services.
+Inspect what it includes, then run install:
 
 ```bash
-shine shell install proxy
+shine info shell/utils
+shine shell install utils
 ```
 
-Open a new terminal or reload the current shell configuration:
+Before writing anything, `shine shell install` shows the full plan (files, command entries, profile
+changes, and permissions) and defaults to No. Review the plan and confirm to install.
+
+Open a new terminal or reload your shell profile so the new commands are available:
+
+<Tabs groupId="os">
+<TabItem value="unix" label="macOS / Linux">
 
 ```bash
-source ~/.zshrc
+source ~/.zshrc   # Bash: source ~/.bashrc
 ```
 
-For Bash, run `source ~/.bashrc`.
+</TabItem>
+<TabItem value="windows" label="Windows PowerShell">
 
-PowerShell users can reopen the terminal to load the updated profile.
+Reopen the terminal so the updated PowerShell profile takes effect.
 
-## 3. Use and inspect the preset
+</TabItem>
+</Tabs>
+
+Inspect what is now installed:
 
 ```bash
-setproxy http
 shine list
-shine info shell/proxy
+shine info shell/utils
 ```
 
-`setproxy http` configures an HTTP proxy for subsequent commands in this terminal. If Yarn is
-installed, it also changes Yarn's persistent proxy settings; closing the terminal does not clear those.
+## 3. Provide a variable to one command
 
-Disable the session proxy and clear those Yarn proxy settings:
+Shine can store variables and pass them only to a single command without changing your terminal
+environment:
+
+<Tabs groupId="os">
+<TabItem value="unix" label="macOS / Linux">
 
 ```bash
-usetproxy
+shine env set DEMO_GREETING "hello-shine"
+shine env run --no-workspace --with DEMO_GREETING -- printenv DEMO_GREETING
 ```
+
+</TabItem>
+<TabItem value="windows" label="Windows PowerShell">
+
+```powershell
+shine env set DEMO_GREETING "hello-shine"
+shine env run --no-workspace --with DEMO_GREETING -- powershell -NoProfile -Command '$env:DEMO_GREETING'
+```
+
+If you use PowerShell 7, you can replace `powershell` with `pwsh`.
+
+</TabItem>
+</Tabs>
+
+Clean up the demo variable when finished:
+
+```bash
+shine env delete DEMO_GREETING
+```
+
+To encrypt real API keys and secrets so they are decrypted only on demand, see
+[Manage environment variables and secrets](./guides/environment.md).
 
 ## 4. Preview a safe uninstall
 
+Preview what removing `utils` will touch:
+
 ```bash
-shine shell uninstall proxy --dry-run
+shine shell uninstall utils --dry-run
 ```
 
-After reviewing the output, remove `--dry-run` to apply the uninstall. Shine removes only the
-scripts, command entries, and profile fragments it manages.
+Remove `--dry-run` to uninstall. Shine removes only the scripts, command entries, and profile
+fragments it manages.
 
-Next, choose the workflow that matters to you:
+## Next steps
 
-- turn a personal script or application configuration into a [custom
-  preset](./guides/custom-presets.md);
-- install [application configuration](./guides/app-presets.md), such as Surge or
-  Clash Verge Rev;
-- initialize a machine with the [system setup](./guides/system-init.md);
-- save [repeatable tasks](./guides/tasks-and-serve.md); or
-- continue work through [SSH environment forwarding and file transfer](./guides/ssh-transfer.md).
+Choose the workflow that matches what you need:
+
+- toggle terminal proxy settings with the [Proxy commands](./built-in-presets/proxy.md) preset;
+- manage [application configuration](./guides/app-presets.md), such as Ghostty, Surge, or Clash Verge Rev;
+- [protect secrets during AI-assisted development](./guides/agent-secret-safety.md);
+- install tools and shell integration with [system initialization](./guides/system-init.md);
+- save [repeatable tasks](./guides/tasks-and-serve.md) or use [SSH file transfer and secret brokering](./guides/ssh-transfer.md); or
+- turn your own scripts or configs into a [custom preset](./guides/custom-presets.md).

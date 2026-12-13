@@ -1,6 +1,6 @@
 ---
 title: 从 Shine 1.x 升级
-sidebar_position: 1
+sidebar_position: 11
 ---
 
 # 从 Shine 1.x 升级
@@ -21,7 +21,7 @@ shine self upgrade --channel stable
 ## 在变更前审阅 Plan
 
 安装、升级、卸载、generator 刷新、artifact 和受管 Sys 操作现在都会在改动前显示 Plan。
-交互式确认默认为 **No**。审阅其中的操作、权限和阻止执行的问题 后再确认，或在有人值守的
+交互式确认默认为 **No**。审阅其中的操作、权限和阻止执行的问题后再确认，或在有人值守的
 自动化中使用 `--yes`：
 
 ```bash
@@ -122,4 +122,4 @@ shine preset lint <PATH> --deny-warnings
 更多编写与验证步骤见[自定义预设](./custom-presets.md)。
 
 请在 [Shine issue tracker](https://github.com/biulight/shine/issues) 反馈升级兼容问题，附上
-操作计划 和平台信息，但不要包含 密钥或私有文件内容。
+操作计划和平台信息，但不要包含密钥或私有文件内容。

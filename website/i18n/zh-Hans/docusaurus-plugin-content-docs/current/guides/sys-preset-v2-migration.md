@@ -1,6 +1,6 @@
 ---
 title: 将系统预设迁移到 v2
-sidebar_position: 4
+sidebar_position: 12
 ---
 
 # 将系统预设迁移到 v2
@@ -64,7 +64,7 @@ Ubuntu 和 Windows 应使用对应的 `apt` 或 `winget` provider，并核对该
 
 如果一个安装项无法用包管理器完成，把旧脚本中属于它的逻辑移到 `install/<item>.sh` 或 `install/<item>.ps1`，并将该项的 `install` 改为 `kind = "script"`、`path = "install/<item>.sh"`（Windows 使用 `.ps1`）。
 
-脚本只负责这一个安装项，用普通退出码报告成功或失败，并保留对应的 `detect`。脚本没有沙箱隔离。只有在有助于审阅时才添加可选作者能力说明；环境输入和 Administrator 要求仍须显式配置。
+脚本只负责这一个安装项，用普通退出码报告成功或失败，并保留对应的 `detect`。脚本没有沙箱隔离。只有在有助于审阅时才添加可选作者能力说明；环境输入和管理员权限要求仍须显式配置。
 具体字段见[能力说明](./custom-presets.md#声明权限)。
 
 全部安装项迁移完成后，移除旧的统一入口及旧状态输出、更新检查逻辑。第三方软件的更新交给其包管理器或上游工具，`shine sys bootstrap` 只负责确保软件已安装。

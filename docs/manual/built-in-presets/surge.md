@@ -1,6 +1,6 @@
 ---
 title: Surge
-sidebar_position: 2
+sidebar_position: 6
 ---
 
 # Surge
@@ -24,7 +24,8 @@ Keep Surge running while you set up or remove the integration.
 
 ## Add subscription sources (optional) {#surge-uri-subscriptions}
 
-For extra nodes, set the variable for the source you want before installing.
+For extra nodes, set the variable for the source you want before installing. If you do not use
+wGetCloud, skip the two wGetCloud rows and the offline cache subsection below.
 
 | Source | Shine variable | Surge policy group |
 | --- | --- | --- |

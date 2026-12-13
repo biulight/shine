@@ -9,6 +9,12 @@ Use App presets to install and update application configuration. The
 [built-in App presets](../built-in-presets/index.md#application-presets) require you to install the
 applications separately.
 
+:::info What this changes & how to undo
+- **What Shine writes:** configuration files at each application's normal path (visible via `shine app info <CATEGORY>`), plus internal preset caches under `~/.shine/presets/app/`.
+- **How your existing files are protected:** unmanaged files are backed up as `*.shine.bak` before replacement, and files you edit later are preserved by default.
+- **How to undo:** preview with `shine app uninstall <CATEGORY> --dry-run`, then run `shine app uninstall <CATEGORY>` to remove managed files and restore backups when safe.
+:::
+
 ## Browse and preview
 
 ```bash
@@ -151,7 +157,7 @@ that removal with `--dry-run` first. When an installation owns a backup, uninsta
 installed file is missing, reinstall it from the original preset and retry. If the backup is
 missing, recover the original backup at its recorded path first.
 
-Keep personal files outside Shine’s App and Shell caches. Uninstall normally deletes
+Keep personal files outside Shine’s internal App and Shell caches (under `~/.shine/presets/app/` and `~/.shine/presets/shell/`). Uninstall normally deletes
 the entire built-in category cache, including edited copies and extra files. Without a category,
 it clears all App caches. External preset sources and overlays are preserved.
 `shine uninstall app/<CATEGORY>` uses the same category scope.

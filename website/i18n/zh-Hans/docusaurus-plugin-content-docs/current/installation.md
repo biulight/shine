@@ -19,7 +19,7 @@ import TabItem from '@theme/TabItem';
 curl -fsSL https://github.com/biulight/shine/releases/latest/download/install.sh | sh
 ```
 
-默认安装到 `~/.local/bin/shine`。如果安装目录尚未加入 `PATH`，请按脚本提示添加。
+默认安装到 `~/.local/bin/shine`。如果运行 `shine --version` 提示找不到命令，请按脚本提示将该目录加入 `PATH`（例如在 shell 配置文件中加入 `export PATH="$HOME/.local/bin:$PATH"`），然后重新打开终端。
 
 验证安装：
 
@@ -83,6 +83,10 @@ $env:SHINE_VERSION = "2.14.1"
 
 以上环境变量在当前 PowerShell 会话中持续生效。
 
+:::tip 下一步
+确认 `shine --version` 正常输出后，即可前往[快速开始](./quick-start.md)体验常用操作，或浏览[内置预设](./built-in-presets/index.md)。
+:::
+
 ## 安装预览版 {#安装-preview}
 
 如果已安装正式版，预览版会替换同一目录中的正式版。
@@ -121,8 +125,6 @@ cargo install shine-cli
 ```
 
 如需安装本地源码版本，请在 Shine 仓库根目录运行 `cargo install --path .`。
-
-安装 Shine 后，如需使用预设，可参阅[快速入门](./quick-start.md)。
 
 ## 升级 Shine
 

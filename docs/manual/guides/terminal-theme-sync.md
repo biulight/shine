@@ -1,6 +1,6 @@
 ---
 title: Synchronize the terminal theme
-sidebar_position: 7
+sidebar_position: 8
 ---
 
 # Synchronize the terminal theme

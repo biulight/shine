@@ -13,7 +13,7 @@ import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 export function CanonicalLink() {
   const {pathname} = useLocation();
   const {siteConfig} = useDocusaurusContext();
-  const target = pathname.replace(/\/reference\/built-in-presets$/, '/built-in-presets');
+  const target = pathname.replace(/\/reference\/built-in-presets\/?$/, '/built-in-presets');
   return <Head><link rel="canonical" href={new URL(target, siteConfig.url).href} /></Head>;
 }
 

@@ -1,9 +1,9 @@
 ---
-title: Preset configuration (shine.toml)
+title: Preset authoring schema (shine.toml)
 sidebar_position: 3
 ---
 
-# Preset configuration (shine.toml)
+# Preset authoring schema (shine.toml)
 
 Use this reference when writing a category's `shine.toml`. For creating, linking, authorizing, and
 validating a category, follow [Customize presets](../guides/custom-presets.md). Global and project
@@ -90,6 +90,19 @@ Artifacts and script hooks omit unconfigured optional inputs; generators and com
 their listed inputs. Declaring `env` does not isolate a process from its inherited environment. Configure and encrypt actual values through the [environment guide](../guides/environment.md).
 
 ## App categories {#app}
+
+Minimal `app/<category>/shine.toml` example:
+
+```toml
+metadata_schema_version = 2
+description = "Example app configuration"
+dest = { macos = "~/Library/Application Support/example", linux = "~/.config/example", windows = "~/AppData/Roaming/example" }
+
+[[files]]
+source = "config.jsonc"
+target = "config.json"
+transforms = ["template", "jsonc-to-json"]
+```
 
 ### Category fields {#app-category}
 
@@ -213,6 +226,18 @@ Use the state/cache directories for retained output, creating them when needed.
 
 ## Shell categories {#shell}
 
+Minimal `shell/<category>/shine.toml` example:
+
+```toml
+description = "Team helper commands"
+
+[[files]]
+source = "hello.ts"
+target = "team-hello"
+runtime = "bun"
+description = "Print a greeting"
+```
+
 | Category field | Default | Meaning |
 | --- | --- | --- |
 | `description` | None | Category description. |
@@ -239,6 +264,28 @@ when the explicit transform list is empty. Bun entries must declare `transforms`
 Shell categories do not use App's `metadata_schema_version` or Sys's `version` field.
 
 ## Sys categories {#sys}
+
+Minimal `sys/<os>/shine.toml` example:
+
+```toml
+version = 2
+description = "Selected development tools"
+default_profile = "minimal"
+
+[profiles.minimal]
+items = ["fzf"]
+
+[[items]]
+id = "fzf"
+label = "fzf"
+detect = { kind = "command", command = "fzf" }
+install = { kind = "package", provider = "homebrew", package = "fzf" }
+
+[[items.shell]]
+shells = ["zsh", "bash"]
+phase = "post"
+eval = ["fzf", "--{shell}"]
+```
 
 ### Category and item fields {#sys-items}
 
@@ -324,6 +371,16 @@ For prerequisites, removal, and recovery, see [system settings](../guides/system
 
 ## Capability declarations {#permissions}
 
+Minimal `[permissions]` example:
+
+```toml
+[permissions]
+schema_version = 1
+commands = ["curl"]
+network = [{ scope = "host", host = "api.example.com" }]
+filesystem = [{ access = ["read", "write"], base = "home", path = ".config/example" }]
+```
+
 Use `[permissions]` for App, `[files.permissions]` for a Shell entry, or `[items.permissions]` for
 Sys. Shell and Sys also accept category-level `[permission_defaults]`; an entry's own table replaces
 that default as a whole. Tables are optional, but identified App script behavior must be declared.
@@ -347,5 +404,5 @@ destination fields.
 access. Review code and the operation plan, then follow [external-code authorization](../guides/custom-presets.md#authorize-external-code).
 
 Validate the completed category with `shine preset validate <PATH>` and `shine preset lint <PATH>`.
-`shine preset schema --format json` describes reports, fixtures, and selected authoring contracts;
+`shine preset schema --format json` prints machine-readable report schemas and selected validation rules;
 it is not a complete schema for every `shine.toml` field.
