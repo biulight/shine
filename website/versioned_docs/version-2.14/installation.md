@@ -43,7 +43,7 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 
 ```bash
 curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.1 sh install.sh
+SHINE_VERSION=2.14.2 sh install.sh
 ```
 
 </TabItem>
@@ -75,7 +75,7 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 
 ```powershell
 Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.1"
+$env:SHINE_VERSION = "2.14.2"
 .\install.ps1
 ```
 

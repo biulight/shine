@@ -7,6 +7,18 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+## [2.14.2] — 2026-12-15
+
+### Bug Fixes
+
+- `shine upgrade` keeps changes grouped by preset when it regenerates a Shell command
+  from a template. Unrecognized diagnostics stay visible next to the affected step.
+
+### Docs
+
+- The English and Chinese quick starts now use the built-in `utils` preset and show how
+  to pass a variable to a single command without setting up a proxy.
+
 ## [2.14.1] — 2026-12-13
 
 ### Bug Fixes

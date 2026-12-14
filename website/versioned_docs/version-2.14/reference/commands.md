@@ -187,8 +187,12 @@ If an installed App category or file disappears from the Preset source, `update 
 reports its retained files and offers an uninstall preview. Checking does not delete them.
 
 `update` checks without applying changes. `upgrade` asks for approval when work is needed and
-reports `Nothing to upgrade.` when no work or unresolved checks remain. Unchanged command contents
-can still require updated configuration or shell integration. Review the plan before using `--yes`.
+reports `Nothing to upgrade.` when no work or unresolved checks remain. Review the plan before
+using `--yes`.
+
+Even when a Shell command's source is unchanged, its configuration or shell integration may
+need updating. For example, changing a template variable can trigger `Update rendered output`
+for the script Shine generates from that template.
 
 | Option | Effect |
 | --- | --- |
