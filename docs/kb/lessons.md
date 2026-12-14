@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## 2026-12-14 — Test upgrade grouping with transformed Shell commands
+
+Changing a template input produced a separate `shell_rendered_replace_transaction` step.
+One unrecognized diagnostic made the entire batch lose its preset groups. Exercise a real
+template update and mix unknown diagnostics with ordinary changes in another preset.
+Check both the group headings and the diagnostic text to catch silent omissions.
+
 ## 2026-12-13 — Keep Ubuntu eza key conversion retryable
 
 Writing directly to the APT keyring left an empty file after a failed download. On retry,

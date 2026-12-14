@@ -2340,6 +2340,135 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
     }
 
     #[test]
+    fn rendered_shell_upgrade_groups_four_presets_and_preserves_consent() {
+        let mut plan = PlanV1::new(
+            LifecycleOperation::Upgrade,
+            plan_inputs("shell", "state"),
+            vec![
+                PlanStepV1::new(
+                    "shell/proxy/setproxy",
+                    Some("rendered-output"),
+                    PlanActionV1::Update,
+                )
+                .with_diagnostic_code("shell_rendered_replace_transaction"),
+            ],
+            PermissionSetV1::default(),
+            &PermissionSetV1::default(),
+            std::iter::empty::<String>(),
+        );
+        for category in ["agent", "image-tools", "utils"] {
+            plan.steps.push(
+                PlanStepV1::new(
+                    format!("shell/{category}"),
+                    Some("shared-snapshot"),
+                    PlanActionV1::Update,
+                )
+                .with_diagnostic_code("shell_snapshot_replace_transaction"),
+            );
+        }
+        for target in [
+            "shell/agent/ccenv",
+            "shell/proxy/setproxy",
+            "shell/proxy/usetproxy",
+            "shell/utils/copyfile",
+        ] {
+            plan.steps.push(PlanStepV1::new(
+                target,
+                None::<String>,
+                PlanActionV1::Update,
+            ));
+            plan.code_boundaries.push(shine_core::plan::CodeBoundaryV2 {
+                target: target.into(),
+                entry_kind: CodeEntryKindV2::ShellCommand,
+                timing: CodeTimingV2::DeliverForLater,
+                source: CodeSourceV2::ExternalOrOverlay,
+                trust: CodeTrustStateV2::OperationConfirmation,
+                unisolated: true,
+                target_role: CodeTargetRoleV2::Selected,
+                shared_resource: None,
+            });
+        }
+        let before = serde_json::to_vec(&plan).unwrap();
+        let fingerprint = plan.fingerprint().unwrap();
+        let planned = [(shell_upgrade_request(None), plan)];
+        let output = render_compact_plan_lines(&planned, "config")
+            .unwrap()
+            .join("\n");
+        assert!(output.starts_with("Upgrade plan · 4 presets"), "{output}");
+        assert!(output.contains(concat!(
+            "  shell/proxy\n",
+            "    Update rendered output for setproxy\n",
+            "    Update command: setproxy\n",
+            "    Update command: usetproxy"
+        )));
+        assert!(output.contains("  shell/image-tools\n    Update shared files for this preset"));
+        assert_eq!(
+            output
+                .matches("runs only when invoked or sourced · approval required")
+                .count(),
+            4
+        );
+        assert!(confirmation_prompt(&planned).contains("(4 targets) this time only?"));
+        assert_eq!(serde_json::to_vec(&planned[0].1).unwrap(), before);
+        assert_eq!(planned[0].1.fingerprint().unwrap(), fingerprint);
+    }
+
+    #[test]
+    fn rendered_shell_upgrade_limits_fallback_to_the_diagnostic_step() {
+        let mut plan = filesystem_summary_fixture();
+        plan.operation = shine_core::plan::PlanOperationV1::Upgrade;
+        plan.steps[0].action = PlanActionV1::Update;
+        let step = PlanStepV1::new(
+            "shell/proxy/setproxy",
+            Some("rendered-output"),
+            PlanActionV1::Create,
+        )
+        .with_diagnostic_code("shell_rendered_replace_transaction");
+        plan.steps.push(step.clone());
+        let mut planned = [(shell_upgrade_request(None), plan)];
+        let render = |plans: &[_]| {
+            render_compact_plan_lines(plans, "config")
+                .unwrap()
+                .join("\n")
+        };
+        assert!(render(&planned).contains("Create rendered output for setproxy"));
+        planned[0].1.steps[1].resource = Some("other".into());
+        assert!(render(&planned).contains("· other [shell_rendered_replace_transaction]"));
+        planned[0].1.steps[1] = step.clone();
+        for codes in [
+            vec!["unknown\nnotice"],
+            vec!["shell_rendered_replace_transaction", "unknown\nnotice"],
+        ] {
+            planned[0].1.steps[1].diagnostic_codes = codes.into_iter().map(String::from).collect();
+            let output = render(&planned);
+            assert!(output.starts_with("Upgrade plan · 2 presets"), "{output}");
+            assert!(output.contains("  shell/test\n    Update command: mytool"));
+            assert!(
+                output.contains("  shell/proxy\n    + shell/proxy/setproxy · rendered-output [")
+            );
+            assert!(output.contains("unknown\\nnotice]"));
+            assert!(!output.contains("Create rendered output"));
+        }
+        planned[0].1.steps[1].target = "shell/proxy/setproxy/extra".into();
+        let unassigned = render(&planned);
+        assert!(unassigned.starts_with("Security Plan · upgrade"));
+        assert!(unassigned.contains("shell/proxy/setproxy/extra · rendered-output"));
+        for code in [
+            "shell_rendered_rollback_occupied",
+            "shell_template_inputs_missing",
+        ] {
+            planned[0].1.steps[1] =
+                PlanStepV1::new(&step.target, step.resource.clone(), PlanActionV1::Blocked)
+                    .with_diagnostic_code(code);
+            let output = render(&planned);
+            assert!(output.starts_with("Security Plan · upgrade"), "{output}");
+            assert!(output.contains(&format!(
+                "x blocked shell/proxy/setproxy · rendered-output [{code}]"
+            )));
+        }
+    }
+
+    #[test]
     fn multi_preset_upgrade_keeps_unattributed_permissions_at_domain_level() {
         let mut plan = filesystem_summary_fixture();
         plan.operation = shine_core::plan::PlanOperationV1::Upgrade;
