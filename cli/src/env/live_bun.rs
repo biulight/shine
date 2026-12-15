@@ -6,14 +6,13 @@ use std::{collections::BTreeMap, ffi::OsString};
 use zeroize::Zeroize;
 
 pub(crate) async fn run_declared_bun(
-    config: &Config,
     launch: shine_core::runtime::LiveBunLaunch,
     args: &[OsString],
 ) -> Result<()> {
     let mut explicit = if launch.env.is_empty() {
         super::workspace::SensitiveValues::default()
     } else {
-        resolve_explicit_values(config, &launch.env).await?
+        resolve_explicit_values(&Config::load_read_only().await?, &launch.env).await?
     };
     let mut command = vec![
         OsString::from("bun"),

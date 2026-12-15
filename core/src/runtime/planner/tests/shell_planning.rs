@@ -1277,6 +1277,38 @@ async fn shell_uninstall_reviews_only_the_profile_it_will_change() {
 }
 
 #[tokio::test]
+async fn shell_cache_cleanup_preserves_modified_sources_and_extras() {
+    for whole in [true, false] {
+        let runtime = installed_shell_runtime().await;
+        let root = runtime.context().presets_dir.join("shell/demo");
+        let script = root.join("demo.sh");
+        let extra = root.join("notes");
+        runtime.host().put_file(&script, b"edited".to_vec());
+        runtime.host().put_file(&extra, b"notes".to_vec());
+        let mut remove = shell_uninstall_request();
+        remove.purge = true;
+        if whole {
+            remove.target = None;
+        }
+        let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.resource.as_deref() == Some("preset-cache")
+                    && s.action == PlanActionV1::Remove)
+        );
+        let report = runtime
+            .uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap();
+        assert!(report.cache.removed.is_empty());
+        assert_eq!(runtime.host().read(&script).await.unwrap(), b"edited");
+        assert_eq!(runtime.host().read(&extra).await.unwrap(), b"notes");
+    }
+}
+
+#[tokio::test]
 async fn targeted_cache_pruning_leaves_unrelated_directories_alone() {
     let runtime = installed_shell_runtime().await;
     let root = runtime.context().presets_dir.join("shell");
@@ -1290,7 +1322,20 @@ async fn targeted_cache_pruning_leaves_unrelated_directories_alone() {
         .await
         .unwrap();
     assert!(runtime.host().metadata(&sibling).await.is_ok());
-    assert!(runtime.host().metadata(&root.join("demo")).await.is_err());
+    assert!(
+        runtime
+            .host()
+            .metadata(&root.join("demo/demo.sh"))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .host()
+            .metadata(&root.join("demo/shine.toml"))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

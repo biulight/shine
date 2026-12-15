@@ -96,6 +96,10 @@ pub async fn check_for_update_forced(config: &Config) -> Result<UpdateStatus> {
 }
 
 pub async fn check_for_update(config: &Config) -> Result<UpdateStatus> {
+    check_cached_or_fetch(config, true).await
+}
+
+async fn check_cached_or_fetch(config: &Config, fetch: bool) -> Result<UpdateStatus> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("current package version must be valid semver")?;
     let now_secs = unix_timestamp_now()?;
@@ -103,6 +107,7 @@ pub async fn check_for_update(config: &Config) -> Result<UpdateStatus> {
 
     let latest = match load_cached_version_if_fresh(&cache_path, now_secs).await? {
         Some(version) => version,
+        None if !fetch => return Ok(UpdateStatus::UpToDate),
         None => {
             guard_rate_limit_cooldown(&cache_path, now_secs, current_auth_mode()).await?;
             let release = fetch_latest_release_for_version_check(&cache_path, now_secs).await?;
@@ -128,7 +133,10 @@ pub async fn maybe_notify(config: &Config, command: &Commands) -> Result<()> {
     // and `shine self upgrade` do their own forced fetch below; `shine self install`
     // should remain available even when the current binary is version-gated.
     if !skip_background_update_check(command) {
-        match check_for_update(config).await {
+        // Honor an existing patch gate on reads without fetching or writing state.
+        let fetch = !command.is_inspection()
+            && !matches!(command, Commands::Ssh { .. } | Commands::Local { .. });
+        match check_cached_or_fetch(config, fetch).await {
             Ok(UpdateStatus::UpToDate) => {}
             Ok(UpdateStatus::UpdateAvailable { latest }) => {
                 eprintln!(

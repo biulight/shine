@@ -151,6 +151,70 @@ async fn later_domain_prevalidation_failure_never_executes_earlier_domains() {
 }
 
 #[tokio::test]
+async fn prepared_upgrade_rechecks_env_after_waiting_for_the_domain_lock() {
+    use shine_core::runtime::FileSystemHost;
+    for domain in ["shell", "sys"] {
+        let (root, mut config) = config();
+        let env = root.join("shine.env.toml");
+        config
+            .config_inputs
+            .push(crate::config::ConfigInput::capture(&env).await.unwrap());
+        let reviewed = reviews(&config, &[domain]).await.remove(0);
+        let runtime = prepare_runtime(&config, &reviewed).await.unwrap();
+        let blocker = RealHost
+            .acquire_operation_lock(&root.join(format!("{domain}-lifecycle.lock")))
+            .await
+            .unwrap();
+        let mut observer = NullObserver;
+        let mut interaction = Interaction;
+        let execution = execute_reviewed(
+            &config,
+            runtime,
+            reviewed,
+            Default::default(),
+            &mut observer,
+            &mut interaction,
+        );
+        tokio::pin!(execution);
+        // Both domains lock App first. Observe the actual OS lock before changing the input.
+        let wait = async {
+            let path = root.join("app-lifecycle.lock");
+            loop {
+                if path.exists() {
+                    let probe = std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .unwrap();
+                    match probe.try_lock() {
+                        Err(std::fs::TryLockError::WouldBlock) => break,
+                        Err(error) => panic!("checking App lock: {error}"),
+                        Ok(()) => probe.unlock().unwrap(),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut execution => panic!("{domain} finished before acquiring its lock"),
+            _ = wait => {}
+        }
+        std::fs::write(&env, "KEY='new'").unwrap();
+        drop(blocker);
+        let error = execution
+            .await
+            .err()
+            .expect("stale upgrade after lock wait");
+        assert!(
+            format!("{error:#}").contains("configuration changed"),
+            "{error:#}"
+        );
+        assert!(!root.join(format!("{domain}-manifest.toml")).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn prepared_domains_return_their_reports_and_still_revalidate_at_apply() {
     let (root, config) = config();
     let reviewed = reviews(&config, &["shell", "app", "sys"]).await;

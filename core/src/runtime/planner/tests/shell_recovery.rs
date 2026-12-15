@@ -392,10 +392,23 @@ async fn cache_removal_recovers_partial_rename_and_preserves_changed_files() {
     }
 
     for failed_index in 0..2 {
-        let runtime = installed_shell_runtime().await;
+        // Two receipt-bound scripts exercise interruption after the first
+        // rename without treating unreceipted category metadata as disposable.
+        let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("shell/demo/shine.toml", b"[[files]]\nsource='one.sh'\ntarget='one'\n[files.permissions]\nschema_version=1\n[[files]]\nsource='two.sh'\ntarget='two'\n[files.permissions]\nschema_version=1\n".to_vec())
+            .file("shell/demo/one.sh", b"one".to_vec())
+            .file("shell/demo/two.sh", b"two".to_vec())
+            .build());
+        let mut install = shell_install_request();
+        install.target = Some("demo".into());
+        let plan = runtime.plan_shells(install.clone()).await.unwrap();
+        runtime
+            .install_shells_approved(install, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap();
         let host = runtime.host();
         let cache = runtime.context().presets_dir.join("shell/demo");
-        let paths = [cache.join("demo.sh"), cache.join("shine.toml")];
+        let paths = [cache.join("one.sh"), cache.join("two.sh")];
         let mut original = Vec::new();
         for path in &paths {
             original.push((
@@ -407,7 +420,8 @@ async fn cache_removal_recovers_partial_rename_and_preserves_changed_files() {
         let manifest = host.read(&manifest_path).await.unwrap();
         let unrelated = runtime.context().presets_dir.join("shell/other/keep.txt");
         host.put_file(&unrelated, b"keep".to_vec());
-        let request = shell_uninstall_request();
+        let mut request = shell_uninstall_request();
+        request.target = Some("demo".into());
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         host.fail_rename_after(
@@ -1805,10 +1819,10 @@ async fn partial_shell_removal_recovery_retains_sibling_receipt_cache_and_profil
 }
 
 #[tokio::test]
-async fn shell_cache_purge_without_launchers_protects_other_domains() {
-    let runtime = runtime(shell_launcher_snapshot());
-    let path = runtime.context().presets_dir.join("shell/extra/data");
-    runtime.host().put_file(&path, b"managed".to_vec());
+async fn shell_cache_purge_checks_other_domains_before_removing_a_receipted_source() {
+    let runtime = installed_shell_runtime().await;
+    let path = runtime.context().presets_dir.join("shell/demo/demo.sh");
+    let original = runtime.host().read(&path).await.unwrap();
     let mut request = shell_uninstall_request();
     request.target = None;
     request.purge = true;
@@ -1831,7 +1845,7 @@ async fn shell_cache_purge_without_launchers_protects_other_domains() {
             .await
             .is_err()
     );
-    assert_eq!(runtime.host().read(&path).await.unwrap(), b"managed");
+    assert_eq!(runtime.host().read(&path).await.unwrap(), original);
 }
 
 #[tokio::test]

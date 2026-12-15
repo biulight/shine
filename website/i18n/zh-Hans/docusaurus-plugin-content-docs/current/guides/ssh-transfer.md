@@ -132,6 +132,10 @@ Shine 参数都放在 SSH 目标前。需要释放密钥时，使用 `--secret-b
 （`--secret-broker-inspect`）和录入模式（`--secret-broker-enroll`）使用独立会话，三者不能组合。
 所有 Broker 模式都要求 macOS/Linux（POSIX）远端，不能与 `--remote-shell windows` 同用。
 
+如果 `--secret-broker` 提示旧项目覆盖了身份设置，请检查本地项目 `shine.config.toml` 中的
+`age_identity` 和 `age_identities`。先核实用户配置中的身份，再移除过时的覆盖项，空列表也要核对。
+仅处理 Workspace 或文件请求的会话同样需要检查。
+
 下文按任务给出示例，完整选项见 `shine ssh --help`。
 
 ### 为单条命令使用本机密钥

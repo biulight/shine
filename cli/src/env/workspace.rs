@@ -97,10 +97,22 @@ pub(crate) fn find_workspace_optional(explicit: Option<&Path>) -> Result<Option<
         return Ok(Some(absolute_from_current(path)?));
     }
     let current = std::env::current_dir().context("reading current directory")?;
-    Ok(current
-        .ancestors()
-        .map(|directory| directory.join(WORKSPACE_FILE))
-        .find(|path| path.is_file()))
+    for directory in current.ancestors() {
+        let path = directory.join(WORKSPACE_FILE);
+        // Do not select an ancestor on a broken link or inspection error.
+        // Existing links to regular files retain each consumer's link policy.
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting workspace {path:?}"));
+            }
+            Ok(meta) if meta.is_file() || (meta.is_symlink() && path.is_file()) => {
+                return Ok(Some(path));
+            }
+            Ok(_) => bail!("expected a workspace file at {path:?}"),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn file_group_names(explicit: Option<&Path>) -> Result<Vec<String>> {

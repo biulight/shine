@@ -47,6 +47,8 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 只在安全终端中使用 `--reveal`；它不会解密密钥。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
 因此修改明文值不一定会改变命令收到的值。
 
+进入项目后，缺省说明和敏感标记仍来自用户预设目录中的 `env.toml`。旧项目的敏感标记也能隐藏额外的值。
+
 如果 `env list` 提示无法读取 `env.toml`，请按报错路径恢复对该文件或其 overlay 目录的访问后重试。
 
 如果 Shine 报告 TOML 格式错误，请修正提示的文件或字段后重试。
@@ -77,6 +79,14 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 在 `--global`、`--project` 和 `--overlay` 中选择一个范围。需要写入该范围的环境文件时，
 添加 `--env-file`；对 `--overlay`，加与不加都指向同一个文件。脚本中应明确指定写入位置，
 避免依赖执行时的目录。
+
+当前项目配置损坏时，仍可用 `--global` 修改用户设置。执行
+`env secret encrypt --global --from KEY` 时，Shine 只从用户层读取 `KEY` 和默认加密设置。
+如果只有项目定义了该键，Shine 会在调用加密后端前停止。要明确提供待加密的值，可通过标准输入传入，
+并指定 `--global --set KEY_SECRET`。
+
+全局编辑完成后，先查看全局生效结果。如果另有警告提示无法核对项目覆盖，说明编辑已经保存。
+修复项目后，运行 `shine env explain KEY` 查看项目中实际生效的来源。
 
 同名变量被更高优先级的文件覆盖时，不指定目标的写入会被拒绝。先用 `shine env explain KEY`
 查找生效来源，再选择要修改的位置。写入低优先级文件不会覆盖高优先级的值，完成后请检查输出中的生效来源。
@@ -134,6 +144,9 @@ shine upgrade
 每个 `KEY` 都优先解密 `<KEY>_SECRET`，不存在时才读取明文 `<KEY>`。等号右侧是子进程中
 的变量名。显式 `--with` 值优先于当前进程和 workspace 的同名变量。
 
+Shine 向上查找到最近的 `shine.workspace.toml` 就会停止。如果它不可读、是目录或是悬空链接，
+请修复该位置，或用 `--workspace <FILE>` 指定要使用的文件。Shine 不会自动改用上级工作区。
+
 `--no-workspace` 会完全跳过 `shine.workspace.toml` 查找，只合并当前进程环境和显式
 `--with`；它不能与 `--workspace` 或 `--mode` 同时使用。
 
@@ -174,7 +187,7 @@ gh pr list
 或用 `KEY=ALIAS` 为传给命令的变量改名。
 
 包装器始终使用安装时选定的 Shine 配置目录，之后修改 `SHINE_CONFIG_DIR` 也不会切换。
-需要改用另一个配置目录时，重新运行 `env proxy install`。项目规则仍按运行命令时所在的目录选择。
+需要改用另一个配置目录时，重新运行 `env proxy install`。项目停用设置仍按运行命令时所在的目录选择。
 
 包装规则作用于整个命令，不能只匹配某个子命令。如果明确要包装 Cargo，应在不需要 token 时
 停止注入：
@@ -198,25 +211,24 @@ Windows 上请使用 `gh`，不要使用 `gh.exe`：安装会拒绝 `.exe`、`.c
 安装或卸载时，Shine 会保留发生冲突的文件。重试前请检查提示的冲突。
 操作失败或中断后，请检查包装器和配置再继续使用，不要假定恢复已经完成。
 
-默认规则保存在全局 `~/.shine/config.toml`。在含有 `shine.config.toml` 的项目内加入
-`--project`，可将该命令的规则限定到项目；同一命令的项目规则会覆盖全局规则。
-离开项目后使用已有的全局规则；若没有适用规则，命令仍可运行，但不注入变量：
-
-```bash
-shine env proxy install gh --with GH_TOKEN --project
-shine env proxy list
-```
-
-需要保留包装器、但暂时停止解密和注入时，可禁用规则：
+代理安装和映射由用户配置管理。旧的 `install --project` 选项已停用。
+如果只需给某次项目命令传入变量，请使用 `shine env run --with`，
+并指定已核实的可执行文件完整路径，避免再次调用包装器。
 
 | 操作 | 命令 |
 | --- | --- |
-| 禁用规则 | `shine env proxy disable gh` |
-| 启用规则 | `shine env proxy enable gh` |
-| 禁用项目规则 | `shine env proxy disable gh --project` |
+| 在当前目录检查规则 | `shine env proxy list` |
+| 停用用户规则 | `shine env proxy disable gh` |
+| 启用用户规则 | `shine env proxy enable gh` |
+| 在当前项目保持停用 | `shine env proxy disable gh --project` |
 
-不加 `--project` 时，启用/禁用只修改全局规则，项目规则仍可覆盖它。
+启用用户规则后，项目停用设置仍然生效。迁移期间，`disable --project` 写入旧版也能识别的停用项，
+`enable --project` 无法清除这类条目。若需要通过命令行临时停用再恢复，请使用用户级开关。
 如果提示规则已保存但无法确认生效状态，请检查配置并再次运行 `shine env proxy list`。
+
+若命令被阻止，请分别检查两个文件中是否有重复规则、旧项目启用项或曾提供凭据的项目 overlay。
+Windows 上还要检查仅大小写不同的命令名。移除项目设置前，先核实可执行文件、映射和凭据来源，
+以免误用个人凭据。使用 age 或混合加密时，请检查项目身份覆盖，并在用户配置中使用绝对身份路径。
 
 不再需要时，卸载命令包装器及其全局规则：
 
@@ -440,8 +452,8 @@ shine env secret identity init --phone --label "Work Mac" --transport adb --adb-
 连接多台 ADB 设备时用 `--adb-serial` 指定一台。若提示设备不唯一或发现失败，请解决后再试。
 配对中断时，按插件文档使用 `setup --resume` 或 `setup --cleanup`，不要另起一次配对代替恢复。
 
-指纹确认成功后，Shine 将身份路径加入用户的全局 `age_identities`。如果当前项目覆盖了
-`age_identity` 或 `age_identities`，请先处理覆盖配置再配对。若配对成功但保存配置失败，
+指纹确认成功后，Shine 将身份路径加入用户的全局 `age_identities`。配对和 `shine env secret identity list`
+使用用户设置。请使用绝对身份路径。旧项目身份覆盖仍可能影响该项目中的解密。若配对成功但保存配置失败，
 按 Shine 输出的配置手工补充即可，已有配对仍然有效。
 
 该命令不会修改 `secret_backend` 或添加接收者。将输出的接收者和验证过的恢复接收者

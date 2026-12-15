@@ -14,11 +14,13 @@ where
         approval: &PlanApprovalV1,
     ) -> Result<AppRecoveryReportV1> {
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_app_operation_recovery().await?)?;
         if self.secret_journal().await?.is_some() {
             return self.recover_secrets(approval).await;
         }
         let _guard = self.host().acquire_privileged_operation().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_app_operation_recovery().await?)?;
         let (journal, _) = load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?

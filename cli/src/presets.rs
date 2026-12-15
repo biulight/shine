@@ -170,9 +170,11 @@ fn is_safe_asset_path(path: &str) -> bool {
 
 pub(crate) struct PresetExport<'a> {
     target: PathBuf,
+    root: PathBuf,
     overwrite: bool,
     overlay: Option<Overlay<'a>>,
     overrides: BTreeSet<String>,
+    embedded: Vec<String>,
 }
 
 impl<'a> PresetAssetReader<'a> {
@@ -183,8 +185,8 @@ impl<'a> PresetAssetReader<'a> {
     ) -> Result<PresetExport<'a>> {
         let overlay = self.overlay_dir.map(Overlay::open).transpose()?;
         let mut overrides = BTreeSet::new();
+        let directory = resolve_output_directory(&std::path::absolute(target)?)?;
         if let Some(overlay) = &overlay {
-            let directory = resolve_output_directory(&std::env::current_dir()?.join(target))?;
             let output_dir = match cap_std::fs::Dir::open_ambient_dir(
                 &directory,
                 cap_std::ambient_authority(),
@@ -200,9 +202,11 @@ impl<'a> PresetAssetReader<'a> {
         }
         Ok(PresetExport {
             target: target.to_owned(),
+            root: directory,
             overwrite,
             overlay,
             overrides,
+            embedded: embedded_asset_paths(""),
         })
     }
 
@@ -212,17 +216,28 @@ impl<'a> PresetAssetReader<'a> {
 }
 
 impl PresetExport<'_> {
-    pub(crate) async fn extract(&self) -> Result<ExtractReport> {
-        let target_dir = &self.target;
+    pub(crate) fn output_paths(&self) -> impl Iterator<Item = &str> {
+        self.embedded
+            .iter()
+            .chain(&self.overrides)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn verify_destination(&self) -> Result<&Path> {
+        anyhow::ensure!(
+            resolve_output_directory(&std::path::absolute(&self.target)?)? == self.root,
+            "preset export destination changed after preflight; retry"
+        );
+        Ok(&self.root)
+    }
+
+    pub(crate) async fn extract(self) -> Result<ExtractReport> {
+        self.verify_destination()?;
+        let target_dir = &self.root;
         let overwrite = self.overwrite;
-        let paths = destinations::select(
-            target_dir,
-            embedded_asset_paths(""),
-            &self.overrides,
-            overwrite,
-        )
-        .await?;
-        extract_files(
+        let paths =
+            destinations::select(target_dir, self.embedded, &self.overrides, overwrite).await?;
+        extract_files_at_root(
             paths.iter().map(String::as_str),
             |path| {
                 if let Some(overlay) = &self.overlay
@@ -234,6 +249,7 @@ impl PresetExport<'_> {
                 }
             },
             target_dir,
+            &self.target,
             overwrite,
         )
         .await
@@ -272,10 +288,27 @@ async fn extract_files<'a>(
     target_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
+    let root = resolve_output_directory(&std::path::absolute(target_dir)?)?;
+    extract_files_at_root(paths, read, &root, target_dir, overwrite).await
+}
+
+async fn extract_files_at_root<'a>(
+    paths: impl Iterator<Item = &'a str> + Clone,
+    read: impl Fn(&str) -> Result<(Vec<u8>, bool)>,
+    target_dir: &Path,
+    reported_dir: &Path,
+    overwrite: bool,
+) -> Result<ExtractReport> {
+    anyhow::ensure!(
+        resolve_output_directory(target_dir)? == target_dir,
+        "preset output directory changed before extraction"
+    );
     fs::create_dir_all(target_dir).await?;
-    // An explicitly selected root may be an alias, but nested paths must stay
-    // inside this resolved root without following links or Windows junctions.
     let root = fs::canonicalize(target_dir).await?;
+    anyhow::ensure!(
+        root == target_dir,
+        "preset output directory changed during extraction"
+    );
     let mut report = ExtractReport {
         created: Vec::new(),
         skipped: Vec::new(),
@@ -293,7 +326,7 @@ async fn extract_files<'a>(
     }
     for relative in paths {
         let dest = root.join(relative);
-        let reported_dest = target_dir.join(relative);
+        let reported_dest = reported_dir.join(relative);
 
         check_extraction_parents(&root, &dest, true).await?;
         let previous = extraction_file_metadata(&dest).await?;
@@ -349,7 +382,10 @@ fn is_extraction_link(metadata: &std::fs::Metadata) -> bool {
 async fn check_extraction_parents(root: &Path, dest: &Path, create_missing: bool) -> Result<()> {
     let mut current = root.to_path_buf();
     let root_metadata = fs::symlink_metadata(root).await?;
-    if !root_metadata.is_dir() || is_extraction_link(&root_metadata) {
+    if !root_metadata.is_dir()
+        || is_extraction_link(&root_metadata)
+        || fs::canonicalize(root).await? != root
+    {
         bail!(
             "preset output root must remain a regular directory: {}",
             escape_controls(&root.display().to_string())
@@ -927,7 +963,6 @@ mod tests {
         }
         export.extract().await.unwrap();
         assert_eq!(fs::read(out.join("env.toml")).await.unwrap(), b"selected");
-        drop(export);
         fs::remove_dir_all(root).await.unwrap();
     }
 

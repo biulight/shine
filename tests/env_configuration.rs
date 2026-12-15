@@ -890,15 +890,269 @@ fn proxy_pass_through_ignores_unrelated_value_layers() {
 }
 
 #[test]
+fn proxy_ambiguous_rules_stop_only_the_affected_command_before_env_loading() {
+    let f = Fixture::new();
+    let base = "schema_version=2\n[[env_proxy]]\ncommand='safe'\nwith=['SAFE']\nenabled=false\n";
+    let one = "[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n";
+    let off = format!("{one}enabled=false\n");
+    let on = format!("{one}enabled=true\n");
+    let mut pairs = vec![
+        format!("{on}{off}"),
+        format!("{off}{on}"),
+        format!("{off}{off}"),
+    ];
+    if cfg!(windows) {
+        pairs.push(format!("{on}{}", off.replace("demo", "Demo")));
+    }
+    f.write("project/shine.env.toml", "PRIVATE_CANARY = [");
+    for project in [false, true] {
+        for pair in &pairs {
+            let (global, local) = if project {
+                (format!("{base}{one}"), pair.as_str())
+            } else {
+                (format!("{base}{pair}"), "")
+            };
+            f.write("state/config.toml", &global);
+            f.write("project/shine.config.toml", local);
+            let list = f.ok(true, &["proxy", "list"]);
+            assert!(
+                list.contains("ambiguous") && list.contains("safe: SAFE (disabled)"),
+                "{list}"
+            );
+            for action in ["enable", "disable"] {
+                let mut args = vec!["proxy", action, "demo"];
+                if project {
+                    args.push("--project");
+                }
+                f.fail(true, &args, "ambiguous");
+            }
+            f.fail(
+                true,
+                &["proxy", "exec", "--target", "missing", "demo"],
+                "ambiguous",
+            );
+            f.fail(
+                true,
+                &["proxy", "exec", "--target", "missing", "safe"],
+                "no longer exists",
+            );
+            assert_eq!(f.read("state/config.toml"), global);
+            assert_eq!(f.read("project/shine.config.toml"), local);
+        }
+    }
+}
+
+#[test]
+fn proxy_legacy_project_mappings_cannot_grant_or_restore_access() {
+    let f = Fixture::new();
+    let user = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['USER_TOKEN']\n";
+    f.write("state/config.toml", user);
+    let legacy = "[[env_proxy]]\ncommand='demo'\nwith=['OTHER=ALIAS']\n";
+    let disabled = format!("{legacy}enabled=false\n");
+    f.write("project/shine.config.toml", legacy);
+    f.write("project/shine.env.toml", "PRIVATE_CANARY = [");
+    f.fail(
+        true,
+        &["proxy", "exec", "--target", "missing", "demo"],
+        "legacy project",
+    );
+    let list = f.ok(true, &["proxy", "list"]);
+    assert!(
+        list.contains("blocked") && !list.contains("OTHER=ALIAS"),
+        "{list}"
+    );
+    f.write("state/config.toml", "schema_version=2\n");
+    f.fail(
+        true,
+        &["proxy", "exec", "--target", "missing", "demo"],
+        "legacy project",
+    );
+    f.write("state/config.toml", user);
+    f.write("project/shine.config.toml", &disabled);
+    f.fail(
+        true,
+        &["proxy", "enable", "demo", "--project"],
+        "legacy project",
+    );
+    f.fail(
+        true,
+        &["proxy", "exec", "--target", "missing", "demo"],
+        "no longer exists",
+    );
+    assert_eq!(f.read("project/shine.config.toml"), disabled);
+    assert_eq!(f.read("state/config.toml"), user);
+}
+
+#[test]
+fn disabled_user_proxy_passes_through_even_with_a_broken_project() {
+    let f = Fixture::new();
+    f.write("project/shine.config.toml", "PRIVATE_CANARY=[");
+    f.write("state/shine.env.toml", "PRIVATE_CANARY=[");
+    let exe = env!("CARGO_BIN_EXE_shine");
+    let args = ["proxy", "exec", "--target", exe, "demo", "--version"];
+    for enabled in [true, false] {
+        f.write("state/config.toml",&format!("schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled={enabled}\n"));
+        let out = f.run(true, &args);
+        if enabled {
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains("shine.config.toml") && !error.contains("CANARY"),
+                "{error}"
+            );
+        } else {
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+        }
+    }
+}
+
+#[test]
+fn broken_managed_overlay_blocks_automatic_fallback_but_absence_is_allowed() {
+    let f = Fixture::new();
+    f.write("state/config.toml", "presets_overlay_git='fixture'\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n[env]\nTOKEN='PRIVATE_USER_CANARY'\n");
+    let args = ["proxy", "exec", "--target", "missing", "demo"];
+    f.fail(false, &args, "no longer exists");
+    #[cfg(not(unix))]
+    f.write("state/overlay", "not a checkout");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing", f.0.join("state/overlay")).unwrap();
+    for cmd in [
+        &args[..],
+        &["get", "TOKEN"],
+        &["set", "TOKEN", "other", "--global"],
+    ] {
+        let output = f.run(false, cmd);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(
+            text.contains("overlay") && !text.contains("PRIVATE_"),
+            "{text}"
+        );
+    }
+    f.ok(false, &["proxy", "disable", "demo"]);
+    f.fail(false, &args, "no longer exists");
+}
+
+#[test]
+fn proxy_legacy_overlay_blocks_automatic_fallback_without_opening_the_old_source() {
+    let f = Fixture::new();
+    f.write("state/config.toml", "schema_version=2\npresets_overlay_dir='../overlay'\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n");
+    f.write("overlay/shine.env.toml", "TOKEN='PRIVATE_USER_CANARY'\n");
+    f.write("project/shine.config.toml", "presets_overlay_dir='old'\n");
+    for value in [
+        None,
+        Some("TOKEN='PRIVATE_COMPANY_CANARY'\n"),
+        Some("PRIVATE_INVALID_CANARY=["),
+    ] {
+        if let Some(value) = value {
+            fs::create_dir_all(f.0.join("project/old")).unwrap();
+            f.write("project/old/shine.env.toml", value);
+        }
+        let output = f.run(true, &["proxy", "exec", "--target", "missing", "demo"]);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            text.contains("legacy project overlay") && !text.contains("PRIVATE_"),
+            "{text}"
+        );
+    }
+    f.ok(true, &["proxy", "disable", "demo", "--project"]);
+    f.fail(
+        true,
+        &["proxy", "exec", "--target", "missing", "demo"],
+        "no longer exists",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn proxy_preflights_all_identities_and_rechecks_project_disable_after_decryption() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    for (tool, script) in [
+        (
+            "gpg",
+            r#"#!/bin/sh
+printf g >> "$LOG"
+if [ "$CHANGE" = yes ]; then
+  printf "[[env_proxy]]\ncommand='demo'\nwith=[]\nenabled=false\n" > ../shine.config.toml
+fi
+printf PRIVATE_DECRYPTED_CANARY
+"#,
+        ),
+        ("age", "#!/bin/sh\nprintf a >> \"$LOG\"\nexit 2\n"),
+        ("target", "#!/bin/sh\nprintf t >> \"$LOG\"\n"),
+    ] {
+        let path = f.0.join("tools").join(tool);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let run = |change: &str| {
+        f.command(true)
+            .env("PATH", f.0.join("tools"))
+            .env("LOG", f.0.join("log"))
+            .env("CHANGE", change)
+            .args(["env", "proxy", "exec", "--target"])
+            .arg(f.0.join("tools/target"))
+            .arg("demo")
+            .output()
+            .unwrap()
+    };
+    let rules = "[[env_proxy]]\ncommand='demo'\nwith=['FIRST','SECOND']\n[env]\nFIRST_SECRET='YQ=='\nSECOND_SECRET='age:Yg=='\n";
+    for (user, project) in [
+        ("", "age_identities=[]\n"),
+        ("", "age_identity='project.txt'\n"),
+        ("age_identity='legacy.txt'\n", ""),
+    ] {
+        f.write(
+            "state/config.toml",
+            &format!("schema_version=2\n{user}{rules}"),
+        );
+        f.write("project/shine.config.toml", project);
+        let out = run("no");
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("identity"),
+            "{out:?}"
+        );
+        assert!(!f.0.join("log").exists());
+    }
+    f.write("state/config.toml", "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['FIRST']\n[env]\nFIRST_SECRET='YQ=='\n");
+    for project in [
+        "[[env_proxy]]\ncommand='demo'\nwith=['FIRST=ALIAS']\n",
+        "env_proxy=[{command='demo',with=['FIRST']},{command='demo',with=[]}]",
+        "presets_overlay_dir='missing'",
+    ] {
+        f.write("project/shine.config.toml", project);
+        let output = run("no");
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!f.0.join("log").exists());
+    }
+    f.write("project/shine.config.toml", "");
+    let output = run("yes");
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("changed") && !stderr.contains("PRIVATE_"),
+        "{stderr}"
+    );
+    assert_eq!(f.read("log"), "g");
+    assert!(run("no").status.success());
+    assert_eq!(f.read("log"), "gt");
+}
+
+#[test]
 fn proxy_first_global_rule_uses_current_runtime_schema() {
     let f = Fixture::new();
     let install = ["proxy", "install", "rustc", "--with", "RUST_LOG"];
     f.write("project/shine.config.toml", "");
-    f.ok(true, &[&install[..], &["--project"]].concat());
-    assert!(
-        !f.read("project/shine.config.toml")
-            .contains("schema_version")
-    );
+    f.fail(true, &[&install[..], &["--project"]].concat(), "--project");
+    assert_eq!(f.read("project/shine.config.toml"), "");
+    assert!(!f.0.join("state/bin").exists());
+    assert!(!f.0.join("state/proxy-manifest.toml").exists());
     assert!(!f.0.join("state/config.toml").exists());
     f.ok(false, &install);
     let config: toml::Table = toml::from_str(&f.read("state/config.toml")).unwrap();
@@ -991,11 +1245,19 @@ fn installed_proxy_preserves_signal_status_binary_output_and_runtime_state() {
             "--with",
             "CHILD_SOURCE=CHILD_VALUE",
         ]);
-        if mode == "missing" {
-            install.arg("--project");
-        }
         let result = install.output().unwrap();
         assert!(result.status.success(), "{result:?}");
+        if mode == "missing" {
+            // Recreate a 2.x project-only installation without granting new project authority.
+            f.write(
+                "state/config.toml",
+                "schema_version=2\n[env]\nCHILD_SOURCE='injected'\n",
+            );
+            f.write(
+                "project/shine.config.toml",
+                "[[env_proxy]]\ncommand='probe'\nwith=['CHILD_SOURCE=CHILD_VALUE']\n",
+            );
+        }
         if mode == "disabled" {
             f.ok(false, &["proxy", "disable", "probe"]);
         }
@@ -1469,7 +1731,13 @@ fn implicit_shadow_protection_and_explicit_maintenance_preserve_other_layers() {
     f.fail(true, &["delete", "HTTP_PROXY_PORT"], "would be shadowed");
     assert_eq!(f.read("state/config.toml"), global);
     assert_eq!(f.read("project/shine.config.toml"), project);
+    f.write(
+        "project/shine.env.toml",
+        "HTTP_PROXY_PORT='project-env'\nHTTP_PROXY_PORT_SECRET='PROJECT_CANARY'\n",
+    );
     let output = f.ok(true, &["set", "HTTP_PROXY_PORT", "new", "--global"]);
+    assert!(output.contains("Explicit injection prefers HTTP_PROXY_PORT_SECRET"));
+    assert!(!output.contains("PROJECT_CANARY"));
     assert!(output.contains("Current effective source: project env file"));
     assert!(output.contains("Current value unchanged"));
     assert!(
@@ -1498,6 +1766,94 @@ fn implicit_shadow_protection_and_explicit_maintenance_preserve_other_layers() {
         "has no local entry",
     );
     assert_eq!(f.ok(true, &["get", "HTTP_PROXY_PORT"]), "project-env\n");
+}
+
+#[test]
+fn explicit_global_writes_survive_invalid_projects_without_changing_implicit_scope() {
+    for broken in ["project/shine.config.toml", "project/shine.env.toml"] {
+        let f = Fixture::new();
+        f.layers();
+        f.write(broken, "TOKEN = ['PROJECT_CANARY'");
+        let project = f.read("project/shine.config.toml");
+        let sidecar = f.read("project/shine.env.toml");
+        for (path, file) in [("state/config.toml", false), ("state/shine.env.toml", true)] {
+            for mut args in [
+                vec!["set", "LOCAL", "user", "--global"],
+                vec!["delete", "LOCAL", "--global"],
+            ] {
+                if file {
+                    args.push("--env-file");
+                }
+                let output = f.run(true, &args);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("project overrides could not be verified")
+                );
+                assert!(!format!("{output:?}").contains("PROJECT_CANARY"));
+                assert_eq!(f.read(path).contains("LOCAL"), args[0] == "set");
+            }
+        }
+        f.fail(
+            true,
+            &["set", "LOCAL", "implicit", "--env-file"],
+            "TOML parse error",
+        );
+        assert_eq!(f.read("project/shine.config.toml"), project);
+        assert_eq!(f.read("project/shine.env.toml"), sidecar);
+        assert!(!f.0.join("state/bin").exists());
+        assert!(!f.0.join("state/presets").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_global_encryption_uses_only_user_plaintext_and_recipients() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.write(
+        "state/config.toml",
+        "gpg_recipients=['user']\npresets_overlay_dir='../overlay'\n",
+    );
+    f.write("overlay/shine.env.toml", "SOURCE='USER_CANARY'\n");
+    f.write(
+        "project/shine.config.toml",
+        "gpg_recipients=['project']\n[env]\nSOURCE='PROJECT_CANARY'\nONLY_HERE='PROJECT_CANARY'\n",
+    );
+    f.write(
+        "tools/gpg",
+        r#"#!/bin/sh
+printf x >> "$PROBE"
+IFS= read -r value
+[ "$*" = "--encrypt --output - -r user" ] && [ "$value" = USER_CANARY ] || exit 1
+printf ciphertext
+"#,
+    );
+    fs::set_permissions(f.0.join("tools/gpg"), fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |key: &str| {
+        f.command(true)
+            .env("PATH", f.0.join("tools"))
+            .env("PROBE", f.0.join("calls"))
+            .args(["env", "secret", "encrypt", "--global", "--from", key])
+            .output()
+            .unwrap()
+    };
+    let missing = run("ONLY_HERE");
+    assert!(
+        !missing.status.success() && !f.0.join("calls").exists(),
+        "{missing:?}"
+    );
+    let saved = run("SOURCE");
+    assert!(saved.status.success(), "{saved:?}");
+    assert_eq!(f.read("calls"), "x");
+    assert!(f.read("state/config.toml").contains("SOURCE_SECRET"));
+    assert!(
+        !f.read("project/shine.config.toml")
+            .contains("SOURCE_SECRET")
+    );
+    for output in [missing, saved] {
+        assert!(!format!("{output:?}").contains("CANARY"));
+    }
 }
 
 #[test]
@@ -1846,7 +2202,62 @@ fn linked_and_special_targets_are_rejected_and_saved_files_are_private() {
 }
 
 #[test]
-fn proxy_toggle_reports_write_scope_and_effective_project_override() {
+fn user_proxy_management_skips_broken_projects_and_rule_queries_skip_env_files() {
+    let f = Fixture::new();
+    let broken = "PRIVATE_PROJECT_CANARY = [";
+    f.write("project/shine.config.toml", broken);
+    f.write("state/shine.env.toml", "USER=[");
+    f.write("project/shine.env.toml", "PROJECT=[");
+    f.ok(true, &["proxy", "install", "rustc", "--with", "RUST_LOG"]);
+    let output = f.run(true, &["proxy", "disable", "rustc"]);
+    assert!(output.status.success(), "{output:?}");
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(warning.contains("proxy rule was saved"), "{warning}");
+    assert!(!warning.contains("PRIVATE_PROJECT_CANARY"));
+    assert_eq!(f.read("project/shine.config.toml"), broken);
+    assert!(
+        f.ok(false, &["proxy", "list"])
+            .contains("rustc: RUST_LOG (disabled)")
+    );
+    f.fail(true, &["proxy", "list"], "project config");
+    f.fail(
+        true,
+        &["proxy", "enable", "rustc", "--project"],
+        "project config",
+    );
+    f.write("project/shine.config.toml", "");
+    assert!(
+        f.quiet_stdout(true, &["proxy", "enable", "rustc"])
+            .contains("Current effective state: enabled")
+    );
+    f.ok(true, &["proxy", "disable", "rustc", "--project"]);
+    let disabled = f.read("project/shine.config.toml");
+    let config: toml::Table = toml::from_str(&disabled).unwrap();
+    assert_eq!(config["env_proxy"][0]["enabled"].as_bool(), Some(false));
+    assert!(
+        config["env_proxy"][0]["with"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    f.fail(
+        true,
+        &["proxy", "enable", "rustc", "--project"],
+        "legacy project",
+    );
+    assert_eq!(f.read("project/shine.config.toml"), disabled);
+    assert!(
+        f.ok(true, &["proxy", "list"])
+            .contains("rustc: RUST_LOG (disabled)")
+    );
+    f.write("project/shine.config.toml", broken);
+    f.ok(true, &["proxy", "uninstall", "rustc"]);
+    assert!(!f.0.join("state/bin/rustc").exists());
+    assert_eq!(f.read("project/shine.config.toml"), broken);
+}
+
+#[test]
+fn proxy_toggle_reports_write_scope_and_never_overrides_a_disable() {
     let assert_effective_state = |text: &str, enabled: bool| {
         let state = if enabled { "enabled" } else { "disabled" };
         assert!(
@@ -1867,7 +2278,7 @@ fn proxy_toggle_reports_write_scope_and_effective_project_override() {
         let text = f.quiet_stdout(true, &["proxy", action, "demo"]);
         assert!(text.contains("in global config"), "{text}");
         assert_display_path(&text);
-        assert_effective_state(&text, project_enabled);
+        assert_effective_state(&text, false);
         assert_eq!(f.read("project/shine.config.toml"), project);
         let global: toml::Value = toml::from_str(&f.read("state/config.toml")).unwrap();
         // enabled=true can be represented by the default, so decode through the value's default.
@@ -1879,10 +2290,18 @@ fn proxy_toggle_reports_write_scope_and_effective_project_override() {
             global_enabled
         );
         let global_bytes = f.read("state/config.toml");
-        let text = f.ok(true, &["proxy", action, "demo", "--project"]);
+        if global_enabled {
+            f.fail(
+                true,
+                &["proxy", "enable", "demo", "--project"],
+                "legacy project",
+            );
+            assert_eq!(f.read("project/shine.config.toml"), project);
+        }
+        let text = f.ok(true, &["proxy", "disable", "demo", "--project"]);
         assert!(text.contains("in project config"), "{text}");
         assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
-        let effective = assert_effective_state(&text, global_enabled);
+        let effective = assert_effective_state(&text, false);
         assert_eq!(f.read("state/config.toml"), global_bytes);
         let list = f.ok(true, &["proxy", "list"]);
         assert!(

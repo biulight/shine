@@ -101,7 +101,7 @@ async fn whole_app_cleanup_retains_failed_receipts_until_approved_retry() {
     assert_eq!(app_manifest(&runtime).await, before);
     assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
     assert_eq!(runtime.host().read(&backup).await.unwrap(), b"original");
-    assert!(runtime.host().read(&extra).await.is_err());
+    assert_eq!(runtime.host().read(&extra).await.unwrap(), b"extra cache");
     assert!(!report.lifecycle.outcomes.iter().any(|row| {
         row.resource.as_deref() == Some("purge")
             && row
@@ -109,6 +109,9 @@ async fn whole_app_cleanup_retains_failed_receipts_until_approved_retry() {
                 .contains(&crate::lifecycle::LifecycleEffect::ReceiptRemoved)
     }));
 
+    // The denied attempt preserves the cache. A new Sys claim now changes
+    // the reviewed ownership evidence and must invalidate that approval.
+    super::sys::record_sys_file_owner(&runtime, &extra).await;
     let stale = runtime
         .uninstall_apps_approved(
             request.clone(),
@@ -2397,7 +2400,11 @@ async fn app_cache_cleanup_respects_initial_receipts_and_continues_other_removal
             .await
             .unwrap();
         assert!(runtime.host().read(&outside).await.is_err(), "{case}");
-        assert!(runtime.host().read(&extra).await.is_err(), "{case}");
+        assert_eq!(
+            runtime.host().read(&extra).await.unwrap(),
+            b"edited cache",
+            "{case}"
+        );
         assert_eq!(
             runtime.host().read(&cached).await.unwrap(),
             b"same category"
@@ -2436,7 +2443,7 @@ async fn self_uninstall_inventory_still_detects_new_categories_and_receipts() {
         .await
         .unwrap();
     assert!(next.steps.iter().any(|s| s.target == "app"
-        && s.action == PlanActionV1::Remove
+        && s.action == PlanActionV1::Preserve
         && s.resource.as_deref() == Some("preset-cache")));
     runtime
         .host()
@@ -2445,7 +2452,7 @@ async fn self_uninstall_inventory_still_detects_new_categories_and_receipts() {
     let recheck = runtime.inventory_app_uninstall(&skipped).await.unwrap();
     for (target, resource, action) in [
         ("app/demo", "preset-cache", PlanActionV1::Preserve),
-        ("app/new", "preset-cache", PlanActionV1::Remove),
+        ("app/new", "preset-cache", PlanActionV1::Preserve),
         ("app/demo", "config.toml", PlanActionV1::Remove),
     ] {
         assert!(
@@ -2557,7 +2564,7 @@ async fn app_cache_writes_follow_review_and_respect_sys_claims() {
 }
 
 #[tokio::test]
-async fn app_cache_cleanup_keeps_nested_overlay_and_removes_unrelated_categories() {
+async fn app_cache_cleanup_keeps_nested_overlay_and_unverified_categories() {
     let mut runtime = runtime(static_copy_app_snapshot(b"managed"));
     let root = runtime.context().presets_dir.join("app");
     let overlay = root.join("demo");
@@ -2585,5 +2592,5 @@ async fn app_cache_cleanup_keeps_nested_overlay_and_removes_unrelated_categories
         .await
         .unwrap();
     assert_eq!(runtime.host().read(&source).await.unwrap(), b"source");
-    assert!(runtime.host().read(&other).await.is_err());
+    assert_eq!(runtime.host().read(&other).await.unwrap(), b"cache");
 }

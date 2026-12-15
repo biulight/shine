@@ -82,6 +82,7 @@ fn ssh_setup_failures_clean_up_session_resources() {
 #[test]
 fn ssh_nonzero_exit_cleans_session_before_propagating_status() {
     let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.config.toml"), "bad=[").unwrap();
     let ssh = fixture.0.join("bin/ssh");
     fs::write(&ssh, "#!/bin/sh\nexit 17\n").unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
@@ -392,7 +393,7 @@ fn ssh_cli_preserves_option_order_and_remote_wrapper_boundaries_in_both_modes() 
         let state = fixture.0.join("s");
         fs::create_dir_all(&state).unwrap();
         fs::write(
-            state.join("config.toml"),
+            fixture.0.join("shine.config.toml"),
             "schema_version = 2\n[env]\nVALUE = \"O'Connor $HOME ; & literal\"\n",
         )
         .unwrap();

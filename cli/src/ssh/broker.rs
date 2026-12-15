@@ -112,6 +112,19 @@ impl BrokerSession {
                 ciphertext_sha256,
             });
         }
+        // Freeze the explicitly named ciphertext from the execution view before
+        // switching to user policy. Never reselect a same-name personal secret.
+        let user;
+        let config = if config.is_project_config() {
+            user = config.matching_user_settings().await?;
+            anyhow::ensure!(
+                !config.project_overrides_age_identities() || mode != BrokerMode::Serve,
+                "legacy project identity override requires review before serving broker requests"
+            );
+            &user
+        } else {
+            config
+        };
         let policies = broker::load_stores(config, policy_overrides).await?;
         if trust_remote_session {
             eprintln!(

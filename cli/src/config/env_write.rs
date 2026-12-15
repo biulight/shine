@@ -26,8 +26,38 @@ pub struct EnvWriteOptions {
 }
 
 impl EnvWriteOptions {
+    pub(crate) async fn load_config(&self) -> Result<Config> {
+        // Retired --force diagnoses the former write target across all layers.
+        if (self.global || self.overlay) && !self.force {
+            Config::load_user_read_only().await
+        } else {
+            Config::load_read_only().await
+        }
+    }
+
     fn explicit(&self) -> bool {
         self.global || self.project || self.overlay || self.env_file
+    }
+}
+
+#[derive(Debug)]
+enum WriteScope {
+    User,
+    Current {
+        cwd: PathBuf,
+        project: Option<PathBuf>,
+    },
+}
+
+impl WriteScope {
+    fn verify(&self) -> Result<()> {
+        if let Self::Current { cwd, project } = self
+            && (std::env::current_dir()? != *cwd
+                || super::find_project_config(cwd)?.map(|p| p.path) != *project)
+        {
+            bail!("configuration context changed; retry the command");
+        }
+        Ok(())
     }
 }
 
@@ -36,8 +66,7 @@ pub struct EnvWritePlan {
     pub kind: EnvLayerKind,
     pub target: ConfigInput,
     inputs: Vec<ConfigInput>,
-    cwd: PathBuf,
-    project: Option<PathBuf>,
+    scope: WriteScope,
     context: Vec<Option<std::ffi::OsString>>,
     overlay_exists: bool,
     key: String,
@@ -130,17 +159,7 @@ impl EnvWritePlan {
                 let overlay = config
                     .active_presets_overlay_dir()
                     .context("no active overlay")?;
-                if let Some((_, _, managed)) = config.overlay_git_source()
-                    && let (Ok(overlay), Ok(managed)) = (
-                        tokio::fs::canonicalize(overlay).await,
-                        tokio::fs::canonicalize(managed).await,
-                    )
-                    && overlay == managed
-                {
-                    bail!(
-                        "managed mirrors are read-only even when linked as a manual overlay; edit upstream or use --global --env-file"
-                    );
-                }
+                config.check_manual_directory(overlay)?;
                 overlay.join(super::PROJECT_ENV_FILE)
             }
             EnvLayerKind::Builtin => unreachable!(),
@@ -241,6 +260,14 @@ impl EnvWritePlan {
                 example(winner_flags)
             );
         }
+        let overlay_exists = config
+            .env_layers
+            .iter()
+            .any(|layer| layer.kind == EnvLayerKind::Overlay);
+        anyhow::ensure!(
+            config.checked_presets_overlay_dir()?.is_some() == overlay_exists,
+            "configuration context changed; retry the command"
+        );
         for input in &config.config_inputs {
             input.verify().await?;
         }
@@ -289,29 +316,77 @@ impl EnvWritePlan {
                 escape_controls(&path.display().to_string())
             );
         }
-        let cwd = std::env::current_dir()?;
+        let scope = if options.global || options.overlay {
+            anyhow::ensure!(
+                !config.is_project_config(),
+                "user writes require user configuration"
+            );
+            WriteScope::User
+        } else {
+            WriteScope::Current {
+                cwd: std::env::current_dir()?,
+                project: config
+                    .is_project_config()
+                    .then(|| config.config_path().to_owned()),
+            }
+        };
+        scope.verify()?;
         Ok(Self {
             kind,
             target,
             inputs: config.config_inputs.clone(),
-            project: super::find_project_config(&cwd).map(|p| p.path),
-            cwd,
+            scope,
             context: context(),
-            overlay_exists: config.active_presets_overlay_dir().is_some(),
+            overlay_exists,
             key: key.to_string(),
             delete,
         })
+    }
+
+    pub(crate) fn user_only(&self) -> bool {
+        matches!(self.scope, WriteScope::User)
+    }
+
+    pub(crate) async fn reload(&self) -> Result<Config> {
+        self.scope.verify()?;
+        let current = if self.user_only() {
+            Config::load_user_read_only().await?
+        } else {
+            Config::load_read_only().await?
+        };
+        anyhow::ensure!(
+            current
+                .env_layers
+                .iter()
+                .any(|layer| layer.kind == self.kind
+                    && layer.path.as_ref() == Some(&self.target.path))
+                && current
+                    .config_inputs
+                    .iter()
+                    .any(|input| input.path == self.target.path && input.contents.is_some()),
+            "saved environment target changed or disappeared"
+        );
+        Ok(current)
     }
 
     pub async fn commit(&self, config: &Config, key: &str, value: Option<&str>) -> Result<()> {
         if key != self.key || value.is_none() != self.delete {
             bail!("env write request differs from preflight; retry the command");
         }
+        let verify_directory = || -> Result<()> {
+            if self.kind == EnvLayerKind::Overlay {
+                config.check_manual_directory(
+                    self.target.path.parent().context("overlay has no parent")?,
+                )?;
+            }
+            Ok(())
+        };
+        verify_directory()?;
         let _guard = lock_target(&self.target.path).await?;
-        if std::env::current_dir()? != self.cwd
-            || context() != self.context
-            || super::find_project_config(&self.cwd).map(|p| p.path) != self.project
-            || config.active_presets_overlay_dir().is_some() != self.overlay_exists
+        verify_directory()?;
+        self.scope.verify()?;
+        if context() != self.context
+            || config.checked_presets_overlay_dir()?.is_some() != self.overlay_exists
         {
             bail!("configuration context changed; retry the command");
         }

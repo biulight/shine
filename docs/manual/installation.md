@@ -158,7 +158,12 @@ Use `shine self install --dest <PATH>` with the target executable path (for exam
 choose a directory you can write to. Add its directory to `PATH` if you want to run the copy by
 name.
 
-Self-upgrades also update this copy. If Shine reports that the copy could not be updated, see
+Shine records the destination in the selected user's `config.toml`. Self-upgrades update that
+copy from any working directory. If an older installation recorded the path only in a project's
+`shine.config.toml`, run `shine self install --dest <PATH>` from another copy of Shine to
+register it for future upgrades. Uninstall leaves the old project setting untouched.
+
+If Shine reports that the copy could not be updated, see
 [Troubleshooting](./troubleshooting.md#copy-update-failed).
 
 ## Uninstall Shine

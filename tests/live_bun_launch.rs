@@ -210,7 +210,7 @@ fn live_bun_launcher_binds_state_keeps_project_layers_and_argv() {
             .unwrap(),
     );
     assert!(output.contains("token=override"), "{output}");
-    assert!(output.contains("script=override-template"), "{output}");
+    assert!(output.contains("script=installed-template"), "{output}");
     assert!(output.contains("inherited=retained"));
     assert!(output.contains("undeclared=\n") || output.contains("undeclared=\r\n"));
     assert!(output.contains("arg=\n") || output.contains("arg=\r\n"));
@@ -232,7 +232,7 @@ fn live_bun_launcher_binds_state_keeps_project_layers_and_argv() {
     )
     .unwrap();
     let output = fixture.launch_ok();
-    assert!(output.contains("script=changed override-template"));
+    assert!(output.contains("script=changed installed-template"));
     // Metadata cannot silently expand the installed env declaration or change the runtime.
     fs::write(
         fixture.state.join("presets/shell/demo/shine.toml"),
@@ -243,7 +243,7 @@ fn live_bun_launcher_binds_state_keeps_project_layers_and_argv() {
 }
 
 #[test]
-fn live_bun_uses_project_config_above_global_env_for_rendering_and_injection() {
+fn live_bun_renders_user_env_and_injects_project_env() {
     let fixture = Fixture::new(true);
     fs::remove_file(fixture.root.join("project/shine.env.toml")).unwrap();
     fs::write(
@@ -253,7 +253,10 @@ fn live_bun_uses_project_config_above_global_env_for_rendering_and_injection() {
     .unwrap();
     let output = fixture.launch_ok();
     assert!(output.contains("token=project"), "{output}");
-    assert!(output.contains("script=project-template"), "{output}");
+    assert!(
+        output.contains("script=global-sidecar-template"),
+        "{output}"
+    );
     fs::write(fixture.root.join("project/shine.config.toml"), "").unwrap();
     let output = fixture.launch_ok();
     assert!(output.contains("token=global-sidecar"), "{output}");
@@ -266,9 +269,10 @@ fn live_bun_uses_project_config_above_global_env_for_rendering_and_injection() {
 #[test]
 fn live_bun_empty_env_exit_codes_and_errors() {
     let fixture = Fixture::new(false);
+    fs::write(fixture.root.join("project/shine.config.toml"), "broken=[").unwrap();
     let output = fixture.launch_ok();
     assert!(output.contains("token=inherited-wrong"));
-    assert!(output.contains("script=override-template"));
+    assert!(output.contains("script=installed-template"));
     assert_eq!(
         fixture
             .launcher()
@@ -339,11 +343,16 @@ fn live_bun_missing_env_and_corrupt_secret_do_not_execute_or_leak() {
         "VALUE = 'latest-template'\nTOKEN_SECRET = 'age:DO_NOT_LOG_THIS_CIPHERTEXT'\n",
     )
     .unwrap();
+    fs::write(
+        fixture.state.join("shine.env.toml"),
+        "VALUE='latest-user-template'",
+    )
+    .unwrap();
     let output = fixture.launch_failure();
     assert!(!String::from_utf8_lossy(&output.stderr).contains("DO_NOT_LOG_THIS_CIPHERTEXT"));
     assert_eq!(
         fs::read_to_string(fixture.state.join("rendered/shell/demo/run.ts")).unwrap(),
-        "latest-template\n"
+        "latest-user-template\n"
     );
     fs::write(
         fixture.root.join("project/shine.env.toml"),

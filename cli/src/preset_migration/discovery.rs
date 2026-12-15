@@ -14,9 +14,11 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
     let mut runtime = discover_migration_paths()
         .await
         .context("resolving active Preset paths")?;
-    let managed = match runtime.managed_overlay_dir {
-        Some(dir) => Some(canonical_source_root(dir).await?),
-        None => None,
+    let mirror = runtime.shine_dir.join("overlay");
+    let managed = match tokio::fs::symlink_metadata(&mirror).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("inspecting managed overlay"),
+        Ok(_) => Some(canonical_source_root(mirror).await?),
     };
     if let Some(path) = path {
         let (snapshot, category) =
@@ -35,7 +37,7 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
     }
 
     // Compare edit origins and the globally owned checkout in the same path namespace,
-    // including when a project selects another overlay or refers to the mirror as its base.
+    // including when a previous managed checkout is no longer linked.
     if managed.is_some() {
         if runtime.preset_root.is_external() {
             runtime.presets_dir = canonical_source_root(runtime.presets_dir).await?;

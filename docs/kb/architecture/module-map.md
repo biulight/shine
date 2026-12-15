@@ -52,7 +52,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/planner/app_file_plan/{generated,static_file}.rs` | Generated/static permission and step projection after the shared ownership preflight; captured facts remain local to one planning call |
 | `core/src/runtime/planner/{shell_plan,shell_removal,shell_convergence,shell_profile}.rs` | Shell orchestration and separate removal, convergence and profile assessment phases |
 | `core/src/runtime/planner/shell_convergence/{cache,snapshot,command}.rs` | Ordered category-cache, shared-snapshot/sibling-code and per-command convergence assessment; `command/rendered.rs` assesses rendered output before launchers |
-| `core/src/runtime/planner/shell_removal/` | Observation-only legacy/receipt launcher, rendered-file, purge/cache and snapshot removal phases in the original order |
+| `core/src/runtime/planner/shell_removal/` | Observation-only launcher, rendered-file, receipt-bound cache and snapshot removal, then empty-directory cleanup |
 | `core/src/runtime/planner/tests.rs`, `planner/tests/` | Shared in-memory fixtures and domain/contract-grouped planning, transaction, recovery and frontend regressions |
 | `core/src/runtime/planner/{sys_managed_plan,sys_specialized,sys_support}.rs` | Managed Sys, bootstrap and profile planning with shared Sys observation helpers |
 | `core/src/runtime/planner/approved.rs` | Lifecycle locks, fresh-plan approval revalidation and approved domain entry points |
@@ -132,7 +132,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | Path | Responsibility |
 |---|---|
 | `cli/src/main.rs` | Process entry, Clap parsing, early completion and Tokio setup |
-| `cli/src/dispatch/` | Library-owned dispatch; `before_config.rs` owns initialization-free routing, domain modules own App/Shell/Sys/Env/Preset dispatch, and `tests.rs` owns parser/routing regressions |
+| `cli/src/dispatch/` | User and execution view selection, `before_config.rs` owns initialization-free routing, domain modules own App/Shell/Sys/Env/Preset dispatch, and `tests.rs` owns parser/routing regressions |
 | `cli/src/lib.rs` | Library module tree; exposes handlers that require lib-level tests |
 | `cli/src/commands/cli.rs` | Root Clap parser and top-level argument types |
 | `cli/src/commands/*.rs` | Domain subcommand enums and argument types |
@@ -148,6 +148,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `cli/src/presentation.rs` | CLI-private lifecycle events, writer-backed terminal renderer, and interaction ports |
 | `cli/src/core_runtime.rs` | CLI settings and embedded-byte supply into the shared host-backed runtime bootstrap and Frontend Service construction; tests cover live overlay readers versus captured snapshots and review authority |
 | `cli/src/lifecycle_plan.rs` | Default-No/non-TTY approval policy, input identities and batch prevalidation; retains the public review adapter |
+| `cli/src/lifecycle_plan/configuration.rs` | Private configuration revisions and file rechecks after lifecycle lock waits |
 | `cli/src/lifecycle_plan/render.rs`, `render/` | Pure Plan display facade with built-in install summaries and compact/detailed/bootstrap layouts, conservative permission summaries, code-boundary review and semantic labels |
 | `cli/src/lifecycle_plan/prepared.rs` | Private reviewed-request handoffs, named three-domain upgrade prevalidation and consuming typed report execution; Core retains fresh approval checks |
 | `cli/src/lifecycle_plan/prepared/tests.rs` | Batch shape/domain rejection before capture, all-domain prevalidation before execution and apply-time revalidation regressions |

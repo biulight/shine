@@ -122,7 +122,10 @@ fi
         command
     }
     fn interactive(&self, block: bool) -> (Output, String) {
-        self.interactive_command(self.command(&["task", "list"], block))
+        self.interactive_command(self.command(
+            &["task", "save", "notice", "--force", "--", "fixture"],
+            block,
+        ))
     }
     fn interactive_command(&self, mut command: Command) -> (Output, String) {
         use std::io::Read;

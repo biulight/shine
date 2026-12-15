@@ -13,25 +13,25 @@ impl Config {
         self.write_table(self.serialize_table_for_save()?).await
     }
 
-    /// A project link owns both the source and its mode, even if either matches an inherited value.
     pub(crate) async fn save_preset_link(
         &self,
         link: Option<(&Path, ExternalShellMode)>,
     ) -> Result<bool> {
+        anyhow::ensure!(
+            !self.is_project_config,
+            "preset links require user settings"
+        );
         let mut table = self.serialize_table_for_save()?;
         if let Some((path, mode)) = link {
             let same_source = table.contains_key("presets_dir")
                 && self.presets_dir_override.as_deref() == Some(path);
-            if same_source
-                && self.external_shell_mode == mode
-                && (!self.is_project_config || table.contains_key("external_shell_mode"))
-            {
+            if same_source && self.external_shell_mode == mode {
                 return Ok(false);
             }
             if !same_source {
                 table.insert("presets_dir".into(), toml::Value::try_from(path)?);
             }
-            if self.is_project_config || mode == ExternalShellMode::Live {
+            if mode == ExternalShellMode::Live {
                 table.insert("external_shell_mode".into(), toml::Value::try_from(mode)?);
             } else {
                 table.remove("external_shell_mode");
@@ -49,12 +49,13 @@ impl Config {
 
     /// Set a manual overlay, or remove the active file's overlay selection.
     pub(crate) async fn save_overlay_link(&self, directory: Option<&Path>) -> Result<bool> {
+        anyhow::ensure!(
+            !self.is_project_config,
+            "preset links require user settings"
+        );
         let mut table = self.serialize_table_for_save()?;
-        let mut changed = false;
-        if !self.is_project_config {
-            changed |= table.remove("presets_overlay_git").is_some();
-            changed |= table.remove("presets_overlay_git_branch").is_some();
-        }
+        let mut changed = table.remove("presets_overlay_git").is_some();
+        changed |= table.remove("presets_overlay_git_branch").is_some();
         if let Some(directory) = directory {
             let same_directory = match self.presets_overlay_dir_override.as_deref() {
                 Some(current) if table.contains_key("presets_overlay_dir") => {

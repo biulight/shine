@@ -129,7 +129,8 @@ or `shell/` prefix when category names conflict.
 
 Uninstall normally preserves user-modified files. Unchanged managed files are removed and available
 backups restored; JSON merge uninstall removes only managed keys. `--force` permits deleting local
-changes. Missing source code cannot run teardown scripts. See the App guide for recovery and cleanup.
+changes. Uninstall skips artifact teardown when the installation record cannot identify the original
+script. Review external resources separately before using `shine app artifact remove <CATEGORY>`. See the App guide for recovery and cleanup.
 
 An incomplete App or Shell uninstall returns a nonzero exit status, even if some removals succeeded;
 completed removals are not undone. Review the remaining conflicts before retrying. A successful
@@ -301,11 +302,9 @@ shine preset pull
 | `preset new` / `validate` / `lint` / `plan` / `test` | Scaffold, check metadata/code, simulate platform plans, and run preset tests without installing |
 | `preset pack` / `schema` / `migrate` | Package a category archive, inspect JSON report schemas, or migrate legacy metadata |
 
-`preset overlay info` reports the effective overlay, including a project's local overlay in
-preference to an inherited Git overlay. With a project configuration, `SHINE_CONFIG_DIR` alone
-does not override a directory selected by `preset link`; `SHINE_PRESETS` still takes priority.
-`preset unlink` removes the saved setting. Environment overrides and inherited settings still
-apply, so the next run may continue to use an external presets directory.
+Linking, unlinking, inspecting and pulling presets always use your user configuration.
+`preset unlink` preserves the source files. Check `SHINE_PRESETS` and `SHINE_CONFIG_DIR`
+if Shine still selects an external directory.
 Use `validate`, `lint`, `plan`, and `test` before distributing a Preset. These commands inspect
 it without installing it. Use `migrate --dry-run` to preview metadata changes, then review and
 confirm before applying them. For a Git-managed overlay, migrate and validate its upstream checkout,
@@ -333,7 +332,7 @@ shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> \
   --output <FILE> [--include-secrets] [--force] [--dry-run]
 shine env workspace export --format files [--workspace <FILE>] --mode <MODE> \
   --file-group <NAME>... [--secret-broker] [--dry-run]
-shine env proxy install <COMMAND> --with <KEY[=ALIAS]>... [--project]
+shine env proxy install <COMMAND> --with <KEY[=ALIAS]>...
 shine env proxy list
 shine env proxy uninstall <COMMAND>
 shine env proxy enable <COMMAND> [--project]

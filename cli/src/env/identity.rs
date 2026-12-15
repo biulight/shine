@@ -49,11 +49,10 @@ pub async fn handle_phone_identity_init(
     adb_serial: Option<&str>,
 ) -> Result<()> {
     ensure_phone_supported(std::env::consts::OS)?;
-    if config.project_overrides_age_identities() {
-        bail!(
-            "the active project explicitly overrides age identity configuration; remove or update that project override before pairing a phone-backed identity"
-        );
-    }
+    anyhow::ensure!(
+        !config.is_project_config(),
+        "phone pairing requires user settings"
+    );
     if recipient_type == PhoneRecipientType::Tag {
         crate::secret::preflight_age().await?;
     }
@@ -242,6 +241,10 @@ fn touch_id_keygen_args(access_control: &str, output_path: &Path) -> Vec<OsStrin
 
 pub async fn handle_identity_list(config: &Config) -> Result<()> {
     let identities = config.resolved_age_identities();
+    anyhow::ensure!(
+        identities.iter().all(|path| path.is_absolute()),
+        "relative age identity requires review; set an absolute user path before listing identities"
+    );
     if identities.is_empty() {
         println!(
             "{}",

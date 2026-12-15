@@ -1116,22 +1116,9 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 
     pub(in crate::runtime) async fn remove_empty_shell_roots(
         &self,
-        categories: &BTreeSet<String>,
-        mut directories: BTreeSet<PathBuf>,
         removed: &[PathBuf],
     ) -> Result<()> {
-        let root = self.context().presets_dir.join("shell");
-        directories.extend(categories.iter().map(|name| root.join(name)));
-        for file in removed {
-            directories.extend(
-                file.ancestors()
-                    .skip(1)
-                    .take_while(|dir| dir.starts_with(&root))
-                    .map(Path::to_owned),
-            );
-        }
-        directories.insert(root);
-        directories.insert(self.context().bin_dir.clone());
+        let directories = self.shell_cleanup_dirs(removed);
         // Children sort after their ancestors. A concurrent insertion makes removal a no-op.
         for dir in directories.into_iter().rev() {
             self.host()
@@ -1144,6 +1131,20 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 }
 
 impl<H> CoreRuntime<H> {
+    pub(in crate::runtime) fn shell_cleanup_dirs(&self, removed: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let root = self.context().presets_dir.join("shell");
+        let mut directories = BTreeSet::from([self.context().bin_dir.clone()]);
+        for file in removed {
+            directories.extend(
+                file.ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.starts_with(&root))
+                    .map(Path::to_owned),
+            );
+        }
+        directories
+    }
+
     pub(crate) fn effective_shell_cache_logicals(
         &self,
         category: &ShellCategory,

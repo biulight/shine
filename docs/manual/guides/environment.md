@@ -50,6 +50,9 @@ file supplies the effective value. Use `--reveal` only in a trusted terminal; it
 secrets. Injection prefers `KEY_SECRET` over `KEY`, so changing a plaintext value may not change
 what a command receives.
 
+The user preset catalog supplies fallback descriptions and sensitive flags even inside a
+project. A legacy project catalog can still hide additional values.
+
 If `env list` reports that it cannot read the preset catalog (`env.toml`), restore access to the
 reported file or its overlay directory and retry.
 
@@ -81,6 +84,15 @@ Write targets depend on options and cwd, independently of the effective source:
 Choose one scope: `--global`, `--project`, or `--overlay`. Add `--env-file` when you want that
 scope's environment file; for `--overlay` it is optional because both forms use the same file.
 In scripts, select the destination explicitly instead of depending on the working directory.
+
+Use `--global` to edit user settings even when the current project configuration is broken.
+With `env secret encrypt --global --from KEY`, Shine reads `KEY` and the default encryption
+settings from the user layers only. If the key exists only in the project, encryption stops
+before calling the backend. To supply a value explicitly, use stdin with `--global --set KEY_SECRET`.
+
+After a global edit, check the global result first. A separate warning that project overrides
+could not be verified means the edit was saved. Fix the project and run `shine env explain KEY`
+to check what applies there.
 
 If a higher-priority file overrides the key, a write without target options is refused. Use
 `shine env explain KEY` to locate the effective value, then choose the intended write target.
@@ -142,6 +154,10 @@ Use `--with` to provide values without changing the current terminal or creating
 Each key prefers `<KEY>_SECRET` and falls back to plaintext `<KEY>`. The name after `=` is the child
 process variable. Explicit `--with` values override the current process and workspace.
 
+Shine stops at the nearest `shine.workspace.toml`. If it is unreadable, a directory, or a broken
+link, fix that entry or select the intended file with `--workspace <FILE>`. Shine will not
+silently use a parent workspace.
+
 `--no-workspace` skips `shine.workspace.toml` discovery completely and merges only the current
 process and explicit `--with` values. It cannot be combined with `--workspace` or `--mode`.
 
@@ -185,7 +201,7 @@ exists. Your terminal's environment stays unchanged. Repeat `--with` for more va
 
 The wrapper keeps using the Shine configuration directory chosen at installation, even if you
 later change `SHINE_CONFIG_DIR`. Re-run `env proxy install` to use another configuration directory.
-Project rules still follow the directory where you run the command.
+Project restrictions follow the directory where you run the command.
 
 An installed proxy is command-wide, not subcommand-specific. If you deliberately proxy Cargo,
 disable injection until it is needed:
@@ -210,27 +226,28 @@ Shine preserves conflicting files during installation or removal. Inspect report
 retrying. If an operation fails or is interrupted, check the wrapper and configuration before using
 it again; do not assume recovery completed.
 
-Rules default to global `~/.shine/config.toml`. Inside a project with `shine.config.toml`, add
-`--project` to scope the rule; a project rule for the same command overrides the global one.
-Outside that project, the global rule applies if present; otherwise the command runs without
-injected values:
-
-```bash
-shine env proxy install gh --with GH_TOKEN --project
-shine env proxy list
-```
-
-Disable injection temporarily while retaining the wrapper; the command will run without injected values:
+Installations and mappings belong to the user configuration. The old `install --project`
+option is no longer accepted. For a one-time project mapping, use `shine env run --with`
+with the verified executable's full path so you avoid calling its wrapper.
 
 | Operation | Command |
 | --- | --- |
-| Disable the proxy | `shine env proxy disable gh` |
-| Enable the proxy | `shine env proxy enable gh` |
-| Disable the project proxy | `shine env proxy disable gh --project` |
+| Inspect rules from the current directory | `shine env proxy list` |
+| Disable injection for this user | `shine env proxy disable gh` |
+| Enable the user rule | `shine env proxy enable gh` |
+| Keep injection off in the current project | `shine env proxy disable gh --project` |
 
-Without `--project`, enable/disable changes the global rule even inside a project. A project rule
-can still override it. If Shine reports that the rule was saved but its effective state could not
-be verified, inspect the configuration and run `shine env proxy list` again.
+A project restriction stays in effect when you enable the user rule. During migration,
+`disable --project` records a disabled entry compatible with older versions.
+`enable --project` cannot clear that entry. For a temporary pause you can reverse from the
+CLI, use the user switch. If a saved change cannot be verified, inspect the files and run
+`shine env proxy list` again.
+
+If a command is blocked, check for duplicate rules in each file, enabled project mappings,
+or a project overlay that used to supply credentials. On Windows, also check names that
+differ only in case. Before removing a project setting, verify the executable, mapping
+and credential source. Removing it could expose a personal credential. For age or hybrid
+secrets, review any project identity overrides and use absolute user identity paths.
 
 Uninstall the command proxy and its global rule when no longer needed:
 
@@ -469,8 +486,8 @@ or a discovery error, resolve it before retrying. Do not start another pairing t
 interrupted setup; follow the plugin's `setup --resume` or `setup --cleanup` instructions.
 
 After fingerprint confirmation, Shine adds the identity path to the user's global `age_identities`.
-If the current project overrides `age_identity` or `age_identities`, resolve that override before
-pairing. If pairing succeeds but saving configuration fails, use the configuration printed by
+Pairing and `shine env secret identity list` use user settings. Use absolute identity paths.
+A legacy project identity override can still affect decryption inside that project. If pairing succeeds but saving configuration fails, use the configuration printed by
 Shine; the pairing remains active.
 
 The command does not change `secret_backend` or add recipients. Put the printed recipient and your

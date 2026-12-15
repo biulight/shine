@@ -314,7 +314,7 @@ mod tests {
         unsafe { std::env::remove_var("SHINE_PRESETS") };
         std::env::set_current_dir(&child_dir).unwrap();
 
-        let config = Config::load_or_init().await.unwrap();
+        let config = Config::load_read_only().await.unwrap();
 
         assert_eq!(config.env["HTTP_PROXY_PORT"], "3333");
         assert_eq!(config.env["CONFIG_ONLY"], "config");

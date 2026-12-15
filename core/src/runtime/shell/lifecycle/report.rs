@@ -113,11 +113,11 @@ pub(super) fn shell_removal_report(
         cache,
         profile,
         target_states,
-        categories_removed,
+        cache_categories,
     } = applied;
     let mut lifecycle = LifecycleResultV1::new(LifecycleOperation::Uninstall, dry_run);
     for (category, command, managed, foreign) in target_states {
-        let category_removed = categories_removed.contains(&category);
+        let category_removed = cache_categories.contains(&category);
         let mut effects = Vec::new();
         if managed {
             effects.push(if dry_run {

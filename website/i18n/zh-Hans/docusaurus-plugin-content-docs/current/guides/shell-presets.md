@@ -85,9 +85,9 @@ shine shell recover
 卸载前同样需要审阅并确认计划。按命令卸载会保留同类别中其他已安装命令及它们需要的共享文件。
 外部预设源目录和 `~/.shine/config.toml` 始终保留；Shell 配置中的其他内容也会保留。
 
-不指定目标的 `shine shell uninstall` 会卸载全部 Shell 预设，并清理剩余的受管启动配置和整个
-内部 Shell 缓存，包括你额外放入缓存的文件。指定类别或命令时，额外缓存文件会保留。
-请先用 `shine shell uninstall --dry-run` 核对范围。
+不指定目标的 `shine shell uninstall` 会卸载全部已安装的 Shell 预设，并清理剩余的受管启动配置。
+在内部 Shell 缓存中，Shine 仅清理与安装记录和内置预设核对一致且未经修改的脚本。
+修改过的脚本、额外文件和无法核实的副本会保留。请先用 `shine shell uninstall --dry-run` 核对范围。
 
 卸载和恢复不需要先授权被移除的代码。旧脚本若仍使用 `--purge`，请按
 [升级与迁移](./upgrading.md#upgrade-to-shine-26)移除该选项。

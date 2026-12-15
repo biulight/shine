@@ -49,7 +49,6 @@ struct PreparedShellRemoval {
     legacy_launcher_removals: Vec<ShellLegacyLauncherRemoval>,
     legacy_targets: Vec<String>,
     rendered_removals: Vec<ShellRenderedFileRemoval>,
-    cache_dirs: BTreeSet<PathBuf>,
     cache_removals: Vec<ShellCacheRemoval>,
     snapshot_removals: Vec<ShellSnapshotRemoval>,
     profile_reconciliations: Vec<ShellProfileReconciliation>,
@@ -59,11 +58,10 @@ struct AppliedShellRemoval {
     cache: ShellCacheReport,
     profile: Option<ShellProfileRemoval>,
     target_states: Vec<(String, String, bool, bool)>,
-    categories_removed: BTreeSet<String>,
+    cache_categories: BTreeSet<String>,
 }
 
 struct RemovedShellTrees {
-    cache_dirs: BTreeSet<PathBuf>,
     cache_removals: Vec<ShellCacheRemoval>,
     snapshot_removals: Vec<ShellSnapshotRemoval>,
 }

@@ -197,14 +197,16 @@ fn migration_description(kind: &str, path: &Path, age_count: usize) -> String {
     description
 }
 
-fn config_migration_paths(config: &Config) -> Vec<PathBuf> {
-    let mut paths = BTreeSet::from([config.config_path().to_path_buf()]);
-    if let Ok(current_dir) = std::env::current_dir()
-        && let Some(project) = crate::config::find_project_config(&current_dir)
-    {
+fn config_migration_paths(config: &Config) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    if crate::config::ConfigInput::is_present(config.config_path())? {
+        paths.insert(config.config_path().to_owned());
+    }
+    let current_dir = std::env::current_dir().context("resolving current directory")?;
+    if let Some(project) = crate::config::find_project_config(&current_dir)? {
         paths.insert(project.path);
     }
-    paths.into_iter().filter(|path| path.is_file()).collect()
+    Ok(paths)
 }
 
 struct RecipientTarget {
@@ -217,7 +219,7 @@ async fn inspect_recipient_targets(
     config: &Config,
     workspace: Option<PathBuf>,
 ) -> Result<Vec<RecipientTarget>> {
-    let configs = config_migration_paths(config)
+    let configs = config_migration_paths(config)?
         .into_iter()
         .map(|path| (RecipientFile::Config, path));
     let workspace = workspace.map(|path| (RecipientFile::Workspace, path));

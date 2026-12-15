@@ -152,6 +152,11 @@ secrets. Inspection (`--secret-broker-inspect`) and enrollment (`--secret-broker
 separate sessions and cannot be combined with it or with each other. All broker modes require a
 macOS/Linux (POSIX) remote; they cannot be combined with `--remote-shell windows`.
 
+If `--secret-broker` reports a legacy project identity override, review `age_identity`
+and `age_identities` in the local project's `shine.config.toml`. Verify the intended user
+identities before removing an obsolete override, even an empty list. This check also
+applies to sessions that only serve Workspace or file requests.
+
 The examples below cover each workflow. For the complete option list, run `shine ssh --help`.
 
 ### Use a local secret for one command

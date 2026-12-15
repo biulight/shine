@@ -199,7 +199,7 @@ struct Cleanup {
     keep_shell: bool,
     protected_copies: Vec<PathBuf>,
     copies: Vec<receipt::CopyReceipt>,
-    config_edits: Vec<(PathBuf, String, String)>,
+    config_edit: Option<(PathBuf, String, String)>,
 }
 
 fn regular_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -360,31 +360,28 @@ impl Cleanup {
         {
             env::broker::load_store(config).await?;
         }
-        let mut config_edits = Vec::new();
-        let mut paths = vec![config.config_path().to_owned(), config.global_config_path()];
-        paths.sort();
-        paths.dedup();
-        for path in paths.into_iter().filter(|_| !copies.is_empty()) {
-            if let Some(bytes) = regular_bytes(&path)? {
-                let mut doc: toml_edit::DocumentMut = std::str::from_utf8(&bytes)?
-                    .parse()
-                    .map_err(crate::config::config_parse_error)?;
-                if let Some(dest) = doc
-                    .get("self_install_dest")
-                    .and_then(toml_edit::Item::as_str)
-                    && let Some(dir) = path.parent()
-                    && receipt::contains_destination(
-                        &copies,
-                        &crate::config::resolve_config_path(Path::new(dest), dir),
-                    )
-                {
-                    doc.remove("self_install_dest");
-                    config_edits.push((
-                        path,
-                        shine_core::digest::sha256_hex(&bytes),
-                        doc.to_string(),
-                    ));
-                }
+        let path = config.global_config_path();
+        let mut config_edit = None;
+        if !copies.is_empty()
+            && let Some(bytes) = regular_bytes(&path)?
+        {
+            let mut doc: toml_edit::DocumentMut = std::str::from_utf8(&bytes)?
+                .parse()
+                .map_err(crate::config::config_parse_error)?;
+            if let Some(dest) = doc
+                .get("self_install_dest")
+                .and_then(toml_edit::Item::as_str)
+                && receipt::contains_destination(
+                    &copies,
+                    &crate::config::resolve_config_path(Path::new(dest), config.shine_dir()),
+                )
+            {
+                doc.remove("self_install_dest");
+                config_edit = Some((
+                    path,
+                    shine_core::digest::sha256_hex(&bytes),
+                    doc.to_string(),
+                ));
             }
         }
         Ok(Self {
@@ -396,7 +393,7 @@ impl Cleanup {
             keep_shell,
             protected_copies,
             copies,
-            config_edits,
+            config_edit,
         })
     }
     fn display(&self) {
@@ -435,7 +432,7 @@ impl Cleanup {
                 show(p)
             );
         }
-        for (p, _, _) in &self.config_edits {
+        if let Some((p, _, _)) = &self.config_edit {
             println!("Clear the recorded self_install_dest in {}", show(p));
         }
         for c in &self.copies {
@@ -460,7 +457,7 @@ impl shine_core::runtime::SelfUninstallCheck<RealHost> for Cleanup {
         runtime: &'a CoreRuntime<RealHost>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let config = Config::load_read_only().await?;
+            let config = Config::load_user_read_only().await?;
             let os = sys::detect_os_id().await?;
             ensure!(
                 !self.keep_shell
@@ -537,9 +534,10 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         std::env::var("SUDO_USER").map_or(true, |u| u == "root" || u.is_empty()),
         "run self uninstall as the installation user; domain operations request elevation separately"
     );
-    let mut config = Config::load_read_only().await?;
+    // Point to the owning recovery command even if ordinary loading would fail.
+    check_recovery(&Config::for_user_registry())?;
+    let mut config = Config::load_user_read_only().await?;
     config.defer_shell_loaders = true;
-    check_recovery(&config)?;
     let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     let os = sys::detect_os_id().await?;
     let preview = Cleanup::capture(&config, &runtime, &os).await?;
@@ -592,6 +590,10 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         return Ok(());
     }
     let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
+    if !work.proxies.is_empty() {
+        config = env::proxy::reload_after_removal(config, &work.proxies).await?;
+        config.defer_shell_loaders = true;
+    }
     if legacy {
         confirm_removal("Remove the displayed legacy service?", yes)?;
         legacy_serve::handle_uninstall().await?;
@@ -656,11 +658,11 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             );
         }
         let _account_guard = runtime.lock_account_sys_profile().await?;
-        let mut config_guards = Vec::new();
-        for (path, _, _) in &cleanup.config_edits {
-            config_guards.push(crate::config::env_write::lock_target(path).await?);
-        }
-        let mut current_config = Config::load_read_only().await?;
+        let _config_guard = match &cleanup.config_edit {
+            Some((path, _, _)) => Some(crate::config::env_write::lock_target(path).await?),
+            None => None,
+        };
+        let mut current_config = Config::load_user_read_only().await?;
         current_config.defer_shell_loaders = true;
         ensure!(
             current_config.shine_dir() == config.shine_dir(),
@@ -690,7 +692,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             verify_file(path, hash)?;
             std::fs::remove_file(path).with_context(|| format!("removing {}", show(path)))?;
         }
-        for (path, hash, text) in &cleanup.config_edits {
+        if let Some((path, hash, text)) = &cleanup.config_edit {
             verify_file(path, hash)?;
             rewrite_existing(path, text.as_bytes(), true).await?;
         }

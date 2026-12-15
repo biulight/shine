@@ -551,6 +551,7 @@ where
         } else {
             None
         };
+        self.verify_configuration().await?;
         let plan = self
             .plan_sys_operation_recovery_from_journal(journal, journal_bytes)
             .await?;
@@ -559,6 +560,7 @@ where
             bail!("Sys recovery Plan is blocked");
         }
         let _guard = self.host().acquire_privileged_operation().await?;
+        self.verify_configuration().await?;
         let (mut journal, _) = load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .context("no interrupted Sys operation is available for recovery")?;

@@ -338,6 +338,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _guard = self.acquire_sys_lifecycle_operation().await?;
         let _account_guard = self.lock_account_sys_profile().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_sys_init(request.clone()).await?)?;
         for requirement in self.sys_base_profile_requirements(&request.os_id)? {
             if !self.trust_decision(&requirement).is_trusted() {

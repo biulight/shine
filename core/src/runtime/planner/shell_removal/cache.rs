@@ -5,7 +5,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_shell_category_cache_removal(
         &self,
         category: &str,
+        manifest: &ShellManifest,
         planning: &mut ShellPlanning,
+        cache_files: &mut Vec<PathBuf>,
     ) -> Result<()> {
         let ShellPlanning {
             state,
@@ -14,46 +16,29 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             typed_launcher_transaction,
             claims,
         } = planning;
-        let prefix = format!("shell/{category}/");
         let mut paths = Vec::new();
-        let mut file_count = 0usize;
         let mut blocked = false;
-        for logical in self
-            .presets()
-            .paths()
-            .filter(|logical| logical.starts_with(&prefix))
-        {
-            let destination = self.context().presets_dir.join(logical);
-            let metadata = self.host().metadata(&destination).await;
-            match metadata {
-                Err(error) if error.is_not_found() => continue,
-                Ok(metadata) if metadata.kind == FileKind::File => {}
-                Ok(_) => {
-                    blocked = true;
-                    continue;
-                }
-                Err(error) => {
-                    return Err(error.into_anyhow("inspecting Shell cache removal"));
-                }
-            }
+        let files = self.removable_shell_cache(category, manifest).await?;
+        let file_count = files.len();
+        for (index, (destination, _)) in files.into_iter().enumerate() {
+            cache_files.push(destination.clone());
             let rollback = managed_file_rollback_path(&destination);
             capture_path_state(
                 self.host(),
                 state,
-                format!("shell-cache-remove:{category}:{file_count}"),
+                format!("shell-cache-remove:{category}:{index}"),
                 &destination,
             )
             .await?;
             capture_path_state(
                 self.host(),
                 state,
-                format!("shell-cache-remove-rollback:{category}:{file_count}"),
+                format!("shell-cache-remove-rollback:{category}:{index}"),
                 &rollback,
             )
             .await?;
             paths.extend([destination.clone(), rollback.clone()]);
             blocked |= path_exists(self.host(), &rollback).await?;
-            file_count += 1;
             for (access, path) in [
                 (FilesystemAccessV1::Remove, &destination),
                 (FilesystemAccessV1::Write, &rollback),

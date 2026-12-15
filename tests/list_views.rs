@@ -82,6 +82,15 @@ impl Fixture {
         command.args(args);
         self.run_command(command)
     }
+    fn run_implicit(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
+        self.configure_command(&mut command)
+            .env_remove("SUDO_USER")
+            .env_remove("SHINE_CONFIG_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    }
     fn run_command(&self, mut command: Command) -> Output {
         self.configure_command(&mut command).output().unwrap()
     }
@@ -1296,10 +1305,15 @@ fn app_and_trust_hints_preserve_literal_category_arguments() {
                 category,
             ],
         );
-        assert_hint_argv(
-            hint(&text, "manual: ", ")"),
-            &["shine", "app", "artifact", "remove", category],
+        assert!(
+            text.contains("app_artifact_teardown_unverified"),
+            "{removed:?}"
         );
+        assert!(
+            String::from_utf8_lossy(&removed.stderr).contains("Review external state manually"),
+            "{removed:?}"
+        );
+        assert!(!text.contains("manual: shine app artifact remove"));
         assert_eq!(
             fs::read(fixture.0.join("destination/config.txt")).unwrap(),
             b"user edit\n"
@@ -2880,8 +2894,17 @@ fn shell_catalog_uses_active_overlay_in_both_base_modes() {
         let config = fixture.0.join(if external {
             "state/config.toml"
         } else {
-            "shine.config.toml"
+            "home/.shine/config.toml"
         });
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(fixture.0.join("shine.config.toml"), "bad=[").unwrap();
+        let run = |args: &[&str]| {
+            if external {
+                fixture.run(args)
+            } else {
+                fixture.run_implicit(args)
+            }
+        };
         if external {
             let proxy = fixture.0.join("state/presets/shell/proxy");
             fs::create_dir_all(&proxy).unwrap();
@@ -2927,7 +2950,7 @@ fn shell_catalog_uses_active_overlay_in_both_base_modes() {
             );
             fs::write(&config, &config_text).unwrap();
             for args in [vec!["shell", "list"], vec!["list", "--available", "shell"]] {
-                let output = fixture.run(&args);
+                let output = run(&args);
                 success(&output);
                 let text = stdout(&output);
                 assert_eq!(text.contains("review-extra"), with_overlay, "{output:?}");
@@ -2944,7 +2967,7 @@ fn shell_catalog_uses_active_overlay_in_both_base_modes() {
                     vec!["shell", "info", "review-extra"],
                     vec!["shell", "install", "review-extra", "--dry-run"],
                 ] {
-                    let output = fixture.run(&args);
+                    let output = run(&args);
                     success(&output);
                     assert!(
                         stdout(&output).contains(if args[2] == "proxy" {
@@ -2957,7 +2980,7 @@ fn shell_catalog_uses_active_overlay_in_both_base_modes() {
                 }
             }
             assert_eq!(fs::read_to_string(&config).unwrap(), config_text);
-            assert!(!fixture.0.join("state/shell-manifest.toml").exists());
+            assert!(!config.with_file_name("shell-manifest.toml").exists());
         }
     }
 }
@@ -2980,11 +3003,16 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
         (None, "trust store must be a regular file"),
     ] {
         let fixture = Fixture::new();
-        let project = fixture.0.join("shine.config.toml");
-        let project_text = "schema_version = 2\n";
-        fs::write(&project, project_text).unwrap();
+        fs::rename(fixture.0.join("state"), fixture.0.join("home/.shine")).unwrap();
+        fs::write(fixture.0.join("shine.config.toml"), "broken=[").unwrap();
+        let user_config = fixture.0.join("home/.shine/config.toml");
+        let user_text = "schema_version = 2\n";
+        fs::write(&user_config, user_text).unwrap();
         let commands = [vec!["shell", "list"], vec!["list", "--available", "shell"]];
-        let baseline: Vec<_> = commands.iter().map(|args| fixture.run(args)).collect();
+        let baseline: Vec<_> = commands
+            .iter()
+            .map(|args| fixture.run_implicit(args))
+            .collect();
         for output in &baseline {
             success(output);
             assert!(
@@ -2992,7 +3020,7 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
                 "{output:?}"
             );
         }
-        let trust = fixture.0.join("state/trust.toml");
+        let trust = fixture.0.join("home/.shine/trust.toml");
         if let Some(contents) = contents {
             fs::write(&trust, contents).unwrap();
             #[cfg(unix)]
@@ -3004,14 +3032,14 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
             fs::create_dir(&trust).unwrap();
         }
         for (args, baseline) in commands.iter().zip(baseline) {
-            let output = fixture.run(args);
+            let output = fixture.run_implicit(args);
             success(&output);
             assert_eq!(output.stdout, baseline.stdout, "{output:?}");
             assert_eq!(output.stderr, baseline.stderr, "{output:?}");
         }
-        assert_eq!(fs::read_to_string(&project).unwrap(), project_text);
+        assert_eq!(fs::read_to_string(&user_config).unwrap(), user_text);
 
-        let overview = fixture.run(&["list", "--available"]);
+        let overview = fixture.run_implicit(&["list", "--available"]);
         assert_eq!(overview.status.code(), Some(1));
         assert!(stdout(&overview).contains("Shell Preset Categories"));
         assert!(!stdout(&overview).contains("App Preset Categories"));
@@ -3021,12 +3049,12 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
         let overlay = fixture.0.join("overlay");
         fs::create_dir(&overlay).unwrap();
         for source in [
-            "presets_overlay_dir = 'overlay'",
-            "presets_dir = 'state/presets'",
+            "presets_overlay_dir = '../../overlay'",
+            "presets_dir = 'presets'",
         ] {
-            fs::write(&project, format!("{project_text}{source}\n")).unwrap();
+            fs::write(&user_config, format!("{user_text}{source}\n")).unwrap();
             for args in &commands {
-                let output = fixture.run(args);
+                let output = fixture.run_implicit(args);
                 assert_eq!(output.status.code(), Some(1), "{output:?}");
                 assert!(
                     String::from_utf8_lossy(&output.stderr).contains(error),
@@ -3042,8 +3070,8 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
                 );
             }
         }
-        fs::write(&project, project_text).unwrap();
-        let install = fixture.run(&["shell", "install", "proxy", "--yes"]);
+        fs::write(&user_config, user_text).unwrap();
+        let install = fixture.run_implicit(&["shell", "install", "proxy", "--yes"]);
         assert_eq!(install.status.code(), Some(1), "{install:?}");
         assert!(
             String::from_utf8_lossy(&install.stderr).contains(error),
@@ -3053,7 +3081,7 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
             !String::from_utf8_lossy(&install.stderr).contains("TRUST_DOCUMENT_CANARY"),
             "{install:?}"
         );
-        assert!(!fixture.0.join("state/shell-manifest.toml").exists());
+        assert!(!fixture.0.join("home/.shine/shell-manifest.toml").exists());
         if let Some(contents) = contents {
             assert_eq!(fs::read_to_string(&trust).unwrap(), contents);
         } else {

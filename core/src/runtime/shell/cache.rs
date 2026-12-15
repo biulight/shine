@@ -1,6 +1,73 @@
 //! Embedded source selection and ordered transactional cache preparation.
 use super::*;
 
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    /// A 2.x external checkout can occupy the Embedded cache path. Only a
+    /// snapshot receipt naming this exact source, with unchanged installed
+    /// bytes matching the bundle, permits removal. Never infer ownership of
+    /// metadata, helpers or adjacent files from a category name.
+    pub(in crate::runtime) async fn removable_shell_cache(
+        &self,
+        category: &str,
+        manifest: &ShellManifest,
+    ) -> Result<Vec<(PathBuf, ShellFileIdentityV1)>> {
+        let mut files = Vec::new();
+        let prefix = format!("shell/{category}/");
+        let root = &self.context().presets_dir;
+        'source: for (logical, file) in self.presets().effective_files().filter(|(p, file)| {
+            p.starts_with(&prefix)
+                && file.origin.source_kind == crate::runtime::PresetSourceKind::Embedded
+        }) {
+            let expected = &file.bytes;
+            let destination = root.join(logical);
+            let hash = crate::install::hash_content(expected);
+            if !manifest.entries.iter().any(|entry| {
+                entry.category == category
+                    && entry.mode == ExternalShellMode::Snapshot
+                    && entry.source_path == destination
+                    && entry.content_hash == hash
+            }) {
+                continue;
+            }
+            let parents = destination
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(root))
+                .collect::<Vec<_>>();
+            for parent in parents.into_iter().rev() {
+                match self.host().metadata(parent).await {
+                    Ok(meta) if meta.kind == FileKind::Directory => {}
+                    Ok(_) => continue 'source,
+                    Err(e) if e.is_not_found() => continue 'source,
+                    Err(e) => return Err(e.into_anyhow("checking Shell cache parent")),
+                }
+            }
+            let meta = match self.host().metadata(&destination).await {
+                Ok(meta) if meta.kind == FileKind::File => meta,
+                Ok(_) => continue,
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e.into_anyhow("checking Shell cache source")),
+            };
+            if self
+                .host()
+                .read(&destination)
+                .await
+                .map_err(|e| e.into_anyhow("reading Shell cache source"))?
+                == *expected
+            {
+                files.push((
+                    destination,
+                    ShellFileIdentityV1 {
+                        content_hash: hash,
+                        unix_mode: meta.unix_mode,
+                    },
+                ));
+            }
+        }
+        Ok(files)
+    }
+}
+
 impl<H: FileSystemHost> CoreRuntime<H> {
     pub(super) async fn planned_embedded_shell_source(
         &self,

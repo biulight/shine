@@ -263,6 +263,12 @@ enum SecretFileAccess {
     Provider(std::sync::Arc<dyn secret_files::SecretFileProvider>),
 }
 
+/// Revalidate frontend-owned configuration after waiting for lifecycle locks.
+/// A successful check still requires Core's ordinary plan and permission validation.
+pub trait ConfigurationCheck: Send + Sync {
+    fn verify(&self) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+}
+
 /// Recheck the frontend's approved installation inventory under the Shell transaction locks.
 pub trait SelfUninstallCheck<H>: Send + Sync {
     fn check<'a>(
@@ -279,6 +285,7 @@ pub struct CoreRuntime<H> {
     pub(crate) operation_code_grants: Vec<crate::trust::TrustGrantV1>,
     secret_changes: std::sync::Mutex<std::collections::BTreeSet<String>>,
     secret_access: Option<SecretFileAccess>,
+    configuration_check: Option<Box<dyn ConfigurationCheck>>,
     self_uninstall_check: Option<Box<dyn SelfUninstallCheck<H>>>,
     host: H,
     installer_color: bool,
@@ -292,6 +299,7 @@ impl<H> CoreRuntime<H> {
         Self {
             operation_code_grants: Vec::new(),
             secret_access: None,
+            configuration_check: None,
             self_uninstall_check: None,
             secret_changes: std::sync::Mutex::new(Default::default()),
             analysis: CodeAnalysisSession::default(),
@@ -310,6 +318,18 @@ impl<H> CoreRuntime<H> {
     ) -> Self {
         self.secret_access = Some(SecretFileAccess::Provider(provider));
         self
+    }
+
+    pub fn with_configuration_check(mut self, check: Box<dyn ConfigurationCheck>) -> Self {
+        self.configuration_check = Some(check);
+        self
+    }
+
+    async fn verify_configuration(&self) -> anyhow::Result<()> {
+        if let Some(check) = &self.configuration_check {
+            check.verify().await?;
+        }
+        Ok(())
     }
 
     pub fn with_self_uninstall_check(mut self, check: Box<dyn SelfUninstallCheck<H>>) -> Self {

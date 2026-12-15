@@ -120,7 +120,7 @@ shine app artifact remove <APP_ID> [--yes] [--verbose]
 类别名称冲突时，使用 `app/` 或 `shell/` 前缀。
 
 卸载默认保留用户修改过的文件，删除未修改的受管文件并恢复可用备份；JSON 合并卸载只移除
-受管键。`--force` 允许删除本地修改。来源代码缺失时无法运行 teardown 脚本。
+受管键。`--force` 允许删除本地修改。安装记录无法确认原脚本时，卸载会跳过产物清理脚本。请先核对外部资源，再决定是否执行 `shine app artifact remove <CATEGORY>`。
 恢复与清理细节见 App 指南。
 
 App 或 Shell 卸载未完成时，即使部分删除已成功，也会返回非零退出码；已完成的删除不会撤销。
@@ -277,10 +277,8 @@ shine preset pull
 | `preset new` / `validate` / `lint` / `plan` / `test` | 创建脚手架、检查元数据与脚本、模拟平台计划、运行预设测试（不实际安装） |
 | `preset pack` / `schema` / `migrate` | 打包类别归档、查看 JSON 报告格式定义、迁移旧版元数据 |
 
-`preset overlay info` 展示实际生效的 overlay；项目的本地 overlay 优先于继承的 Git overlay。
-存在项目配置时，仅设置 `SHINE_CONFIG_DIR` 不会覆盖 `preset link` 选定的目录；
-`SHINE_PRESETS` 仍具有更高优先级。`preset unlink` 移除保存的设置，但环境覆盖和继承设置
-仍然适用，因此下次运行可能继续使用外部预设目录。
+预设链接、解除链接、查看和拉取始终使用用户配置。`preset unlink` 保留源文件。
+如果仍在使用外部目录，请检查 `SHINE_PRESETS` 和 `SHINE_CONFIG_DIR`。
 发布预设前使用 `validate`、`lint`、`plan` 和 `test`，这些命令检查预设但不会安装它。
 先用 `migrate --dry-run` 预览元数据变更，审阅并确认后再应用。Git 管理的 overlay 应在上游
 checkout 中迁移、验证并提交，推送后在各使用设备上运行 `shine preset pull`。
@@ -306,7 +304,7 @@ shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> \
   --output <FILE> [--include-secrets] [--force] [--dry-run]
 shine env workspace export --format files [--workspace <FILE>] --mode <MODE> \
   --file-group <NAME>... [--secret-broker] [--dry-run]
-shine env proxy install <COMMAND> --with <KEY[=ALIAS]>... [--project]
+shine env proxy install <COMMAND> --with <KEY[=ALIAS]>...
 shine env proxy list
 shine env proxy uninstall <COMMAND>
 shine env proxy enable <COMMAND> [--project]

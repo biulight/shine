@@ -58,18 +58,13 @@ When you want to stop using this overlay:
 shine preset overlay unlink
 ```
 
-Unlink removes overlay settings from the active configuration; it does not delete source files.
-Removing a project override can restore an inherited global overlay. Run `shine preset overlay info`
-to inspect the effective overlay afterward.
+Unlink removes the user setting and keeps the source files. The managed mirror directory
+remains reserved. Use a separate directory for a writable overlay.
 
 ### Mirror an overlay from Git
 
-Shine can manage a local mirror of a read-only overlay repository used by multiple devices:
-
-Git-managed overlays are global settings. Run the following commands outside any Shine project:
-neither the current directory nor its ancestors may contain a `shine.config.toml`.
-For a project-specific overlay, clone the repository yourself
-and use `shine preset overlay link <PATH>` from the project instead.
+To share a read-only overlay across devices, run these commands on each device.
+They change the user configuration even when run inside a project.
 
 ```bash
 shine preset overlay link --git https://example.com/team/shine-overlay.git --branch main
@@ -99,7 +94,8 @@ category). Without `--force`, existing regular files are preserved.
 
 - Use regular files for overrides. Export skips symbolic links inside the overlay and keeps any matching built-in file.
 - Both `preset copy` and `preset export` reject linked or special output files and linked subdirectories, including with `--force`. Choose an ordinary directory tree for the output.
-- If an export would overwrite an overlay source file, choose a separate output directory. If two overlay filenames collide on the destination filesystem, rename one or choose a destination that distinguishes their names.
+- Choose a different export directory if any file would overwrite an overlay source or land in the reserved mirror. Even with `--force`, exporting to the mirror’s parent stops if the export includes an `overlay/` subtree.
+- If two overlay filenames collide on the destination filesystem, rename one or choose a destination that distinguishes their names.
 
 </details>
 
@@ -113,7 +109,7 @@ SHINE_PRESETS=~/dotfiles/shine-presets shine preset export
 ```
 
 To stop using the external collection, run `shine preset unlink`. This removes the source setting,
-not its files or installed presets. Project inheritance and `SHINE_PRESETS` may still select another
+not its files or installed presets. `SHINE_CONFIG_DIR` and `SHINE_PRESETS` may still select another
 source; check `Preset Source` afterward.
 
 ### Choose how external shell presets are deployed
@@ -180,12 +176,11 @@ preset, test dependency loading with an empty Bun cache.
 
 ```bash
 cd ~/dotfiles/shine-presets
-shine init
+SHINE_PRESETS="$PWD" shine list --available
 ```
 
-This creates `shine.config.toml` and sets `presets_dir` to the current directory. Shine searches from
-the working directory upward for the nearest project configuration, so commands work in its
-subdirectories. Use `shine init --yes` in non-interactive scripts.
+This tries the source for one command. To save it as your user source, run `shine preset link .`.
+A project created with `shine init` does not select a preset source for installation.
 
 ## Pull Git-managed sources
 
@@ -197,8 +192,8 @@ For an external preset directory or manually linked overlay in Git, choose one p
 | Pull, then check for updates | `shine update --pull` |
 | Pull, then apply configuration updates | `shine upgrade --pull` |
 
-Git must be available in `PATH`. Commit or set aside your edits before pulling. Changes pulled
-into `shine.config.toml` also affect the following `update` or `upgrade`.
+Git must be available in `PATH`. Commit or set aside your edits before pulling. After pulling,
+`update` and `upgrade` reload user settings and the selected overlay's environment.
 
 If Shine uses `$SHINE_CONFIG_DIR/presets/` by default, it pulls that directory only when it
 can verify that the directory has its own Git worktree. Shine skips the enclosing repository

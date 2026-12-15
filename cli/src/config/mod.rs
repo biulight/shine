@@ -79,6 +79,32 @@ pub struct EnvProxyRule {
     pub enabled: bool,
 }
 
+impl EnvProxyRule {
+    pub(crate) fn matches_command(&self, command: &str, windows: bool) -> bool {
+        self.command == command || (windows && self.command.eq_ignore_ascii_case(command))
+    }
+
+    pub(crate) fn unique<'a>(rules: &'a [Self], command: &str) -> anyhow::Result<Option<&'a Self>> {
+        Self::unique_for_platform(rules, command, cfg!(windows))
+    }
+
+    fn unique_for_platform<'a>(
+        rules: &'a [Self],
+        command: &str,
+        windows: bool,
+    ) -> anyhow::Result<Option<&'a Self>> {
+        let mut matches = rules
+            .iter()
+            .filter(|rule| rule.matches_command(command, windows));
+        let first = matches.next();
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "ambiguous proxy rules; review duplicate entries for this command"
+        );
+        Ok(first)
+    }
+}
+
 fn default_env_proxy_enabled() -> bool {
     true
 }
@@ -238,6 +264,11 @@ pub struct Config {
     /// Command-specific, explicitly allow-listed secret injection rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_proxy: Vec<EnvProxyRule>,
+    /// Legacy project rules are restrictions only. Keep duplicates for conflict detection.
+    #[serde(skip)]
+    pub(crate) project_env_proxy: Vec<EnvProxyRule>,
+    #[serde(skip)]
+    project_overrides_overlay: bool,
     /// Per-variable descriptions read from detailed `[env]` entries.
     #[serde(skip)]
     pub env_descriptions: BTreeMap<String, String>,
@@ -374,6 +405,8 @@ impl Config {
             age_identities: Vec::new(),
             env: default_env_map(),
             env_proxy: Vec::new(),
+            project_env_proxy: Vec::new(),
+            project_overrides_overlay: false,
             env_descriptions: BTreeMap::new(),
             env_override_sources: BTreeMap::new(),
             env_description_sources: BTreeMap::new(),
@@ -464,6 +497,39 @@ impl Config {
         self.env_override_sources.get(key)
     }
 
+    /// Unlinking a checkout never turns its reserved location into a writable source.
+    pub(crate) fn check_manual_directory(&self, directory: &Path) -> anyhow::Result<()> {
+        self.check_manual_outputs(directory, std::iter::empty())
+    }
+
+    /// Only resolve the two roots. Export rejects interior links independently
+    /// and can supply the exact relative paths it will publish below the root.
+    pub(crate) fn check_manual_outputs<'a>(
+        &self,
+        directory: &Path,
+        mut outputs: impl Iterator<Item = &'a str>,
+    ) -> anyhow::Result<()> {
+        let key = |path: &Path| {
+            if cfg!(any(windows, target_os = "macos")) {
+                shine_core::runtime::secret_files::path_key(path)
+            } else {
+                path.to_path_buf()
+            }
+        };
+        let resolve =
+            |path: &Path| crate::persist::resolve_output_directory(&std::path::absolute(path)?);
+        let target = key(&resolve(directory)?);
+        let mirror = key(&resolve(&self.shine_dir().join("overlay"))?);
+        anyhow::ensure!(
+            !target.starts_with(&mirror)
+                && !mirror.strip_prefix(&target).is_ok_and(
+                    |relative| outputs.any(|file| key(Path::new(file)).starts_with(relative))
+                ),
+            "managed mirrors are read-only; choose a different directory"
+        );
+        Ok(())
+    }
+
     pub fn active_presets_overlay_dir(&self) -> Option<&Path> {
         self.presets_overlay_dir_override.as_deref().or_else(|| {
             self.managed_overlay_dir
@@ -473,24 +539,40 @@ impl Config {
     }
 
     pub(crate) fn checked_presets_overlay_dir(&self) -> anyhow::Result<Option<&Path>> {
-        use anyhow::Context;
         if let Some(dir) = self.presets_overlay_dir_override.as_deref() {
             return Ok(Some(dir));
         }
         let Some(dir) = self.managed_overlay_dir.as_deref() else {
             return Ok(None);
         };
-        // Only an unmaterialized checkout is optional. Opening an existing but
-        // broken root alias must report the same error as any manual overlay.
+        Ok(Self::managed_overlay_present(dir)?.then_some(dir))
+    }
+
+    /// Only an absent checkout permits using the remaining layers. Never
+    /// interpret a failed lookup or a replaced checkout as an empty overlay.
+    pub(crate) fn managed_overlay_present(dir: &Path) -> anyhow::Result<bool> {
+        use anyhow::Context;
+        let label = || crate::output::escape_controls(&dir.display().to_string());
         match std::fs::symlink_metadata(dir) {
-            Ok(_) => Ok(Some(dir)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "inspecting managed overlay {}",
-                    crate::output::escape_controls(&dir.display().to_string())
-                )
-            }),
+            Ok(metadata) => {
+                #[cfg(windows)]
+                let linked = {
+                    use std::os::windows::fs::MetadataExt;
+                    metadata.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let linked = metadata.file_type().is_symlink();
+                anyhow::ensure!(
+                    metadata.is_dir() && !linked,
+                    "managed overlay must be a regular directory: {}",
+                    label()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("inspecting managed overlay {}", label()))
+            }
         }
     }
 
@@ -637,6 +719,8 @@ impl Default for Config {
             age_identities: Vec::new(),
             env: BTreeMap::new(),
             env_proxy: Vec::new(),
+            project_env_proxy: Vec::new(),
+            project_overrides_overlay: false,
             env_descriptions: BTreeMap::new(),
             env_override_sources: BTreeMap::new(),
             env_description_sources: BTreeMap::new(),
@@ -671,6 +755,31 @@ pub(super) mod test_util {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_command_case_collisions_are_platform_specific() {
+        let rule = |command: &str, enabled| EnvProxyRule {
+            command: command.into(),
+            with: vec!["TOKEN".into()],
+            enabled,
+        };
+        let rules = [rule("Demo", true), rule("demo", false)];
+        for name in ["demo", "Demo", "DEMO"] {
+            assert!(EnvProxyRule::unique_for_platform(&rules, name, true).is_err());
+        }
+        assert_eq!(
+            EnvProxyRule::unique_for_platform(&rules, "Demo", false).unwrap(),
+            Some(&rules[0])
+        );
+        assert_eq!(
+            EnvProxyRule::unique_for_platform(&rules, "demo", false).unwrap(),
+            Some(&rules[1])
+        );
+        assert_eq!(
+            EnvProxyRule::unique_for_platform(&rules[1..], "DEMO", true).unwrap(),
+            Some(&rules[1])
+        );
+    }
 
     #[test]
     fn new_for_test_bin_dir_is_under_root() {

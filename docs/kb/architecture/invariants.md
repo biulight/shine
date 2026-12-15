@@ -33,9 +33,10 @@ bugs. Check this list before changing the modules named in each entry.
   golden reports come from the production validator, with only asserted temporary paths normalized.
   Do not retain independent scanners or report aggregation inside tests (ADR 0135).
   Asset copy/export and Config file/global-load tests call their production owners. Removal tests
-  use approved Shell uninstall. CLI uninstall always requests internal cleanup: extra cache-tree
-  files survive targeted Shell removal but are included in whole-shell cleanup. App cleanup removes
-  the selected internal category tree, or the entire App tree without a target. Only a reviewed empty App
+  use approved Shell uninstall. CLI cleanup preserves unverified preset files even for
+  whole-domain removal. App receipts cannot authorize cache deletion. Shell cleanup needs a
+  matching snapshot source path, receipt hash and Embedded bytes
+  ([ADR 0193](../decisions/0193-uninstall-cache-ownership.md)). Only a reviewed empty App
   manifest may be deleted after ordinary and secret receipts are exhausted and recovery is idle;
   protected/failed receipts retain the schema guard for retry.
   External preset sources remain preserved. Core retains its explicit purge field for Plan binding
@@ -698,7 +699,7 @@ bugs. Check this list before changing the modules named in each entry.
   backups and rollback paths in either declaration order.
   For unselected App receipts, resolve a parent for hierarchy checks only when a file name
   matches a required directory name. Exact ownership checks compare matching normalized entry names.
-  Recursive purge checks every name. Shell cache and profile checks lazily share App and Sys
+  Shell cache and profile checks lazily share App and Sys
   records within one Plan only. Lock-bound replanning, execution and recovery read fresh records.
   Journaled changes check their rollback paths. Install and uninstall bind the desired profile
   bytes, including source commands retained from other categories. Uninstall preview checks the
@@ -763,6 +764,10 @@ bugs. Check this list before changing the modules named in each entry.
   launcher receipts without positive markers; other Shell variants retain their marker boundary.
   All commit preflights precede any rollback cleanup, and a cleanup failure retains the journal.
   Domain recovery handlers and fresh approval checks remain authoritative (ADR 0118).
+- **Lifecycle approval covers the loaded view.** Before approval, preparation, apply and
+  after waiting for domain locks, verify the selected files, including absence and managed
+  overlay activation. Keep sidecar digests private. Never allow a freshly loaded view to
+  reuse an approval for different inputs. See [ADR 0190](../decisions/0190-user-management-and-lifecycle-inputs.md).
 - **Recovery is an explicit, freshly approved operation.** Ordinary planning, status, install,
   upgrade, and uninstall must not mutate an interrupted journal implicitly. `app-recovery` binds the
   exact journal bytes and current destination observation, validates its approval again under the
@@ -1081,6 +1086,15 @@ bugs. Check this list before changing the modules named in each entry.
 
 ## Config files
 
+- **Project discovery stops at the nearest entry.** Only confirmed absence of
+  `shine.config.toml` permits walking higher. Reject links, non-regular entries and
+  inspection errors. A failed read or parse cannot select an ancestor or a fallback
+  source. Project-dependent Env writes recheck the project selected at load before preflight
+  completes and again under the target lock.
+- **Workspace discovery stops at the nearest entry too.** An invalid entry cannot
+  select a parent workspace for completion, migration or execution. Explicit paths
+  still take priority. File groups retain their own stricter link checks.
+
 - **JSONC transformation fixes its accepted syntax explicitly.** Preserve the existing comments,
   trailing/missing commas, loose keys, single quotes, hexadecimal and unary-plus numbers. Accept
   JSON5 leading/trailing decimal points, extended string escapes and line continuations, while
@@ -1114,7 +1128,8 @@ bugs. Check this list before changing the modules named in each entry.
   array-of-tables inputs return ordinary redacted errors, never panics. Use optional lookups for
   absent settings. Migrate recipients in regular and inline tables alike, preserving the table form.
 
-- **Self-install persists the path it actually writes.** Resolve `--dest` relative to the invocation
+- **Self-install destinations belong to the user configuration.** Ignore and preserve historical
+  project destinations, even when they name a receipt-owned copy. Resolve `--dest` relative to the invocation
   cwd before installation and save the absolute path. Config-relative interpretation on reload must
   not redirect later upgrade synchronization to another binary.
 
@@ -1136,6 +1151,8 @@ bugs. Check this list before changing the modules named in each entry.
 - **Env writes select a layer, never follow effective sources.** Default scope is the active project,
   otherwise global. Implicit writes reject higher definitions even with equal values; explicit
   targets can maintain shadowed entries and must distinguish saved location from effectiveness.
+  Explicit `--global` edits bind only user inputs, including the encryption source and policy.
+  Project shadowing is a best-effort observation after mandatory user reload (ADR 0189).
   Delete requires a local entry, restores inheritance and never removes another key/layer. Old
   env `--force` rejects without writing; managed Git mirrors always reject env mutation.
 - **Config writes serialize final snapshot validation and replacement per target.** Env writes,
@@ -1205,7 +1222,11 @@ bugs. Check this list before changing the modules named in each entry.
 - **Sudo home lookup uses the OS account database.** Use reentrant account lookup, including
   macOS Directory Services and Unix NSS, rather than parsing `/etc/passwd`. Copy account strings
   before dropping the lookup buffer; non-UTF-8 home paths must retain their bytes.
-- **Project-only proxies remain transparent outside the project.** Missing active rules forward
+- **Only a unique user rule can authorize automatic injection.** Preserve project entries
+  separately. Check duplicates before reading Env sidecars and again in the locked edit
+  preimage. Windows command identities fold ASCII case. Legacy project restrictions cannot
+  be lifted by ordinary enable. See [ADR 0191](../decisions/0191-legacy-proxy-restrictions.md).
+- **Legacy project-only proxies remain transparent outside the project.** Missing active rules forward
   directly without environment injection. PATH discovery excludes the actual Shine bin directory,
   including directory aliases, while preserving executable names such as `cargo` for dispatch.
 - **Proxy completion preserves child status and streams.** Enabled, disabled and unmatched rules
@@ -1224,23 +1245,20 @@ bugs. Check this list before changing the modules named in each entry.
   Initial clone rejects non-UTF-8 staging paths before Git invocation or stale-temp cleanup; it must
   never convert a native path lossily into a different writable sibling. Keep the existing UTF-8
   Git path-output boundary, native temp-path construction and valid-path cleanup/mirror policy.
-- **Managed Git overlay configuration is global-only.** Project config does not load Git overlay
-  keys, and all projects share `<shine_dir>/overlay`. Reject `overlay link --git` with an active
-  project before saving or synchronizing; route through read-only config loading before runtime
-  initialization or advisory work so refusal cannot initialize global state. Project-specific
-  overlays use manual directory links. A project can read and pull the global Git overlay
-  when it inherits it. A manual project overlay excludes that mirror from the pull.
+- **User source management ignores cwd projects.** Links, information, pulls, completion
+  and migration all use user sources. Refuse to rebind an existing managed checkout to
+  a different Git URL or branch. Unlink leaves its files and reserved location intact.
+  Check each planned export path against that location before initializing state or
+  publishing files, including when the output directory is an ancestor of the mirror.
 - **Implicit preset directories cannot authorize parent pulls.** Verify the worktree root
   and its metadata binding. Reject aliases of the enclosing checkout and borrowed Git
   metadata, including a gitfile that shares its index. Preserve ancestor lookup for explicit
   sources and manual overlays. Embedded caches never participate in Git discovery.
-- **Config discovery priority is fixed.** Without project config, `SHINE_CONFIG_DIR` >
-  `SHINE_PRESETS` > `presets_dir` key > `~/.shine/` default. With project config, an explicit
-  project `presets_dir` can override `SHINE_CONFIG_DIR`'s presets default; `SHINE_PRESETS` still
-  wins. Source notices must respect that scope. Overlay info follows the effective manual
-  directory before inherited Git settings; unlink messages do not promise embedded fallback.
-  Source notices never reload config to predict post-save state or change source resolution.
-  Code and [`data-flows.md`](data-flows.md#config-discovery) must agree.
+- **Catalogs and lifecycle use the same user sources.** An explicit `SHINE_PRESETS`
+  wins regardless of cwd. Explicit state retains its implicit presets directory until
+  historical ownership migration. Otherwise use the saved user source or Embedded.
+  Keep project inputs out of shared rendering and management approvals. Only declared
+  Live Bun values load execution layers after the lock. See [ADR 0192](../decisions/0192-user-command-inputs.md).
 - **Local Preset registration must not select lossy path aliases.** Both link modes reject
   unrepresentable native operands before `--create` and unrepresentable resolved directory paths
   before saving UTF-8 configuration. Expand with the captured config home. Shared full expansion
@@ -1820,9 +1838,9 @@ review data, not trust identity; env/admin remain per-operation executor contrac
   cancellation/budget/analyzer failures stop new work. Unsupported code retains coverage gaps and
   existing trust requirements. See [code analysis](code-analysis.md) for rules and validation scope.
 
-- **Non-fatal teardown errors exclude command termination.** Cancellation and terminal analysis
-  failures propagate through implicit artifact/teardown orchestration before uninstall removes any
-  further file or receipt. An outer approved-method error check after removal is too late.
+- **Logical App receipts do not authorize implicit teardown.** Skip the script in both
+  planning and execution even when the current source is trusted. Warn about external
+  state and retain independent cleanup. Explicit artifact removal requires its own review.
 - **Recovered syntax is never usable evidence.** Check anonymous missing punctuation as well as
   named syntax errors. Unsupported static module spelling must retain a coverage gap; erased
   type-only module references do not expand the runtime dependency graph (analysis rule version 2).

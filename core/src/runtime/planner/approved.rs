@@ -123,6 +123,7 @@ where
         approval: &PlanApprovalV1,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<(PreparedAppPlan, Vec<ActionIrV1>)> {
+        self.verify_configuration().await?;
         let prepared = self.plan_apps_with_scope(request.clone()).await?;
         let plan = &prepared.plan;
         approval.validate(plan)?;
@@ -152,6 +153,7 @@ where
         let prepared_secrets = self
             .prepare_secrets(request, plan, &prepared.installed_categories)
             .await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_apps_prepared(request.clone()).await?)?;
         let action_irs = self
             .approved_app_file_action_irs(request, plan, approval)
@@ -328,6 +330,7 @@ where
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_app_refresh_prepared(request.clone()).await?)?;
         let result = self
             .refresh_app_generators(
@@ -356,6 +359,7 @@ where
         observer: &mut impl RuntimeObserver,
     ) -> Result<crate::lifecycle::LifecycleOutcomeV1> {
         let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_app_artifact_prepared(request.clone()).await?)?;
         let category = self
             .app_categories(Some(&request.category))?
@@ -442,6 +446,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
         self.reconcile_shell_deployment(
             ShellLifecycleRequest {
@@ -482,6 +487,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         } else {
             None
         };
+        self.verify_configuration().await?;
         let (plan, profiles) = self.prepare_shell_plan(&request).await?;
         approval.validate(&plan)?;
         self.reconcile_shell_removal(request.target, request.purge, Some(approval), profiles)
@@ -500,6 +506,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_shells(request.clone()).await?)?;
         self.upgrade_shells(
             ShellUpgradeRequest {
@@ -541,6 +548,7 @@ where
     ) -> Result<SysManagedReport> {
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         let plan = self.plan_managed_sys(request.clone()).await?;
         approval.validate(&plan)?;
         let action = if request.operation == LifecycleOperation::Uninstall {
@@ -609,6 +617,7 @@ where
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let _account_guard = self.lock_account_sys_profile().await?;
+        self.verify_configuration().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;
         self.set_sys_profile_state_with_approval(request, &plan, approval)
@@ -696,6 +705,7 @@ where
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let _account_guard = self.lock_account_sys_profile().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_sys_bootstrap(request.clone()).await?)?;
         // Empty exact IDs mean no work. The batch selector interprets an empty
         // request as implicit profile selection, which must never happen after review.

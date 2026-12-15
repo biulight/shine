@@ -18,7 +18,7 @@ For setup instructions, see [environment variables and secrets](../guides/enviro
 | --- | --- | --- | --- |
 | `~/.shine/config.toml` | Global (user) | Preset source/overlay, encryption defaults, global `[env]` and `[[env_proxy]]` | No |
 | `~/.shine/shine.env.toml` | Global (user) | Global environment overrides (no `[env]` header) | No |
-| `shine.config.toml` | Project root | Project-specific preset source/overlay, `[env]`, and `[[env_proxy]]` | Only non-sensitive values |
+| `shine.config.toml` | Project root | Execution values, encryption settings and proxy restrictions | Only non-sensitive values |
 | `shine.env.toml` | Project root | Project environment overrides (no `[env]` header) | Only non-sensitive values / ciphertext |
 | `shine.workspace.toml` + `.env*.shine.toml` | Project root | Layered modes (`development`, `production`), encrypted secrets, and secret file groups | Yes (after sealing secrets) |
 | `shine.config.local.toml` | Project root (machine-local) | Personal `hybrid_decrypt_backend` override next to a workspace | Never (gitignore) |
@@ -139,13 +139,16 @@ DETAILED_VALUE = { value = "example", description = "Example value used by build
 
 ## Project configuration
 
-Shine searches upward from the current directory for the nearest `shine.config.toml`. Project
-settings override global settings; omitted fields keep their global values. Relative paths start
-from the directory containing the file that declares them.
+Commands that need project values search upward for the nearest `shine.config.toml`.
+If it cannot be read, repair it before retrying. Preset management, shared templates and
+installation use user settings even inside a project. Relative configuration paths start
+at the directory containing the file that declares them.
 
-`[[env_proxy]]` follows the same layering. A project rule replaces a global rule with the same
-`command`; unrelated global rules remain. Prefer `shine env proxy install`, `enable`, and `disable` so
-configuration remains consistent with the installed command under `~/.shine/bin/`.
+Only the user `config.toml` can authorize a proxy mapping. A single disabled project
+`[[env_proxy]]` entry keeps injection off. An enabled legacy project entry or duplicate
+rules can block that command. Run `shine env proxy list` from the project and
+[review the wrapper and rules](../guides/environment.md#install-a-transparent-wrapper-for-fixed-credential-variables)
+before making changes.
 
 For old `config.toml`, `.env.toml`, or global `env.toml` files, follow
 [legacy configuration recovery](../troubleshooting.md#shine-reports-an-old-configuration-file-after-upgrading-to-040).
@@ -158,20 +161,13 @@ nested Shine commands discover the project in the task's working directory.
 
 An explicit `--config-dir` overrides `SHINE_CONFIG_DIR` for that invocation. In the rules below,
 `SHINE_CONFIG_DIR` refers to the selected directory, including one supplied through `--config-dir`.
-It changes the global configuration and runtime root
-and, outside a project, fixes the preset directory at `$SHINE_CONFIG_DIR/presets/`; `SHINE_PRESETS`
-and a global `presets_dir` do not override it.
+It changes the global configuration and runtime root. For preset management and completion,
+Shine selects the first applicable source in this order.
 
-When both `SHINE_CONFIG_DIR` and a project `shine.config.toml` are active, Shine checks
-`SHINE_PRESETS` first, then the project's `presets_dir`. If neither is set, Shine uses
-built-in presets and ignores the global `presets_dir`.
-
-Without `SHINE_CONFIG_DIR`, the base preset directory is selected in this order:
-
-1. `SHINE_PRESETS`;
-2. project `shine.config.toml` `presets_dir`;
-3. global `config.toml` `presets_dir`;
-4. default `~/.shine/presets/`.
+1. `SHINE_PRESETS` for this invocation
+2. `$SHINE_CONFIG_DIR/presets/` when a runtime directory is specified
+3. `presets_dir` from the user's `config.toml`
+4. Built-in presets
 
 An external preset or overlay root may be a symbolic link; changing its destination requires
 review again. Broken root links are errors. Links inside the preset tree are not included;
@@ -185,21 +181,23 @@ Switching snapshot/live mode also requires upgrading installed commands; follow
 [external Shell deployment](../guides/custom-presets.md#choose-how-external-shell-presets-are-deployed).
 
 After upgrading Shine, refresh existing Live Bun commands with `shine upgrade`. Commands that use
-transforms keep the configuration directory chosen at installation, while project overrides follow
-the caller's working directory.
+transforms render from the installation's user environment. Only declared process variables
+take project values from the caller's working directory.
 
 An overlay replaces files at matching relative paths over the chosen base instead of replacing the
 whole tree. `presets_overlay_dir` and `presets_overlay_git` are mutually exclusive; use
 `shine preset overlay link` to configure them safely. `presets_overlay_git` and
-`presets_overlay_git_branch` are global-only keys in `config.toml`; run `overlay link --git`
-outside any Shine project. Projects can use `presets_overlay_dir` for a local overlay.
+`presets_overlay_git_branch` belong to the user's `config.toml`. Run `shine preset overlay info`
+to check the user selection from any directory.
 A Git overlay becomes active after the link command clones it, or after a successful
 `shine preset pull` when configured manually. Later pulls forcibly mirror its checkout, so never
 edit `~/.shine/overlay/` directly.
 
 ## Environment value precedence
 
-Later layers override earlier values:
+Shared templates use layers 1–4. Execution commands such as `shine env get` also use
+layers 5–6. A legacy project overlay can still replace layer 2 for execution.
+Later layers override earlier values.
 
 1. built-in defaults (runtime fallback only);
 2. active overlay `shine.env.toml` (shared baseline);

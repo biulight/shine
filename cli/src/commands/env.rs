@@ -280,9 +280,6 @@ pub enum EnvProxySubcommand {
         command: String,
         #[arg(long = "with", value_name = "KEY[=ALIAS]", required = true)]
         with: Vec<String>,
-        /// Store the rule in the current project's shine.config.toml
-        #[arg(long)]
-        project: bool,
     },
     /// List installed transparent command proxies
     List,
@@ -295,7 +292,7 @@ pub enum EnvProxySubcommand {
     Enable {
         #[arg(value_name = "COMMAND")]
         command: String,
-        /// Change the rule in the current project's shine.config.toml
+        /// Check for a project restriction. Legacy disabled entries require migration
         #[arg(long)]
         project: bool,
     },
@@ -303,7 +300,7 @@ pub enum EnvProxySubcommand {
     Disable {
         #[arg(value_name = "COMMAND")]
         command: String,
-        /// Change the rule in the current project's shine.config.toml
+        /// Keep injection disabled here. Legacy entries cannot be cleared by enable
         #[arg(long)]
         project: bool,
     },

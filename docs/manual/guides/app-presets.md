@@ -157,12 +157,10 @@ that removal with `--dry-run` first. When an installation owns a backup, uninsta
 installed file is missing, reinstall it from the original preset and retry. If the backup is
 missing, recover the original backup at its recorded path first.
 
-Keep personal files outside Shine’s internal App and Shell caches (under `~/.shine/presets/app/` and `~/.shine/presets/shell/`). Uninstall normally deletes
-the entire built-in category cache, including edited copies and extra files. Without a category,
-it clears all App caches. External preset sources and overlays are preserved.
+Uninstall preserves files under `~/.shine/presets/app/` when Shine cannot verify that it
+created them. This directory may contain your original preset sources. Check its contents
+before deleting leftover files manually. External preset sources and overlays are preserved.
 `shine uninstall app/<CATEGORY>` uses the same category scope.
-
-If Shine skips a cache, move any files you want to keep out of it before the next uninstall.
 
 Application cleanup may fail while managed files are still removed. Inspect warnings and the final
 result, and follow the application's removal instructions. Where a preset provides cleanup, run

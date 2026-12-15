@@ -2,7 +2,7 @@
 
 mod rules;
 
-use super::{EnvConfig, parse_env_specs, resolve_stored_value};
+use super::{StoredValue, parse_env_specs, stored_value_from_map};
 use crate::config::{Config, EnvProxyRule};
 use crate::output::escape_controls;
 use crate::{persist::atomic_write, secret, shell_quote};
@@ -23,23 +23,23 @@ struct ProxyManifest {
     entries: BTreeMap<String, PathBuf>,
 }
 
-pub async fn install(config: &Config, command: &str, with: &[String], project: bool) -> Result<()> {
+pub async fn install(config: &Config, command: &str, with: &[String]) -> Result<()> {
     validate_command(command)?;
     if command.eq_ignore_ascii_case("shine") || command.eq_ignore_ascii_case("shine.exe") {
         bail!("cannot proxy Shine itself: the launcher would recursively invoke itself");
     }
     validate_install_command(command, cfg!(windows))?;
     parse_env_specs(with)?;
-    if project && !config.is_project_config() {
-        bail!("--project requires a shine.config.toml in the current directory or an ancestor");
-    }
     let target = find_target(command, config.bin_dir())?;
-    let path = if project {
-        config.config_path()
-    } else {
-        &config.shine_dir().join("config.toml")
-    };
-    install_proxy_files(config, command, with, &target, path, cfg!(windows)).await?;
+    install_proxy_files(
+        config,
+        command,
+        with,
+        &target,
+        &config.global_config_path(),
+        cfg!(windows),
+    )
+    .await?;
     println!(
         "installed transparent proxy {command} -> {}",
         escape_controls(&target.display().to_string())
@@ -48,16 +48,36 @@ pub async fn install(config: &Config, command: &str, with: &[String], project: b
 }
 
 pub async fn list(config: &Config) -> Result<()> {
-    if config.env_proxy.is_empty() {
-        println!("No transparent command proxies configured.");
+    let mut seen = std::collections::BTreeSet::new();
+    for rule in config.env_proxy.iter().chain(&config.project_env_proxy) {
+        let name = if cfg!(windows) {
+            rule.command.to_ascii_lowercase()
+        } else {
+            rule.command.clone()
+        };
+        if !seen.insert(name) {
+            continue;
+        }
+        let command = escape_controls(&rule.command);
+        match config.proxy_rule(&rule.command) {
+            Ok(Some(_)) if rule.with.is_empty() && !rule.enabled => {
+                println!("{command}: disabled")
+            }
+            Ok(Some(effective)) => println!(
+                "{command}: {} ({})",
+                escape_controls(&rule.with.join(", ")),
+                if effective.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ),
+            Err(reason) => println!("{command}: blocked ({reason})"),
+            Ok(None) => unreachable!("command came from a configured rule"),
+        }
     }
-    for rule in &config.env_proxy {
-        println!(
-            "{}: {} ({})",
-            escape_controls(&rule.command),
-            escape_controls(&rule.with.join(", ")),
-            if rule.enabled { "enabled" } else { "disabled" }
-        );
+    if seen.is_empty() {
+        println!("No transparent command proxies configured.");
     }
     Ok(())
 }
@@ -80,16 +100,30 @@ pub async fn set_enabled(
     };
     {
         let _guard = crate::config::env_write::lock_target(path).await?;
-        let inherited = if project {
-            config.env_proxy.iter().find(|rule| rule.command == command)
+        let edit = if project {
+            let user = EnvProxyRule::unique(&config.env_proxy, command)?;
+            anyhow::ensure!(
+                user.is_none_or(|rule| rule.command == command),
+                "proxy command case differs from the user rule; use the recorded spelling"
+            );
+            RuleEdit::ProjectToggle {
+                enabled,
+                has_user: user.is_some(),
+            }
         } else {
-            None
+            RuleEdit::Toggle { enabled }
         };
-        rules::save_locked(path, command, RuleEdit::Toggle { enabled, inherited }).await?;
+        rules::save_locked(path, command, edit).await?;
     }
     println!(
         "{} transparent proxy {command} in {} ({})",
-        if enabled { "enabled" } else { "disabled" },
+        if project && enabled {
+            "no project restriction to remove for"
+        } else if enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
         if project {
             "project config"
         } else {
@@ -97,28 +131,20 @@ pub async fn set_enabled(
         },
         escape_controls(&path.display().to_string()),
     );
+    if project && !enabled {
+        println!(
+            "This project restriction requires review before migration. The ordinary enable command cannot clear it."
+        );
+    }
     // Observational only: a successful save must not become a failed command
     // because a subsequent read races another editor or encounters invalid config.
-    match Config::load_read_only().await {
-        Ok(current) => {
-            let effective = current
-                .env_proxy
-                .iter()
-                .find(|rule| rule.command == command);
-            println!(
-                "Current effective state: {}",
-                match effective {
-                    Some(rule) if rule.enabled => "enabled",
-                    Some(_) => "disabled",
-                    None => "not configured",
-                }
-            );
-            if !project && current.is_project_config() {
-                println!(
-                    "Project rules can override the global rule; use --project to change this project's rule."
-                );
-            }
-        }
+    match Config::load_read_only_without_env().await {
+        Ok(current) => match current.proxy_rule(command) {
+            Ok(Some(rule)) if rule.enabled => println!("Current effective state: enabled"),
+            Ok(Some(_)) => println!("Current effective state: disabled"),
+            Ok(None) => println!("Current effective state: not configured"),
+            Err(reason) => println!("Current effective state: blocked ({reason})"),
+        },
         Err(error) => eprintln!(
             "Warning: proxy rule was saved, but effective state could not be verified: {}",
             escape_controls(&format!("{error:#}"))
@@ -130,6 +156,31 @@ pub async fn set_enabled(
 pub async fn uninstall(config: &Config, command: &str) -> Result<()> {
     validate_command(command)?;
     uninstall_for_platform(config, command, cfg!(windows)).await
+}
+
+/// Self removal can review a Shell operation after it removes global rules.
+/// Accept exactly those edits, without adopting concurrent changes to other settings.
+pub(crate) async fn reload_after_removal(
+    mut config: Config,
+    commands: &[String],
+) -> Result<Config> {
+    let path = config.global_config_path();
+    let input = config
+        .config_inputs
+        .iter_mut()
+        .find(|i| i.path == path)
+        .context("missing user config snapshot")?;
+    if let Some(text) = &mut input.contents {
+        for command in commands {
+            *text = rules::render(text, command, RuleEdit::Remove, false)?;
+        }
+    }
+    let current = Config::load_user_read_only().await?;
+    anyhow::ensure!(
+        current.config_inputs == config.config_inputs,
+        "configuration changed while removing proxies; retry self uninstall"
+    );
+    Ok(current)
 }
 
 async fn uninstall_for_platform(config: &Config, command: &str, windows: bool) -> Result<()> {
@@ -277,22 +328,47 @@ pub async fn exec(config: &Config, target: &Path, command: &str, args: &[OsStrin
             target.display()
         );
     }
-    // Project-local rules share a global launcher. Outside the project there
-    // may be no applicable rule; the original command must still work.
-    let Some(rule) = config.enabled_proxy_rule(command) else {
+    // A legacy project-only launcher can still have no applicable rule outside its project.
+    let Some(rule) = config.enabled_proxy_rule(command)? else {
         return run_target(target, args, BTreeMap::new()).await;
     };
-    let env = EnvConfig::from_config(config);
-    let mut injected = BTreeMap::new();
+    // Check the entire mapping before the first backend call. One later age
+    // value must not cause an earlier GPG operation under an unsafe policy.
+    let mut selected = Vec::new();
     for spec in parse_env_specs(&rule.with)? {
-        let value = match resolve_stored_value(&env, &spec.source)? {
-            super::StoredValue::Secret { key, value } => secret::decrypt_with_config(value, config)
+        let stored = stored_value_from_map(&config.env, &spec.source)?;
+        if let StoredValue::Secret { value, .. } = &stored
+            && secret::parse_tagged_ciphertext(value).0 != secret::BackendKind::Gpg
+            && (config.project_overrides_age_identities()
+                || config
+                    .resolved_age_identities()
+                    .iter()
+                    .any(|path| !path.is_absolute()))
+        {
+            bail!(
+                "automatic proxy decryption requires a confirmed user age identity; review project overrides and use absolute user paths"
+            );
+        }
+        selected.push((spec.target, stored));
+    }
+    let mut injected = BTreeMap::new();
+    for (name, stored) in selected {
+        let value = match stored {
+            StoredValue::Secret { key, value } => secret::decrypt_with_config(value, config)
                 .await
                 .with_context(|| format!("decrypting {key}"))?,
-            super::StoredValue::Plaintext(value) => value.to_string(),
+            StoredValue::Plaintext(value) => value.to_string(),
         };
-        injected.insert(spec.target, value);
+        injected.insert(name, value);
     }
+    // A backend can wait for human input. Re-discover the project, including
+    // a nearer marker or a newly disabled rule, before releasing any values.
+    let current = Config::load_for_proxy_exec(command).await?;
+    anyhow::ensure!(
+        current.config_inputs == config.config_inputs
+            && current.enabled_proxy_rule(command)? == Some(rule),
+        "proxy configuration changed before launch; retry the command"
+    );
     run_target(target, args, injected).await
 }
 
@@ -1022,9 +1098,7 @@ mod tests {
         let dir = crate::test_support::make_temp_dir("shine-proxy-self").await;
         let config = Config::new_for_test(&dir);
         for name in ["shine", "ShInE", "shine.exe", "SHINE.EXE"] {
-            let error = install(&config, name, &["TOKEN".into()], false)
-                .await
-                .unwrap_err();
+            let error = install(&config, name, &["TOKEN".into()]).await.unwrap_err();
             assert!(error.to_string().contains("cannot proxy Shine itself"));
         }
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
@@ -1447,10 +1521,11 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::fs::write(dir.join("shine.env.toml"), "invalid = [")
+        // Only a failure to resolve rules prevents a post-save report.
+        tokio::fs::write(dir.join("shine.config.toml"), "invalid = [")
             .await
             .unwrap();
-        assert!(Config::load_read_only().await.is_err());
+        assert!(Config::load_read_only_without_env().await.is_err());
         set_enabled(&config, "demo", false, false).await.unwrap();
         let document: toml::Value = toml::from_str(
             &tokio::fs::read_to_string(config.config_path())
@@ -1460,13 +1535,38 @@ mod tests {
         .unwrap();
         assert_eq!(document["env_proxy"][0]["enabled"].as_bool(), Some(false));
         assert_eq!(
-            tokio::fs::read_to_string(dir.join("shine.env.toml"))
+            tokio::fs::read_to_string(dir.join("shine.config.toml"))
                 .await
                 .unwrap(),
             "invalid = ["
         );
         std::env::set_current_dir(original_cwd).unwrap();
         tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn proxy_removal_reload_rejects_unrelated_concurrent_edits() {
+        let guard = crate::test_support::env_lock();
+        let root = crate::test_support::make_temp_dir("shine-proxy-removal").await;
+        std::env::set_current_dir(&root).unwrap();
+        // SAFETY: the environment guard restores process state and cwd.
+        unsafe { std::env::set_var("SHINE_CONFIG_DIR", &root) };
+        let path = root.join("config.toml");
+        std::fs::write(&path, "[[env_proxy]]\ncommand='demo'\nwith=['TEST']\n").unwrap();
+        let config = Config::load_read_only().await.unwrap();
+        rules::save_locked(&path, "demo", RuleEdit::Remove)
+            .await
+            .unwrap();
+        let concurrent = "self_install_dest='different'\n";
+        std::fs::write(&path, concurrent).unwrap();
+        let err = reload_after_removal(config, &["demo".into()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("configuration changed"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

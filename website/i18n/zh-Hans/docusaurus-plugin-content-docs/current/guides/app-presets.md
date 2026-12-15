@@ -136,11 +136,9 @@ shine app uninstall starship
 `--prune-stale` 都要求已安装文件及其备份是普通文件。已安装文件缺失时，用原预设重新安装后再试。
 备份缺失时，先将原备份恢复到安装记录中的路径。
 
-请将个人文件放在 Shine 的内部 App 和 Shell 缓存（`~/.shine/presets/app/` 与 `~/.shine/presets/shell/`）之外。卸载通常会删除整个内置类别缓存，
-包括修改过的副本和额外存入的文件。未指定类别时，会清理全部 App 缓存。外部预设来源和 overlay 会保留。
+如果无法确认文件由 Shine 创建，卸载会保留 `~/.shine/presets/app/` 下的这些文件。
+该目录可能存放你的预设源码，手动删除剩余文件前请先核对内容。外部预设来源和 overlay 会保留。
 `shine uninstall app/<CATEGORY>` 使用相同的类别范围。
-
-如果 Shine 跳过了某个缓存，请在下次卸载前将需要保留的文件移出该缓存。
 
 即使应用清理失败，受管文件仍可能被移除。请检查警告和最终结果，并按应用说明完成清理。预设提供
 清理操作时，可按需单独运行 `shine app artifact remove <CATEGORY>`。具体效果取决于预设，请确认

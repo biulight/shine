@@ -168,7 +168,7 @@ fn macos_phone_cli_failure_never_retries_or_updates_config() {
 }
 
 #[test]
-fn macos_phone_cli_preflight_blocks_pairing() {
+fn macos_phone_cli_preflight_uses_user_policy_even_in_project() {
     for project_override in [false, true] {
         let fixture = Fixture::new();
         if project_override {
@@ -181,6 +181,14 @@ fn macos_phone_cli_preflight_blocks_pairing() {
             fixture.script("age", "printf 'v1.2.1\\n'\n");
         }
         let output = fixture.run(&["--label", "Work Mac"], false, TAG);
+        if project_override {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                fs::read(fixture.root.join("project/shine.config.toml")).unwrap(),
+                b"age_identities = []\n"
+            );
+            continue;
+        }
         assert!(!output.status.success());
         assert!(!fixture.root.join("calls").exists());
         fixture.assert_config_unchanged();

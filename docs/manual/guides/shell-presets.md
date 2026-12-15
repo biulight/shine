@@ -96,10 +96,10 @@ Review and confirm the uninstall plan. Removing one command preserves other inst
 in its category and the shared files they need. External preset sources, `~/.shine/config.toml`,
 and unrelated shell configuration are preserved.
 
-Without a target, `shine shell uninstall` removes all Shell presets, remaining managed startup
-configuration, and the entire internal Shell cache, including extra files you stored there.
-Targeted category or command removal preserves those extra cache files. Check the scope with
-`shine shell uninstall --dry-run` first.
+Without a target, `shine shell uninstall` removes all installed Shell presets and remaining
+managed startup configuration. In the internal Shell cache, Shine removes only unchanged
+scripts it can verify against installation records and the built-in presets. Edited scripts,
+extra files and unverified copies remain. Check the scope with `shine shell uninstall --dry-run` first.
 
 Uninstall and recovery do not require trust in the code being removed. If an old script still uses
 `--purge`, remove it as described in [Upgrades and migration](./upgrading.md#upgrade-to-shine-26).

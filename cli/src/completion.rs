@@ -277,18 +277,20 @@ fn shell_info_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<String>> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeMap::new();
-    };
-    let mut names = crate::presets::shell_completion_commands(
-        paths
-            .preset_root
-            .is_external()
-            .then_some(paths.presets_dir.as_path()),
-        paths.presets_overlay_dir.as_deref(),
-    );
+    let mut names = runtime_paths()
+        .map(|paths| {
+            crate::presets::shell_completion_commands(
+                paths
+                    .preset_root
+                    .is_external()
+                    .then_some(paths.presets_dir.as_path()),
+                paths.presets_overlay_dir.as_deref(),
+            )
+        })
+        .unwrap_or_default();
     if matches!(scope, PresetCandidates::AvailableOrInstalled) {
-        for entry in installed_shell_entries(&paths.shine_dir) {
+        let config = crate::config::Config::for_user_registry();
+        for entry in installed_shell_entries(config.shine_dir()) {
             names
                 .entry(entry.category)
                 .or_default()
@@ -299,15 +301,15 @@ fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<Str
 }
 
 fn app_category_names(scope: PresetCandidates) -> BTreeSet<String> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeSet::new();
-    };
-    let mut names = category_names(&paths, "app");
+    let mut names = runtime_paths()
+        .map(|paths| category_names(&paths, "app"))
+        .unwrap_or_default();
     if matches!(scope, PresetCandidates::AvailableOrInstalled) {
-        for_each_installed_app_file(&paths.shine_dir, |category, _| {
+        let config = crate::config::Config::for_user_registry();
+        for_each_installed_app_file(config.shine_dir(), |category, _| {
             names.insert(category.to_owned());
         });
-        if let Ok(categories) = crate::apps::secret_files::recorded_categories(&paths.shine_dir) {
+        if let Ok(categories) = crate::apps::secret_files::recorded_categories(config.shine_dir()) {
             names.extend(categories);
         }
     }
@@ -445,17 +447,15 @@ fn upgrade_target_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn installed_target_names() -> BTreeSet<String> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeSet::new();
-    };
+    let config = crate::config::Config::for_user_registry();
     let mut names = BTreeSet::new();
-    for_each_installed_app_file(&paths.shine_dir, |category, file| {
+    for_each_installed_app_file(config.shine_dir(), |category, file| {
         names.insert(category.to_owned());
         names.insert(format!("app/{category}"));
         names.insert(format!("{category}/{file}"));
         names.insert(format!("app/{category}/{file}"));
     });
-    for entry in installed_shell_entries(&paths.shine_dir) {
+    for entry in installed_shell_entries(config.shine_dir()) {
         let category = entry.category;
         let command = entry.command;
         names.insert(category.clone());
@@ -515,7 +515,7 @@ enum SysCandidates {
 }
 
 fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
-    let (Some(paths), Ok(os)) = (runtime_paths(), crate::sys::completion_os_id()) else {
+    let Ok(os) = crate::sys::completion_os_id() else {
         return BTreeSet::new();
     };
     let mut names = BTreeSet::new();
@@ -525,7 +525,8 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
         SysCandidates::Disable | SysCandidates::Upgrade | SysCandidates::Uninstall
     ) {
         use shine_core::runtime::{SYS_MANIFEST_FILE, SysRunManifest};
-        if let Ok(bytes) = std::fs::read(paths.shine_dir.join(SYS_MANIFEST_FILE))
+        let config = crate::config::Config::for_user_registry();
+        if let Ok(bytes) = std::fs::read(config.shine_dir().join(SYS_MANIFEST_FILE))
             && let Ok(manifest) = SysRunManifest::parse(&bytes)
         {
             for entry in manifest.entries.into_iter().filter(|e| e.os_id == os) {
@@ -540,6 +541,9 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
             return managed_records;
         }
     }
+    let Some(paths) = runtime_paths() else {
+        return names;
+    };
     let manifest = crate::presets::read_preset_asset_bytes(
         &format!("sys/{os}/shine.toml"),
         paths
@@ -580,7 +584,7 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
 fn task_name_candidates() -> Vec<CompletionCandidate> {
     use crate::task::manifest::{TASKS_FILE, TaskManifest};
 
-    let config = crate::config::Config::for_personal_tasks();
+    let config = crate::config::Config::for_user_registry();
     let names = std::fs::read_to_string(config.shine_dir().join(TASKS_FILE))
         .ok()
         .and_then(|content| toml::from_str::<TaskManifest>(&content).ok())
@@ -608,7 +612,7 @@ fn category_names(paths: &crate::config::ReadOnlyRuntimePaths, kind: &str) -> BT
 }
 
 fn runtime_paths() -> Option<crate::config::ReadOnlyRuntimePaths> {
-    crate::config::discover_runtime_paths_read_only()
+    crate::config::discover_runtime_paths_read_only().ok()
 }
 
 fn fs_category_names(root: &Path) -> Option<BTreeSet<String>> {
@@ -687,12 +691,15 @@ mod tests {
         let _guard = env_lock();
         let dir = temp_dir("embedded");
         std::fs::create_dir_all(&dir).unwrap();
-        // An empty isolated project selects embedded metadata without consulting user presets.
-        std::fs::write(dir.join("shine.config.toml"), "").unwrap();
+        // Select Embedded with an isolated implicit home, independent of the marker.
+        std::fs::write(dir.join("shine.config.toml"), "broken = [").unwrap();
         let original_dir = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
         unsafe {
-            std::env::set_var("SHINE_CONFIG_DIR", dir.join("state"));
+            std::env::set_var("HOME", &dir);
+            std::env::set_var("USERPROFILE", &dir);
+            std::env::remove_var("SUDO_USER");
+            std::env::remove_var("SHINE_CONFIG_DIR");
             std::env::remove_var("SHINE_PRESETS");
         }
 
@@ -729,10 +736,13 @@ mod tests {
         assert!(preset_copy.contains("sys/macos"));
         assert!(!preset_copy.contains("surge"));
         assert!(
-            !dir.join("state").exists(),
+            !dir.join(".shine").exists(),
             "completion initialized runtime state"
         );
-        assert_eq!(std::fs::read(dir.join("shine.config.toml")).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(dir.join("shine.config.toml")).unwrap(),
+            b"broken = ["
+        );
         std::env::set_current_dir(original_dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

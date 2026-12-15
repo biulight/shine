@@ -11,7 +11,7 @@ pub async fn handle_render_live(config: &Config, target: &str) -> Result<()> {
     runtime.render_live_shell(target).await
 }
 
-/// Launch from one installed receipt and the caller's already layered config.
+/// Render with user inputs under the receipt lock. Resolve declared process values afterward.
 pub async fn handle_launch_live(
     config: &Config,
     target: &str,
@@ -21,5 +21,5 @@ pub async fn handle_launch_live(
         let runtime = crate::core_runtime::from_config(config).await?;
         runtime.prepare_live_bun_launch(target).await?
     }; // Drop the captured preset tree before decryption and long-lived Bun.
-    crate::env::live_bun::run_declared_bun(config, launch, args).await
+    crate::env::live_bun::run_declared_bun(launch, args).await
 }

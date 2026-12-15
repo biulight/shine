@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 
-use super::{GLOBAL_CONFIG_FILE, PROJECT_CONFIG_FILE, tilde_expand};
+use super::{ConfigInput, GLOBAL_CONFIG_FILE, PROJECT_CONFIG_FILE, tilde_expand};
 use crate::home::default_config_and_presets_dir;
 
 #[derive(Clone, Debug)]
@@ -11,21 +11,17 @@ pub(crate) struct ProjectConfig {
     pub(crate) root: PathBuf,
 }
 
-pub(crate) fn find_project_config(start: &Path) -> Option<ProjectConfig> {
-    find_ancestor_file(start, PROJECT_CONFIG_FILE).and_then(|path| {
-        let root = path.parent()?.to_path_buf();
-        Some(ProjectConfig { root, path })
-    })
-}
-
-fn find_ancestor_file(start: &Path, file_name: &str) -> Option<PathBuf> {
-    for dir in start.ancestors() {
-        let path = dir.join(file_name);
-        if path.is_file() {
-            return Some(path);
+pub(crate) fn find_project_config(start: &Path) -> Result<Option<ProjectConfig>> {
+    for root in start.ancestors() {
+        let path = root.join(PROJECT_CONFIG_FILE);
+        if ConfigInput::is_present(&path)? {
+            return Ok(Some(ProjectConfig {
+                root: root.to_owned(),
+                path,
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Minimal view of a config file used before full `Config` deserialization.
@@ -39,13 +35,6 @@ pub(super) struct MinimalConfig {
     pub(super) presets_overlay_git: Option<String>,
     #[serde(default)]
     pub(super) schema_version: u32,
-}
-
-// Project configuration can override directories. Git and runtime schema settings are global.
-#[derive(Default, Deserialize)]
-struct ProjectPresetPaths {
-    presets_dir: Option<PathBuf>,
-    presets_overlay_dir: Option<PathBuf>,
 }
 
 pub(super) fn read_minimal_config(content: &str) -> anyhow::Result<MinimalConfig> {
@@ -140,55 +129,28 @@ pub(crate) struct ReadOnlyRuntimePaths {
     pub(crate) presets_dir: PathBuf,
     pub(crate) presets_overlay_dir: Option<PathBuf>,
     pub(crate) preset_root: PresetRoot,
-    pub(crate) managed_overlay_dir: Option<PathBuf>,
 }
 
 /// Resolve the active runtime paths without initializing `Config` or writing
-/// any state. This mirrors the global/project preset layering in
-/// `Config::load_or_init` while deliberately ignoring unrelated config keys.
-pub(crate) fn discover_runtime_paths_read_only() -> Option<ReadOnlyRuntimePaths> {
-    let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir().ok()?;
-    let preliminary_shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
-    let global_path = preliminary_shine_dir.join(GLOBAL_CONFIG_FILE);
-    let global = read_minimal_config_file(&global_path);
-    let project = find_project_config(&std::env::current_dir().ok()?).map(|project| {
-        let config = read_minimal_config_file(&project.path).unwrap_or_default();
-        (project.root, config)
-    });
-    Some(resolve_read_only_paths(
-        &default_shine_dir,
-        &default_presets_dir,
-        &preliminary_shine_dir,
-        global,
-        project,
-    ))
-}
-
-/// Migration may write to the selected overlay. Only an absent layer can be skipped.
-pub(crate) async fn discover_migration_paths() -> Result<ReadOnlyRuntimePaths> {
+/// any state. Only user settings participate in catalog and migration discovery.
+pub(crate) fn discover_runtime_paths_read_only() -> Result<ReadOnlyRuntimePaths> {
     let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
     let global_dir = preliminary_shine_dir_from_env(&default_shine_dir);
-    let global = capture_minimal_config(&global_dir.join(GLOBAL_CONFIG_FILE)).await?;
-    let current = std::env::current_dir().context("resolving current directory")?;
-    let mut project = None;
-    for dir in current.ancestors() {
-        if let Some(config) = capture_minimal_config(&dir.join(PROJECT_CONFIG_FILE)).await? {
-            project = Some((dir.to_owned(), config));
-            break;
-        }
-    }
-    Ok(resolve_read_only_paths(
+    let global = read_minimal_config_file(&global_dir.join(GLOBAL_CONFIG_FILE))?;
+    resolve_read_only_paths(
         &default_shine_dir,
         &default_presets_dir,
         &global_dir,
         global,
-        project,
-    ))
+    )
 }
 
-async fn capture_minimal_config<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    super::ConfigInput::capture(path)
-        .await?
+pub(crate) async fn discover_migration_paths() -> Result<ReadOnlyRuntimePaths> {
+    tokio::task::spawn_blocking(discover_runtime_paths_read_only).await?
+}
+
+fn read_minimal_config_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    ConfigInput::capture_sync(path)?
         .contents
         .as_deref()
         .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
@@ -206,8 +168,7 @@ fn resolve_read_only_paths(
     default_presets_dir: &Path,
     global_dir: &Path,
     global: Option<MinimalConfig>,
-    project: Option<(PathBuf, ProjectPresetPaths)>,
-) -> ReadOnlyRuntimePaths {
+) -> Result<ReadOnlyRuntimePaths> {
     let global_presets = global
         .as_ref()
         .and_then(|config| config.presets_dir.as_deref())
@@ -218,73 +179,23 @@ fn resolve_read_only_paths(
         global_presets.as_deref(),
         false,
     );
-    let global_is_external = global_source.is_external();
-    let managed_overlay_dir = global
-        .as_ref()
-        .filter(|config| config.presets_overlay_git.is_some())
-        .map(|_| global_shine_dir.join("overlay"));
-    let global_overlay = global
-        .as_ref()
-        .and_then(|config| config.presets_overlay_dir.as_deref())
-        .map(|path| resolve_config_path(path, global_dir))
-        .or_else(|| {
-            managed_overlay_dir
-                .as_ref()
-                .filter(|path| {
-                    !std::fs::symlink_metadata(path)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                })
-                .cloned()
-        });
-
-    let Some((project_root, project_config)) = project else {
-        return ReadOnlyRuntimePaths {
-            shine_dir: global_shine_dir,
-            presets_dir: global_presets_dir,
-            presets_overlay_dir: global_overlay,
-            preset_root: global_source,
-            managed_overlay_dir,
-        };
+    let global_overlay = match global {
+        Some(config) if config.presets_overlay_dir.is_some() => config
+            .presets_overlay_dir
+            .map(|path| resolve_config_path(&path, global_dir)),
+        Some(config) if config.presets_overlay_git.is_some() => {
+            let dir = global_shine_dir.join("overlay");
+            super::Config::managed_overlay_present(&dir)?.then_some(dir)
+        }
+        _ => None,
     };
 
-    let project_presets = project_config
-        .presets_dir
-        .as_deref()
-        .map(|path| resolve_config_path(path, &project_root));
-    let effective_presets = project_presets
-        .clone()
-        .or_else(|| global_is_external.then_some(global_presets_dir.clone()));
-    let runtime_presets = if project_presets.is_none()
-        && std::env::var("SHINE_CONFIG_DIR").is_ok_and(|value| !value.trim().is_empty())
-    {
-        None
-    } else {
-        effective_presets
-    };
-    let (shine_dir, presets_dir, source) = resolve_runtime_config_dirs(
-        default_shine_dir,
-        default_presets_dir,
-        runtime_presets.as_deref(),
-        true,
-    );
-    let presets_overlay_dir = project_config
-        .presets_overlay_dir
-        .as_deref()
-        .map(|path| resolve_config_path(path, &project_root))
-        .or(global_overlay);
-
-    ReadOnlyRuntimePaths {
-        shine_dir,
-        presets_dir,
-        presets_overlay_dir,
-        preset_root: source,
-        managed_overlay_dir,
-    }
-}
-
-fn read_minimal_config_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let content = std::fs::read_to_string(path).ok()?;
-    toml::from_str(&content).ok()
+    Ok(ReadOnlyRuntimePaths {
+        shine_dir: global_shine_dir,
+        presets_dir: global_presets_dir,
+        presets_overlay_dir: global_overlay,
+        preset_root: global_source,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,8 +214,8 @@ impl PresetRoot {
 /// Resolve the runtime (shine_dir, presets_dir) pair.
 ///
 /// Priority (highest first):
-///   1. `SHINE_CONFIG_DIR` — overrides both shine_dir and presets_dir unless project config is active
-///   2. `SHINE_PRESETS`    — overrides presets_dir only
+///   1. SHINE_PRESETS selects an invocation source independent of cwd projects.
+///   2. SHINE_CONFIG_DIR keeps its state-local fallback pending ownership checks.
 ///   3. `config_toml_presets` — presets_dir from active config `presets_dir` key
 ///   4. defaults
 ///
@@ -317,20 +228,19 @@ pub(super) fn resolve_runtime_config_dirs(
 ) -> (PathBuf, PathBuf, PresetRoot) {
     let state = config_dir_override();
     let dir = state.as_deref().unwrap_or(default_shine_dir);
-    if state.is_some() && !has_local_config {
+    let presets_env = std::env::var("SHINE_PRESETS").ok();
+    let explicit = presets_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if state.is_some() && !has_local_config && explicit.is_none() {
         return (
             dir.to_owned(),
             dir.join("presets"),
             PresetRoot::StateDefault,
         );
     }
-    let presets_env = std::env::var("SHINE_PRESETS").ok();
-    if let Some(path) = presets_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| config_toml_presets.and_then(Path::to_str))
-    {
+    if let Some(path) = explicit.or_else(|| config_toml_presets.and_then(Path::to_str)) {
         return (
             dir.to_owned(),
             tilde_expand(path).into(),
@@ -375,7 +285,6 @@ mod tests {
 
         drop(_guard);
 
-        assert_eq!(runtime.managed_overlay_dir, Some(root.join("overlay")));
         assert_eq!(runtime.presets_overlay_dir, Some(root.join("overlay")));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -421,7 +330,8 @@ mod tests {
             (None, env, None, from_env),
             (None, env, configured, from_env),
             (state, None, None, from_state),
-            (state, env, None, from_state),
+            (state, env, None, ("/state", "/env", true)),
+            (state, None, configured, from_state),
         ] {
             let (state_dir, presets_dir, external) = expected;
             assert_eq!(
@@ -444,7 +354,7 @@ mod tests {
     async fn minimal_config_distinguishes_missing_file_absent_key_and_configured_path() {
         let dir = make_temp_dir().await;
         let path = dir.join("config.toml");
-        let read = || read_minimal_config_file::<MinimalConfig>(&path);
+        let read = || read_minimal_config_file::<MinimalConfig>(&path).unwrap();
         assert!(read().is_none());
 
         for (contents, expected) in [

@@ -1,6 +1,6 @@
 # Shine 3.0 整体架构设计与实施计划
 
-**状态**　2026-12-15 已进入阶段 1。对照版本为 `v2.14.2`（`bf70cf18`）。
+**状态**　2026-12-15 阶段 2 已切换[命令入口](kb/decisions/0192-user-command-inputs.md)，包括[显式全局 Env 写入](kb/decisions/0189-global-env-write-inputs.md)、[用户管理入口和审批输入复查](kb/decisions/0190-user-management-and-lifecycle-inputs.md)及[旧项目代理限制](kb/decisions/0191-legacy-proxy-restrictions.md)。对照版本为 `v2.14.2`（`bf70cf18`）。
 本文中的新字段、命令和行为均为 3.0 目标。当前版本行为以代码、测试及已生效的 ADR 为准。
 
 [产品路线图](ROADMAP.md#shine-30) · [架构决策](kb/decisions/0187-user-presets-project-environment.md) ·

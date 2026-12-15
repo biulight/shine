@@ -82,7 +82,7 @@ pub struct OverlayLinkCommand {
     /// Directory to use as the presets overlay. Mutually exclusive with --git.
     #[arg(value_name = "PATH", conflicts_with = "git")]
     pub path: Option<PathBuf>,
-    /// Git URL for a global-only managed overlay; run outside any Shine project.
+    /// Git URL for the user-managed overlay, even inside a project.
     /// Shine clones it (`--depth 1`) under
     /// `~/.shine/overlay` and keeps it mirrored to the remote tip on `shine preset pull`.
     #[arg(long, value_name = "URL")]
@@ -97,9 +97,9 @@ pub struct OverlayLinkCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum OverlayCommands {
-    /// Set the presets overlay (local PATH in active config; --git URL in global config).
+    /// Set the user overlay from a local PATH or a managed Git source.
     Link(OverlayLinkCommand),
-    /// Remove the presets overlay from the active config.
+    /// Remove the presets overlay from the user config.
     Unlink,
     /// Show information about the active presets overlay.
     Info,
@@ -200,9 +200,9 @@ pub enum PresetCommands {
     Export(ExportCommand),
     /// Copy one built-in preset into the current directory
     Copy(CopyCommand),
-    /// Set the external presets directory in the active config
+    /// Set the external presets directory in the user config
     Link(LinkCommand),
-    /// Remove the external presets directory from the active config
+    /// Remove the external presets directory from the user config
     Unlink,
     /// Manage the personal presets overlay directory
     Overlay {

@@ -130,6 +130,9 @@ where
             .lock()
             .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))?
             .clone();
+        // A permission-bearing template still takes the reviewed path on a
+        // byte-identical upgrade. Do not rewrite its unchanged file receipts.
+        let original_manifest = manifest.clone();
         let mut state = UpgradeState {
             approved,
             manifest,
@@ -158,7 +161,9 @@ where
         if !approved.action_irs.is_empty() {
             bail!("approved App update actions were not consumed by lifecycle execution");
         }
-        save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+        if manifest != original_manifest || !changed.is_empty() {
+            save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+        }
         // A changed receipt alone gives no execution authority. Only dispatch
         // a category's hook list if each indexed hook was reviewed for execution.
         let categories = categories

@@ -55,16 +55,11 @@ shine preset overlay info
 shine preset overlay unlink
 ```
 
-解除链接只移除当前配置中的 overlay 设置，不删除源文件。移除项目覆盖设置后，可能重新继承
-全局 overlay；可运行 `shine preset overlay info` 查看之后实际生效的 overlay。
+解除链接只移除用户设置，保留源文件。托管镜像目录仍是保留位置。需要写入的 overlay 请放在其他目录。
 
 ### 使用 Git 镜像 Overlay
 
-要让多台设备使用同一个只读 overlay 仓库，可由 Shine 管理其本地镜像：
-
-Git 托管 overlay 属于全局配置。请在不受任何 `shine.config.toml` 管理的目录中运行以下命令。
-如果需要项目专属 overlay，请自行克隆仓库，再在项目中使用 `shine preset overlay link <PATH>`
-关联本地目录。
+要让多台设备共用一个只读 overlay，请在每台设备上执行以下命令。即使在项目内运行，修改的也是用户配置。
 
 ```bash
 shine preset overlay link --git https://example.com/team/shine-overlay.git --branch main
@@ -92,7 +87,8 @@ shine preset export
 
 - 覆盖内置预设时请使用普通文件。导出会跳过 overlay 内部的符号链接，同名的内置文件仍会导出。
 - `preset copy` 和 `preset export` 都会拒绝作为输出的符号链接、特殊文件及链接子目录，即使指定 `--force` 也不例外。请选择普通目录树作为输出位置。
-- 如果导出会覆盖 overlay 的源文件，请另选输出目录。如果两个 overlay 文件的名称在目标文件系统上发生冲突，请给其中一个改名，或选择能区分这两个名称的目标目录。
+- 如果导出会覆盖 overlay 源文件或写入托管镜像的保留位置，请另选输出目录。即使指定 `--force`，将包含 `overlay/` 子目录的内容导出到镜像的父目录时也会停止。
+- 如果两个 overlay 文件的名称在目标文件系统上发生冲突，请给其中一个改名，或选择能区分这两个名称的目标目录。
 
 </details>
 
@@ -106,7 +102,7 @@ SHINE_PRESETS=~/dotfiles/shine-presets shine preset export
 ```
 
 不再使用整套外部预设时，运行 `shine preset unlink`。它只移除来源设置，不删除源文件或卸载
-已安装预设。继承的设置或 `SHINE_PRESETS` 仍可能指定其他来源，请再次检查 `Preset Source`。
+已安装预设。`SHINE_CONFIG_DIR` 或 `SHINE_PRESETS` 仍可能指定其他来源，请再次检查 `Preset Source`。
 
 ### 选择外部 Shell 的部署方式
 
@@ -164,10 +160,11 @@ Snapshot Shell 预设的 package 或 lock 变化会显示在 `shine update` 中�
 
 ```bash
 cd ~/dotfiles/shine-presets
-shine init
+SHINE_PRESETS="$PWD" shine list --available
 ```
 
-该命令创建 `shine.config.toml`，将 `presets_dir` 设为当前目录。Shine 会从工作目录向上查找最近的项目配置，因此可在其子目录运行命令。非交互脚本可使用 `shine init --yes`。
+此设置仅对本次命令生效。如需保存为用户来源，请运行 `shine preset link .`。
+用 `shine init` 创建项目不会为安装命令选择预设来源。
 
 ## 拉取 Git 管理的来源
 
@@ -179,8 +176,8 @@ shine init
 | 拉取后检查更新 | `shine update --pull` |
 | 拉取后更新配置 | `shine upgrade --pull` |
 
-请先确保 `PATH` 中有 Git，并提交或另行保存本地修改。拉取到的 `shine.config.toml` 变更也会
-影响后续 `update` 或 `upgrade`。
+请先确保 `PATH` 中有 Git，并提交或另行保存本地修改。拉取完成后，
+`update` 和 `upgrade` 会重新加载用户设置和所选 overlay 的环境值。
 
 当 Shine 默认使用 `$SHINE_CONFIG_DIR/presets/` 时，只有确认该目录是独立的 Git 工作树根目录才会拉取。
 Shine 会跳过包含运行时的父仓库，仍可更新独立的 overlay。显式选定的预设来源或手动关联的 overlay

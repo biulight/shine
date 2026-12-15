@@ -488,8 +488,8 @@ where
         .await
     }
 
-    /// Execute teardown, owned resource removal, receipt reconciliation and
-    /// embedded-cache cleanup as one Core-owned uninstall lifecycle.
+    /// Reconcile installed resources and receipts while preserving unverified
+    /// teardown scripts and preset files.
     pub(crate) async fn uninstall_apps(
         &self,
         request: AppUninstallLifecycleRequest,
@@ -1122,81 +1122,54 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         plan: Option<&PlanV1>,
     ) -> Result<LifecycleOutcomeV1> {
         let target = request.prefix.trim_end_matches('/');
+        anyhow::ensure!(
+            !request.remove && !request.purge,
+            "unverified App cache removal"
+        );
         let mut changed = false;
-        for (logical, bytes) in self.presets.iter_files().filter(|(logical, _)| {
-            !request.purge && (*logical == target || logical.starts_with(&format!("{target}/")))
-        }) {
+        for (logical, bytes) in self
+            .presets
+            .iter_files()
+            .filter(|(logical, _)| *logical == target || logical.starts_with(&format!("{target}/")))
+        {
             let destination = self.context.presets_dir.join(logical);
-            if request.remove {
-                match self.host.metadata(&destination).await {
-                    Ok(_) => {
-                        changed = true;
-                        if !request.dry_run {
-                            self.host
-                                .remove_file(&destination)
-                                .await
-                                .map_err(|error| error.into_anyhow("removing app preset cache"))?;
-                        }
-                    }
-                    Err(error) if error.is_not_found() => {}
-                    Err(error) => return Err(error.into_anyhow("inspecting app preset cache")),
+            let overwrite = if let Some(plan) = plan {
+                let relative = logical
+                    .strip_prefix(target)
+                    .unwrap_or(logical)
+                    .trim_start_matches('/');
+                let resource = format!("preset-cache:{relative}");
+                let step = plan
+                    .steps
+                    .iter()
+                    .find(|step| {
+                        step.target == target && step.resource.as_deref() == Some(resource.as_str())
+                    })
+                    .context("missing App cache plan step")?;
+                match step.action {
+                    PlanActionV1::None => continue,
+                    PlanActionV1::Create => false,
+                    PlanActionV1::Update => true,
+                    _ => bail!("App cache write was not approved"),
                 }
             } else {
-                let overwrite = if let Some(plan) = plan {
-                    let relative = logical
-                        .strip_prefix(target)
-                        .unwrap_or(logical)
-                        .trim_start_matches('/');
-                    let resource = format!("preset-cache:{relative}");
-                    let step = plan
-                        .steps
-                        .iter()
-                        .find(|step| {
-                            step.target == target
-                                && step.resource.as_deref() == Some(resource.as_str())
-                        })
-                        .context("missing App cache plan step")?;
-                    match step.action {
-                        PlanActionV1::None => continue,
-                        PlanActionV1::Create => false,
-                        PlanActionV1::Update => true,
-                        _ => bail!("App cache write was not approved"),
-                    }
-                } else {
-                    request.overwrite
-                };
-                let current = self.host.read(&destination).await;
-                let differs = match current {
-                    Ok(_) if !overwrite => false,
-                    Ok(current) => current != *bytes,
-                    Err(error) if error.is_not_found() => true,
-                    Err(error) => return Err(error.into_anyhow("reading app preset cache")),
-                };
-                if differs {
-                    changed = true;
-                    if !request.dry_run {
-                        self.host
-                            .write_atomic(&destination, bytes)
-                            .await
-                            .map_err(|error| error.into_anyhow("writing app preset cache"))?;
-                    }
+                request.overwrite
+            };
+            let current = self.host.read(&destination).await;
+            let differs = match current {
+                Ok(_) if !overwrite => false,
+                Ok(current) => current != *bytes,
+                Err(error) if error.is_not_found() => true,
+                Err(error) => return Err(error.into_anyhow("reading app preset cache")),
+            };
+            if differs {
+                changed = true;
+                if !request.dry_run {
+                    self.host
+                        .write_atomic(&destination, bytes)
+                        .await
+                        .map_err(|error| error.into_anyhow("writing app preset cache"))?;
                 }
-            }
-        }
-        if request.remove && request.purge {
-            let root = self.context.presets_dir.join(target);
-            match self.host.metadata(&root).await {
-                Ok(_) => {
-                    changed = true;
-                    if !request.dry_run {
-                        self.host
-                            .remove_dir_all(&root)
-                            .await
-                            .map_err(|error| error.into_anyhow("purging app preset cache"))?;
-                    }
-                }
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into_anyhow("inspecting app preset cache root")),
             }
         }
         let status = match (request.dry_run, changed) {
@@ -1204,22 +1177,14 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             (false, true) => LifecycleStatus::Changed,
             _ => LifecycleStatus::Unchanged,
         };
-        let effects = match (request.purge, request.remove, request.dry_run, changed) {
-            (_, _, _, false) => Vec::new(),
-            (true, true, true, true) => vec![LifecycleEffect::CacheRemovePreviewed],
-            (true, true, false, true) => vec![LifecycleEffect::CachePurged],
-            (false, true, true, true) => vec![LifecycleEffect::CacheRemovePreviewed],
-            (false, true, false, true) => vec![LifecycleEffect::CacheRemoved],
-            (_, false, true, true) => vec![LifecycleEffect::CacheWritePreviewed],
-            (_, false, false, true) => vec![LifecycleEffect::CacheWritten],
+        let effects = match (request.dry_run, changed) {
+            (_, false) => Vec::new(),
+            (true, true) => vec![LifecycleEffect::CacheWritePreviewed],
+            (false, true) => vec![LifecycleEffect::CacheWritten],
         };
         Ok(LifecycleOutcomeV1::new(
             target.to_string(),
-            Some(if request.purge {
-                "purge"
-            } else {
-                "preset-cache"
-            }),
+            Some("preset-cache"),
             status,
             effects,
         ))

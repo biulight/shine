@@ -1,5 +1,69 @@
 # Lessons Learned
 
+## 2026-12-15 — Check mixed completion candidates with a broken source
+
+Receipt-only update completion survived an invalid mirror while uninstall returned early.
+Exercise both top-level and domain uninstall with the same broken source. Keep private App
+receipt permission checks and verify that install offers no fallback source candidates.
+
+## 2026-12-15 — Recheck what a command can release or remove after a view change
+
+A project marker alone changed catalog redaction. Test a sensitive key in the user base,
+not only a manual overlay. A Broker session without mappings can still serve file and
+Workspace requests. Check identity overrides before opening it. Test whole-domain uninstall
+in a former external preset directory without receipts. For export, change a destination
+alias while the initializer waits, including when no competing config was published.
+
+## 2026-12-15 — Test optional inputs at the command boundary
+
+A schema warning reopened user settings after registry-only dispatch. An unconditional
+project read stopped disabled proxy passthrough, and Workspace previews read Env files
+they never used. Test each operation with unrelated inputs broken and a positive control
+that still needs those inputs. For discovery, place a valid parent above a directory or
+dangling link at the nearest marker. An `is_file` filter silently selected the parent.
+
+## 2026-12-15 — Check mirror presence and export destinations independently
+
+A dangling checkout link passed an existence check as missing, exposing lower Env values.
+Inspect the entry itself and test checkout creation between load, preflight and commit.
+A separate export test must target the mirror's parent with an `overlay/` file in the source.
+Checking just the destination root missed that write, even though direct writes were blocked.
+
+## 2026-12-15 — Verify source selection independently of cwd
+
+An empty project marker used to select Embedded in tests with explicit state. That
+fixture hid a different catalog outside the project. Use a temporary implicit home
+for Embedded, explicit state for an empty external tree, and exercise both with a
+broken marker. Check `SHINE_PRESETS` across task cwd changes as a separate case.
+
+## 2026-12-15 — Keep duplicate proxy rules visible until authorization
+
+Project merging retained the last mapping while a toggle edited the first. A successful
+disable could therefore leave injection enabled. Check both orders and repeated equal
+entries before merging. During backend waits, a project can introduce a new disable even
+if no project input existed at review. Rediscover the project before launching the child.
+
+## 2026-12-15 — Recheck configuration after acquiring the domain lock
+
+A new Env file could appear while Shell waited for its lock after CLI prevalidation.
+Hold the Shell or Sys lock and observe the App lock before changing the input. Check
+the failure before any receipt write. For self uninstall, apply the expected proxy
+rule removals to the original snapshot before comparing it with the next review.
+Otherwise legitimate proxy removal can interrupt the remaining Shell cleanup.
+
+## 2026-12-15 — Test encryption inputs separately from the output path
+
+A global destination still let the cwd project select both the plaintext and recipients.
+Use distinct same-name inputs and have a fake backend check stdin and recipients. Also
+assert zero backend calls for a key defined only in the other scope.
+
+## 2026-12-15 — Keep a broken project boundary in place
+
+With a directory named `shine.config.toml` below a valid project, `env get` returned the
+parent's value. `Path::is_file` also hides failed metadata lookups. Continue walking only
+on confirmed absence. Test with a distinct parent value and completion candidate, and
+check that failed writes and migration leave the tree intact.
+
 ## 2026-12-15 — Bind overrides before changing cwd and limit implicit Git discovery
 
 Exercise relative overrides with same-name alternatives after a task changes cwd. Trimming
@@ -350,7 +414,7 @@ totals, distinguish cache and hook work by its effects. An ordinary source can b
 
 Bash and Zsh generate different completion code at the same managed profile path. Compare
 the complete file against the renderers for that filename using the installed command set.
-Resolve each recorded `self_install_dest` setting relative to its own configuration file.
+Resolve the user `self_install_dest` relative to its configuration file. Leave legacy project settings intact.
 Compare directory entries so a separate symlink to the installed executable keeps its setting.
 
 ## 2026-12-02 — Select the snapshot write path before checking for changes

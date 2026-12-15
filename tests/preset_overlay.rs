@@ -11,7 +11,15 @@ impl Fixture {
     fn new() -> Self {
         let root =
             std::env::temp_dir().join(format!("shine-overlay-scope-{}", uuid::Uuid::new_v4()));
-        for dir in ["state", "outside", "project/child", "manual", "remote"] {
+        for dir in [
+            "state",
+            "outside",
+            "project/child",
+            "manual",
+            "remote",
+            "AppData/Roaming",
+            "AppData/Local",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("state/config.toml"), "schema_version = 2\n").unwrap();
@@ -68,6 +76,11 @@ impl Fixture {
                 self.0
                     .join(if project { "project/child" } else { "outside" }),
             )
+            .env("HOME", &self.0)
+            .env("USERPROFILE", &self.0)
+            .env("APPDATA", self.0.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", self.0.join("AppData/Local"))
+            .env_remove("SUDO_USER")
             .env("SHINE_CONFIG_DIR", self.0.join("state"))
             .env_remove("SHINE_PRESETS")
             .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
@@ -104,8 +117,8 @@ impl Fixture {
     fn prepare_manual_overlay_update(&self) -> String {
         self.git(&["clone", "-q", ".", "../manual"]);
         fs::write(
-            self.0.join("project/shine.config.toml"),
-            "presets_dir = 'child'\npresets_overlay_dir = '../manual'\n",
+            self.0.join("state/config.toml"),
+            "presets_dir = '../project/child'\npresets_overlay_dir = '../manual'\n",
         )
         .unwrap();
         fs::write(self.0.join("remote/marker"), "new revision\n").unwrap();
@@ -115,7 +128,7 @@ impl Fixture {
 }
 
 #[test]
-fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
+fn preset_pull_with_state_base_updates_only_the_selected_overlay_across_projects() {
     let f = Fixture::new();
     let upstream = f.0.join("project-upstream");
     f.git(&["init", "-q", "../project-upstream"]);
@@ -188,7 +201,7 @@ fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
         let list = run(&project, &["app", "list"]);
         assert!(
             list.lines()
-                .any(|line| line.contains("Preset Source") && line.contains("built-in")),
+                .any(|line| line.contains("Preset Source") && line.contains("external")),
             "{list}"
         );
         assert!(
@@ -216,9 +229,10 @@ fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
         assert_eq!(fs::read(dir.join("marker")).unwrap(), b"updated overlay");
     }
 
-    // Outside the project the same cache path is a state-local source.
+    // A damaged project must not influence either side of the reload.
     // A clean, tracking parent must still never be selected by implication.
     let outside = f.0.join("outside");
+    fs::write(outside.join("shine.config.toml"), "bad=[").unwrap();
     fs::write(
         state.join("config.toml"),
         "schema_version=2\npresets_overlay_dir='../../manual'\n",
@@ -383,7 +397,12 @@ fn preset_pull_fast_forwards_an_external_base_in_a_repository_subdirectory() {
     )
     .unwrap();
 
-    let out = f.run(true, &["preset", "pull"]);
+    let out = f
+        .command(true)
+        .env("SHINE_PRESETS", f.0.join("external/presets"))
+        .args(["preset", "pull"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(head(), expected);
     assert_eq!(f.read("external/presets/marker"), b"updated preset");
@@ -494,7 +513,7 @@ fn relative_git_overlay_source_stays_bound_to_the_link_directory() {
 }
 
 #[test]
-fn project_overlay_link_pins_an_inherited_directory_until_unlink() {
+fn user_overlay_link_and_unlink_ignore_legacy_project_settings() {
     let f = Fixture::new();
     let a = f.0.join("overlay-a");
     let b = f.0.join("overlay-b");
@@ -514,10 +533,11 @@ fn project_overlay_link_pins_an_inherited_directory_until_unlink() {
     f.link_manual(false, &a);
     assert!(!saved(&project_file).contains_key("presets_overlay_dir"));
     assert_project_info("overlay-a");
+    fs::write(&project_file, "presets_overlay_dir = '../manual'").unwrap();
     f.link_manual(true, &a);
     assert_eq!(
         Path::new(
-            saved(&project_file)["presets_overlay_dir"]
+            saved(&f.0.join("state/config.toml"))["presets_overlay_dir"]
                 .as_str()
                 .unwrap()
         ),
@@ -530,21 +550,23 @@ fn project_overlay_link_pins_an_inherited_directory_until_unlink() {
         Path::new(saved(&global_file)["presets_overlay_dir"].as_str().unwrap()),
         fs::canonicalize(&b).unwrap()
     );
-    let global_b = fs::read(&global_file).unwrap();
-    assert_project_info("overlay-a");
+    assert_project_info("overlay-b");
     let unlink = f.run(true, &["preset", "overlay", "unlink"]);
     assert!(unlink.status.success(), "{unlink:?}");
-    assert!(!saved(&project_file).contains_key("presets_overlay_dir"));
-    assert_project_info("overlay-b");
-    assert_eq!(fs::read(global_file).unwrap(), global_b);
+    assert_eq!(
+        fs::read_to_string(project_file).unwrap(),
+        "presets_overlay_dir = '../manual'"
+    );
+    assert_project_info("No presets overlay");
+    assert!(!saved(&global_file).contains_key("presets_overlay_dir"));
 }
 
 #[test]
-fn relinking_explicit_project_overlay_preserves_bytes_and_mtime() {
+fn relinking_explicit_user_overlay_preserves_bytes_and_mtime() {
     use std::time::{Duration, UNIX_EPOCH};
 
     let f = Fixture::new();
-    let project_file = f.0.join("project/shine.config.toml");
+    let project_file = f.0.join("state/config.toml");
     let contents = b"# Keep this relative spelling.\npresets_overlay_dir = '../manual' # local\n";
     fs::write(&project_file, contents).unwrap();
     fs::File::options()
@@ -637,6 +659,33 @@ fn repository_probe_error_stops_pull_before_overlay_sync() {
 }
 
 #[test]
+fn upgrade_pull_reloads_the_repaired_user_overlay_even_under_a_broken_project() {
+    let f = Fixture::with_invalid_managed_env();
+    fs::write(f.0.join("project/shine.config.toml"), "bad=[").unwrap();
+    fs::write(f.0.join("remote/shine.env.toml"), "VALUE='repaired'\n").unwrap();
+    f.git(&["commit", "-qam", "repair"]);
+    let output = f.run(true, &["upgrade", "--pull", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        f.read("state/overlay/shine.env.toml"),
+        b"VALUE='repaired'\n"
+    );
+    fs::write(
+        f.0.join("remote/shine.env.toml"),
+        "VALUE=['PRIVATE_CANARY'\n",
+    )
+    .unwrap();
+    f.git(&["commit", "-qam", "break"]);
+    let output = f.run(true, &["upgrade", "--pull", "--yes"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("shine.env.toml") && !stderr.contains("PRIVATE_CANARY"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn pull_recovers_invalid_managed_env_from_upstream() {
     let f = Fixture::with_invalid_managed_env();
     fs::write(
@@ -684,49 +733,40 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn project_git_overlay_rejection_does_not_initialize_global_state() {
+fn git_overlay_link_from_broken_project_initializes_only_the_user_source() {
     let fixture = Fixture::new();
     fs::remove_dir_all(fixture.0.join("state")).unwrap();
-    let project = fixture.read("project/shine.config.toml");
+    fs::write(fixture.0.join("project/shine.config.toml"), "broken=[").unwrap();
     let output = fixture.link_git(true);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("global-only"),
-        "{output:?}"
-    );
-    assert!(!fixture.0.join("state").exists());
-    assert_eq!(fixture.read("project/shine.config.toml"), project);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.read("state/overlay/marker"), b"original\n");
+    assert_eq!(fixture.read("project/shine.config.toml"), b"broken=[");
 }
 
 #[test]
-fn project_git_overlay_link_preserves_configs_and_absent_or_existing_mirror() {
+fn git_overlay_rebind_cannot_replace_existing_checkout_or_edit_config() {
     let fixture = Fixture::new();
-    for existing in [false, true] {
-        if existing {
-            let output = fixture.link_git(false);
-            assert!(output.status.success(), "{output:?}");
-            // This untracked file would be removed if a rejected project link synced the mirror.
-            fs::write(fixture.0.join("state/overlay/local-edit"), "retain\n").unwrap();
-        }
-        let global = fixture.read("state/config.toml");
-        let project = fixture.read("project/shine.config.toml");
-        let output = fixture.link_git(true);
+    assert!(fixture.link_git(false).status.success());
+    fs::write(fixture.0.join("state/overlay/local-edit"), "retain\n").unwrap();
+    let global = fixture.read("state/config.toml");
+    let project = fixture.read("project/shine.config.toml");
+    for cwd in [false, true] {
+        let output = fixture
+            .command(cwd)
+            .args(["preset", "overlay", "link", "--git"])
+            .arg(fixture.0.join("manual"))
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "{output:?}");
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("global-only"), "{output:?}");
-        assert!(error.contains("outside"), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("managed overlay already exists"));
         assert_eq!(fixture.read("state/config.toml"), global);
         assert_eq!(fixture.read("project/shine.config.toml"), project);
-        if existing {
-            assert_eq!(fixture.read("state/overlay/local-edit"), b"retain\n");
-        } else {
-            assert!(!fixture.0.join("state/overlay").exists());
-        }
+        assert_eq!(fixture.read("state/overlay/local-edit"), b"retain\n");
     }
 }
 
 #[test]
-fn project_pull_skips_shadowed_git_overlay_and_clones_it_when_inherited() {
+fn project_pull_ignores_shadowing_and_clones_the_user_overlay() {
     let fixture = Fixture::new();
     fixture.git(&["clone", "-q", ".", "../manual"]);
     fs::write(fixture.0.join("remote/marker"), "new revision\n").unwrap();
@@ -751,8 +791,8 @@ fn project_pull_skips_shadowed_git_overlay_and_clones_it_when_inherited() {
         assert!(output.status.success(), "{output:?}");
     };
     pull();
-    assert_eq!(fixture.read("manual/marker"), b"new revision\n");
-    assert!(!fixture.0.join("state/overlay").exists());
+    assert_eq!(fixture.read("manual/marker"), b"original\n");
+    assert_eq!(fixture.read("state/overlay/marker"), b"new revision\n");
 
     fs::write(project_config, "presets_dir = 'child'\n").unwrap();
     pull();
@@ -778,7 +818,7 @@ fn global_git_overlay_survives_reload_and_pull_and_project_manual_link_still_wor
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fixture.read("state/overlay/marker"), b"updated\n");
 
-    let global = fixture.read("state/config.toml");
+    let project_config = fixture.read("project/shine.config.toml");
     let output = fixture
         .command(true)
         .args(["preset", "overlay", "link"])
@@ -787,18 +827,16 @@ fn global_git_overlay_survives_reload_and_pull_and_project_manual_link_still_wor
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let saved: toml::Table =
-        toml::from_str(&fs::read_to_string(fixture.0.join("project/shine.config.toml")).unwrap())
-            .unwrap();
+        toml::from_str(&fs::read_to_string(fixture.0.join("state/config.toml")).unwrap()).unwrap();
     assert!(saved.contains_key("presets_overlay_dir"));
     assert!(!saved.contains_key("presets_overlay_git"));
-    assert_eq!(fixture.read("state/config.toml"), global);
+    let global = fixture.read("state/config.toml");
 
     fs::write(
         fixture.0.join("manual/shine.env.toml"),
         "OVERLAY_SOURCE = 'project-local'\n",
     )
     .unwrap();
-    let project_config = fixture.read("project/shine.config.toml");
     let info = fixture.run(true, &["preset", "overlay", "info"]);
     assert_eq!(info.status.code(), Some(0), "{info:?}");
     assert!(info.stderr.is_empty(), "{info:?}");

@@ -17,7 +17,7 @@ Unix 上，若 `SUDO_USER` 指明发起 sudo 的用户，主目录相对路径�
 | --- | --- | --- | --- |
 | `~/.shine/config.toml` | 全局（本机用户） | 预设来源/overlay、默认加密设置、全局 `[env]` 与 `[[env_proxy]]` | 否 |
 | `~/.shine/shine.env.toml` | 全局（本机用户） | 全局环境覆盖值（无 `[env]` 表头） | 否 |
-| `shine.config.toml` | 项目根目录 | 项目专属预设来源/overlay、`[env]` 与 `[[env_proxy]]` | 仅限非敏感值 |
+| `shine.config.toml` | 项目根目录 | 执行环境值、加密设置和代理停用规则 | 仅限非敏感值 |
 | `shine.env.toml` | 项目根目录 | 项目环境覆盖值（无 `[env]` 表头） | 仅限非敏感值或密文 |
 | `shine.workspace.toml` + `.env*.shine.toml` | 项目根目录 | 分层环境模式（`development`/`production`）、加密密钥与敏感文件组 | 封存密钥后可以提交 |
 | `shine.config.local.toml` | 项目根目录（仅限本机） | 覆盖工作区旁的个人 `hybrid_decrypt_backend` 偏好 | 绝不提交（加入 `.gitignore`） |
@@ -132,12 +132,12 @@ DETAILED_VALUE = { value = "example", description = "供构建任务使用的示
 
 ## 项目配置
 
-Shine 从当前目录向上查找最近的 `shine.config.toml`。项目配置覆盖全局配置，未声明的字段继续
-使用全局值；相对路径以声明它的配置文件所在目录为基准。
+需要项目值的命令从当前目录向上查找最近的 `shine.config.toml`。如果无法读取，请修复后重试。
+即使在项目内，预设管理、共享模板和安装也使用用户设置。配置中的相对路径以声明文件所在目录为基准。
 
-`[[env_proxy]]` 也遵循项目覆盖规则：项目内同名 `command` 的规则会取代全局规则，其它全局包装规则继续生效。
-优先用 `shine env proxy install`、`enable` 和 `disable` 管理这些条目，保持配置与
-`~/.shine/bin/` 中已安装的命令入口一致。
+只有用户的 `config.toml` 可以授权代理映射。项目中唯一且已停用的 `[[env_proxy]]` 条目
+会继续阻止注入。旧项目启用项或重复规则可能阻止对应命令运行。请在项目内运行
+`shine env proxy list`，先[核对包装器和规则](../guides/environment.md#为固定凭据变量安装透明代理)，再修改配置。
 
 如果仍在使用旧的 `config.toml`、`.env.toml` 或全局 `env.toml`，请按
 [旧配置恢复步骤](../troubleshooting.md#升级到-040-后提示旧配置文件)处理。
@@ -149,20 +149,13 @@ Shine 以调用时所在的目录解析相对的 `--config-dir`、`SHINE_CONFIG_
 从任务的工作目录查找项目。
 
 显式传入的 `--config-dir` 会在本次调用中覆盖 `SHINE_CONFIG_DIR`。下文的 `SHINE_CONFIG_DIR`
-均指最终选定的目录，也包括通过 `--config-dir` 指定的目录。它会改变全局配置和运行时状态目录；不在 Shine 项目中时，
-预设目录也固定为 `$SHINE_CONFIG_DIR/presets/`，此时 `SHINE_PRESETS` 和全局 `presets_dir`
-都不能覆盖它。
+均指最终选定的目录，也包括通过 `--config-dir` 指定的目录。它会改变全局配置和运行时状态目录。
+预设管理和补全按以下顺序选用第一个适用的来源。
 
-指定了 `SHINE_CONFIG_DIR` 且项目 `shine.config.toml` 生效时，Shine 优先使用
-`SHINE_PRESETS`，其次使用项目的 `presets_dir`。两者都未设置时，Shine 使用内置预设，
-忽略全局 `presets_dir`。
-
-未设置 `SHINE_CONFIG_DIR` 时，基础预设目录按以下顺序选择：
-
-1. `SHINE_PRESETS`
-2. 项目 `shine.config.toml` 中的 `presets_dir`
-3. 全局 `config.toml` 中的 `presets_dir`
-4. 默认 `~/.shine/presets/`
+1. 本次调用指定的 `SHINE_PRESETS`
+2. 指定运行时目录时的 `$SHINE_CONFIG_DIR/presets/`
+3. 用户 `config.toml` 中的 `presets_dir`
+4. 内置预设
 
 外部预设或 overlay 根目录可以是符号链接；更改链接目标后需要重新审阅，失效的根目录链接会报错。
 预设树内部的链接不会被包含，请使用普通文件和目录；套接字、设备等特殊文件会被拒绝。
@@ -173,19 +166,20 @@ Shine 以调用时所在的目录解析相对的 `--config-dir`、`SHINE_CONFIG_
 变化后仍需运行 `shine upgrade` 更新已安装命令。切换 snapshot/live 模式也需要更新已安装命令，
 步骤见[外部 Shell 部署方式](../guides/custom-presets.md#选择外部-shell-的部署方式)。
 
-升级 Shine 后，请用 `shine upgrade` 更新已有 Live Bun 命令。使用 transforms 的命令沿用
-安装时选择的配置目录，项目覆盖仍取决于调用时的工作目录。
+升级 Shine 后，请用 `shine upgrade` 更新已有 Live Bun 命令。使用 transforms 的命令按安装所属的用户环境渲染。
+只有声明的进程变量才会从调用目录所在的项目取值。
 
 Overlay 在选定的基础预设来源上按相同相对路径覆盖文件，不替代整棵目录。手动关联的
 `presets_overlay_dir` 与 `presets_overlay_git` 互斥；使用 `shine preset overlay link` 可避免同时配置。
 `presets_overlay_git` 和 `presets_overlay_git_branch` 仅用于全局 `config.toml`；
-请在 Shine 项目之外运行 `overlay link --git`。项目可使用 `presets_overlay_dir` 关联本地 overlay。
+在任意目录执行 `shine preset overlay info` 均可查看用户选择。
 关联命令克隆成功后，Git overlay 即可生效；手动填写配置时，则需先成功执行 `shine preset pull`。
 本地检出会在后续拉取时强制镜像到远端状态，因此不要直接修改 `~/.shine/overlay/`。
 
 ## Env 值覆盖顺序
 
-同名环境值按以下顺序合并，后者覆盖前者：
+共享模板使用第 1–4 层。`shine env get` 等执行命令还使用第 5–6 层。旧项目 overlay 仍可在执行时替换第 2 层。
+同名环境值按以下顺序合并，后者覆盖前者。
 
 1. 内置默认值（仅运行时兜底）；
 2. 当前 overlay 的 `shine.env.toml`（共享基线）；

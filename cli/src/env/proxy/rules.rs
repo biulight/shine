@@ -7,17 +7,22 @@ use serde::Deserialize;
 use std::path::Path;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
-pub(super) enum RuleEdit<'a> {
+pub(super) enum RuleEdit {
     Install(EnvProxyRule),
-    Toggle {
-        enabled: bool,
-        inherited: Option<&'a EnvProxyRule>,
-    },
+    Toggle { enabled: bool },
+    ProjectToggle { enabled: bool, has_user: bool },
     Remove,
 }
 
-pub(super) async fn save_locked(path: &Path, command: &str, edit: RuleEdit<'_>) -> Result<()> {
+pub(super) async fn save_locked(path: &Path, command: &str, edit: RuleEdit) -> Result<()> {
     let input = ConfigInput::capture(path).await?;
+    if matches!(edit, RuleEdit::ProjectToggle { .. }) {
+        let nearest = crate::config::find_project_config(&std::env::current_dir()?)?;
+        anyhow::ensure!(
+            input.contents.is_some() && nearest.is_some_and(|project| project.path == path),
+            "project configuration changed; retry the command"
+        );
+    }
     let text = input.contents.as_deref().unwrap_or_default();
     let contents = render(text, command, edit, false)?;
     if contents == text {
@@ -33,7 +38,7 @@ pub(super) async fn save_locked(path: &Path, command: &str, edit: RuleEdit<'_>) 
 pub(super) fn render(
     text: &str,
     command: &str,
-    edit: RuleEdit<'_>,
+    edit: RuleEdit,
     new_global: bool,
 ) -> Result<String> {
     #[derive(Deserialize)]
@@ -44,6 +49,19 @@ pub(super) fn render(
     let Rules { env_proxy } = toml::from_str(text)
         .map_err(config_parse_error)
         .context("parsing env proxy rules")?;
+    let toggle = matches!(
+        edit,
+        RuleEdit::Toggle { .. } | RuleEdit::ProjectToggle { .. }
+    );
+    if toggle {
+        EnvProxyRule::unique(&env_proxy, command)?;
+    }
+    anyhow::ensure!(
+        !env_proxy
+            .iter()
+            .any(|rule| rule.matches_command(command, cfg!(windows)) && rule.command != command),
+        "proxy command case differs from a stored rule; review the recorded spelling"
+    );
     let mut matches = env_proxy
         .iter()
         .enumerate()
@@ -51,12 +69,36 @@ pub(super) fn render(
         .map(|(index, _)| index);
     let first = matches.next();
     let original = first.map(|index| &env_proxy[index]);
-    let toggle = matches!(edit, RuleEdit::Toggle { .. });
     let desired = match edit {
         RuleEdit::Install(rule) => Some(rule),
-        RuleEdit::Toggle { enabled, inherited } => {
+        RuleEdit::ProjectToggle {
+            enabled: true,
+            has_user,
+        } => {
+            anyhow::ensure!(
+                original.is_none(),
+                "cannot enable a legacy project proxy rule; review the target and mapping before migration"
+            );
+            anyhow::ensure!(has_user, "{command} is not configured as an env proxy");
+            return Ok(text.to_owned());
+        }
+        RuleEdit::ProjectToggle {
+            enabled: false,
+            has_user,
+        } => {
+            anyhow::ensure!(
+                original.is_some() || has_user,
+                "{command} is not configured as an env proxy"
+            );
+            // 2.x also honors this disabled entry. Never copy an authorization into the project.
+            Some(EnvProxyRule {
+                command: command.to_owned(),
+                with: original.map(|rule| rule.with.clone()).unwrap_or_default(),
+                enabled: false,
+            })
+        }
+        RuleEdit::Toggle { enabled } => {
             let mut rule = original
-                .or(inherited)
                 .with_context(|| format!("{command} is not configured as an env proxy"))?
                 .clone();
             rule.enabled = enabled;

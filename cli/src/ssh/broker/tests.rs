@@ -690,3 +690,48 @@ async fn file_inspection_never_releases_plaintext() {
     assert!(!interaction.displays.lock().unwrap()[0].contains("opaque"));
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
+
+#[tokio::test]
+async fn direct_broker_mapping_preserves_project_ciphertext_without_importing_project_policy() {
+    let _guard = crate::test_support::env_lock();
+    let root = crate::test_support::make_temp_dir("broker-execution").await;
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.toml"),
+        "secret_backend='age'\n[env]\nTOKEN_SECRET='account'",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("shine.config.toml"),
+        "secret_backend='gpg'\n[env]\nTOKEN_SECRET='project'",
+    )
+    .unwrap();
+    // SAFETY: env_lock serializes environment changes and restores cwd and overrides.
+    unsafe {
+        std::env::set_var("SHINE_CONFIG_DIR", &state);
+        std::env::remove_var("SHINE_PRESETS");
+    }
+    std::env::set_current_dir(&root).unwrap();
+    let config = Config::load_read_only().await.unwrap();
+    let session = BrokerSession::prepare(
+        &config,
+        "dev",
+        true,
+        &[],
+        &["TOKEN".to_owned()],
+        false,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(session.direct[0].ciphertext, "project");
+    assert_eq!(session.config.secret_backend.as_deref(), Some("age"));
+    assert!(!session.config.is_project_config());
+    drop(_guard);
+    std::fs::remove_dir_all(root).unwrap();
+}

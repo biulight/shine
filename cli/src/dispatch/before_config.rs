@@ -10,6 +10,23 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
         return Ok(std::ops::ControlFlow::Break(()));
     }
 
+    // Reading or revoking existing grants must remain available without
+    // initialization or release checks. Only listing compares current sources.
+    if let Commands::Trust { command } = &cli.command {
+        match command {
+            TrustCommands::List { verbose } => {
+                let config = Config::load_global_runtime_for_dry_run().await?;
+                cli::trust::handle_list(&config, *verbose).await?;
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+            TrustCommands::Revoke { target } => {
+                cli::trust::handle_revoke(&Config::for_user_registry(), target).await?;
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+            _ => {}
+        }
+    }
+
     // A converged upgrade must finish before initialization, advisory workers,
     // release-cache writes, approval construction or lifecycle execution.
     // Only positive convergence can return early; failed observations retain the
@@ -25,7 +42,7 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     if let Commands::Upgrade(command) = &cli.command
         && !command.pull
     {
-        let config = Config::load_read_only().await?;
+        let config = Config::load_user_read_only().await?;
         if cli::self_install::finish_converged_upgrade(
             &config,
             command.target.as_deref(),
@@ -228,20 +245,6 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
         return Ok(std::ops::ControlFlow::Break(()));
     }
 
-    // Git overlay scope must be checked before runtime initialization can write config.
-    if let Commands::Preset {
-        command:
-            PresetCommands::Overlay {
-                command: OverlayCommands::Link(command),
-            },
-    } = &cli.command
-        && command.git.is_some()
-    {
-        let config = Box::pin(Config::load_read_only_without_env()).await?;
-        Box::pin(handle_overlay_link(&config, command.clone())).await?;
-        return Ok(std::ops::ControlFlow::Break(()));
-    }
-
     // Pure env inspection and directed writes must not initialize state, run
     // advisory workers, sync overlays, or add output to `env get`.
     if let Commands::Env { command } = &cli.command {
@@ -273,18 +276,22 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
                 return Ok(std::ops::ControlFlow::Break(()));
             }
             EnvCommands::Set { key, value, target } => {
-                env::commands::handle_set(&Config::load_read_only().await?, key, value, target)
-                    .await?;
+                env::commands::handle_set(&target.load_config().await?, key, value, target).await?;
                 return Ok(std::ops::ControlFlow::Break(()));
             }
             EnvCommands::Delete { key, target } => {
-                env::commands::handle_delete(&Config::load_read_only().await?, key, target).await?;
+                env::commands::handle_delete(&target.load_config().await?, key, target).await?;
                 return Ok(std::ops::ControlFlow::Break(()));
             }
             EnvCommands::Secret(cmd) => {
                 if let EnvSecretSubcommand::Encrypt(cmd) = &cmd.command {
+                    let config = if cmd.set.is_none() && cmd.from.is_none() {
+                        Config::load_global_runtime_for_dry_run().await?
+                    } else {
+                        cmd.target.load_config().await?
+                    };
                     env::commands::handle_encrypt(
-                        &Config::load_read_only().await?,
+                        &config,
                         cmd.backend.as_deref(),
                         &cmd.recipients,
                         cmd.set.as_deref(),

@@ -457,14 +457,6 @@ async fn collect_shell_tree(
     host: &impl FileSystemObservationHost,
     root: &Path,
 ) -> Result<Option<Vec<ShellTreeFileV1>>> {
-    collect_shell_tree_with_dirs(host, root, |_| {}).await
-}
-
-pub(in crate::runtime) async fn collect_shell_tree_with_dirs(
-    host: &impl FileSystemObservationHost,
-    root: &Path,
-    mut visit: impl FnMut(&Path),
-) -> Result<Option<Vec<ShellTreeFileV1>>> {
     let metadata = match host.metadata(root).await {
         Ok(metadata) => metadata,
         Err(error) if error.is_not_found() => return Ok(None),
@@ -476,7 +468,6 @@ pub(in crate::runtime) async fn collect_shell_tree_with_dirs(
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        visit(&directory);
         for path in host
             .read_dir(&directory)
             .await
