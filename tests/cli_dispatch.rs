@@ -6037,16 +6037,18 @@ fn complete_words_in(fixture: &Fixture, cwd: &std::path::Path, words: &[&str]) -
     complete_command(fixture.command().current_dir(cwd), words)
 }
 
-fn complete_command(cmd: &mut Command, words: &[impl AsRef<std::ffi::OsStr>]) -> Vec<String> {
-    let output = cmd
-        .env("SHELL", "zsh")
+fn prepare_completion(cmd: &mut Command, words: &[impl AsRef<std::ffi::OsStr>]) {
+    cmd.env("SHELL", "zsh")
         .env("COMPLETE", "bash")
         .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
         .env("_CLAP_IFS", "\n")
         .args(["--", "shine"])
-        .args(words)
-        .output()
-        .unwrap();
+        .args(words);
+}
+
+fn complete_command(cmd: &mut Command, words: &[impl AsRef<std::ffi::OsStr>]) -> Vec<String> {
+    prepare_completion(cmd, words);
+    let output = cmd.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout)
         .unwrap()
@@ -6292,6 +6294,147 @@ fn invalid_managed_overlay_stops_source_discovery_but_not_receipt_completion() {
         fs::create_dir_all(f.0.join("other/app/foreign")).unwrap();
         std::os::unix::fs::symlink("../other", &mirror).unwrap();
         check();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn completion_keeps_receipts_without_falling_back_through_an_unreadable_overlay() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = shell_query_fixture();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    fs::create_dir_all(state.join("presets/app/base")).unwrap();
+    fs::create_dir_all(mirror.join("app/new")).unwrap();
+    fs::create_dir_all(mirror.join("shell/good")).unwrap();
+    fs::write(
+        mirror.join("shell/good/shine.toml"),
+        "[[files]]\nsource='hello.sh'\ntarget='replacement'\n",
+    )
+    .unwrap();
+    fs::write(state.join("config.toml"), "presets_overlay_git='fixture'\n").unwrap();
+    fs::write(
+        state.join("app-manifest.toml"),
+        "[[entries]]\nsource='app/old/config.txt'\n",
+    )
+    .unwrap();
+    write_shell_query_receipts(&f, &[("old", "tool")]);
+    let before = upgrade_tree_state(&f.0);
+    assert_eq!(
+        complete_words(&f, &["install", "app/"]),
+        ["app/base", "app/new"]
+    );
+    assert_eq!(
+        complete_words(&f, &["install", "shell/good/"]),
+        ["shell/good/replacement"]
+    );
+    for (domain, expected) in [("app", &["old"][..]), ("shell", &["old", "old/tool"][..])] {
+        let prefix = format!("{domain}/");
+        for (path, mode) in [
+            (mirror.clone(), 0o000),
+            (mirror.clone(), 0o111),
+            (mirror.join(domain), 0o000),
+        ] {
+            let permissions = fs::metadata(&path).unwrap().permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let [install, uninstall, available, mixed] = [
+                &["install", &prefix][..],
+                &["uninstall", &prefix][..],
+                &[domain, "install", ""],
+                &[domain, "uninstall", ""],
+            ]
+            .map(|words| {
+                let mut names = complete_words(&f, words);
+                names.retain(|name| !name.starts_with('-'));
+                names
+            });
+            fs::set_permissions(&path, permissions).unwrap();
+            assert!(install.is_empty(), "{path:?} {mode:o}: {install:?}");
+            assert!(available.is_empty(), "{path:?} {mode:o}: {available:?}");
+            assert_eq!(
+                uninstall,
+                expected
+                    .iter()
+                    .map(|s| format!("{prefix}{s}"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(mixed, expected);
+        }
+    }
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_omits_shadowed_metadata_when_overlay_lookup_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let app = app_capability_completion_fixture();
+    let (sys, os) = sys_shell_selection_fixture().await;
+    let state = sys.0.join("state");
+    fs::write(state.join("config.toml"), "presets_overlay_git='fixture'\n").unwrap();
+    let sys_dir = state.join("overlay/sys").join(os);
+    fs::create_dir_all(&sys_dir).unwrap();
+    for (f, path, words, base) in [
+        (&sys, sys_dir, ["sys", "apply", "man"], "managed"),
+        (
+            &app,
+            app.0.join("state/overlay/app/demo"),
+            ["app", "refresh", "de"],
+            "demo",
+        ),
+    ] {
+        assert_eq!(complete_words(f, &words), [base]);
+        fs::write(path.join("shine.toml"), "metadata_schema_version=2\n").unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let names = complete_words(f, &words);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(names.is_empty(), "{words:?}: {names:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_skips_fifo_receipts_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    for (domain, words, expected) in [
+        ("app", &["uninstall", "old"][..], "old-shell"),
+        ("shell", &["uninstall", "old"][..], "old-app"),
+        ("sys", &["sys", "uninstall", "old"][..], ""),
+    ] {
+        let f = shell_query_fixture();
+        let state = f.0.join("state");
+        if domain == "app" {
+            write_shell_query_receipts(&f, &[("old-shell", "tool")]);
+        } else if domain == "shell" {
+            fs::write(
+                state.join("app-manifest.toml"),
+                "[[entries]]\nsource='app/old-app/config.txt'\n",
+            )
+            .unwrap();
+        }
+        let path = state.join(format!("{domain}-manifest.toml"));
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the fixture owns the NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let before = upgrade_tree_state(&f.0);
+        let mut cmd = f.command();
+        prepare_completion(&mut cmd, words);
+        let mut cmd = tokio::process::Command::from(cmd);
+        cmd.kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .unwrap_or_else(|_| panic!("completion waited for a writer on {path:?}"))
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+        assert_eq!(upgrade_tree_state(&f.0), before);
     }
 }
 

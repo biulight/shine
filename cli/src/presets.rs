@@ -41,45 +41,57 @@ impl<'a> PresetAssetReader<'a> {
     }
 
     pub fn read_asset_bytes(&self, path: &str) -> Option<Vec<u8>> {
-        read_preset_asset_bytes(path, None, self.overlay_dir)
+        self.overlay_dir
+            .and_then(|root| read_asset(root, path).ok())
+            .or_else(|| read_embedded_asset_bytes(path))
     }
 }
 
-pub(crate) fn read_preset_asset_bytes(
+fn read_asset(root: &Path, path: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(is_safe_asset_path(path), "invalid preset asset path");
+    Overlay::open(root)?.read(Path::new(path))
+}
+
+pub(crate) fn read_completion_asset_bytes(
     path: &str,
     external_root: Option<&Path>,
     overlay_root: Option<&Path>,
 ) -> Option<Vec<u8>> {
-    if !is_safe_asset_path(path) {
-        return None;
+    if let Some(root) = overlay_root {
+        match read_asset(root, path) {
+            Ok(bytes) => return Some(bytes),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(_) => return None,
+        }
     }
-    let read = |root| Overlay::open(root).ok()?.read(Path::new(path)).ok();
-    overlay_root.and_then(read).or_else(|| match external_root {
-        Some(root) => read(root),
+    match external_root {
+        Some(root) => read_asset(root, path).ok(),
         None => read_embedded_asset_bytes(path),
-    })
+    }
 }
 
 /// Read names and the winning Shell manifests. Tab completion never needs script contents.
 pub(crate) fn shell_completion_commands(
     external_root: Option<&Path>,
     overlay_root: Option<&Path>,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let external = external_root.and_then(|root| Overlay::open(root).ok());
-    let overlay = overlay_root.and_then(|root| Overlay::open(root).ok());
-    let paths_in = |layer: Option<&Overlay<'_>>| {
+    let overlay = overlay_root.map(Overlay::open).transpose()?;
+    let paths_in = |layer: Option<&Overlay<'_>>| -> Result<_> {
         let mut paths = BTreeSet::new();
         if let Some(layer) = layer {
-            let _ = layer.collect_paths("shell", &mut paths, None);
+            layer.collect_paths("shell", &mut paths, None)?;
         }
-        paths
+        Ok(paths)
     };
     let base_paths = if external_root.is_some() {
-        paths_in(external.as_ref())
+        paths_in(external.as_ref())?
     } else {
         embedded_asset_paths("shell").into_iter().collect()
     };
-    let overlay_paths = paths_in(overlay.as_ref());
+    let overlay_paths = paths_in(overlay.as_ref())?;
     let mut categories: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for path in base_paths.union(&overlay_paths) {
         if let Some((category, relative)) =
@@ -93,7 +105,7 @@ pub(crate) fn shell_completion_commands(
     }
     let platform = shine_core::runtime::RuntimePlatform::current();
     let shell = crate::shells::get_shell().unwrap_or_default();
-    categories
+    let names = categories
         .into_iter()
         .filter_map(|(category, sources)| {
             let manifest = if sources.contains("shine.toml") {
@@ -118,7 +130,8 @@ pub(crate) fn shell_completion_commands(
             .ok()?;
             (!commands.is_empty()).then(|| (category.to_owned(), commands))
         })
-        .collect()
+        .collect();
+    Ok(names)
 }
 
 pub struct ExtractReport {

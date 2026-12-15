@@ -278,7 +278,7 @@ fn shell_info_candidates() -> Vec<CompletionCandidate> {
 
 fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<String>> {
     let mut names = runtime_paths()
-        .map(|paths| {
+        .and_then(|paths| {
             crate::presets::shell_completion_commands(
                 paths
                     .preset_root
@@ -286,6 +286,7 @@ fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<Str
                     .then_some(paths.presets_dir.as_path()),
                 paths.presets_overlay_dir.as_deref(),
             )
+            .ok()
         })
         .unwrap_or_default();
     if matches!(scope, PresetCandidates::AvailableOrInstalled) {
@@ -349,10 +350,20 @@ fn app_capability_names(capability: AppCapability) -> BTreeSet<String> {
         .chain(paths.presets_overlay_dir.as_ref())
     {
         let apps = root.join("app");
-        for name in fs_category_names(&apps).unwrap_or_default() {
+        let Some(categories) = fs_category_names(&apps) else {
+            return BTreeSet::new();
+        };
+        for name in categories {
             let manifest = apps.join(&name).join("shine.toml");
-            if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-                manifests.insert(name, manifest);
+            match manifest.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    manifests.insert(name, Some(manifest));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    // An inaccessible override cannot inherit base capabilities.
+                    manifests.insert(name, None);
+                }
+                _ => {}
             }
         }
     }
@@ -379,7 +390,7 @@ fn app_capability_names(capability: AppCapability) -> BTreeSet<String> {
         );
     }
     names.extend(manifests.into_iter().filter_map(|(name, path)| {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = std::fs::read(path?).ok()?;
         let manifest = toml::from_slice::<toml::Value>(&bytes).ok()?;
         app_manifest_has_capability(&manifest, capability).then_some(name)
     }));
@@ -467,6 +478,13 @@ fn installed_target_names() -> BTreeSet<String> {
     names
 }
 
+// Completion runs before Tokio. Use the regular-file, nonblocking reader here too.
+fn receipt_contents(path: &Path) -> Option<String> {
+    crate::config::ConfigInput::capture_sync(path)
+        .ok()?
+        .contents
+}
+
 fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &str)) {
     #[derive(serde::Deserialize)]
     struct AppManifest {
@@ -478,7 +496,7 @@ fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &st
         source: String,
     }
 
-    if let Ok(content) = std::fs::read_to_string(shine_dir.join("app-manifest.toml"))
+    if let Some(content) = receipt_contents(&shine_dir.join("app-manifest.toml"))
         && let Ok(manifest) = toml::from_str::<AppManifest>(&content)
     {
         for entry in manifest.entries {
@@ -494,7 +512,7 @@ fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &st
 
 fn installed_shell_entries(shine_dir: &Path) -> Vec<shine_core::runtime::ShellManifestEntry> {
     use shine_core::runtime::{SHELL_MANIFEST_FILE, SHELL_MANIFEST_SCHEMA_VERSION, ShellManifest};
-    if let Ok(content) = std::fs::read_to_string(shine_dir.join(SHELL_MANIFEST_FILE))
+    if let Some(content) = receipt_contents(&shine_dir.join(SHELL_MANIFEST_FILE))
         && let Ok(manifest) = toml::from_str::<ShellManifest>(&content)
         && manifest.schema_version <= SHELL_MANIFEST_SCHEMA_VERSION
     {
@@ -526,8 +544,8 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
     ) {
         use shine_core::runtime::{SYS_MANIFEST_FILE, SysRunManifest};
         let config = crate::config::Config::for_user_registry();
-        if let Ok(bytes) = std::fs::read(config.shine_dir().join(SYS_MANIFEST_FILE))
-            && let Ok(manifest) = SysRunManifest::parse(&bytes)
+        if let Some(content) = receipt_contents(&config.shine_dir().join(SYS_MANIFEST_FILE))
+            && let Ok(manifest) = SysRunManifest::parse(content.as_bytes())
         {
             for entry in manifest.entries.into_iter().filter(|e| e.os_id == os) {
                 if entry.managed {
@@ -544,7 +562,7 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
     let Some(paths) = runtime_paths() else {
         return names;
     };
-    let manifest = crate::presets::read_preset_asset_bytes(
+    let manifest = crate::presets::read_completion_asset_bytes(
         &format!("sys/{os}/shine.toml"),
         paths
             .preset_root
@@ -603,25 +621,32 @@ fn category_names(paths: &crate::config::ReadOnlyRuntimePaths, kind: &str) -> BT
     } else {
         embedded_category_names(kind)
     };
-    if let Some(overlay_dir) = &paths.presets_overlay_dir
-        && let Some(fs_names) = fs_category_names(&overlay_dir.join(kind))
-    {
+    if let Some(overlay_dir) = &paths.presets_overlay_dir {
+        let Some(fs_names) = fs_category_names(&overlay_dir.join(kind)) else {
+            return BTreeSet::new();
+        };
         names.extend(fs_names);
     }
     names
 }
 
 fn runtime_paths() -> Option<crate::config::ReadOnlyRuntimePaths> {
-    crate::config::discover_runtime_paths_read_only().ok()
+    let paths = crate::config::discover_runtime_paths_read_only().ok()?;
+    if let Some(root) = &paths.presets_overlay_dir {
+        // A searchable directory can still deny enumeration of the active overlay.
+        std::fs::read_dir(root).ok()?;
+    }
+    Some(paths)
 }
 
 fn fs_category_names(root: &Path) -> Option<BTreeSet<String>> {
-    if !root.is_dir() {
-        return None;
-    }
-
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    };
     let mut names = BTreeSet::new();
-    for entry in std::fs::read_dir(root).ok()? {
+    for entry in entries {
         let entry = entry.ok()?;
         if !is_git_metadata_entry(&entry.path())
             && entry.file_type().ok()?.is_dir()

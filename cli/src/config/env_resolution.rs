@@ -71,7 +71,7 @@ impl ConfigInput {
     }
 
     // Dynamic completion runs before Tokio starts.
-    pub(super) fn capture_sync(read_path: &Path) -> Result<Self> {
+    pub(crate) fn capture_sync(read_path: &Path) -> Result<Self> {
         let contents = if Self::is_present(read_path)? {
             use std::io::Read;
             let mut options = std::fs::OpenOptions::new();

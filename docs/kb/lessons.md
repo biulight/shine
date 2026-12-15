@@ -6,6 +6,13 @@ Receipt-only update completion survived an invalid mirror while uninstall return
 Exercise both top-level and domain uninstall with the same broken source. Keep private App
 receipt permission checks and verify that install offers no fallback source candidates.
 
+## 2026-12-15 — Test directory access and receipt type during completion
+
+An overlay passed metadata checks but denied enumeration, exposing shadowed base commands.
+Test the root and individual subdirectories with a different command in each layer.
+Opening an ordinary installation manifest backed by a FIFO also stalled Tab. Exercise each
+domain without a writer and verify that other readable receipts still contribute candidates.
+
 ## 2026-12-15 — Recheck what a command can release or remove after a view change
 
 A project marker alone changed catalog redaction. Test a sensitive key in the user base,

@@ -1693,8 +1693,10 @@ Embedded category enumeration uses pristine APIs, then adds names from the expli
 overlay. Loading another `Config` in the same process cannot change those sources.
 App and Shell install candidates come from the active sources. Uninstall also merges App
 categories and Shell category/command pairs from receipts before formatting each command's
-operands. If source discovery fails, omit source candidates and still read the selected
-runtime's receipts. App categories include those recorded only in the private secret-file manifest,
+operands. If discovery or overlay enumeration fails, omit the affected source candidates.
+Only a confirmed missing overlay entry permits inheriting base metadata. Independently read the
+selected runtime's App, Shell and Sys manifests as regular files with nonblocking opens on Unix.
+App categories include those recorded only in the private secret-file manifest,
 read with the usual ownership and permission checks. App file aliases remain available for
 targeted inspection and update.
 Full-external mode collects category names from its filesystem base and overlay. App artifact and
