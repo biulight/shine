@@ -816,6 +816,41 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
 }
 
 #[tokio::test]
+async fn private_recovery_preserves_a_damaged_ordinary_journal_for_reinspection() {
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "new", true);
+    provider.fail_receipt.store(true, Ordering::SeqCst);
+    assert!(install(&runtime, false).await.is_err());
+    assert!(!provider.fail_receipt.load(Ordering::SeqCst));
+    assert!(provider.receipt().is_none());
+    let private = provider.journal().unwrap();
+    let target = root.join("service/secrets/password");
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+
+    // Simulate a second interrupted operation. Failure to parse its journal
+    // must not hide the private recovery or let that recovery consume both.
+    let ordinary = root.join(".shine").join(APP_OPERATION_JOURNAL_FILE);
+    let damaged = b"schema_version = [";
+    assert!(!ordinary.try_exists().unwrap());
+    fs::write(&ordinary, damaged).unwrap();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_eq!(provider.journal(), Some(private));
+    assert_eq!(fs::read(&ordinary).unwrap(), damaged);
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap();
+    assert!(provider.journal().is_none());
+    assert!(!target.try_exists().unwrap());
+    let error = runtime.plan_app_operation_recovery().await.unwrap_err();
+    assert!(error.to_string().contains("parse App operation journal"));
+    assert_eq!(fs::read(&ordinary).unwrap(), damaged);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn secret_update_checks_match_planned_actions_without_decrypting() {
     use shine_core::plan::PlanActionV1;
     let (root, provider) = setup().await;

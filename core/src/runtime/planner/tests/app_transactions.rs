@@ -1867,17 +1867,17 @@ async fn app_uninstall_can_use_manifest_without_original_preset() {
         .await
         .unwrap();
     assert!(plan.is_ready());
-    assert!(
-        plan.steps
-            .iter()
-            .any(|step| step.action == PlanActionV1::Remove)
-    );
-    assert!(!plan.steps.iter().any(|step| {
-        step.action == PlanActionV1::Execute
-            && step
-                .diagnostic_codes
-                .contains(&"app_teardown_execution".to_string())
+    assert!(plan.steps.iter().any(|step| {
+        step.target == "app/retired"
+            && step.resource.as_deref() == Some("config.toml")
+            && step.action == PlanActionV1::Remove
     }));
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|step| step.action == PlanActionV1::Execute)
+    );
 }
 
 #[tokio::test]
