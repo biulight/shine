@@ -12,7 +12,7 @@ use super::{
 use crate::lifecycle_plan::LifecyclePlanRequest;
 use crate::output::escape_controls;
 use anyhow::Result;
-use shine_core::plan::{FilesystemAccessV1, PermissionV1, PlanActionV1, PlanV1};
+use shine_core::plan::{FilesystemAccessV1, PermissionV1, PlanActionV1, PlanStepV1, PlanV1};
 
 pub(in crate::lifecycle_plan) fn compact_protected_uninstall(plan: &PlanV1) -> bool {
     plan.operation == shine_core::plan::PlanOperationV1::Uninstall
@@ -186,6 +186,37 @@ pub(in crate::lifecycle_plan) fn compact_app_maintenance_only(plan: &PlanV1) -> 
     })
 }
 
+pub(super) fn compact_step_line(step: &PlanStepV1) -> String {
+    let resource = step
+        .resource
+        .as_deref()
+        .map(|value| format!(" · {}", escape_controls(value)))
+        .unwrap_or_default();
+    // Only known routine transaction codes are presentation details. Unknown,
+    // preservation and blocking diagnostics always remain visible.
+    let diagnostics = step
+        .diagnostic_codes
+        .iter()
+        .filter(|code| {
+            matches!(step.action, PlanActionV1::Blocked | PlanActionV1::Preserve)
+                || !is_routine_transaction_notice(code)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let diagnostics = if diagnostics.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", escape_controls(&diagnostics.join(", ")))
+    };
+    format!(
+        "{} {}{}{}",
+        styled_action_name(step.action),
+        escape_controls(&step.target),
+        resource,
+        diagnostics
+    )
+}
+
 pub(in crate::lifecycle_plan) fn render_compact_steps(plan: &PlanV1) -> Vec<String> {
     let upgrade = plan.operation == shine_core::plan::PlanOperationV1::Upgrade;
     let uninstall = plan.operation == shine_core::plan::PlanOperationV1::Uninstall;
@@ -264,34 +295,7 @@ pub(in crate::lifecycle_plan) fn render_compact_steps(plan: &PlanV1) -> Vec<Stri
             unchanged += 1;
             continue;
         }
-        let resource = step
-            .resource
-            .as_deref()
-            .map(|value| format!(" · {}", escape_controls(value)))
-            .unwrap_or_default();
-        // Only known routine transaction codes are presentation details. Unknown,
-        // preservation and blocking diagnostics always remain visible.
-        let diagnostics = step
-            .diagnostic_codes
-            .iter()
-            .filter(|code| {
-                matches!(step.action, PlanActionV1::Blocked | PlanActionV1::Preserve)
-                    || !is_routine_transaction_notice(code)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let diagnostics = if diagnostics.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", escape_controls(&diagnostics.join(", ")))
-        };
-        lines.push(format!(
-            "      {} {}{}{}",
-            styled_action_name(step.action),
-            escape_controls(&step.target),
-            resource,
-            diagnostics
-        ));
+        lines.push(format!("      {}", compact_step_line(step)));
         lines.extend(stale_app_source_guidance(step, "        "));
     }
     if unchanged > 0 && !upgrade && !uninstall {

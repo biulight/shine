@@ -283,6 +283,57 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
 }
 
 #[test]
+fn rendered_shell_upgrade_groups_template_changes_and_keeps_verbose_diagnostics() {
+    let fixture = sys_output_fixture();
+    let preset = fixture.0.join("state/presets/shell/proxy");
+    fs::create_dir_all(&preset).unwrap();
+    let script = if cfg!(windows) {
+        "setproxy.ps1"
+    } else {
+        "setproxy.sh"
+    };
+    fs::write(
+        preset.join("shine.toml"),
+        format!(
+            "metadata_schema_version=2\n[[files]]\nsource='{script}'\ntarget='setproxy'\n\
+                 transforms=['template']\n[files.permissions]\nschema_version=1\n\
+                 environment=[{{name='PROXY_LABEL',sensitivity='plain'}}]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(preset.join(script), "# @@PROXY_LABEL@@\n").unwrap();
+    let run = |args: &[&str], label: &str| {
+        fs::write(
+            fixture.0.join("state/config.toml"),
+            format!("schema_version=2\n[env]\nPROXY_LABEL='{label}'\n"),
+        )
+        .unwrap();
+        String::from_utf8(fixture.run_expect_code(args, 0).stdout).unwrap()
+    };
+    run(&["trust", "grant", "shell/proxy/setproxy", "--yes"], "old");
+    run(&["shell", "install", "proxy", "--yes"], "old");
+    let compact = run(&["upgrade", "shell/proxy", "--yes"], "new");
+    assert!(compact.starts_with("Upgrade shell/proxy\n"), "{compact}");
+    assert!(
+        compact.contains("Update rendered output for setproxy"),
+        "{compact}"
+    );
+    assert!(!compact.contains("shell_rendered_replace_transaction"));
+    let rendered = fixture.0.join("state/rendered/shell/proxy").join(script);
+    assert_eq!(fs::read_to_string(rendered).unwrap(), "# new\n");
+    for (args, label) in [
+        (&["upgrade", "--verbose", "--yes"][..], "verbose"),
+        (&["upgrade", "--verbose", "--full-plan", "--yes"], "full"),
+    ] {
+        let detailed = run(args, label);
+        assert!(
+            detailed.contains("shell_rendered_replace_transaction"),
+            "{detailed}"
+        );
+    }
+}
+
+#[test]
 fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");

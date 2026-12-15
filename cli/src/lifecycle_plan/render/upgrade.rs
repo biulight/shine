@@ -1,6 +1,6 @@
 //! Target-oriented review for ready upgrades. Exceptional plans keep the full compact review.
 use super::code_boundaries::{entry_name, trust_name};
-use super::compact::{cache_summary, compact_app_maintenance_only};
+use super::compact::{cache_summary, compact_app_maintenance_only, compact_step_line};
 use super::permissions::{Layout, render_permission_summary};
 use crate::lifecycle_plan::LifecyclePlanRequest;
 use crate::lifecycle_plan::classification::{
@@ -31,6 +31,31 @@ fn step_line(step: &PlanStepV1) -> Option<String> {
     if step.target == "shell/profile" {
         return None;
     }
+    let action = match step.action {
+        PlanActionV1::Create => "Create",
+        PlanActionV1::Update => "Update",
+        PlanActionV1::Remove => "Remove",
+        PlanActionV1::Execute => "Run during upgrade",
+        // Only steps with reviewable diagnostics survive the no-op filter.
+        PlanActionV1::None => return Some(compact_step_line(step)),
+        PlanActionV1::Preserve | PlanActionV1::Blocked => return None,
+    };
+    let action = super::style_plan_action(step.action, action);
+    let target = step.target.as_str();
+    let command = target
+        .strip_prefix("shell/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, name)| name);
+    if let Some(name) = command
+        && step.resource.as_deref() == Some("rendered-output")
+        && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
+        && step.diagnostic_codes == ["shell_rendered_replace_transaction"]
+    {
+        return Some(format!(
+            "{action} rendered output for {}",
+            escape_controls(name)
+        ));
+    }
     // Snapshot work is a separate step from the hook or generator that uses it.
     let snapshot = match (step.action, step.diagnostic_codes.as_slice()) {
         (PlanActionV1::Create, [code]) if code == "app_execution_snapshot_materialization" => {
@@ -54,21 +79,9 @@ fn step_line(step: &PlanStepV1) -> Option<String> {
         .iter()
         .any(|code| !is_routine_transaction_notice(code))
     {
-        return None;
+        // The preset is known even when the diagnostic has no dedicated wording.
+        return Some(compact_step_line(step));
     }
-    let action = match step.action {
-        PlanActionV1::Create => "Create",
-        PlanActionV1::Update => "Update",
-        PlanActionV1::Remove => "Remove",
-        PlanActionV1::Execute => "Run during upgrade",
-        PlanActionV1::None | PlanActionV1::Preserve | PlanActionV1::Blocked => return None,
-    };
-    let action = super::style_plan_action(step.action, action);
-    let target = step.target.as_str();
-    let command = target
-        .strip_prefix("shell/")
-        .and_then(|rest| rest.split_once('/'))
-        .map(|(_, name)| name);
     Some(match (command, step.resource.as_deref()) {
         (Some(name), None) => format!("{action} command: {}", escape_controls(name)),
         (Some(name), Some(resource)) => format!(
