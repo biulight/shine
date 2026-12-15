@@ -1230,6 +1230,10 @@ bugs. Check this list before changing the modules named in each entry.
   initialization or advisory work so refusal cannot initialize global state. Project-specific
   overlays use manual directory links. A project can read and pull the global Git overlay
   when it inherits it. A manual project overlay excludes that mirror from the pull.
+- **Implicit preset directories cannot authorize parent pulls.** Verify the worktree root
+  and its metadata binding. Reject aliases of the enclosing checkout and borrowed Git
+  metadata, including a gitfile that shares its index. Preserve ancestor lookup for explicit
+  sources and manual overlays. Embedded caches never participate in Git discovery.
 - **Config discovery priority is fixed.** Without project config, `SHINE_CONFIG_DIR` >
   `SHINE_PRESETS` > `presets_dir` key > `~/.shine/` default. With project config, an explicit
   project `presets_dir` can override `SHINE_CONFIG_DIR`'s presets default; `SHINE_PRESETS` still
@@ -1319,8 +1323,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **Tasks and their completions use the same registry and schema.** Resolve the effective home and
   selected state directory without loading project or preset environment layers. A nonblank
   configuration directory retains its literal whitespace during discovery and runtime lookup.
-  Resolve an explicit `--config-dir` against the caller's directory before exporting it so
-  nested Shine commands keep the selected registry when a task changes working directory.
+  Anchor `--config-dir`, `SHINE_CONFIG_DIR` and `SHINE_PRESETS` to the invocation directory
+  before exporting them. Nested commands keep inherited paths across cwd changes and
+  discover projects from their own cwd. Preserve whitespace belonging to the resolved
+  directory. Reject lossy home expansion and suppress dynamic candidates on invalid
+  overrides. Leave an implicit default unset.
 - **Task mutations lock before reading the whole manifest.** Save (including duplicate checks)
   and delete hold the persistent `tasks.lock` OS guard through atomic persistence. Reuse the
   bounded operation-lock port; never unlink the lock to resolve contention. Readers need no lock.

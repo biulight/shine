@@ -160,10 +160,10 @@ fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
         .to_string(),
     )
     .unwrap();
-    let run = |args: &[&str]| {
+    let run = |cwd: &Path, args: &[&str]| {
         let out = f
             .command(true)
-            .current_dir(&project)
+            .current_dir(cwd)
             .env("SHINE_CONFIG_DIR", &state)
             .env("NO_COLOR", "1")
             .args(args)
@@ -185,7 +185,7 @@ fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
             config.push_str(&format!("{key} = {value}\n"));
         }
         fs::write(state.join("config.toml"), config).unwrap();
-        let list = run(&["app", "list"]);
+        let list = run(&project, &["app", "list"]);
         assert!(
             list.lines()
                 .any(|line| line.contains("Preset Source") && line.contains("built-in")),
@@ -195,7 +195,7 @@ fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
             f.git(&["-C", "../checkout", "status", "--porcelain"])
                 .is_empty()
         );
-        let output = run(&["preset", "pull"]);
+        let output = run(&project, &["preset", "pull"]);
         assert_eq!(project_head(), initial, "{overlay:?}: {output}");
         assert_eq!(
             fs::read(project.join("notes.txt")).unwrap(),
@@ -214,6 +214,152 @@ fn preset_pull_with_embedded_base_updates_only_the_selected_overlay() {
         pull(Some((key, source)));
         assert_eq!(head(), overlay_head);
         assert_eq!(fs::read(dir.join("marker")).unwrap(), b"updated overlay");
+    }
+
+    // Outside the project the same cache path is a state-local source.
+    // A clean, tracking parent must still never be selected by implication.
+    let outside = f.0.join("outside");
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='../../manual'\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("remote/marker"), "newer overlay").unwrap();
+    f.git(&["commit", "-qam", "advance manual overlay"]);
+    for args in [
+        &["preset", "pull"][..],
+        &["update", "--pull"],
+        &["upgrade", "--pull"],
+    ] {
+        let output = run(&outside, args);
+        assert_eq!(project_head(), initial, "{args:?}: {output}");
+        assert_eq!(f.read("checkout/notes.txt"), b"original project note");
+        assert_eq!(f.read("manual/marker"), b"newer overlay");
+    }
+}
+
+#[test]
+fn implicit_pull_skips_borrowed_git_metadata_and_still_updates_overlay() {
+    let f = Fixture::new();
+    f.git(&["clone", "-q", ".", "../parent"]);
+    f.git(&["clone", "-q", ".", "../manual"]);
+    let state = f.0.join("parent/state");
+    let presets = state.join("presets");
+    fs::create_dir_all(&presets).unwrap();
+    fs::write(f.0.join("parent/.git/info/exclude"), "/state/\n").unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='../../manual'\n",
+    )
+    .unwrap();
+    // A second copy of the tracked files makes both views clean even with a shared index.
+    fs::copy(f.0.join("parent/marker"), presets.join("marker")).unwrap();
+    let entry = presets.join(".git");
+    fs::write(&entry, "gitdir: ../../.git\n").unwrap();
+    let head = || f.git(&["-C", "../parent", "rev-parse", "HEAD"]);
+    let initial = head();
+    let index = f.read("parent/.git/index");
+    let check = |value: &str| {
+        fs::write(f.0.join("remote/marker"), value).unwrap();
+        f.git(&["commit", "-qam", "advance upstream"]);
+        let out = f
+            .command(false)
+            .env("SHINE_CONFIG_DIR", &state)
+            .args(["preset", "pull"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(head(), initial, "{out:?}");
+        assert_eq!(f.read("parent/.git/index"), index);
+        assert!(!f.0.join("parent/.git/FETCH_HEAD").exists());
+        assert_eq!(f.read("parent/marker"), b"original\n");
+        assert_eq!(fs::read(presets.join("marker")).unwrap(), b"original\n");
+        assert_eq!(f.read("manual/marker"), value.as_bytes());
+    };
+    check("gitfile");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&entry).unwrap();
+        std::os::unix::fs::symlink("../../.git", &entry).unwrap();
+        check("symlink");
+        fs::rename(&presets, state.join("previous")).unwrap();
+        std::os::unix::fs::symlink("..", &presets).unwrap();
+        check("ancestor");
+    }
+}
+
+#[test]
+fn implicit_pull_accepts_a_gitfile_with_a_bound_worktree() {
+    let f = Fixture::new();
+    f.git(&[
+        "clone",
+        "-q",
+        "--separate-git-dir=../metadata",
+        ".",
+        "../state/presets",
+    ]);
+    f.git(&[
+        "-C",
+        "../state/presets",
+        "config",
+        "core.worktree",
+        "../state/presets",
+    ]);
+    fs::write(f.0.join("remote/marker"), "updated").unwrap();
+    f.git(&["commit", "-qam", "advance upstream"]);
+    let out = f.run(false, &["preset", "pull"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(f.read("state/presets/marker"), b"updated");
+}
+
+#[test]
+fn implicit_pull_updates_a_registered_linked_worktree_only() {
+    let f = Fixture::new();
+    f.git(&["clone", "-q", ".", "../parent"]);
+    let branch = f.git(&["branch", "--show-current"]);
+    f.git(&[
+        "-C",
+        "../parent",
+        "worktree",
+        "add",
+        "-q",
+        "--track",
+        "-b",
+        "linked",
+        "../state/presets",
+        &format!("origin/{branch}"),
+    ]);
+    let initial = f.git(&["-C", "../parent", "rev-parse", "HEAD"]);
+    fs::write(f.0.join("remote/marker"), "linked update").unwrap();
+    f.git(&["commit", "-qam", "advance upstream"]);
+    let out = f.run(false, &["preset", "pull"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(f.read("state/presets/marker"), b"linked update");
+    assert_eq!(f.git(&["-C", "../parent", "rev-parse", "HEAD"]), initial);
+    assert_eq!(f.read("parent/marker"), b"original\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn dot_preset_pull_does_not_update_a_trimmed_neighbor() {
+    let f = Fixture::new();
+    f.git(&["clone", "-q", ".", "../checkout"]);
+    let cwd = f.0.join("checkout ");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("shine.config.toml"), "").unwrap();
+    fs::write(f.0.join("remote/marker"), "advanced").unwrap();
+    f.git(&["commit", "-qam", "advance upstream"]);
+    for path in [".", "./"] {
+        let out = f
+            .command(false)
+            .current_dir(&cwd)
+            .env("SHINE_PRESETS", path)
+            .args(["preset", "pull"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.read("checkout/marker"), b"original\n");
+        assert!(!f.0.join("checkout/.git/FETCH_HEAD").exists());
     }
 }
 

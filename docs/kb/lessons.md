@@ -1,5 +1,16 @@
 # Lessons Learned
 
+## 2026-12-15 — Bind overrides before changing cwd and limit implicit Git discovery
+
+Exercise relative overrides with same-name alternatives after a task changes cwd. Trimming
+an absolute path derived from `.` can select a sibling when the cwd ends in whitespace.
+Lossy home expansion and error-tolerant completion parsing can also select other registries.
+Test real completions with native operands and seed the release cache for task save/info.
+
+A clean parent checkout can be fast-forwarded even when it ignores the whole runtime.
+A borrowed gitfile can make Git report the expected root while sharing the parent's index.
+Check the metadata binding and retain a real linked worktree as a positive control.
+
 ## 2026-12-14 — Test upgrade grouping with transformed Shell commands
 
 Changing a template input produced a separate `shell_rendered_replace_transaction` step.

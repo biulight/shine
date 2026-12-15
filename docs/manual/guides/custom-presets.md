@@ -200,6 +200,12 @@ For an external preset directory or manually linked overlay in Git, choose one p
 Git must be available in `PATH`. Commit or set aside your edits before pulling. Changes pulled
 into `shine.config.toml` also affect the following `update` or `upgrade`.
 
+If Shine uses `$SHINE_CONFIG_DIR/presets/` by default, it pulls that directory only when it
+can verify that the directory has its own Git worktree. Shine skips the enclosing repository
+and can still update a separate overlay.
+An explicitly selected preset source or manual overlay can be a repository subdirectory.
+In that case the pull updates the whole repository.
+
 Every repository processed must meet these conditions before any pull begins:
 
 - the worktree has no tracked or untracked changes;

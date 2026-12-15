@@ -18,19 +18,23 @@ pub fn complete_from_env() {
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| words.len().saturating_sub(1));
         let Ok(matches) = crate::commands::Cli::command()
+            // Keep the raw operand. With a String parser, ignore_errors would
+            // silently discard a completed non-UTF-8 override.
+            .mut_arg("config_dir", |arg| {
+                arg.value_parser(clap::value_parser!(std::ffi::OsString))
+            })
             .ignore_errors(true)
             .try_get_matches_from(words.iter().take(cursor))
         else {
-            return command();
+            return crate::commands::Cli::command();
         };
-        if let Some(dir) = matches
-            .get_one::<String>("config_dir")
-            .filter(|dir| !dir.trim().is_empty())
-        {
-            // SAFETY: completion runs before Tokio starts and exits after printing candidates.
-            unsafe {
-                std::env::set_var("SHINE_CONFIG_DIR", dir);
-            }
+        let dir = matches
+            .get_one::<std::ffi::OsString>("config_dir")
+            .map(|v| v.as_os_str());
+        // SAFETY: completion runs before Tokio starts and exits after printing candidates.
+        if unsafe { crate::config::anchor_path_overrides(dir) }.is_err() {
+            // Never offer dynamic candidates from a fallback registry.
+            return crate::commands::Cli::command();
         }
         let mut active = &matches;
         while let Some((_, child)) = active.subcommand() {

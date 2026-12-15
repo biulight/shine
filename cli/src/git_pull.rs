@@ -37,6 +37,72 @@ fn git_command() -> Command {
 struct PullTarget {
     label: &'static str,
     path: PathBuf,
+    root_only: bool,
+}
+
+impl PullTarget {
+    async fn repository(&self) -> Result<Option<PathBuf>> {
+        if !self.root_only {
+            return repository_root(&self.path).await;
+        }
+        let entry = self.path.join(".git");
+        let metadata = match tokio::fs::symlink_metadata(&entry).await {
+            Ok(meta) if meta.is_dir() || meta.is_file() => meta,
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(root) = repository_root(&self.path).await? else {
+            return Ok(None);
+        };
+        let expected = tokio::fs::canonicalize(&self.path).await?;
+        // A symlink at R/presets can point directly back to R or its enclosing checkout.
+        if tokio::fs::canonicalize(&root).await? != expected
+            || tokio::fs::canonicalize(self.path.parent().context("missing state directory")?)
+                .await?
+                .starts_with(&expected)
+            || (metadata.is_file() && !gitfile_belongs_to(&expected).await?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(root))
+    }
+}
+
+// A gitfile can borrow another checkout's HEAD and index even when Git reports
+// this directory as the toplevel. Require an independent binding back to it.
+async fn gitfile_belongs_to(root: &Path) -> Result<bool> {
+    let output = git_output(root, &["rev-parse", "--absolute-git-dir"]).await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "failed to inspect preset Git metadata"
+    );
+    let git_dir = git_path_output(output.stdout)?;
+    let backlink = git_dir.join("gitdir");
+    // Linked worktrees record their .git file, possibly relative to the admin directory.
+    let (target, expected) = match tokio::fs::symlink_metadata(&backlink).await {
+        Ok(meta) if meta.is_file() => (tokio::fs::read(backlink).await?, root.join(".git")),
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Submodules can instead bind the worktree in their local config.
+            let config = git_output(
+                root,
+                &["config", "--local", "--path", "--get", "core.worktree"],
+            )
+            .await?;
+            if !config.status.success() {
+                return Ok(false);
+            }
+            (config.stdout, root.to_path_buf())
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let path = git_dir.join(git_path_output(target)?);
+    match tokio::fs::canonicalize(path).await {
+        Ok(actual) => Ok(actual == expected),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Pull each Git repository that contributes to the effective preset namespace.
@@ -48,7 +114,7 @@ pub async fn handle_pull(config: &Config, verbose: bool) -> Result<()> {
     let mut seen = HashSet::new();
 
     for target in targets {
-        match repository_root(&target.path).await? {
+        match target.repository().await? {
             Some(root) if seen.insert(root.clone()) => repositories.push((target.label, root)),
             Some(root) if verbose => println!(
                 "  {} {} ({})",
@@ -112,6 +178,7 @@ fn configured_targets(config: &Config) -> Vec<PullTarget> {
         targets.push(PullTarget {
             label: "preset source",
             path: config.presets_dir().to_path_buf(),
+            root_only: config.allow_missing_presets_root,
         });
     }
     // Only a *manually linked* overlay is fast-forward-pulled here. A
@@ -122,6 +189,7 @@ fn configured_targets(config: &Config) -> Vec<PullTarget> {
         targets.push(PullTarget {
             label: "overlay source",
             path: path.to_path_buf(),
+            root_only: false,
         });
     }
     targets
@@ -770,13 +838,37 @@ mod tests {
                 PullTarget {
                     label: "preset source",
                     path: dir.join("presets"),
+                    root_only: false,
                 },
                 PullTarget {
                     label: "overlay source",
                     path: dir.join("overlay"),
+                    root_only: false,
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn implicit_source_requires_its_own_worktree_root() {
+        let state = temp_dir("implicit-root");
+        let mut config = external_base_config(&state);
+        config.allow_missing_presets_root = true;
+        let target = configured_targets(&config).pop().unwrap();
+        assert_eq!(target.repository().await.unwrap(), None);
+        init_repo(&target.path);
+        let actual = target.repository().await.unwrap().unwrap();
+        assert_eq!(
+            actual.canonicalize().unwrap(),
+            target.path.canonicalize().unwrap()
+        );
+        // A .git entry alone does not prove Git selected this directory.
+        git(
+            &target.path,
+            &["config", "core.worktree", state.to_str().unwrap()],
+        );
+        assert_eq!(target.repository().await.unwrap(), None);
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[tokio::test]

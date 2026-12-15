@@ -17,6 +17,16 @@ impl Fixture {
     fn command(&self) -> Command {
         self.configure(Command::new(env!("CARGO_BIN_EXE_shine")))
     }
+    fn cache_current_version(&self, registry: &str) {
+        let state = self.0.join(registry);
+        fs::create_dir_all(&state).unwrap();
+        let cache = serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "checked_at_unix_secs": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        });
+        fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
+    }
     fn run_with_presets(&self, presets: &std::path::Path, args: &[&str]) -> Output {
         self.command()
             .env("SHINE_PRESETS", presets)
@@ -3263,6 +3273,7 @@ fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change(
     fs::create_dir(&work).unwrap();
 
     for (state, marker) in [("state", "outer"), ("work/state", "work")] {
+        fixture.cache_current_version(state);
         #[cfg(windows)]
         let probe = ["cmd.exe", "/d", "/c", &format!("echo {marker}& cd")];
         #[cfg(not(windows))]
@@ -3297,14 +3308,232 @@ fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change(
         ],
         0,
     );
-    let nested = fixture.run_expect_code(&["--config-dir", "state", "run", "wrapper"], 0);
-    let mut lines = std::str::from_utf8(&nested.stdout).unwrap().lines();
-    assert_eq!(lines.next(), Some("outer"));
+    for (env, flags) in [
+        ("work/state", &["--config-dir", "state"][..]),
+        ("state", &[]),
+    ] {
+        let nested = fixture
+            .command()
+            .env("SHINE_CONFIG_DIR", env)
+            .args(flags)
+            .args(["run", "wrapper"])
+            .output()
+            .unwrap();
+        assert!(nested.status.success(), "{nested:?}");
+        let mut lines = std::str::from_utf8(&nested.stdout).unwrap().lines();
+        assert_eq!(lines.next(), Some("outer"));
+        assert_eq!(
+            fs::canonicalize(lines.next().unwrap()).unwrap(),
+            fs::canonicalize(&work).unwrap()
+        );
+        assert_eq!(lines.next(), None);
+    }
+}
+
+#[test]
+fn nested_task_keeps_preset_override_but_discovers_project_in_task_cwd() {
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    for (dir, name) in [("", "outer"), ("work", "inner")] {
+        let root = f.0.join(dir);
+        let category = root.join("source/app").join(name);
+        fs::create_dir_all(&category).unwrap();
+        fs::write(category.join("config"), name).unwrap();
+        fs::write(
+            root.join("shine.config.toml"),
+            format!("[env]\nWHERE='{name}'\n"),
+        )
+        .unwrap();
+    }
+    let run = |name: &str, args: &[&str]| {
+        let saved = f
+            .command()
+            .args([
+                "task",
+                "save",
+                name,
+                "--cwd",
+                "work",
+                "--",
+                env!("CARGO_BIN_EXE_shine"),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(saved.status.success(), "{saved:?}");
+        let output = f
+            .command()
+            .env("SHINE_PRESETS", "source")
+            .env("NO_COLOR", "1")
+            .args(["run", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let list = run("list-source", &["app", "list"]);
+    let mut categories = list.lines().map(str::trim);
+    assert!(categories.clone().any(|s| s == "outer"), "{list}");
+    assert!(!categories.any(|s| s == "inner"), "{list}");
     assert_eq!(
-        fs::canonicalize(lines.next().unwrap()).unwrap(),
-        fs::canonicalize(work).unwrap()
+        run("read-project", &["env", "get", "WHERE"]).trim(),
+        "inner"
     );
-    assert_eq!(lines.next(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn dot_preset_override_preserves_whitespace_in_the_calling_directory() {
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    let cwd = f.0.join("project ");
+    for (dir, name) in [("project ", "selected"), ("project", "neighbor")] {
+        let category = f.0.join(dir).join("app").join(name);
+        fs::create_dir_all(&category).unwrap();
+        fs::write(category.join("config"), name).unwrap();
+    }
+    fs::write(cwd.join("shine.config.toml"), "").unwrap();
+    fs::create_dir(cwd.join("child")).unwrap();
+    let saved = f
+        .command()
+        .current_dir(&cwd)
+        .args([
+            "task",
+            "save",
+            "nested",
+            "--cwd",
+            "child",
+            "--",
+            env!("CARGO_BIN_EXE_shine"),
+            "app",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    for value in [".", "./", " . "] {
+        let command = || {
+            let mut cmd = f.command();
+            cmd.current_dir(&cwd)
+                .env("SHINE_PRESETS", value)
+                .env("NO_COLOR", "1");
+            cmd
+        };
+        for args in [["app", "list"], ["run", "nested"]] {
+            let out = command().args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let list = String::from_utf8(out.stdout).unwrap();
+            assert!(list.lines().any(|line| line.trim() == "selected"), "{list}");
+            assert!(!list.contains("neighbor"), "{list}");
+        }
+        let names = complete_command(&mut command(), &["app", "info", ""]);
+        assert!(names.iter().any(|n| n == "selected"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "neighbor"), "{names:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tilde_overrides_reject_lossy_home_only_when_expanded() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    let home = f.0.join(std::ffi::OsStr::from_bytes(b"home-\xff"));
+    for registry in ["state", "home-\u{fffd}/selected"] {
+        f.cache_current_version(registry);
+        fs::write(
+            f.0.join(registry).join("tasks.toml"),
+            "[tasks.demo]\ncommand=['echo']\n",
+        )
+        .unwrap();
+    }
+    let command = || {
+        let mut cmd = f.command();
+        cmd.env_remove("SUDO_USER").env("HOME", &home);
+        cmd
+    };
+    for key in ["--config-dir", "SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+        let mut cmd = command();
+        let mut words = Vec::new();
+        if key == "--config-dir" {
+            words.extend([key, "~/selected"]);
+        } else {
+            cmd.env(key, "~/selected");
+        }
+        words.extend(["task", "info", ""]);
+        let names = complete_command(&mut cmd, &words);
+        assert!(!names.iter().any(|n| n == "demo"), "{key}: {names:?}");
+        let mut cmd = command();
+        if key != "--config-dir" {
+            cmd.env(key, "~/selected");
+        }
+        *words.last_mut().unwrap() = "demo";
+        let out = cmd.args(&words).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{key}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(key),
+            "{out:?}"
+        );
+    }
+    for value in ["state", f.0.join("state").to_str().unwrap()] {
+        let out = command()
+            .env("SHINE_CONFIG_DIR", value)
+            .args(["task", "info", "demo"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_path_overrides_never_fall_back_to_another_registry_or_source() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    for key in ["SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+        let out = f
+            .command()
+            .env(key, std::ffi::OsStr::from_bytes(b"bad-\xff"))
+            .args(["app", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(key),
+            "{out:?}"
+        );
+        assert!(!f.0.join("home/.shine").exists());
+        assert!(!f.0.join("state").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn default_registry_aliases_preserve_task_identity_without_initializing_presets() {
+    let f = Fixture::new();
+    let state = f.0.join("home/.shine");
+    f.cache_current_version("home/.shine");
+    std::os::unix::fs::symlink(&state, f.0.join("alias")).unwrap();
+    fs::write(state.join("tasks.toml"), "[tasks.demo]\ncommand=['echo']\n").unwrap();
+    for (env, args) in [
+        (None, &[][..]),
+        (Some("alias"), &[]),
+        (Some("other"), &["--config-dir", "~/.shine"]),
+    ] {
+        let mut cmd = f.command();
+        cmd.env_remove("SUDO_USER").env_remove("SHINE_CONFIG_DIR");
+        if let Some(env) = env {
+            cmd.env("SHINE_CONFIG_DIR", env);
+        }
+        let out = cmd
+            .args(args)
+            .args(["task", "info", "demo"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(!state.join("presets").exists());
+    assert!(!state.join("config.toml").exists());
+    assert!(!f.0.join("other").exists());
 }
 
 #[test]
@@ -5332,9 +5561,11 @@ fn complete_words(fixture: &Fixture, words: &[&str]) -> Vec<String> {
 }
 
 fn complete_words_in(fixture: &Fixture, cwd: &std::path::Path, words: &[&str]) -> Vec<String> {
-    let output = fixture
-        .command()
-        .current_dir(cwd)
+    complete_command(fixture.command().current_dir(cwd), words)
+}
+
+fn complete_command(cmd: &mut Command, words: &[impl AsRef<std::ffi::OsStr>]) -> Vec<String> {
+    let output = cmd
         .env("SHELL", "zsh")
         .env("COMPLETE", "bash")
         .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
@@ -5552,6 +5783,34 @@ fn shell_query_resolves_unique_available_shorthand() {
         String::from_utf8_lossy(&invalid.stderr).contains("parse"),
         "{invalid:?}"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn completion_never_uses_the_environment_for_an_invalid_config_dir_operand() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("state")).unwrap();
+    fs::write(
+        f.0.join("state/tasks.toml"),
+        "[tasks.fallback]\ncommand=['echo']\n",
+    )
+    .unwrap();
+    let bad = OsStr::from_bytes(b"bad-\xff");
+    for mut words in [
+        vec![OsStr::new("--config-dir"), bad],
+        vec![OsStr::from_bytes(b"--config-dir=bad-\xff")],
+    ] {
+        words.extend(["task", "info", ""].map(OsStr::new));
+        let names = complete_command(&mut f.command(), &words);
+        assert!(!names.iter().any(|n| n == "fallback"), "{names:?}");
+    }
+    let names = complete_command(
+        f.command().env("SHINE_CONFIG_DIR", bad),
+        &["--config-dir=state", "task", "info", ""],
+    );
+    assert!(names.iter().any(|n| n == "fallback"), "{names:?}");
 }
 
 #[test]
@@ -14832,7 +15091,8 @@ fn self_uninstall_resolves_relative_destinations_in_each_config() {
         .lines()
         .filter_map(|line| line.strip_prefix("Clear the recorded self_install_dest in "))
         .collect();
-    assert_eq!(edits, ["../../state/config.toml"], "{preview}");
+    let expected = cwd.canonicalize().unwrap().join("../../state/config.toml");
+    assert_eq!(edits, [expected.to_str().unwrap()], "{preview}");
     assert_eq!(fs::read_to_string(&local).unwrap(), other_dest);
     assert_eq!(fs::read_to_string(&global).unwrap(), global_config);
 

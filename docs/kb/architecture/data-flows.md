@@ -1533,8 +1533,10 @@ and synchronization of the configured copy.
 ## Git-managed preset pull
 
 `git_pull.rs::handle_pull` selects `presets_dir` only for an external base and independently
-includes any manually linked overlay (`presets_overlay_dir`). It resolves these directories to
-their Git roots, de-duplicates shared repositories, and validates every worktree before running
+includes any manually linked overlay (`presets_overlay_dir`). An implicit state-local base
+needs a local `.git` directory or a gitfile bound back to this worktree, and a matching
+physical root outside the runtime's ancestors. Explicit sources may resolve
+to a parent checkout. Shine de-duplicates repositories and validates every worktree before running
 `git pull --ff-only`. Dirty worktrees, detached HEADs, missing upstreams,
 and pull failures stop the operation. Pulling, unlinking and replacing an overlay resolve source
 settings without loading environment sidecars. Manual links validate the new overlay's environment
@@ -1572,8 +1574,9 @@ when configured. Otherwise they can use the inherited Git source, including for 
 
 ## Config discovery
 
-Dynamic completion applies a completed global `--config-dir` operand before read-only path
-discovery. Shell install/info candidates combine base and overlay filenames and read the
+Normal startup and dynamic completion [anchor path overrides](../decisions/0188-runtime-paths-and-implicit-pulls.md)
+before discovery. A completed `--config-dir` wins over the environment. Child processes
+inherit absolute overrides. Shell install/info candidates combine base and overlay filenames and read the
 effective manifest for each category. Selection shares the catalog's platform, Shell and
 command naming rules. Updating an installed Shell target uses category and command identities
 from the selected state's Shell receipt, including commands whose source has been removed.

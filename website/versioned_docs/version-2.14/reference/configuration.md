@@ -161,9 +161,9 @@ It changes the global configuration and runtime root
 and, outside a project, fixes the preset directory at `$SHINE_CONFIG_DIR/presets/`; `SHINE_PRESETS`
 and a global `presets_dir` do not override it.
 
-When a project `shine.config.toml` is active, `SHINE_CONFIG_DIR` still selects the runtime root, but
-an explicit `SHINE_PRESETS` or project `presets_dir` can select the preset source. An inherited
-global `presets_dir` cannot override `$SHINE_CONFIG_DIR/presets/`.
+When both `SHINE_CONFIG_DIR` and a project `shine.config.toml` are active, Shine checks
+`SHINE_PRESETS` first, then the project's `presets_dir`. If neither is set, Shine uses
+built-in presets and ignores the global `presets_dir`.
 
 Without `SHINE_CONFIG_DIR`, the base preset directory is selected in this order:
 

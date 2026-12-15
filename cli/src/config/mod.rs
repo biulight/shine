@@ -12,6 +12,7 @@ pub use env_write::{EnvWriteOptions, EnvWritePlan};
 mod load;
 mod save;
 
+pub use discovery::anchor_path_overrides;
 pub(crate) use discovery::{
     PresetRoot, ReadOnlyRuntimePaths, config_dir_override, discover_migration_paths,
     discover_runtime_paths_read_only, find_project_config, resolve_config_path,

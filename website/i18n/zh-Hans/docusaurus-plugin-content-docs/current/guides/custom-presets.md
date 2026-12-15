@@ -182,6 +182,10 @@ shine init
 请先确保 `PATH` 中有 Git，并提交或另行保存本地修改。拉取到的 `shine.config.toml` 变更也会
 影响后续 `update` 或 `upgrade`。
 
+当 Shine 默认使用 `$SHINE_CONFIG_DIR/presets/` 时，只有确认该目录是独立的 Git 工作树根目录才会拉取。
+Shine 会跳过包含运行时的父仓库，仍可更新独立的 overlay。显式选定的预设来源或手动关联的 overlay
+可以是仓库的子目录，此时拉取会更新整个仓库。
+
 拉取前，所有待处理仓库都必须满足以下条件：
 
 - 工作区没有已跟踪或未跟踪的改动；

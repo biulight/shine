@@ -151,9 +151,9 @@ Shine 从当前目录向上查找最近的 `shine.config.toml`。项目配置覆
 预设目录也固定为 `$SHINE_CONFIG_DIR/presets/`，此时 `SHINE_PRESETS` 和全局 `presets_dir`
 都不能覆盖它。
 
-如果当前目录存在生效的项目 `shine.config.toml`，`SHINE_CONFIG_DIR` 仍决定运行时状态目录，
-但显式设置的 `SHINE_PRESETS` 或项目 `presets_dir` 可以选择预设来源；从全局配置继承的
-`presets_dir` 不能覆盖 `$SHINE_CONFIG_DIR/presets/`。
+指定了 `SHINE_CONFIG_DIR` 且项目 `shine.config.toml` 生效时，Shine 优先使用
+`SHINE_PRESETS`，其次使用项目的 `presets_dir`。两者都未设置时，Shine 使用内置预设，
+忽略全局 `presets_dir`。
 
 未设置 `SHINE_CONFIG_DIR` 时，基础预设目录按以下顺序选择：
 

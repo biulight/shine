@@ -52,6 +52,64 @@ pub(super) fn read_minimal_config(content: &str) -> anyhow::Result<MinimalConfig
     toml::from_str(content).map_err(super::config_parse_error)
 }
 
+/// Anchor explicit paths before any child can change cwd. Leave an implicit
+/// home implicit: exporting it would switch the preset source in 2.x.
+///
+/// # Safety
+/// Call only during single-threaded startup, before any concurrent environment access.
+pub unsafe fn anchor_path_overrides(config_dir: Option<&std::ffi::OsStr>) -> Result<()> {
+    for (name, argument) in [("SHINE_CONFIG_DIR", config_dir), ("SHINE_PRESETS", None)] {
+        let Some(value) = argument
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(name))
+        else {
+            continue;
+        };
+        let label = if argument.is_some() {
+            "--config-dir"
+        } else {
+            name
+        };
+        let invalid = || format!("{label} path is not valid UTF-8");
+        let raw = value.to_str().with_context(invalid)?;
+        if raw.trim().is_empty() {
+            anyhow::ensure!(
+                argument.is_none(),
+                "--config-dir is required when using --config-dir"
+            );
+            continue;
+        }
+        // Only the legacy preset override trims surrounding whitespace.
+        let raw = if name == "SHINE_PRESETS" {
+            raw.trim()
+        } else {
+            raw
+        };
+        // Keep native home bytes until the UTF-8 check. Joining as a Path would
+        // let an extra slash in `~//dir` replace the home directory.
+        let expanded = if let Some(suffix) = raw.strip_prefix('~')
+            && (suffix.is_empty() || suffix.starts_with(std::path::is_separator))
+        {
+            let mut home = crate::home::effective_home_dir().into_os_string();
+            home.push(suffix);
+            home
+        } else {
+            raw.into()
+        };
+        let mut path = std::path::absolute(expanded)
+            .with_context(|| format!("resolving {label} against the current directory"))?;
+        let text = path.to_str().with_context(invalid)?;
+        // A relative "." can resolve to a directory ending in whitespace.
+        // Protect that name from the legacy trim, including in nested invocations.
+        if name == "SHINE_PRESETS" && text.ends_with(char::is_whitespace) {
+            path.push("");
+        }
+        // SAFETY: the caller guarantees single-threaded startup.
+        unsafe { std::env::set_var(name, path) }
+    }
+    Ok(())
+}
+
 /// Whitespace-only overrides are absent; whitespace in a selected path is literal.
 pub(crate) fn config_dir_override() -> Option<PathBuf> {
     std::env::var("SHINE_CONFIG_DIR")
@@ -257,46 +315,33 @@ pub(super) fn resolve_runtime_config_dirs(
     config_toml_presets: Option<&Path>,
     has_local_config: bool,
 ) -> (PathBuf, PathBuf, PresetRoot) {
-    if let Some(dir) = config_dir_override() {
-        if !has_local_config {
-            return (dir.clone(), dir.join("presets"), PresetRoot::StateDefault);
-        }
-        if let Ok(val) = std::env::var("SHINE_PRESETS") {
-            let val = val.trim().to_string();
-            if !val.is_empty() {
-                let presets = PathBuf::from(tilde_expand(&val));
-                return (dir, presets, PresetRoot::Explicit);
-            }
-        }
-        if let Some(p) = config_toml_presets
-            && let Some(s) = p.to_str()
-        {
-            let presets = PathBuf::from(tilde_expand(s));
-            return (dir, presets, PresetRoot::Explicit);
-        }
-        return (dir.clone(), dir.join("presets"), PresetRoot::Embedded);
+    let state = config_dir_override();
+    let dir = state.as_deref().unwrap_or(default_shine_dir);
+    if state.is_some() && !has_local_config {
+        return (
+            dir.to_owned(),
+            dir.join("presets"),
+            PresetRoot::StateDefault,
+        );
     }
-
-    if let Ok(val) = std::env::var("SHINE_PRESETS") {
-        let val = val.trim().to_string();
-        if !val.is_empty() {
-            let presets = PathBuf::from(tilde_expand(&val));
-            return (default_shine_dir.to_owned(), presets, PresetRoot::Explicit);
-        }
-    }
-
-    if let Some(p) = config_toml_presets
-        && let Some(s) = p.to_str()
+    let presets_env = std::env::var("SHINE_PRESETS").ok();
+    if let Some(path) = presets_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| config_toml_presets.and_then(Path::to_str))
     {
-        let presets = PathBuf::from(tilde_expand(s));
-        return (default_shine_dir.to_owned(), presets, PresetRoot::Explicit);
+        return (
+            dir.to_owned(),
+            tilde_expand(path).into(),
+            PresetRoot::Explicit,
+        );
     }
-
-    (
-        default_shine_dir.to_owned(),
-        default_presets_dir.to_owned(),
-        PresetRoot::Embedded,
-    )
+    let cache = match state.as_ref() {
+        Some(root) => root.join("presets"),
+        None => default_presets_dir.to_owned(),
+    };
+    (dir.to_owned(), cache, PresetRoot::Embedded)
 }
 
 #[cfg(test)]

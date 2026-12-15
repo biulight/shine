@@ -248,7 +248,7 @@ execution primitives and transforms live in `core/src/install/`.
 | Path | Responsibility |
 |---|---|
 | `cli/src/config/mod.rs` | `Config` model and accessors; installed-Shell path and env-source lookup helpers are test-only |
-| `cli/src/config/discovery.rs` | Global/project and environment path priority |
+| `cli/src/config/discovery.rs` | Startup path overrides for CLI and completion, global/project and environment path priority |
 | `cli/src/config/load.rs` | Load/init and schema/version layering |
 | `cli/src/config/save.rs` | Atomic, comment-preserving, raw-layer config saves |
 | `cli/src/config/env_layer.rs` | Env value parsing, removed-file diagnosis and override persistence |
