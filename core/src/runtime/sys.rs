@@ -347,7 +347,7 @@ impl<H: FileSystemHost + SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H>
                 restart_hint: None,
             });
         }
-        let _guard = self.io().acquire_privileged_operation().await?;
+        let _guard = self.action_io().acquire_privileged_operation().await?;
         let host_request = split_dns_host_request(&desired);
         let state = self.host.inspect_split_dns(&host_request).await?;
         if state.exists && !split_dns_owned(&state, &desired) {
@@ -391,7 +391,7 @@ impl<H: FileSystemHost + SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H>
         receipt: &SplitDnsReceipt,
         dry_run: bool,
     ) -> Result<ResourceOutcome> {
-        remove_split_dns_with_host(&self.io(), receipt, dry_run).await
+        remove_split_dns_with_host(&self.action_io(), receipt, dry_run).await
     }
 }
 
@@ -615,7 +615,7 @@ where
         }
         let is_managed = previous.is_some_and(|receipt| receipt.destination == desired.destination);
         let outcome = install_sys_bytes(
-            &self.io(),
+            &self.action_io(),
             &desired.content,
             &desired.destination,
             is_managed,
@@ -664,7 +664,7 @@ where
             });
         }
         let outcome = uninstall_sys_entry(
-            &self.io(),
+            &self.action_io(),
             &app_entry_from_receipt(receipt),
             receipt.privileged,
         )

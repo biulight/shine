@@ -293,7 +293,7 @@ impl<H> CoreRuntime<H> {
         let source = if let Some(source) = self.analysis_source.get() {
             *source
         } else {
-            let source = self.presets().digest_v1()?;
+            let source = self.presets().lifecycle_digest_v1()?;
             let _ = self.analysis_source.set(source);
             source
         };

@@ -51,6 +51,7 @@ struct SnapshotData {
     overlay: BTreeMap<String, Arc<PresetFile>>,
     byte_map: OnceLock<BTreeMap<String, Vec<u8>>>,
     digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
+    lifecycle_digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
 }
 
 impl PartialEq for PresetSnapshot {
@@ -180,15 +181,32 @@ impl PresetSnapshot {
     pub fn digest_v1(&self) -> Result<SnapshotDigestV1, SnapshotDigestError> {
         self.0
             .digest
-            .get_or_init(|| {
-                let mut builder = SnapshotDigestV1::builder("preset");
-                builder.add_observation("source-kind", source_kind_name(self.source_kind()))?;
-                for (path, file) in &self.0.effective {
-                    add_file_observation(&mut builder, path, file)?;
-                }
-                Ok(builder.finish())
-            })
+            .get_or_init(|| self.digest_matching(|_| true))
             .clone()
+    }
+
+    /// Bind all effective category members, including undeclared helpers.
+    /// A checkout may also contain projects or the runtime itself. Their
+    /// files outside category trees have separate configuration/state checks.
+    pub fn lifecycle_digest_v1(&self) -> Result<SnapshotDigestV1, SnapshotDigestError> {
+        self.0
+            .lifecycle_digest
+            .get_or_init(|| self.digest_matching(|path| logical_category(path).is_some()))
+            .clone()
+    }
+
+    fn digest_matching(
+        &self,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<SnapshotDigestV1, SnapshotDigestError> {
+        let mut builder = SnapshotDigestV1::builder("preset");
+        builder.add_observation("source-kind", source_kind_name(self.source_kind()))?;
+        for (path, file) in &self.0.effective {
+            if include(path) {
+                add_file_observation(&mut builder, path, file)?;
+            }
+        }
+        Ok(builder.finish())
     }
 
     /// Bind selected logical code inputs and their effective trust layers.
@@ -209,17 +227,25 @@ impl PresetSnapshot {
 
     /// Validate the complete effective tree before any consumer turns keys back into paths.
     pub(super) fn check_tree_paths(&self) -> anyhow::Result<()> {
-        self.paths().try_for_each(|key| self.check_member_path(key))
+        self.check_tree_paths_with_ancestors(&BTreeSet::new())
     }
 
-    fn check_member_path(&self, key: &str) -> anyhow::Result<()> {
+    pub(super) fn check_tree_paths_with_ancestors(
+        &self,
+        ancestors: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        self.paths()
+            .try_for_each(|key| self.check_member_path(key, ancestors))
+    }
+
+    fn check_member_path(&self, key: &str, ancestors: &BTreeSet<String>) -> anyhow::Result<()> {
         anyhow::ensure!(
             super::is_relative_preset_path(key),
             "invalid preset path {key:?}"
         );
         for (end, _) in key.match_indices('/') {
             anyhow::ensure!(
-                self.file(&key[..end]).is_none(),
+                self.file(&key[..end]).is_none() && !ancestors.contains(&key[..end]),
                 "preset file {:?} is also a directory in {key:?}",
                 &key[..end]
             );
@@ -231,16 +257,15 @@ impl PresetSnapshot {
         let mut categories = BTreeSet::new();
         let mut issues = Vec::new();
         for path in self.paths() {
-            let components = path.split('/').collect::<Vec<_>>();
-            if components.len() < 3 || !matches!(components[0], "app" | "shell" | "sys") {
+            let Some((kind, category)) = logical_category(path) else {
                 issues.push(PresetValidationIssue {
                     code: "invalid_preset_path",
                     path: path.clone(),
                     message: "expected <app|shell|sys>/<category>/<file>".to_string(),
                 });
                 continue;
-            }
-            if let Err(error) = self.check_member_path(path) {
+            };
+            if let Err(error) = self.check_member_path(path, &BTreeSet::new()) {
                 issues.push(PresetValidationIssue {
                     code: "invalid_preset_path",
                     path: path.clone(),
@@ -248,7 +273,7 @@ impl PresetSnapshot {
                 });
                 continue;
             }
-            categories.insert(format!("{}/{}", components[0], components[1]));
+            categories.insert(format!("{kind}/{category}"));
         }
         PresetValidationReport {
             valid: !categories.is_empty() && issues.is_empty(),
@@ -397,6 +422,7 @@ impl PresetSnapshotBuilder {
             overlay: self.overlay,
             byte_map: OnceLock::new(),
             digest: OnceLock::new(),
+            lifecycle_digest: OnceLock::new(),
         }))
     }
 }
@@ -433,6 +459,12 @@ fn append_digest_frame(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(bytes);
 }
 
+pub(super) fn logical_category(path: &str) -> Option<(&str, &str)> {
+    let (kind, rest) = path.split_once('/')?;
+    let (category, _) = rest.split_once('/')?;
+    matches!(kind, "app" | "shell" | "sys").then_some((kind, category))
+}
+
 pub(super) fn category_root(root: &Path, logical_path: &str) -> Option<PathBuf> {
     let mut components = logical_path.split('/');
     let kind = components.next()?;
@@ -448,6 +480,45 @@ mod tests {
 
     fn snapshot_digest(builder: PresetSnapshotBuilder) -> SnapshotDigestV1 {
         builder.build().digest_v1().unwrap()
+    }
+
+    #[test]
+    fn lifecycle_digest_binds_category_members_by_role_instead_of_basename() {
+        let snapshot = |path: &str, executable| {
+            PresetSnapshot::builder(External)
+                .file_with_executable(path, b"same".to_vec(), executable)
+                .build()
+        };
+        let empty = PresetSnapshot::builder(External).build();
+        for path in [
+            "shine.config.toml",
+            "project/shine.env.toml",
+            ".state/app-manifest.toml",
+            "shell/profile.sh",
+        ] {
+            let other = snapshot(path, false);
+            assert_ne!(empty.digest_v1(), other.digest_v1());
+            assert_eq!(empty.lifecycle_digest_v1(), other.lifecycle_digest_v1());
+        }
+        for path in [
+            "app/demo/shine.env.toml",
+            "shell/demo/app-lifecycle.lock",
+            "sys/test/app-manifest.toml",
+        ] {
+            let category = snapshot(path, false);
+            assert_eq!(category.digest_v1(), category.lifecycle_digest_v1());
+            assert_ne!(
+                category.lifecycle_digest_v1(),
+                snapshot(path, true).lifecycle_digest_v1()
+            );
+            let overlay = PresetSnapshot::builder(External)
+                .overlay_file(path, b"same".to_vec())
+                .build();
+            assert_ne!(
+                category.lifecycle_digest_v1(),
+                overlay.lifecycle_digest_v1()
+            );
+        }
     }
 
     #[test]

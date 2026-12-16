@@ -625,11 +625,14 @@ where
                 bail!("installed App file changed during strategy transition");
             }
         }
+        if !dry_run && !file.requires_admin {
+            self.verify_action_inputs().await?;
+        }
         let is_managed = previous.is_some();
         match &file.install_strategy {
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(
-                    &self.io(),
+                    &self.action_io(),
                     content,
                     destination,
                     is_managed,
@@ -665,6 +668,7 @@ where
 
     async fn uninstall_app_entry(
         &self,
+        io: super::guarded_io::GuardedIo<'_, H>,
         entry: &AppEntry,
         dry_run: bool,
         force: bool,
@@ -697,13 +701,11 @@ where
         }
         match &entry.install_strategy {
             AppInstallStrategy::Copy if entry.requires_admin => {
-                uninstall_privileged_entry(&self.io(), entry, dry_run, force).await
+                uninstall_privileged_entry(&io, entry, dry_run, force).await
             }
-            AppInstallStrategy::Copy => {
-                uninstall_entry_with_host(&self.io(), entry, dry_run, force).await
-            }
+            AppInstallStrategy::Copy => uninstall_entry_with_host(&io, entry, dry_run, force).await,
             AppInstallStrategy::JsonMerge { managed_keys, .. } => {
-                uninstall_json_merge(&self.io(), entry, dry_run, force, managed_keys).await
+                uninstall_json_merge(&io, entry, dry_run, force, managed_keys).await
             }
         }
     }

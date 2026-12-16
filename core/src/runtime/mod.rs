@@ -288,6 +288,13 @@ enum SecretFileAccess {
 /// A successful check still requires Core's ordinary plan and permission validation.
 pub trait ConfigurationCheck: Send + Sync {
     fn verify(&self) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+
+    /// A new action under an already checked domain lock, with no further lock wait.
+    fn verify_uncontended(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        self.verify()
+    }
 }
 
 /// Recheck the frontend's approved installation inventory under the Shell transaction locks.
@@ -349,6 +356,13 @@ impl<H> CoreRuntime<H> {
     async fn verify_configuration(&self) -> anyhow::Result<()> {
         if let Some(check) = &self.configuration_check {
             check.verify().await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_action_inputs(&self) -> anyhow::Result<()> {
+        if let Some(check) = &self.configuration_check {
+            check.verify_uncontended().await?;
         }
         Ok(())
     }
@@ -452,6 +466,7 @@ pub use app::{
 };
 pub use bootstrap::{
     MissingPresetRoots, PresetSnapshotRequest, PresetSnapshotSource,
-    capture_embedded_preset_snapshot, capture_preset_snapshot, capture_preset_snapshot_with_policy,
+    capture_embedded_preset_snapshot, capture_lifecycle_preset_snapshot, capture_preset_snapshot,
+    capture_preset_snapshot_with_policy,
 };
 pub use preset_tree::{PresetTree, read_preset_file_at};

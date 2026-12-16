@@ -578,7 +578,10 @@ where
             }
         };
         if relocated && !matches!(&completion, FileUpgradeCompletion::JournaledRelocation(_)) {
-            match self.uninstall_app_entry(&entry, false, false).await {
+            match self
+                .uninstall_app_entry(self.io(), &entry, false, false)
+                .await
+            {
                 Ok(UninstallOutcome::Removed)
                 | Ok(UninstallOutcome::RestoredBackup { .. })
                 | Ok(UninstallOutcome::NotFound) => {
@@ -594,7 +597,9 @@ where
                         uses_env: true,
                         requires_admin: assessment.file.requires_admin,
                     };
-                    let _ = self.uninstall_app_entry(&rollback, false, true).await;
+                    let _ = self
+                        .uninstall_app_entry(self.io(), &rollback, false, true)
+                        .await;
                     report.failed += 1;
                     report.lifecycle.push(
                         LifecycleOutcomeV1::new(
@@ -834,7 +839,8 @@ where
                 }
             }
         } else {
-            self.uninstall_app_entry(&entry, false, false).await?
+            self.uninstall_app_entry(self.action_io(), &entry, false, false)
+                .await?
         };
         let (effects, remove, file_outcome) = match outcome {
             UninstallOutcome::Removed => (

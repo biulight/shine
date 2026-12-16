@@ -186,7 +186,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             journal_execution = Some(execution);
             Ok(outcome)
         } else {
-            self.uninstall_app_entry(&entry, request.dry_run, request.force)
+            self.uninstall_app_entry(self.action_io(), &entry, request.dry_run, request.force)
                 .await
         };
         let (effects, remove_receipt, file_outcome) = match outcome {

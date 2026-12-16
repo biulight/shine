@@ -1203,6 +1203,51 @@ async fn app_relocation_rejects_destination_created_after_review() {
 }
 
 #[tokio::test]
+async fn waiting_app_upgrade_preserves_receipt_and_rollback_paths_if_inputs_change() {
+    let inputs = crate::runtime::tests::ChangingInputs::default();
+    let runtime = runtime(static_copy_app_snapshot(b"new"))
+        .with_configuration_check(Box::new(inputs.clone()));
+    let (destination, backup) = seed_static_copy_app(&runtime, b"managed", Some(b"original")).await;
+    runtime
+        .host()
+        .set_mode(&destination, 0o100600)
+        .await
+        .unwrap();
+    let receipt = runtime.context().shine_dir.join("app-manifest.toml");
+    let before = runtime.host().read(&receipt).await.unwrap();
+    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let guard = runtime.host().acquire_privileged_operation().await.unwrap();
+    let pending = upgrade(&runtime, request, &approval);
+    tokio::pin!(pending);
+    assert!(poll_once(pending.as_mut()).await.is_pending());
+    inputs.invalidate();
+    drop(guard);
+    assert!(
+        pending
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stale test inputs")
+    );
+    assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
+    assert_eq!(
+        runtime.host().read(&backup.unwrap()).await.unwrap(),
+        b"original"
+    );
+    assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
+    assert!(
+        runtime
+            .host()
+            .metadata(&crate::action::managed_file_rollback_path(&destination))
+            .await
+            .is_err()
+    );
+    assert_no_app_journal(&runtime).await;
+}
+
+#[tokio::test]
 async fn approved_privileged_app_upgrade_journals_static_copy_update() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(

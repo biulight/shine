@@ -13,6 +13,27 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
 
+#[derive(Clone, Default)]
+pub(super) struct ChangingInputs(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ChangingInputs {
+    pub(super) fn invalidate(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl super::ConfigurationCheck for ChangingInputs {
+    fn verify(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            anyhow::ensure!(
+                !self.0.load(std::sync::atomic::Ordering::SeqCst),
+                "stale test inputs"
+            );
+            Ok(())
+        })
+    }
+}
+
 pub(super) async fn install_reviewed_shell(
     runtime: &super::CoreRuntime<InMemoryHost>,
     target: &str,

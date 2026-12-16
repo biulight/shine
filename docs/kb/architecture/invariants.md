@@ -676,6 +676,11 @@ bugs. Check this list before changing the modules named in each entry.
   (`PrivilegedFileSystemHost::acquire_privileged_operation`, `$TMPDIR/shine-admin.lockfile`). Locking
   individual writes is insufficient because another process could race between backup and replace.
   Self-install uses the same host lock (commit `fbd9c55`).
+- **Starting and finishing a transaction have different approval checks.** Use `action_io()`
+  for the privileged lock at the start of a new operation. A wait requires fresh CLI source
+  and trust observations before journal publication. Use `io()` for commit and rollback so
+  a later edit cannot strand an earlier operation. Recovery has its own fresh approval
+  ([ADR 0201](../decisions/0201-lifecycle-inputs-after-lock-waits.md)).
 - **App mutation serializes the entire manifest lifecycle per configuration directory.** Approved
   install, uninstall, upgrade, generator refresh, artifact execution, and recovery acquire the
   `FileSystemHost` operation lock before replanning and approval validation, retaining it through

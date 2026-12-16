@@ -307,6 +307,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 )],
             });
         }
+        self.verify_action_inputs().await?;
         let execution = match install {
             SysInstall::Package {
                 provider, package, ..

@@ -250,7 +250,7 @@ fn approved_plan(
     let plan = PlanV1::new(
         operation,
         PlanInputsV1 {
-            preset: runtime.presets().digest_v1().unwrap(),
+            preset: runtime.presets().lifecycle_digest_v1().unwrap(),
             state: SnapshotDigestV1::builder(state_label).finish(),
         },
         vec![step],
@@ -486,7 +486,8 @@ async fn remove_matching_receipt(runtime: &CoreRuntime<InMemoryHost>) {
 
 #[tokio::test]
 async fn managed_file_creation_stays_journaled_until_receipt_commit() {
-    let runtime = runtime();
+    let inputs = crate::runtime::tests::ChangingInputs::default();
+    let runtime = runtime().with_configuration_check(Box::new(inputs.clone()));
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
@@ -529,6 +530,11 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
     );
     assert_eq!(read_journal(&runtime).await.unwrap(), evidence);
     runtime.host().remove_file(&mirror).await.unwrap();
+    // Reacquiring the operation lock to finish the existing journal must still
+    // succeed after the original inputs stop authorizing new actions.
+    assert!(execution.privileged_operation.is_none());
+    inputs.invalidate();
+    assert!(runtime.verify_configuration().await.is_err());
     save_matching_receipt(&runtime, content).await;
     runtime
         .commit_app_managed_file_operation(&execution)

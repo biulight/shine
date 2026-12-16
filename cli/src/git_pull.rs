@@ -998,6 +998,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_source_rechecks_managed_head_with_unchanged_tree_and_git_config() {
+        let state = temp_dir("approval-head");
+        let mirror = state.join("overlay");
+        init_repo(&mirror);
+        let url = "fixture";
+        git(&mirror, &["remote", "add", "origin", url]);
+        binding::record(&mirror, url, None).await.unwrap();
+        let config =
+            external_base_config(&state).with_presets_overlay_git(Some(url.to_owned()), None);
+        std::fs::create_dir(config.presets_dir()).unwrap();
+        let runtime = crate::core_runtime::from_config(&config).await.unwrap();
+        let sources =
+            crate::core_runtime::LifecycleSources::prepared(&config, &runtime, false).unwrap();
+        sources.verify().await.unwrap();
+        let before = read_text(mirror.join(".git/config"));
+        git(&mirror, &["commit", "--allow-empty", "-m", "same content"]);
+        assert_eq!(read_text(mirror.join(".git/config")), before);
+        let error = sources.verify().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the selected Git source")
+        );
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[tokio::test]
     async fn mirror_pull_rejects_external_git_metadata_before_fetch() {
         let root = temp_dir("metadata");
         let origin = root.join("origin");

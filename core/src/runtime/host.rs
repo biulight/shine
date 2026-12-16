@@ -234,6 +234,9 @@ pub trait FileSystemHost: FileSystemObservationHost + Sync {
 /// backup/conflict and receipt decisions before invoking these operations.
 pub type PrivilegedOperationGuard = Box<dyn Send>;
 
+type ObservedLock<'a> =
+    Pin<Box<dyn Future<Output = anyhow::Result<(PrivilegedOperationGuard, bool)>> + Send + 'a>>;
+
 pub trait PrivilegedFileSystemHost {
     fn privileged_lock_path(&self) -> Option<PathBuf> {
         None
@@ -243,6 +246,12 @@ pub trait PrivilegedFileSystemHost {
     fn acquire_privileged_operation<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<PrivilegedOperationGuard>> + Send + 'a>>;
+
+    /// Report contention when known. Other hosts conservatively require full revalidation.
+    fn acquire_privileged_operation_observed(&self) -> ObservedLock<'_> {
+        let acquire = self.acquire_privileged_operation();
+        Box::pin(async move { Ok((acquire.await?, true)) })
+    }
 
     fn write_privileged<'a>(
         &'a self,
@@ -494,6 +503,20 @@ pub trait RuntimeInteraction {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealHost;
 
+impl RealHost {
+    pub(super) async fn read_lifecycle_tree(
+        root: PathBuf,
+    ) -> Result<(super::PresetTree, Vec<String>), HostError> {
+        tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            let tree = super::preset_tree::read_real(&root, Some(&mut files))?;
+            Ok((tree, files))
+        })
+        .await
+        .map_err(|e| HostError::new(std::io::ErrorKind::Other, e))?
+    }
+}
+
 impl crate::runtime::PresetTreeHost for RealHost {
     fn read_preset_tree<'a>(
         &'a self,
@@ -501,7 +524,7 @@ impl crate::runtime::PresetTreeHost for RealHost {
     ) -> Pin<Box<dyn Future<Output = Result<super::PresetTree, HostError>> + Send + 'a>> {
         let root = root.to_owned();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || super::preset_tree::read_real(&root))
+            tokio::task::spawn_blocking(move || super::preset_tree::read_real(&root, None))
                 .await
                 .map_err(|e| HostError::new(std::io::ErrorKind::Other, e))?
         })
@@ -1099,6 +1122,15 @@ impl PrivilegedFileSystemHost for RealHost {
         Box::pin(async {
             super::operation_lock::acquire(&self.privileged_lock_path().expect("native lock path"))
                 .await
+        })
+    }
+
+    fn acquire_privileged_operation_observed(&self) -> ObservedLock<'_> {
+        Box::pin(async {
+            super::operation_lock::acquire_observed(
+                &self.privileged_lock_path().expect("native lock path"),
+            )
+            .await
         })
     }
 

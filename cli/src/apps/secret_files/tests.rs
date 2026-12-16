@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Fake {
     io: Provider,
     calls: AtomicUsize,
+    locked: AtomicBool,
     fail_decrypt: AtomicBool,
     fail_receipt: AtomicBool,
     fail_create: AtomicBool,
@@ -63,7 +64,9 @@ impl SecretFileIo for Fake {
         self.io.prepare_key()
     }
     fn lock_paths(&self, p: &[PathBuf]) -> Result<Box<dyn Send>> {
-        self.io.lock_paths(p)
+        let guard = self.io.lock_paths(p)?;
+        self.locked.store(true, Ordering::SeqCst);
+        Ok(guard)
     }
     fn create(&self, p: &Path, b: &[u8], m: &SecretFilePermissions) -> Result<()> {
         ensure!(
@@ -236,6 +239,7 @@ async fn setup() -> (PathBuf, Arc<Fake>) {
         Arc::new(Fake {
             io: Provider::new(config),
             calls: AtomicUsize::new(0),
+            locked: AtomicBool::new(false),
             fail_decrypt: AtomicBool::new(false),
             fail_receipt: AtomicBool::new(false),
             fail_create: AtomicBool::new(false),
@@ -742,6 +746,39 @@ async fn secret_adoption_rejects_inherited_acl_even_when_content_matches() {
     private_replacement(&target, b"password");
     install(&runtime, false).await.unwrap();
     assert_eq!(runtime.secret_store().unwrap().entries.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn secret_path_lock_rechecks_approval_before_backend_contact() {
+    struct Check(Arc<Fake>);
+    impl ConfigurationCheck for Check {
+        fn verify(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async {
+                ensure!(
+                    !self.0.locked.load(Ordering::SeqCst),
+                    "inputs changed during private file lock"
+                );
+                Ok(())
+            })
+        }
+    }
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "password", true)
+        .with_configuration_check(Box::new(Check(provider.clone())));
+    let error = install(&runtime, false).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("inputs changed during private file lock"),
+        "{error:#}"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert!(provider.journal().is_none() && provider.receipt().is_none());
+    assert!(!root.join("service/secrets/password").exists());
+    assert!(!root.join(".shine/app-manifest.toml").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

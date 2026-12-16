@@ -130,7 +130,7 @@ pub async fn handle_migrate(
 }
 
 pub async fn active_compatibility_plan(target: Option<&str>) -> Result<PresetMigrationPlan> {
-    let inputs = migration_inputs(None).await?;
+    let inputs = discovery::compatibility_inputs().await?;
     compatibility_from_snapshot(&inputs.snapshot, inputs.managed_overlay.as_slice(), target).await
 }
 
@@ -150,7 +150,7 @@ pub(crate) async fn prepare_upgrade_target(
     config: &crate::config::Config,
     target: Option<&str>,
 ) -> Result<(Option<String>, PresetMigrationPlan)> {
-    let inputs = migration_inputs(None).await?;
+    let inputs = discovery::compatibility_inputs().await?;
     let canonical = match target {
         Some(name) if !name.contains('/') => {
             if name.trim().is_empty() {

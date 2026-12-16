@@ -77,7 +77,7 @@ where
         let uses_privilege =
             (previous_present && previous_requires_admin) || desired_requires_admin;
 
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -255,7 +255,7 @@ where
             bail!("managed JSON relocation source does not match the action IR identity");
         }
         let action_id = action.action_id.clone();
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()

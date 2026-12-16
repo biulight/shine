@@ -72,7 +72,7 @@ where
         }
         let action_id = action.action_id.clone();
 
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -212,7 +212,7 @@ where
         }
         let action_id = action.action_id.clone();
 
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()

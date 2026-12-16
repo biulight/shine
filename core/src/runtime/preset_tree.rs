@@ -24,6 +24,14 @@ pub(super) trait PresetDirectory: Sized {
 }
 
 pub(super) fn walk(root: &Path, dir: impl PresetDirectory) -> Result<PresetTree> {
+    walk_selected(root, dir, None)
+}
+
+fn walk_selected(
+    root: &Path,
+    dir: impl PresetDirectory,
+    mut lifecycle: Option<&mut Vec<String>>,
+) -> Result<PresetTree> {
     fn frame<D: PresetDirectory>(
         path: PathBuf,
         dir: D,
@@ -41,6 +49,17 @@ pub(super) fn walk(root: &Path, dir: impl PresetDirectory) -> Result<PresetTree>
             stack.pop();
             continue;
         };
+        // Native names can include backslashes which the snapshot interprets
+        // as separators. Keep such aliases in the same collision checks.
+        if lifecycle.is_some()
+            && path == root
+            && !matches!(
+                name.as_encoded_bytes().split(|b| *b == b'\\').next(),
+                Some(b"app" | b"shell" | b"sys")
+            )
+        {
+            continue;
+        }
         let child = path.join(&name);
         let kind = parent
             .kind(&name)
@@ -60,6 +79,18 @@ pub(super) fn walk(root: &Path, dir: impl PresetDirectory) -> Result<PresetTree>
                 stack.push(next);
             }
             FileKind::File => {
+                if let Some(ancestors) = lifecycle.as_mut()
+                    && (path == root || path.parent() == Some(root))
+                {
+                    let key =
+                        super::path_text::preset_path(child.strip_prefix(root)?).replace('\\', "/");
+                    if super::preset::logical_category(&key).is_none() {
+                        // A file where the other layer needs a directory still
+                        // blocks that category. Its content is never an input.
+                        ancestors.push(key);
+                        continue;
+                    }
+                }
                 let (bytes, executable) = parent
                     .regular(&name)
                     .with_context(|| format!("reading preset file {child:?}"))?;
@@ -70,7 +101,10 @@ pub(super) fn walk(root: &Path, dir: impl PresetDirectory) -> Result<PresetTree>
     Ok(tree)
 }
 
-pub(super) fn read_real(root: &Path) -> Result<PresetTree, HostError> {
+pub(super) fn read_real(
+    root: &Path,
+    lifecycle: Option<&mut Vec<String>>,
+) -> Result<PresetTree, HostError> {
     // The caller has resolved the selected root alias. Do not follow a replacement at its leaf.
     let dir = match (root.parent(), root.file_name()) {
         (Some(parent), Some(name)) => Dir::open_ambient_dir(
@@ -91,7 +125,8 @@ pub(super) fn read_real(root: &Path) -> Result<PresetTree, HostError> {
             anyhow::anyhow!("expected regular preset directory {root:?}"),
         ));
     }
-    walk(root, dir).map_err(|e| HostError::new(std::io::ErrorKind::InvalidData, e))
+    walk_selected(root, dir, lifecycle)
+        .map_err(|e| HostError::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn is_link(meta: &Metadata) -> bool {

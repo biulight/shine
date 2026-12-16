@@ -42,7 +42,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             return Ok(None);
         }
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_shell_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()

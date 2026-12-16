@@ -1,5 +1,20 @@
 # Lessons Learned
 
+## 2026-12-16 — Exercise both lock waits with prepared inputs
+
+Holding the Shell lock exposed a stale helper in the immutable runtime snapshot.
+Holding the privileged lock while App already held its lifecycle lock allowed an
+install after a user Env file appeared. Test these waits separately. Check the
+destination and journal as well as the return value. A refresh can report a failed
+file and continue with the next one.
+
+Also nest the runtime and a project in the external checkout. Hashing every
+checkout file rejected the first lock creation and the App receipt saved by an
+earlier upgrade domain. Test the exit status even if the desired file was written.
+Keep same-named files inside categories in the digest. Deny read access to
+an unrelated project file too. Filtering after opening it still blocks installation.
+See [ADR 0201](decisions/0201-lifecycle-inputs-after-lock-waits.md).
+
 ## 2026-12-16 — Resolve both sides of a Shell snapshot dependency
 
 With `SHINE_CONFIG_DIR=../../state`, collapsing parent components in only the

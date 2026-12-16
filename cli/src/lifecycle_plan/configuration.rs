@@ -2,7 +2,12 @@
 use crate::config::{Config, ConfigInput, EnvLayerKind};
 use anyhow::{Result, ensure};
 use shine_core::{digest::sha256_hex, plan::SnapshotDigestV1, runtime::ConfigurationCheck};
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub(super) struct VerifiedConfig {
     // The CLI continues to display just the active config file's version.
@@ -15,6 +20,7 @@ pub(super) struct VerifiedConfig {
 pub(super) struct Inputs {
     files: Vec<(PathBuf, String)>,
     managed_overlay: Option<(PathBuf, bool)>,
+    roots: Vec<(PathBuf, PathBuf)>,
 }
 
 fn file_version(input: &ConfigInput) -> String {
@@ -36,6 +42,12 @@ impl ConfigurationCheck for Inputs {
                 ensure!(
                     present == *expected,
                     "configuration changed during overlay selection; retry the command"
+                );
+            }
+            for (path, expected) in &self.roots {
+                ensure!(
+                    crate::persist::resolve_output_directory(path)? == *expected,
+                    "preset source changed after review; retry the command"
                 );
             }
             for (path, expected) in &self.files {
@@ -64,18 +76,20 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
             file_version(&ConfigInput::capture(active).await?),
         ));
     }
-    let managed_overlay = config
-        .active_overlay_git_source()
-        .filter(|_| !config.env_layers.is_empty())
-        .map(|(_, _, dir)| {
-            (
-                dir.to_owned(),
+    let overlay = config.checked_presets_overlay_dir()?;
+    let managed_overlay = config.active_overlay_git_source().map(|(_, _, dir)| {
+        (
+            dir.to_owned(),
+            if config.env_layers.is_empty() {
+                overlay.is_some()
+            } else {
                 config
                     .env_layers
                     .iter()
-                    .any(|l| l.kind == EnvLayerKind::Overlay),
-            )
-        });
+                    .any(|l| l.kind == EnvLayerKind::Overlay)
+            },
+        )
+    });
     if let Some((dir, true)) = &managed_overlay
         && Config::managed_overlay_present(&dir.join(".git"))?
     {
@@ -85,14 +99,37 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
         let version = file_version(&ConfigInput::capture(&path).await?);
         files.push((path, version));
     }
+    // Even roots excluded from development trust (e.g. a detached mirror)
+    // must not be redirected between review and execution.
+    let roots = config
+        .is_external_presets
+        .then(|| config.presets_dir())
+        .into_iter()
+        .chain(overlay)
+        .map(|path| {
+            let path = std::path::absolute(path)?;
+            Ok((
+                path.clone(),
+                crate::persist::resolve_output_directory(&path)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let inputs = Inputs {
         files,
+        roots,
         managed_overlay,
     };
     inputs.verify().await?;
 
     let mut revision = SnapshotDigestV1::builder("shine-cli-config-v1");
     revision.add_observation("active", active.as_os_str().as_encoded_bytes())?;
+    for (index, (path, resolved)) in inputs.roots.iter().enumerate() {
+        revision.add_observation(format!("root:{index}"), path.as_os_str().as_encoded_bytes())?;
+        revision.add_observation(
+            format!("resolved:{index}"),
+            resolved.as_os_str().as_encoded_bytes(),
+        )?;
+    }
     let mut display = String::new();
     for (index, (path, version)) in inputs.files.iter().enumerate() {
         revision.add_observation(format!("path:{index}"), path.as_os_str().as_encoded_bytes())?;
@@ -108,12 +145,97 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
     })
 }
 
+struct ApplyInputs {
+    config: Inputs,
+    state: PathBuf,
+    sources: Option<crate::core_runtime::LifecycleSources>,
+    grants: Option<Vec<shine_core::trust::TrustGrantV1>>,
+    stale: AtomicBool,
+}
+
+pub(super) async fn apply_inputs(
+    config: &Config,
+    runtime: &shine_core::runtime::CoreRuntime<shine_core::runtime::RealHost>,
+    request: &super::LifecyclePlanRequest,
+    inputs: Inputs,
+) -> Result<Box<dyn ConfigurationCheck>> {
+    use super::LifecyclePlanRequest::{AppRecovery, ShellRecovery, SysRecovery};
+    // Only App and Shell recovery bind a preset digest. Recovery does not
+    // authorize code, so none of the three plans binds persistent grants.
+    let sources = if matches!(request, SysRecovery) {
+        None
+    } else {
+        let sources = crate::core_runtime::LifecycleSources::prepared(
+            config,
+            runtime,
+            request.permits_missing_sources(),
+        )?;
+        sources.verify().await?;
+        Some(sources)
+    };
+    let check = ApplyInputs {
+        config: inputs,
+        state: runtime.context().shine_dir.clone(),
+        sources,
+        grants: (!matches!(request, AppRecovery | ShellRecovery | SysRecovery))
+            .then(|| runtime.context().trust_grants.clone()),
+        stale: AtomicBool::new(false),
+    };
+    check.verify_grants().await?;
+    Ok(Box::new(check))
+}
+
+impl ApplyInputs {
+    async fn verify_grants(&self) -> Result<()> {
+        if let Some(expected) = &self.grants {
+            ensure!(
+                &crate::trust::load_store_in(&self.state).await?.grants == expected,
+                "persistent trust changed after review; retry the command"
+            );
+        }
+        Ok(())
+    }
+
+    async fn check(&self, tree: bool) -> Result<()> {
+        ensure!(
+            !self.stale.load(Ordering::Relaxed),
+            "approval inputs changed; retry the command"
+        );
+        // A per-file failure can be reported and execution can continue. A
+        // lighter check must never revive a failed source or trust check.
+        let result = async {
+            crate::git_pull::recovery::check_pending(&self.state)?;
+            if tree && let Some(sources) = &self.sources {
+                sources.verify().await?;
+            }
+            self.config.verify().await?;
+            self.verify_grants().await
+        }
+        .await;
+        if result.is_err() {
+            self.stale.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl ConfigurationCheck for ApplyInputs {
+    fn verify(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.check(true))
+    }
+
+    fn verify_uncontended(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.check(false))
+    }
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn managed_overlay_pending_switch_invalidates_a_waiting_plan() {
     let state = crate::test_support::make_temp_dir("waiting-plan").await;
     let inputs = Inputs {
         files: vec![],
+        roots: vec![],
         managed_overlay: Some((state.join("overlay"), false)),
     };
     inputs.verify().await.unwrap();

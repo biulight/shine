@@ -10,7 +10,7 @@ use directories::BaseDirs;
 use shine_core::runtime::{
     CoreRuntime, MissingPresetRoots, OverlaySource, PresetSnapshot, PresetSnapshotRequest,
     PresetSnapshotSource, PresetSourceKind, RealHost, RuntimeContext, RuntimePlatform,
-    capture_embedded_preset_snapshot, capture_preset_snapshot_with_policy,
+    capture_embedded_preset_snapshot, capture_lifecycle_preset_snapshot,
 };
 
 pub(crate) type ConfiguredFrontend = shine_core::frontend::FrontendService<RealHost>;
@@ -171,7 +171,10 @@ async fn from_config_with_preset_mode(
 ) -> Result<CoreRuntime<RealHost>> {
     let mut context = context_from_config(config, is_external_presets, overlay).await?;
     let (snapshot, source) = capture_source(
-        config,
+        config.shine_dir(),
+        config
+            .active_overlay_git_source()
+            .map(|(url, branch, _)| (url, branch)),
         &context.presets_dir,
         is_external_presets,
         context.overlay_dir.as_deref(),
@@ -184,14 +187,11 @@ async fn from_config_with_preset_mode(
 }
 
 async fn overlay_source(
-    config: &Config,
+    git: Option<(&str, Option<&str>)>,
     overlay: Option<&std::path::Path>,
     missing: MissingPresetRoots,
 ) -> Result<OverlaySource> {
-    let Some((url, branch, dir)) = config
-        .active_overlay_git_source()
-        .filter(|_| overlay.is_some())
-    else {
+    let (Some((url, branch)), Some(dir)) = (git, overlay) else {
         return Ok(OverlaySource::Local);
     };
     // Inventory and cleanup may need the installed receipts of a retired source.
@@ -215,19 +215,23 @@ impl CodeSources {
 }
 
 async fn capture_source(
-    config: &Config,
+    state: &std::path::Path,
+    git: Option<(&str, Option<&str>)>,
     presets_dir: &std::path::Path,
     external: bool,
     overlay: Option<&std::path::Path>,
     missing: MissingPresetRoots,
 ) -> Result<(PresetSnapshot, CodeSources)> {
     let sources = || async {
-        crate::git_pull::recovery::check_pending(config.shine_dir())?;
-        let binding = overlay_source(config, overlay, missing).await?;
+        crate::git_pull::recovery::check_pending(state)?;
+        let binding = overlay_source(git, overlay, missing).await?;
+        let manual_root = |path: &std::path::Path| {
+            crate::persist::check_output_directory(state, path, std::iter::empty())
+        };
         let mut roots = std::collections::BTreeMap::new();
         // A detached mirror can be inspected like a local directory, but its
         // name can be reused by a different checkout without user intervention.
-        if external && let Ok(root) = config.check_manual_directory(presets_dir) {
+        if external && let Ok(root) = manual_root(presets_dir) {
             roots.insert(PresetSourceKind::External, root);
         }
         if let Some(path) = overlay {
@@ -236,7 +240,7 @@ async fn capture_source(
                     roots.insert(PresetSourceKind::Overlay, std::fs::canonicalize(path)?);
                 }
                 OverlaySource::Local => {
-                    if let Ok(root) = config.check_manual_directory(path) {
+                    if let Ok(root) = manual_root(path) {
                         roots.insert(PresetSourceKind::Overlay, root);
                     }
                 }
@@ -254,8 +258,7 @@ async fn capture_source(
     } else {
         PresetSnapshotSource::Embedded(embedded_preset_files())
     };
-    let snapshot = capture_preset_snapshot_with_policy(
-        &RealHost,
+    let snapshot = capture_lifecycle_preset_snapshot(
         PresetSnapshotRequest {
             source,
             overlay_root: overlay.map(ToOwned::to_owned),
@@ -268,6 +271,72 @@ async fn capture_source(
         "preset source changed while capturing presets"
     );
     Ok((snapshot, before))
+}
+
+/// Re-observe precisely the inputs used by capture_context and the effective
+/// preset digest. Never install a fresh snapshot or new grants into this operation.
+pub(crate) struct LifecycleSources {
+    state: std::path::PathBuf,
+    base: std::path::PathBuf,
+    external: bool,
+    overlay: Option<std::path::PathBuf>,
+    git: Option<(String, Option<String>)>,
+    missing: MissingPresetRoots,
+    source: CodeSources,
+    digest: shine_core::plan::SnapshotDigestV1,
+}
+
+impl LifecycleSources {
+    pub(crate) fn prepared(
+        config: &Config,
+        runtime: &CoreRuntime<RealHost>,
+        cleanup: bool,
+    ) -> Result<Self> {
+        let context = runtime.context();
+        Ok(Self {
+            state: context.shine_dir.clone(),
+            base: context.presets_dir.clone(),
+            external: context.is_external_presets,
+            overlay: context.overlay_dir.clone(),
+            git: config
+                .active_overlay_git_source()
+                .map(|(url, branch, _)| (url.to_owned(), branch.map(str::to_owned))),
+            missing: if cleanup {
+                MissingPresetRoots::Allow
+            } else {
+                configured_roots(config)
+            },
+            source: CodeSources {
+                overlay: context.overlay_source,
+                roots: context
+                    .development_roots
+                    .clone()
+                    .context("missing prepared preset roots")?,
+            },
+            digest: runtime.presets().lifecycle_digest_v1()?,
+        })
+    }
+
+    pub(crate) async fn verify(&self) -> Result<()> {
+        if self.external || self.overlay.is_some() {
+            let (snapshot, source) = capture_source(
+                &self.state,
+                self.git
+                    .as_ref()
+                    .map(|(url, branch)| (url.as_str(), branch.as_deref())),
+                &self.base,
+                self.external,
+                self.overlay.as_deref(),
+                self.missing,
+            )
+            .await?;
+            anyhow::ensure!(
+                source == self.source && snapshot.lifecycle_digest_v1()? == self.digest,
+                "preset source changed after review; retry the command"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The compatibility report precedes trust loading; carry its exact source into the query phase.
@@ -305,7 +374,10 @@ impl UpdatePresets {
             managed_roots.push(mirror);
         }
         let (snapshot, source) = capture_source(
-            config,
+            config.shine_dir(),
+            config
+                .active_overlay_git_source()
+                .map(|(url, branch, _)| (url, branch)),
             &base,
             config.is_external_presets,
             overlay.as_deref(),

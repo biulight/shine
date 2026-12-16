@@ -14,11 +14,22 @@ type FileResult<T> = Result<T, HostError>;
 pub(super) struct GuardedIo<'a, H> {
     host: &'a H,
     state: &'a Path,
+    start: Option<&'a dyn super::ConfigurationCheck>,
 }
 
 impl<H> CoreRuntime<H> {
+    // Only use for entering a new transaction. Commit, rollback and cleanup
+    // must remain possible once a journal has been published.
+    pub(super) fn action_io(&self) -> GuardedIo<'_, H> {
+        GuardedIo {
+            start: self.configuration_check.as_deref(),
+            ..self.io()
+        }
+    }
+
     pub(super) fn io(&self) -> GuardedIo<'_, H> {
         GuardedIo {
+            start: None,
             host: self.host(),
             state: &self.context().shine_dir,
         }
@@ -222,12 +233,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for 
         &'a self,
     ) -> Call<'a, anyhow::Result<PrivilegedOperationGuard>> {
         Box::pin(async move {
-            let Some(lock) = self.host.privileged_lock_path() else {
-                return self.host.acquire_privileged_operation().await;
-            };
-            self.check(&[&lock]).await?;
-            let guard = self.host.acquire_privileged_operation().await?;
-            self.check(&[&lock]).await?;
+            let lock = self.host.privileged_lock_path();
+            if let Some(path) = &lock {
+                self.check(&[path]).await?;
+            }
+            let (guard, waited) = self.host.acquire_privileged_operation_observed().await?;
+            if let Some(path) = &lock {
+                self.check(&[path]).await?;
+            }
+            if let Some(check) = self.start {
+                if waited {
+                    check.verify().await?;
+                } else {
+                    check.verify_uncontended().await?;
+                }
+            }
             Ok(guard)
         })
     }
@@ -322,6 +342,7 @@ mod tests {
         std::fs::write(&source, b"original").unwrap();
         std::fs::hard_link(&source, &path).unwrap();
         let io = GuardedIo {
+            start: None,
             host: &RealHost,
             state: &root,
         };
@@ -350,6 +371,7 @@ mod tests {
         std::fs::create_dir_all(&mirror).unwrap();
         std::fs::create_dir_all(&alias).unwrap();
         let io = GuardedIo {
+            start: None,
             host: &RealHost,
             state: &state,
         };
@@ -412,7 +434,11 @@ mod tests {
         host.symlink(&checkout, &state.join("overlay"))
             .await
             .unwrap();
-        let io = GuardedIo { host: &host, state };
+        let io = GuardedIo {
+            start: None,
+            host: &host,
+            state,
+        };
         assert!(io.remove_dir_all(&snapshot).await.is_err());
         assert!(io.rename(&snapshot, &state.join("rollback")).await.is_err());
         assert_eq!(host.read(&source).await.unwrap(), b"keep");
@@ -431,7 +457,11 @@ mod tests {
         let outside = state.join("outside");
         host.put_file(&source, b"source".to_vec());
         host.symlink(&mirror, &alias).await.unwrap();
-        let io = GuardedIo { host: &host, state };
+        let io = GuardedIo {
+            start: None,
+            host: &host,
+            state,
+        };
         io.symlink(&source, &outside).await.unwrap();
         let start = host.operations().len();
         assert!(io.write(&outside, b"bad").await.is_err());

@@ -49,13 +49,19 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
 }
 
 pub(super) async fn acquire(path: &Path) -> Result<super::PrivilegedOperationGuard> {
+    Ok(acquire_observed(path).await?.0)
+}
+
+pub(super) async fn acquire_observed(
+    path: &Path,
+) -> Result<(super::PrivilegedOperationGuard, bool)> {
     acquire_with_timeout(path, Duration::from_secs(30)).await
 }
 
 async fn acquire_with_timeout(
     path: &Path,
     timeout: Duration,
-) -> Result<super::PrivilegedOperationGuard> {
+) -> Result<(super::PrivilegedOperationGuard, bool)> {
     let lock_path = path.to_path_buf();
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
         let path = &lock_path;
@@ -84,14 +90,16 @@ async fn acquire_with_timeout(
         Ok(file)
     })
     .await??;
+    let mut waited = false;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match file.try_lock() {
             Ok(()) => {
                 verify_held_file(path, &file, "operation lock")?;
-                return Ok(Box::new(file));
+                return Ok((Box::new(file), waited));
             }
             Err(TryLockError::WouldBlock) => {
+                waited = true;
                 if tokio::time::Instant::now() >= deadline {
                     bail!("timed out waiting for operation lock");
                 }

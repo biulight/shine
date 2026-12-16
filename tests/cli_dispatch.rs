@@ -9770,6 +9770,337 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
     path
 }
 
+fn stage41_sources(f: &Fixture) -> PathBuf {
+    write_app_fixture(f, "demo", "demo", &["demo.conf"]);
+    let sources = f.0.join("sources");
+    fs::rename(f.0.join("state/presets"), &sources).unwrap();
+    sources
+}
+
+#[test]
+fn stage41_capture_preserves_conflicting_paths_before_opening_payloads() {
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    let overlay = f.0.join("manual");
+    fs::create_dir_all(overlay.join("app")).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=2\npresets_overlay_dir='../manual'\n",
+    )
+    .unwrap();
+    fs::write(overlay.join("app/demo"), "not a directory").unwrap();
+    let install = || f.run_with_presets(&sources, &["install", "app/demo", "--yes"]);
+    let output = install();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("also a directory"),
+        "{output:?}"
+    );
+    #[cfg(unix)]
+    {
+        fs::remove_file(overlay.join("app/demo")).unwrap();
+        fs::write(sources.join(r"app\demo\demo.conf"), "alias").unwrap();
+        let output = install();
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("same logical path"),
+            "{output:?}"
+        );
+    }
+    assert!(!f.0.join("home/demo/demo.conf").exists());
+    assert!(!f.0.join("state/app-manifest.toml").exists());
+}
+
+#[test]
+fn stage41_first_install_does_not_hash_its_own_lifecycle_lock() {
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    let state = sources.join(".state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    let output = f
+        .command()
+        .env("SHINE_PRESETS", &sources)
+        .env("SHINE_CONFIG_DIR", &state)
+        .args(["install", "app/demo", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(state.join("app-lifecycle.lock").exists());
+    assert!(state.join("app-manifest.toml").exists());
+    assert_eq!(
+        fs::read(f.0.join("home/demo/demo.conf")).unwrap(),
+        b"managed"
+    );
+}
+
+#[test]
+fn stage41_batch_accepts_earlier_receipt_updates_inside_the_source_root() {
+    for nested in [false, true] {
+        let f = Fixture::new();
+        let sources = stage41_sources(&f);
+        let state = if nested {
+            sources.join(".state")
+        } else {
+            f.0.join("state")
+        };
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+        for domain in ["app", "shell", "sys"] {
+            fs::write(state.join(format!("{domain}-lifecycle.lock")), "").unwrap();
+        }
+        let run = |args: &[&str]| {
+            f.command()
+                .env("SHINE_PRESETS", &sources)
+                .env("SHINE_CONFIG_DIR", &state)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let install = run(&["install", "app/demo", "--yes"]);
+        assert!(install.status.success(), "{install:?}");
+        let before = fs::read(state.join("app-manifest.toml")).unwrap();
+        fs::write(sources.join("app/demo/demo.conf"), "v2").unwrap();
+        let upgraded = run(&["upgrade", "--yes"]);
+        assert_eq!(fs::read(f.0.join("home/demo/demo.conf")).unwrap(), b"v2");
+        assert_ne!(before, fs::read(state.join("app-manifest.toml")).unwrap());
+        assert!(upgraded.status.success(), "nested={nested}: {upgraded:?}");
+    }
+}
+
+#[test]
+fn stage41_admin_wait_distinguishes_project_files_from_preset_and_overlay_inputs() {
+    for (path, allowed) in [
+        ("shine.config.toml", true),
+        ("shine.env.toml", true),
+        ("other/shine.env.toml", true),
+        ("app/demo/demo.conf", false),
+        ("app/demo/shine.env.toml", false),
+        ("../manual/shine.env.toml", false),
+    ] {
+        stage41_admin_change(path, allowed, |file| {
+            fs::write(
+                file,
+                if path == "shine.config.toml" {
+                    "[broken"
+                } else {
+                    "KEY='PROJECT_VALUE_CANARY'"
+                },
+            )
+            .unwrap();
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage41_unreadable_project_does_not_block_upgrade_compatibility_or_pull() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let upstream = stage41_sources(&f);
+    let git = |args: &[&str]| {
+        let output = f
+            .configure(Command::new("git"))
+            .current_dir(&upstream)
+            .args([
+                "-c",
+                "user.name=Shine Tests",
+                "-c",
+                "user.email=shine@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+    };
+    git(&["init"]);
+    git(&["add", "app"]);
+    git(&["commit", "-m", "initial"]);
+    let sources = f.0.join("checkout");
+    git(&["clone", ".", sources.to_str().unwrap()]);
+    let state = f.0.join("state");
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    let project = sources.join("shine.config.toml");
+    fs::write(&project, "[broken").unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::read(&project).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let run = |args: &[&str]| {
+        let output = f
+            .command()
+            .current_dir(&sources)
+            .env("SHINE_PRESETS", &sources)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        output
+    };
+    run(&["install", "app/demo", "--yes"]);
+    let before = upgrade_tree_state(&state);
+    let noop = run(&["upgrade", "--yes"]);
+    assert!(String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."));
+    assert_eq!(before, upgrade_tree_state(&state));
+    let file = "app/demo/demo.conf";
+    let dest = f.0.join("home/demo/demo.conf");
+    fs::write(sources.join(file), "targeted").unwrap();
+    run(&["upgrade", "app/demo", "--yes"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"targeted");
+    fs::write(sources.join(file), "managed").unwrap();
+    run(&["upgrade", "--yes"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"managed");
+    fs::write(upstream.join(file), "pulled").unwrap();
+    git(&["commit", "-am", "next"]);
+    // Git still owns the clean-worktree precondition. The synthetic project
+    // is local to this checkout and must stay outside the upstream change.
+    let dirty = f.run_with_presets(&sources, &["upgrade", "--pull", "--yes"]);
+    assert!(
+        !dirty.status.success()
+            && String::from_utf8_lossy(&dirty.stderr).contains("uncommitted changes"),
+        "{dirty:?}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"managed");
+    fs::write(sources.join(".git/info/exclude"), "/shine.config.toml\n").unwrap();
+    run(&["upgrade", "--pull", "--yes"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"pulled");
+    fs::write(
+        sources.join("app/demo/shine.toml"),
+        "dest='~/demo'\n[[files]]\nsource='demo.conf'\n",
+    )
+    .unwrap();
+    let legacy = f.run_with_presets(&sources, &["upgrade", "app/demo", "--yes"]);
+    assert!(
+        !legacy.status.success()
+            && String::from_utf8_lossy(&legacy.stderr).contains("shine preset migrate"),
+        "{legacy:?}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"pulled");
+    let migration = f.run_with_presets(&sources, &["preset", "migrate", "--dry-run"]);
+    assert!(
+        !migration.status.success()
+            && String::from_utf8_lossy(&migration.stderr).contains("shine.config.toml"),
+        "{migration:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stage41_unreadable_project_does_not_block_capture_or_lock_recheck() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let deny_read = |path: PathBuf| {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    };
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    fs::write(f.0.join("state/config.toml"), "schema_version=2\n").unwrap();
+    let project = sources.join("shine.config.toml");
+    fs::write(&project, "[broken").unwrap();
+    deny_read(project);
+    let output = f
+        .command()
+        .current_dir(&sources)
+        .env("SHINE_PRESETS", &sources)
+        .args(["install", "app/demo", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(f.0.join("home/demo/demo.conf")).unwrap(),
+        b"managed"
+    );
+    for (path, allowed) in [
+        ("shine.config.toml", true),
+        ("shine.env.toml", true),
+        ("other/shine.env.toml", true),
+        ("app/demo/demo.conf", false),
+        ("../manual/shine.env.toml", false),
+    ] {
+        stage41_admin_change(path, allowed, |file| {
+            if !file.exists() {
+                fs::write(&file, "KEY='PROJECT_VALUE_CANARY'").unwrap();
+            }
+            deny_read(file);
+        });
+    }
+}
+
+fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf)) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    let state = f.0.join("state");
+    fs::create_dir(sources.join("other")).unwrap();
+    fs::create_dir(f.0.join("manual")).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='../manual'\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
+    fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
+    let blocker = fs::File::create(f.0.join("tmp/shine-admin.lockfile")).unwrap();
+    blocker.try_lock().unwrap();
+    let probe = fs::File::create(state.join("app-lifecycle.lock")).unwrap();
+    let mut child = f
+        .command()
+        .current_dir(&sources)
+        .env("SHINE_PRESETS", &sources)
+        .args(["install", "app/demo", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(error) => panic!("probing lifecycle lock: {error}"),
+            Ok(()) => probe.unlock().unwrap(),
+        }
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(child.try_wait().unwrap().is_none());
+    let changed = sources.join(path);
+    change(changed.clone());
+    drop(blocker);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.success(), allowed, "{path}: {output:?}");
+    if !allowed {
+        let expected = if let Err(error) = fs::read(changed) {
+            error.to_string()
+        } else if path.starts_with("app/") {
+            "preset source changed".to_owned()
+        } else {
+            "configuration changed".to_owned()
+        };
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&expected),
+            "{path}: {output:?}"
+        );
+    }
+    assert!(!format!("{output:?}").contains("PROJECT_VALUE_CANARY"));
+    assert_eq!(state.join("app-manifest.toml").exists(), allowed);
+    assert!(!state.join("app-operation-journal.toml").exists());
+    assert_eq!(
+        fs::read(f.0.join("home/demo/demo.conf")).ok(),
+        allowed.then(|| b"managed".to_vec())
+    );
+}
+
 #[tokio::test]
 async fn update_query_missing_sys_manifest_keeps_other_updates_visible() {
     let (fixture, os) = sys_shell_selection_fixture().await;

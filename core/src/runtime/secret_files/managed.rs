@@ -446,6 +446,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             .exclude(self.host(), &writes)
             .await?;
         let locks = io.lock_paths(&paths)?;
+        self.verify_configuration().await?;
         self.check_mirror_paths(&writes).await?;
         let mut pending = Vec::new();
         let mut total_plaintext = 0usize;
@@ -673,6 +674,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let mut store = SecretStore::load(io)?;
         let mut changed = BTreeSet::new();
         for item in prepared.pending {
+            self.verify_action_inputs().await?;
             ensure!(
                 io.observe(&item.target)? == item.before,
                 "secret target changed after review"
@@ -875,7 +877,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         Ok(Some(PlanV1::new(
             PlanOperationV1::AppRecovery,
             PlanInputsV1 {
-                preset: self.presets().digest_v1()?,
+                preset: self.presets().lifecycle_digest_v1()?,
                 state: state.finish(),
             },
             vec![
@@ -911,6 +913,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         self.check_mirror_paths(&[&journal.target, &journal.rollback])
             .await?;
         let _paths = io.lock_paths(&[journal.target.clone(), journal.rollback.clone()])?;
+        self.verify_configuration().await?;
         approval.validate(
             &self
                 .plan_secret_recovery()

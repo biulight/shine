@@ -68,8 +68,10 @@ a blocked step make the Plan non-ready. Planning cannot invoke host mutation or
 Preset code, and its output carries no content, env values, secret plaintext, raw errors, or raw
 command arguments.
 
-The effective Preset snapshot hashes sorted logical paths, bytes, captured executable flags, and
-trust layers without hashing its physical checkout root. Target selection from immutable request/Preset input occurs before
+The lifecycle preset digest hashes sorted logical paths, bytes, captured executable flags and
+trust layers within App, Shell and Sys category trees. The checkout root and files outside
+those trees stay out of that digest. Native runtime capture skips their contents before
+opening files. Configuration and source identity have separate checks. Target selection from immutable request/Preset input occurs before
 host-state reads. Filesystem and split-DNS observation traits expose manifests, receipts, live
 resources, launchers, and system state without exposing write/process/privileged/apply methods.
 Planners hash every outcome-affecting observation using the same framed SHA-256 builder. Plain env
@@ -123,8 +125,11 @@ validation. Explicit `--pull` retains its separate source synchronization behavi
 Before reporting convergence and at review, preparation and apply, the CLI verifies the
 [loaded configuration inputs](../decisions/0190-user-management-and-lifecycle-inputs.md).
 A private revision binds the active path and each selected file's path, presence and digest.
-Core asks the CLI to check the files again after domain lock waits. App secret preparation
-also precedes a second check. The displayed config snapshot still identifies only the active file.
+The revision also binds selected preset paths and their resolved directories. Before dispatch
+and under domain locks, the CLI [rechecks the sources and grants](../decisions/0201-lifecycle-inputs-after-lock-waits.md)
+behind the prepared runtime. Core repeats the check after private path locking, after
+App secret preparation and when a new transaction waits for the privileged lock.
+The displayed config snapshot still identifies only the active file.
 
 CLI review creates approval for one exact ready Plan. Apply deliberately follows:
 

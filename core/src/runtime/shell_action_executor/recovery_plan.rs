@@ -228,7 +228,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 "shell_recovery_clear_journal"
             }),
         );
-        let preset = self.presets().digest_v1()?;
+        let preset = self.presets().lifecycle_digest_v1()?;
         Ok(PlanV1::new(
             PlanOperationV1::ShellRecovery,
             PlanInputsV1 {

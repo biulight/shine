@@ -11,6 +11,19 @@ pub(super) struct MigrationInputs {
 }
 
 pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInputs> {
+    discover(InputUse::Migration(path)).await
+}
+
+pub(super) async fn compatibility_inputs() -> Result<MigrationInputs> {
+    discover(InputUse::Compatibility).await
+}
+
+enum InputUse<'a> {
+    Migration(Option<&'a Path>),
+    Compatibility,
+}
+
+async fn discover(purpose: InputUse<'_>) -> Result<MigrationInputs> {
     let mut runtime = discover_migration_paths()
         .await
         .context("resolving active Preset paths")?;
@@ -20,7 +33,7 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
         Err(error) => return Err(error).context("inspecting managed overlay"),
         Ok(_) => Some(canonical_source_root(mirror).await?),
     };
-    if let Some(path) = path {
+    if let InputUse::Migration(Some(path)) = purpose {
         let (snapshot, category) =
             shine_core::runtime::capture_preset_migration_path(&RealHost, path).await?;
         let scope = category
@@ -56,15 +69,20 @@ pub(super) async fn migration_inputs(path: Option<&Path>) -> Result<MigrationInp
     } else {
         MissingPresetRoots::Reject
     };
-    let snapshot = capture_preset_snapshot_with_policy(
-        &RealHost,
-        PresetSnapshotRequest {
-            source,
-            overlay_root: runtime.presets_overlay_dir,
-        },
-        missing,
-    )
-    .await?;
+    // Keep the same missing-root and detached mirror ownership rules.
+    // Only metadata migration needs the full repository outside category trees.
+    let request = PresetSnapshotRequest {
+        source,
+        overlay_root: runtime.presets_overlay_dir,
+    };
+    let snapshot = match purpose {
+        InputUse::Compatibility => {
+            shine_core::runtime::capture_lifecycle_preset_snapshot(request, missing).await?
+        }
+        InputUse::Migration(_) => {
+            capture_preset_snapshot_with_policy(&RealHost, request, missing).await?
+        }
+    };
     Ok(MigrationInputs {
         snapshot,
         scope: "active".to_string(),

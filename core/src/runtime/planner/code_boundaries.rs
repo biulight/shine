@@ -26,7 +26,7 @@ pub(super) async fn finish_specialized_plan<H: FileSystemObservationHost>(
     let mut plan = PlanV1::new(
         operation,
         PlanInputsV1 {
-            preset: runtime.presets().digest_v1()?,
+            preset: runtime.presets().lifecycle_digest_v1()?,
             state: state.finish(),
         },
         steps,

@@ -573,7 +573,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut plan = PlanV1::new(
             PlanOperationV1::SysBootstrap,
             PlanInputsV1 {
-                preset: self.presets().digest_v1()?,
+                preset: self.presets().lifecycle_digest_v1()?,
                 state: state.finish(),
             },
             steps,

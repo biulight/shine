@@ -2082,6 +2082,56 @@ async fn run_reviewed_sys_file(
 }
 
 #[tokio::test]
+async fn waiting_sys_and_shell_actions_recheck_inputs_before_journal_publication() {
+    for shell in [false, true] {
+        let inputs = crate::runtime::tests::ChangingInputs::default();
+        let runtime = runtime(if shell {
+            shell_launcher_snapshot()
+        } else {
+            managed_file_snapshot("demo/config.toml")
+        })
+        .with_configuration_check(Box::new(inputs.clone()));
+        let guard = runtime.host().acquire_privileged_operation().await.unwrap();
+        let since = runtime.host().operations().len();
+        let pending = async {
+            if shell {
+                let req = shell_install_request();
+                let plan = runtime.plan_shells(req.clone()).await?;
+                let approval = PlanApprovalV1::for_reviewed_plan(&plan)?;
+                runtime.install_shells_approved(req, &approval).await?;
+                Ok(())
+            } else {
+                run_reviewed_sys_file(&runtime, LifecycleOperation::Install).await
+            }
+        };
+        tokio::pin!(pending);
+        assert!(
+            crate::runtime::tests::poll_once(pending.as_mut())
+                .await
+                .is_pending()
+        );
+        inputs.invalidate();
+        drop(guard);
+        let error = pending.await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("stale test inputs"),
+            "{error:#}"
+        );
+        for op in &runtime.host().operations()[since..] {
+            assert!(
+                matches!(
+                    op,
+                    HostOperation::Read(_)
+                        | HostOperation::AcquireOperationLock(_)
+                        | HostOperation::AcquirePrivilegedOperation
+                ),
+                "{op:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn waiting_sys_install_rechecks_app_ownership_before_any_effect() {
     let runtime = runtime(managed_file_snapshot("demo/config.toml"));
     let destination = runtime.context().home_dir.join(".config/demo/config.toml");

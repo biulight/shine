@@ -862,7 +862,9 @@ pub(crate) async fn execute_reviewed(
     interaction: &mut impl shine_core::runtime::RuntimeInteraction,
 ) -> Result<shine_core::frontend::OperationDetails> {
     let verified = verified_config(config).await?;
-    let runtime = runtime.with_configuration_check(Box::new(verified.inputs));
+    let check =
+        configuration::apply_inputs(config, &runtime, &reviewed.request, verified.inputs).await?;
+    let runtime = runtime.with_configuration_check(check);
     let trusted = shine_core::frontend::FrontendService::new(runtime)
         .with_configuration_revision(Some(verified.revision))
         .into_trusted();

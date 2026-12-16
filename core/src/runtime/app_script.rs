@@ -64,6 +64,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         {
             validate_relative(&logical[prefix.len()..])?;
         }
+        self.verify_action_inputs().await?;
         let invocation = self
             .context()
             .shine_dir

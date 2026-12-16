@@ -176,28 +176,9 @@ async fn prepared_upgrade_rechecks_env_after_waiting_for_the_domain_lock() {
             &mut interaction,
         );
         tokio::pin!(execution);
-        // Both domains lock App first. Observe the actual OS lock before changing the input.
-        let wait = async {
-            let path = root.join("app-lifecycle.lock");
-            loop {
-                if path.exists() {
-                    let probe = std::fs::File::options()
-                        .read(true)
-                        .write(true)
-                        .open(&path)
-                        .unwrap();
-                    match probe.try_lock() {
-                        Err(std::fs::TryLockError::WouldBlock) => break,
-                        Err(error) => panic!("checking App lock: {error}"),
-                        Ok(()) => probe.unlock().unwrap(),
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
         tokio::select! {
             _ = &mut execution => panic!("{domain} finished before acquiring its lock"),
-            _ = wait => {}
+            _ = wait_for_app_lock(&root) => {}
         }
         std::fs::write(&env, "KEY='new'").unwrap();
         drop(blocker);
@@ -295,5 +276,287 @@ async fn singleton_handoffs_reject_other_domains_before_capture() {
         );
     }
     assert_only_state_file(&root, "trust.toml");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+async fn wait_for_app_lock(root: &Path) {
+    let path = root.join("app-lifecycle.lock");
+    loop {
+        if path.exists() {
+            let probe = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            match probe.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => break,
+                Err(error) => panic!("checking App lock: {error}"),
+                Ok(()) => probe.unlock().unwrap(),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn prepare_install(
+    config: &Config,
+    domain: &str,
+    one_time_consent: bool,
+) -> (ReviewedLifecyclePlan, CoreRuntime<RealHost>) {
+    let mut req = request(config, domain);
+    match &mut req {
+        LifecyclePlanRequest::App(r) => {
+            r.operation = LifecycleOperation::Install;
+            r.target = Some("demo".into());
+        }
+        LifecyclePlanRequest::Shell(r) => {
+            r.operation = LifecycleOperation::Install;
+            r.target = Some("demo/tool".into());
+        }
+        _ => unreachable!(),
+    }
+    let reviewed = if one_time_consent {
+        let revision = crate::lifecycle_plan::verified_config(config)
+            .await
+            .unwrap()
+            .revision;
+        let review = crate::core_runtime::frontend_from_config(config)
+            .await
+            .unwrap()
+            .with_configuration_revision(Some(revision))
+            .into_trusted()
+            .review_with_code_confirmation(req.service_request())
+            .await
+            .unwrap();
+        assert!(review.ensure_automation_allowed().is_err());
+        ReviewedLifecyclePlan {
+            converged_upgrade: false,
+            request: req,
+            approved: review.approve_after_human_confirmation().unwrap(),
+        }
+    } else {
+        crate::lifecycle_plan::review_plans(config, [req], true)
+            .await
+            .unwrap()
+            .remove(0)
+    };
+    let runtime = prepare_runtime(config, &reviewed).await.unwrap();
+    (reviewed, runtime)
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn waiting_shell_rechecks_preset_helper_and_persistent_trust() {
+    use shine_core::runtime::FileSystemHost;
+    let (root, mut config) = config();
+    config.allow_missing_presets_root = false;
+    let guard = crate::test_support::env_lock();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::env::set_current_dir(&project).unwrap();
+    let category = root.join("presets/shell/demo");
+    std::fs::create_dir_all(&category).unwrap();
+    std::fs::write(category.join("shine.toml"), "[[files]]\nsource = 'tool.ts'\ntarget = 'tool'\nruntime = 'bun'\nplatforms = ['unix','windows']\n[files.permissions]\nschema_version = 1\n").unwrap();
+    std::fs::write(category.join("tool.ts"), "import './_helper.ts';").unwrap();
+    let helper = category.join("_helper.ts");
+    std::fs::write(&helper, "export const n = 1").unwrap();
+    for change in ["helper", "revoke", "project"] {
+        match change {
+            #[cfg(unix)]
+            "helper" => crate::trust::grant_development_for_test(&config, "shell/demo/tool").await,
+            "project" => assert!(!root.join("trust.toml").exists()),
+            _ => crate::trust::grant_current_for_test(&config, "shell/demo/tool").await,
+        }
+        let (reviewed, runtime) = prepare_install(&config, "shell", change == "project").await;
+        let blocker = RealHost
+            .acquire_operation_lock(&root.join("shell-lifecycle.lock"))
+            .await
+            .unwrap();
+        let mut observer = NullObserver;
+        let mut interaction = Interaction;
+        let execution = execute_reviewed(
+            &config,
+            runtime,
+            reviewed,
+            Default::default(),
+            &mut observer,
+            &mut interaction,
+        );
+        tokio::pin!(execution);
+        tokio::select! {
+            _ = &mut execution => panic!("finished before Shell lock"),
+            _ = wait_for_app_lock(&root) => {}
+        }
+        let expected = match change {
+            "helper" => {
+                std::fs::write(&helper, "export const n = 2").unwrap();
+                "preset source changed"
+            }
+            "revoke" => {
+                std::fs::remove_file(root.join("trust.toml")).unwrap();
+                "persistent trust changed"
+            }
+            _ => {
+                std::fs::write(project.join("shine.config.toml"), "[broken").unwrap();
+                ""
+            }
+        };
+        drop(blocker);
+        let result = execution.await;
+        let receipt = root.join("shell-manifest.toml");
+        if change == "project" {
+            result.unwrap();
+            assert!(receipt.is_file());
+            assert!(!root.join("trust.toml").exists());
+            assert!(config.bin_dir().read_dir().unwrap().next().is_some());
+        } else {
+            let error = result.err().expect("stale inputs");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!receipt.exists());
+            assert!(!config.bin_dir().exists());
+            assert!(!root.join("installed").exists());
+        }
+        assert!(
+            !root
+                .join(shine_core::runtime::SHELL_OPERATION_JOURNAL_FILE)
+                .exists()
+        );
+    }
+    drop(guard);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn waiting_app_rechecks_env_after_admin_lock() {
+    use shine_core::runtime::PrivilegedFileSystemHost;
+    let (root, mut config) = config();
+    let category = root.join("presets/app/demo");
+    std::fs::create_dir_all(&category).unwrap();
+    let env = root.join("shine.env.toml");
+    std::fs::write(
+        category.join("shine.toml"),
+        "dest = '~/.config/demo'\n[[files]]\nsource = 'demo.conf'\n",
+    )
+    .unwrap();
+    std::fs::write(category.join("demo.conf"), "approved").unwrap();
+    let dest = root.join(".config/demo/demo.conf");
+    for change in ["missing", "edit", "source"] {
+        config.config_inputs = vec![crate::config::ConfigInput::capture(&env).await.unwrap()];
+        let (reviewed, runtime) = prepare_install(&config, "app", false).await;
+        let blocker = RealHost.acquire_privileged_operation().await.unwrap();
+        let mut observer = NullObserver;
+        let mut interaction = Interaction;
+        let execution = execute_reviewed(
+            &config,
+            runtime,
+            reviewed,
+            Default::default(),
+            &mut observer,
+            &mut interaction,
+        );
+        tokio::pin!(execution);
+        tokio::select! {
+            _ = &mut execution => panic!("finished before admin lock"),
+            _ = wait_for_app_lock(&root) => {}
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut execution)
+                .await
+                .is_err()
+        );
+        let expected = if change == "source" {
+            std::fs::write(category.join("demo.conf"), "new approved bytes").unwrap();
+            "preset source changed"
+        } else {
+            std::fs::write(&env, format!("KEY='PRIVATE_INPUT_CANARY_{change}'")).unwrap();
+            "configuration changed"
+        };
+        drop(blocker);
+        let result = execution.await;
+        assert!(!dest.exists(), "installed after {change}");
+        let error = result.err().expect("stale inputs");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(!format!("{error:#}").contains("PRIVATE_INPUT_CANARY"));
+        assert!(!root.join("app-manifest.toml").exists());
+        assert!(
+            !root
+                .join(shine_core::runtime::APP_OPERATION_JOURNAL_FILE)
+                .exists()
+        );
+    }
+    config.config_inputs = vec![crate::config::ConfigInput::capture(&env).await.unwrap()];
+    let (reviewed, runtime) = prepare_install(&config, "app", false).await;
+    execute_reviewed(
+        &config,
+        runtime,
+        reviewed,
+        Default::default(),
+        &mut NullObserver,
+        &mut Interaction,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new approved bytes");
+    assert!(root.join("app-manifest.toml").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prepared_batch_rejects_redirected_identical_source_before_first_domain() {
+    let (root, config) = config();
+    let alias = config.presets_dir();
+    for dir in ["first", "second"] {
+        let base = root.join(dir);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("same"), "bytes").unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("first"), alias).unwrap();
+    let reviewed = reviews(&config, &["shell", "app", "sys"]).await;
+    let prepared = prepare_upgrade_plans(&config, reviewed).await.unwrap();
+    std::fs::remove_file(alias).unwrap();
+    std::os::unix::fs::symlink(root.join("second"), alias).unwrap();
+    let error = prepared
+        .shell
+        .execute(
+            &config,
+            Default::default(),
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .err()
+        .expect("redirected presets");
+    assert!(
+        format!("{error:#}").contains("preset source changed"),
+        "{error:#}"
+    );
+    assert!(!root.join("app-lifecycle.lock").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn failed_full_source_check_cannot_be_revived_by_a_later_file() {
+    use crate::lifecycle_plan::configuration::{apply_inputs, verified_config};
+    let (root, config) = config();
+    let category = config.presets_dir().join("app/demo");
+    std::fs::create_dir_all(&category).unwrap();
+    let path = category.join("helper");
+    std::fs::write(&path, "one").unwrap();
+    let runtime = crate::core_runtime::from_config(&config).await.unwrap();
+    let check = apply_inputs(
+        &config,
+        &runtime,
+        &request(&config, "app"),
+        verified_config(&config).await.unwrap().inputs,
+    )
+    .await
+    .unwrap();
+    check.verify_uncontended().await.unwrap();
+    std::fs::write(&path, "two").unwrap();
+    assert!(check.verify().await.is_err());
+    std::fs::write(&path, "one").unwrap();
+    assert!(check.verify_uncontended().await.is_err());
+    assert!(check.verify().await.is_err());
     std::fs::remove_dir_all(root).unwrap();
 }

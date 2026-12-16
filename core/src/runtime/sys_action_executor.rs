@@ -402,7 +402,7 @@ where
             bail!("the Sys action was not described by the approved security Plan");
         }
         let action_kind = action.kind.clone();
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -461,7 +461,7 @@ where
         {
             bail!("the Sys profile action was not described by the approved Plan");
         }
-        let operation_guard = self.io().acquire_privileged_operation().await?;
+        let operation_guard = self.action_io().acquire_privileged_operation().await?;
         if load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()

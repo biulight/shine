@@ -252,7 +252,7 @@ tests do not replace consumer-boundary tests or native-platform checks.
 
 `runtime/code_analysis.rs` owns a private command session, prepared entry reports and missing-work
 registration. The analyzer accepts borrowed source bytes; Core does not copy an entire category's
-payload bytes per entry. The immutable snapshot digest is computed once per runtime. Frontend human
+payload bytes per entry. The [lifecycle preset digest](../decisions/0201-lifecycle-inputs-after-lock-waits.md) is cached per immutable snapshot. Frontend human
 review and its consumed approval carry the same private session across fresh runtime captures;
 changed source/metadata/contracts still require a different evidence key.
 
