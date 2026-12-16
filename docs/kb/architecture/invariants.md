@@ -648,8 +648,8 @@ bugs. Check this list before changing the modules named in each entry.
   the platform-native managed marker + target path under the managed root as ownership evidence.
   An unreadable/non-UTF-8/unmarked file is always `NotManaged` — treated as a user conflict, never overwritten or removed. `unix_bun_launcher_content` is byte-deterministic so a
   format change re-detects installed launchers as stale on upgrade; changing it is a format bump.
-  Legacy content embeds the ordered `env` specs and Bun dependency policy. The `live-bun-v2`
-  template reads those from its installed receipt; exact receipt comparisons still refresh both
+  Legacy content embeds the ordered `env` specs and Bun dependency policy. The Live Bun v2 and v3
+  templates read those from its installed receipt; exact receipt comparisons still refresh both
   changes through an approved lifecycle operation. Ownership/removal still key only on the
   marker + target, independent of `env` and dependency mode.
   Pure templates live in `launcher/templates.rs`; grouping invocation fields must preserve exact
@@ -1492,13 +1492,19 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   target recorded in `shell-manifest.toml`; the renderer writes only below `rendered_dir`, stores
   no env values in the manifest, uses atomic replacement, and fails rather than executing stale
   output after a transform error.
-- **Launcher format and root are validated together.** Only `runtime-bound-v1` requires
+- **Launcher format and root are validated together.** Both `runtime-bound-v1` and `live-bun-v3` require
   schema 3. Preserve legacy bytes, require an absolute binding without parent components,
   and keep alias equivalence for invocation separate from resource deletion. Resolve
   parent traversals in the recorded Live Bun source root independently of the installation
   root. Never allow them in the command-relative suffix (ADR 0203).
+- **Bun and Live rendering use the installation directory.** Preserve the caller's cwd.
+  Only inject declared values. For ordinary Bun with no declarations set `SHINE_CONFIG_DIR`
+  on the child without starting Shine. Reject mappings to that name or `SHINE_PRESETS`
+  before decryption, including Windows case variants. Source Native Live output in the
+  caller's session when sourced (ADR 0204).
 - **Single-process Live Bun launch is receipt-bound.** Shell receipts since schema 2 record
-  `live-bun-v2` and an explicit installation root only for transformed, nonsourced Live Bun commands.
+  `live-bun-v2` (v3 on new Windows deliveries) and an explicit installation root only for
+  transformed, nonsourced Live Bun commands.
   Legacy receipts reconstruct the exact old templates. Format/root affect Plan and Action receipt
   identity, update, uninstall and recovery; old receipt readers reject new journal fields.
   Preparation validates one unique canonical record and its regular, bounded paths under the same

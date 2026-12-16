@@ -97,6 +97,10 @@ pub(super) fn unix_live_launcher_content(
          shine {config_arg}__shell-render {quoted_render_target} || {{ _shine_code=$?; return $_shine_code 2>/dev/null || exit $_shine_code; }}\n"
     );
     let runner = match runtime {
+        LinkRuntime::Native if binding.is_some() => format!(
+            "if [[ \"${{ZSH_EVAL_CONTEXT-}}\" == *:file || \"${{ZSH_EVAL_CONTEXT-}}\" == *:file:* || ( -n \"${{BASH_VERSION-}}\" && \"${{BASH_SOURCE-}}\" != \"$0\" ) ]]; then\n  . {quoted_source} \"$@\"\n  return $?\nfi\n\
+             exec {quoted_source} \"$@\"\n"
+        ),
         LinkRuntime::Native => format!(
             "_shine_sourced=false\n\
              case \"$ZSH_EVAL_CONTEXT\" in *:file|*:file:*) _shine_sourced=true ;; esac\n\
@@ -147,26 +151,54 @@ pub(super) fn powershell_live_bun_launch_content(
     source: &Path,
     config: &Path,
     target: &str,
+    current_location: bool,
 ) -> String {
     let config = powershell_single_quote_contents(&windows_native_path(config));
     let target = powershell_single_quote_contents(target);
+    powershell_bun_process(
+        &source.display().to_string(),
+        "shine",
+        &format!("'--config-dir', '{config}', '__shell-launch', '{target}', '--'"),
+        "",
+        "",
+        current_location,
+    )
+}
+
+#[cfg(any(not(unix), test))]
+fn powershell_bun_process(
+    source: &str,
+    program: &str,
+    argv: &str,
+    check: &str,
+    child_env: &str,
+    current_location: bool,
+) -> String {
+    let (bom, working_dir) = if current_location {
+        (
+            "\u{feff}",
+            "$start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath\n",
+        )
+    } else {
+        ("", "")
+    };
     format!(
         // PowerShell 5.1's native binder drops empty args and consumes `--`.
         // Encode the Windows argv explicitly and inherit the caller's stdio.
-        r#"{SHIM_MANAGED_MARKER}
-{SHIM_TARGET_PREFIX}{}
-$shine = Get-Command shine -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        r#"{bom}{SHIM_MANAGED_MARKER}
+{SHIM_TARGET_PREFIX}{source}
+{check}$shine = Get-Command {program} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $shine) {{ exit 127 }}
 function ConvertTo-ShineArgument([string]$value) {{
   $escaped = [regex]::Replace($value, '(\\*)"', '$1$1\"')
   $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
   return '"' + $escaped + '"'
 }}
-$argv = @('--config-dir', '{config}', '__shell-launch', '{target}', '--') + @($args)
+$argv = @({argv}) + @($args)
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = $shine.Source
 $start.UseShellExecute = $false
-$start.Arguments = ($argv | ForEach-Object {{ ConvertTo-ShineArgument $_ }}) -join ' '
+{working_dir}{child_env}$start.Arguments = ($argv | ForEach-Object {{ ConvertTo-ShineArgument $_ }}) -join ' '
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $start
 try {{
@@ -176,7 +208,6 @@ try {{
 }} finally {{ $process.Dispose() }}
 exit $code
 "#,
-        source.display(),
     )
 }
 
@@ -246,13 +277,29 @@ pub(super) fn powershell_shim_content(
             let bun_check = format!(
                 "if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires Bun, which was not found on PATH. Install from https://bun.sh')\n  exit 127\n}}\n"
             );
-            if env.is_empty()
-                && let Some(root) = root
-            {
-                format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{bun_check}$oldRoot = $env:SHINE_CONFIG_DIR\ntry {{\n  $env:SHINE_CONFIG_DIR = '{root}'\n  & bun {install_arg} '{escaped}' @args\n  $code = $LASTEXITCODE\n}} finally {{ $env:SHINE_CONFIG_DIR = $oldRoot }}\nexit $code\n"
-                )
-            } else if env.is_empty() {
+            if let Some(root) = root {
+                let bun_args = format!("'{install_arg}', '{escaped}'");
+                if env.is_empty() {
+                    return powershell_bun_process(
+                        &target,
+                        "bun",
+                        &bun_args,
+                        "",
+                        &format!("$start.EnvironmentVariables['SHINE_CONFIG_DIR'] = '{root}'\n"),
+                        true,
+                    );
+                }
+                let mappings = env
+                    .iter()
+                    .map(|token| format!("'--with', '{}'", powershell_single_quote_contents(token)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let argv = format!(
+                    "'--config-dir', '{root}', 'env', 'run', '--no-workspace', {mappings}, '--', 'bun', {bun_args}"
+                );
+                return powershell_bun_process(&target, "shine", &argv, &bun_check, "", true);
+            }
+            if env.is_empty() {
                 format!(
                     "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}& bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
                 )
@@ -263,19 +310,20 @@ pub(super) fn powershell_shim_content(
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}if (-not (Get-Command shine -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires the shine command, which was not found on PATH.')\n  exit 127\n}}\n& shine {bound_arg}env run --no-workspace {with_args} -- bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
+                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}if (-not (Get-Command shine -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires the shine command, which was not found on PATH.')\n  exit 127\n}}\n& shine env run --no-workspace {with_args} -- bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
                 )
             }
         }
         LinkRuntime::Native => {
             let bash_target = bash_compatible_path(source);
             let bash_escaped = powershell_single_quote_contents(&bash_target);
+            let bom = if binding.is_some() { "\u{feff}" } else { "" };
             match source.extension().and_then(|e| e.to_str()) {
                 Some("ps1") => format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}if ($MyInvocation.InvocationName -eq '.') {{\n  . '{escaped}' @args\n}} else {{\n  & '{escaped}' @args\n  exit $LASTEXITCODE\n}}\n"
+                    "{bom}{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}if ($MyInvocation.InvocationName -eq '.') {{\n  . '{escaped}' @args\n}} else {{\n  & '{escaped}' @args\n  exit $LASTEXITCODE\n}}\n"
                 ),
                 _ => format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}& bash '{bash_escaped}' @args\nexit $LASTEXITCODE\n"
+                    "{bom}{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}& bash '{bash_escaped}' @args\nexit $LASTEXITCODE\n"
                 ),
             }
         }

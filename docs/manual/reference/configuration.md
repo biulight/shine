@@ -194,9 +194,15 @@ source edits then take effect on the next invocation and require development tru
 Switching snapshot/live mode also requires upgrading installed commands; follow
 [external Shell deployment](../guides/custom-presets.md#choose-how-external-shell-presets-are-deployed).
 
-After upgrading Shine, refresh existing Live Bun commands with `shine upgrade`. Commands that use
-transforms render from the installation's user environment. Only declared process variables
-take project values from the caller's working directory.
+After upgrading Shine, run `shine --config-dir <DIR> upgrade shell/<CATEGORY>` for each
+installation that uses Bun or live rendering. Use the configuration directory that owns the
+commands. Running an old command or inspecting it leaves its launcher unchanged, so it may
+still use the caller's configuration. Shine 2.14.2 cannot read the Shell installation record
+once it contains a new runtime-bound launcher.
+
+Updated launchers use the installation's user environment for rendering. Bun commands can
+take declared inputs from the caller's project. Without declared inputs, ordinary Bun commands
+run directly and pass the installation directory to nested Shine calls via `SHINE_CONFIG_DIR`.
 
 An overlay replaces files at matching relative paths over the chosen base instead of replacing the
 whole tree. `presets_overlay_dir` and `presets_overlay_git` are mutually exclusive; use

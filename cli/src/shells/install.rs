@@ -2208,8 +2208,12 @@ environment = [{ name = "API_URL", sensitivity = "plain" }, { name = "SERVICE_TO
             .await
             .unwrap();
         assert!(launcher.contains("command -v shine"));
+        assert!(launcher.contains(&format!(
+            "exec shine --config-dir '{}' env run",
+            config.shine_dir().display()
+        )));
         assert!(launcher.contains(
-            "exec shine env run --no-workspace --with 'API_URL' --with 'SERVICE_TOKEN=API_TOKEN' -- bun --no-install "
+            "env run --no-workspace --with 'API_URL' --with 'SERVICE_TOKEN=API_TOKEN' -- bun --no-install "
         ));
 
         fs::remove_dir_all(&dir).await.unwrap();

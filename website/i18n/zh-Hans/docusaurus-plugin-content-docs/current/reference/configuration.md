@@ -178,8 +178,13 @@ Shine 依次按 `--config-dir`、`SHINE_CONFIG_DIR`、`~/.shine` 确定用户配
 变化后仍需运行 `shine upgrade` 更新已安装命令。切换 snapshot/live 模式也需要更新已安装命令，
 步骤见[外部 Shell 部署方式](../guides/custom-presets.md#选择外部-shell-的部署方式)。
 
-升级 Shine 后，请用 `shine upgrade` 更新已有 Live Bun 命令。使用 transforms 的命令按安装所属的用户环境渲染。
-只有声明的进程变量才会从调用目录所在的项目取值。
+升级 Shine 后，如果已安装的命令使用 Bun 或 Live 渲染，请分别在各套配置下运行
+`shine --config-dir <DIR> upgrade shell/<CATEGORY>`，将 `<DIR>` 换成安装命令时的配置目录。
+运行或查询旧命令不会更新启动器，旧启动器仍可能使用调用方的配置。安装了绑定配置目录的
+新启动器后，Shine 2.14.2 无法再读取该目录的 Shell 安装记录。
+
+更新后的启动器使用安装所属的用户环境渲染。Bun 命令可以从调用目录所在的项目读取已声明的输入。
+未声明输入的普通 Bun 命令直接运行，通过 `SHINE_CONFIG_DIR` 将安装所属的配置目录传给嵌套的 Shine 调用。
 
 Overlay 在选定的基础预设来源上按相同相对路径覆盖文件，不替代整棵目录。手动关联的
 `presets_overlay_dir` 与 `presets_overlay_git` 互斥；使用 `shine preset overlay link` 可避免同时配置。

@@ -144,9 +144,12 @@ env = [{ source = "KEY", sensitivity = "plain" }, { source = "SOURCE", target = 
 Each ordered entry requires `source` and `sensitivity`; optional `target` defaults to `source`.
 Core derives environment permissions from these inputs. Legacy string entries are accepted only
 by `preset migrate`, which reads their explicit permission sensitivity. Names are validated and
-duplicate targets are rejected at metadata load. At launch the managed wrapper runs through
-`shine env run --no-workspace --with ... -- bun <script>`; `KEY_SECRET` is decrypted per invocation.
-This requires both `shine` and `bun` on `PATH`. Runtime `env` and static `template` transforms are
+duplicate targets are rejected at metadata load. Avoid `SHINE_CONFIG_DIR` and `SHINE_PRESETS`
+as final targets, including Windows case variants. For declared inputs, ordinary Bun uses
+`shine --config-dir <root> env run --no-workspace --with ... -- bun <policy> <script>`.
+Transformed Live Bun resolves the declarations in the renderer process. Both require
+`shine` and `bun` on `PATH` and decrypt `KEY_SECRET` per invocation. Ordinary Bun without
+inputs starts directly. Runtime `env` and static `template` transforms are
 independent and may be combined. Current input rules follow
 [ADR 0151](decisions/0151-structured-preset-environment-inputs.md); the
 [original launcher design](../bun-shell-preset-env-injection-prd.md) predates structured inputs.

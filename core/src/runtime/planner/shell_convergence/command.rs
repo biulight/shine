@@ -16,15 +16,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let canonical = format!("shell/{}/{}", category.name, file.command_name);
         let entry = manifest.find(&canonical);
-        // Read/recover bound receipts before enabling their selection for new installs.
-        if request.operation != LifecycleOperation::Uninstall
-            && entry.is_some_and(|e| {
-                e.launcher_format.as_deref()
-                    == Some(crate::action::shell_receipt::RUNTIME_BOUND_LAUNCHER_FORMAT)
-            })
-        {
-            bail!("cannot downgrade a runtime-bound Shell launcher");
-        }
         let link = command_path_for_name(&self.context().bin_dir, file.command_name.as_ref());
         let exists = self.host().metadata(&link).await.is_ok();
         if request.operation != LifecycleOperation::Install && entry.is_none() && !exists {

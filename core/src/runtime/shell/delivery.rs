@@ -115,26 +115,38 @@ impl<H> CoreRuntime<H> {
         layout: ShellSourceLayout,
     ) -> Result<DesiredShellDelivery> {
         let bun = self.shell_bun_runtime_spec(category, file)?;
-        let spec = LinkSpec {
-            format: if self.context().is_external_presets
-                && self.context().external_shell_mode == ExternalShellMode::Live
-                && file.runtime == LinkRuntime::Bun
-                && !layout.transforms.is_empty()
-                && !file.needs_source
-            {
-                LauncherFormat::LiveBunV2 {
-                    config_dir: self
-                        .context()
-                        .launcher_root
-                        .as_ref()
-                        .unwrap_or(&self.context().shine_dir)
-                        .clone(),
-                }
-            } else if uses_native_cmd_literal_path(file.runtime, layout.effective_source()) {
-                LauncherFormat::NativeCmdV2
-            } else {
-                LauncherFormat::Legacy
+        let render_live = self.context().is_external_presets
+            && self.context().external_shell_mode == ExternalShellMode::Live
+            && !layout.transforms.is_empty();
+        let binding = || {
+            self.context()
+                .launcher_root
+                .as_ref()
+                .unwrap_or(&self.context().shine_dir)
+                .clone()
+        };
+        let format = match file.runtime {
+            LinkRuntime::Bun if render_live && cfg!(windows) => LauncherFormat::LiveBunV3 {
+                config_dir: binding(),
             },
+            LinkRuntime::Bun if render_live => LauncherFormat::LiveBunV2 {
+                config_dir: binding(),
+            },
+            LinkRuntime::Bun => LauncherFormat::RuntimeBoundV1 {
+                config_dir: binding(),
+            },
+            LinkRuntime::Native if render_live => LauncherFormat::RuntimeBoundV1 {
+                config_dir: binding(),
+            },
+            LinkRuntime::Native
+                if uses_native_cmd_literal_path(file.runtime, layout.effective_source()) =>
+            {
+                LauncherFormat::NativeCmdV2
+            }
+            LinkRuntime::Native => LauncherFormat::Legacy,
+        };
+        let spec = LinkSpec {
+            format,
             source: layout.effective_source().to_path_buf(),
             link_name: file.command_name.clone().into(),
             runtime: file.runtime,
@@ -144,10 +156,7 @@ impl<H> CoreRuntime<H> {
                 .iter()
                 .map(crate::env::EnvVarSpec::to_with_arg)
                 .collect(),
-            render_target: (self.context().is_external_presets
-                && self.context().external_shell_mode == ExternalShellMode::Live
-                && !layout.transforms.is_empty())
-            .then(|| format!("shell/{category}/{}", file.command_name)),
+            render_target: render_live.then(|| format!("shell/{category}/{}", file.command_name)),
         };
         Ok(DesiredShellDelivery {
             layout,

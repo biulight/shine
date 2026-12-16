@@ -13,16 +13,17 @@ template. Preserve the exact [Live Bun](0102-single-process-live-bun-launch.md) 
 | --- | --- | --- |
 | Absent | Absent | Historical templates |
 | `native-cmd-v2` | Absent | Native PowerShell source |
-| `live-bun-v2` | Absolute | Transformed Live Bun without sourcing |
+| `live-bun-v2` | Absolute | Transformed Live Bun without sourcing on Unix and historical Windows installations |
+| `live-bun-v3` | Absolute | Transformed Live Bun without sourcing on Windows |
 | `runtime-bound-v1` | Absolute | Other nonsourced Bun commands and transformed Native Live, including sourced scripts |
 
 Reject unknown or inconsistent fields before acting on a receipt. Version 0/1 receipts
 cannot specify either field. Shine 2.14.2 accepts an unknown format in a version 2 manifest
 on the Native Live render path and can write output. Version 3 stops it before the write.
-Use version 3 only while a bound-v1 receipt exists. Keep version 2 for all other writes,
+Use version 3 while a `runtime-bound-v1` or `live-bun-v3` receipt exists. Keep version 2 otherwise,
 including the empty file expected during self removal. Ordinary invocation and inspection
-leave receipt and launcher bytes alone. Stage 4.3 supports reconstruction and recovery of
-bound-v1 fixtures and prevents downgrading them. New installation selection follows in 4.4.
+leave receipt and launcher bytes alone. Stage 4.3 introduced reconstruction and recovery
+before [stage 4.4 enabled selection](0204-shell-runtime-binding.md).
 
 An entry root can contain a directory alias followed by `..`. Resolve that binding component
 by component, preserving the original path for source, rendered file and launcher identity.

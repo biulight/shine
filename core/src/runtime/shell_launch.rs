@@ -61,7 +61,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         let spec = shell_link_spec_from_manifest_entry(entry)?;
         crate::install::transforms::validate(&entry.transforms)?;
-        crate::env::parse_env_specs(&entry.env)?;
+        crate::env::validate_shell_env_targets(
+            &crate::env::parse_env_specs(&entry.env)?,
+            self.context().platform,
+        )?;
         if !entry.source_path.is_absolute() || !entry.rendered_path.is_absolute() {
             bail!("invalid recorded Live Shell source or rendered path");
         }
@@ -280,6 +283,20 @@ mod tests {
 
     #[tokio::test]
     async fn live_bun_legacy_format_upgrade_is_transactional_and_recoverable() {
+        verify_legacy_upgrade("run.ts", true, true, false).await;
+        #[cfg(windows)]
+        verify_legacy_upgrade("run.ts", true, true, true).await;
+    }
+
+    #[tokio::test]
+    async fn stage44_ordinary_and_native_legacy_upgrade_reconstructs_exact_resources() {
+        verify_legacy_upgrade("run.ts", false, true, false).await;
+        verify_legacy_upgrade("run.ts", false, false, false).await;
+        let native = if cfg!(windows) { "run.ps1" } else { "run.sh" };
+        verify_legacy_upgrade(native, true, false, false).await;
+    }
+
+    async fn verify_legacy_upgrade(source: &str, transformed: bool, declared: bool, v2: bool) {
         use super::super::launcher::{
             apply_prepared_launcher_resource, prepare_launcher_resources,
             prepared_launcher_resource_is_exact,
@@ -291,11 +308,25 @@ mod tests {
         let mut context = base.context().clone();
         context.is_external_presets = true;
         context.external_shell_mode = super::super::ExternalShellMode::Live;
-        let metadata = b"[permission_defaults]\nschema_version = 2\nopaque_code = 'unrestricted'\nenvironment = [{ name = 'VALUE', sensitivity = 'plain' }]\n[[files]]\nsource = 'run.ts'\ntarget = 'run'\nruntime = 'bun'\ntransforms = ['template']\nenv = [{ source = 'VALUE', sensitivity = 'plain' }]\n";
+        let bun = source.ends_with(".ts");
+        let mut metadata = format!(
+            "[permission_defaults]\nschema_version = 2\nopaque_code = 'unrestricted'\nenvironment = [{{ name = 'VALUE', sensitivity = 'plain' }}]\n[[files]]\nsource = '{source}'\ntarget = 'run'\n"
+        );
+        if bun {
+            metadata.push_str("runtime = 'bun'\n");
+        } else if cfg!(windows) {
+            context.shell = super::super::ShellType::PowerShell;
+        }
+        if transformed {
+            metadata.push_str("transforms = ['template']\n");
+        }
+        if declared {
+            metadata.push_str("env = [{ source = 'VALUE', sensitivity = 'plain' }]\n");
+        }
         let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
             .base_root(&context.presets_dir)
-            .file("shell/demo/shine.toml", metadata.to_vec())
-            .file("shell/demo/run.ts", b"@@VALUE@@".to_vec())
+            .file("shell/demo/shine.toml", metadata.into_bytes())
+            .file(format!("shell/demo/{source}"), b"@@VALUE@@".to_vec())
             .build();
         for (path, bytes) in snapshot.files() {
             base.host()
@@ -332,8 +363,12 @@ mod tests {
             .await
             .unwrap();
         let old = &mut manifest.entries[0];
-        old.launcher_format = None;
-        old.launcher_config_dir = None;
+        if v2 {
+            old.launcher_format = Some("live-bun-v2".into());
+        } else {
+            old.launcher_format = source.ends_with(".ps1").then(|| "native-cmd-v2".into());
+            old.launcher_config_dir = None;
+        }
         let old_resources = prepare_launcher_resources(
             &runtime.context().bin_dir,
             &shell_link_spec_from_manifest_entry(old).unwrap(),
@@ -343,7 +378,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        manifest.schema_version = 1;
+        manifest.schema_version = if old.launcher_format.is_some() { 2 } else { 1 };
         let manifest_path = runtime.context().shine_dir.join("shell-manifest.toml");
         runtime.host().put_file(
             &manifest_path,
@@ -351,7 +386,11 @@ mod tests {
         );
         let historical = runtime.host().read(&manifest_path).await.unwrap();
         runtime.inspect_shells().await.unwrap();
-        runtime.prepare_live_bun_launch(TARGET).await.unwrap();
+        if bun && transformed {
+            runtime.prepare_live_bun_launch(TARGET).await.unwrap();
+        } else if !bun {
+            runtime.render_live_shell(TARGET).await.unwrap();
+        }
         assert_eq!(
             runtime.host().read(&manifest_path).await.unwrap(),
             historical
@@ -412,7 +451,19 @@ mod tests {
             .unwrap();
         assert_eq!(
             manifest.entries[0].launcher_format.as_deref(),
-            Some("live-bun-v2")
+            Some(if bun && transformed {
+                if cfg!(windows) {
+                    "live-bun-v3"
+                } else {
+                    "live-bun-v2"
+                }
+            } else {
+                "runtime-bound-v1"
+            })
+        );
+        assert_eq!(
+            manifest.entries[0].launcher_config_dir.as_ref(),
+            Some(&runtime.context().shine_dir)
         );
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
         assert!(
@@ -483,7 +534,11 @@ mod tests {
                 .await
                 .unwrap();
             let text = String::from_utf8(host.read(resource.destination()).await.unwrap()).unwrap();
-            assert!(text.contains("--config-dir") && text.contains("env run --no-workspace"));
+            assert!(
+                text.contains("--config-dir")
+                    && (text.contains("env run --no-workspace")
+                        || text.contains("'env', 'run', '--no-workspace'"))
+            );
             assert!(!text.contains("__shell-launch"));
         }
         let request = ShellPlanRequest {

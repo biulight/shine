@@ -854,7 +854,13 @@ async fn installed_shell_delivery_agrees_with_inspection_and_repeated_planning()
             assert_eq!(
                 entry.launcher_format.as_deref(),
                 if external && mode == ExternalShellMode::Live && bun && transformed {
-                    Some(crate::runtime::shell::LIVE_BUN_LAUNCHER_FORMAT)
+                    Some(if cfg!(windows) {
+                        "live-bun-v3"
+                    } else {
+                        crate::runtime::shell::LIVE_BUN_LAUNCHER_FORMAT
+                    })
+                } else if bun || (external && mode == ExternalShellMode::Live && transformed) {
+                    Some("runtime-bound-v1")
                 } else {
                     None
                 }

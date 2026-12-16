@@ -15,6 +15,16 @@ fn main() {
         let status = Command::new(env::var_os("PROBE_REAL_SHINE").unwrap()).args(env::args_os().skip(1)).status().unwrap();
         std::process::exit(status.code().unwrap_or(1));
     }
+    if env::var_os("PROBE_NESTED").is_some() {
+        // The same nested invocation used by ccenv for a plaintext lookup.
+        let result = Command::new("shine").args(["env","get","TOKEN"]).output().unwrap();
+        assert!(result.status.success(),"{result:?}");
+        println!("nested={}",String::from_utf8(result.stdout).unwrap().trim());
+    }
+    if env::var_os("PROBE_ROOT").is_some() {
+        println!("root={}",env::var("SHINE_CONFIG_DIR").unwrap_or_default());
+        eprintln!("probe stderr");
+    }
     println!("token={}", env::var("ALIAS").unwrap_or_default());
     println!("inherited={}", env::var("INHERITED").unwrap_or_default());
     println!("undeclared={}", env::var("UNDECLARED").unwrap_or_default());
@@ -589,39 +599,108 @@ fn live_bun_accepts_inherited_terminal_input() {
 #[test]
 fn live_bun_powershell_launcher_executes_with_literal_state_path() {
     let fixture = Fixture::new(true);
-    let mut command = fixture.command(Path::new("powershell.exe"));
-    // Call the launcher as a script so PowerShell's own -File argument parser
-    // cannot consume the empty argument or the literal `--` before our shim.
-    let entry = fixture.root.join("entry.ps1");
-    let path = fixture
-        .state
-        .join("bin/run.ps1")
-        .display()
-        .to_string()
-        .replace('\'', "''");
-    fs::write(&entry, format!("& '{path}' '' '--' 'hello' 'space value' 'quote\"value' 'trailing\\' 'slash\\\"quote'\nexit $LASTEXITCODE\n")).unwrap();
-    command.args(["-NoProfile", "-File"]).arg(entry);
-    let output = fixture.assert_ok(command.output().unwrap());
-    assert!(output.contains("token=override"));
-    for arg in [
-        "",
-        "--",
-        "hello",
-        "space value",
-        "quote\"value",
-        "trailing\\",
-        "slash\\\"quote",
-    ] {
-        let hex = arg
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+    assert_powershell_argv(&fixture, "override");
+}
+
+#[cfg(windows)]
+#[test]
+fn stage44_windows_ordinary_powershell_forwards_literal_arguments() {
+    assert_powershell_argv(&ordinary_bun(true, true), "override");
+    assert_powershell_argv(&ordinary_bun(false, false), "inherited-wrong");
+}
+
+#[cfg(windows)]
+fn assert_powershell_argv(fixture: &Fixture, token: &str) {
+    // Force the provider location to differ from the process directory, then
+    // check both the child cwd and the project used by nested Shine.
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let mut command = fixture.command(Path::new(shell));
+        command
+            .current_dir(fixture.root.join("other"))
+            .env("PROBE_NESTED", "1")
+            .env("TEST_LAUNCHER", fixture.state.join("bin/run.ps1"))
+            .env("TEST_PROJECT", fixture.root.join("project"));
+        let entry = fixture.root.join("entry.ps1");
+        fs::write(
+            &entry,
+            r#"$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $env:TEST_PROJECT
+& $env:TEST_LAUNCHER '' '--' 'hello' 'space value' 'quote"value' 'trailing\' 'slash\"quote'
+exit $LASTEXITCODE
+"#,
+        )
+        .unwrap();
+        let output = match command
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(entry)
+            .output()
+        {
+            Err(e) if shell == "pwsh.exe" && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => fixture.assert_ok(result.unwrap()),
+        };
         assert!(
-            output.lines().any(|line| line == format!("arg={hex}")),
-            "missing {arg:?}: {output}"
+            output.contains(&format!("token={token}")),
+            "{shell}: {output}"
         );
+        assert!(output.contains("nested=override"), "{shell}: {output}");
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("cwd=") && line.ends_with(r"\project")),
+            "{shell}: {output}"
+        );
+        for arg in [
+            "",
+            "--",
+            "hello",
+            "space value",
+            "quote\"value",
+            "trailing\\",
+            "slash\\\"quote",
+        ] {
+            let hex = arg
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert!(
+                output.lines().any(|line| line == format!("arg={hex}")),
+                "missing {arg:?}: {output}"
+            );
+        }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn stage44_windows_non_ascii_powershell_and_cmd_paths() {
+    let f = Fixture::with_root(true, |root, state| {
+        let new_path = root.join("René 中文");
+        fs::rename(&state, &new_path).unwrap();
+        new_path
+    });
+    assert_powershell_argv(&f, "override");
+    // CMD reads batch literals using its active code page. Exercise a UTF-8
+    // console separately from the BOM-sensitive Windows PowerShell reader.
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    fs::write(
+        f.root.join("project/unicode.cmd"),
+        "@echo off\r\nchcp 65001 >nul || exit /b 51\r\n\"%TEST_SHIM%\"\r\n",
+    )
+    .unwrap();
+    let out = f
+        .command(Path::new("cmd.exe"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("TEST_SHIM", f.state.join("bin/run.cmd"))
+        .args(["/D", "/V:OFF", "/C", "unicode.cmd"])
+        .output()
+        .unwrap();
+    let text = f.assert_ok(out);
+    assert!(
+        text.contains("token=override") && text.contains("script=installed-template"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -722,9 +801,14 @@ fn stage43_live_bun_resolves_alias_before_parent_without_rewriting_resources() {
 fn stage43_unknown_format_preserves_launcher_and_receipt() {
     let f = Fixture::new(true);
     let manifest = f.state.join("shell-manifest.toml");
-    let broken = fs::read_to_string(&manifest)
-        .unwrap()
-        .replace("live-bun-v2", "future-format");
+    let broken = fs::read_to_string(&manifest).unwrap().replace(
+        if cfg!(windows) {
+            "live-bun-v3"
+        } else {
+            "live-bun-v2"
+        },
+        "future-format",
+    );
     fs::write(&manifest, &broken).unwrap();
     let launcher = f.state.join(if cfg!(windows) {
         "bin/run.ps1"
@@ -786,4 +870,244 @@ fn stage43_live_bun_independent_source_resolves_alias_before_parent() {
         f.launch_failure();
         assert_eq!(fs::read(output).unwrap(), rendered);
     }
+}
+
+fn ordinary_bun(env: bool, locked: bool) -> Fixture {
+    Fixture::with_root(env, |_, state| {
+        let dir = state.join("presets/shell/demo");
+        let path = dir.join("shine.toml");
+        let data = fs::read_to_string(&path).unwrap();
+        fs::write(&path, data.replace("transforms = ['template']\n", "")).unwrap();
+        if locked {
+            fs::write(
+                dir.join("package.json"),
+                r#"{"dependencies":{"zod":"4.0.0"}}"#,
+            )
+            .unwrap();
+            fs::write(dir.join("bun.lock"), "lockfileVersion = 1\n").unwrap();
+            fs::create_dir_all(dir.join("node_modules/zod")).unwrap();
+            fs::write(dir.join("node_modules/zod/index.js"), "export {}").unwrap();
+        }
+        state
+    })
+}
+
+#[test]
+fn stage44_ordinary_declared_bun_binds_installation_and_preserves_the_invocation() {
+    for locked in [false, true] {
+        let f = ordinary_bun(true, locked);
+        let args = [
+            "",
+            "--",
+            "--config-dir",
+            "two words",
+            "single'quote",
+            "中文",
+        ];
+        let out = f
+            .launcher()
+            .env("PROBE_ROOT", "1")
+            .env("PROBE_EXIT", "27")
+            .current_dir(f.root.join("other"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(27), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("probe stderr"));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("token=installed"), "{text}");
+        assert!(
+            text.contains(&format!("root={}", f.state.display())),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "undeclared="));
+        assert!(text.contains(if locked {
+            "mode=--install=fallback"
+        } else {
+            "mode=--no-install"
+        }));
+        assert_eq!(
+            text.lines()
+                .filter_map(|s| s.strip_prefix("arg="))
+                .collect::<Vec<_>>(),
+            args.map(|arg| arg.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+        );
+        assert!(f.launch_ok().contains("token=override"));
+        let manifest = fs::read_to_string(f.state.join("shell-manifest.toml")).unwrap();
+        assert!(manifest.contains("runtime-bound-v1") && manifest.contains("schema_version = 3"));
+        let marker = f.root.join("project/shine.config.toml");
+        fs::write(marker, "presets_overlay_dir='retired'\n").unwrap();
+        fs::remove_file(f.root.join("project/shine.env.toml")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&f.launch_failure().stderr).contains("legacy project overlay")
+        );
+    }
+}
+
+#[test]
+fn stage44_empty_bun_is_direct_and_nested_shine_uses_installation() {
+    let f = ordinary_bun(false, false);
+    fs::write(f.root.join("project/shine.config.toml"), "[").unwrap();
+    let text = f.assert_ok(f.launcher().env("PROBE_ROOT", "1").output().unwrap());
+    assert!(text.contains("token=inherited-wrong"), "{text}");
+    assert!(!f.root.join("shine.log").exists());
+    let out = f
+        .launcher()
+        .current_dir(f.root.join("other"))
+        .env("PROBE_NESTED", "1")
+        .output()
+        .unwrap();
+    let nested = f.assert_ok(out);
+    assert!(nested.contains("nested=installed"), "{nested}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("shine.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(text.contains(&format!("root={}", f.state.display())));
+}
+
+#[cfg(unix)]
+#[test]
+fn stage44_native_live_executes_and_sources_in_the_callers_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    for source in [true, false] {
+        let f = Fixture::with_root(false, |_, state| {
+            let dir = state.join("presets/shell/demo");
+            fs::write(dir.join("shine.toml"),format!("[permission_defaults]\nschema_version=2\nopaque_code='unrestricted'\nenvironment=[{{name='VALUE',sensitivity='plain'}}]\n[[files]]\nsource='run.sh'\ntarget='run'\nneeds_source={source}\ntransforms=['template']\n")).unwrap();
+            let script = dir.join("run.sh");
+            fs::write(&script,"#!/usr/bin/env bash\nexport STAGE44='@@VALUE@@'\nprintf 'args=<%s><%s><%s>\\n' \"$1\" \"$2\" \"$3\"\nreturn 29 2>/dev/null || exit 29\n").unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+            state
+        });
+        fs::write(f.state.join("shine.env.toml"), "VALUE='updated'\n").unwrap();
+        if source {
+            for shell in ["bash", "zsh"] {
+                if shell == "zsh" && !Path::new("/bin/zsh").exists() {
+                    continue;
+                }
+                let out = f
+                .command(Path::new(shell))
+                .args([
+                    if shell=="zsh" {"-fuc"} else {"-uc"},
+                    r#". "$1" '' 'two words' --; code=$?; echo "$STAGE44/$code/$SHINE_CONFIG_DIR""#,
+                    "probe",
+                ])
+                .arg(f.state.join("bin/run"))
+                .output()
+                .unwrap();
+                let text = f.assert_ok(out);
+                assert!(
+                    text.contains(&format!("updated/29/{}", f.root.join("other").display())),
+                    "{text}"
+                );
+                assert!(text.contains("args=<><two words><-->"));
+            }
+        } else {
+            let out = f.launcher().args(["", "two words", "--"]).output().unwrap();
+            assert_eq!(out.status.code(), Some(29), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("args=<><two words><-->"));
+        }
+        assert!(
+            fs::read_to_string(f.state.join("rendered/shell/demo/run.sh"))
+                .unwrap()
+                .contains("updated")
+        );
+    }
+}
+
+#[test]
+fn stage44_reserved_bun_targets_stop_before_value_resolution() {
+    let f = Fixture::new(true);
+    let user = f.state.join("shine.env.toml");
+    fs::write(user, "TOKEN_SECRET='not-ciphertext-do-not-print'\n").unwrap();
+    let manifest = f.state.join("shell-manifest.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    for target in ["SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+        for token in [target.to_string(), format!("TOKEN={target}")] {
+            let mut entry: shine_core::runtime::ShellManifest = toml::from_str(&original).unwrap();
+            entry.entries[0].env = vec!["TOKEN=FIRST".into(), token.clone()];
+            fs::write(&manifest, toml::to_string(&entry).unwrap()).unwrap();
+            let ordinary = f
+                .shine()
+                .args([
+                    "env",
+                    "run",
+                    "--no-workspace",
+                    "--with",
+                    "TOKEN=FIRST",
+                    "--with",
+                    &token,
+                    "--",
+                    "bun",
+                    "--no-install",
+                    "run.ts",
+                ])
+                .output()
+                .unwrap();
+            for out in [ordinary, f.launch_failure()] {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success()
+                        && out.stdout.is_empty()
+                        && err.contains("reserved")
+                        && err.contains(target),
+                    "{out:?}"
+                );
+                assert!(!err.contains("not-ciphertext-do-not-print"));
+            }
+        }
+    }
+}
+
+#[test]
+fn stage44_reserved_declarations_block_delivery_and_preserve_explicit_env_run() {
+    let f = ordinary_bun(true, false);
+    let script = f.state.join("presets/shell/demo/run.ts");
+    let meta = script.with_file_name("shine.toml");
+    let original = fs::read_to_string(&meta).unwrap();
+    let manifest = f.state.join("shell-manifest.toml");
+    let before = fs::read(&manifest).unwrap();
+    for reserved in ["SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+        fs::write(
+            &meta,
+            original.replace("target = 'ALIAS'", &format!("target = '{reserved}'")),
+        )
+        .unwrap();
+        let out = f
+            .shine()
+            .args(["install", "shell/demo/run", "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("reserved"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+    }
+    let out = f
+        .shine()
+        .env("PROBE_ROOT", "1")
+        .args([
+            "env",
+            "run",
+            "--no-workspace",
+            "--with",
+            "TOKEN=SHINE_CONFIG_DIR",
+            "--",
+            "bun",
+            "--one-off",
+        ])
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(f.assert_ok(out).contains("root=installed"));
+    f.assert_ok(
+        f.shine()
+            .args(["uninstall", "shell/demo/run", "--yes"])
+            .output()
+            .unwrap(),
+    );
 }

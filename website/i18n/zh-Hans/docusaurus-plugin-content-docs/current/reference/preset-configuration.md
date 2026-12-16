@@ -82,7 +82,12 @@ env = [
 中重复。旧的 `env = ["SOURCE=TARGET"]` 字符串数组需要[迁移](../guides/custom-presets.md#迁移-1x-来源)。
 
 Shell 输入注入要求 `PATH` 中有 `shine`，优先读取 `SOURCE_SECRET`，其次是明文 `SOURCE`，
-不会加入工作区的默认密钥绑定。App 输入按 `source` 的准确名称读取 Shine 配置，不会自动查找
+不会加入工作区的默认密钥绑定。Shell Bun 入口的 `target` 不能是 `SHINE_CONFIG_DIR` 或
+`SHINE_PRESETS`，省略 `target` 时也会检查默认使用的 `source` 名称。Windows 下的大小写变体同样受限。
+手动使用 `env run --no-workspace` 按启动器的方式调用 `bun --no-install` 或 `bun --install=fallback`
+时也有相同限制。
+
+App 输入按 `source` 的准确名称读取 Shine 配置，不会自动查找
 `SOURCE_SECRET` 或解密其值。artifact 和脚本 hook 省略未配置的可选输入；生成器和命令 hook
 要求其列出的输入均已配置。声明 `env` 不会将进程与继承的环境隔离。实际值的配置和加密见[环境指南](../guides/environment.md)。
 

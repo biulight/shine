@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub const RUNTIME_BOUND_LAUNCHER_FORMAT: &str = "runtime-bound-v1";
 pub const LIVE_BUN_LAUNCHER_FORMAT: &str = "live-bun-v2";
+pub const WINDOWS_LIVE_BUN_FORMAT: &str = "live-bun-v3";
 pub const NATIVE_CMD_LAUNCHER_FORMAT: &str = "native-cmd-v2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,15 +26,16 @@ pub enum LauncherFormat {
     Legacy,
     NativeCmdV2,
     LiveBunV2 { config_dir: PathBuf },
+    LiveBunV3 { config_dir: PathBuf },
     RuntimeBoundV1 { config_dir: PathBuf },
 }
 impl LauncherFormat {
     pub fn config_dir(&self) -> Option<&Path> {
         match self {
             Self::Legacy | Self::NativeCmdV2 => None,
-            Self::LiveBunV2 { config_dir } | Self::RuntimeBoundV1 { config_dir } => {
-                Some(config_dir)
-            }
+            Self::LiveBunV2 { config_dir }
+            | Self::LiveBunV3 { config_dir }
+            | Self::RuntimeBoundV1 { config_dir } => Some(config_dir),
         }
     }
 
@@ -43,6 +45,7 @@ impl LauncherFormat {
             Self::NativeCmdV2 => Some(NATIVE_CMD_LAUNCHER_FORMAT),
             Self::RuntimeBoundV1 { .. } => Some(RUNTIME_BOUND_LAUNCHER_FORMAT),
             Self::LiveBunV2 { .. } => Some(LIVE_BUN_LAUNCHER_FORMAT),
+            Self::LiveBunV3 { .. } => Some(WINDOWS_LIVE_BUN_FORMAT),
         }
     }
 }
@@ -100,14 +103,19 @@ impl<'a> ShellReceiptConfiguration<'a> {
             {
                 LauncherFormat::NativeCmdV2
             }
-            (Some(LIVE_BUN_LAUNCHER_FORMAT), Some(config_dir))
-                if transformed_live
-                    && runtime == ReceiptRuntime::Bun
-                    && !self.needs_source
-                    && valid_root(config_dir) =>
+            (
+                Some(version @ (LIVE_BUN_LAUNCHER_FORMAT | WINDOWS_LIVE_BUN_FORMAT)),
+                Some(config_dir),
+            ) if transformed_live
+                && runtime == ReceiptRuntime::Bun
+                && !self.needs_source
+                && valid_root(config_dir) =>
             {
-                LauncherFormat::LiveBunV2 {
-                    config_dir: config_dir.to_owned(),
+                let config_dir = config_dir.to_owned();
+                if version == WINDOWS_LIVE_BUN_FORMAT {
+                    LauncherFormat::LiveBunV3 { config_dir }
+                } else {
+                    LauncherFormat::LiveBunV2 { config_dir }
                 }
             }
             (Some(RUNTIME_BOUND_LAUNCHER_FORMAT), Some(config_dir))

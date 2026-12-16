@@ -84,7 +84,12 @@ supply their environment permission declaration; do not duplicate them in `permi
 Old string arrays such as `env = ["SOURCE=TARGET"]` require [migration](../guides/custom-presets.md#migrate-a-1x-source).
 
 Shell input injection requires `shine` in `PATH`, prefers `SOURCE_SECRET` over plaintext `SOURCE`,
-and does not add workspace default secret bindings. App inputs read the exact `source` name from
+and does not add workspace default secret bindings. For Shell Bun entries, choose a `target`
+other than `SHINE_CONFIG_DIR` or `SHINE_PRESETS`, including when `target` defaults to `source`.
+Windows also reserves case variants. The same restriction applies to a manual
+`env run --no-workspace` with the launcher's `bun --no-install` or `bun --install=fallback` invocation.
+
+App inputs read the exact `source` name from
 Shine configuration; they do not automatically look up `SOURCE_SECRET` or decrypt its value.
 Artifacts and script hooks omit unconfigured optional inputs; generators and command hooks require
 their listed inputs. Declaring `env` does not isolate a process from its inherited environment. Configure and encrypt actual values through the [environment guide](../guides/environment.md).

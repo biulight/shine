@@ -1689,6 +1689,11 @@ mod tests {
         live.launcher_format = Some("live-bun-v2".into());
         live.launcher_config_dir = Some(std::env::temp_dir().join("shine-receipt-config"));
         cases.push((live.clone(), true));
+        let mut windows = live.clone();
+        windows.launcher_format = Some("live-bun-v3".into());
+        cases.push((windows.clone(), true));
+        windows.launcher_config_dir = None;
+        cases.push((windows, false));
         let mut bound = live.clone();
         bound.launcher_format = Some("runtime-bound-v1".into());
         cases.push((bound.clone(), false)); // single-process Live Bun is still v2
@@ -1718,7 +1723,7 @@ mod tests {
                 3 => invalid.needs_source = true,
                 4 => invalid.launcher_config_dir = Some("relative".into()),
                 5 => invalid.launcher_config_dir = Some(std::env::temp_dir().join("../escape")),
-                6 => invalid.launcher_format = Some("live-bun-v3".into()),
+                6 => invalid.launcher_format = Some("live-bun-v4".into()),
                 _ => invalid.bun_dependencies = Some("unknown".into()),
             }
             cases.push((invalid, false));

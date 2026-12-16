@@ -781,8 +781,8 @@ entries are never removed.
 
 Every mutating or dry-run Shell lifecycle entry loads `shell-manifest.toml` before extraction,
 snapshot, render, launcher, receipt, or profile work. Normalize supported schemas in memory.
-Read-only status/update preserves the file. Mutations write v2 unless a runtime-bound-v1 entry
-requires v3. Self removal computes the expected empty receipt with the same encoder.
+Read-only status/update preserves the file. Mutations write v2 unless a
+`runtime-bound-v1` or `live-bun-v3` entry requires v3. Self removal computes the expected empty receipt with the same encoder.
 Reject future versions before mutation. The Shell adapter emits one `shell/<category>/<command>` outcome per installed or
 selected command. Read-only update maps typed row changes to `pending` plus write-preview effects;
 foreign launcher ownership is `conflict`, not pending, and upgrade preserves that launcher and its
@@ -801,9 +801,17 @@ side effects unchanged. Both pass named local receipt transitions/removals throu
 preserves target, previous/desired receipt, order and optional absence; validation, exact approval,
 journal publication, receipt commit and recovery remain with their existing owners (ADR 0130).
 
-## Transformed Live Bun invocation
+## Shell launcher invocation
 
-A `live-bun-v2` launcher binds its absolute installation root and calls hidden `__shell-launch`
+Reviewed installations and upgrades select [runtime-bound-v1](../decisions/0204-shell-runtime-binding.md)
+for ordinary Bun and transformed Native Live. Ordinary Bun with declared inputs runs
+`shine --config-dir <root> env run --no-workspace` with the ordered mappings. With no
+inputs it runs Bun directly and passes the installation directory to nested Shine commands
+via the child's environment. Native Live passes the root to `__shell-render` before executing
+or sourcing the rendered script. Both Bun routes reject reserved mapping targets before
+value resolution, including aliases and Windows case variants.
+
+A `live-bun-v2` or `live-bun-v3` launcher binds its absolute installation root and calls hidden `__shell-launch`
 once. CLI loads the user Env layers and constructs the captured
 Core runtime. `prepare_live_bun_launch` holds the operation lock while refusing a pending Shell journal,
 validating one installed receipt and its env/transform/path contract, and rendering it. The description

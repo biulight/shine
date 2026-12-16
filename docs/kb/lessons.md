@@ -1,5 +1,23 @@
 # Lessons Learned
 
+## 2026-12-17 — Vary the PowerShell location and script encoding
+
+Starting PowerShell inside the test project masks a missing child working directory.
+Start in another directory, use `Set-Location`, and check the child's cwd and nested
+project selection. Exercise accented and Chinese installation paths. Check the script
+bytes as well as the command output. Windows PowerShell 5.1 can interpret BOM-less
+UTF-8 as ANSI. Preserve earlier launcher hashes during a format change
+([ADR 0204](decisions/0204-shell-runtime-binding.md)).
+
+## 2026-12-16 — Run launchers with another installation selected
+
+A project override can hide selection of the wrong user store. Run the same Bun launcher
+from a project and a directory with no project value. For empty declarations, have the
+child call `shine env get` and count launches separately. Use a custom directory named
+`.shine` for Native Live and source it under both Bash and Zsh with unset-variable checks
+enabled. A shell-specific variable can be absent in the other shell. See
+[ADR 0204](decisions/0204-shell-runtime-binding.md).
+
 ## 2026-12-16 — Check the old command during a blocked upgrade
 
 A receiptless link switched before the snapshot lock wait. Editing user Env during the

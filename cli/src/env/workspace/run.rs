@@ -197,8 +197,13 @@ pub(super) fn merge_explicit(
 
 pub(in crate::env) fn check_declared_bun(config: &Config, specs: &[String]) -> Result<()> {
     use crate::config::EnvLayerKind::{ProjectConfig, ProjectEnv};
+    let parsed = parse_env_specs(specs)?;
+    shine_core::env::validate_shell_env_targets(
+        &parsed,
+        shine_core::runtime::RuntimePlatform::current(),
+    )?;
     if config.legacy_project.overlay {
-        for spec in parse_env_specs(specs)? {
+        for spec in parsed {
             let encrypted = crate::env::secret_key(&spec.source);
             let winner = config
                 .env_value_layer(&encrypted)

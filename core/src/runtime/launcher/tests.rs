@@ -163,7 +163,7 @@ fn native_cmd_shim_executes_powershell_file_in_apostrophe_directory() {
 fn live_bun_windows_templates_bind_config_and_do_not_render_twice() {
     let source = Path::new(r"C:\state\rendered\shell\demo\run.ts");
     let config = Path::new(r"C:\state with 'quotes' $x %PATH% !x! &\.shine");
-    let ps = powershell_live_bun_launch_content(source, config, "shell/demo/run");
+    let ps = powershell_live_bun_launch_content(source, config, "shell/demo/run", false);
     let cmd = cmd_live_bun_launch_content(source, config, "shell/demo/run");
     assert!(ps.contains("'--config-dir', 'C:\\state with ''quotes'' $x %PATH% !x! &\\.shine'"));
     assert!(ps.contains("'--') + @($args)"));
@@ -915,7 +915,12 @@ fn launcher_template_bytes_remain_compatible() {
             None,
         ),
         unix_live_bun_launch_content(source, Path::new("/captured config"), "demo/run"),
-        powershell_live_bun_launch_content(source, Path::new("/captured config"), "demo/run"),
+        powershell_live_bun_launch_content(
+            source,
+            Path::new("/captured config"),
+            "demo/run",
+            false,
+        ),
         cmd_live_bun_launch_content(source, Path::new("/captured config"), "demo/run"),
         cmd_shim_content(
             Path::new(r"C:\Users\O'Connor\run.ps1"),
@@ -1002,5 +1007,61 @@ fn stage43_bound_templates_distinguish_explicit_roots_from_single_process_live_b
             assert_eq!(text.contains("--config-dir"), !args.is_empty());
             assert!(!text.contains("__shell-launch"));
         }
+    }
+}
+
+#[test]
+fn stage44_powershell_uses_file_system_location_and_unicode_source_bytes() {
+    const WORKING_DIR: &str = "$start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath";
+    let source = Path::new(r"C:\René\中文\.shine\rendered\shell\demo\run.ps1");
+    let config = Path::new(r"C:\René\中文\.shine");
+    let mut failures = Vec::new();
+    for (runtime, env, render) in [
+        (LinkRuntime::Bun, vec![], None),
+        (LinkRuntime::Bun, vec!["INPUT=ALIAS".into()], None),
+        (LinkRuntime::Native, vec![], Some("shell/demo/run")),
+    ] {
+        let script = powershell_shim_content(
+            source,
+            runtime,
+            "run",
+            BunDependencyMode::Disabled,
+            &env,
+            render,
+            Some(config),
+        );
+        if !script.starts_with('\u{feff}') {
+            failures.push("missing UTF-8 BOM");
+        }
+        if runtime == LinkRuntime::Bun && !script.contains(WORKING_DIR) {
+            failures.push("missing working directory");
+        }
+        assert_eq!(shim_target_from_content(&script).as_deref(), Some(source));
+        assert!(has_shim_managed_marker(&script));
+        assert!(script.contains(&config.display().to_string()));
+        let companion = cmd_shim_content(
+            source,
+            runtime,
+            "run",
+            BunDependencyMode::Disabled,
+            &env,
+            render,
+            Some(config),
+        );
+        assert_eq!(
+            shim_target_from_content(&companion).as_deref(),
+            Some(source)
+        );
+        assert!(companion.contains(&config.display().to_string()));
+        assert!(companion.contains("DisableDelayedExpansion"));
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    for current in [false, true] {
+        let script = powershell_live_bun_launch_content(source, config, "shell/demo/run", current);
+        assert_eq!(script.starts_with('\u{feff}'), current);
+        assert_eq!(script.contains(WORKING_DIR), current);
+        assert_eq!(script.matches("__shell-launch").count(), 1);
+        assert_eq!(shim_target_from_content(&script).as_deref(), Some(source));
+        assert!(has_shim_managed_marker(&script));
     }
 }

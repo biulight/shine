@@ -783,6 +783,8 @@ impl<H> CoreRuntime<H> {
         category: &str,
         file: &ShellFile,
     ) -> Result<BunRuntimeSpec> {
+        // Validate for authoring and delivery, leaving historical receipts readable for removal.
+        crate::env::validate_shell_env_targets(&file.env, self.context().platform)?;
         self.shell_bun_runtime_spec_inner(category, file)
             .map_err(|error| {
                 MetadataDiagnosticError::wrap(MetadataDiagnosticKind::BunDependencyPolicy, error)
@@ -1656,7 +1658,7 @@ impl ShellManifest {
         for entry in &self.entries {
             if matches!(
                 receipt_configuration(entry)?.format,
-                LauncherFormat::RuntimeBoundV1 { .. }
+                LauncherFormat::RuntimeBoundV1 { .. } | LauncherFormat::LiveBunV3 { .. }
             ) {
                 version = SHELL_MANIFEST_SCHEMA_VERSION;
             }

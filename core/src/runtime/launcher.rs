@@ -115,15 +115,19 @@ pub(crate) fn prepare_launcher_resources(
     spec: &LinkSpec,
 ) -> Vec<PreparedLauncherResource> {
     let link_path = command_path_for_name(bin_dir, &spec.link_name);
-    let binding = match &spec.format {
-        LauncherFormat::RuntimeBoundV1 { config_dir } => Some(config_dir.as_path()),
-        _ => None,
+    let (binding, live_bun) = match &spec.format {
+        LauncherFormat::RuntimeBoundV1 { config_dir } => (Some(config_dir.as_path()), None),
+        LauncherFormat::LiveBunV2 { config_dir } | LauncherFormat::LiveBunV3 { config_dir } => (
+            None,
+            spec.render_target
+                .as_deref()
+                .map(|target| (config_dir, target)),
+        ),
+        LauncherFormat::Legacy | LauncherFormat::NativeCmdV2 => (None, None),
     };
     #[cfg(unix)]
     {
-        let content = if let (LauncherFormat::LiveBunV2 { config_dir: config }, Some(target)) =
-            (&spec.format, &spec.render_target)
-        {
+        let content = if let Some((config, target)) = live_bun {
             Some(unix_live_bun_launch_content(&spec.source, config, target))
         } else if let Some(target) = spec.render_target.as_deref() {
             Some(unix_live_launcher_content(
@@ -161,10 +165,13 @@ pub(crate) fn prepare_launcher_resources(
     #[cfg(not(unix))]
     {
         let name = launcher_command_name(&link_path);
-        let ps1 = if let (LauncherFormat::LiveBunV2 { config_dir: config }, Some(target)) =
-            (&spec.format, &spec.render_target)
-        {
-            powershell_live_bun_launch_content(&spec.source, config, target)
+        let ps1 = if let Some((config, target)) = live_bun {
+            powershell_live_bun_launch_content(
+                &spec.source,
+                config,
+                target,
+                matches!(spec.format, LauncherFormat::LiveBunV3 { .. }),
+            )
         } else {
             powershell_shim_content(
                 &spec.source,
@@ -176,9 +183,7 @@ pub(crate) fn prepare_launcher_resources(
                 binding,
             )
         };
-        let cmd = if let (LauncherFormat::LiveBunV2 { config_dir: config }, Some(target)) =
-            (&spec.format, &spec.render_target)
-        {
+        let cmd = if let Some((config, target)) = live_bun {
             cmd_live_bun_launch_content(&spec.source, config, target)
         } else {
             let content = cmd_shim_content(
