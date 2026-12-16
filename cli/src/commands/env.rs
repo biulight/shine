@@ -39,7 +39,7 @@ pub enum EnvCommands {
     Run(EnvRunCommand),
     /// Create and manage workspace environment definitions
     Workspace(EnvWorkspaceCommand),
-    /// Transparently proxy selected commands with explicitly injected values
+    /// Manage command wrappers (automatic injection is paused)
     Proxy(EnvProxyCommand),
     /// Manage SSH secret-broker policies and describe workspace requests
     Broker(EnvBrokerCommand),
@@ -274,7 +274,7 @@ pub enum EnvBrokerPolicySubcommand {
 
 #[derive(Subcommand, Debug)]
 pub enum EnvProxySubcommand {
-    /// Install a PATH shim and configure its allowed environment values
+    /// Install a PATH shim and record a mapping (enabled wrappers stop before launch)
     Install {
         #[arg(value_name = "COMMAND")]
         command: String,
@@ -288,7 +288,7 @@ pub enum EnvProxySubcommand {
         #[arg(value_name = "COMMAND")]
         command: String,
     },
-    /// Enable secret injection for an installed command proxy
+    /// Enable the user rule (automatic injection remains paused)
     Enable {
         #[arg(value_name = "COMMAND")]
         command: String,

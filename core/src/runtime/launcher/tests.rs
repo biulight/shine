@@ -8,6 +8,7 @@ async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_prote
     use std::os::windows::ffi::OsStringExt;
 
     for root in [
+        Path::new(r"C:\shine\project\..\installed\shell\demo"),
         Path::new(r"\\?\C:\shine\installed\shell\demo"),
         Path::new(r"\\?\UNC\server\share\shine\installed\shell\demo"),
     ] {
@@ -42,6 +43,12 @@ async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_prote
                 .all(|op| matches!(op, HostOperation::Read(_)))
         );
 
+        assert!(matches!(
+            snapshot_dependency(&host, &bin, &spec.link_name, root)
+                .await
+                .unwrap(),
+            Some(SnapshotDependency::Source(path)) if path == Path::new("tool.ts")
+        ));
         let foreign = bun_spec(&root.with_file_name("demo-foreign").join("tool.ts"), "tool");
         let foreign_resources = prepare_launcher_resources(&bin, &foreign);
         // One foreign member must protect both Windows shim files, including
@@ -57,6 +64,12 @@ async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_prote
                     .unwrap();
             assert!(probe.resources.is_empty());
             assert_eq!(probe.conflicts, [resource.destination()]);
+            assert!(matches!(
+                snapshot_dependency(&host, &bin, &spec.link_name, root)
+                    .await
+                    .unwrap(),
+                Some(SnapshotDependency::Ambiguous)
+            ));
             assert!(
                 host.operations()[before..]
                     .iter()

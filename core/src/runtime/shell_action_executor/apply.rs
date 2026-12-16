@@ -42,7 +42,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             return Ok(None);
         }
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_shell_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -79,6 +79,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .collect(),
         );
         action_ir.validate()?;
+        for action in &action_ir.actions {
+            self.validate_shell_action_paths(&action.kind).await?;
+        }
         let cache_paths = action_ir
             .actions
             .iter()
@@ -130,19 +133,29 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         let mut journal = ShellOperationJournalV1::new(action_ir, approval.clone());
-        save_shell_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_shell_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         for PreparedShellStep {
             action,
             prepared: prepared_action,
         } in &pending.steps
         {
-            self.validate_rendered_action(&action.kind).await?;
+            self.validate_shell_action_paths(&action.kind).await?;
             match prepared_action {
                 PreparedShellAction::Cache { files } => {
                     for file in files {
                         let contract = &file.contract;
+                        let current =
+                            observe_shell_file(self.host(), &contract.destination).await?;
+                        if !match &contract.previous {
+                            Some(id) => current.matches(id),
+                            None => current == ShellFileObservation::Missing,
+                        } || observe_shell_file(self.host(), &contract.rollback).await?
+                            != ShellFileObservation::Missing
+                        {
+                            bail!("Shell cache changed before publication");
+                        }
                         if contract.previous.is_some() {
-                            self.host()
+                            self.io()
                                 .rename(&contract.destination, &contract.rollback)
                                 .await
                                 .map_err(|error| {
@@ -150,12 +163,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                         .into_anyhow("moving previous Shell cache file to rollback")
                                 })?;
                         }
-                        self.host()
-                            .write_atomic(&contract.destination, &file.bytes)
+                        self.publish_cache_file(&contract.destination, &file.bytes)
                             .await
-                            .map_err(|error| error.into_anyhow("writing Shell cache file"))?;
+                            .context("writing Shell cache file")?;
                         if let Some(mode) = contract.desired.unix_mode {
-                            self.host()
+                            self.io()
                                 .set_mode(&contract.destination, mode)
                                 .await
                                 .map_err(|error| {
@@ -171,13 +183,24 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     previous_present,
                     files,
                 } => {
+                    let ActionKindV1::ReplaceShellSnapshot {
+                        previous_files,
+                        desired_files,
+                        ..
+                    } = &action.kind
+                    else {
+                        bail!("prepared Shell snapshot changed shape");
+                    };
+                    if collect_shell_tree(self.host(), stage).await?.is_some() {
+                        bail!("Shell snapshot stage became occupied");
+                    }
                     for file in files {
-                        self.host()
+                        self.io()
                             .write_atomic(&stage.join(&file.relative_path), &file.bytes)
                             .await
                             .map_err(|error| error.into_anyhow("staging Shell snapshot"))?;
                         if file.executable {
-                            self.host()
+                            self.io()
                                 .set_executable(&stage.join(&file.relative_path))
                                 .await
                                 .map_err(|error| {
@@ -185,46 +208,74 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 })?;
                         }
                     }
+                    let expected = if *previous_present {
+                        ShellTreeObservation::Exact
+                    } else {
+                        ShellTreeObservation::Missing
+                    };
+                    if observe_shell_tree(self.host(), destination, previous_files, false).await?
+                        != expected
+                        || observe_shell_tree(self.host(), stage, desired_files, false).await?
+                            != ShellTreeObservation::Exact
+                        || collect_shell_tree(self.host(), rollback).await?.is_some()
+                    {
+                        bail!("Shell snapshot changed during staging");
+                    }
                     if *previous_present {
-                        self.host()
+                        self.io()
                             .rename(destination, rollback)
                             .await
                             .map_err(|error| {
                                 error.into_anyhow("moving previous Shell snapshot to rollback")
                             })?;
                     }
-                    self.host()
+                    self.io()
                         .rename(stage, destination)
                         .await
                         .map_err(|error| error.into_anyhow("installing staged Shell snapshot"))?;
                 }
-                PreparedShellAction::RenderedFile {
-                    destination,
-                    rollback,
-                    previous_present,
-                    bytes,
-                    unix_mode,
-                } => {
-                    if *previous_present {
-                        self.host()
+                PreparedShellAction::RenderedFile { bytes } => {
+                    let ActionKindV1::ReplaceShellRenderedFile {
+                        destination,
+                        rollback,
+                        previous,
+                        desired,
+                        ..
+                    } = &action.kind
+                    else {
+                        bail!("prepared rendered action changed shape");
+                    };
+                    let current = observe_shell_file(self.host(), destination).await?;
+                    if !match previous {
+                        Some(id) => current.matches(id),
+                        None => current == ShellFileObservation::Missing,
+                    } || observe_shell_file(self.host(), rollback).await?
+                        != ShellFileObservation::Missing
+                    {
+                        bail!("Shell rendered file changed before publication");
+                    }
+                    if let Some(id) = previous {
+                        self.io()
                             .rename(destination, rollback)
                             .await
                             .map_err(|error| {
                                 error.into_anyhow("moving previous Shell rendered file to rollback")
                             })?;
+                        if !observe_shell_file(self.host(), rollback).await?.matches(id) {
+                            bail!("Shell rendered file changed during rollback preparation");
+                        }
                     }
+                    self.validate_shell_output(destination, Some(rollback))
+                        .await?;
                     self.host()
-                        .write_atomic(destination, bytes)
+                        .create_rendered_file(
+                            &self.context().shine_dir,
+                            destination,
+                            bytes,
+                            desired.unix_mode,
+                        )
                         .await
-                        .map_err(|error| error.into_anyhow("writing Shell rendered file"))?;
-                    if let Some(mode) = unix_mode {
-                        self.host()
-                            .set_mode(destination, *mode)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("setting Shell rendered-file mode")
-                            })?;
-                    }
+                        .context("writing Shell rendered file")?;
                 }
                 PreparedShellAction::RemoveRenderedFile {
                     destination,
@@ -240,7 +291,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         bail!("Shell rendered file changed before transactional removal");
                     }
-                    self.host()
+                    self.io()
                         .rename(destination, rollback)
                         .await
                         .map_err(|error| {
@@ -255,10 +306,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         if !observe_shell_file(self.host(), &file.destination)
                             .await?
                             .matches(&file.previous)
+                            || observe_shell_file(self.host(), &file.rollback).await?
+                                != ShellFileObservation::Missing
                         {
                             bail!("Shell cache file changed before transactional removal");
                         }
-                        self.host()
+                        self.io()
                             .rename(&file.destination, &file.rollback)
                             .await
                             .map_err(|error| {
@@ -276,10 +329,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     };
                     if observe_shell_tree(self.host(), destination, previous_files, false).await?
                         != ShellTreeObservation::Exact
+                        || collect_shell_tree(self.host(), rollback).await?.is_some()
                     {
                         bail!("Shell snapshot changed before transactional removal");
                     }
-                    self.host()
+                    self.io()
                         .rename(destination, rollback)
                         .await
                         .map_err(|error| {
@@ -313,7 +367,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             if self.context().self_uninstall_shell_profiles {
                                 self.check_profile_rollback(&file.rollback).await?;
                             }
-                            self.host()
+                            self.io()
                                 .rename(&file.destination, &file.rollback)
                                 .await
                                 .map_err(|error| {
@@ -321,14 +375,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 })?;
                         }
                         if let Some(desired) = &prepared.desired_bytes {
+                            let io = self.io();
                             let write = if file.previous.is_some() {
-                                self.host().write_profile_like(
-                                    &file.destination,
-                                    desired,
-                                    &file.rollback,
-                                )
+                                io.write_profile_like(&file.destination, desired, &file.rollback)
                             } else {
-                                self.host().write_atomic(&file.destination, desired)
+                                io.write_atomic(&file.destination, desired)
                             };
                             write
                                 .await
@@ -338,12 +389,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .as_ref()
                                 .and_then(|identity| identity.unix_mode)
                             {
-                                self.host()
-                                    .set_mode(&file.destination, mode)
-                                    .await
-                                    .map_err(|error| {
-                                        error.into_anyhow("setting Shell profile mode")
-                                    })?;
+                                self.io().set_mode(&file.destination, mode).await.map_err(
+                                    |error| error.into_anyhow("setting Shell profile mode"),
+                                )?;
                             }
                         }
                         if file.ownership == ShellProfileFileOwnershipV1::SentinelBlock
@@ -357,7 +405,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 PreparedShellAction::Create(resources) => {
                     for resource in resources {
-                        apply_prepared_launcher_resource(self.host(), resource).await?;
+                        apply_prepared_launcher_resource(&self.io(), resource).await?;
                     }
                 }
                 PreparedShellAction::Update(resources) => {
@@ -367,13 +415,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         {
                             bail!("Shell launcher changed before transactional update");
                         }
-                        self.host()
+                        self.io()
                             .rename(resource.previous.destination(), &resource.rollback)
                             .await
                             .map_err(|error| {
                                 error.into_anyhow("moving previous Shell launcher to rollback")
                             })?;
-                        apply_prepared_launcher_resource(self.host(), &resource.desired).await?;
+                        apply_prepared_launcher_resource(&self.io(), &resource.desired).await?;
                     }
                 }
                 PreparedShellAction::Remove(resources) => {
@@ -383,7 +431,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         {
                             bail!("Shell launcher changed before transactional removal");
                         }
-                        self.host()
+                        self.io()
                             .rename(resource.previous.destination(), &resource.rollback)
                             .await
                             .map_err(|error| {
@@ -393,7 +441,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
             }
             journal.applied.push(action.action_id.clone());
-            save_shell_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+            save_shell_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         }
         Ok(Some(ShellOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,

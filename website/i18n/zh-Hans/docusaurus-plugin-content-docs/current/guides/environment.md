@@ -47,7 +47,10 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 只在安全终端中使用 `--reveal`；它不会解密密钥。注入时优先使用 `KEY_SECRET`，再使用 `KEY`，
 因此修改明文值不一定会改变命令收到的值。
 
-进入项目后，缺省说明和敏感标记仍来自用户预设目录中的 `env.toml`。旧项目的敏感标记也能隐藏额外的值。
+进入项目后，缺省说明和敏感标记仍来自用户预设目录中的 `env.toml`。
+若 `shine.config.toml` 仍含 `presets_dir`、`presets_overlay_dir` 或 `presets_overlay_git`，
+`env list` 默认隐藏所有值。删除这些设置前，请检查旧目录中的 `env.toml` 是否标记了额外的敏感变量，
+并在用户预设目录的 `env.toml` 中保留这些标记。
 
 如果 `env list` 提示无法读取 `env.toml`，请按报错路径恢复对该文件或其 overlay 目录的访问后重试。
 
@@ -150,7 +153,7 @@ Shine 向上查找到最近的 `shine.workspace.toml` 就会停止。如果它�
 `--no-workspace` 会完全跳过 `shine.workspace.toml` 查找，只合并当前进程环境和显式
 `--with`；它不能与 `--workspace` 或 `--mode` 同时使用。
 
-## 选择单次注入还是透明命令包装 {#选择单次注入还是透明代理}
+## 为单次命令提供凭据 {#选择单次注入还是透明代理}
 
 偶尔执行一次敏感操作时，优先使用单次注入。例如，Cargo 的 `cargo:token` credential
 provider 启用时，可以通过 `CARGO_REGISTRY_TOKEN` 读取 crates.io token，因此执行 yank 时
@@ -168,77 +171,28 @@ shine env run --no-workspace \
 Shine 注入。详见 [Cargo registry authentication](https://doc.rust-lang.org/stable/cargo/reference/registry-authentication.html)
 和 [`cargo yank`](https://doc.rust-lang.org/stable/cargo/commands/cargo-yank.html)。
 
-### 为固定凭据变量安装透明命令包装 {#为固定凭据变量安装透明代理}
+### 检查已有的命令包装器 {#为固定凭据变量安装透明代理}
 
-如果一个 CLI 每次调用都需要同一个固定凭据变量，可以安装透明命令包装（`shine env proxy`）。有些 CLI（例如 GitHub
-CLI）不会接受从命令行传入的 token，而是读取 `GH_TOKEN` 这类环境变量。
+自动注入已暂停。包装器记录了可执行文件的路径，但无法证明你曾一起授权该程序和变量映射。
+启用中的包装器会在解密或启动目标程序前停止。`install` 和 `enable` 都无法恢复自动注入，
+因此安装包装器可能会中断原有命令。
 
-只包装你信任的命令，名称只能包含 ASCII 字母、数字、`-`、`_` 或 `.`。
-请将 `~/.shine/bin/` 放在 `PATH` 的靠前位置。目标必须是 Shine 命令目录之外的可执行程序，
-不能是另一个 Shine 包装器或 Shine 自身。
-
-```bash
-shine env proxy install gh --with GH_TOKEN
-gh pr list
-```
-
-安装后照常调用 `gh`。包装器会为命令提供 `GH_TOKEN`，优先解密 `GH_TOKEN_SECRET`，没有密文时
-才使用明文 `GH_TOKEN`，不会改变当前终端的环境。需要多个变量时重复使用 `--with`，
-或用 `KEY=ALIAS` 为传给命令的变量改名。
-
-包装器始终使用安装时选定的 Shine 配置目录，之后修改 `SHINE_CONFIG_DIR` 也不会切换。
-需要改用另一个配置目录时，重新运行 `env proxy install`。项目停用设置仍按运行命令时所在的目录选择。
-
-包装规则作用于整个命令，不能只匹配某个子命令。如果明确要包装 Cargo，应在不需要 token 时
-停止注入：
+如果只需运行一次，请在准备执行命令的目录中核对两个变量的来源。把示例路径换成真实程序的
+绝对路径，避开包装器。
 
 ```bash
-shine env proxy install cargo --with CARGO_REGISTRY_TOKEN
-shine env proxy disable cargo
-
-# 之后只在需要凭据的操作前启用：
-shine env proxy enable cargo
-cargo yank my-crate@1.2.3
-shine env proxy disable cargo
+shine env explain GH_TOKEN
+shine env explain GH_TOKEN_SECRET
+shine env run --no-workspace --with GH_TOKEN -- /verified/path/to/gh pr list
 ```
 
-启用期间，每个 Cargo 子命令及其后代进程都可能继承 token。`disable` 后仍可使用 Cargo，
-但不再解密或注入变量。偶尔执行 yank 时，应优先采用上面的单次 `env run`。
+用 `shine env proxy list` 查看规则。要保留包装器并停止添加变量，运行 `shine env proxy disable gh`。
+Shine 会核对记录的目标和已安装的包装器，再转发参数。子进程仍会继承当前进程环境。
+如果命令仍被阻止，请检查包装器是否缺失或已变更、规则是否重名（Windows 上还需检查大小写），
+以及旧项目是否有启用的规则。
 
-Windows 上请使用 `gh`，不要使用 `gh.exe`：安装会拒绝 `.exe`、`.com`、`.bat`、`.cmd` 和
-`.ps1` 后缀。
-
-安装或卸载时，Shine 会保留发生冲突的文件。重试前请检查提示的冲突。
-操作失败或中断后，请检查包装器和配置再继续使用，不要假定恢复已经完成。
-
-代理安装和映射由用户配置管理。旧的 `install --project` 选项已停用。
-如果只需给某次项目命令传入变量，请使用 `shine env run --with`，
-并指定已核实的可执行文件完整路径，避免再次调用包装器。
-
-| 操作 | 命令 |
-| --- | --- |
-| 在当前目录检查规则 | `shine env proxy list` |
-| 停用用户规则 | `shine env proxy disable gh` |
-| 启用用户规则 | `shine env proxy enable gh` |
-| 在当前项目保持停用 | `shine env proxy disable gh --project` |
-
-启用用户规则后，项目停用设置仍然生效。迁移期间，`disable --project` 写入旧版也能识别的停用项，
-`enable --project` 无法清除这类条目。若需要通过命令行临时停用再恢复，请使用用户级开关。
-如果提示规则已保存但无法确认生效状态，请检查配置并再次运行 `shine env proxy list`。
-
-若命令被阻止，请分别检查两个文件中是否有重复规则、旧项目启用项或曾提供凭据的项目 overlay。
-Windows 上还要检查仅大小写不同的命令名。移除项目设置前，先核实可执行文件、映射和凭据来源，
-以免误用个人凭据。使用 age 或混合加密时，请检查项目身份覆盖，并在用户配置中使用绝对身份路径。
-
-不再需要时，卸载命令包装器及其全局规则：
-
-```bash
-shine env proxy uninstall gh
-```
-
-项目规则会保留，重新安装前请检查这些规则。
-
-如果真实命令被升级、移动或删除，重新执行安装命令以记录新的目标路径。
+`shine env proxy disable gh --project` 会在当前项目保持停用。`enable --project` 和启用用户规则
+都无法清除这项限制。用 `shine env proxy uninstall gh` 移除包装器和用户规则，项目规则会保留。
 
 ## 向远端命令提供变量与密钥
 
@@ -316,12 +270,28 @@ shine env secret identity init
 shine env secret identity list
 ```
 
-普通 identity 默认写入 `~/.shine/age/identity.txt`。可用 `--output` 选择其他路径，
-再按命令提示将其加入 `age_identity` 或 `age_identities` 配置。TOML 中使用的路径必须为
-有效 UTF-8。
+软件身份默认写入所选用户配置目录（通常是 `~/.shine`）下的 `age/identity.txt`。
+`--output` 的相对路径从当前目录算起。使用自定义文件时，请将其 UTF-8 绝对路径写入用户
+`config.toml` 的 `age_identity` 或 `age_identities`。显式指定的文件缺失时不会回退到默认文件。
 
 替换已有身份需要 `--force`。若仍需用旧身份解密历史数据，请先妥善备份。
 Unix 身份文件仅允许所有者访问。
+
+### 升级后核对身份路径
+
+`config.toml` 中的相对身份路径以该文件所在目录为基准。例如，使用 `--config-dir /work/shine`
+时，`age/identity.txt` 在任何项目中都指向 `/work/shine/age/identity.txt`。
+Shine 不会尝试当前目录中的同名文件。
+在 Windows 上，请将 `D:secret` 这样的驱动器相对路径或 `\secret` 这样缺少盘符的路径
+改成完整路径，例如 `D:/keys/identity.txt`。
+
+如果身份路径是相对路径，列出身份或解密前请核对终端显示的路径。若旧项目设置会改变身份选择，
+或 Shine 无法确认新旧选择一致（包括项目显式设置空列表），age 和混合解密前也需要核对。
+Shine 只使用列出的用户身份，确认仅对本次调用有效。若有路径不符合预期，请拒绝并核对文件后再试。
+
+需要确认时，非交互命令会停止，自动代理也会直接停止。要在无人值守时运行，请在用户配置中填写绝对路径，
+用 `shine env secret identity list` 核实身份，再从项目的 `shine.config.toml` 移除过时的
+`age_identity` 和 `age_identities`。
 
 ### 在 macOS 上使用 Touch ID
 
@@ -453,8 +423,7 @@ shine env secret identity init --phone --label "Work Mac" --transport adb --adb-
 配对中断时，按插件文档使用 `setup --resume` 或 `setup --cleanup`，不要另起一次配对代替恢复。
 
 指纹确认成功后，Shine 将身份路径加入用户的全局 `age_identities`。配对和 `shine env secret identity list`
-使用用户设置。请使用绝对身份路径。旧项目身份覆盖仍可能影响该项目中的解密。若配对成功但保存配置失败，
-按 Shine 输出的配置手工补充即可，已有配对仍然有效。
+使用用户设置。若配对成功但保存配置失败，按 Shine 输出的配置手工补充即可，已有配对仍然有效。
 
 该命令不会修改 `secret_backend` 或添加接收者。将输出的接收者和验证过的恢复接收者
 加入项目的 `shine.workspace.toml`：

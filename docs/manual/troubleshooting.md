@@ -29,7 +29,12 @@ If a command file is still missing, review local edits before rebuilding the man
 
 ### A copy of Shine could not be updated {#copy-update-failed}
 
-Locate all installed copies (`which -a shine` on macOS/Linux or `where.exe shine` on Windows),
+If Shine reports that managed mirrors are read-only, check both the running program and
+`self_install_dest` in your user `config.toml`. Run Shine from outside the mirror. If the
+recorded destination points into it, use `shine self install --dest <PATH>` to register a
+different executable path outside the mirror, then retry `shine self upgrade`.
+
+For other errors, locate all installed copies (`which -a shine` on macOS/Linux or `where.exe shine` on Windows),
 resolve the reported error, and confirm you can write to the target path. Then run
 `shine self install --dest <PATH>` from the upgraded executable using the path shown in the warning.
 
@@ -38,8 +43,11 @@ resolve the reported error, and confirm you can write to the target path. Then r
 This section applies to uninstalling the **Shine program itself** (`shine self uninstall`). If uninstalling a specific App or Shell preset is blocked because a file was modified locally, see [Application configuration is reported as user-modified](#application-configuration-is-reported-as-user-modified) or run `shine <app|shell> uninstall <CATEGORY> --dry-run`.
 
 If `shine self uninstall` needs a separate copy to finish, manually copy the executable to a temporary
-location. Do not use `shine self install` for this copy.
+location outside the managed preset mirror. Do not use `shine self install` for this copy.
 
+- **Program inside the managed mirror.** Check the path with `shine self uninstall --dry-run`.
+  If a directory link changed, restore it. If the executable itself is in the mirror, move only
+  that verified copy out of the mirror before retrying.
 - **Protected executable on macOS or Linux.** After saving the copy, have an administrator
   remove the listed executable.
 - **Running executable on Windows.** Close all instances using the listed executable.
@@ -78,6 +86,10 @@ shine sys recover      # For managed System settings
 
 Review the recovery plan and confirm. Shine preserves any files modified since the interruption;
 do not manually delete recovery records or `*.shine.bak` backup files to bypass an error.
+
+If `shine shell recover` reports an unverified cache or snapshot directory, check whether you
+selected that directory as a preset source after the interruption. Preserve any local files
+and restore the original source selection before retrying in the same runtime.
 
 ### External preset code is blocked as untrusted
 

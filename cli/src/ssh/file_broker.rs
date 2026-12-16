@@ -140,10 +140,7 @@ impl<'a> FilePolicyChange<'a> {
     }
 
     pub(super) async fn apply(self, config: &crate::config::Config) -> Result<String> {
-        use shine_core::runtime::{FileSystemHost, RealHost};
-        let _lock = RealHost
-            .acquire_operation_lock(&config.shine_dir().join("ssh-secret-broker.lock"))
-            .await?;
+        let write = broker::store::lock_store(config).await?;
         let mut store = broker::load_store(config).await?;
         let current = store
             .file_policies
@@ -160,7 +157,7 @@ impl<'a> FilePolicyChange<'a> {
             store.file_policies.push(self.candidate);
         }
         store.version = 2;
-        broker::store::save_store(config, &store).await?;
+        broker::store::write_store(write.output(), &store).await?;
         Ok(name)
     }
 }
@@ -289,14 +286,18 @@ pub async fn decrypt(
     for cipher in request.ciphertexts.values() {
         crate::secret::validate_file_ciphertext(cipher)?;
     }
-    if request
-        .ciphertexts
-        .values()
-        .any(|v| v.starts_with("hybrid:"))
+    crate::secret::review_identities(
+        &config,
+        mappings
+            .iter()
+            .map(|m| request.ciphertexts[&m.source].as_str()),
+    )?;
+    if mappings
+        .iter()
+        .any(|m| request.ciphertexts[&m.source].starts_with("hybrid:"))
         && config.hybrid_decrypt_backend.is_none()
     {
-        let backend =
-            crate::secret::hybrid::select(&config.resolved_age_identities(), None).await?;
+        let backend = crate::secret::hybrid::select(&config.decryption_identities()?, None).await?;
         config.hybrid_decrypt_backend = Some(
             match backend {
                 crate::secret::BackendKind::Gpg => "gpg",

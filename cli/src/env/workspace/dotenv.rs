@@ -3,10 +3,10 @@ use super::WORKSPACE_FORMAT_VERSION;
 use super::{
     BTreeMap, BTreeSet, Config, Context, DocumentMut, ENV_SOURCE_FORMAT_VERSION,
     EnvWorkspaceExportFormat, Path, PathBuf, Result, WORKSPACE_FILE, Zeroizing,
-    absolute_from_current, atomic_write, atomic_write_new, atomic_write_private,
-    atomic_write_private_new, bail, compile_export_sources, find_workspace_optional,
-    load_workspace, local_cache, resolve_sources, validate_mode, value,
+    absolute_from_current, bail, compile_export_sources, find_workspace_optional, load_workspace,
+    local_cache, resolve_sources, validate_mode, value,
 };
+use crate::persist::OutputPath;
 
 /// Initialize a workspace by copying conventional dotenv sources into Shine's
 /// explicit TOML source format. The original dotenv files are never modified.
@@ -77,30 +77,29 @@ pub async fn handle_export(
         Err(error) => return Err(error).context("inspecting export destination"),
     }
 
+    let target = (!dry_run)
+        .then(|| OutputPath::new(config.shine_dir(), &output))
+        .transpose()?;
+    if let Some(target) = &target {
+        anyhow::ensure!(
+            target.resolved == output_entry,
+            "export destination changed; retry"
+        );
+    }
     let values = compile_export_sources(&sources, config, include_secrets && !dry_run).await?;
-    finish_export(
-        values,
-        mode,
-        &output_entry,
-        &output,
-        include_secrets,
-        force,
-        dry_run,
-    )
-    .await
+    finish_export(values, mode, target, &output, include_secrets, force).await
 }
 
 pub(super) async fn finish_export(
     values: super::SensitiveValues,
     mode: &str,
-    output: &Path,
+    target: Option<OutputPath>,
     display_path: &Path,
     include_secrets: bool,
     force: bool,
-    dry_run: bool,
 ) -> Result<()> {
     let contents = render_dotenv(&values)?;
-    if dry_run {
+    let Some(target) = target else {
         println!(
             "Would export {} non-secret variable(s) for mode {mode} to {:?}. Secrets were not decrypted or counted{}",
             values.len(),
@@ -111,39 +110,34 @@ pub(super) async fn finish_export(
                 "."
             }
         );
-    } else {
-        let write_result = match (force, include_secrets) {
-            (false, true) => atomic_write_private_new(output, contents.as_bytes()).await,
-            (false, false) => atomic_write_new(output, contents.as_bytes()).await,
-            (true, true) => atomic_write_private(output, contents.as_bytes()).await,
-            (true, false) => atomic_write(output, contents.as_bytes()).await,
-        };
-        if let Err(error) = write_result {
-            if !force
-                && error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
-            {
-                bail!(
-                    "{:?} already exists; rerun with --force to replace it",
-                    display_path.to_string_lossy()
-                );
-            }
-            return Err(error);
+        return Ok(());
+    };
+    let write_result = target.write(contents, force, include_secrets).await;
+    if let Err(error) = write_result {
+        if !force
+            && error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
+        {
+            bail!(
+                "{:?} already exists; rerun with --force to replace it",
+                display_path.to_string_lossy()
+            );
         }
-        println!(
-            "Exported {} variables for mode {mode} to {:?}{}",
-            values.len(),
-            display_path.to_string_lossy(),
-            if include_secrets {
-                " (including secrets)"
-            } else {
-                ""
-            }
-        );
+        return Err(error);
+    }
+    println!(
+        "Exported {} variables for mode {mode} to {:?}{}",
+        values.len(),
+        display_path.to_string_lossy(),
         if include_secrets {
-            eprintln!("Warning: the exported file contains plaintext secrets; do not commit it.");
+            " (including secrets)"
+        } else {
+            ""
         }
+    );
+    if include_secrets {
+        eprintln!("Warning: the exported file contains plaintext secrets; do not commit it.");
     }
     Ok(())
 }
@@ -287,8 +281,16 @@ pub(super) async fn init_from_dotenv_at(
         }
     }
 
-    for (path, contents) in &planned {
-        let display = path.strip_prefix(root).unwrap_or(path).display();
+    let mut targets = Vec::new();
+    if !dry_run {
+        let state = crate::config::early_runtime_dir()?;
+        for (path, _) in &planned {
+            targets.push(OutputPath::new(&state, path)?);
+        }
+    }
+    let mut targets = targets.into_iter();
+    for (path, contents) in planned {
+        let display = path.strip_prefix(root).unwrap_or(&path).display();
         if dry_run {
             println!(
                 "Would {} {display}",
@@ -299,11 +301,10 @@ pub(super) async fn init_from_dotenv_at(
                 }
             );
         } else {
-            let result = if force {
-                atomic_write_private(path, contents.as_bytes()).await
-            } else {
-                atomic_write_private_new(path, contents.as_bytes()).await
-            };
+            let target = targets.next().context("missing import destination")?;
+            let result = target
+                .write(Zeroizing::new(contents.into_bytes()), force, true)
+                .await;
             if let Err(error) = result {
                 if !force
                     && error

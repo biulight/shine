@@ -32,6 +32,11 @@ An overlay overrides matching paths and inherits the rest from its base. A full 
 Check `Preset Source` and `Presets Overlay` in command output to confirm which files Shine is using.
 Replace example paths and `<PATH>` with your own directory; quote paths containing spaces.
 
+If Shine warns that the default `$SHINE_CONFIG_DIR/presets/` may contain an old cache,
+check the files first. Set `SHINE_PRESETS` to the source root you intend to use for both
+review and installation. Grants for an explicitly selected directory do not carry over
+to implicit App or Shell code, even at the same path.
+
 ## Override selected files with an overlay
 
 To customize a built-in category, create an overlay directory, copy the category, and link it.
@@ -59,7 +64,8 @@ shine preset overlay unlink
 ```
 
 Unlink removes the user setting and keeps the source files. The managed mirror directory
-remains reserved. Use a separate directory for a writable overlay.
+remains reserved. For development trust, keep the Git overlay linked or use a separate
+checkout. Selecting a detached mirror through `SHINE_PRESETS` cannot grant development trust.
 
 ### Mirror an overlay from Git
 
@@ -77,6 +83,22 @@ extra files. Edit and push changes from a separate checkout, then run `shine pre
 device. Use a manually linked overlay if you need to keep local edits. Without `--branch`, Shine
 follows the remote's default branch. If Shine reports an unexpected directory at the mirror path,
 move it aside before retrying.
+
+To change repositories or branches, repeat `shine preset overlay link --git` with the new
+selection. If an installed command points directly into the mirror, uninstall that command
+first and reinstall it after switching. Shine keeps the previous checkout at the path it
+prints. Check it for local files before deleting it.
+
+If Shine reports an interrupted switch, run `shine preset pull` on its own in the same
+runtime. This invocation only recovers the selection saved in your user configuration.
+Check `shine preset overlay info` and the preserved copy before running the command again
+to synchronize. If recovery reports a conflict, keep the mirror and its sibling directories
+intact for inspection.
+
+If Shine cannot verify the checkout, confirm the selection with `shine preset overlay info`,
+then run `shine preset pull`. This also applies when Shine cannot load the mirror’s
+`shine.env.toml` because the checkout is unverified. Review affected grants
+with `shine trust inspect <TARGET>` before authorizing the new source.
 
 ## Export the complete preset collection
 
@@ -347,6 +369,12 @@ After installation, invoke `my-tool`, without the source-file extension. Every d
 in `PATH`, plus `shine` when using input injection. Shine does not install Bun; external categories
 may use [locked packages](#use-locked-packages-in-external-bun-presets).
 
+If a project still declares the old `presets_overlay_dir`, Bun launchers with declared
+inputs stop when a value would come from outside the project. Check both `SERVICE_TOKEN`
+and `SERVICE_TOKEN_SECRET` with `shine env explain`. An encrypted user value can take
+precedence over project plaintext. The same check applies to a manual `env run --no-workspace`
+with `--with` and the same `bun --no-install` or `bun --install=fallback` script invocation.
+
 Supported entry types and command fields are listed in the
 [runtime](../reference/preset-configuration.md#runtimes) and [Shell](../reference/preset-configuration.md#shell) references.
 
@@ -489,7 +517,9 @@ Targets are `app/<CATEGORY>`, `shell/<CATEGORY>/<COMMAND>`, `sys/<ITEM>`, or
 Snapshot trust requires renewed review when category files, metadata, source layers, or executable
 permissions change. It does not verify external dependencies, interpreters, tools, or downloads.
 Development trust also accepts future code changes from the selected local source. A source move,
-new target, or new capability requires another grant. Use it only if you accept that scope;
+new target, or new capability requires another grant. For a managed Git overlay, development
+trust follows updates to the selected URL and branch. Changing either requires a fresh review
+for code using that overlay. Use development trust only if you accept that scope.
 Shell live mode requires it. Choose snapshot mode if you want to review each update.
 
 Explicit `info`/`update --run-generators` also requires persistent trust. For one-operation

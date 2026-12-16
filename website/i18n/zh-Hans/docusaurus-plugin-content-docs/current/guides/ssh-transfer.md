@@ -35,6 +35,9 @@ sidebar_position: 6
 Windows 可以作为本机端发起这种传输会话。Windows 作为远端时需改用下文的
 `--remote-shell windows` 模式，该模式只转发环境，不提供文件传输。
 
+目标路径要放在接收端的托管预设镜像之外，`--force` 也不能绕过此限制。下载时检查本机目标，上传时检查远端目标。
+如果通配符或目录传输可能写入镜像，请另选独立的接收目录，例如 `./downloaded/`。
+
 传输中断时，已经复制的文件不会自动回滚。重试前请检查两端文件。
 
 ## 从远端下载到本机
@@ -59,7 +62,7 @@ SSH 目标直接使用 IPv6 地址时，为兼容系统 rsync，传输会使用 
 使用 rsync 时，在输入的命令中为含空格的路径和通配模式加引号：
 
 ```bash
-shine local download './build output/*.log'
+shine local download './build output/*.log' ./downloaded/
 shine local upload './release notes.txt' '/tmp/release files'
 ```
 
@@ -132,9 +135,9 @@ Shine 参数都放在 SSH 目标前。需要释放密钥时，使用 `--secret-b
 （`--secret-broker-inspect`）和录入模式（`--secret-broker-enroll`）使用独立会话，三者不能组合。
 所有 Broker 模式都要求 macOS/Linux（POSIX）远端，不能与 `--remote-shell windows` 同用。
 
-如果 `--secret-broker` 提示旧项目覆盖了身份设置，请检查本地项目 `shine.config.toml` 中的
-`age_identity` 和 `age_identities`。先核实用户配置中的身份，再移除过时的覆盖项，空列表也要核对。
-仅处理 Workspace 或文件请求的会话同样需要检查。
+`--secret-broker` 启动会话前可能要求你[核对本机身份路径](environment.md#升级后核对身份路径)，
+即使会话只处理 Workspace 或文件请求、没有指定映射也一样。确认路径不会授权释放凭据。
+无人值守启动前请先处理身份设置。
 
 下文按任务给出示例，完整选项见 `shine ssh --help`。
 

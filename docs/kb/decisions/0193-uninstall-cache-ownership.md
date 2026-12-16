@@ -23,5 +23,5 @@ installed snapshot workflow. Never recursively purge the preset root.
 ## Consequences
 
 Leftover files may require manual review. Do not restore project discovery to determine
-cache ownership. Wider historical ownership and safe reuse on installation or upgrade
-remain part of the [source migration](../../shine-3.0-prd.md#来源选择与历史目录归属).
+cache ownership. [ADR 0195](0195-preset-cache-write-ownership.md) extends these
+checks to installation and upgrade, including shared Shell snapshots.

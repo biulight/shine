@@ -1,6 +1,6 @@
 # 0010 — shine-managed Git overlay is a depth-1 force-mirror
 
-- **Status**: accepted
+- **Status** Accepted. [ADR 0196](0196-implicit-code-and-managed-overlay-trust.md) supersedes the relinking sequence.
 - **Evidence**: `cli/src/config/mod.rs` (`presets_overlay_git`, `managed_overlay_dir`,
   `overlay_git_source`, `active_presets_overlay_dir`), `cli/src/git_pull.rs`
   (`sync_managed_overlay`), `cli/src/preset_commands.rs` (`shine preset overlay link --git`)

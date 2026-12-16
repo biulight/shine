@@ -6,8 +6,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         selection: &Option<crate::runtime::ShellTarget<'_>>,
         manifest: &ShellManifest,
+        mixed: bool,
         planning: &mut ShellPlanning,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<String>> {
         let ShellPlanning {
             state,
             permissions,
@@ -15,105 +16,76 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             typed_launcher_transaction,
             ..
         } = planning;
-        let mut legacy_categories = self
-            .shell_categories_or_missing(selection.as_ref().map(|target| target.category))?
-            .into_iter()
-            .filter(|category| {
-                selection
-                    .as_ref()
-                    .is_none_or(|target| target.category == category.name)
-            })
-            .collect::<Vec<_>>();
-        if let Some(command) = selection.as_ref().and_then(|target| target.command) {
-            for category in &mut legacy_categories {
-                category.files.retain(|file| file.command_name == command);
-            }
-        }
-        for category in &legacy_categories {
-            for file in &category.files {
-                let target = format!("shell/{}/{}", category.name, file.command_name);
-                if manifest.find(&target).is_some() {
-                    continue;
-                }
-                let roots = crate::runtime::shell::planned_shell_managed_roots(
-                    self.context(),
-                    &category.name,
-                );
-                let probe = probe_managed_command_with_host(
+        let mut removals = BTreeSet::new();
+        for (category, command, probe) in self
+            .legacy_shell_removal_candidates(*selection, manifest, mixed)
+            .await?
+        {
+            let target = format!("shell/{category}/{command}");
+            let mut rollback_occupied = false;
+            for (index, resource) in probe.resources.iter().enumerate() {
+                let destination = resource.destination();
+                let rollback = managed_file_rollback_path(destination);
+                capture_path_state(
                     self.host(),
-                    &self.context().bin_dir,
-                    std::ffi::OsStr::new(&file.command_name),
-                    &roots,
+                    state,
+                    format!("legacy-launcher:{target}:{index}"),
+                    destination,
                 )
                 .await?;
-                if probe.resources.is_empty() && probe.conflicts.is_empty() {
-                    continue;
-                }
-                let mut rollback_occupied = false;
-                for (index, resource) in probe.resources.iter().enumerate() {
+                capture_path_state(
+                    self.host(),
+                    state,
+                    format!("legacy-launcher-rollback:{target}:{index}"),
+                    &rollback,
+                )
+                .await?;
+                rollback_occupied |= path_exists(self.host(), &rollback).await?;
+            }
+            let action = if !probe.conflicts.is_empty() {
+                PlanActionV1::Preserve
+            } else if rollback_occupied {
+                PlanActionV1::Blocked
+            } else {
+                *typed_launcher_transaction = true;
+                for resource in &probe.resources {
                     let destination = resource.destination();
                     let rollback = managed_file_rollback_path(destination);
-                    capture_path_state(
-                        self.host(),
-                        state,
-                        format!("legacy-launcher:{target}:{index}"),
-                        destination,
-                    )
-                    .await?;
-                    capture_path_state(
-                        self.host(),
-                        state,
-                        format!("legacy-launcher-rollback:{target}:{index}"),
-                        &rollback,
-                    )
-                    .await?;
-                    rollback_occupied |= path_exists(self.host(), &rollback).await?;
-                }
-                let action = if !probe.conflicts.is_empty() {
-                    PlanActionV1::Preserve
-                } else if rollback_occupied {
-                    PlanActionV1::Blocked
-                } else {
-                    *typed_launcher_transaction = true;
-                    for resource in &probe.resources {
-                        let destination = resource.destination();
-                        let rollback = managed_file_rollback_path(destination);
-                        for (access, path) in [
-                            (FilesystemAccessV1::Remove, destination),
-                            (FilesystemAccessV1::Write, rollback.as_path()),
-                            (FilesystemAccessV1::Remove, rollback.as_path()),
-                        ] {
-                            permissions.implicit_for(
-                                PermissionV1::Filesystem {
-                                    access,
-                                    path: review_path(self.context(), path),
-                                },
-                                if path == rollback.as_path() {
-                                    FilesystemPurposeV1::Recovery
-                                } else {
-                                    FilesystemPurposeV1::Installation
-                                },
-                                &target,
-                            );
-                        }
+                    for (access, path) in [
+                        (FilesystemAccessV1::Remove, destination),
+                        (FilesystemAccessV1::Write, rollback.as_path()),
+                        (FilesystemAccessV1::Remove, rollback.as_path()),
+                    ] {
+                        permissions.implicit_for(
+                            PermissionV1::Filesystem {
+                                access,
+                                path: review_path(self.context(), path),
+                            },
+                            if path == rollback.as_path() {
+                                FilesystemPurposeV1::Recovery
+                            } else {
+                                FilesystemPurposeV1::Installation
+                            },
+                            &target,
+                        );
                     }
-                    PlanActionV1::Remove
-                };
-                steps.push(
-                    PlanStepV1::new(&target, None::<String>, action).with_diagnostic_code(
-                        if !probe.conflicts.is_empty() {
-                            "shell_foreign_launcher_preserved"
-                        } else if rollback_occupied {
-                            "shell_launcher_rollback_occupied"
-                        } else {
-                            "shell_legacy_launcher_remove_transaction"
-                        },
-                    ),
-                );
-            }
+                }
+                removals.insert(target.clone());
+                PlanActionV1::Remove
+            };
+            steps.push(
+                PlanStepV1::new(&target, None::<String>, action).with_diagnostic_code(
+                    if !probe.conflicts.is_empty() {
+                        "shell_foreign_launcher_preserved"
+                    } else if rollback_occupied {
+                        "shell_launcher_rollback_occupied"
+                    } else {
+                        "shell_legacy_launcher_remove_transaction"
+                    },
+                ),
+            );
         }
-
-        Ok(())
+        Ok(removals)
     }
 }
 

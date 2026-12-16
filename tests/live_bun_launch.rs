@@ -606,3 +606,62 @@ fn live_bun_powershell_launcher_executes_with_literal_state_path() {
         );
     }
 }
+
+#[test]
+fn stage3_bun_declared_values_do_not_inherit_personal_values_from_a_retired_overlay() {
+    let f = Fixture::new(true);
+    fs::remove_file(f.root.join("project/shine.env.toml")).unwrap();
+    let marker = f.root.join("project/shine.config.toml");
+    fs::write(&marker, "presets_overlay_dir='gone'\n").unwrap();
+    let direct = |policy: &str| {
+        f.shine()
+            .current_dir(f.root.join("project"))
+            .args([
+                "env",
+                "run",
+                "--no-workspace",
+                "--with",
+                "TOKEN=ALIAS",
+                "--",
+                "bun",
+                policy,
+            ])
+            .arg(f.state.join("presets/shell/demo/run.ts"))
+            .output()
+            .unwrap()
+    };
+    for out in [
+        f.launcher().output().unwrap(),
+        direct("--no-install"),
+        direct("--install=fallback"),
+    ] {
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains("legacy project overlay"),
+            "{out:?}"
+        );
+    }
+    assert!(f.assert_ok(direct("--one-off")).contains("token=installed"));
+    fs::write(
+        &marker,
+        "presets_overlay_dir='gone'\n[env]\nTOKEN='project'\n",
+    )
+    .unwrap();
+    assert!(f.launch_ok().contains("token=project"));
+    assert!(
+        f.assert_ok(direct("--no-install"))
+            .contains("token=project")
+    );
+    let user = f.state.join("config.toml");
+    let original = fs::read_to_string(&user).unwrap();
+    fs::write(user, format!("{original}\nTOKEN_SECRET='YQ=='\n")).unwrap();
+    for out in [f.launcher().output().unwrap(), direct("--no-install")] {
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains("legacy project overlay"),
+            "{out:?}"
+        );
+    }
+}

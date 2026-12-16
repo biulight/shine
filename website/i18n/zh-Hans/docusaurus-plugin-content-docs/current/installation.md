@@ -148,8 +148,8 @@ cargo install shine-cli
 
 ## 安装额外的 Shine 副本
 
-使用 `shine self install --dest <PATH>`（`<PATH>` 为目标可执行文件路径，例如 `~/bin/shine`）将 Shine 安装到另一个位置。如果打算从这个副本运行
-`shine self upgrade`，建议选择当前用户可写的目录。如需通过命令名运行该副本，请将其所在目录加入 `PATH`。
+使用 `shine self install --dest <PATH>`（`<PATH>` 为目标可执行文件路径，例如 `~/bin/shine`）将 Shine 安装到另一个位置。
+请选择托管预设镜像以外的可写目录，即使镜像已解除链接也一样。如需通过命令名运行该副本，请将其所在目录加入 `PATH`。
 
 Shine 将目标路径记录在所选用户配置的 `config.toml` 中。从任何目录自升级都会同步这个副本。
 如果旧版只在项目的 `shine.config.toml` 中记录了路径，请从另一份 Shine 可执行文件运行

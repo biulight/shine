@@ -1,5 +1,5 @@
 //! Only copies actually published by self install have binary removal authority.
-use crate::{config::Config, output::escape_controls};
+use crate::{config::Config, output::escape_controls, persist::OutputPath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,10 +28,19 @@ struct Copies {
     copies: Vec<CopyReceipt>,
 }
 
+pub(super) fn check_paths(config: &Config) -> Result<OutputPath> {
+    let state = config.shine_dir();
+    OutputPath::new(state, &state.join(FILE))?;
+    let lock = OutputPath::new(state, &state.join("self-install.lock"))?;
+    crate::persist::check_lock_file(&lock.resolved, "self-install")?;
+    Ok(lock)
+}
+
 pub(super) async fn lock(config: &Config) -> Result<PrivilegedOperationGuard> {
-    RealHost
-        .acquire_operation_lock(&config.shine_dir().join("self-install.lock"))
-        .await
+    let path = check_paths(config)?;
+    let guard = RealHost.acquire_operation_lock(&path.resolved).await?;
+    path.verify()?;
+    Ok(guard)
 }
 
 fn digest(file: &mut File) -> Result<String> {
@@ -241,6 +250,7 @@ pub(super) fn owned_upgrade_path(config: &Config, running: &Path) -> Result<Opti
 }
 
 pub(super) async fn record(config: &Config, src: &Path, dest: &Path) -> Result<()> {
+    let destination = OutputPath::new(config.shine_dir(), dest)?;
     let mut copies = load(config)?;
     let copy = observe(dest)?.context("installed program disappeared")?;
     ensure!(
@@ -249,9 +259,16 @@ pub(super) async fn record(config: &Config, src: &Path, dest: &Path) -> Result<(
     );
     copies.retain(|c| c.path != copy.path && c.canonical != copy.canonical);
     copies.push(copy);
-    crate::persist::atomic_write_private(
-        &config.shine_dir().join(FILE),
-        &serde_json::to_vec(&Copies { version: 1, copies })?,
+    let output = OutputPath::new(config.shine_dir(), &config.shine_dir().join(FILE))?;
+    crate::persist::write_checked(
+        &output.resolved.clone(),
+        serde_json::to_vec(&Copies { version: 1, copies })?,
+        true,
+        true,
+        move || {
+            destination.verify()?;
+            output.verify()
+        },
     )
     .await
 }
@@ -317,6 +334,22 @@ pub(super) fn verify(copies: &[CopyReceipt]) -> Result<Vec<PathBuf>> {
     Ok(protected)
 }
 
+// A copy removed manually leaves a receipt to retire, but no program to unlink.
+pub(super) fn removal_target(config: &Config, copy: &CopyReceipt) -> Result<Option<OutputPath>> {
+    match std::fs::symlink_metadata(&copy.path) {
+        Ok(_) => OutputPath::new(config.shine_dir(), &copy.path)
+            .with_context(|| {
+                format!(
+                    "cannot remove recorded program {}",
+                    escape_controls(&copy.path.display().to_string())
+                )
+            })
+            .map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn remove(config: &Config, copies: &[CopyReceipt]) -> Result<()> {
     ensure!(
         load(config)? == copies,
@@ -325,10 +358,16 @@ pub(super) fn remove(config: &Config, copies: &[CopyReceipt]) -> Result<()> {
     let running = std::env::current_exe()?.canonicalize()?;
     let mut ordered = copies.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|copy| copy.canonical == running);
-    for receipt in ordered {
+    let outputs = ordered
+        .iter()
+        .map(|copy| removal_target(config, copy))
+        .collect::<Result<Vec<_>>>()?;
+    for (receipt, output) in ordered.into_iter().zip(outputs) {
         if let Some(current) = observe(&receipt.path)? {
             ensure!(&current == receipt, "installed program changed; retry");
-            std::fs::remove_file(&receipt.path).with_context(|| {
+            let output = output.context("installed program reappeared; retry")?;
+            output.verify()?;
+            std::fs::remove_file(&output.resolved).with_context(|| {
                 let path = escape_controls(&receipt.path.display().to_string());
                 if cfg!(windows) {
                     format!("could not remove {path}; close running instances and retry from another Shine copy with the same configuration")
@@ -339,7 +378,9 @@ pub(super) fn remove(config: &Config, copies: &[CopyReceipt]) -> Result<()> {
         }
     }
     if !copies.is_empty() {
-        std::fs::remove_file(config.shine_dir().join(FILE))?;
+        std::fs::remove_file(
+            OutputPath::new(config.shine_dir(), &config.shine_dir().join(FILE))?.resolved,
+        )?;
     }
     Ok(())
 }

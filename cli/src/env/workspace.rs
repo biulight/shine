@@ -19,7 +19,7 @@ use compilation::compile_captured_sources;
 use compilation::compile_export_sources;
 #[cfg(test)]
 use compilation::compile_source_layers;
-use compilation::involves_hybrid;
+use compilation::preflight_sources;
 use compilation::snapshot_input_hash;
 #[cfg(test)]
 use dotenv::dotenv_modes;
@@ -49,9 +49,9 @@ pub use run::handle_run;
 use run::load_run_values_effective;
 #[cfg(test)]
 use run::merge_explicit;
-pub(super) use run::resolve_explicit_values;
 #[cfg(test)]
 use run::run_command;
+pub(super) use run::{check_declared_bun, resolve_explicit_values};
 pub use sealing::handle_seal;
 #[cfg(test)]
 use sealing::replace_sealed_file;
@@ -67,9 +67,6 @@ pub(super) use values::SensitiveValues;
 
 use super::broker::{SourceSnapshot, WorkspaceSnapshot};
 use crate::commands::EnvWorkspaceExportFormat;
-use crate::persist::{
-    atomic_write, atomic_write_new, atomic_write_private, atomic_write_private_new,
-};
 use crate::secret::{BackendKind, EncryptRecipients};
 use crate::{config::Config, secret};
 use anyhow::{Context, Result, bail};

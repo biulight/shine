@@ -76,7 +76,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                             receipt: resource.receipt,
                         });
                     }
-                    save_manifest_with_host(&self.host, &self.context.shine_dir, manifest).await?;
+                    self.check_mirror_paths(&self.pending_sys_file_paths().await?)
+                        .await?;
+                    save_manifest_with_host(&self.io(), &self.context.shine_dir, manifest).await?;
                 }
             }
             Err(error) => {

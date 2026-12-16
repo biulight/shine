@@ -2,6 +2,36 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    // A newly staged external snapshot has no published source mode yet.
+    // Keep rendered values private and preserve the captured executable intent.
+    pub(in crate::runtime) async fn shell_rendered_mode(
+        &self,
+        logical: &str,
+        source: &Path,
+    ) -> Option<u32> {
+        if self.context().is_external_presets
+            && self.context().external_shell_mode == ExternalShellMode::Snapshot
+        {
+            return cfg!(unix).then_some(
+                if self
+                    .presets()
+                    .file(logical)
+                    .is_some_and(|file| file.executable)
+                {
+                    0o100700
+                } else {
+                    0o100600
+                },
+            );
+        }
+        self.host()
+            .metadata(source)
+            .await
+            .ok()
+            .and_then(|m| m.unix_mode)
+            .or_else(|| cfg!(unix).then_some(0o755))
+    }
+
     pub(in crate::runtime) fn released_shell_outputs<'a>(
         &self,
         manifest: &'a ShellManifest,
@@ -66,6 +96,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 Err(e) => return Err(e.into_anyhow("inspecting Shell output directory")),
             }
         }
+        self.check_mirror_paths(&[destination]).await?;
         // Some directory redirects (e.g. junctions) can be reported as directories.
         let expected = directory_identity(self.host(), state)
             .await?
@@ -118,6 +149,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         &self,
         categories: &[ShellCategory],
         manifest_before: &ShellManifest,
+        cache_receipts: &BTreeMap<String, ShellManifestEntry>,
         overwrite_embedded: bool,
     ) -> Result<(Vec<ShellRenderedFileReplacement>, ShellTemplateReport)> {
         let mut replacements = BTreeMap::<PathBuf, ShellRenderedFileReplacement>::new();
@@ -143,15 +175,14 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                         continue;
                     };
                     let content =
-                        self.host().read(&source).await.map_err(|error| {
-                            error.into_anyhow("reading Shell rendered-file source")
-                        })?;
-                    let mode = self
-                        .host()
-                        .metadata(&source)
-                        .await
-                        .ok()
-                        .and_then(|metadata| metadata.unix_mode);
+                        if self.context().external_shell_mode == ExternalShellMode::Snapshot {
+                            desired.to_vec()
+                        } else {
+                            self.host().read(&source).await.map_err(|error| {
+                                error.into_anyhow("reading Shell rendered-file source")
+                            })?
+                        };
+                    let mode = self.shell_rendered_mode(&logical, &source).await;
                     (content, mode, transforms)
                 } else {
                     let (content, mode) = self
@@ -178,16 +209,27 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     let bytes = self.host().read(&destination).await.map_err(|error| {
                         error.into_anyhow("reading current Shell rendered file")
                     })?;
-                    if bytes == rendered && metadata.unix_mode == unix_mode {
+                    if bytes == rendered
+                        && crate::runtime::shell_action_executor::shell_unix_modes_match(
+                            metadata.unix_mode,
+                            unix_mode,
+                        )
+                    {
                         continue;
                     }
                 }
                 let target = format!("shell/{}/{}", category.name, file.command_name);
-                let desired_receipt = if self.context().is_external_presets {
+                let desired_receipt = if self.context().is_external_presets
+                    && self.context().external_shell_mode == ExternalShellMode::Snapshot
+                {
+                    self.desired_shell_manifest_entry(category, file)?
+                } else if self.context().is_external_presets {
                     self.shell_manifest_entry(category, file).await?
                 } else {
-                    self.planned_embedded_shell_manifest_entry(category, file, overwrite_embedded)
-                        .await?
+                    cache_receipts
+                        .get(&target)
+                        .context("missing prepared Shell cache receipt")?
+                        .clone()
                 };
                 let transition = ShellReceiptTransition {
                     target: target.clone(),

@@ -77,7 +77,7 @@ enabled = false
 | `age_identity` | Identity file for `age:` ciphertext; may default to `~/.shine/age/identity.txt` |
 | `age_identities` | Additional identity-file paths, merged after `age_identity` and deduplicated |
 | `[env]` | Values used by templates and shell helpers |
-| `[[env_proxy]]` | Transparent command rule: bare `command`, injected `KEY` or `KEY=ALIAS` list in `with`, and optional `enabled` defaulting to `true` |
+| `[[env_proxy]]` | Wrapper rule with bare `command`, `KEY` or `KEY=ALIAS` entries in `with`, and optional `enabled` (defaults to `true`). Enabled wrappers currently stop before launch |
 
 For legacy `gpg_key_id`, `[env.encryption].recipient`, or `age1se...` recipients, preview changes
 with `shine state migrate --dry-run`, then run `shine state migrate` after review. Ordinary reads
@@ -105,10 +105,11 @@ or put grants in project configuration.
 | List existing grants | `shine trust list` |
 | Revoke trust for a target | `shine trust revoke app/example` |
 
-A snapshot grant covers the target’s entire preset category and its reviewed target, source, and
-capabilities; changes require review again. `--development` allows future code edits from the displayed local source, while
-changes to the target, capabilities, or source directory/layer still need authorization. It does
-not provide ongoing code review or replace the plan shown before each operation.
+A snapshot grant covers the entire preset category and its reviewed target, source layers and
+capabilities. Changes require review again. `--development` allows future code edits from the
+displayed local source. Review the grant again if the target, capability, source layer or physical
+directory changes, including when a parent link points elsewhere. For a managed Git overlay, a
+different repository or selected branch also requires review. Always check the operation plan.
 
 The `preset` target covers currently active targets, not future additions. Old grants may require
 renewed review even if they remain listed and can be revoked. Retired `allow_app_hooks` and
@@ -140,11 +141,21 @@ DETAILED_VALUE = { value = "example", description = "Example value used by build
 ## Project configuration
 
 Commands that need project values search upward for the nearest `shine.config.toml`.
-If it cannot be read, repair it before retrying. Preset management, shared templates and
-installation use user settings even inside a project. Relative configuration paths start
-at the directory containing the file that declares them.
+If it cannot be read, repair it before retrying. Run `shine init` outside an existing
+project to create this file with an empty `[env]` table. Any `shine.env.toml` already in
+that directory starts supplying project values.
 
-Only the user `config.toml` can authorize a proxy mapping. A single disabled project
+Use `[env]` for project values. Set `secret_backend`, `age_recipients` and `gpg_recipients`
+at the top level, before `[env]`. Preset sources, overlays, shared templates and installation
+settings such as `external_shell_mode`, `app_default_dest_root` and `self_install_dest`
+come from user settings. Check old scripts before running them. `shine preset link` and
+`shine preset unlink` change user settings even inside a project.
+
+If the project used its own overlay, check `shine env explain KEY` for each credential
+and its `KEY_SECRET` counterpart. Set the intended project values before removing the
+obsolete overlay setting to avoid falling back to personal credentials.
+
+A mapping in the user `config.toml` alone cannot authorize automatic injection. A single disabled project
 `[[env_proxy]]` entry keeps injection off. An enabled legacy project entry or duplicate
 rules can block that command. Run `shine env proxy list` from the project and
 [review the wrapper and rules](../guides/environment.md#install-a-transparent-wrapper-for-fixed-credential-variables)
@@ -159,15 +170,18 @@ Shine resolves relative `--config-dir`, `SHINE_CONFIG_DIR` and `SHINE_PRESETS` p
 invoke it. Child processes inherit absolute paths. A task with `--cwd` keeps those paths while
 nested Shine commands discover the project in the task's working directory.
 
-An explicit `--config-dir` overrides `SHINE_CONFIG_DIR` for that invocation. In the rules below,
-`SHINE_CONFIG_DIR` refers to the selected directory, including one supplied through `--config-dir`.
-It changes the global configuration and runtime root. For preset management and completion,
-Shine selects the first applicable source in this order.
+Shine uses `--config-dir` first, then `SHINE_CONFIG_DIR`, then `~/.shine` to locate your
+user configuration and state. Preset management and completion select the first applicable
+base source in this order.
 
 1. `SHINE_PRESETS` for this invocation
-2. `$SHINE_CONFIG_DIR/presets/` when a runtime directory is specified
-3. `presets_dir` from the user's `config.toml`
-4. Built-in presets
+2. `presets_dir` from the selected user `config.toml`, relative to that file's directory
+3. The `presets/` subdirectory of a custom runtime, which may be empty or absent
+4. Built-in presets for `~/.shine`, even when you select that directory explicitly
+
+If an explicit source is missing, restore it or change the selection. Shine does not fall
+back to another source. To keep using your own files in `~/.shine/presets/`, review them
+and select that directory explicitly with `shine preset link ~/.shine/presets`.
 
 An external preset or overlay root may be a symbolic link; changing its destination requires
 review again. Broken root links are errors. Links inside the preset tree are not included;
@@ -196,7 +210,7 @@ edit `~/.shine/overlay/` directly.
 ## Environment value precedence
 
 Shared templates use layers 1–4. Execution commands such as `shine env get` also use
-layers 5–6. A legacy project overlay can still replace layer 2 for execution.
+layers 5–6. Only the user overlay supplies layer 2.
 Later layers override earlier values.
 
 1. built-in defaults (runtime fallback only);

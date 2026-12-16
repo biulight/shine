@@ -122,7 +122,8 @@ pub async fn validate_env_override_file(path: &Path) -> Result<()> {
 /// `description` of a `{ value, description }` entry being updated. Creates the
 /// file (and its parent directory) if it doesn't exist yet.
 pub async fn write_env_override_entry(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
-    let _guard = super::env_write::lock_target(path).await?;
+    let output = super::env_write::ConfigTarget::new(&super::early_runtime_dir()?, path)?;
+    let _guard = output.lock().await?;
     let input = super::ConfigInput::capture(path).await?;
     let existing = input.contents.unwrap_or_default();
     let mut target: toml::Table = if existing.is_empty() {
@@ -159,15 +160,8 @@ pub async fn write_env_override_entry(path: &Path, key: &str, value: Option<&str
         doc.to_string()
     };
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await.with_context(|| {
-            format!(
-                "creating {}",
-                escape_controls(&parent.display().to_string())
-            )
-        })?;
-    }
-    crate::persist::atomic_write_private(path, new_content.as_bytes())
+    output
+        .write(new_content.into_bytes(), true)
         .await
         .with_context(|| format!("writing {}", escape_controls(&path.display().to_string())))
 }

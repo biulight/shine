@@ -84,7 +84,8 @@ impl Config {
 
     async fn write_table(&self, new_table: toml::Table) -> Result<()> {
         let config_path = self.resolve_config_path_for_save().await?;
-        let _guard = super::env_write::lock_target(&config_path).await?;
+        let target = super::env_write::ConfigTarget::new(self.shine_dir(), &config_path)?;
+        let _guard = target.lock().await?;
         // Validate and parse the same regular-file preimage under the shared lock.
         let current = super::ConfigInput::capture(&config_path).await?;
         if let Some(input) = self
@@ -109,7 +110,8 @@ impl Config {
             toml::to_string_pretty(&new_table).context("Failed to serialize config")?
         };
 
-        crate::persist::atomic_write_private(&config_path, toml_str.as_bytes())
+        target
+            .write(toml_str.into_bytes(), true)
             .await
             .with_context(|| format!("Failed to write config to {config_path:?}"))?;
 
@@ -117,6 +119,10 @@ impl Config {
     }
 
     pub(super) fn serialize_table_for_save(&self) -> Result<toml::Table> {
+        anyhow::ensure!(
+            !self.is_project_config(),
+            "project settings require a directed edit; use shine env set or shine env delete"
+        );
         let table = self.serialize_effective_table()?;
         let mut sparse = if let Some(state) = &self.save_state {
             let mut sparse = state.original.clone();
@@ -139,17 +145,6 @@ impl Config {
                 }
             }
         }
-        if self.is_project_config {
-            sparse.remove("schema_version");
-            sparse.remove("last_cleared_schema_version");
-            // Executable sys-code permission is intentionally global-only. Never preserve or
-            // materialize it in a project configuration that could authorize its own presets.
-            sparse.remove("allow_app_hooks");
-            sparse.remove("allow_sys_code");
-            sparse.remove("hybrid_decrypt_backend");
-            return Ok(sparse);
-        }
-
         Ok(sparse)
     }
 
@@ -218,6 +213,17 @@ mod tests {
         let content = save_and_read(&config).await;
         fs::remove_dir_all(dir).await.unwrap();
         content
+    }
+
+    #[tokio::test]
+    async fn inactive_mirror_rejects_normal_config_save_before_lock() {
+        let dir = make_temp_dir().await;
+        let mut config = config_in(&dir);
+        config.config_path = dir.join("overlay/sub/shine.config.toml");
+        let error = config.save().await.unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error:#}");
+        assert!(!dir.join("overlay").exists());
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]

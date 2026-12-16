@@ -17,6 +17,7 @@
 pub mod manifest;
 
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
 use shine_core::runtime::{FileSystemHost, RealHost};
 use std::path::{Path, PathBuf};
 
@@ -42,9 +43,8 @@ pub async fn handle_save(
 
     let cwd = resolve_task_cwd(config, cwd)?;
     // Serialize the whole read/validate/write sequence, not just atomic replacement.
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("tasks.lock"))
-        .await?;
+    let write =
+        crate::persist::RegistryWrite::acquire(config.shine_dir(), manifest::TASKS_FILE).await?;
     let mut manifest = TaskManifest::load(config.shine_dir()).await?;
     if !force && manifest.get(name).is_some() {
         bail!("Task already exists: {name}\n\nUse `--force` to replace it.");
@@ -52,7 +52,7 @@ pub async fn handle_save(
 
     let rendered = render_command(&command);
     manifest.upsert(name, command, cwd.clone());
-    manifest.save(config.shine_dir()).await?;
+    manifest.save_to(write.output()).await?;
 
     println!("{}", colors::green(&format!("Saved task {name}")));
     println!("{rendered}");
@@ -151,9 +151,8 @@ pub async fn handle_info(config: &Config, name: &str) -> Result<()> {
 }
 
 pub async fn handle_delete(config: &Config, name: &str) -> Result<()> {
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("tasks.lock"))
-        .await?;
+    let write =
+        crate::persist::RegistryWrite::acquire(config.shine_dir(), manifest::TASKS_FILE).await?;
     let mut manifest = TaskManifest::load(config.shine_dir()).await?;
     if !manifest.remove(name) {
         bail!(
@@ -161,7 +160,7 @@ pub async fn handle_delete(config: &Config, name: &str) -> Result<()> {
             escape_controls(name)
         );
     }
-    manifest.save(config.shine_dir()).await?;
+    manifest.save_to(write.output()).await?;
     println!(
         "{}",
         colors::green(&format!("Deleted task {}", escape_controls(name)))

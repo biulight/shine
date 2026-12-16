@@ -2,6 +2,8 @@
 
 **Status** Accepted for Shine 3.0 stage 1. Identity migration applies in stages 3 and 5.
 
+[ADR 0197](0197-source-selection-and-interrupted-rebinds.md) updates base source precedence for 3.0.
+
 ## Decision
 
 Resolve `--config-dir` ahead of `SHINE_CONFIG_DIR`, and resolve `SHINE_PRESETS` independently.

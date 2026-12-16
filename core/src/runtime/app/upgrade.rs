@@ -162,7 +162,7 @@ where
             bail!("approved App update actions were not consumed by lifecycle execution");
         }
         if manifest != original_manifest || !changed.is_empty() {
-            save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
         }
         // A changed receipt alone gives no execution authority. Only dispatch
         // a category's hook list if each indexed hook was reviewed for execution.
@@ -622,8 +622,7 @@ where
             FileUpgradeCompletion::Unjournaled => {}
             FileUpgradeCompletion::JournaledUpdate(execution)
             | FileUpgradeCompletion::JournaledRelocation(execution) => {
-                save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                self.commit_app_managed_file_operation(&execution).await?;
+                self.persist_app_operation(manifest, &execution).await?;
             }
         }
         changed.insert(category_name.to_string());
@@ -873,8 +872,7 @@ where
         if remove {
             manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
-                save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                self.commit_app_managed_file_operation(&execution).await?;
+                self.persist_app_operation(manifest, &execution).await?;
             }
             changed.insert(category_name.to_string());
         } else {

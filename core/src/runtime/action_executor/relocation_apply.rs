@@ -77,7 +77,7 @@ where
         let uses_privilege =
             (previous_present && previous_requires_admin) || desired_requires_admin;
 
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -143,10 +143,10 @@ where
         }
 
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         if previous_present {
             move_app_managed_path(
-                self.host(),
+                &self.io(),
                 &previous_destination,
                 &previous_rollback,
                 previous_requires_admin,
@@ -156,7 +156,7 @@ where
         }
         if let Some(backup) = &previous_backup {
             move_app_managed_path(
-                self.host(),
+                &self.io(),
                 &backup.path,
                 &previous_destination,
                 previous_requires_admin,
@@ -165,7 +165,7 @@ where
             .await?;
         }
         write_app_managed_path(
-            self.host(),
+            &self.io(),
             &desired_destination,
             content,
             desired_requires_admin,
@@ -173,7 +173,7 @@ where
         )
         .await?;
         journal.mark_applied(&action_id)?;
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
 
         Ok(AppOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,
@@ -255,7 +255,7 @@ where
             bail!("managed JSON relocation source does not match the action IR identity");
         }
         let action_id = action.action_id.clone();
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -322,10 +322,10 @@ where
             &desired_managed_keys,
         )?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         if let Some(previous_without_managed) = previous_without_managed {
             move_app_managed_path(
-                self.host(),
+                &self.io(),
                 &previous_destination,
                 &previous_rollback,
                 false,
@@ -333,7 +333,7 @@ where
             )
             .await?;
             write_app_managed_path(
-                self.host(),
+                &self.io(),
                 &previous_destination,
                 &previous_without_managed,
                 false,
@@ -342,7 +342,7 @@ where
             .await?;
             if let Some(mode) = previous_mode {
                 set_app_managed_mode(
-                    self.host(),
+                    &self.io(),
                     &previous_destination,
                     mode,
                     false,
@@ -353,7 +353,7 @@ where
         }
         if let Some(bytes) = desired {
             write_app_managed_path(
-                self.host(),
+                &self.io(),
                 &desired_destination,
                 &bytes,
                 false,
@@ -362,7 +362,7 @@ where
             .await?;
         }
         journal.mark_applied(&action_id)?;
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);
         Ok(AppOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,

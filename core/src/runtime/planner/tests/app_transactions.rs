@@ -1556,6 +1556,8 @@ async fn shared_snapshot_change_requires_trust_for_installed_siblings() {
     let entries = ["a", "b"]
         .into_iter()
         .map(|command| ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: Some(previous.shell_snapshot_digest("demo").unwrap()),
             launcher_format: None,
             launcher_config_dir: None,
 
@@ -1572,7 +1574,12 @@ async fn shared_snapshot_change_requires_trust_for_installed_siblings() {
             transforms: Vec::new(),
             env: Vec::new(),
             needs_source: false,
-            content_hash: 1,
+            content_hash: crate::install::hash_content(
+                previous
+                    .presets()
+                    .get(&format!("shell/demo/{command}.sh"))
+                    .unwrap(),
+            ),
         })
         .collect();
     host.put_file(
@@ -1658,6 +1665,8 @@ async fn rendered_uninstall_preserves_a_file_with_an_unselected_consumer() {
     let entries = ["one", "two"]
         .into_iter()
         .map(|command| ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
 
@@ -1716,6 +1725,8 @@ async fn rendered_uninstall_blocks_an_occupied_rollback_when_destination_is_miss
         toml::to_string(&ShellManifest {
             schema_version: crate::runtime::SHELL_MANIFEST_SCHEMA_VERSION,
             entries: vec![ShellManifestEntry {
+                cache_helpers: Default::default(),
+                snapshot_digest: None,
                 launcher_format: None,
                 launcher_config_dir: None,
 
@@ -2550,7 +2561,33 @@ async fn app_cache_writes_follow_review_and_respect_sys_claims() {
         )
         .await
         .unwrap();
-    assert_eq!(runtime.host().read(&file).await.unwrap(), b"managed");
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"local");
+    let upgrade_plan = runtime
+        .plan_apps(app_request(LifecycleOperation::Upgrade, Some("demo")))
+        .await
+        .unwrap();
+    for plan in [&plan, &upgrade_plan] {
+        assert!(plan.steps.iter().any(|s| s.resource.as_deref()
+            == Some("preset-cache:config.toml")
+            && s.action == PlanActionV1::Preserve));
+        assert!(
+            !plan
+                .permissions
+                .required
+                .contains(&PermissionV1::Filesystem {
+                    access: FilesystemAccessV1::Write,
+                    path: review_path(runtime.context(), &file)
+                })
+        );
+    }
+    upgrade(
+        &runtime,
+        app_request(LifecycleOperation::Upgrade, Some("demo")),
+        &PlanApprovalV1::for_reviewed_plan(&upgrade_plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(runtime.host().read(&file).await.unwrap(), b"local");
     runtime.host().put_file(&file, b"sys".to_vec());
     super::sys::record_sys_file_owner(&runtime, &file).await;
     for request in [
@@ -2593,4 +2630,60 @@ async fn app_cache_cleanup_keeps_nested_overlay_and_unverified_categories() {
         .unwrap();
     assert_eq!(runtime.host().read(&source).await.unwrap(), b"source");
     assert_eq!(runtime.host().read(&other).await.unwrap(), b"cache");
+}
+
+#[tokio::test]
+async fn historical_app_checkout_and_redirected_cache_never_receive_new_files() {
+    for alias in [false, true] {
+        let runtime = runtime(static_copy_app_snapshot(b"managed"));
+        let root = &runtime.context().presets_dir;
+        let checkout = runtime.context().home_dir.join("checkout");
+        if alias {
+            runtime.host().create_dir_all(&checkout).await.unwrap();
+            runtime
+                .host()
+                .symlink(&checkout, &root.join("app"))
+                .await
+                .unwrap();
+        } else {
+            runtime
+                .host()
+                .put_file(root.join(".git/HEAD"), b"checkout".to_vec());
+        }
+        let mut request = app_request(LifecycleOperation::Install, Some("demo"));
+        request.force = true;
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert_plan_diagnostic(&plan, "app_cache_retained_for_unknown_ownership");
+        runtime
+            .install_apps_approved(
+                request,
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &mut crate::runtime::NullObserver,
+                &mut Interaction,
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .host()
+                .metadata(&root.join("app/demo/config.toml"))
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .host()
+                .metadata(&checkout.join("demo/config.toml"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            runtime
+                .host()
+                .read(&runtime.context().home_dir.join(".config/demo/config.toml"))
+                .await
+                .unwrap(),
+            b"managed"
+        );
+    }
 }

@@ -423,7 +423,12 @@ bugs. Check this list before changing the modules named in each entry.
   Snapshot grants bind the complete effective category snapshot, including sorted logical paths,
   bytes, executable intent, and source layers. An explicitly requested development grant may accept content changes
   only while target, capability, physical source-root identity, and source
-  layer still match; Preset content cannot create that grant. Trust grant schemas older than v2 are
+  layer still match. Managed overlays also bind the URL and branch selector for
+  affected development grants. Resolve parent aliases before deriving development
+  identity. Reserved mirror paths cannot grant local development trust through an
+  external base or manual overlay. Implicit App and Shell code cannot inherit explicit
+  grants. Reject ambiguous cache categories before either type of authorization
+  ([ADR 0196](../decisions/0196-implicit-code-and-managed-overlay-trust.md)). Trust grant schemas older than v2 are
   inspection/revocation state only and require a new review before execution.
   Untargeted upgrade includes declarations only from installed App categories, installed Shell
   commands, and recorded managed Sys items; merely available embedded, external, or overlay Presets
@@ -684,10 +689,9 @@ bugs. Check this list before changing the modules named in each entry.
   the Shell lock. They check profile writes against App and Sys receipts and pending file transactions.
   Shell cache transactions check both destination and rollback against App and Sys claims
   during planning, preparation and recovery. App and Sys reserve both entries of pending Shell
-  profile and cache actions. App cache writes follow the reviewed per-file action. App cache
-  cleanup skips overlapping categories based on receipts, recovery paths and overlays at
-  review. Preview and execution keep that decision even after restoring backups and removing
-  receipts. New App targets and their sibling backups cannot enter disposable caches.
+  profile and cache actions. App cache publication requires a reviewed missing file and
+  exclusive creation. Existing entries survive installation, upgrade and removal, including
+  after restoring backups and removing receipts ([ADR 0195](../decisions/0195-preset-cache-write-ownership.md)). New App targets and their sibling backups cannot enter disposable caches.
   App files, secret files and managed Sys targets must stay outside the Shell output directory,
   including directory aliases. Shell validates rendered destinations and rollback siblings below
   the selected state root without consulting other domains ([ADR 0182](../decisions/0182-shell-output-directory.md)).
@@ -929,9 +933,17 @@ bugs. Check this list before changing the modules named in each entry.
   current preset roots change. Empty snapshot receipt-transition sets remain invalid; unrelated
   launchers are never adopted merely because the operation is an upgrade.
 - **An external Shell snapshot is category-owned, and receipt presence is not its commit marker.**
-  `ReplaceShellSnapshot` applies only to approved snapshot-mode selections whose selected commands
-  require no rendering. A current tree in this selection skips direct materialization even if
-  its contents subsequently change. The action binds the whole sorted category tree, deterministic sibling stage and
+  Require an exact installed inventory digest on a category receipt before replacing
+  or removing an existing tree. Receipts claiming that digest must identify a real
+  file in the inventory with the same content hash. Recheck both source roots against
+  cache and snapshot paths in recovery, including rollback and staging siblings. Preserve unknown snapshots on removal. File modes
+  remain a separate transaction check so an upgrade can repair executable bits.
+  `ReplaceShellSnapshot` covers raw and transformed categories. Bind affected sibling
+  receipts and legacy launchers that depend on this snapshot before approval. A
+  compatible launcher without a receipt still requires code review and prevents
+  cleanup while in use. Its presence grants no rights to the tree. A command-scoped
+  plan must stop if replacing the tree would change another installed command's script. A current tree skips direct materialization.
+  The action binds the whole sorted category tree, deterministic sibling stage and
   rollback directories, and all selected command receipt transitions. The journal precedes staging;
   the old tree remains exact rollback material until the selected receipts and a positive
   per-action commit marker are durable. Before that marker, recovery must evaluate launcher actions
@@ -941,7 +953,9 @@ bugs. Check this list before changing the modules named in each entry.
   sentinel blocks do not inherit this proof.
 - **Embedded Shell cache replacement is a category-scoped file-patch transaction.**
   `ReplaceShellCache` contains only files that the established extraction policy will write:
-  missing files, plus differing files during upgrade or under `--replace-managed`. Every entry binds optional previous
+  missing files, plus differing receipt-owned files during upgrade or under `--replace-managed`.
+  Existing scripts need a matching snapshot receipt even for reuse. Helpers need exact
+  path and content evidence for replacement. Every entry binds optional previous
   and required desired hash/mode identity with a distinct canonical same-directory rollback path;
   the action also binds all selected category command receipt transitions and a positive commit
   marker. Before the marker, recovery projects the previous receipt boundary and reverses exact
@@ -953,8 +967,10 @@ bugs. Check this list before changing the modules named in each entry.
 - **A lifecycle-rendered Shell file commits at a file and receipt-set boundary.**
   `ReplaceShellRenderedFile` binds the optional previous and required desired hash/mode identity,
   canonical same-directory `.shine.rollback`, every selected command receipt transition consuming
-  that path, and a positive per-action commit marker. Before the marker, recovery projects those
-  transitions back to the previous manifest boundary before restoring an exact prior file or
+  that path, and a positive per-action commit marker. Create the stage with the reviewed
+  permissions, publish exclusively with the final mode and preserve concurrent creators.
+  Before the marker, recovery projects transitions back to the previous manifest boundary
+  before restoring an exact prior file or
   removing an exact transaction-created file; afterward it preserves the exact desired file and
   cleans only exact rollback. Changed or non-file destinations, occupied/changed rollback paths, or
   conflicting receipts block all recovery. Embedded cache uses its separate file-patch action;
@@ -1132,10 +1148,14 @@ bugs. Check this list before changing the modules named in each entry.
   project destinations, even when they name a receipt-owned copy. Resolve `--dest` relative to the invocation
   cwd before installation and save the absolute path. Config-relative interpretation on reload must
   not redirect later upgrade synchronization to another binary.
+  Reject a reserved executable or synchronization path before release discovery.
+  Recheck the directory after lock waits and version probes. Only clean up a staged
+  program or backup while its file identity still matches.
 
 - **Self uninstall removes program copies last.** Keep pending recovery evidence and persistent
   domain locks. Verify the self-install receipt, file identity and build digest before unlinking
-  a program. Treat other installation channels as a manual handoff ([ADR 0165](../decisions/0165-self-uninstall.md)).
+  a program. An existing copy in the managed mirror blocks cleanup. A missing copy
+  can retire its receipt without touching the mirror. Treat other installation channels as a manual handoff ([ADR 0165](../decisions/0165-self-uninstall.md)).
 
 - **Trust store mutations serialize the entire read/modify/write cycle.** Grant and revoke acquire
   the persistent `trust.lock` OS lock before reading grants and retain it through private atomic
@@ -1144,6 +1164,10 @@ bugs. Check this list before changing the modules named in each entry.
   styling or measuring columns. Control-bearing target hints omit copyable commands rather than
   turning a display escape into a different operand; matching and persisted identities stay raw.
 
+- **Project settings cannot select runtime policy.** Both views use the same user sources,
+  installation settings and identities. Never save a merged execution view. Retain project
+  restrictions even when a historical source is unreadable or an identity list is empty
+  ([ADR 0198](../decisions/0198-project-execution-fields.md)).
 - **Env precedence is unified and defaults never persist implicitly.** Builtin < overlay baseline <
   global config < global env file < project config < project env file. Keep raw definitions,
   effective values and separate description provenance; missing descriptions inherit, explicit empty
@@ -1199,7 +1223,7 @@ bugs. Check this list before changing the modules named in each entry.
   write-through replacement on Windows. A sync failure after replacement is an operation failure,
   even when the new bytes are visible; callers must not discard recovery material on that error.
 - **Configuration and env overrides are saved privately.** Global/project configuration and
-  `shine.env.toml` writes use `atomic_write_private`: Unix temporary files start as `0600` before
+  `shine.env.toml` writes use private atomic publication. Unix temporary files start as `0600` before
   any content is written, and replacement cannot widen an existing private file's permissions.
   Env proxy rule install, toggle, and removal use the same private writer.
 - **Windows proxy installs use names without executable suffixes.** Reject `.exe`, `.com`, `.bat`,
@@ -1222,41 +1246,54 @@ bugs. Check this list before changing the modules named in each entry.
 - **Sudo home lookup uses the OS account database.** Use reentrant account lookup, including
   macOS Directory Services and Unix NSS, rather than parsing `/etc/passwd`. Copy account strings
   before dropping the lookup buffer; non-UTF-8 home paths must retain their bytes.
-- **Only a unique user rule can authorize automatic injection.** Preserve project entries
-  separately. Check duplicates before reading Env sidecars and again in the locked edit
-  preimage. Windows command identities fold ASCII case. Legacy project restrictions cannot
-  be lifted by ordinary enable. See [ADR 0191](../decisions/0191-legacy-proxy-restrictions.md).
-- **Legacy project-only proxies remain transparent outside the project.** Missing active rules forward
-  directly without environment injection. PATH discovery excludes the actual Shine bin directory,
-  including directory aliases, while preserving executable names such as `cargo` for dispatch.
-- **Proxy completion preserves child status and streams.** Enabled, disabled and unmatched rules
-  share the environment runner's completion policy: success returns normally, numeric child exits
-  propagate unchanged, and Unix signal termination maps to `128 + signal`. Forward stdout/stderr
-  bytes unchanged; spawn failures remain contextual command errors. This adds no signal forwarding
-  or process-group policy and changes no injection, lookup, launcher or persistence behavior.
-- **Managed overlay synchronization uses the configured source.** Fetch from the current URL and
-  explicit branch or remote HEAD before updating origin/resetting; failed fetches preserve the last
-  checkout and origin even during relink. Before fetch and destructive synchronization, require a
+- **A target-only proxy manifest cannot authorize injection.** Preserve project restrictions.
+  Reject duplicates and enabled project entries even for disabled user rules. Windows command
+  identities fold ASCII case. Enabled mappings stop before decryption or launch. Only verified
+  wrappers and targets may pass through without injection. Preserve child streams, numeric exits
+  and Unix signal status (`128 + signal`). See [ADR 0200](../decisions/0200-automatic-injection-during-migration.md).
+- **Declared Bun inputs must retain their project source when an old overlay is retired.**
+  Check the winning encrypted or plaintext layer before any decryption, for both ordinary and
+  transformed Live Bun. Commands without declarations require no value lookup.
+- **Managed overlay synchronization uses the configured source.** Fetch the current URL and
+  explicit branch or remote HEAD before resetting a verified same-source mirror. Rebinding
+  stages a separate clone and preserves the old checkout. Failed fetches preserve the last
+  checkout and origin. Recheck the saved selection after lock waits and staging,
+  before reset and before clean. Verify the checkout before accepting managed Env
+  values even when Git metadata has disappeared. Record a switch before the first rename. While a record exists,
+  require standalone local recovery before source use. Verify the saved selection and
+  directory identities, preserve both copies and never sync in the recovery invocation.
+  Before fetch and destructive synchronization, require a
   non-linked standalone checkout whose canonical worktree and Git metadata roots are exactly the
   managed directory and its `.git` directory. Repository-selecting environment variables cannot
   redirect Git operations. Git path output loses only its record terminator, never whitespace
   belonging to directory names. After a successful fetch/reset, clean untracked and ignored files and
   nested repositories only inside that verified disposable mirror, including when HEAD is unchanged.
-  Initial clone rejects non-UTF-8 staging paths before Git invocation or stale-temp cleanup; it must
-  never convert a native path lossily into a different writable sibling. Keep the existing UTF-8
-  Git path-output boundary, native temp-path construction and valid-path cleanup/mirror policy.
+  Initial clone rejects non-UTF-8 paths before staging. Only publish the same private staging
+  directory created for that clone. Preserve competing destinations, old staging names and
+  unexpected contents on failure ([ADR 0194](../decisions/0194-overlay-reservation-and-clone-staging.md)).
 - **User source management ignores cwd projects.** Links, information, pulls, completion
-  and migration all use user sources. Refuse to rebind an existing managed checkout to
-  a different Git URL or branch. Unlink leaves its files and reserved location intact.
+  and migration all use user sources. Refuse a switch when installed commands refer
+  directly to the managed mirror or a Shell operation is pending. Unlink leaves its files and reserved location intact.
   Check each planned export path against that location before initializing state or
   publishing files, including when the output directory is an ancestor of the mirror.
+- **Reserve mirror paths independently of discovery.** Check the actual writing scope,
+  including configuration locks, scaffold destinations, bundle paths and migration backups.
+  Check missing intermediate components before creating directories. Preserve source-only
+  access and the ability to disable a proxy when the mirror link is dangling.
+  Core checks native destinations, backups, rollback siblings and snapshot trees again
+  at mutation and recovery. A valid receipt or prior approval cannot override a redirect
+  into the mirror. Reject multiple hard links before native in-place writes or mode
+  changes. A checked atomic replacement can detach a regular file safely. Recheck
+  administrator staging files independently of the earlier privilege lock. Leave
+  recovery evidence available until cleanup is safe.
 - **Implicit preset directories cannot authorize parent pulls.** Verify the worktree root
   and its metadata binding. Reject aliases of the enclosing checkout and borrowed Git
   metadata, including a gitfile that shares its index. Preserve ancestor lookup for explicit
   sources and manual overlays. Embedded caches never participate in Git discovery.
 - **Catalogs and lifecycle use the same user sources.** An explicit `SHINE_PRESETS`
-  wins regardless of cwd. Explicit state retains its implicit presets directory until
-  historical ownership migration. Otherwise use the saved user source or Embedded.
+  wins regardless of cwd, followed by the saved user source. Default home uses Embedded
+  even through an explicit alias. Only custom runtimes fall back to an implicit presets
+  directory ([ADR 0197](../decisions/0197-source-selection-and-interrupted-rebinds.md)).
   Keep project inputs out of shared rendering and management approvals. Only declared
   Live Bun values load execution layers after the lock. See [ADR 0192](../decisions/0192-user-command-inputs.md).
 - **Local Preset registration must not select lossy path aliases.** Both link modes reject
@@ -1346,6 +1383,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   discover projects from their own cwd. Preserve whitespace belonging to the resolved
   directory. Reject lossy home expansion and suppress dynamic candidates on invalid
   overrides. Leave an implicit default unset.
+- **Task, Trust and Broker writers share the [mirror boundary](../decisions/0194-overlay-reservation-and-clone-staging.md).**
+  Check the registry and lock before acquisition and after waiting. Publish to the checked
+  output after the fresh locked read. Preserve domain-specific validation and approvals.
 - **Task mutations lock before reading the whole manifest.** Save (including duplicate checks)
   and delete hold the persistent `tasks.lock` OS guard through atomic persistence. Reuse the
   bounded operation-lock port; never unlink the lock to resolve contention. Readers need no lock.
@@ -1422,6 +1462,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **External source selection and installed state are separate.** Snapshot mode materializes
   effective shell categories below `<shine_dir>/installed/shell/`; launchers must never point at
   the user-owned external tree unless `external_shell_mode = "live"` is explicit.
+- **Shared snapshot evidence survives command removal.** Change only the inventory digest on
+  verified siblings consuming unchanged sources. Journal those transitions with the tree, including
+  transformed categories. A current tree with a stale command receipt still requires an
+  approved update. Check the source hash and inventory digest after verifying ownership.
+  On Unix, external snapshot renders are owner-only (0600 or 0700).
 - **Shell snapshot delivery retains captured executable intent.** Both transactional raw trees and
   transformed snapshots restore executable flags from immutable Preset inputs, never by reopening
   source modes. Inspection and planning share content-plus-executable comparison so mode-only
@@ -1529,13 +1574,15 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 
 - **Dotenv import is private before writing pending plaintext.** Generated workspace and source
   files use private staging, including forced replacements and unmarked imported values. Without
-  force, preflight checks directory entries (including dangling links), and final publication uses
-  `atomic_write_private_new` so a concurrent writer cannot be overwritten. Force explicitly selects
-  `atomic_write_private` replacement. This remains per-file publication, not a multi-file transaction.
-- **Forced identity generation preserves the old identity until validation succeeds.** Generate
+  force, preflight checks directory entries (including dangling links), and final publication
+  preserves concurrent winners. Force permits replacement after rechecking the selected output.
+  Publication is atomic per file. A later failure can leave earlier files in place.
+- **Stage every generated identity before publication.** Generate
   into an absent path inside a same-directory private staging directory, restrict the file to 0600
-  on Unix, extract its recipient, then use synced replacement. Never delete the old key before
-  invoking keygen. Normal initialization retains keygen's exclusive-create semantics.
+  on Unix, extract its recipient, then publish after checking the original path again.
+  Normal initialization preserves concurrent creators. Only force may replace an old identity.
+  Verify staging directory identity after generation and before publication or cleanup.
+  Leave unrelated files and replacement directories intact.
   Pass output/staging paths as native OS arguments for both ordinary and Touch ID keygen. A
   configuration hint must not substitute a lossy path: retain absolute TOML quoting for UTF-8
   paths and omit the copyable assignment for unrepresentable paths.
@@ -1585,6 +1632,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   change the default secret backend or add a phone-only recipient set. Receipt paths are display-escaped;
   stored identity paths and TOML recovery assignments preserve the original values (see
   [ADR 0075](../decisions/0075-phone-identity-setup-handoff.md)).
+- **Identity confirmation binds one invocation.** User identity paths resolve from the selected
+  runtime after home expansion. Never try cwd or a project key. Review the complete affected
+  selection before any backend, including earlier GPG entries in a batch. Propagate identity selection
+  failures through cache reads and stop unattended or automatic use without approval
+  ([ADR 0199](../decisions/0199-age-identity-review.md)).
 - **Decrypt routing is self-describing.** Untagged data is GPG, `age:` is age and
   `hybrid:` is the versioned two-wrapper envelope (ADR 0084). Encryption defaults never
   reinterpret stored ciphertext. Only hybrid consults the local decrypt
@@ -1650,9 +1702,14 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   frames remain unchanged.
 
 - **SSH session resources are owned from the first setup step.** Listener binding, context
-  persistence, spawn/wait failures and cancellation must release the listener and session
-  directory. Stop and await the accept loop before draining connection tasks; finish cleanup
-  before propagating the SSH exit status, including `process::exit` paths.
+  persistence, spawn/wait failures and cancellation must release the listener. Stop and
+  await the accept loop before draining connection tasks. Before propagating the SSH exit
+  status, including `process::exit` paths, check the mirror and session directory identity
+  again. Remove only owned entries and the empty directory. Preserve replacements and
+  unexpected files.
+- **SSH transfers check the receiving runtime.** Guard local download targets and remote
+  upload targets before handoff. Keep previews available. The peer cannot choose the
+  runtime used for local path checks.
 - **SSH construction preserves the user option boundary and wrapper bytes.** The named parsed
   result is local input data, not approval. Preserve separate/attached option values, repeated
   option order, `--`, destination and remote argv; POSIX quoting and encoded Windows wrappers stay

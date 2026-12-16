@@ -154,9 +154,8 @@ Choose one update command:
 ## Install an additional copy of Shine
 
 Use `shine self install --dest <PATH>` with the target executable path (for example,
-`~/bin/shine`) to install another copy. If you plan to run `shine self upgrade` from this copy,
-choose a directory you can write to. Add its directory to `PATH` if you want to run the copy by
-name.
+`~/bin/shine`) to install another copy. Choose a writable directory outside the managed
+preset mirror, even if you have unlinked it. Add the directory to `PATH` to run the copy by name.
 
 Shine records the destination in the selected user's `config.toml`. Self-upgrades update that
 copy from any working directory. If an older installation recorded the path only in a project's

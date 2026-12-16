@@ -72,11 +72,11 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             .join(uuid::Uuid::new_v4().to_string());
         let app_dir = invocation.join("source");
         let result = async {
-            self.host()
+            self.io()
                 .create_dir_all(&invocation)
                 .await
                 .map_err(|error| error.into_anyhow("creating App execution snapshot"))?;
-            self.host()
+            self.io()
                 .set_mode(&invocation, 0o700)
                 .await
                 .map_err(|error| error.into_anyhow("protecting App execution snapshot"))?;
@@ -90,12 +90,12 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     .presets()
                     .file(logical)
                     .is_some_and(|file| file.executable);
-                self.host()
+                self.io()
                     .write_atomic(&app_dir.join(relative), bytes)
                     .await
                     .map_err(|error| error.into_anyhow("materializing App execution snapshot"))?;
                 if executable {
-                    self.host()
+                    self.io()
                         .set_executable(&app_dir.join(relative))
                         .await
                         .map_err(|error| {
@@ -103,12 +103,12 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                         })?;
                 }
                 if self.presets().is_overlay(logical) {
-                    self.host()
+                    self.io()
                         .write_atomic(&invocation.join("overlay").join(relative), bytes)
                         .await
                         .map_err(|error| error.into_anyhow("materializing App overlay snapshot"))?;
                     if executable {
-                        self.host()
+                        self.io()
                             .set_executable(&invocation.join("overlay").join(relative))
                             .await
                             .map_err(|error| {
@@ -122,7 +122,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 request.program = "bun".to_string();
                 vec![dependency_arg, script.display().to_string()]
             } else {
-                self.host()
+                self.io()
                     .set_executable(&script)
                     .await
                     .map_err(|error| error.into_anyhow("making App snapshot script executable"))?;
@@ -145,7 +145,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             self.run_app_process(request).await
         }
         .await;
-        let cleanup = self.host().remove_dir_all(&invocation).await;
+        let cleanup = self.io().remove_dir_all(&invocation).await;
         match (result, cleanup) {
             (Err(error), _) => Err(error),
             (Ok(output), Ok(())) => Ok(output),

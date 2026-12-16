@@ -68,7 +68,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 || !request.purge
                 || !self.observed_secret_store().await?.entries.is_empty())
         {
-            save_manifest(&self.host, &self.context.shine_dir, &state.manifest).await?;
+            save_manifest(&self.io(), &self.context.shine_dir, &state.manifest).await?;
         }
         Ok(self.finish_app_removal(&request, plan, state.report))
     }
@@ -252,8 +252,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         if remove_receipt {
             manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
-                save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                self.commit_app_managed_file_operation(&execution).await?;
+                self.persist_app_operation(manifest, &execution).await?;
             }
         }
         let mut lifecycle = LifecycleOutcomeV1::new(
@@ -364,7 +363,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             {
                 return Ok(());
             }
-            self.host
+            self.io()
                 .remove_file(&self.context.shine_dir.join("app-manifest.toml"))
                 .await
                 .map_err(|error| error.into_anyhow("removing empty App manifest"))?;

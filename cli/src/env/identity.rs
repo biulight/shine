@@ -142,13 +142,20 @@ pub async fn handle_identity_init(
     let output_path = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_identity_path(config));
+    let target =
+        crate::persist::OutputPath::new(config.shine_dir(), &output_path).with_context(|| {
+            format!(
+                "creating identity at {}",
+                escape_controls(&output_path.display().to_string())
+            )
+        })?;
     if output_path.exists() && !force {
         bail!(
             "{} already exists; pass --force to overwrite",
             escape_controls(&output_path.display().to_string())
         );
     }
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = target.resolved.parent() {
         tokio::fs::create_dir_all(parent).await.with_context(|| {
             format!(
                 "creating {}",
@@ -159,7 +166,6 @@ pub async fn handle_identity_init(
 
     // Capture presentation data before keygen can change the working directory's
     // availability. Resolve the parent so `../identity.txt` remains usable too.
-    // Keep the original output_path for generation and publication.
     let identity_hint =
         if config.age_identity.is_none() && output_path != default_identity_path(config) {
             let absolute_output = std::path::absolute(&output_path)
@@ -187,8 +193,7 @@ pub async fn handle_identity_init(
         "age-keygen"
     };
     ensure_command(program)?;
-    let recipient =
-        generate_identity(program, touch_id, access_control, &output_path, force).await?;
+    let recipient = generate_identity(program, touch_id, access_control, target, force).await?;
     println!(
         "{}",
         colors::green(&format!(
@@ -240,11 +245,7 @@ fn touch_id_keygen_args(access_control: &str, output_path: &Path) -> Vec<OsStrin
 }
 
 pub async fn handle_identity_list(config: &Config) -> Result<()> {
-    let identities = config.resolved_age_identities();
-    anyhow::ensure!(
-        identities.iter().all(|path| path.is_absolute()),
-        "relative age identity requires review; set an absolute user path before listing identities"
-    );
+    let identities = config.decryption_identities()?;
     if identities.is_empty() {
         println!(
             "{}",
@@ -569,15 +570,23 @@ fn default_identity_path(config: &Config) -> PathBuf {
 
 /// A private directory gives keygen an absent output path without exposing its
 /// bytes while it writes. Drop also cleans up spawn, validation and replace errors.
-struct IdentityStage(PathBuf);
+struct IdentityStage {
+    path: PathBuf,
+    dir: Option<cap_std::fs::Dir>,
+    target: crate::persist::OutputPath,
+}
 
 impl IdentityStage {
-    fn new(output: &Path) -> Result<Self> {
-        let parent = output
+    fn new(target: crate::persist::OutputPath) -> Result<Self> {
+        let parent = target
+            .resolved
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let path = parent.join(format!(".shine-identity-{}", uuid::Uuid::new_v4()));
+        // Cleanup must remain bound to this physical parent even if the
+        // caller's original alias changes during keygen.
+        let target = target.related(&path)?;
         let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -587,13 +596,41 @@ impl IdentityStage {
         builder
             .create(&path)
             .context("creating private identity staging directory")?;
-        Ok(Self(path))
+        let dir = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
+        Ok(Self {
+            path,
+            dir: Some(dir),
+            target,
+        })
+    }
+
+    fn verify(&self) -> Result<()> {
+        use cap_fs_ext::MetadataExt;
+        self.target.verify()?;
+        let held = self
+            .dir
+            .as_ref()
+            .context("identity staging directory closed")?
+            .dir_metadata()?;
+        let current = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?
+            .dir_metadata()?;
+        anyhow::ensure!(
+            (held.dev(), held.ino()) == (current.dev(), current.ino()),
+            "identity staging directory changed"
+        );
+        Ok(())
     }
 }
 
 impl Drop for IdentityStage {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.verify().is_ok()
+            && let Some(dir) = self.dir.take()
+        {
+            let _ = dir.remove_file("identity.txt");
+            // Windows cannot remove this directory by name with our handle still open.
+            let _ = dir.remove_open_dir();
+        }
     }
 }
 
@@ -601,33 +638,45 @@ async fn generate_identity(
     program: &str,
     touch_id: bool,
     access_control: &str,
-    output: &Path,
+    target: crate::persist::OutputPath,
     force: bool,
 ) -> Result<String> {
-    // Without --force, keygen retains its own exclusive-create semantics.
-    let stage = force.then(|| IdentityStage::new(output)).transpose()?;
-    let generated = stage
-        .as_ref()
-        .map(|stage| stage.0.join("identity.txt"))
-        .unwrap_or_else(|| output.to_owned());
+    let stage = IdentityStage::new(target.clone())?;
+    let generated = stage.path.join("identity.txt");
     let args = if touch_id {
         touch_id_keygen_args(access_control, &generated)
     } else {
         vec!["-o".into(), generated.as_os_str().to_owned()]
     };
+    stage.verify()?;
     run_keygen(program, &args).await?;
+    target.verify()?;
+    stage.verify()?;
+    let metadata = std::fs::symlink_metadata(&generated)?;
+    anyhow::ensure!(metadata.is_file(), "keygen output must be a regular file");
+    #[cfg(unix)]
+    anyhow::ensure!(
+        std::os::unix::fs::MetadataExt::nlink(&metadata) == 1,
+        "keygen output has multiple links"
+    );
+    #[cfg(windows)]
+    anyhow::ensure!(
+        std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 == 0,
+        "keygen output cannot be a reparse point"
+    );
     #[cfg(unix)]
     set_owner_only_permissions(&generated).await?;
     let recipient = extract_recipient(&generated).await?;
-    if stage.is_some() {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&generated)
-            .await?
-            .sync_all()
-            .await?;
-        crate::persist::finalize_temp(&generated, output).await?;
-    }
+    stage.verify()?;
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&generated)
+        .await?
+        .sync_all()
+        .await?;
+    stage.verify()?;
+    target.verify()?;
+    crate::persist::replace_synced(&generated, &target.resolved, force).await?;
     Ok(recipient)
 }
 
@@ -685,6 +734,27 @@ async fn extract_recipient(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use crate::test_support::make_temp_dir;
+
+    #[tokio::test]
+    async fn identity_stage_cleans_partial_file_and_preserves_unrelated_entries() {
+        let root = make_temp_dir("shine-identity-stage").await;
+        for unrelated in [false, true] {
+            let output = crate::persist::OutputPath::new(&root, &root.join("id")).unwrap();
+            let stage = IdentityStage::new(output).unwrap();
+            let path = stage.path.clone();
+            std::fs::write(path.join("identity.txt"), "partial").unwrap();
+            if unrelated {
+                std::fs::write(path.join("unrelated"), "keep").unwrap();
+            }
+            drop(stage);
+            assert!(!path.join("identity.txt").exists());
+            assert_eq!(path.exists(), unrelated);
+            if unrelated {
+                assert_eq!(std::fs::read(path.join("unrelated")).unwrap(), b"keep");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn touch_id_requires_macos() {

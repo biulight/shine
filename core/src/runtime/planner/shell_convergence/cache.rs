@@ -5,6 +5,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &ShellPlanRequest,
         category: &crate::runtime::ShellCategory,
+        manifest: &ShellManifest,
         planning: &mut ShellPlanning,
     ) -> Result<()> {
         let ShellPlanning {
@@ -27,17 +28,33 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 logical.starts_with(&prefix) && effective_logicals.contains(*logical)
             }) {
                 let destination = self.context().presets_dir.join(logical);
-                let mutation = match self.host().metadata(&destination).await {
-                    Ok(metadata) if metadata.kind == FileKind::File => {
-                        let current = self.host().read(&destination).await.map_err(|error| {
-                            error.into_anyhow("reading embedded Shell cache file")
-                        })?;
-                        let mutation = current != *desired
-                            && (request.force || request.operation == LifecycleOperation::Upgrade);
-                        cache_updated |= mutation;
-                        mutation
+                use crate::runtime::shell::CacheDecision;
+                let overwrite = request.force || request.operation == LifecycleOperation::Upgrade;
+                let mutation = match self
+                    .shell_cache_decision(category, manifest, logical, desired, overwrite)
+                    .await?
+                {
+                    CacheDecision::Create => {
+                        cache_created = true;
+                        true
                     }
-                    Ok(_) => {
+                    CacheDecision::Replace(_) => {
+                        cache_updated = true;
+                        true
+                    }
+                    CacheDecision::Keep(_) => false,
+                    CacheDecision::Unverified => {
+                        steps.push(
+                            PlanStepV1::new(
+                                format!("shell/{}", category.name),
+                                Some(format!("preset-cache:{logical}")),
+                                PlanActionV1::Blocked,
+                            )
+                            .with_diagnostic_code("shell_cache_unverified"),
+                        );
+                        false
+                    }
+                    CacheDecision::Conflict => {
                         capture_path_state(
                             self.host(),
                             state,
@@ -47,13 +64,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         .await?;
                         cache_conflict = true;
                         false
-                    }
-                    Err(error) if error.is_not_found() => {
-                        cache_created = true;
-                        true
-                    }
-                    Err(error) => {
-                        return Err(error.into_anyhow("inspecting embedded Shell cache file"));
                     }
                 };
                 if mutation {

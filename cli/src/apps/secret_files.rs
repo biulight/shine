@@ -15,10 +15,14 @@ mod tests;
 
 pub(crate) struct Provider {
     config: crate::config::Config,
+    broker: OnceLock<bool>,
 }
 impl Provider {
     pub fn new(config: crate::config::Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            broker: OnceLock::new(),
+        }
     }
 }
 
@@ -325,6 +329,7 @@ impl SecretFileIo for Provider {
         }
         let root = root_for(&paths[0])?;
         Ok(Box::new(filesystem::PathLocks::acquire(
+            self.config.shine_dir(),
             root,
             &paths[0],
             &paths
@@ -393,9 +398,39 @@ impl SecretFileIo for Provider {
     }
 }
 impl SecretFileProvider for Provider {
+    fn preflight_decryption<'a>(
+        &'a self,
+        requests: &'a [FileReleaseRequest],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let broker = crate::ssh::file_broker::enabled().await?;
+            ensure!(
+                *self.broker.get_or_init(|| broker) == broker,
+                "secret provider changed; retry"
+            );
+            if !broker {
+                crate::secret::review_identities(
+                    &self.config,
+                    requests.iter().flat_map(|request| {
+                        request
+                            .release
+                            .iter()
+                            .map(|source| request.ciphertexts[source].as_str())
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn decrypt<'a>(&'a self, request: &'a FileReleaseRequest) -> SecretFuture<'a> {
         Box::pin(platform::prepare(async move {
-            if crate::ssh::file_broker::enabled().await? {
+            let broker = crate::ssh::file_broker::enabled().await?;
+            ensure!(
+                self.broker.get() == Some(&broker),
+                "secret provider changed after preflight; retry"
+            );
+            if broker {
                 crate::ssh::file_broker::request(request.clone(), false).await
             } else {
                 crate::ssh::file_broker::decrypt(&self.config, request).await

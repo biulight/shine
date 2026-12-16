@@ -9,6 +9,7 @@ use super::connection::send_error;
 use super::{DuplexStream, SessionContext};
 use crate::home;
 use crate::ssh::protocol::{self, Direction, LogStream, ServerMessage, Tool};
+use crate::ssh::session_context::transfer_outputs;
 use anyhow::{Context, Result, bail};
 use argv::*;
 use relay::spawn_and_relay;
@@ -40,6 +41,15 @@ pub(super) async fn handle_transfer(
     let local_paths = match local_paths {
         Ok(paths) => paths,
         Err(error) => return send_error(stream, error.to_string()).await,
+    };
+
+    let checked = if req.direction == Direction::Download && !req.dry_run {
+        match transfer_outputs(&ctx.state, &local_paths[0], &req.remote_spec) {
+            Ok(paths) => Some(paths),
+            Err(error) => return send_error(stream, error.to_string()).await,
+        }
+    } else {
+        None
     };
 
     // Pick the tool: honor --scp, else prefer rsync but fall back to scp when
@@ -124,6 +134,13 @@ pub(super) async fn handle_transfer(
         .await?;
     }
 
+    if let Some(expected) = checked {
+        match transfer_outputs(&ctx.state, &plan.local_paths[0], &plan.remote_spec) {
+            Ok(paths) if paths == expected => {}
+            Ok(_) => return send_error(stream, "download destination changed").await,
+            Err(error) => return send_error(stream, error.to_string()).await,
+        }
+    }
     let code = spawn_and_relay(stream, command).await?;
     protocol::write_message(stream, &ServerMessage::Done { code }).await
 }

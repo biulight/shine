@@ -16,6 +16,20 @@ pub(super) const STATE_RESERVED: &str = "shine_state_reserved";
 pub(super) const STATE_RESERVED_MESSAGE: &str =
     "This path is reserved for Shine state. Choose a different target path.";
 
+pub const OVERLAY_STAGE_PREFIX: &str = ".shine-overlay-clone-";
+
+/// The first component under the runtime root is reserved even without a Git link.
+/// Callers compare both the declared and resolved paths using platform claim keys.
+pub fn is_overlay_entry(relative: &Path) -> bool {
+    relative.iter().next().is_some_and(|name| {
+        name == "overlay"
+            || name == "overlay.shine-clone-tmp"
+            || name
+                .as_encoded_bytes()
+                .starts_with(OVERLAY_STAGE_PREFIX.as_bytes())
+    })
+}
+
 // Reserve these entries even before the first transaction creates them.
 const STATE_ENTRIES: &[&str] = &[
     crate::install::manifest::MANIFEST_FILE,
@@ -53,19 +67,100 @@ const STATE_ENTRIES: &[&str] = &[
 pub(super) struct ReservedPaths {
     spelling: PathBuf,
     physical: PathBuf,
+    mirror: PathBuf,
 }
 
 impl ReservedPaths {
     pub(super) async fn new(host: &impl FileSystemObservationHost, state: &Path) -> Result<Self> {
         use crate::install::manifest::claim_key as normalize;
+        let physical = directory_identity(host, state).await?;
+        let mirror = physical.join("overlay");
+        let mirror = match host.canonicalize(&mirror).await {
+            Ok(resolved) => resolved,
+            Err(error) if error.is_not_found() => {
+                if matches!(host.metadata(&mirror).await, Ok(m) if m.kind == super::FileKind::Symlink)
+                {
+                    let alias = host
+                        .read_link(&mirror)
+                        .await
+                        .map_err(|e| e.into_anyhow("reading mirror alias"))?;
+                    directory_identity(host, &physical.join(alias)).await?
+                } else {
+                    mirror
+                }
+            }
+            Err(error) => return Err(error.into_anyhow("resolving managed mirror")),
+        };
         Ok(Self {
             spelling: normalize(state),
-            physical: normalize(&directory_identity(host, state).await?),
+            physical: normalize(&physical),
+            mirror: normalize(&mirror),
         })
+    }
+
+    fn mirror_entry(&self, candidate: &Path) -> bool {
+        candidate.starts_with(&self.mirror)
+            || [&self.spelling, &self.physical]
+                .iter()
+                .any(|root| candidate.strip_prefix(root).is_ok_and(is_overlay_entry))
+    }
+
+    pub(super) async fn check_mirror(
+        &self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
+    ) -> Result<()> {
+        use crate::install::manifest::claim_key as normalize;
+        anyhow::ensure!(
+            !self.mirror_entry(&normalize(path))
+                && !self.mirror_entry(&claim_key(host, path).await?),
+            STATE_RESERVED_MESSAGE
+        );
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            // create_dir_all can touch a prefix even if a later '..' exits it.
+            for ancestor in path.ancestors().skip(1) {
+                anyhow::ensure!(
+                    !self.mirror_entry(&normalize(&directory_identity(host, ancestor).await?)),
+                    STATE_RESERVED_MESSAGE
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Moving or deleting a directory can also affect a mirror nested below it.
+    pub(super) async fn check_tree(
+        &self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
+    ) -> Result<()> {
+        self.check_mirror(host, path).await?;
+        for root in [
+            crate::install::manifest::claim_key(path),
+            claim_key(host, path).await?,
+        ] {
+            anyhow::ensure!(
+                !self.mirror.starts_with(&root)
+                    && !self.physical.starts_with(&root)
+                    && !self.spelling.starts_with(&root),
+                STATE_RESERVED_MESSAGE
+            );
+        }
+        Ok(())
     }
 
     fn conflict(&self, path: &Path, key: &Path) -> Option<&'static str> {
         let spelling = crate::install::manifest::claim_key(path);
+        if self.mirror_entry(&spelling)
+            || self.mirror_entry(key)
+            || self.mirror.starts_with(&spelling)
+            || self.mirror.starts_with(key)
+        {
+            return Some(STATE_RESERVED);
+        }
         for root in [&self.spelling, &self.physical] {
             for candidate in [spelling.as_path(), key] {
                 if root.starts_with(candidate) {
@@ -130,10 +225,90 @@ pub(super) async fn claim_key(
     Ok(crate::install::manifest::claim_key(&resolved))
 }
 
+async fn has_checkout_marker(host: &impl FileSystemObservationHost, dir: &Path) -> Result<bool> {
+    match host.metadata(&dir.join(".git")).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.is_not_found() => Ok(false),
+        Err(e) => Err(e.into_anyhow("checking for a cache checkout")),
+    }
+}
+
+/// The state root itself may be an alias. Links beneath it and nested
+/// checkouts are not evidence of a cache, even for a missing destination.
+pub(super) async fn cache_parents_safe(
+    host: &impl FileSystemObservationHost,
+    root: &Path,
+    path: &Path,
+) -> Result<bool> {
+    let Some(base) = root.parent() else {
+        return Ok(false);
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    if !parent.starts_with(root) {
+        return Ok(false);
+    }
+    // R/presets can itself be a source subtree of a versioned runtime.
+    // Stop at R: an unrelated enclosing repository does not own the runtime.
+    if root.ends_with("presets") && has_checkout_marker(host, base).await? {
+        return Ok(false);
+    }
+    let mut dir = base.to_owned();
+    for component in parent.strip_prefix(base)?.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Ok(false);
+        };
+        dir.push(name);
+        match host.metadata(&dir).await {
+            Ok(m) if m.kind == super::FileKind::Directory => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.is_not_found() => break,
+            Err(e) => return Err(e.into_anyhow("checking cache directory")),
+        }
+        if has_checkout_marker(host, &dir).await? {
+            return Ok(false);
+        }
+    }
+    // A Windows junction may be reported as an ordinary directory.
+    let expected = directory_identity(host, base)
+        .await?
+        .join(parent.strip_prefix(base)?);
+    Ok(
+        crate::install::manifest::claim_key(&directory_identity(host, parent).await?)
+            == crate::install::manifest::claim_key(&expected),
+    )
+}
+
 pub(super) async fn directory_identity(
     host: &impl FileSystemObservationHost,
     path: &Path,
 ) -> Result<PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        // Resolve links before '..' even when a component in between is missing.
+        let mut dir = PathBuf::new();
+        for part in path.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    dir.pop();
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => {
+                    dir.push(name);
+                    dir = existing_parent(host, &dir).await?;
+                }
+                _ => dir.push(part),
+            }
+        }
+        return Ok(dir);
+    }
+    existing_parent(host, path).await
+}
+
+async fn existing_parent(host: &impl FileSystemObservationHost, path: &Path) -> Result<PathBuf> {
     for ancestor in path.ancestors() {
         match host.canonicalize(ancestor).await {
             Ok(dir) if ancestor == path => return Ok(dir),
@@ -369,9 +544,6 @@ impl FileClaims {
         Ok(false)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     pub(super) async fn overlaps(
         &self,
         host: &impl FileSystemObservationHost,
@@ -448,6 +620,49 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) async fn check_mirror_paths(&self, paths: &[impl AsRef<Path>]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let reserved = ReservedPaths::new(self.host(), &self.context().shine_dir).await?;
+        for path in paths {
+            reserved.check_mirror(self.host(), path.as_ref()).await?;
+        }
+        Ok(())
+    }
+
+    // Early rejection only. Review identities never authorize a mutation and must
+    // never replace the native paths in a transaction, receipt or recovery journal.
+    pub(super) async fn check_reviewed_outputs(
+        &self,
+        permissions: &crate::plan::PermissionSetV1,
+    ) -> Result<()> {
+        use crate::plan::{FilesystemAccessV1 as Access, PermissionV1};
+        let context = self.context();
+        let paths: BTreeSet<_> = permissions
+            .iter()
+            .filter_map(|p| {
+                let PermissionV1::Filesystem {
+                    access: Access::Write | Access::Remove,
+                    path,
+                } = p
+                else {
+                    return None;
+                };
+                let (base, relative) = path.split_once(':')?;
+                Some(match base {
+                    "shine" => context.shine_dir.join(relative),
+                    "home" => context.home_dir.join(relative),
+                    "data-dir" => context.data_dir.join(relative),
+                    "absolute" => PathBuf::from(relative),
+                    _ => return None,
+                })
+            })
+            .collect();
+        self.check_mirror_paths(&paths.into_iter().collect::<Vec<_>>())
+            .await
+    }
+
     pub(super) async fn foreign_claims_for_app(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
             reserved: Some(ReservedPaths::new(self.host(), &self.context().shine_dir).await?),
@@ -593,6 +808,7 @@ impl ForeignFileClaims {
 }
 
 pub(super) struct ProfileClaims {
+    reserved: ReservedPaths,
     foreign: ForeignFileClaims,
     sys: FileClaims,
 }
@@ -603,13 +819,10 @@ impl ProfileClaims {
         manifest: &super::SysRunManifest,
     ) -> Result<Self> {
         Ok(Self {
+            reserved: ReservedPaths::new(runtime.host(), &runtime.context().shine_dir).await?,
             foreign: runtime.foreign_claims_for_sys().await?,
             sys: FileClaims::from_paths(sys_receipt_paths(manifest)),
         })
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.foreign.other.is_empty() && self.foreign.shell.is_empty() && self.sys.is_empty()
     }
 
     pub(super) async fn conflict(
@@ -617,6 +830,16 @@ impl ProfileClaims {
         host: &impl FileSystemObservationHost,
         paths: &[impl AsRef<Path>],
     ) -> Result<Option<&'static str>> {
+        for path in paths {
+            let path = path.as_ref();
+            if self
+                .reserved
+                .mirror_entry(&crate::install::manifest::claim_key(path))
+                || self.reserved.mirror_entry(&claim_key(host, path).await?)
+            {
+                return Ok(Some(STATE_RESERVED));
+            }
+        }
         if let Some(reason) = self.foreign.conflict(host, paths).await? {
             Ok(Some(reason))
         } else if self.sys.overlaps(host, paths).await? {

@@ -1,5 +1,75 @@
 //! Uninstall selection, per-resource preparation, apply and cleanup.
 use super::*;
+use crate::runtime::launcher::{ManagedLauncherProbe, SnapshotDependency};
+
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    // A category uninstall can select receipts and legacy launchers together.
+    // In that case only admit complete launchers for the verified snapshot's
+    // declared scripts. Never widen removal to other roots or categories.
+    pub(in crate::runtime) async fn legacy_shell_removal_candidates(
+        &self,
+        selection: Option<ShellTarget<'_>>,
+        manifest: &ShellManifest,
+        mixed: bool,
+    ) -> Result<Vec<(String, String, ManagedLauncherProbe)>> {
+        let mut candidates = Vec::new();
+        if mixed && selection.is_some_and(|target| target.command.is_some()) {
+            return Ok(candidates);
+        }
+        for category in self.shell_categories_or_missing(selection.map(|target| target.category))? {
+            let name = &category.name;
+            let (roots, legacy) = if mixed {
+                if !manifest.entries.iter().any(|entry| entry.category == *name) {
+                    continue;
+                }
+                let Some(installed) = self.verified_shell_snapshot(name, manifest).await? else {
+                    continue;
+                };
+                if installed.is_empty() {
+                    continue;
+                }
+                let root = self.context().shine_dir.join("installed/shell").join(name);
+                let consumers = self
+                    .legacy_snapshot_consumers(name, manifest, &installed)
+                    .await?;
+                (vec![root], Some((installed, consumers)))
+            } else {
+                (planned_shell_managed_roots(self.context(), name), None)
+            };
+            for file in category.files {
+                let command = file.command_name;
+                if selection
+                    .and_then(|target| target.command)
+                    .is_some_and(|target| target != command)
+                    || manifest.find(&format!("shell/{name}/{command}")).is_some()
+                {
+                    continue;
+                }
+                if let Some((installed, consumers)) = &legacy {
+                    let Some(SnapshotDependency::Source(source)) = consumers.get(&command) else {
+                        continue;
+                    };
+                    if *source != file.source_rel
+                        || !installed.iter().any(|old| old.relative_path == *source)
+                    {
+                        continue;
+                    }
+                }
+                let probe = probe_managed_command_with_host(
+                    self.host(),
+                    &self.context().bin_dir,
+                    command.as_ref(),
+                    &roots,
+                )
+                .await?;
+                if !probe.resources.is_empty() || (!mixed && !probe.conflicts.is_empty()) {
+                    candidates.push((name.clone(), command, probe));
+                }
+            }
+        }
+        Ok(candidates)
+    }
+}
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub(super) async fn select_shell_removal(
@@ -26,29 +96,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             })
             .map(|entry| (entry.category.clone(), entry.command.clone()))
             .collect::<BTreeSet<_>>();
-        if targets.is_empty() {
-            let mut categories =
-                self.shell_categories(selection.as_ref().map(|target| target.category))?;
-            if let Some(command) = selection.as_ref().and_then(|target| target.command) {
-                for category in &mut categories {
-                    category.files.retain(|file| file.command_name == command);
-                }
+        let mut legacy_launcher_removals = Vec::new();
+        for (category, command, probe) in self
+            .legacy_shell_removal_candidates(selection, &manifest, !targets.is_empty())
+            .await?
+        {
+            if !probe.resources.is_empty() {
+                legacy_launcher_removals.push(ShellLegacyLauncherRemoval {
+                    target: format!("shell/{category}/{command}"),
+                    resources: probe.resources,
+                });
             }
-            for category in categories {
-                for file in category.files {
-                    let roots = self.shell_managed_roots(&category.name, None);
-                    let probe = probe_managed_command_with_host(
-                        self.host(),
-                        &self.context().bin_dir,
-                        std::ffi::OsStr::new(&file.command_name),
-                        &roots,
-                    )
-                    .await?;
-                    if !probe.resources.is_empty() || !probe.conflicts.is_empty() {
-                        targets.insert((category.name.clone(), file.command_name));
-                    }
-                }
-            }
+            targets.insert((category, command));
         }
         if let Some(target) = &request.target
             && targets.is_empty()
@@ -68,6 +127,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .collect::<BTreeSet<_>>();
         Ok(ShellRemovalSelection {
             manifest,
+            legacy_launcher_removals,
             targets,
             categories_removed,
             whole_shell: selection.is_none(),
@@ -123,31 +183,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .iter()
             .map(|removal| removal.target.clone())
             .collect::<BTreeSet<_>>();
-        let mut legacy_launcher_removals = Vec::new();
-        for (category, command) in targets {
-            let canonical = format!("shell/{category}/{command}");
-            if manifest.find(&canonical).is_some() {
-                continue;
-            }
-            let roots = self.shell_managed_roots(category, None);
-            let probe = probe_managed_command_with_host(
-                self.host(),
-                &self.context().bin_dir,
-                std::ffi::OsStr::new(command),
-                &roots,
-            )
-            .await?;
-            if !probe.conflicts.is_empty() {
-                continue;
-            }
-            if !probe.resources.is_empty() {
-                legacy_launcher_removals.push(ShellLegacyLauncherRemoval {
-                    target: canonical,
-                    resources: probe.resources,
-                });
-            }
-        }
-        let legacy_targets = legacy_launcher_removals
+        let legacy_targets = selection
+            .legacy_launcher_removals
             .iter()
             .map(|removal| removal.target.clone())
             .collect::<Vec<_>>();
@@ -158,7 +195,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             cache_removals,
             snapshot_removals,
         } = self
-            .prepare_shell_tree_removals(&selection, request)
+            .prepare_shell_tree_removals(&selection, request, &legacy_targets)
             .await?;
         let profile_reconciliations = {
             let mut planned_manifest = manifest.clone();
@@ -185,7 +222,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             selection,
             launcher_removals,
             transactional_targets,
-            legacy_launcher_removals,
             legacy_targets,
             rendered_removals,
             cache_removals,
@@ -204,7 +240,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             selection,
             launcher_removals,
             transactional_targets,
-            legacy_launcher_removals,
             legacy_targets,
             rendered_removals,
             cache_removals,
@@ -213,9 +248,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         } = prepared;
         let ShellRemovalSelection {
             mut manifest,
+            legacy_launcher_removals,
             targets,
-            categories_removed,
             whole_shell,
+            ..
         } = selection;
         let shell_execution = if let Some(approval) = approval {
             self.reconcile_shell_launchers_approved(
@@ -277,7 +313,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             } else {
                 let roots = self.shell_managed_roots(category, entry.as_ref());
                 let report = unlink_managed_command_with_host(
-                    self.host(),
+                    &self.io(),
                     &self.context().bin_dir,
                     std::ffi::OsStr::new(command),
                     &roots,
@@ -298,8 +334,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
 
         if !request.dry_run {
-            save_shell_manifest_with_host(self.host(), &self.context().shine_dir, &manifest)
-                .await?;
+            self.check_pending_shell_outputs().await?;
+            save_shell_manifest_with_host(&self.io(), &self.context().shine_dir, &manifest).await?;
             if let Some(execution) = &shell_execution {
                 self.mark_shell_launcher_receipt_committed(execution)
                     .await?;
@@ -307,7 +343,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         let cache_categories = if self.context().is_external_presets {
-            categories_removed
+            snapshot_removals
+                .iter()
+                .filter_map(|removal| removal.target.strip_prefix("shell/").map(str::to_owned))
+                .collect()
         } else {
             cache_removals
                 .iter()
@@ -395,6 +434,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         selection: &ShellRemovalSelection,
         request: &ShellUninstallRequest,
+        legacy_targets: &[String],
     ) -> Result<RemovedShellTrees> {
         let ShellRemovalSelection {
             manifest,
@@ -430,13 +470,25 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
             }
         }
-        if !request.dry_run {
-            for category in categories_removed {
-                let destination = self
-                    .context()
-                    .shine_dir
-                    .join("installed/shell")
-                    .join(category);
+        for category in categories_removed {
+            let Some(installed) = self.verified_shell_snapshot(category, manifest).await? else {
+                continue;
+            };
+            if installed.is_empty()
+                || self
+                    .legacy_snapshot_consumers(category, manifest, &installed)
+                    .await?
+                    .keys()
+                    .any(|command| !legacy_targets.contains(&format!("shell/{category}/{command}")))
+            {
+                continue;
+            }
+            let destination = self
+                .context()
+                .shine_dir
+                .join("installed/shell")
+                .join(category);
+            if !request.dry_run {
                 let rollback = shell_snapshot_rollback_path(&destination);
                 match self.host().metadata(&rollback).await {
                     Err(error) if error.is_not_found() => {}
@@ -448,21 +500,23 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         return Err(error.into_anyhow("inspecting Shell snapshot removal rollback"));
                     }
                 }
-                if let Some(previous_files) =
+                anyhow::ensure!(
                     crate::runtime::shell_action_executor::collect_shell_tree_for_action(
                         self.host(),
-                        &destination,
+                        &destination
                     )
                     .await?
-                {
-                    snapshot_removals.push(ShellSnapshotRemoval {
-                        target: format!("shell/{category}"),
-                        destination,
-                        previous_files,
-                        previous_receipts: receipt_removals_for(category),
-                    });
-                }
+                    .as_ref()
+                        == Some(&installed),
+                    "Shell snapshot changed before removal"
+                );
             }
+            snapshot_removals.push(ShellSnapshotRemoval {
+                target: format!("shell/{category}"),
+                destination,
+                previous_files: installed,
+                previous_receipts: receipt_removals_for(category),
+            });
         }
         Ok(RemovedShellTrees {
             cache_removals,

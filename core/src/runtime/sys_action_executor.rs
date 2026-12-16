@@ -402,7 +402,7 @@ where
             bail!("the Sys action was not described by the approved security Plan");
         }
         let action_kind = action.kind.clone();
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -417,10 +417,10 @@ where
         }
         preflight_sys_action(self.host(), &action_kind, desired_content).await?;
         let mut journal = SysOperationJournalV1::new(action_ir, approval.clone(), receipt.clone());
-        save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
-        apply_sys_action(self.host(), &action_kind, desired_content).await?;
+        save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
+        apply_sys_action(&self.io(), &action_kind, desired_content).await?;
         journal.state = SysJournalStateV1::Applied;
-        save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         Ok(SysOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,
             privileged_operation: Some(operation_guard),
@@ -461,7 +461,7 @@ where
         {
             bail!("the Sys profile action was not described by the approved Plan");
         }
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -487,10 +487,10 @@ where
         }
         let action_kind = action.kind.clone();
         let mut journal = SysOperationJournalV1::new(action_ir, approval.clone(), receipt);
-        save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
-        apply_sys_profile_blocks(self.host(), &action_kind, desired_contents).await?;
+        save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
+        apply_sys_profile_blocks(&self.io(), &action_kind, desired_contents).await?;
         journal.state = SysJournalStateV1::Applied;
-        save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         Ok(SysOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,
             privileged_operation: Some(operation_guard),
@@ -504,7 +504,7 @@ where
         let _guard = if execution.privileged_operation.is_some() {
             None
         } else {
-            Some(self.host().acquire_privileged_operation().await?)
+            Some(self.io().acquire_privileged_operation().await?)
         };
         let (mut journal, _) = load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
@@ -528,16 +528,16 @@ where
             bail!("Sys operation cannot commit before its desired receipt boundary is durable");
         }
         journal.state = SysJournalStateV1::ReceiptCommitted;
-        save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
-        cleanup_sys_action(self.host(), &journal.action_ir.actions[0].kind).await?;
-        remove_sys_operation_journal(self.host(), &self.context().shine_dir).await
+        save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
+        cleanup_sys_action(&self.io(), &journal.action_ir.actions[0].kind).await?;
+        remove_sys_operation_journal(&self.io(), &self.context().shine_dir).await
     }
 
     pub async fn recover_sys_operation_approved(
         &self,
         approval: &PlanApprovalV1,
     ) -> Result<SysRecoveryReportV1> {
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let (journal, journal_bytes) =
             load_sys_operation_journal(self.host(), &self.context().shine_dir)
@@ -559,7 +559,7 @@ where
         if !plan.is_ready() {
             bail!("Sys recovery Plan is blocked");
         }
-        let _guard = self.host().acquire_privileged_operation().await?;
+        let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
         let (mut journal, _) = load_sys_operation_journal(self.host(), &self.context().shine_dir)
             .await?
@@ -583,12 +583,12 @@ where
         }
         let mut rolled_back_actions = Vec::new();
         if committed {
-            cleanup_sys_action(self.host(), &action.kind).await?;
+            cleanup_sys_action(&self.io(), &action.kind).await?;
         } else {
             if boundary == ReceiptBoundary::Desired {
                 let mut previous_manifest = manifest;
                 apply_receipt_transition(&mut previous_manifest, &journal.receipt, false)?;
-                save_manifest_with_host(self.host(), &self.context().shine_dir, &previous_manifest)
+                save_manifest_with_host(&self.io(), &self.context().shine_dir, &previous_manifest)
                     .await?;
             }
             if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
@@ -597,25 +597,21 @@ where
                 if journal.state != SysJournalStateV1::ProfileRestored {
                     if journal.state != SysJournalStateV1::RestoringProfile {
                         journal.state = SysJournalStateV1::RestoringProfile;
-                        save_sys_operation_journal(
-                            self.host(),
-                            &self.context().shine_dir,
-                            &journal,
-                        )
-                        .await?;
+                        save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal)
+                            .await?;
                     }
-                    recover_sys_profile_blocks(self.host(), &action.kind).await?;
+                    recover_sys_profile_blocks(&self.io(), &action.kind).await?;
                     journal.state = SysJournalStateV1::ProfileRestored;
-                    save_sys_operation_journal(self.host(), &self.context().shine_dir, &journal)
+                    save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal)
                         .await?;
                 }
-                cleanup_sys_action(self.host(), &action.kind).await?;
+                cleanup_sys_action(&self.io(), &action.kind).await?;
             } else if assessment != SysRecoveryAssessment::Unchanged {
-                recover_sys_action(self.host(), &action.kind).await?;
+                recover_sys_action(&self.io(), &action.kind).await?;
             }
             rolled_back_actions.push(action.action_id.clone());
         }
-        remove_sys_operation_journal(self.host(), &self.context().shine_dir).await?;
+        remove_sys_operation_journal(&self.io(), &self.context().shine_dir).await?;
         Ok(SysRecoveryReportV1 {
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,

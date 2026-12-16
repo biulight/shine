@@ -43,6 +43,37 @@ static BACKEND_DIR: LazyLock<Backend> = LazyLock::new(|| {
 });
 
 struct Fixture(PathBuf);
+
+#[test]
+fn workspace_mirror_blocks_dotenv_publication_but_allows_preview() {
+    let f = Fixture::new();
+    let mirror = f.0.join("state/overlay/sub");
+    fs::create_dir_all(&mirror).unwrap();
+    fs::write(mirror.join(".env"), "LABEL=plain\n").unwrap();
+    for preview in [true, false] {
+        let mut import = f.shine_command();
+        import
+            .current_dir(&mirror)
+            .args(["env", "workspace", "init", "--from-dotenv", "--force"]);
+        let mut export = f.export_to(&mirror.join("new/output.env"));
+        export.arg("--force");
+        for mut command in [import, export] {
+            if preview {
+                command.arg("--dry-run");
+            }
+            let out = command.output().unwrap();
+            assert_eq!(out.status.success(), preview, "{out:?}");
+            if !preview {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("read-only"),
+                    "{out:?}"
+                );
+            }
+            assert_eq!(fs::read_dir(&mirror).unwrap().count(), 1);
+        }
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let root =
@@ -375,6 +406,38 @@ fn dotenv_import_rejects_bare_variable_references_without_publishing_files() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("dotenv interpolation"));
         }
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_mirror_retargeted_during_decryption_never_gets_plaintext() {
+    let f = Fixture::new();
+    let outdir = f.0.join("out");
+    let mirror = f.0.join("state/overlay");
+    fs::create_dir(&outdir).unwrap();
+    fs::create_dir(&mirror).unwrap();
+    let mut child = f
+        .export_to(&outdir.join("private.env"))
+        .arg("--include-secrets")
+        .env("PATH", &BACKEND_DIR.0)
+        .env("EXPORT_VALUE", "swap")
+        .env("EXPORT_READY", f.0.join("ready-swap"))
+        .env("EXPORT_RELEASE", f.0.join("release"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.ready("swap", &mut child);
+    fs::rename(&outdir, f.0.join("original")).unwrap();
+    std::os::unix::fs::symlink(&mirror, &outdir).unwrap();
+    f.release();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(f.0.join("original")).unwrap().count(), 0);
 }
 
 #[test]

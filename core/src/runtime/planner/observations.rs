@@ -106,6 +106,17 @@ pub(super) fn capture_context(
     context: &crate::runtime::RuntimeContext,
 ) -> Result<()> {
     state.public("platform", context.platform.as_str())?;
+    if let crate::runtime::OverlaySource::Managed(identity) = context.overlay_source {
+        state.public("managed-overlay-source", identity.as_hex())?;
+    }
+    if let Some(roots) = &context.development_roots {
+        for (kind, root) in roots {
+            state.public(
+                format!("development-root:{kind:?}"),
+                sha256_hex(root.as_os_str().as_encoded_bytes()),
+            )?;
+        }
+    }
     state.public("external-presets", context.is_external_presets.to_string())?;
     state.public(
         "external-shell-mode",

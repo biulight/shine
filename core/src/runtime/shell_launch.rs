@@ -38,8 +38,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     /// The returned description owns no lock, configuration values, or runtime.
     pub async fn prepare_live_bun_launch(&self, target: &str) -> Result<LiveBunLaunch> {
         validate_live_shell_target(target)?;
+        self.check_live_shell_output(target).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        let _guard = self.host().acquire_privileged_operation().await?;
+        let _guard = self.io().acquire_privileged_operation().await?;
         if self.shell_operation_journal_bytes().await?.is_some() {
             bail!("an interrupted Shell operation requires explicit recovery");
         }
@@ -130,6 +131,8 @@ mod tests {
         );
         context.env.insert("VALUE".into(), "current".into());
         let entry = ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: Some("live-bun-v2".into()),
             launcher_config_dir: Some(context.shine_dir.clone()),
             category: "demo".into(),

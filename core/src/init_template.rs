@@ -11,6 +11,15 @@ pub fn write_shine_toml_template(
     force: bool,
     template: &str,
 ) -> Result<(PathBuf, bool)> {
+    write_checked_template(dir, force, template, || Ok(()))
+}
+
+pub fn write_checked_template(
+    dir: &Path,
+    force: bool,
+    template: &str,
+    verify: impl Fn() -> Result<()>,
+) -> Result<(PathBuf, bool)> {
     let path = dir.join("shine.toml");
     const EXISTS: &str = "shine.toml already exists; use --force to overwrite";
     let context = || format!("writing {}", path.display());
@@ -34,6 +43,7 @@ pub fn write_shine_toml_template(
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(mode.mode());
     }
+    verify()?;
     let mut file = options.open(&temp).with_context(context)?;
     let staged = (|| {
         file.write_all(template.as_bytes())?;
@@ -43,6 +53,7 @@ pub fn write_shine_toml_template(
         file.sync_all()
     })();
     drop(file);
+    verify()?;
     if let Err(error) =
         staged.and_then(|()| crate::persist::replace_synced_blocking(&temp, &path, force))
     {

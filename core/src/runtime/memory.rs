@@ -43,6 +43,42 @@ pub struct InMemoryHost {
 }
 
 impl InMemoryHost {
+    fn store_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        exclusive: bool,
+        mode: Option<u32>,
+    ) -> Result<(), HostError> {
+        let mut state = self.state.lock().expect("in-memory host lock");
+        if exclusive && state.nodes.contains_key(path) {
+            return Err(HostError::io(std::io::ErrorKind::AlreadyExists.into()));
+        }
+        #[cfg(test)]
+        if let Some(remaining) = state.write_failures.get_mut(path) {
+            if *remaining == 0 {
+                state.write_failures.remove(path);
+                return Err(HostError::new(
+                    std::io::ErrorKind::Other,
+                    anyhow::anyhow!("injected in-memory write failure: {}", path.display()),
+                ));
+            }
+            *remaining -= 1;
+        }
+        insert_parent_dirs(&mut state.nodes, path);
+        state
+            .nodes
+            .insert(path.to_path_buf(), MemoryNode::File(bytes.to_vec()));
+        state
+            .modes
+            .entry(path.to_path_buf())
+            .or_insert(mode.unwrap_or(0o100644));
+        state
+            .operations
+            .push(HostOperation::Write(path.to_path_buf()));
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -359,34 +395,38 @@ impl FileSystemHost for InMemoryHost {
         })
     }
 
+    fn create_rendered_file<'a>(
+        &'a self,
+        _state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.store_file(path, bytes, true, unix_mode)
+                .map_err(|e| e.into_anyhow("creating rendered file"))
+        })
+    }
+
+    fn create_cache_file<'a>(
+        &'a self,
+        _state: &'a Path,
+        _root: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.store_file(path, bytes, true, None)
+                .map_err(|e| e.into_anyhow("creating cache file"))
+        })
+    }
+
     fn write_atomic<'a>(
         &'a self,
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut state = self.state.lock().expect("in-memory host lock");
-            #[cfg(test)]
-            if let Some(remaining) = state.write_failures.get_mut(path) {
-                if *remaining == 0 {
-                    state.write_failures.remove(path);
-                    return Err(HostError::new(
-                        std::io::ErrorKind::Other,
-                        anyhow::anyhow!("injected in-memory write failure: {}", path.display()),
-                    ));
-                }
-                *remaining -= 1;
-            }
-            insert_parent_dirs(&mut state.nodes, path);
-            state
-                .nodes
-                .insert(path.to_path_buf(), MemoryNode::File(bytes.to_vec()));
-            state.modes.entry(path.to_path_buf()).or_insert(0o100644);
-            state
-                .operations
-                .push(HostOperation::Write(path.to_path_buf()));
-            Ok(())
-        })
+        Box::pin(async move { self.store_file(path, bytes, false, None) })
     }
 
     fn write<'a>(

@@ -44,7 +44,7 @@ impl RelocateManagedJsonCommit<'_> {
             JsonRelocationRecoveryAssessment::Committed => {}
             JsonRelocationRecoveryAssessment::RemoveCommittedRollback => {
                 remove_app_managed_path(
-                    runtime.host(),
+                    &runtime.io(),
                     previous_rollback,
                     false,
                     "failed to remove managed JSON relocation rollback material",
@@ -84,7 +84,7 @@ impl MergeManagedJsonCommit<'_> {
             None => {}
             Some(true) => {
                 remove_app_managed_path(
-                    runtime.host(),
+                    &runtime.io(),
                     rollback,
                     false,
                     "failed to remove managed JSON rollback material",
@@ -123,7 +123,7 @@ impl RemoveManagedJsonCommit<'_> {
             None => {}
             Some(true) => {
                 remove_app_removal_path(
-                    runtime.host(),
+                    &runtime.io(),
                     rollback,
                     false,
                     "failed to remove managed JSON removal rollback material",

@@ -462,7 +462,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             let bytes = file
                 .desired
                 .context("Shell profile refresh requires desired content")?;
-            self.host
+            self.io()
                 .write_atomic(&file.destination, &bytes)
                 .await
                 .map_err(|error| error.into_anyhow("writing Shell profile"))?;

@@ -1,10 +1,12 @@
 //! Local binary publication, persisted destination and existing elevation policy.
 
 use crate::config::Config;
+use crate::persist::OutputPath;
 #[cfg(unix)]
 use crate::privilege;
 use crate::{colors, output::escape_controls, platform};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 
 /// After a successful self-upgrade, try to sync the new binary to the self-install destination.
 /// If the copy fails due to permissions, print a targeted hint instead of failing.
@@ -13,7 +15,9 @@ pub(super) async fn sync_self_install_dest(config: &Config, src: &std::path::Pat
         return;
     };
     let sync = async {
-        let outcome = sync_self_install_dest_from(src, dest).await?;
+        let target = checked_destination(config.shine_dir(), dest)?;
+        let outcome = sync_self_install_dest_from(src, &target).await?;
+        target.verify()?;
         if matches!(outcome, SelfInstallSync::Synced) {
             super::receipt::record(config, src, dest).await?;
         }
@@ -54,8 +58,9 @@ enum SelfInstallSync {
 
 async fn sync_self_install_dest_from(
     src: &std::path::Path,
-    dest: &std::path::Path,
+    target: &OutputPath,
 ) -> Result<SelfInstallSync> {
+    let dest = target.declared();
     if dest.exists() {
         let canonical_src = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
         let canonical_dest = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
@@ -64,7 +69,7 @@ async fn sync_self_install_dest_from(
         }
     }
 
-    install_binary_with_elevation(src, dest)
+    install_binary_with_elevation(src, target)
         .await
         .map(|()| SelfInstallSync::Synced)
 }
@@ -77,6 +82,23 @@ fn has_io_error_kind(err: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
     })
 }
 
+fn checked_destination(state: &Path, dest: &Path) -> Result<OutputPath> {
+    OutputPath::new(state, dest).with_context(|| {
+        format!(
+            "failed to create destination dir: {}",
+            escape_controls(&dest.parent().unwrap_or(dest).display().to_string())
+        )
+    })
+}
+
+pub(super) fn destination(config: &Config, dest: Option<PathBuf>) -> Result<OutputPath> {
+    let dest = match dest {
+        Some(path) => path,
+        None => platform::default_self_install_dest()?,
+    };
+    checked_destination(config.shine_dir(), &dest).with_context(|| self_install_failure_hint(&dest))
+}
+
 pub async fn handle_self_install(
     mut config: Config,
     dest: Option<std::path::PathBuf>,
@@ -84,13 +106,12 @@ pub async fn handle_self_install(
     use anyhow::{Context as _, bail};
 
     let src = std::env::current_exe().context("failed to resolve current executable path")?;
-    let dest = match dest {
-        Some(dest) => dest,
-        None => platform::default_self_install_dest()?,
-    };
-    // Installation resolves relative paths from this invocation, whereas config
-    // loading resolves them from the config directory. Persist that same target.
-    let dest = std::path::absolute(dest).context("failed to resolve installation destination")?;
+    let target = destination(&config, dest)?;
+    let dest = target.declared().to_owned();
+    let settings = crate::config::env_write::ConfigTarget::new(
+        config.shine_dir(),
+        &config.global_config_path(),
+    )?;
 
     if dest.exists() {
         let canonical_src = src.canonicalize().unwrap_or_else(|_| src.clone());
@@ -110,11 +131,16 @@ pub async fn handle_self_install(
 
     let _lock = super::receipt::lock(&config).await?;
     super::receipt::load(&config)?;
-    install_binary_with_elevation(&src, &dest)
+    settings.verify()?;
+    target.verify()?;
+    install_binary_with_elevation(&src, &target)
         .await
         .with_context(|| self_install_failure_hint(&dest))?;
 
+    target.verify()?;
     super::receipt::record(&config, &src, &dest).await?;
+    settings.verify()?;
+    target.verify()?;
 
     // Remember where we installed so `shine self upgrade` can sync this copy automatically.
     config.self_install_dest = Some(dest.clone());
@@ -163,77 +189,60 @@ fn print_self_install_activation_hint(dest: &std::path::Path) {
     }
 }
 
-fn install_binary_atomically(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
-    use anyhow::Context as _;
-
-    let parent = dest.parent().with_context(|| {
-        format!(
-            "destination has no parent: {}",
-            escape_controls(&dest.display().to_string())
-        )
-    })?;
+fn install_binary_atomically(src: &Path, target: &OutputPath) -> Result<()> {
+    target.verify()?;
+    let dest = &target.resolved;
+    let parent = dest.parent().context("destination has no parent")?;
     std::fs::create_dir_all(parent).with_context(|| {
         format!(
             "failed to create destination dir: {}",
             escape_controls(&parent.display().to_string())
         )
     })?;
-
-    let temp = parent.join(format!(".shine-self-install-{}", uuid::Uuid::new_v4()));
-    std::fs::copy(src, &temp).with_context(|| {
+    let source = std::fs::File::open(src).with_context(|| {
         format!(
-            "failed to stage binary from {} to {}",
-            escape_controls(&src.display().to_string()),
-            escape_controls(&temp.display().to_string())
+            "failed to stage binary from {}",
+            escape_controls(&src.display().to_string())
         )
     })?;
-
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(src)
-            .map(|m| m.permissions().mode())
-            .unwrap_or(0o755);
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode)).with_context(
-            || {
-                format!(
-                    "failed to set permissions on {}",
-                    escape_controls(&temp.display().to_string())
-                )
-            },
-        )?;
-    }
-
-    match std::fs::rename(&temp, dest) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(err).with_context(|| {
-                format!(
-                    "failed to replace {} with staged binary",
-                    escape_controls(&dest.display().to_string())
-                )
-            })
-        }
-    }
+    let mode = std::os::unix::fs::PermissionsExt::mode(&source.metadata()?.permissions());
+    #[cfg(windows)]
+    let mode = 0;
+    let stage = super::program::StagedProgram::stage(target, ".shine-self-install-", source, mode)?;
+    target.verify()?;
+    stage.verify()?;
+    std::fs::rename(stage.path(), dest).with_context(|| {
+        format!(
+            "failed to replace {} with staged binary",
+            escape_controls(&dest.display().to_string())
+        )
+    })
 }
 
 /// Installs the binary, auto-elevating via `sudo` on Unix if the plain copy
 /// fails because the destination isn't user-writable (e.g. `/usr/local/bin`
 /// owned by root). The CLI-owned administrator adapter serializes this with
 /// other privileged Shine writes so parallel installs cannot race.
-async fn install_binary_with_elevation(
-    src: &std::path::Path,
-    dest: &std::path::Path,
-) -> Result<()> {
-    match install_binary_atomically(src, dest) {
+async fn install_binary_with_elevation(src: &std::path::Path, target: &OutputPath) -> Result<()> {
+    match install_binary_atomically(src, target) {
         Ok(()) => Ok(()),
         Err(e)
             if has_io_error_kind(&e, std::io::ErrorKind::PermissionDenied)
                 && shine_core::runtime::RealHost::needs_unix_elevation() =>
         {
+            use shine_core::runtime::{PrivilegedFileSystemHost, RealHost};
+            target.verify()?;
+            let lock = target.related(
+                &RealHost
+                    .privileged_lock_path()
+                    .context("missing administrator lock")?,
+            )?;
+            crate::persist::check_lock_file(&lock.resolved, "administrator")?;
             let _lock = crate::admin_fs::admin_lock().await?;
-            install_binary_privileged(src, dest).await
+            lock.verify()?;
+            target.verify()?;
+            install_binary_privileged(src, target).await
         }
         Err(e) => Err(e),
     }
@@ -258,13 +267,15 @@ fn privileged_install_command(
 }
 
 #[cfg(unix)]
-async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+async fn install_binary_privileged(src: &std::path::Path, target: &OutputPath) -> Result<()> {
     use anyhow::Context as _;
 
     if !privilege::ensure_admin(1).await? {
         anyhow::bail!("administrator permission was not granted");
     }
 
+    target.verify()?;
+    let dest = &target.resolved;
     let parent = dest.parent().with_context(|| {
         format!(
             "destination has no parent: {}",
@@ -282,6 +293,16 @@ async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path
         anyhow::bail!("administrator permission was not granted");
     }
 
+    target.verify()?;
+    // install(1) interprets an existing directory as a request to copy into it.
+    match std::fs::symlink_metadata(dest) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "privileged installation needs a regular destination"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
     let status = privileged_install_command(src, dest)
         .status()
         .await
@@ -294,11 +315,11 @@ async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path
 }
 
 #[cfg(not(unix))]
-async fn install_binary_privileged(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+async fn install_binary_privileged(src: &std::path::Path, target: &OutputPath) -> Result<()> {
     // No auto-elevation path on Windows: privileged binary copies go through
     // an elevated terminal instead. Fall back to the plain unprivileged copy
     // so the caller's original error surfaces if it still fails.
-    install_binary_atomically(src, dest)
+    install_binary_atomically(src, target)
 }
 
 #[cfg(test)]

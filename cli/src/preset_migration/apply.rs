@@ -49,7 +49,7 @@ impl<'a> ReviewedSources<'a> {
         })
     }
 
-    async fn recheck(&self) -> Result<()> {
+    async fn recheck(&self) -> Result<PathBuf> {
         let fresh = migration_inputs(self.path)
             .await
             .context("rechecking reviewed Preset sources")?;
@@ -60,7 +60,7 @@ impl<'a> ReviewedSources<'a> {
         {
             bail!("Preset source changed after review");
         }
-        Ok(())
+        Ok(fresh.shine_dir)
     }
 }
 
@@ -76,17 +76,36 @@ pub(super) async fn create_backup_set(
     edits: &[PresetMigrationEdit],
     sources: &ReviewedSources<'_>,
 ) -> Result<PathBuf> {
-    sources.recheck().await?;
+    anyhow::ensure!(
+        sources.recheck().await? == shine_dir,
+        "Preset runtime changed after review"
+    );
+    for edit in edits {
+        persist::OutputPath::new(shine_dir, &edit.physical_path)?;
+    }
     let root = shine_dir
         .join("preset-migration-backups")
         .join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir_all(&root).await?;
+    let destination = persist::OutputPath::new(shine_dir, &root)?;
+    tokio::fs::create_dir_all(
+        destination
+            .resolved
+            .parent()
+            .context("missing backup parent")?,
+    )
+    .await?;
+    destination.verify()?;
+    let builder = &mut tokio::fs::DirBuilder::new();
     #[cfg(unix)]
-    tokio::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).await?;
+    builder.mode(0o700);
+    builder.create(&destination.resolved).await?;
     let mut entries = Vec::new();
     for edit in edits {
         let backup = root.join(&edit.logical_path);
-        persist::atomic_write_private(&backup, &edit.original).await?;
+        destination.verify()?;
+        persist::OutputPath::new(shine_dir, &backup)?
+            .write(edit.original.clone(), false, true)
+            .await?;
         entries.push(BackupEntry {
             logical_path: &edit.logical_path,
             source_layer: &edit.source_layer,
@@ -98,7 +117,10 @@ pub(super) async fn create_backup_set(
         schema_version: 1,
         files: entries,
     })?;
-    persist::atomic_write_private(&root.join("manifest.toml"), manifest.as_bytes()).await?;
+    destination.verify()?;
+    persist::OutputPath::new(shine_dir, &root.join("manifest.toml"))?
+        .write(manifest.into_bytes(), false, true)
+        .await?;
     Ok(root)
 }
 
@@ -106,12 +128,13 @@ pub(super) async fn apply_edits(
     edits: &[PresetMigrationEdit],
     sources: &ReviewedSources<'_>,
 ) -> Result<()> {
-    sources.recheck().await?;
-    write_reviewed_edits(edits).await
+    let state = sources.recheck().await?;
+    write_reviewed_edits(&state, edits).await
 }
 
-async fn write_reviewed_edits(edits: &[PresetMigrationEdit]) -> Result<()> {
+async fn write_reviewed_edits(state: &Path, edits: &[PresetMigrationEdit]) -> Result<()> {
     for edit in edits {
+        let target = persist::OutputPath::new(state, &edit.physical_path)?;
         let current = tokio::fs::read(&edit.physical_path)
             .await
             .with_context(|| {
@@ -120,15 +143,16 @@ async fn write_reviewed_edits(edits: &[PresetMigrationEdit]) -> Result<()> {
         if current != edit.original {
             bail!("Preset source changed after review: {}", edit.logical_path);
         }
-        let permissions = tokio::fs::metadata(&edit.physical_path)
-            .await?
-            .permissions();
+        target.verify()?;
         match &edit.candidate {
             Some(candidate) => {
-                persist::atomic_write(&edit.physical_path, candidate).await?;
-                tokio::fs::set_permissions(&edit.physical_path, permissions).await?;
+                let path = target.resolved.clone();
+                persist::write_checked(&path, candidate.clone(), true, false, move || {
+                    target.verify()
+                })
+                .await?;
             }
-            None => tokio::fs::remove_file(&edit.physical_path).await?,
+            None => tokio::fs::remove_file(&target.resolved).await?,
         }
     }
     Ok(())

@@ -2,8 +2,8 @@
 use super::model::{POLICY_VERSION, PolicyStore, RemoteEnrollmentPlan};
 use super::policy::validate_store;
 use crate::config::Config;
+use crate::persist::{OutputPath, RegistryWrite};
 use anyhow::{Context, Result, bail};
-use shine_core::runtime::{FileSystemHost, RealHost};
 use std::path::{Path, PathBuf};
 
 const POLICY_FILE: &str = "ssh-secret-broker.toml";
@@ -48,13 +48,29 @@ pub async fn load_store_from(path: &Path) -> Result<PolicyStore> {
     Ok(store)
 }
 
+pub(crate) async fn lock_store(config: &Config) -> Result<RegistryWrite> {
+    RegistryWrite::acquire(config.shine_dir(), POLICY_FILE).await
+}
+
+#[cfg(test)]
 pub(crate) async fn save_store(config: &Config, store: &PolicyStore) -> Result<()> {
+    write_store(
+        &OutputPath::new(config.shine_dir(), &policy_path(config))?,
+        store,
+    )
+    .await
+}
+
+pub(crate) async fn write_store(output: &OutputPath, store: &PolicyStore) -> Result<()> {
     validate_store(store)?;
-    let path = policy_path(config);
-    validate_policy_file(&path, true).await?;
+    let path = output.declared();
+    validate_policy_file(path, true).await?;
     let contents = toml::to_string_pretty(store).context("serializing SSH secret broker policy")?;
-    crate::persist::atomic_write_private(&path, contents.as_bytes()).await?;
-    validate_policy_file(&path, false).await
+    output
+        .clone()
+        .write(contents.into_bytes(), true, true)
+        .await?;
+    validate_policy_file(path, false).await
 }
 
 pub(crate) async fn validate_policy_file(path: &Path, allow_missing: bool) -> Result<()> {
@@ -95,9 +111,7 @@ pub async fn apply_remote_enrollment(
     config: &Config,
     plan: &RemoteEnrollmentPlan,
 ) -> Result<String> {
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("ssh-secret-broker.lock"))
-        .await?;
+    let write = lock_store(config).await?;
     let mut store = load_store(config).await?;
     if let Some(previous) = &plan.previous {
         let current = store
@@ -121,6 +135,6 @@ pub async fn apply_remote_enrollment(
         }
         store.policies.push(plan.candidate.clone());
     }
-    save_store(config, &store).await?;
+    write_store(write.output(), &store).await?;
     Ok(plan.name.clone())
 }

@@ -11,6 +11,7 @@ struct ShellInspectionTarget<'a> {
     file: &'a ShellFile,
     entry: Option<&'a ShellManifestEntry>,
     snapshot_current: bool,
+    current_digest: Option<crate::plan::SnapshotDigestV1>,
 }
 
 struct ShellLauncherObservation {
@@ -31,6 +32,7 @@ struct ShellCommandObservation {
     source_exists: bool,
     source_status: InspectionFileStatus,
     live_trust_review_required: bool,
+    stale_snapshot_receipt: bool,
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
@@ -135,10 +137,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn shell_snapshot_current(&self, category: &str) -> Result<bool> {
+        Ok(self.inspected_snapshot(category).await?.0)
+    }
+
+    async fn inspected_snapshot(
+        &self,
+        category: &str,
+    ) -> Result<(bool, Option<crate::plan::SnapshotDigestV1>)> {
         if !self.context().is_external_presets
             || self.context().external_shell_mode != ExternalShellMode::Snapshot
         {
-            return Ok(true);
+            return Ok((true, None));
         }
         let expected = self.shell_snapshot_identities(category);
         let root = self
@@ -146,7 +155,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .shine_dir
             .join("installed/shell")
             .join(category);
-        shell_snapshot_tree_current(self.host(), &root, &expected).await
+        if !shell_snapshot_tree_current(self.host(), &root, &expected).await? {
+            return Ok((false, None));
+        }
+        Ok((
+            true,
+            Some(ShellManifest::inventory_digest_for_sources(expected)?),
+        ))
     }
 
     pub async fn inspect_shells(&self) -> Result<Vec<ShellFileInspection>> {
@@ -163,10 +178,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let mut files = Vec::new();
         for category in categories {
-            let snapshot_current = self
-                .shell_snapshot_current(&category.name)
+            let (snapshot_current, current_digest) = self
+                .inspected_snapshot(&category.name)
                 .await
-                .unwrap_or(false);
+                .unwrap_or((false, None));
             for file in &category.files {
                 let canonical = format!("shell/{}/{}", category.name, file.command_name);
                 let target = ShellInspectionTarget {
@@ -174,6 +189,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     file,
                     entry: manifest.find(&canonical),
                     snapshot_current,
+                    current_digest,
                 };
                 let observed = self
                     .observe_shell_command(&target, include_available_content)
@@ -328,6 +344,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             source_exists: file_exists,
             source_status,
             live_trust_review_required,
+            stale_snapshot_receipt: entry
+                .zip(target.current_digest)
+                .is_some_and(|(entry, digest)| !entry.snapshot_receipt_current(raw_source, digest)),
         })
     }
 
@@ -553,6 +572,13 @@ impl ShellCommandObservation {
                 to: "development trust".to_string(),
             });
         }
+        if self.stale_snapshot_receipt {
+            changes.push(InspectionChange::DeploymentChanged {
+                field: "snapshot receipt",
+                from: "previous snapshot".into(),
+                to: "installed snapshot".into(),
+            });
+        }
         if !target.snapshot_current
             && self.source_status != InspectionFileStatus::UpdateAvail
             && context.external_shell_mode == ExternalShellMode::Snapshot
@@ -608,6 +634,7 @@ impl ShellCommandObservation {
         } else if (launcher.installed && !launcher.exists)
             || (launcher.exists
                 && (!launcher.current || !manifest_current || !target.snapshot_current))
+            || self.stale_snapshot_receipt
             || self.source_status == InspectionFileStatus::UpdateAvail
         {
             (InspectionFileStatus::UpdateAvail, "update available")

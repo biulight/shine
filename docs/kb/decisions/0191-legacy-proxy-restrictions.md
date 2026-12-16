@@ -20,10 +20,9 @@ cannot remove a project restriction until explicit migration and downgrade check
 
 While joint authorization is unavailable, an explicit project overlay blocks an otherwise
 enabled proxy even if the directory is gone, broken or the project supplies all keys.
-Do not read that overlay to infer safe inheritance. Before any backend call, refuse age
-and hybrid proxy requests with a project identity override or relative user identity.
-Explicit Env operations keep their independent policies. Compare fresh configuration inputs
-after backend waits. This check does not bind a launcher or a target to a grant.
+Do not read that overlay to infer safe inheritance. [ADR 0200](0200-automatic-injection-during-migration.md)
+extends this guard to all enabled mappings, including newly installed rules. Explicit
+Env operations retain their own [identity checks](0199-age-identity-review.md).
 
 The [remaining migration work](../../shine-3.0-prd.md) includes target and launcher
 ownership, joint authorization, project-only source selection, downgrade testing and the

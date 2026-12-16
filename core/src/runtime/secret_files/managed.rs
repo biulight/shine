@@ -437,16 +437,23 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 paths.push(self.secret_destination(category, &file.target)?);
             }
         }
+        let writes = paths
+            .iter()
+            .flat_map(|p| [p.clone(), rollback_path(p)])
+            .collect::<Vec<_>>();
         crate::runtime::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
             .await?
-            .exclude(self.host(), &paths)
+            .exclude(self.host(), &writes)
             .await?;
         let locks = io.lock_paths(&paths)?;
+        self.check_mirror_paths(&writes).await?;
         let mut pending = Vec::new();
         let mut total_plaintext = 0usize;
         let mut total_ciphertext = 0usize;
         let mut active = BTreeSet::new();
         if request.operation != LifecycleOperation::Uninstall {
+            let mut releases = Vec::new();
+            let mut groups = Vec::new();
             for category in &categories {
                 let mut desired = Vec::new();
                 for file in &category.secret_files {
@@ -511,7 +518,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 } else {
                     "install"
                 };
-                let mut released = BTreeMap::new();
+                let start = releases.len();
                 for mut release in self.app_file_release_requests(category, operation)? {
                     let release_root = Path::new(&release.workspace_path)
                         .parent()
@@ -536,7 +543,18 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                         total_ciphertext <= MAX_CIPHER_TOTAL,
                         "selected ciphertext exceeds 128 MiB"
                     );
-                    let bytes = io.decrypt(&release).await?;
+                    release.released_mappings()?;
+                    releases.push(release);
+                }
+                groups.push((category, desired, start..releases.len()));
+            }
+            if !releases.is_empty() {
+                io.preflight_decryption(&releases).await?;
+            }
+            for (category, desired, range) in groups {
+                let mut released = BTreeMap::new();
+                for release in &releases[range] {
+                    let bytes = io.decrypt(release).await?;
                     for file in &bytes {
                         ensure!(
                             file.len() <= MAX_FILE,
@@ -634,7 +652,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         }))
     }
 
-    pub(crate) fn apply_secrets(
+    pub(crate) async fn apply_secrets(
         &self,
         prepared: Option<PreparedSecrets>,
     ) -> Result<BTreeSet<String>> {
@@ -645,6 +663,12 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         if prepared.pending.is_empty() {
             return Ok(BTreeSet::new());
         }
+        let writes = prepared
+            .pending
+            .iter()
+            .flat_map(|item| [item.target.clone(), rollback_path(&item.target)])
+            .collect::<Vec<_>>();
+        self.check_mirror_paths(&writes).await?;
         io.prepare_key()?;
         let mut store = SecretStore::load(io)?;
         let mut changed = BTreeSet::new();
@@ -674,16 +698,21 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 io.observe(&journal.rollback)?.is_none(),
                 "secret rollback path is occupied"
             );
+            let paths = [&journal.target, &journal.rollback];
+            self.check_mirror_paths(&paths).await?;
             io.save_state(JOURNAL, Some(&serde_json::to_vec(&journal)?))?;
             if let Some(protected) = &journal.protected {
+                self.check_mirror_paths(&paths).await?;
                 io.set_permissions(&journal.target, &protected.permissions)?;
                 ensure!(
                     io.observe(&journal.target)?.as_ref() == Some(protected),
                     "secret changed while securing rollback"
                 );
+                self.check_mirror_paths(&paths).await?;
                 io.rename(&journal.target, &journal.rollback)?;
             }
             if let (Some(bytes), Some(entry)) = (item.bytes.as_ref(), journal.desired.as_ref()) {
+                self.check_mirror_paths(&paths).await?;
                 io.create(&journal.target, bytes, &entry.permissions)?;
             }
             if let Some(entry) = &journal.desired {
@@ -711,6 +740,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 }
                 store.entries.retain(|e| e.target != journal.target);
             }
+            self.check_mirror_paths(&paths).await?;
             store.save(io)?;
             ensure!(
                 io.observe(&journal.target)? == journal.applied,
@@ -724,8 +754,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     current == *protected,
                     "secret rollback changed; recovery required"
                 );
+                self.check_mirror_paths(&paths).await?;
                 io.remove(&journal.rollback)?;
             }
+            self.check_mirror_paths(&paths).await?;
             io.save_state(JOURNAL, None)?;
         }
         Ok(changed)
@@ -876,6 +908,8 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let Some(RecoveryFacts { journal, .. }) = self.secret_recovery_facts().await? else {
             bail!("no secret recovery journal");
         };
+        self.check_mirror_paths(&[&journal.target, &journal.rollback])
+            .await?;
         let _paths = io.lock_paths(&[journal.target.clone(), journal.rollback.clone()])?;
         approval.validate(
             &self
@@ -893,6 +927,8 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             .secret_recovery_facts()
             .await?
             .context("secret journal disappeared")?;
+        let paths = [&journal.target, &journal.rollback];
+        self.check_mirror_paths(&paths).await?;
         if committed {
             if rollback.is_some() {
                 io.remove(&journal.rollback)?;
@@ -901,8 +937,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             if current.is_some() {
                 io.remove(&journal.target)?;
             }
+            self.check_mirror_paths(&paths).await?;
             io.rename(&journal.rollback, &journal.target)?;
             if let Some(before) = &journal.before {
+                self.check_mirror_paths(&paths).await?;
                 io.set_permissions(&journal.target, &before.permissions)?;
             }
         } else if let Some(before) = &journal.before {
@@ -912,6 +950,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         } else if current.is_some() {
             io.remove(&journal.target)?;
         }
+        self.check_mirror_paths(&paths).await?;
         io.save_state(JOURNAL, None)?;
         Ok(crate::runtime::AppRecoveryReportV1 {
             operation_id: "app-secret-operation".into(),

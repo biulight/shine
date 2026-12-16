@@ -20,6 +20,7 @@ fn main() {
   std::process::exit(env::var("PROBE_GIT_EXIT").unwrap().parse().unwrap());
  }
  if env::current_exe().unwrap().file_stem().unwrap()=="age" {
+  if let Some(log)=env::var_os("PROBE_BACKEND_LOG") { fs::write(log,"called").unwrap(); }
   if args.iter().any(|a| a=="--version") { println!("1.3.0"); return; }
   eprintln!("phone-authorization-prompt");
   if env::var_os("PROBE_FAIL_DECRYPT").is_some() { std::process::exit(2); }
@@ -296,6 +297,87 @@ impl Fixture {
         fs::remove_dir(self.root.join("other")).unwrap();
     }
 }
+#[test]
+fn workspace_mirror_preflight_covers_file_group_writes_and_lock_directory() {
+    for (action, from, to) in [
+        ("export", "other/password", "state/overlay/new/password"),
+        ("run", ".signing/key", "state/overlay/new/key"),
+        (
+            "seal",
+            ".secrets/{mode}/password.enc",
+            "state/overlay/password.enc",
+        ),
+        ("remove", "other/password", "state/overlay/password"),
+        ("locks", "unused", "unused"),
+    ] {
+        let f = if matches!(action, "seal" | "remove") {
+            Fixture::new()
+        } else {
+            Fixture::sealed()
+        };
+        let workspace = f.root.join("shine.workspace.toml");
+        let mirror = f.root.join("state/overlay");
+        fs::create_dir(&mirror).unwrap();
+        fs::write(
+            &workspace,
+            fs::read_to_string(&workspace).unwrap().replace(from, to),
+        )
+        .unwrap();
+        if action == "remove" {
+            fs::rename(f.root.join(from), f.root.join(to)).unwrap();
+        }
+        let temp = if action == "locks" {
+            mirror.clone()
+        } else {
+            f.root.join("locks")
+        };
+        fs::create_dir_all(&temp).unwrap();
+        let mut command = match action {
+            "run" => f.run("check"),
+            "seal" | "remove" => {
+                let mut cmd = f.command();
+                cmd.args([
+                    "env",
+                    "secret",
+                    "seal",
+                    "--file-group",
+                    "signing",
+                    "--file-group",
+                    "account",
+                    "--remove-plaintext",
+                ]);
+                cmd
+            }
+            _ => f.export(),
+        };
+        let log = f.root.join("backend");
+        let out = command
+            .env("PROBE_BACKEND_LOG", &log)
+            .env("TMPDIR", &temp)
+            .env("TEMP", &temp)
+            .env("TMP", &temp)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{action}: {out:?}"
+        );
+        assert!(!log.exists());
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(&mirror).unwrap().count(),
+            usize::from(action == "remove")
+        );
+        if action == "remove" {
+            assert!(f.root.join(to).is_file());
+            // The same input can be read when no plaintext deletion is requested.
+            good(f.seal(&[]));
+            assert!(f.root.join(to).is_file());
+            assert!(f.root.join(".secrets/test/password.enc").is_file());
+        }
+    }
+}
+
 fn good(output: Output) {
     assert!(
         output.status.success(),
@@ -453,6 +535,45 @@ fn file_groups_clean_unreadable_owned_plaintext_before_propagating_child_status(
     let path = f.root.join(".signing/key");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(fs::read(path).unwrap(), b"replacement");
+}
+
+#[test]
+fn f14_file_group_and_workspace_review_precedes_even_an_earlier_gpg_file() {
+    use base64::Engine;
+    let f = Fixture::sealed();
+    let log = f.root.join("calls");
+    fs::write(
+        f.root.join("state/config.toml"),
+        "schema_version=2\nage_identity='identity.txt'\n",
+    )
+    .unwrap();
+    let check = |mut cmd: Command| {
+        let output = cmd.env("PROBE_BACKEND_LOG", &log).output().unwrap();
+        error(output, "absolute user path");
+        assert!(!log.exists());
+        f.assert_plaintext_dirs_absent();
+    };
+    let workspace = f.root.join("shine.workspace.toml");
+    let original = fs::read_to_string(&workspace).unwrap();
+    fs::write(
+        &workspace,
+        original.replace("[env]\n", "[env]\nfiles=['values.toml']\n"),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("values.toml"),
+        "version=1\n[secret]\nTOKEN=true\n[payload]\ndata='age:YQ=='\n",
+    )
+    .unwrap();
+    check(f.run("output"));
+    fs::write(workspace, original).unwrap();
+    let cipher = format!(
+        "age:{}",
+        base64::engine::general_purpose::STANDARD.encode(b"age-encryption.org/v1\nfixture")
+    );
+    fs::write(f.root.join(".secrets/test/password.enc"), cipher).unwrap();
+    check(f.run("output"));
+    check(f.export());
 }
 
 #[test]
@@ -1701,4 +1822,163 @@ fn file_export_concurrent_invocations_have_one_successful_owner() {
         "plaintext target already exists",
     );
     f.assert_exported_files();
+}
+
+#[test]
+fn stage3_app_reviews_all_selected_modes_before_local_decryption() {
+    use base64::Engine;
+    let f = Fixture::sealed();
+    #[cfg(unix)]
+    let f = {
+        let mut fixture = f;
+        fixture.root = fixture.root.canonicalize().unwrap();
+        fixture
+    };
+    let app = f.root.join("state/presets/app/demo");
+    fs::create_dir_all(&app).unwrap();
+    let home = f.root.join("home");
+    fs::create_dir_all(home.join("AppData/Roaming")).unwrap();
+    fs::create_dir_all(home.join("AppData/Local")).unwrap();
+    fs::write(
+        f.root.join("state/config.toml"),
+        "schema_version=2\nage_identity='legacy'\n",
+    )
+    .unwrap();
+    let manifest = "metadata_schema_version=3\ndest='~/service'\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='a'\nauto_decrypt=true\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='b'\nauto_decrypt=true\n";
+    fs::write(app.join("shine.toml"), manifest).unwrap();
+    fs::write(app.join("shine.workspace.toml"),"version=3\n[env]\nmodes=['a','b']\n[[file_groups.keys.files]]\nsource='{mode}.enc'\ntarget='{mode}.txt'\n").unwrap();
+    fs::copy(f.root.join(".secrets/test/key.enc"), app.join("a.enc")).unwrap();
+    fs::write(
+        app.join("b.enc"),
+        format!(
+            "age:{}",
+            base64::engine::general_purpose::STANDARD.encode(b"age-encryption.org/v1\nfixture")
+        ),
+    )
+    .unwrap();
+    let log = f.root.join("calls");
+    let run = || {
+        f.command()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData/Local"))
+            .env_remove("SUDO_USER")
+            .env_remove("SHINE_PRESETS")
+            .env("PROBE_BACKEND_LOG", &log)
+            .args(["app", "install", "demo", "--yes"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(
+        !out.status.success()
+            && !log.exists()
+            && String::from_utf8_lossy(&out.stderr).contains("absolute user path"),
+        "{out:?}"
+    );
+    assert!(!home.join("service/a.txt").exists() && !home.join("service/b.txt").exists());
+    fs::write(
+        app.join("shine.toml"),
+        manifest.replace(
+            "mode='b'\nauto_decrypt=true",
+            "mode='b'\nauto_decrypt=false",
+        ),
+    )
+    .unwrap();
+    good(run());
+    assert!(
+        log.exists() && home.join("service/a.txt").exists() && !home.join("service/b.txt").exists()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn stage36_unresolved_windows_identity_cannot_fall_back_from_age_cache() {
+    use base64::Engine;
+    let f = Fixture::new();
+    let home = f.root.join("home");
+    let local = home.join("AppData/Local");
+    let roaming = home.join("AppData/Roaming");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&roaming).unwrap();
+    let log = f.root.join("backend");
+    let child = f.root.join("child-started");
+    fs::write(f.root.join("shine.workspace.toml"),"version=2\n[env]\nfiles=['values.toml']\n[env.encryption]\nbackend='gpg'\ngpg_recipients=['test']\n").unwrap();
+    let payload = base64::engine::general_purpose::STANDARD.encode(
+        [
+            &[0; 19][..],
+            b"version=1\n[values]\nTEST_ALIAS='synthetic'\n",
+        ]
+        .concat(),
+    );
+    fs::write(
+        f.root.join("values.toml"),
+        format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{payload}'\n"),
+    )
+    .unwrap();
+    let run = || {
+        f.command()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &roaming)
+            .env("LOCALAPPDATA", &local)
+            .env("PROBE_BACKEND_LOG", &log)
+            .args(["env", "run", "--mode", "test", "--", "probe", "read-alias"])
+            .output()
+            .unwrap()
+    };
+    let config = f.root.join("state/config.toml");
+    let mut failures = Vec::new();
+    for path in [r"D:secret", r"\secret"] {
+        fs::write(
+            &config,
+            format!("schema_version=2\nage_identity='{path}'\n"),
+        )
+        .unwrap();
+        let warm = run();
+        assert!(
+            warm.status.success() && log.exists() && child.exists(),
+            "{warm:?}"
+        );
+        let id = shine_core::digest::sha256_hex(
+            f.root
+                .canonicalize()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        let cache = local.join("shine/projects").join(id).join("env-test.toml");
+        let mut doc: toml::Value = toml::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+        doc["modes"]["test"]["data"] = "age:YQ==".into();
+        let before = toml::to_string(&doc).unwrap();
+        fs::write(&cache, &before).unwrap();
+        fs::remove_file(&log).unwrap();
+        fs::remove_file(&child).unwrap();
+        let out = run();
+        if out.status.success()
+            || log.exists()
+            || child.exists()
+            || !out.stdout.is_empty()
+            || !String::from_utf8_lossy(&out.stderr).contains("absolute user path")
+            || fs::read_to_string(&cache).unwrap() != before
+        {
+            failures.push(format!(
+                "{path}: {out:?}, backend={}, child={}",
+                log.exists(),
+                child.exists()
+            ));
+        }
+        fs::write(&cache, "broken=[").unwrap();
+        let fallback = run();
+        assert!(
+            fallback.status.success()
+                && String::from_utf8_lossy(&fallback.stderr).contains("ignoring unreadable"),
+            "{fallback:?}"
+        );
+        fs::remove_file(&cache).unwrap();
+        fs::remove_file(&log).unwrap();
+        fs::remove_file(&child).unwrap();
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }

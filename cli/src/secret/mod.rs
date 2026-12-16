@@ -32,7 +32,6 @@ mod gpg;
 pub(crate) mod hybrid;
 
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
 use std::str::FromStr;
 
 const AGE_TAG_PREFIX: &str = "age:";
@@ -92,6 +91,17 @@ pub fn parse_tagged_ciphertext(ciphertext: &str) -> (BackendKind, &str) {
     }
 }
 
+/// Check every selected ciphertext before starting the first tool in a batch.
+pub(crate) fn review_identities<'a>(
+    config: &crate::config::Config,
+    mut ciphertexts: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    if ciphertexts.any(|text| parse_tagged_ciphertext(text).0 != BackendKind::Gpg) {
+        config.decryption_identities()?;
+    }
+    Ok(())
+}
+
 /// Encrypt `plaintext` for the given recipients, returning storage-ready
 /// ciphertext (tagged for age, untagged for GPG).
 pub async fn encrypt_secret(plaintext: &[u8], recipients: &EncryptRecipients) -> Result<String> {
@@ -125,14 +135,22 @@ pub async fn decrypt_bytes(
     limit: usize,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let (backend, payload) = parse_tagged_ciphertext(ciphertext);
-    let identities = config.resolved_age_identities();
     let bytes = match backend {
-        BackendKind::Gpg => gpg::decrypt_bytes(payload, limit).await?,
-        BackendKind::Age => age::decrypt_bytes(payload, &identities, limit).await?,
+        BackendKind::Gpg => gpg::decrypt_bytes(config.shine_dir(), payload, limit).await?,
+        BackendKind::Age => {
+            age::decrypt_bytes(
+                config.shine_dir(),
+                payload,
+                &config.decryption_identities()?,
+                limit,
+            )
+            .await?
+        }
         BackendKind::Hybrid => {
             hybrid::decrypt_bytes(
+                config.shine_dir(),
                 payload,
-                &identities,
+                &config.decryption_identities()?,
                 config.hybrid_decrypt_backend.as_deref(),
             )
             .await?
@@ -257,7 +275,7 @@ pub(crate) async fn decrypt_local_cache(
     config: &crate::config::Config,
 ) -> Result<String> {
     match parse_tagged_ciphertext(ciphertext) {
-        (BackendKind::Gpg, payload) => gpg::decrypt_cache(payload).await,
+        (BackendKind::Gpg, payload) => gpg::decrypt_cache(config.shine_dir(), payload).await,
         (BackendKind::Age, _) => decrypt_with_config(ciphertext, config).await,
         (BackendKind::Hybrid, _) => bail!("local cache requires one backend"),
     }
@@ -267,24 +285,22 @@ pub async fn decrypt_with_config(
     ciphertext: &str,
     config: &crate::config::Config,
 ) -> Result<String> {
-    decrypt_with_preference(
-        ciphertext,
-        &config.resolved_age_identities(),
-        config.hybrid_decrypt_backend.as_deref(),
-    )
-    .await
-}
-
-async fn decrypt_with_preference(
-    ciphertext: &str,
-    age_identities: &[PathBuf],
-    preference: Option<&str>,
-) -> Result<String> {
+    let state = config.shine_dir();
     let (backend, payload) = parse_tagged_ciphertext(ciphertext);
     match backend {
-        BackendKind::Hybrid => hybrid::decrypt(payload, age_identities, preference).await,
-        BackendKind::Gpg => gpg::decrypt_base64_gpg_secret(payload).await,
-        BackendKind::Age => age::decrypt_base64_age_secret(payload, age_identities).await,
+        BackendKind::Hybrid => {
+            hybrid::decrypt_in(
+                state,
+                payload,
+                &config.decryption_identities()?,
+                config.hybrid_decrypt_backend.as_deref(),
+            )
+            .await
+        }
+        BackendKind::Gpg => gpg::decrypt_base64_gpg_secret(state, payload).await,
+        BackendKind::Age => {
+            age::decrypt_base64_age_secret(state, payload, &config.decryption_identities()?).await
+        }
     }
 }
 

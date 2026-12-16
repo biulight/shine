@@ -958,6 +958,38 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
         .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
     assert!(runtime.host().read(&journal).await.is_ok());
 
+    let evidence = runtime.host().read(&journal).await.unwrap();
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&runtime.plan_sys_operation_recovery().await.unwrap())
+            .unwrap();
+    let mirror = runtime.context().shine_dir.join("overlay/sub");
+    runtime.host().create_dir_all(&mirror).await.unwrap();
+    let parent = destination.parent().unwrap();
+    runtime.host().symlink(&mirror, parent).await.unwrap();
+    let start = runtime.host().operations().len();
+    assert!(
+        !runtime
+            .plan_sys_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    assert!(
+        runtime
+            .recover_sys_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.host().operations()[start..]
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+    assert_eq!(runtime.host().read(&journal).await.unwrap(), evidence);
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
+    runtime.host().remove_file(parent).await.unwrap();
+    runtime.host().create_dir_all(parent).await.unwrap();
+
     // An older receipt from another item can own the absent destination or the rollback.
     let mut manifest = runtime.inspect_sys_run_manifest().await.unwrap();
     for claimed in [&destination, &rollback] {
@@ -2989,6 +3021,40 @@ async fn sys_profile_reorders_unchanged_phases_and_recovers_their_prior_order() 
 }
 
 #[tokio::test]
+async fn mirror_blocks_sys_profile_even_without_foreign_receipts() {
+    let (runtime, request) = profile_toggle_fixture();
+    let approved = PlanApprovalV1::for_reviewed_plan(
+        &runtime.plan_sys_profile(request.clone()).await.unwrap(),
+    )
+    .unwrap();
+    let mirror = runtime.context().shine_dir.join("overlay");
+    runtime.host().create_dir_all(&mirror).await.unwrap();
+    runtime
+        .host()
+        .symlink(&mirror, &runtime.context().home_dir.join(".shine/profile"))
+        .await
+        .unwrap();
+    let start = runtime.host().operations().len();
+    assert!(
+        !runtime
+            .plan_sys_profile(request.clone())
+            .await
+            .is_ok_and(|p| p.is_ready())
+    );
+    assert!(
+        runtime
+            .set_sys_profile_approved(request, &approved)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.host().operations()[start..]
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+}
+
+#[tokio::test]
 async fn composed_sys_profile_checks_app_claims_even_with_current_startup_blocks() {
     let (runtime, mut request) = profile_toggle_fixture();
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
@@ -4059,6 +4125,12 @@ async fn plain_legacy_receipt_only_blocks_when_a_generated_section_exists() {
 async fn managed_sys_cannot_install_or_relocate_into_reserved_alias() {
     for (dir, target, code) in [
         ("rendered/shell", "alias/new", "shell_output_reserved"),
+        ("overlay", "alias/missing/new", "shine_state_reserved"),
+        (
+            ".shine-overlay-clone-test",
+            "alias/new",
+            "shine_state_reserved",
+        ),
         ("", "alias/app-lifecycle.lock", "shine_state_reserved"),
     ] {
         let initial = runtime(managed_file_snapshot("original"));

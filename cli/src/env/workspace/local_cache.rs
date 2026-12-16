@@ -98,7 +98,7 @@ pub(super) async fn compile(
         return compile_captured_sources(sources, config).await;
     }
     let selected = secret::hybrid::select(
-        &config.resolved_age_identities(),
+        &config.decryption_identities()?,
         config.hybrid_decrypt_backend.as_deref(),
     )
     .await?;
@@ -127,7 +127,9 @@ pub(super) async fn compile(
         BackendKind::Age => EncryptRecipients::Age(recipients),
         BackendKind::Hybrid => unreachable!(),
     };
-    if let Err(error) = write_local_cache(&path, &context, &values, &encryption).await {
+    if let Err(error) =
+        write_local_cache(config.shine_dir(), &path, &context, &values, &encryption).await
+    {
         eprintln!(
             "Warning: could not update environment cache: {}",
             crate::output::escape_controls(&format!("{error:#}"))
@@ -179,11 +181,13 @@ fn decode_payload(plaintext: &str, context: &str) -> Result<SensitiveValues> {
 }
 
 async fn write_local_cache(
+    state: &Path,
     path: &Path,
     context: &str,
     values: &BTreeMap<String, String>,
     encryption: &EncryptRecipients,
 ) -> Result<()> {
+    let output = crate::persist::OutputPath::new(state, path)?;
     let plaintext = Zeroizing::new(toml::to_string(&Payload {
         version: VERSION,
         context: context.into(),
@@ -198,10 +202,7 @@ async fn write_local_cache(
         context: context.into(),
         data,
     })?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    atomic_write_private(path, contents.as_bytes()).await
+    output.write(contents, true, true).await
 }
 
 #[cfg(test)]

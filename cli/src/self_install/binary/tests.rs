@@ -60,9 +60,12 @@ async fn relative_self_install_destination_survives_reload_and_sync() {
     );
     let replacement = dir.join("new-binary");
     tokio::fs::write(&replacement, b"new binary").await.unwrap();
-    sync_self_install_dest_from(&replacement, loaded.self_install_dest.as_deref().unwrap())
-        .await
-        .unwrap();
+    sync_self_install_dest_from(
+        &replacement,
+        &destination(&loaded, loaded.self_install_dest.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(tokio::fs::read(&installed).await.unwrap(), b"new binary");
     assert!(!state.join("bin").exists());
     // Restore cwd and environment before removing the temporary directory.
@@ -77,11 +80,15 @@ async fn sync_self_install_creates_missing_parent_and_skips_the_current_binary()
     let dest = dir.join("usr/local/bin/shine");
     std::fs::write(&src, b"new").unwrap();
 
-    let outcome = sync_self_install_dest_from(&src, &dest).await.unwrap();
+    let outcome = sync_self_install_dest_from(&src, &OutputPath::new(&dir, &dest).unwrap())
+        .await
+        .unwrap();
     assert!(matches!(outcome, SelfInstallSync::Synced));
     assert_eq!(std::fs::read(&dest).unwrap(), b"new");
 
-    let outcome = sync_self_install_dest_from(&src, &src).await.unwrap();
+    let outcome = sync_self_install_dest_from(&src, &OutputPath::new(&dir, &src).unwrap())
+        .await
+        .unwrap();
     assert!(matches!(outcome, SelfInstallSync::AlreadyCurrent));
     assert_eq!(std::fs::read(&src).unwrap(), b"new");
     std::fs::remove_dir_all(dir).unwrap();
@@ -195,7 +202,11 @@ fn staged_binary_copy_error_encodes_source_and_preserves_io_error_chain() {
     let root = std::env::temp_dir().join(format!("shine-stage-error-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let source = root.join("missing\nFORGED\r\t\u{1b}");
-    let error = install_binary_atomically(&source, &root.join("shine")).unwrap_err();
+    let error = install_binary_atomically(
+        &source,
+        &OutputPath::new(&root, &root.join("shine")).unwrap(),
+    )
+    .unwrap_err();
     assert!(
         error
             .chain()
@@ -206,4 +217,33 @@ fn staged_binary_copy_error_encodes_source_and_preserves_io_error_chain() {
     assert!(text.contains(r"missing\nFORGED\r\t\u{1b}"), "{text}");
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     std::fs::remove_dir(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_mirror_install_rechecks_destination_after_waiting_for_lock() {
+    let root = make_temp_dir().await;
+    let config = test_config(&root);
+    let lock = crate::self_install::receipt::lock(&config).await.unwrap();
+    let alias = root.join("bin");
+    let mirror = root.join("overlay");
+    std::fs::create_dir(&mirror).unwrap();
+    let pending = handle_self_install(config, Some(alias.join("shine")));
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    std::os::unix::fs::symlink(&mirror, &alias).unwrap();
+    drop(lock);
+    let error = pending.await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("managed mirrors"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 0);
+    assert!(!root.join("config.toml").exists());
+    assert!(!root.join("self-installed.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -37,6 +37,11 @@ Default `posix` mode requires a macOS or Linux remote capable of running a compa
 `shine local`. Windows can initiate such a session as the local host. For a Windows remote, use
 `--remote-shell windows`; that mode forwards environment values but provides no file transfer.
 
+Choose a destination outside the receiving machine's managed preset mirror, even with
+`--force`. For downloads, check the local destination. For uploads, check the remote one.
+If a wildcard or directory transfer could include the mirror, choose a separate receiving
+directory such as `./downloaded/`.
+
 If a transfer is interrupted, files already copied are not rolled back. Check both locations
 before retrying.
 
@@ -65,7 +70,7 @@ copying files.
 With rsync, quote paths containing spaces and wildcard patterns in the command you enter:
 
 ```bash
-shine local download './build output/*.log'
+shine local download './build output/*.log' ./downloaded/
 shine local upload './release notes.txt' '/tmp/release files'
 ```
 
@@ -152,10 +157,11 @@ secrets. Inspection (`--secret-broker-inspect`) and enrollment (`--secret-broker
 separate sessions and cannot be combined with it or with each other. All broker modes require a
 macOS/Linux (POSIX) remote; they cannot be combined with `--remote-shell windows`.
 
-If `--secret-broker` reports a legacy project identity override, review `age_identity`
-and `age_identities` in the local project's `shine.config.toml`. Verify the intended user
-identities before removing an obsolete override, even an empty list. This check also
-applies to sessions that only serve Workspace or file requests.
+Before starting a `--secret-broker` session, Shine may ask you to
+[review local identity paths](environment.md#review-identity-paths-after-upgrading),
+even for Workspace or file requests without named mappings. Confirming those paths
+does not authorize a secret release. For unattended startup, resolve the identity
+settings first.
 
 The examples below cover each workflow. For the complete option list, run `shine ssh --help`.
 

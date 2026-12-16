@@ -27,7 +27,9 @@ is missing or differs by hash or mode. The action binds:
 - an explicit per-action `receipt-committed` marker.
 
 The Shell journal is durable before an existing exact file moves to rollback and the prepared output
-is written. Rendered actions run before dependent launcher actions. After the desired receipt set is
+is published exclusively. On Unix, create the staged file with the reviewed permissions
+and set the exact mode before publication. A later chmod would leave an observable,
+unrecoverable intermediate file. Rendered actions run before dependent launcher actions. After the desired receipt set is
 saved, Core verifies the desired file and receipts, records the positive marker, then removes only
 exact rollback material.
 

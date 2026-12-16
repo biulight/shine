@@ -21,7 +21,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             RecoveryFileObservation::Missing => {}
             RecoveryFileObservation::Regular(bytes, _) if hash_content(&bytes) == *desired_hash => {
                 remove_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     destination,
                     *requires_admin,
                     "failed to roll back managed App file",
@@ -64,7 +64,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             BackupRecoveryAssessment::Restore { remove_destination } => {
                 if remove_destination {
                     remove_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         destination,
                         *requires_admin,
                         "failed to remove interrupted managed App file",
@@ -72,7 +72,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .await?;
                 }
                 move_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     backup,
                     destination,
                     *requires_admin,
@@ -115,7 +115,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         && recovery_mode_matches(mode, *original_mode) =>
                 {
                     remove_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         *requires_admin,
                         "failed to remove committed App update rollback material",
@@ -143,7 +143,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             BackupRecoveryAssessment::Restore { remove_destination } => {
                 if remove_destination {
                     remove_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         destination,
                         *requires_admin,
                         "failed to remove interrupted managed App update",
@@ -151,7 +151,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .await?;
                 }
                 move_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     destination,
                     *requires_admin,

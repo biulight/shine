@@ -1,6 +1,10 @@
 # 0192 — Select user inputs at command boundaries
 
-**Status** Accepted for Shine 3.0 stage 2
+**Status** Accepted for Shine 3.0 stage 2. [ADR 0196](0196-implicit-code-and-managed-overlay-trust.md) supersedes the temporary rebind restriction.
+
+[ADR 0197](0197-source-selection-and-interrupted-rebinds.md) updates base source precedence for 3.0.
+
+[ADR 0198](0198-project-execution-fields.md) limits project fields and supersedes project overrides in 3.0.
 
 ## Decision
 

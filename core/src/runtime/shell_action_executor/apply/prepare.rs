@@ -32,6 +32,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         )
                     }
                 };
+                if previous_identity != file.previous {
+                    bail!("Shell cache file changed after review");
+                }
                 let desired = ShellFileIdentityV1 {
                     content_hash: hash_content(&file.bytes),
                     unix_mode: file.unix_mode,
@@ -97,6 +100,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
             }
             let previous = collect_shell_tree(self.host(), &snapshot.destination).await?;
+            if previous != snapshot.previous {
+                bail!("Shell snapshot changed before preparing the transaction");
+            }
             let desired_files = shell_tree_contract(&snapshot.files);
             let receipts = snapshot
                 .receipt_transitions
@@ -120,7 +126,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     destination: snapshot.destination.clone(),
                     stage,
                     rollback,
-                    previous_present: self.host().metadata(&snapshot.destination).await.is_ok(),
+                    previous_present: snapshot.previous.is_some(),
                     files: snapshot.files.clone(),
                 },
             });
@@ -133,7 +139,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         pending: &mut PreparedOperation,
     ) -> Result<()> {
         for rendered in resources {
-            let (_, rollback) = self.prepare_shell_output(&rendered.destination).await?;
+            self.prepare_shell_output(&rendered.destination).await?;
             let previous = observe_shell_file(self.host(), &rendered.destination).await?;
             let previous_identity = match previous {
                 ShellFileObservation::Missing => None,
@@ -164,17 +170,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "rendered-output",
                     ShellRenderedFileReplacementSpecV1 {
                         destination: rendered.destination.clone(),
-                        previous: previous_identity.clone(),
+                        previous: previous_identity,
                         desired,
                         receipts,
                     },
                 ),
                 prepared: PreparedShellAction::RenderedFile {
-                    destination: rendered.destination.clone(),
-                    rollback,
-                    previous_present: previous_identity.is_some(),
                     bytes: rendered.bytes.clone(),
-                    unix_mode: rendered.unix_mode,
                 },
             });
         }

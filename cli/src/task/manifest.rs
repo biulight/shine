@@ -3,7 +3,8 @@
 //! runtime state (not an embedded preset), so it follows `SHINE_CONFIG_DIR` via
 //! `Config::shine_dir()` and does not preserve user-authored comments.
 
-use anyhow::Result;
+use crate::persist::OutputPath;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,17 @@ impl TaskManifest {
     }
 
     pub async fn save(&self, shine_dir: &Path) -> Result<()> {
-        crate::persist::save_toml_atomic(self, &shine_dir.join(TASKS_FILE), "tasks.toml").await
+        self.save_to(&OutputPath::new(shine_dir, &shine_dir.join(TASKS_FILE))?)
+            .await
+    }
+
+    pub(super) async fn save_to(&self, output: &OutputPath) -> Result<()> {
+        let bytes = toml::to_string_pretty(self).context("failed to serialize tasks.toml")?;
+        output
+            .clone()
+            .write(bytes.into_bytes(), true, false)
+            .await
+            .context("failed to write tasks.toml")
     }
 
     pub fn get(&self, name: &str) -> Option<&TaskEntry> {

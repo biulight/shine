@@ -32,7 +32,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     && recovery_mode_matches(*mode, *original_mode) =>
                 {
                     remove_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         *requires_admin,
                         "failed to remove committed App removal rollback material",
@@ -56,15 +56,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         if !matching_previous_app_receipt(manifest, action) {
             manifest.upsert(previous_removed_app_receipt(action)?);
-            manifest
-                .save(self.host(), &self.context().shine_dir)
-                .await?;
+            manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         match assessment {
             RemoveRecoveryAssessment::NotStarted => {}
             RemoveRecoveryAssessment::Restore => {
                 move_app_removal_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     destination,
                     *requires_admin,
@@ -115,7 +113,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 CommittedBackupRemoveRecoveryAssessment::Complete => {}
                 CommittedBackupRemoveRecoveryAssessment::RemoveRollback => {
                     remove_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         *requires_admin,
                         "failed to remove committed backup-restoring App removal rollback material",
@@ -144,15 +142,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         if !matching_previous_app_receipt(manifest, action) {
             manifest.upsert(previous_removed_app_receipt(action)?);
-            manifest
-                .save(self.host(), &self.context().shine_dir)
-                .await?;
+            manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         match assessment {
             BackupRemoveRecoveryAssessment::NotStarted => {}
             BackupRemoveRecoveryAssessment::RestoreManaged => {
                 move_app_removal_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     destination,
                     *requires_admin,
@@ -162,7 +158,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             BackupRemoveRecoveryAssessment::RestoreManagedAndBackup => {
                 move_app_removal_path(
-                    self.host(),
+                    &self.io(),
                     destination,
                     backup,
                     *requires_admin,
@@ -170,7 +166,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 )
                 .await?;
                 move_app_removal_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     destination,
                     *requires_admin,
@@ -220,7 +216,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     CommittedBackupRemoveRecoveryAssessment::Complete => {}
                     CommittedBackupRemoveRecoveryAssessment::RemoveRollback => {
                         remove_app_removal_path(
-                            self.host(),
+                            &self.io(),
                             rollback,
                             *requires_admin,
                             "failed to remove committed forced App removal rollback material",
@@ -249,15 +245,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             if !matching_previous_app_receipt(manifest, action) {
                 manifest.upsert(previous_removed_app_receipt(action)?);
-                manifest
-                    .save(self.host(), &self.context().shine_dir)
-                    .await?;
+                manifest.save(&self.io(), &self.context().shine_dir).await?;
             }
             match assessment {
                 BackupRemoveRecoveryAssessment::NotStarted => {}
                 BackupRemoveRecoveryAssessment::RestoreManaged => {
                     move_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         destination,
                         *requires_admin,
@@ -267,7 +261,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 BackupRemoveRecoveryAssessment::RestoreManagedAndBackup => {
                     move_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         destination,
                         &backup.path,
                         *requires_admin,
@@ -275,7 +269,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     )
                     .await?;
                     move_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         destination,
                         *requires_admin,
@@ -298,7 +292,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         && recovery_mode_matches(*mode, *current_mode) =>
                     {
                         remove_app_removal_path(
-                            self.host(),
+                            &self.io(),
                             rollback,
                             *requires_admin,
                             "failed to remove committed forced App removal rollback material",
@@ -320,15 +314,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             if !matching_previous_app_receipt(manifest, action) {
                 manifest.upsert(previous_removed_app_receipt(action)?);
-                manifest
-                    .save(self.host(), &self.context().shine_dir)
-                    .await?;
+                manifest.save(&self.io(), &self.context().shine_dir).await?;
             }
             match assessment {
                 RemoveRecoveryAssessment::NotStarted => {}
                 RemoveRecoveryAssessment::Restore => {
                     move_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         destination,
                         *requires_admin,

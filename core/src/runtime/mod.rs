@@ -21,6 +21,8 @@ mod lint;
 mod managed_json;
 pub use managed_json::AppJsonRelocationContent;
 mod file_claims;
+mod guarded_io;
+pub use file_claims::{OVERLAY_STAGE_PREFIX, is_overlay_entry};
 mod memory;
 mod metadata_diagnostic;
 mod operation_lock;
@@ -161,6 +163,15 @@ pub use validation::{
     capture_preset_migration_path, validate_preset_migration_candidate, validate_preset_path,
 };
 
+/// Development trust must distinguish managed Git sources at a reused path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverlaySource {
+    #[default]
+    Local,
+    Unverified,
+    Managed(crate::plan::SnapshotDigestV1),
+}
+
 /// Fully resolved runtime inputs. Domain code must not rediscover these from
 /// ambient process state.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -180,6 +191,13 @@ pub struct RuntimeContext {
     pub self_uninstall_shell_profiles: bool,
     pub external_shell_mode: ExternalShellMode,
     pub is_external_presets: bool,
+    /// Categories with ambiguous source provenance in an implicit state-local base.
+    pub implicit_cache_categories: Option<std::collections::BTreeSet<String>>,
+    /// Local selector evidence, independent of the reviewable code snapshot.
+    pub overlay_source: OverlaySource,
+    /// When supplied, only these captured physical roots can receive development
+    /// grants. Isolated callers may use the category origins of their snapshot.
+    pub development_roots: Option<BTreeMap<PresetSourceKind, PathBuf>>,
     pub trust_grants: Vec<crate::trust::TrustGrantV1>,
     pub linux_split_dns_ready: bool,
     pub running_as_admin: bool,
@@ -214,6 +232,9 @@ impl RuntimeContext {
             self_uninstall_shell_profiles: false,
             external_shell_mode: ExternalShellMode::Snapshot,
             is_external_presets: false,
+            implicit_cache_categories: Default::default(),
+            overlay_source: OverlaySource::Local,
+            development_roots: None,
             trust_grants: Vec::new(),
             linux_split_dns_ready: true,
             running_as_admin: false,

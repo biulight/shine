@@ -136,7 +136,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
                 .with_diagnostic_code("shell_recovery_required"),
             );
-            let plan = finish_plan(self, request.operation, state, permissions, steps)?;
+            let plan = finish_plan(self, request.operation, state, permissions, steps).await?;
             return Ok((plan, profiles));
         }
 
@@ -276,7 +276,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if typed_launcher_transaction {
             add_shell_journal_permissions(self.context(), &mut permissions);
         }
-        let plan = finish_plan(self, request.operation, state, permissions, steps)?;
+        let plan = finish_plan(self, request.operation, state, permissions, steps).await?;
         Ok((plan, profiles))
     }
 }

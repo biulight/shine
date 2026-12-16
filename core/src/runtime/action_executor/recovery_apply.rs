@@ -13,13 +13,13 @@ where
         &self,
         approval: &PlanApprovalV1,
     ) -> Result<AppRecoveryReportV1> {
-        let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
         self.verify_configuration().await?;
         approval.validate(&self.plan_app_operation_recovery().await?)?;
         if self.secret_journal().await?.is_some() {
             return self.recover_secrets(approval).await;
         }
-        let _guard = self.host().acquire_privileged_operation().await?;
+        let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
         approval.validate(&self.plan_app_operation_recovery().await?)?;
         let (journal, _) = load_app_operation_journal(self.host(), &self.context().shine_dir)
@@ -29,6 +29,8 @@ where
             load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
         let mut rolled_back_actions = Vec::new();
         for action in journal.action_ir.actions.iter().rev() {
+            self.check_mirror_paths(&crate::runtime::file_claims::app_action_paths(&action.kind))
+                .await?;
             let action_state = journal.action_state(&action.action_id)?;
             if matching_app_receipt(&manifest, action)
                 && !matches!(
@@ -117,7 +119,7 @@ where
                 rolled_back_actions.push(action.action_id.clone());
             }
         }
-        remove_app_operation_journal(self.host(), &self.context().shine_dir).await?;
+        remove_app_operation_journal(&self.io(), &self.context().shine_dir).await?;
         Ok(AppRecoveryReportV1 {
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,

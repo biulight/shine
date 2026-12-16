@@ -1,23 +1,21 @@
 //! Shared ciphertext encoding, temporary files, and subprocess helpers for
 //! the external `gpg` and `age` CLIs. Base64 is handled in process.
 
+use crate::{env::workspace::file_groups::platform as native, persist::OutputPath};
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub(crate) async fn decode_base64_to_file(encoded_secret: &str, output_path: &Path) -> Result<()> {
+fn decode_base64(encoded_secret: &str) -> Result<Vec<u8>> {
     // Accept wrapped/copy-pasted ciphertext, but never ignore non-whitespace garbage.
     // Decode completely before writing so malformed input cannot leave partial ciphertext.
     let normalized: Vec<u8> = encoded_secret
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
-    let decoded = BASE64
+    BASE64
         .decode(normalized)
-        .context("secret is not valid base64")?;
-    tokio::fs::write(output_path, decoded)
-        .await
-        .with_context(|| format!("writing {}", output_path.display()))
+        .context("secret is not valid base64")
 }
 
 pub(crate) fn encode_base64_single_line(input: &[u8]) -> String {
@@ -212,38 +210,67 @@ pub(crate) async fn read_key_output(
         .to_owned())
 }
 
-pub(crate) struct TempFile {
-    path: PathBuf,
+/// Bind the selected runtime and temp directory before probing a backend.
+/// Write through the exclusive creation handle, never reopen by path for writing.
+pub(super) struct TempFile {
+    output: OutputPath,
+    // An unlinked inode may be reused immediately if no handle pins it.
+    held: std::fs::File,
 }
 
 impl TempFile {
-    /// Creates the temp file with owner-only (`0600`) permissions on Unix,
-    /// set atomically at open time rather than via a follow-up `chmod` — the
-    /// file briefly holds ciphertext, so it should never inherit the
-    /// process umask's default (typically world-readable `0644`) in a
-    /// shared `/tmp`.
-    pub(crate) async fn new(prefix: &str) -> Result<Self> {
-        let mut path = std::env::temp_dir();
-        path.push(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        options
-            .open(&path)
-            .await
-            .with_context(|| format!("creating {}", path.display()))?;
-        Ok(Self { path })
+    pub(super) fn plan(state: &Path, prefix: &str) -> Result<OutputPath> {
+        let name = format!("{prefix}-{}", uuid::Uuid::new_v4());
+        OutputPath::new(state, &std::env::temp_dir().join(name))
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    pub(super) async fn stage(output: OutputPath, encoded: &str) -> Result<Self> {
+        use tokio::io::AsyncWriteExt;
+        let decoded = decode_base64(encoded)?;
+        output.verify()?;
+        let file =
+            native::create_private(&output.resolved).context("creating private ciphertext file")?;
+        let temp = Self { held: file, output };
+        let mut file = tokio::fs::File::from_std(temp.held.try_clone()?);
+        file.write_all(&decoded).await?;
+        file.flush().await?;
+        drop(file);
+        temp.verify()?;
+        // Windows readers may deny write sharing. Retain only a read handle
+        // while the external tool is running, without losing the original identity.
+        #[cfg(windows)]
+        let temp = {
+            let mut temp = temp;
+            let read = native::open_read(temp.path())?;
+            anyhow::ensure!(
+                native::identity(&read)? == native::identity(&temp.held)?,
+                "temporary ciphertext file changed"
+            );
+            temp.held = read;
+            temp
+        };
+        Ok(temp)
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.output.verify()?;
+        anyhow::ensure!(
+            native::path_identity(self.path())? == native::identity(&self.held)?,
+            "temporary ciphertext file changed"
+        );
+        Ok(())
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.output.resolved
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.verify().is_ok() {
+            let _ = std::fs::remove_file(self.path());
+        }
     }
 }
 
@@ -378,6 +405,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirror_decryption_does_not_clean_replacements_or_overwrite_occupied_names() {
+        let root = crate::test_support::make_temp_dir("shine-ciphertext").await;
+        let path = root.join("ciphertext");
+        let target = OutputPath::new(&root, &path).unwrap();
+        let file = TempFile::stage(target.clone(), "dGVzdA==").await.unwrap();
+        assert!(TempFile::stage(target, "YQ==").await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"test");
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        #[cfg(windows)]
+        std::fs::rename(&path, root.join("saved")).unwrap();
+        std::fs::write(&path, b"keep").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mirror_decryption_rechecks_before_creation_and_cleanup() {
+        let root = crate::test_support::make_temp_dir("shine-temp-rebind").await;
+        let path = root.join("input");
+        let output = OutputPath::new(&root, &path).unwrap();
+        let mirror = root.join("overlay");
+        std::os::unix::fs::symlink(&root, &mirror).unwrap();
+        assert!(TempFile::stage(output.clone(), "Zg==").await.is_err());
+        assert!(!path.exists());
+        std::fs::remove_file(&mirror).unwrap();
+        let temp = TempFile::stage(output, "Zg==").await.unwrap();
+        std::os::unix::fs::symlink(&root, &mirror).unwrap();
+        drop(temp);
+        assert_eq!(std::fs::read(&path).unwrap(), b"f");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn base64_standard_vectors_round_trip() {
         for (plain, encoded) in [
             (b"".as_slice(), ""),
@@ -387,8 +450,12 @@ mod tests {
             (b"\x00\xfb\xff", "APv/"),
         ] {
             assert_eq!(encode_base64_single_line(plain), encoded);
-            let file = TempFile::new("shine-base64-test").await.unwrap();
-            decode_base64_to_file(encoded, file.path()).await.unwrap();
+            let output = TempFile::plan(
+                &std::env::temp_dir().join("test-state"),
+                "shine-base64-test",
+            )
+            .unwrap();
+            let file = TempFile::stage(output, encoded).await.unwrap();
             assert_eq!(tokio::fs::read(file.path()).await.unwrap(), plain);
         }
     }
@@ -404,8 +471,12 @@ mod tests {
             .map(|chunk| std::str::from_utf8(chunk).unwrap())
             .collect::<Vec<_>>()
             .join("\r\n");
-        let file = TempFile::new("shine-base64-test").await.unwrap();
-        decode_base64_to_file(&format!(" \t{wrapped}\r\n"), file.path())
+        let output = TempFile::plan(
+            &std::env::temp_dir().join("test-state"),
+            "shine-base64-test",
+        )
+        .unwrap();
+        let file = TempFile::stage(output, &format!(" \t{wrapped}\r\n"))
             .await
             .unwrap();
         assert_eq!(tokio::fs::read(file.path()).await.unwrap(), bytes);
@@ -413,8 +484,14 @@ mod tests {
 
     #[tokio::test]
     async fn base64_rejects_malformed_input_without_writing_or_echoing_it() {
-        let file = TempFile::new("shine-base64-test").await.unwrap();
-        tokio::fs::write(file.path(), b"unchanged").await.unwrap();
+        let output = TempFile::plan(
+            &std::env::temp_dir().join("test-state"),
+            "shine-base64-test",
+        )
+        .unwrap();
+        let file = TempFile::stage(output.clone(), "dW5jaGFuZ2Vk")
+            .await
+            .unwrap();
         for invalid in [
             "Zg",
             "Zg=",
@@ -427,9 +504,10 @@ mod tests {
             "-_8=",
             "Zg==\u{a0}",
         ] {
-            let err = decode_base64_to_file(invalid, file.path())
+            let err = TempFile::stage(output.clone(), invalid)
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert_eq!(err.to_string(), "secret is not valid base64");
             assert!(!format!("{err:#}").contains(invalid));
             assert_eq!(tokio::fs::read(file.path()).await.unwrap(), b"unchanged");

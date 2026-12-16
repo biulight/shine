@@ -379,7 +379,7 @@ pub async fn invalidate_serve() {
 }
 
 async fn invalidate(scope: &Scope) -> Result<()> {
-    let _guard = store::lock_wait(&scope.root.join("state.lock")).await?;
+    let _guard = store::lock_wait(&scope.config_dir, &scope.root.join("state.lock")).await?;
     let mut cache = store::load(scope).await;
     cache.generation = Uuid::new_v4();
     for rule in RULES
@@ -393,7 +393,7 @@ async fn invalidate(scope: &Scope) -> Result<()> {
 }
 
 async fn failed_spawn(scope: &Scope, ticket: Uuid) -> Result<()> {
-    let _guard = store::lock(&scope.root.join("state.lock"))?;
+    let _guard = store::lock(&scope.config_dir, &scope.root.join("state.lock"))?;
     let mut cache = store::load(scope).await;
     for entry in cache.entries.values_mut() {
         if entry.pending.as_ref().is_some_and(|p| p.ticket == ticket) {
@@ -441,7 +441,7 @@ async fn inspect(
     started: u64,
 ) -> Result<Report> {
     let (generation, cached_findings, inline, ticket) = {
-        let _guard = store::lock(&scope.root.join("state.lock"))?;
+        let _guard = store::lock(&scope.config_dir, &scope.root.join("state.lock"))?;
         let mut cache = store::load(scope).await;
         // Explicit inspection supersedes in-flight work, without holding locks while probing.
         if force {
@@ -483,7 +483,7 @@ async fn inspect(
             .unwrap_or_else(|_| Err(anyhow::anyhow!("maintenance check timed out")));
         results.push((rule, result));
     }
-    let _guard = store::lock(&scope.root.join("state.lock"))?;
+    let _guard = store::lock(&scope.config_dir, &scope.root.join("state.lock"))?;
     let mut cache = store::load(scope).await;
     if cache.generation != generation {
         return Ok(Report {
@@ -557,9 +557,9 @@ async fn run_worker(
     ticket: Uuid,
     host: &(impl FileSystemHost + ProcessHost),
 ) -> Result<()> {
-    let _worker = store::lock(&scope.root.join("worker.lock"))?;
+    let _worker = store::lock(&scope.config_dir, &scope.root.join("worker.lock"))?;
     let (generation, rules) = {
-        let _guard = store::lock_wait(&scope.root.join("state.lock")).await?;
+        let _guard = store::lock_wait(&scope.config_dir, &scope.root.join("state.lock")).await?;
         let cache = store::load(scope).await;
         let rules = RULES
             .iter()
@@ -583,7 +583,7 @@ async fn run_worker(
         let result = tokio::time::timeout(Duration::from_secs(12), probe(scope, host, rule.id))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("maintenance check timed out")));
-        let _guard = store::lock_wait(&scope.root.join("state.lock")).await?;
+        let _guard = store::lock_wait(&scope.config_dir, &scope.root.join("state.lock")).await?;
         let mut cache = store::load(scope).await;
         if cache.generation != generation {
             return Ok(());

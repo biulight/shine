@@ -1,10 +1,11 @@
 # Shine 3.0 整体架构设计与实施计划
 
-**状态**　2026-12-15 阶段 2 已切换[命令入口](kb/decisions/0192-user-command-inputs.md)，包括[显式全局 Env 写入](kb/decisions/0189-global-env-write-inputs.md)、[用户管理入口和审批输入复查](kb/decisions/0190-user-management-and-lifecycle-inputs.md)及[旧项目代理限制](kb/decisions/0191-legacy-proxy-restrictions.md)。对照版本为 `v2.14.2`（`bf70cf18`）。
+**状态**　2026-12-16 阶段 3「项目收缩与镜像保护」已通过复审，覆盖 F06、F13–F15 及旧代理过渡保护。
+下一阶段为[安装隔离](#交付顺序与依赖)。历史对照版本为 [`v2.14.2`（`bf70cf18`）](kb/operations/shine-3.0-baseline.md)。
 本文中的新字段、命令和行为均为 3.0 目标。当前版本行为以代码、测试及已生效的 ADR 为准。
 
 [产品路线图](ROADMAP.md#shine-30) · [架构决策](kb/decisions/0187-user-presets-project-environment.md) ·
-[待定契约](#待定契约) · [实施顺序](#实施顺序) · [缺陷与回归验收](#缺陷与回归验收)
+[已落实的契约](#已落实的契约) · [待定契约](#待定契约) · [实施顺序](#实施顺序) · [缺陷与回归验收](#缺陷与回归验收)
 
 ## 迭代范围
 
@@ -33,17 +34,30 @@
 嵌套项目继承、用户 Profile 切换和自动目录搬迁。不增加全局代理或项目授权数据库、
 跨代理链追踪、通用配置事务框架、独立服务、自动激活守护进程或新配置 DSL。
 
+### 已落实的契约
+
+- 阶段 1 固定[运行时路径与隐式拉取边界](kb/decisions/0188-runtime-paths-and-implicit-pulls.md)。
+- 阶段 2 按[命令入口](kb/decisions/0192-user-command-inputs.md)区分用户管理和项目执行，
+  隔离[显式全局 Env 写入](kb/decisions/0189-global-env-write-inputs.md)，
+  [取得锁后复查审批输入](kb/decisions/0190-user-management-and-lifecycle-inputs.md)，
+  保留[旧项目代理限制](kb/decisions/0191-legacy-proxy-restrictions.md)，
+  卸载时[保留归属不明的预设文件](kb/decisions/0193-uninstall-cache-ownership.md)。
+- 阶段 3 的[镜像写保护](kb/decisions/0194-overlay-reservation-and-clone-staging.md)在镜像未启用时也生效。
+  [选择预设来源](kb/decisions/0197-source-selection-and-interrupted-rebinds.md)不授予[缓存写入或清理权限](kb/decisions/0195-preset-cache-write-ownership.md)。
+  同名替代来源不能接管旧安装的 teardown，Git 换仓也不会继承[开发信任](kb/decisions/0196-implicit-code-and-managed-overlay-trust.md)。
+- 阶段 3 收缩了[项目配置字段](kb/decisions/0198-project-execution-fields.md)，安装策略和本机身份由用户配置决定。
+  [旧身份路径确认](kb/decisions/0199-age-identity-review.md)只对本次调用有效，未确认时停止受影响的操作。
+
+在阶段 6B 能验证目标与规则来自同一次授权前，[启用的代理规则会在解密和启动目标前停止](kb/decisions/0200-automatic-injection-during-migration.md)。
+旧项目 overlay 声明仍限制 Bun 启动器回退到用户凭据。
+
 ### 待定契约
 
-阶段 1 的路径基准、隐式来源拉取和旧身份首次使用规则见
-[ADR 0188](kb/decisions/0188-runtime-paths-and-implicit-pulls.md)。
 下表列出后续改变行为前要解决的问题。安全结果是验收要求，后文的推荐策略、
 字段名和磁盘表示允许调整。实施时将最终选择及兼容影响写入对应 ADR，同步更新用例。
 
 | 最迟决定时间 | 必须保证的结果 | 推荐取舍 |
 |---|---|---|
-| 2 切换加载入口前 | 用户输入变化能使旧审批失效，移除项目覆盖不会意外释放凭据 | 复用分层输入快照，保留只检测历史风险的项目读取 |
-| 3 首次改变写入或来源前 | 镜像写保护生效，同名来源不能接管旧 teardown 或开发信任 | 归属不明时保留，Git 镜像重新绑定时复核受影响的授权 |
 | 5 改变加密前 | 明文来源、收件人、写入目标各自明确 | 项目 `--from` 只读项目实际定义，跨作用域由用户显式提供输入 |
 | 6B 切换代理执行入口前 | 能核对目标和用户规则是否来自同一次授权，中断后拒绝不一致状态 | manifest 保存目标和格式，复用生命周期锁。关联证明的表示方式待定 |
 | 6C 选择凭据前 | 同一条规则从同一作用域完整取值 | `source = "inherit"` 为默认，另支持 `"project"` |
@@ -327,7 +341,7 @@ self uninstall 不再改写历史项目 `self_install_dest`。经 receipt、路�
 在创建目录、锁、临时文件或调用加密工具之前检查声明路径和物理位置。先检查锁自身的位置，
 按领域协议取得锁后重新核对受保护的输入。对未创建的目标解析已有父目录，按实际路径处理别名和
 `..`，最终提交前再次验证。不能可靠确认位置时拒绝写入。早期入口只需解析必要路径，无需初始化配置。
-CLI 复用[输出路径解析](../cli/src/persist.rs)，Core 在计划、执行与恢复中复用[文件归属检查](../core/src/runtime/file_claims.rs)。
+CLI 与 Core 共享[输出路径解析](../core/src/persist/output.rs)，Core 在计划、执行与恢复中复用[文件归属检查](../core/src/runtime/file_claims.rs)。
 
 ### 普通配置写入
 
@@ -462,8 +476,9 @@ Core 负责快照、计划、执行、审批验证、归属、跨领域冲突和
 表中列出各阶段负责完成的验收。涉及多个阶段的场景在首次改变相关行为时就要验证，
 不能等最后一个阶段再补保护。旧版本兼容读取必须先于对应的新格式写入。
 
-- 阶段 1 固定显式路径，保留 2.x 来源优先级。阶段 3 核验历史归属并保护镜像后，再统一显式指定和
-  隐式使用默认目录时的预设来源。阶段 3 处理旧项目身份覆盖，阶段 5 切换用户身份解析。
+- 阶段 1 固定显式路径并暂时保留 2.x 来源优先级。阶段 3 核验历史归属并保护镜像后，统一了显式指定和
+  隐式使用默认目录时的预设来源。阶段 3 已按运行时目录解析用户相对身份路径并处理旧项目身份覆盖。
+  阶段 5 仍须逐项验证身份使用入口、加密来源与收件人、Workspace 缓存和 Broker 独立授权。
 - 阶段 2–3 停用项目覆盖时保留历史风险检查。无法确认身份、目标授权或凭据来源时，停止受影响的
   自动注入。同步拒绝旧 `env proxy install --project`，不得悄悄改写用户规则。
 - 阶段 6A 可以先收紧归属检查，重装不得绕过阶段 6B 的授权验证。阶段 6C 可先用样本验证取值。

@@ -6,7 +6,10 @@ use std::{
 };
 
 /// Nonblocking OS locks. Never unlink a lock file: that would split concurrent users.
-pub(super) fn lock(path: &Path) -> Result<File> {
+pub(super) fn lock(state: &Path, path: &Path) -> Result<File> {
+    let output = crate::persist::OutputPath::new(state, path)?;
+    let path = &output.resolved;
+    crate::persist::check_lock_file(path, "maintenance")?;
     std::fs::create_dir_all(path.parent().context("missing maintenance directory")?)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -17,19 +20,21 @@ pub(super) fn lock(path: &Path) -> Result<File> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    output.verify()?;
     let file = options.open(path)?;
     ensure!(
         file.metadata()?.is_file(),
         "maintenance lock is not a regular file"
     );
     file.try_lock()?;
+    output.verify()?;
     Ok(file)
 }
 
-pub(super) async fn lock_wait(path: &Path) -> Result<File> {
+pub(super) async fn lock_wait(state: &Path, path: &Path) -> Result<File> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
-        match lock(path) {
+        match lock(state, path) {
             Ok(file) => return Ok(file),
             Err(error)
                 if matches!(error.downcast_ref(), Some(TryLockError::WouldBlock))
@@ -60,11 +65,9 @@ pub(super) async fn load(scope: &Scope) -> Cache {
 }
 
 pub(super) async fn save(scope: &Scope, cache: &Cache) -> Result<()> {
-    crate::persist::atomic_write_private(
-        &scope.root.join("checks.json"),
-        &serde_json::to_vec(cache)?,
-    )
-    .await
+    crate::persist::OutputPath::new(&scope.config_dir, &scope.root.join("checks.json"))?
+        .write(serde_json::to_vec(cache)?, true, true)
+        .await
 }
 
 #[cfg(test)]
@@ -73,12 +76,26 @@ mod tests {
     use std::time::Duration;
     use tokio::time::{Instant, timeout};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_mirror_blocks_service_maintenance_lock_and_cache() {
+        let root = crate::test_support::make_temp_dir("shine-mirror-maintenance").await;
+        let scope = Scope::new(root.clone(), root.join("home"), None, "linux").unwrap();
+        let mirror = root.join("overlay");
+        std::fs::create_dir(&mirror).unwrap();
+        std::os::unix::fs::symlink(&mirror, root.join("maintenance")).unwrap();
+        assert!(lock(&root, &scope.root.join("worker.lock")).is_err());
+        assert!(save(&scope, &Cache::new(&scope)).await.is_err());
+        assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn contention_waits_for_release_and_preserves_the_lock_file() {
         let root = crate::test_support::make_temp_dir("shine-maintenance-lock").await;
         let path = root.join("state.lock");
-        let holder = lock(&path).unwrap();
-        let waiter = lock_wait(&path);
+        let holder = lock(&root, &path).unwrap();
+        let waiter = lock_wait(&root, &path);
         tokio::pin!(waiter);
         assert!(
             timeout(Duration::from_millis(30), &mut waiter)
@@ -88,27 +105,30 @@ mod tests {
         drop(holder);
         let guard = waiter.await.unwrap();
         assert!(matches!(
-            lock(&path).unwrap_err().downcast_ref(),
+            lock(&root, &path).unwrap_err().downcast_ref(),
             Some(TryLockError::WouldBlock)
         ));
         drop(guard);
         assert!(path.is_file());
-        drop(lock(&path).unwrap());
-        std::fs::remove_dir_all(root).unwrap();
+        drop(lock(&root, &path).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn contention_timeout_and_io_failure_remain_distinct() {
         let root = crate::test_support::make_temp_dir("shine-maintenance-lock-errors").await;
         let path = root.join("state.lock");
-        let holder = lock(&path).unwrap();
+        let holder = lock(&root, &path).unwrap();
         let wait_limit = Duration::from_secs(2);
         let start = Instant::now();
         // Allow the final retry to run after the deadline.
-        let error = timeout(wait_limit + Duration::from_millis(20), lock_wait(&path))
-            .await
-            .expect("lock waiter did not stop after the deadline")
-            .unwrap_err();
+        let error = timeout(
+            wait_limit + Duration::from_millis(20),
+            lock_wait(&root, &path),
+        )
+        .await
+        .expect("lock waiter did not stop after the deadline")
+        .unwrap_err();
         assert!(start.elapsed() >= wait_limit);
         assert!(matches!(
             error.downcast_ref(),
@@ -116,12 +136,12 @@ mod tests {
         ));
         assert!(path.is_file());
         assert!(matches!(
-            lock(&path).unwrap_err().downcast_ref(),
+            lock(&root, &path).unwrap_err().downcast_ref(),
             Some(TryLockError::WouldBlock)
         ));
-        let error = lock_wait(&root).await.unwrap_err();
+        let error = lock_wait(&root, &root).await.unwrap_err();
         assert!(error.downcast_ref::<std::io::Error>().is_some());
         drop(holder);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -2,13 +2,36 @@
 
 use super::binary::sync_self_install_dest;
 use crate::config::Config;
+use crate::persist::OutputPath;
 use crate::update_check::ReleaseChannel;
 use crate::{colors, update_check, version};
 use anyhow::Result;
 
+pub(crate) fn upgrade_paths(config: &Config) -> Result<(OutputPath, Option<OutputPath>)> {
+    let program = OutputPath::new(config.shine_dir(), &std::env::current_exe()?)?;
+    let sync = config
+        .self_install_dest
+        .as_ref()
+        .map(|path| program.related(path))
+        .transpose()?;
+    Ok((program, sync))
+}
+
 pub async fn handle_self_upgrade(config: &Config, channel: Option<ReleaseChannel>) -> Result<()> {
+    let (program, sync) = upgrade_paths(config)?;
+    let original = crate::env::workspace::file_groups::platform::path_identity(&program.resolved)?;
     let _lock = super::receipt::lock(config).await?;
-    let owned_path = super::receipt::owned_upgrade_path(config, &std::env::current_exe()?)?;
+    anyhow::ensure!(
+        crate::env::workspace::file_groups::platform::path_identity(&program.resolved)? == original,
+        "current program changed while waiting for the installation lock; retry"
+    );
+    program.verify()?;
+    if let Some(copy) = &sync {
+        copy.verify()?;
+    }
+    let owned_path = super::receipt::owned_upgrade_path(config, program.declared())?
+        .map(|path| program.related(&path))
+        .transpose()?;
     let current = version::semver();
     let selected_channel = channel.unwrap_or(ReleaseChannel::Stable);
     let force_install = channel.is_some();
@@ -44,8 +67,13 @@ pub async fn handle_self_upgrade(config: &Config, channel: Option<ReleaseChannel
                     &release_tag,
                 ))
             );
+            program.verify()?;
             if let Some(path) = owned_path {
-                super::receipt::record(config, &installed_path, &path).await?;
+                path.verify()?;
+                super::receipt::record(config, &installed_path, path.declared()).await?;
+            }
+            if let Some(copy) = &sync {
+                copy.verify()?;
             }
             sync_self_install_dest(config, &installed_path).await;
         }

@@ -559,6 +559,8 @@ mod tests {
         app.save(host, &home_dir().join(".shine")).await.unwrap();
         let shell = ShellManifest {
             entries: vec![ShellManifestEntry {
+                cache_helpers: Default::default(),
+                snapshot_digest: None,
                 launcher_format: None,
                 launcher_config_dir: None,
 

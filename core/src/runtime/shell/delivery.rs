@@ -64,6 +64,8 @@ impl DesiredShellDelivery {
         bytes: &[u8],
     ) -> ShellManifestEntry {
         ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: self.launcher_format().map(str::to_string),
             runtime: self.runtime_name().to_string(),
             launcher_config_dir: self.spec.live_launch_config,

@@ -85,7 +85,7 @@ async fn migration_retains_per_file_recheck_and_stops_before_later_edits() {
     tokio::fs::write(&edits[0].physical_path, b"replacement")
         .await
         .unwrap();
-    let error = write_reviewed_edits(&edits).await.unwrap_err();
+    let error = write_reviewed_edits(&root, &edits).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Preset source changed after review: app/demo/first"

@@ -668,6 +668,8 @@ async fn targeted_shell_uninstall_preserves_shared_category_state_and_creates_mi
     let entries = ["one", "two"]
         .into_iter()
         .map(|command| ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
 

@@ -99,7 +99,7 @@ where
             };
         let action_id = action.action_id.clone();
 
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -156,9 +156,9 @@ where
         }
 
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         move_app_removal_path(
-            self.host(),
+            &self.io(),
             &destination,
             &rollback,
             requires_admin,
@@ -167,7 +167,7 @@ where
         .await?;
         if let Some((backup_path, _, _)) = &backup {
             move_app_removal_path(
-                self.host(),
+                &self.io(),
                 backup_path,
                 &destination,
                 requires_admin,
@@ -176,7 +176,7 @@ where
             .await?;
         }
         journal.mark_applied(&action_id)?;
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
 
         Ok(AppOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,

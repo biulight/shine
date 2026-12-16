@@ -12,11 +12,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         approval: &PlanApprovalV1,
     ) -> Result<ShellRecoveryReportV1> {
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         self.verify_configuration().await?;
         approval.validate(&self.plan_shell_operation_recovery().await?)?;
-        let _guard = self.host().acquire_privileged_operation().await?;
+        let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
         approval.validate(&self.plan_shell_operation_recovery().await?)?;
         let (mut journal, _) = load_shell_operation_journal(self.host(), &self.context().shine_dir)
@@ -103,13 +103,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         if !restored_shared_receipts.is_empty() {
-            manifest
-                .save(self.host(), &self.context().shine_dir)
-                .await?;
+            manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         for index in (0..journal.action_ir.actions.len()).rev() {
             let action = &journal.action_ir.actions[index].clone();
-            self.validate_rendered_action(&action.kind).await?;
+            self.validate_shell_action_paths(&action.kind).await?;
             let mut recovery = RecoveryState {
                 manifest: &mut manifest,
                 journal: &mut journal,
@@ -165,7 +163,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 rolled_back_actions.push(action.action_id.clone());
             }
         }
-        remove_shell_operation_journal(self.host(), &self.context().shine_dir).await?;
+        remove_shell_operation_journal(&self.io(), &self.context().shine_dir).await?;
         Ok(ShellRecoveryReportV1 {
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,

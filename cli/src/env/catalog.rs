@@ -25,14 +25,6 @@ struct EnvMetadataToml {
     sensitive: bool,
 }
 
-pub(super) async fn load_user(config: &Config) -> Result<BTreeMap<String, EnvMetadata>> {
-    if config.is_project_config() {
-        load(&config.matching_user_settings().await?).await
-    } else {
-        load(config).await
-    }
-}
-
 pub async fn load(config: &Config) -> Result<BTreeMap<String, EnvMetadata>> {
     if let Some(root) = config.checked_presets_overlay_dir()?
         && let Some(bytes) = presets::read_env_catalog(root, config.is_external_presets)?

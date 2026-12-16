@@ -1,5 +1,160 @@
 # Lessons Learned
 
+## 2026-12-16 — Resolve both sides of a Shell snapshot dependency
+
+With `SHINE_CONFIG_DIR=../../state`, collapsing parent components in only the
+launcher target hid an installed sibling during code review and cleanup. A lexical
+collapse on both sides can still misidentify an external script when a directory
+alias precedes `..`. Test both directions on a real filesystem. While waiting for
+the lock, retarget an alias without editing the launcher, including a switch
+between scripts in the same snapshot.
+
+## 2026-12-16 — Test the selected command when only a helper changes
+
+A test that pre-grants the selected command can miss a gap in shared code review.
+Start with only old grants, then grant only the unselected sibling. Check the code
+boundaries and try automatic confirmation before testing the positive path.
+
+Keep a valid inventory receipt for A and drop only B's receipt. Leave B's launcher
+in place. Verify B still requires authorization, then remove A and check both the
+tree and the reported effects. On Windows test a lone CMD shim as well as a mixed
+pair. A conflict prevents ownership without ruling out a dependency.
+
+A category can finish publishing its tree before the last command saves its receipt.
+Fail that later write, retry through the CLI and check the resulting receipts and
+summary before removing the first command.
+
+## 2026-12-16 — Test the first visible mode
+
+A post-publication chmod left a rendered file readable under umask 022 and outside
+the recovery journal's expected mode. Inspect the stage and interrupt immediately
+after publication. Verify recovery for both a new file and a replacement.
+
+## 2026-12-16 — Identity selection can fail before a prompt
+
+Windows cache fallback relied on a stored prompt result, which did not exist for
+an invalid drive-relative path. Classify the error itself and check the backend
+and child logs with a matching age cache and a valid GPG source.
+
+## 2026-12-16 — Remove the writer before testing the other consumer
+
+A reviewed helper update for Shell command A left B with only the previous inventory
+digest. Removing A removed the sole current proof of ownership. Test upgrading B after
+removing A, including rollback of the first update. Keep the inventory transition
+separate from any change to B's own command source or trust.
+
+## 2026-12-16 — Review the whole selection before the first backend call
+
+A GPG file in a file group was decrypted before the command encountered a Workspace
+source requiring age identity review. Checking only the individual decrypt call was too
+late. Capture and inspect selections across groups before decryption. Test with different
+backends and assert an empty tool log on refusal, including version probes.
+
+## 2026-12-16 — Retiring a source can also remove a restriction
+
+An old project catalog can mark a key sensitive even when its name and user metadata
+look harmless. Dropping the catalog and displaying the user values can reveal that key.
+Test a custom key with conflicting catalogs and with a missing old directory. Keep
+redaction independent of the old directory's availability. Creating a new project must
+also avoid writing a historical source selector that triggers this protection.
+
+## 2026-12-16 — Recheck sources at the next destructive boundary
+
+A pull that waited behind another lifecycle operation could still clean a deselected
+mirror. Verify the saved input after waiting, staging and fetching. A detached mirror
+reused as an external directory can also carry development trust across repositories.
+Resolve parent aliases and keep reserved paths out of local development enrollment.
+Test recovery after selecting a previous cache or installed tree as an external source.
+The journal can describe the expected bytes without authorizing that new use.
+
+## 2026-12-16 — Kill the switching process between publications
+
+An error-return test runs rollback code that a killed process never reaches. After
+publishing a new mirror with the old link still saved, an offline pull could leave
+the new checkout visible and the previous one stranded. Kill a child at each
+rename and config boundary, take the old remote offline and check local edits
+after restart. A competing directory must survive a failed recovery unchanged.
+
+## 2026-12-16 — A managed checkout keeps its path across source changes
+
+A development grant scoped to the overlay directory could follow a replacement
+repository. Compare the configured selector, Git origin and synchronized commit
+before deriving trust. Test branch changes with byte-identical repositories,
+failed relinks and ordinary edits separately. On Windows, release staging handles
+before directory moves and compare file identities again after publication.
+
+## 2026-12-16 — Check the next operation before adopting an existing script
+
+An ordinary install could turn a byte-identical file from an old checkout into a
+receipted Shell script that uninstall would then delete. Test install through
+uninstall, including equal bytes, partial category removal and an added sibling.
+A helper created by a previous install needs its own proof for upgrade. An equal
+file found on disk must never acquire that proof merely by being present.
+
+## 2026-12-16 — Check where a delegated operation writes
+
+An up-to-date local clone still wrote `FETCH_HEAD` inside the mirror through
+`--separate-git-dir`. Check worktree and shared Git metadata before status and
+pull. Test SSH transfers on the receiving side in both directions, including an
+omitted destination. Confirm that a rejected download never reaches the copy tool.
+
+Switching the mirror link while reading an asset let export replace the old file.
+Recheck after staging, and distinguish a safe entry replacement from an in-place
+write through a hard link. An owned App destination shared with a mirror file
+changed both names on forced overwrite.
+
+## 2026-12-16 — Check program ownership and mirror location independently
+
+A self-installed program kept the same receipt, file identity and digest when an
+inactive mirror became a link to its directory. Uninstall still removed the program.
+Test both directions of redirection and check the config, receipt and domain locks
+after refusal. Move the program out manually and verify that a retry can retire the
+stale receipt without writing to the mirror. Change a directory link from a staged
+version probe to exercise the final upgrade check.
+
+## 2026-12-16 — Inspect transient files before their owners exit
+
+A clean directory after exit can hide writes. Redirect `R/run` or the system temp
+directory into the mirror and assert that the SSH or decryption stub never starts.
+Check the reverse direction too. Pointing `R/overlay` to the parent of `R` once let
+`task save` create both its lock and registry. Check for locks even on a no-op Trust
+revocation or a missing Broker policy. Keep list operations available.
+
+On Linux, unlinking a staged file and immediately recreating it under the same name
+reused the inode and cleanup removed the replacement. Keep a file handle open through
+the identity check. A rename-only test misses this case because the old inode stays live.
+
+## 2026-12-16 — Change the directory binding while keeping recovery bytes intact
+
+A Shell launcher could pass review through a redirected bin directory, and App
+recovery could take a lock before rejecting a redirected backup parent. Test the
+redirect before execution and during a lock wait. Also point the mirror at the
+existing private file directory so all fingerprints still match. Verify that
+refusal preserves the journal and rollback, then restore the binding and recover.
+For in-place writes test a final symlink separately from a parent alias.
+
+## 2026-12-15 — Test the last write destination before any earlier side effect
+
+A workspace with a writable first source and a mirror-resident second source exposed
+partial sealing. Check the complete selection before creating a lock. For file groups,
+point the process temp directory at the mirror as a separate case. For state migration,
+seed an old update cache and a valid global edit alongside the blocked workspace.
+Verify that all three survive and that dry-run remains available.
+
+## 2026-12-15 — Check each output component and keep recovery writes available
+
+Windows path normalization can erase `file/..` before the resolver notices the file.
+Anchor first, then inspect components in order. Test both force modes and report formats.
+On Unix a dangling mirror link must reserve its missing destination while still allowing
+a user to disable a proxy. Test a backup alias independently of the migration source.
+
+## 2026-12-15 — Test writes inside an inactive mirror and preserve pre-existing clone paths
+
+With no Git setting, a project under `R/overlay/sub` accepted an Env edit and gained a lock.
+Check the destination for every scope before starting a backend. Keep a global edit from the
+same cwd as a positive control. A failed first clone also deleted a user's file under the old
+fixed staging name. Seed that directory before testing both successful and failed clones.
+
 ## 2026-12-15 — Check mixed completion candidates with a broken source
 
 Receipt-only update completion survived an invalid mirror while uninstall returned early.

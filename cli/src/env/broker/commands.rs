@@ -3,11 +3,10 @@ use super::model::{BrokerAllow, BrokerPolicy, RemoteEnrollmentPlan, WorkspaceSna
 use super::policy::{
     allow_from_snapshot, resolve_release, sha256, validate_name, validate_wire_string,
 };
-use super::store::{apply_remote_enrollment, load_store, save_store};
+use super::store::{apply_remote_enrollment, load_store, lock_store, write_store};
 use crate::output::{colorize_unified_diff, escape_controls, unified_text_diff};
 use crate::{config::Config, env::workspace};
 use anyhow::{Context, Result, bail};
-use shine_core::runtime::{FileSystemHost, RealHost};
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)] // Mirrors one policy's explicit identity fields.
@@ -67,9 +66,7 @@ pub async fn handle_policy_add(
         argv,
     )
     .await?;
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("ssh-secret-broker.lock"))
-        .await?;
+    let write = lock_store(config).await?;
     let mut store = load_store(config).await?;
     if store.policies.iter().any(|item| item.name == name) {
         bail!(
@@ -77,7 +74,7 @@ pub async fn handle_policy_add(
         );
     }
     store.policies.push(policy);
-    save_store(config, &store).await?;
+    write_store(write.output(), &store).await?;
     println!("added SSH secret broker policy {name}");
     Ok(())
 }
@@ -185,9 +182,7 @@ pub async fn handle_policy_info(config: &Config, name: &str) -> Result<()> {
 }
 
 pub async fn handle_policy_remove(config: &Config, name: &str) -> Result<()> {
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("ssh-secret-broker.lock"))
-        .await?;
+    let write = lock_store(config).await?;
     let mut store = load_store(config).await?;
     let before = store.policies.len() + store.file_policies.len();
     store.policies.retain(|item| item.name != name);
@@ -195,7 +190,7 @@ pub async fn handle_policy_remove(config: &Config, name: &str) -> Result<()> {
     if store.policies.len() + store.file_policies.len() == before {
         bail!("policy {} does not exist", escape_controls(name));
     }
-    save_store(config, &store).await?;
+    write_store(write.output(), &store).await?;
     println!("removed SSH secret broker policy {name}");
     Ok(())
 }

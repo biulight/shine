@@ -606,6 +606,26 @@ pub(crate) async fn probe_managed_command_with_host(
     command: &OsStr,
     managed_roots: &[PathBuf],
 ) -> Result<ManagedLauncherProbe> {
+    let mut probe = probe_launcher_parts(host, bin_dir, command, async |target| {
+        Ok(managed_roots
+            .iter()
+            .any(|root| target_is_managed(target, root, bin_dir)))
+    })
+    .await?;
+    if !probe.conflicts.is_empty() {
+        probe.resources.clear();
+    }
+    Ok(probe)
+}
+
+// A conflicting companion prevents claiming a launcher, but cannot erase
+// evidence that another part still depends on a shared snapshot.
+async fn probe_launcher_parts(
+    host: &impl FileSystemObservationHost,
+    bin_dir: &Path,
+    command: &OsStr,
+    mut matches: impl AsyncFnMut(&Path) -> Result<bool>,
+) -> Result<ManagedLauncherProbe> {
     let primary = command_path_for_name(bin_dir, command);
     #[cfg(unix)]
     let candidates = vec![primary];
@@ -657,17 +677,11 @@ pub(crate) async fn probe_managed_command_with_host(
             conflicts.push(path);
             continue;
         };
-        if managed_roots
-            .iter()
-            .any(|root| target_is_managed(&target, root, bin_dir))
-        {
+        if matches(&target).await? {
             resources.push(resource);
         } else {
             conflicts.push(path);
         }
-    }
-    if !conflicts.is_empty() {
-        resources.clear();
     }
     Ok(ManagedLauncherProbe {
         resources,
@@ -714,6 +728,10 @@ fn has_bun_script_extension(path: &Path) -> bool {
 /// resolves under `managed_root`. Relative targets are resolved against `bin_dir`.
 /// Works even if the target file no longer exists.
 fn target_is_managed(target: &Path, managed_root: &Path, bin_dir: &Path) -> bool {
+    managed_relative_target(target, managed_root, bin_dir).is_some()
+}
+
+fn managed_relative_target(target: &Path, managed_root: &Path, bin_dir: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let (target, managed_root, bin_dir) = {
         // Windows shim markers use the native spelling without the verbatim
@@ -724,17 +742,54 @@ fn target_is_managed(target: &Path, managed_root: &Path, bin_dir: &Path) -> bool
                 .map(super::path_text::strip_windows_verbatim_prefix)
                 .map(PathBuf::from)
         };
-        let (Some(target), Some(managed_root), Some(bin_dir)) =
-            (native(target), native(managed_root), native(bin_dir))
-        else {
-            return false;
-        };
-        (target, managed_root, bin_dir)
+        (native(target)?, native(managed_root)?, native(bin_dir)?)
     };
-    if target.is_absolute() {
-        target.starts_with(managed_root)
+    bin_dir
+        .join(target)
+        .strip_prefix(managed_root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+pub(super) enum SnapshotDependency {
+    Source(PathBuf),
+    Ambiguous,
+}
+
+// A dependency can veto tree changes but never authorizes launcher writes.
+// Resolve relative links for this check only, retaining stricter ownership rules.
+pub(super) async fn snapshot_dependency(
+    host: &impl FileSystemObservationHost,
+    bin: &Path,
+    command: &OsStr,
+    root: &Path,
+) -> Result<Option<SnapshotDependency>> {
+    use super::file_claims::directory_identity;
+    let mut sources = HashSet::new();
+    let parts = probe_launcher_parts(host, bin, command, async |target| {
+        // Resolve aliases before walking up on both sides. Keep receipt and
+        // launcher paths in their original spelling for ownership checks.
+        let root = directory_identity(host, root).await?;
+        let path = directory_identity(host, &bin.join(target)).await?;
+        if let Some(source) = managed_relative_target(&path, &root, bin) {
+            sources.insert(source);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await?;
+    if parts.resources.is_empty() {
+        return Ok(None);
+    }
+    if parts.conflicts.is_empty()
+        && sources.len() == 1
+        && (!cfg!(windows) || parts.resources.len() == 2)
+        && let Some(source) = sources.into_iter().next()
+    {
+        Ok(Some(SnapshotDependency::Source(source)))
     } else {
-        bin_dir.join(target).starts_with(managed_root)
+        Ok(Some(SnapshotDependency::Ambiguous))
     }
 }
 

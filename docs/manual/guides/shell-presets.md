@@ -54,7 +54,15 @@ shine info shell/proxy --diff
 shine shell install proxy --replace-managed
 ```
 
-`--replace-managed` overwrites managed content, including your local edits.
+`--replace-managed` can overwrite managed settings. It cannot take over an edited or
+unverified preset file. If installation or upgrade stops, check which copy you want to use.
+
+- For your own presets, set `SHINE_PRESETS` to the source root containing `shell/` and review the plan.
+- For built-in presets, back up and move conflicting files out of `~/.shine/presets/shell/<CATEGORY>/`.
+- For an unverified external snapshot, check the original source first. Older installations
+  may lack a record of the complete snapshot. Back up and move the affected
+  `~/.shine/installed/shell/<CATEGORY>/` directory aside, then reinstall the commands you use.
+  Commands sharing that snapshot may be unavailable until you finish.
 
 If a command conflicts with an existing file, inspect the reported path before removing or
 replacing it. After switching preset sources or updating Shine, run
@@ -99,17 +107,29 @@ and unrelated shell configuration are preserved.
 Without a target, `shine shell uninstall` removes all installed Shell presets and remaining
 managed startup configuration. In the internal Shell cache, Shine removes only unchanged
 scripts it can verify against installation records and the built-in presets. Edited scripts,
-extra files and unverified copies remain. Check the scope with `shine shell uninstall --dry-run` first.
+extra files and unverified copies remain, including unverified external snapshots. Check the scope with `shine shell uninstall --dry-run` first.
 
 Uninstall and recovery do not require trust in the code being removed. If an old script still uses
 `--purge`, remove it as described in [Upgrades and migration](./upgrading.md#upgrade-to-shine-26).
 
 ## Update external presets
 
-In the default **snapshot mode** (where installed commands run from a reviewed copy cached at install/upgrade time), source edits affect installed commands only after you review and
-apply an update. Use `shine update shell/<CATEGORY>` to inspect changes, then
-`shine upgrade shell/<CATEGORY>`. Shared-file changes can affect other installed commands in the
-category; review the entire scope in the plan. Commands not already installed are not added.
+In the default **snapshot mode**, installed commands share a reviewed copy of their
+category. Use `shine update shell/<CATEGORY>` to inspect changes and
+`shine upgrade shell/<CATEGORY>` to update the installed commands together.
+
+Even with a command name, `shine upgrade shell/<CATEGORY>/<COMMAND>` upgrades all
+installed commands in that category. It leaves uninstalled commands out.
+If installing one command would replace another installed command's script,
+Shine stops. Review and upgrade the category first, then retry the install.
+
+Even if only a shared helper changes, review every installed command listed in the
+plan. Each affected external command needs a matching trust grant or your approval
+for this operation. With `--yes`, all required grants must already be in place.
+
+If a category upgrade stops partway through, follow any `shine shell recover` prompt,
+then rerun `shine upgrade shell/<CATEGORY>`. Review pending installation records even
+when the scripts already match. Finish the upgrade before removing individual commands.
 
 Live mode uses edited source on the next invocation and requires `--development` trust.
 Use it only when you trust future code changes from that source; ordinary snapshot grants do not

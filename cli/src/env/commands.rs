@@ -13,14 +13,21 @@ use crate::{colors, path_display, secret, shells};
 
 pub async fn handle_list(config: &Config, reveal: bool) -> Result<()> {
     let env = EnvConfig::from_config(config);
-    let catalog = super::catalog::load_user(config).await?;
-    // Preserve stricter historical redaction without using project catalog
-    // descriptions or letting them weaken the user's sensitivity flags.
-    let legacy = if config.is_project_config() && !reveal {
-        super::catalog::load(config).await?
-    } else {
-        Default::default()
-    };
+    let catalog = super::catalog::load(config).await?;
+    let legacy = &config.legacy_project;
+    // The retired catalog may have classified an arbitrary key as sensitive.
+    // Never open a project-selected source to decide which values to print.
+    let retired_catalog = legacy.source || legacy.overlay;
+    if retired_catalog || legacy.installation {
+        eprintln!(
+            "Warning: project preset and install settings are ignored. Review shine.config.toml; preset link and unlink now edit user settings."
+        );
+    }
+    if retired_catalog && !reveal {
+        eprintln!(
+            "Values hidden because a legacy project catalog may mark them sensitive. Review the source settings or use --reveal in a private terminal."
+        );
+    }
     let terminal_width = usize::from(console::Term::stdout().size().1).max(40);
     let key_width = env
         .iter()
@@ -73,7 +80,7 @@ pub async fn handle_list(config: &Config, reveal: bool) -> Result<()> {
                 .or_else(|| metadata.map(|item| item.description.as_str()))
                 .unwrap_or_default();
             let sensitive = metadata.is_some_and(|item| item.sensitive)
-                || legacy.get(k).is_some_and(|item| item.sensitive)
+                || retired_catalog
                 || is_sensitive_env_key(k);
             let display_value = display_env_value(v, sensitive, reveal);
             let (display_value, description) =
@@ -230,7 +237,7 @@ pub async fn handle_explain(config: &Config, key: &str, reveal: bool) -> Result<
                 .unwrap_or_default()
         );
     } else {
-        let catalog = super::catalog::load_user(config).await?;
+        let catalog = super::catalog::load(config).await?;
         println!(
             "Description source: {}",
             if catalog.contains_key(key) {
@@ -560,7 +567,7 @@ fn resolve_encrypt_recipients(
     match backend {
         BackendKind::Hybrid => bail!("hybrid requires workspace access lists; use env secret seal"),
         BackendKind::Gpg => {
-            if config.legacy_gpg_key_id.is_some() {
+            if config.legacy_gpg_key_id.is_some() || config.legacy_project.gpg_key {
                 bail!(
                     "gpg_key_id is retired; run `shine state migrate` to convert it to gpg_recipients"
                 );

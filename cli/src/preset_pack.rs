@@ -1,7 +1,7 @@
 //! Terminal adapter and explicit output write for deterministic Preset bundles.
 
 use crate::commands::PresetReportFormat;
-use crate::persist::resolved_output_path;
+use crate::persist::OutputPath;
 use anyhow::Result;
 use shine_core::runtime::PresetPackReportV3;
 use std::path::Path;
@@ -20,16 +20,13 @@ pub async fn handle_pack(
         && artifact.report.valid
     {
         let output = cwd.join(output);
-        match resolved_output_path(&output) {
-            Ok(resolved) if resolved.starts_with(&category) => {
+        let state = crate::config::early_runtime_dir()?;
+        match OutputPath::new(&state, &output) {
+            Ok(target) if target.resolved.starts_with(&category) => {
                 invalidate(&mut artifact.report, "output_inside_category");
             }
-            Ok(resolved) => {
-                let result = if force {
-                    shine_core::persist::atomic_write(&resolved, &artifact.bytes).await
-                } else {
-                    shine_core::persist::atomic_write_new(&resolved, &artifact.bytes).await
-                };
+            Ok(target) => {
+                let result = target.write(artifact.bytes, force, false).await;
                 if let Err(error) = result {
                     let code = if !force
                         && error
@@ -42,6 +39,13 @@ pub async fn handle_pack(
                     };
                     invalidate(&mut artifact.report, code);
                 }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem) =>
+            {
+                invalidate(&mut artifact.report, "managed_overlay_read_only")
             }
             Err(_) => invalidate(&mut artifact.report, "output_write_failed"),
         }
@@ -94,6 +98,8 @@ fn print_text_report(report: &PresetPackReportV3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::persist::resolved_output_path;
     use std::path::PathBuf;
 
     fn category_fixture() -> (PathBuf, PathBuf) {

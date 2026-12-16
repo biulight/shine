@@ -56,7 +56,7 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 )
                 .with_diagnostic_code("sys_recovery_required"),
             );
-            return finish_plan(self, request.operation, state, permissions, steps);
+            return finish_plan(self, request.operation, state, permissions, steps).await;
         }
 
         let mut candidates = Vec::<(Option<SysItem>, Option<SysRunEntry>)>::new();
@@ -334,6 +334,6 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 );
             }
         }
-        finish_plan(self, request.operation, state, permissions, steps)
+        finish_plan(self, request.operation, state, permissions, steps).await
     }
 }

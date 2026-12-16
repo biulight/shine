@@ -29,6 +29,7 @@ struct PreparedShellDelivery {
     foreign_commands: BTreeSet<String>,
 }
 struct AppliedShellDelivery {
+    manifest_after: ShellManifest,
     targets: ShellDeploymentTargets,
     snapshots_updated: usize,
     cache: ShellCacheReport,
@@ -38,6 +39,7 @@ struct AppliedShellDelivery {
 }
 struct ShellRemovalSelection {
     manifest: ShellManifest,
+    legacy_launcher_removals: Vec<ShellLegacyLauncherRemoval>,
     targets: BTreeSet<(String, String)>,
     categories_removed: BTreeSet<String>,
     whole_shell: bool,
@@ -46,7 +48,6 @@ struct PreparedShellRemoval {
     selection: ShellRemovalSelection,
     launcher_removals: Vec<ShellLauncherRemoval>,
     transactional_targets: BTreeSet<String>,
-    legacy_launcher_removals: Vec<ShellLegacyLauncherRemoval>,
     legacy_targets: Vec<String>,
     rendered_removals: Vec<ShellRenderedFileRemoval>,
     cache_removals: Vec<ShellCacheRemoval>,

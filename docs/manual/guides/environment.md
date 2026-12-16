@@ -51,7 +51,10 @@ secrets. Injection prefers `KEY_SECRET` over `KEY`, so changing a plaintext valu
 what a command receives.
 
 The user preset catalog supplies fallback descriptions and sensitive flags even inside a
-project. A legacy project catalog can still hide additional values.
+project. If `shine.config.toml` still declares `presets_dir`, `presets_overlay_dir` or
+`presets_overlay_git`, `env list` hides all values by default. Before removing those
+settings, check whether the old catalog marked extra keys as sensitive and preserve
+those flags in your user catalog.
 
 If `env list` reports that it cannot read the preset catalog (`env.toml`), restore access to the
 reported file or its overlay directory and retry.
@@ -161,7 +164,7 @@ silently use a parent workspace.
 `--no-workspace` skips `shine.workspace.toml` discovery completely and merges only the current
 process and explicit `--with` values. It cannot be combined with `--workspace` or `--mode`.
 
-## Choose one-time injection or a transparent wrapper
+## Use credentials for one command {#choose-one-time-injection-or-a-transparent-wrapper}
 
 Use one-time injection for an occasional sensitive operation. For example, Cargo accepts
 `CARGO_REGISTRY_TOKEN` for crates.io when its `cargo:token` credential provider is active, so a yank
@@ -180,84 +183,31 @@ credential provider; use Shine injection when you intentionally keep the token e
 See [Cargo registry authentication](https://doc.rust-lang.org/stable/cargo/reference/registry-authentication.html)
 and [`cargo yank`](https://doc.rust-lang.org/stable/cargo/commands/cargo-yank.html).
 
-### Install a transparent wrapper for fixed credential variables
+### Check an existing command wrapper {#install-a-transparent-wrapper-for-fixed-credential-variables}
 
-Use a transparent wrapper when a CLI repeatedly needs the same fixed credential variable. Some
-CLIs, such as GitHub CLI, read a variable like `GH_TOKEN` instead of accepting it as an argument.
+Automatic injection is paused. The wrapper can record the executable path, but it cannot
+prove that you approved that executable and the variable mapping together. An enabled
+wrapper stops before decrypting values or starting the program. Neither `install` nor
+`enable` restores injection. Installing a wrapper can therefore interrupt normal calls.
 
-Proxy only a command you trust, using a bare name containing ASCII letters, numbers, `-`, `_`, or
-`.`. Put `~/.shine/bin/` early in `PATH`. The target must be an executable outside Shine's command
-directory and cannot be another Shine wrapper or Shine itself.
-
-```bash
-shine env proxy install gh --with GH_TOKEN
-gh pr list
-```
-
-After installation, keep invoking `gh` normally. The proxy provides `GH_TOKEN` to the command,
-preferring encrypted `GH_TOKEN_SECRET` and using plaintext `GH_TOKEN` only when no encrypted value
-exists. Your terminal's environment stays unchanged. Repeat `--with` for more variables or use
-`KEY=ALIAS` to rename one for the command.
-
-The wrapper keeps using the Shine configuration directory chosen at installation, even if you
-later change `SHINE_CONFIG_DIR`. Re-run `env proxy install` to use another configuration directory.
-Project restrictions follow the directory where you run the command.
-
-An installed proxy is command-wide, not subcommand-specific. If you deliberately proxy Cargo,
-disable injection until it is needed:
+For a single run, verify both sources in the intended directory. Replace the example path
+with the absolute path of the real executable, avoiding the wrapper.
 
 ```bash
-shine env proxy install cargo --with CARGO_REGISTRY_TOKEN
-shine env proxy disable cargo
-
-# Later, for the credentialed operation:
-shine env proxy enable cargo
-cargo yank my-crate@1.2.3
-shine env proxy disable cargo
+shine env explain GH_TOKEN
+shine env explain GH_TOKEN_SECRET
+shine env run --no-workspace --with GH_TOKEN -- /verified/path/to/gh pr list
 ```
 
-While enabled, every Cargo subcommand and any descendant process may inherit the token. Disabling
-the rule lets Cargo run without decrypting or injecting values. For an occasional yank, prefer the
-one-time `env run` form above.
+Inspect rules with `shine env proxy list`. To keep the wrapper without adding variables,
+run `shine env proxy disable gh`. Shine checks the recorded target and installed wrappers
+before passing arguments through. The child still inherits your process environment.
+If the command stays blocked, check for missing or changed wrappers, duplicate names
+(including case variants on Windows), and old enabled project rules.
 
-On Windows, use `gh`, not `gh.exe`: `.exe`, `.com`, `.bat`, `.cmd`, and `.ps1` suffixes are rejected.
-
-Shine preserves conflicting files during installation or removal. Inspect reported conflicts before
-retrying. If an operation fails or is interrupted, check the wrapper and configuration before using
-it again; do not assume recovery completed.
-
-Installations and mappings belong to the user configuration. The old `install --project`
-option is no longer accepted. For a one-time project mapping, use `shine env run --with`
-with the verified executable's full path so you avoid calling its wrapper.
-
-| Operation | Command |
-| --- | --- |
-| Inspect rules from the current directory | `shine env proxy list` |
-| Disable injection for this user | `shine env proxy disable gh` |
-| Enable the user rule | `shine env proxy enable gh` |
-| Keep injection off in the current project | `shine env proxy disable gh --project` |
-
-A project restriction stays in effect when you enable the user rule. During migration,
-`disable --project` records a disabled entry compatible with older versions.
-`enable --project` cannot clear that entry. For a temporary pause you can reverse from the
-CLI, use the user switch. If a saved change cannot be verified, inspect the files and run
-`shine env proxy list` again.
-
-If a command is blocked, check for duplicate rules in each file, enabled project mappings,
-or a project overlay that used to supply credentials. On Windows, also check names that
-differ only in case. Before removing a project setting, verify the executable, mapping
-and credential source. Removing it could expose a personal credential. For age or hybrid
-secrets, review any project identity overrides and use absolute user identity paths.
-
-Uninstall the command proxy and its global rule when no longer needed:
-
-```bash
-shine env proxy uninstall gh
-```
-
-Project rules are kept; review them before reinstalling the proxy.
-
-If the real executable moves or is replaced, rerun the install command to record its new path.
+`shine env proxy disable gh --project` keeps injection off in this project. Neither
+`enable --project` nor enabling the user rule clears that restriction. To remove the
+wrapper and user rule, run `shine env proxy uninstall gh`. Project rules remain in place.
 
 ## Provide variables and secrets to remote commands
 
@@ -340,12 +290,32 @@ shine env secret identity init
 shine env secret identity list
 ```
 
-A normal identity defaults to `~/.shine/age/identity.txt`. Use `--output` to choose another path,
-then add it to your `age_identity` or `age_identities` configuration as shown by the command.
-Use UTF-8 paths in TOML.
+A software identity defaults to `age/identity.txt` under the selected user configuration
+directory (normally `~/.shine`). A relative `--output` path starts in the current directory.
+To use a custom file, add its absolute UTF-8 path to `age_identity` or `age_identities` in
+the user's `config.toml`. An explicitly configured missing file never selects the default.
 
 Replacing an existing identity requires `--force`. Keep a secure backup if you still need it to
 decrypt older data. Unix identity files are accessible only to their owner.
+
+### Review identity paths after upgrading
+
+Relative paths in `config.toml` start in its directory. For example, `age/identity.txt`
+under `--config-dir /work/shine` selects `/work/shine/age/identity.txt` from any project.
+Shine never tries a same-named file in the working directory.
+On Windows, replace drive-relative paths such as `D:secret` and paths missing a drive
+such as `\secret` with a full path such as `D:/keys/identity.txt`.
+
+Before listing identities or decrypting with a relative identity, check the paths shown
+in the terminal. Age and hybrid decryption also require review if an old project setting
+would change the selection or Shine cannot verify a match, including an empty list.
+Only the displayed user identities are used. Approval applies to this invocation only.
+If any path is unexpected, decline and check the files before retrying.
+
+Unattended commands stop when review is required. Automatic proxies never prompt for this
+approval. To run without it, set absolute user paths, verify them with
+`shine env secret identity list`, then remove obsolete `age_identity` and `age_identities`
+from the project's `shine.config.toml`.
 
 ### Use Touch ID on macOS
 
@@ -486,9 +456,8 @@ or a discovery error, resolve it before retrying. Do not start another pairing t
 interrupted setup; follow the plugin's `setup --resume` or `setup --cleanup` instructions.
 
 After fingerprint confirmation, Shine adds the identity path to the user's global `age_identities`.
-Pairing and `shine env secret identity list` use user settings. Use absolute identity paths.
-A legacy project identity override can still affect decryption inside that project. If pairing succeeds but saving configuration fails, use the configuration printed by
-Shine; the pairing remains active.
+Pairing and `shine env secret identity list` use user settings. If pairing succeeds but
+saving configuration fails, apply the configuration printed by Shine. The pairing remains active.
 
 The command does not change `secret_backend` or add recipients. Put the printed recipient and your
 verified recovery recipient in the project's `shine.workspace.toml`:

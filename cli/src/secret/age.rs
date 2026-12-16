@@ -5,6 +5,7 @@
 //! authorization on decrypt. Ciphertext is tagged `age:` by the router in `secret::mod` so it
 //! is never confused with untagged GPG ciphertext.
 
+use crate::persist::OutputPath;
 use anyhow::{Context, Result, bail};
 use bech32::{Fe32IterExt, Hrp, primitives::decode::CheckedHrpstring};
 use semver::Version;
@@ -12,9 +13,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-use super::exec::{
-    TempFile, decode_base64_to_file, encode_base64_single_line, write_stdin_and_wait,
-};
+use super::exec::{TempFile, encode_base64_single_line, write_stdin_and_wait};
 use crate::{output::escape_controls, proc::ensure_command};
 
 const MINIMUM_AGE_VERSION: &str = "1.3.0";
@@ -35,18 +34,30 @@ pub async fn encrypt_age_secret_to_base64(
     Ok(encode_base64_single_line(&encrypted))
 }
 
-pub async fn decrypt_base64_age_secret(
-    encoded_secret: &str,
+pub(super) async fn decrypt_base64_age_secret(
+    state: &Path,
+    encoded: &str,
     identities: &[PathBuf],
 ) -> Result<String> {
-    decrypt_base64_age(encoded_secret, identities, false).await
+    decrypt_base64_age(
+        TempFile::plan(state, "shine-age-secret")?,
+        encoded,
+        identities,
+        false,
+    )
+    .await
 }
 
-pub(super) async fn decrypt_hybrid_key(encoded: &str, identities: &[PathBuf]) -> Result<String> {
-    decrypt_base64_age(encoded, identities, true).await
+pub(super) async fn decrypt_hybrid_key(
+    output: OutputPath,
+    encoded: &str,
+    identities: &[PathBuf],
+) -> Result<String> {
+    decrypt_base64_age(output, encoded, identities, true).await
 }
 
 async fn decrypt_base64_age(
+    output: OutputPath,
     encoded_secret: &str,
     identities: &[PathBuf],
     key: bool,
@@ -56,15 +67,7 @@ async fn decrypt_base64_age(
     }
     let inspection = inspect_decryption_identities(identities).await?;
 
-    let encrypted_file = TempFile::new("shine-age-secret").await?;
-    decode_base64_to_file(encoded_secret, encrypted_file.path()).await?;
-    let encrypted_meta = tokio::fs::metadata(encrypted_file.path())
-        .await
-        .with_context(|| format!("reading {}", encrypted_file.path().display()))?;
-    if encrypted_meta.len() == 0 {
-        bail!("decoded secret is empty");
-    }
-
+    let encrypted_file = TempFile::stage(output, encoded_secret).await?;
     decrypt_age_file(encrypted_file.path(), identities, key, &inspection)
         .await
         .map_err(|error| inspection.describe_failure(error))
@@ -88,13 +91,14 @@ pub(super) async fn encrypt_bytes(plaintext: &[u8], recipients: &[String]) -> Re
 }
 
 pub(super) async fn decrypt_bytes(
+    state: &Path,
     encoded: &str,
     identities: &[PathBuf],
     limit: usize,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let output = TempFile::plan(state, "shine-age-file")?;
     let identity_plugins = inspect_decryption_identities(identities).await?;
-    let file = TempFile::new("shine-age-file").await?;
-    decode_base64_to_file(encoded, file.path()).await?;
+    let file = TempFile::stage(output, encoded).await?;
     let mut command = Command::new("age");
     command.arg("-d");
     for identity in identities {
@@ -423,9 +427,13 @@ mod tests {
 
     #[tokio::test]
     async fn empty_secret_fails_before_external_commands() {
-        let err = decrypt_base64_age_secret("", &[PathBuf::from("/does/not/matter")])
-            .await
-            .unwrap_err();
+        let err = decrypt_base64_age_secret(
+            &std::env::temp_dir().join("test-state"),
+            "",
+            &[PathBuf::from("/does/not/matter")],
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("secret is empty"), "{err:#}");
     }
 
@@ -511,9 +519,13 @@ mod tests {
 
     #[tokio::test]
     async fn empty_identities_fails_before_external_commands() {
-        let err = decrypt_base64_age_secret("c29tZS1jaXBoZXJ0ZXh0", &[])
-            .await
-            .unwrap_err();
+        let err = decrypt_base64_age_secret(
+            &std::env::temp_dir().join("test-state"),
+            "c29tZS1jaXBoZXJ0ZXh0",
+            &[],
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("no age identity configured"),
             "{err:#}"
@@ -568,9 +580,13 @@ mod tests {
     #[tokio::test]
     async fn missing_identity_file_fails_before_decrypt() {
         let missing = PathBuf::from("/tmp/shine-age-identity-does-not-exist-in-test");
-        let err = decrypt_base64_age_secret("c29tZS1jaXBoZXJ0ZXh0", &[missing])
-            .await
-            .unwrap_err();
+        let err = decrypt_base64_age_secret(
+            &std::env::temp_dir().join("test-state"),
+            "c29tZS1jaXBoZXJ0ZXh0",
+            &[missing],
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("age identity file not found"),
             "{err:#}"

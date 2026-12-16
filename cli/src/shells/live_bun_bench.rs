@@ -140,6 +140,8 @@ fn live_bun_launch_performance_matrix() {
                     std::env::set_var("SHINE_CONFIG_DIR", &state);
                 }
                 let entry = ShellManifestEntry {
+                    cache_helpers: Default::default(),
+                    snapshot_digest: None,
                     launcher_format: Some("live-bun-v2".into()),
                     launcher_config_dir: Some(state.clone()),
                     category: "demo".into(),

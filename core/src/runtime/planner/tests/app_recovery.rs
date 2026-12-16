@@ -730,6 +730,29 @@ async fn backup_install_receipt_failure_recovers_the_original_file() {
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::App, true).await;
+    let redirect = runtime.context().shine_dir.join("overlay");
+    let parent = destination.parent().unwrap();
+    runtime.host().create_dir_all(&redirect).await.unwrap();
+    runtime.host().symlink(&redirect, parent).await.unwrap();
+    let start = runtime.host().operations().len();
+    let stale = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
+    assert!(
+        runtime
+            .recover_app_operation_approved(&stale)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.host().operations()[start..]
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+    assert_eq!(
+        runtime.host().read(&backup).await.unwrap(),
+        b"user-original"
+    );
+    runtime.host().remove_file(parent).await.unwrap();
+    runtime.host().create_dir_all(parent).await.unwrap();
     approve_and_recover_app(&runtime, &recovery_plan).await;
     assert_eq!(
         runtime.host().read(&destination).await.unwrap(),

@@ -67,7 +67,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 .join("app")
                 .join(&request.category),
         ] {
-            self.host
+            self.io()
                 .create_dir_all(&directory)
                 .await
                 .map_err(|error| error.into_anyhow("creating App artifact directory"))?;

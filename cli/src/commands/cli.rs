@@ -45,7 +45,7 @@ pub enum Commands {
         #[arg(value_name = "TARGET")]
         target: String,
     },
-    /// Initialize the current directory as a shine presets directory
+    /// Create shine.config.toml with an empty [env] table in the current directory
     Init(InitCommand),
     /// Manage shell command presets
     Shell {

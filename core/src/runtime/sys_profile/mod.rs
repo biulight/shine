@@ -215,10 +215,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         manifest: &crate::runtime::SysRunManifest,
     ) -> Result<Option<&'static str>> {
         let owners = ProfileClaims::recorded(self, manifest).await?;
-        // Composition is needed during review only if it can affect a recorded file claim.
+        // Reservation checks also apply before any file has a receipt.
         // In particular, an unrelated bootstrap Plan need not render profile fragments.
         let mut phases = Vec::new();
-        if !owners.is_empty() {
+        {
             let dir = self.context().home_dir.join(".shine/profile");
             let ext = if os_id == "windows" { "ps1" } else { "sh" };
             let candidates: Vec<_> = SYS_PROFILE_PHASES
@@ -314,7 +314,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             bail!("Sys profile blocked: {reason}");
         }
         let mut outcome = publish_profile_with_loaders(
-            self.host(),
+            &self.io(),
             phases,
             changes,
             startup_detail(os_id, config.shell_type, sys_shell),
@@ -335,7 +335,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         request: crate::runtime::SysInitPlanRequest,
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysItemOutcome> {
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _guard = self.acquire_sys_lifecycle_operation().await?;
         let _account_guard = self.lock_account_sys_profile().await?;
         self.verify_configuration().await?;
@@ -514,7 +514,7 @@ where
             bail!("Sys profile blocked: {reason}");
         }
         let claimed = self.claim_sys_profile(os_id).await?;
-        let file_update = publish_profile_files(self.host(), phases).await?;
+        let file_update = publish_profile_files(&self.io(), phases).await?;
         let previous_entry = previous_manifest
             .entries
             .iter()
@@ -535,7 +535,7 @@ where
         if changes.is_empty() {
             if previous_entry != desired_entry {
                 super::sys::save_manifest_with_host(
-                    self.host(),
+                    &self.io(),
                     &self.context().shine_dir,
                     manifest,
                 )
@@ -588,7 +588,9 @@ where
                 &desired_contents,
             )
             .await?;
-        super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, manifest)
+        self.check_mirror_paths(&self.pending_sys_file_paths().await?)
+            .await?;
+        super::sys::save_manifest_with_host(&self.io(), &self.context().shine_dir, manifest)
             .await?;
         self.commit_sys_operation(&execution).await?;
         Ok(SysItemOutcome {

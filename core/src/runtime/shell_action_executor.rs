@@ -81,6 +81,7 @@ pub(crate) struct ShellSnapshotFile {
 }
 
 pub(crate) struct ShellSnapshotReplacement {
+    pub previous: Option<Vec<ShellTreeFileV1>>,
     pub target: String,
     pub destination: PathBuf,
     pub files: Vec<ShellSnapshotFile>,
@@ -103,6 +104,7 @@ pub(crate) struct ShellRenderedFileRemoval {
 }
 
 pub(crate) struct ShellCacheReplacementFile {
+    pub previous: Option<ShellFileIdentityV1>,
     pub destination: PathBuf,
     pub bytes: Vec<u8>,
     pub unix_mode: Option<u32>,
@@ -168,11 +170,7 @@ enum PreparedShellAction {
         files: Vec<ShellSnapshotFile>,
     },
     RenderedFile {
-        destination: PathBuf,
-        rollback: PathBuf,
-        previous_present: bool,
         bytes: Vec<u8>,
-        unix_mode: Option<u32>,
     },
     RemoveRenderedFile {
         destination: PathBuf,
@@ -311,7 +309,90 @@ fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    async fn validate_rendered_action(&self, action: &ActionKindV1) -> Result<()> {
+    async fn validate_shell_action_paths(&self, action: &ActionKindV1) -> Result<()> {
+        use ActionKindV1::*;
+        let paths: Vec<&Path> = match action {
+            CreateShellLauncher { resources, .. } => {
+                resources.iter().map(|r| r.destination()).collect()
+            }
+            UpdateShellLauncher { resources, .. } => resources
+                .iter()
+                .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
+                .collect(),
+            RemoveShellLauncher { resources, .. } | RemoveLegacyShellLauncher { resources } => {
+                resources
+                    .iter()
+                    .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
+                    .collect()
+            }
+            ReplaceShellSnapshot {
+                destination,
+                stage,
+                rollback,
+                ..
+            } => vec![destination, stage, rollback],
+            RemoveShellSnapshot {
+                destination,
+                rollback,
+                ..
+            }
+            | ReplaceShellRenderedFile {
+                destination,
+                rollback,
+                ..
+            }
+            | RemoveShellRenderedFile {
+                destination,
+                rollback,
+                ..
+            } => vec![destination, rollback],
+            ReconcileShellProfile { files, .. } => files
+                .iter()
+                .flat_map(|f| [f.destination.as_path(), f.rollback.as_path()])
+                .collect(),
+            _ => shell_cache_paths(action)
+                .into_iter()
+                .map(PathBuf::as_path)
+                .collect(),
+        };
+        if matches!(action, ReplaceShellCache { .. } | RemoveShellCache { .. }) {
+            let root = if self.context().is_external_presets {
+                self.context().shine_dir.join("presets")
+            } else {
+                self.context().presets_dir.clone()
+            };
+            for path in &paths {
+                if !super::file_claims::cache_parents_safe(self.host(), &root, path).await?
+                    || self.overlaps_preset_source(path).await?
+                {
+                    bail!("unverified Shell cache directory");
+                }
+            }
+        }
+        if matches!(
+            action,
+            ReplaceShellSnapshot { .. } | RemoveShellSnapshot { .. }
+        ) {
+            let reserved =
+                super::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
+                    .await?;
+            for path in &paths {
+                reserved.check_tree(self.host(), path).await?;
+                let root = self.context().shine_dir.join("installed");
+                if !super::file_claims::cache_parents_safe(
+                    self.host(),
+                    &root,
+                    &path.join("shine.toml"),
+                )
+                .await?
+                    || self.overlaps_preset_source(path).await?
+                {
+                    bail!("unverified Shell snapshot directory");
+                }
+            }
+        } else {
+            self.check_mirror_paths(&paths).await?;
+        }
         if let ActionKindV1::ReplaceShellRenderedFile {
             destination,
             rollback,
@@ -325,6 +406,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         {
             self.validate_shell_output(destination, Some(rollback))
                 .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_pending_shell_outputs(&self) -> Result<()> {
+        if let Some((journal, _)) =
+            load_shell_operation_journal(self.host(), &self.context().shine_dir).await?
+        {
+            for action in &journal.action_ir.actions {
+                self.validate_shell_action_paths(&action.kind).await?;
+            }
         }
         Ok(())
     }
@@ -418,6 +510,8 @@ fn resource_contract(resource: &PreparedLauncherResource) -> ShellLauncherResour
 
 fn receipt_contract(entry: &ShellManifestEntry) -> ShellLauncherReceiptV1 {
     ShellLauncherReceiptV1 {
+        cache_helpers: entry.cache_helpers.clone(),
+        snapshot_digest: entry.snapshot_digest,
         launcher_format: entry.launcher_format.clone(),
         launcher_config_dir: entry.launcher_config_dir.clone(),
 
@@ -524,6 +618,8 @@ fn manifest_entry_from_receipt(receipt: &ShellLauncherReceiptV1) -> Result<Shell
         crate::action::shell_receipt::ReceiptMode::Live => super::ExternalShellMode::Live,
     };
     Ok(ShellManifestEntry {
+        cache_helpers: receipt.cache_helpers.clone(),
+        snapshot_digest: receipt.snapshot_digest,
         launcher_format: receipt.launcher_format.clone(),
         launcher_config_dir: receipt.launcher_config_dir.clone(),
 
@@ -565,7 +661,7 @@ impl ShellFileObservation {
     }
 }
 
-fn shell_unix_modes_match(actual: Option<u32>, expected: Option<u32>) -> bool {
+pub(super) fn shell_unix_modes_match(actual: Option<u32>, expected: Option<u32>) -> bool {
     match (actual, expected) {
         (Some(actual), Some(expected)) => actual & 0o7777 == expected & 0o7777,
         (None, None) => true,
@@ -1513,6 +1609,8 @@ mod tests {
     #[test]
     fn manifest_action_and_recovery_share_receipt_delivery_rules_and_wire_shapes() {
         let base = ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
             category: "demo".into(),

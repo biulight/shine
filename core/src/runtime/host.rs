@@ -60,6 +60,12 @@ impl HostError {
 /// }
 /// ```
 pub trait FileSystemObservationHost {
+    /// In-place writes also mutate other names of the same file. Virtual hosts
+    /// without hard links have no additional aliases to check.
+    fn check_file_links(&self, _path: &Path) -> Result<(), HostError> {
+        Ok(())
+    }
+
     fn canonicalize<'a>(
         &'a self,
         path: &'a Path,
@@ -97,7 +103,7 @@ pub trait PresetTreeHost: FileSystemObservationHost {
 
 /// Filesystem mutation capability. Security planners deliberately bind only
 /// [`FileSystemObservationHost`].
-pub trait FileSystemHost: FileSystemObservationHost {
+pub trait FileSystemHost: FileSystemObservationHost + Sync {
     /// Hold a configuration-scoped lifecycle transaction across fresh planning,
     /// effects and receipt persistence. The lock is infrastructure, not approval.
     fn acquire_operation_lock<'a>(
@@ -110,6 +116,46 @@ pub trait FileSystemHost: FileSystemObservationHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>>;
+
+    /// Publish a rendered file exclusively, including its reviewed mode.
+    fn create_rendered_file<'a>(
+        &'a self,
+        _state: &'a Path,
+        _path: &'a Path,
+        _bytes: &'a [u8],
+        _unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async {
+            anyhow::bail!("host does not support exclusive rendered file publication")
+        })
+    }
+
+    /// Cache creation must never replace an intervening file. Hosts without
+    /// exclusive publication cannot safely materialize an Embedded cache.
+    fn create_cache_file<'a>(
+        &'a self,
+        _state: &'a Path,
+        _root: &'a Path,
+        _path: &'a Path,
+        _bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { anyhow::bail!("host does not support exclusive cache publication") })
+    }
+
+    /// Native hosts can revalidate the selected directory inside atomic publication.
+    fn publish_in_state<'a>(
+        &'a self,
+        _state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        profile: Option<(&'a Path, bool)>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        match profile {
+            Some((previous, true)) => self.replace_profile_like(path, bytes, previous),
+            Some((previous, false)) => self.write_profile_like(path, bytes, previous),
+            None => self.write_atomic(path, bytes),
+        }
+    }
 
     /// Retain the security of a previous profile that the lifecycle moved to rollback.
     fn write_profile_like<'a>(
@@ -189,6 +235,10 @@ pub trait FileSystemHost: FileSystemObservationHost {
 pub type PrivilegedOperationGuard = Box<dyn Send>;
 
 pub trait PrivilegedFileSystemHost {
+    fn privileged_lock_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Serializes the complete ownership-check/backup/mutation transaction.
     fn acquire_privileged_operation<'a>(
         &'a self,
@@ -199,6 +249,15 @@ pub trait PrivilegedFileSystemHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+    /// Native elevation may need to stage the bytes in the system temp directory.
+    fn write_privileged_in_state<'a>(
+        &'a self,
+        _state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        self.write_privileged(path, bytes)
+    }
     fn set_mode_privileged<'a>(
         &'a self,
         path: &'a Path,
@@ -317,6 +376,19 @@ pub trait SplitDnsObservationHost {
 }
 
 pub trait SplitDnsHost: SplitDnsObservationHost {
+    fn change_split_dns_in_state<'a>(
+        &'a self,
+        _state: &'a Path,
+        request: &'a SplitDnsRequest,
+        remove: bool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        if remove {
+            self.remove_split_dns(request)
+        } else {
+            self.apply_split_dns(request)
+        }
+    }
+
     fn apply_split_dns<'a>(
         &'a self,
         request: &'a SplitDnsRequest,
@@ -437,6 +509,34 @@ impl crate::runtime::PresetTreeHost for RealHost {
 }
 
 impl FileSystemObservationHost for RealHost {
+    fn check_file_links(&self, path: &Path) -> Result<(), HostError> {
+        #[cfg(unix)]
+        let links = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).map_err(HostError::io)?.nlink()
+        };
+        #[cfg(windows)]
+        let links = {
+            use cap_fs_ext::MetadataExt;
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .access_mode(0)
+                .open(path)
+                .map_err(HostError::io)?;
+            cap_std::fs::File::from_std(file)
+                .metadata()
+                .map_err(HostError::io)?
+                .nlink()
+        };
+        if links != 1 {
+            return Err(HostError::io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot modify a file with multiple links in place",
+            )));
+        }
+        Ok(())
+    }
+
     fn canonicalize<'a>(
         &'a self,
         path: &'a Path,
@@ -550,6 +650,63 @@ impl FileSystemHost for RealHost {
                         .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
                     HostError::new(kind, error)
                 })
+        })
+    }
+
+    fn create_rendered_file<'a>(
+        &'a self,
+        state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let output = crate::persist::OutputPath::new(state, path)?;
+            crate::persist::create_rendered(output, bytes, unix_mode).await
+        })
+    }
+
+    fn create_cache_file<'a>(
+        &'a self,
+        state: &'a Path,
+        root: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let output = crate::persist::OutputPath::new(state, path)?;
+            anyhow::ensure!(
+                super::file_claims::cache_parents_safe(self, root, path).await?,
+                "unverified preset cache directory"
+            );
+            output.write(bytes.to_vec(), false, false).await
+        })
+    }
+
+    fn publish_in_state<'a>(
+        &'a self,
+        state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        profile: Option<(&'a Path, bool)>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            let output = crate::persist::OutputPath::new(state, path)
+                .map_err(|err| HostError::new(std::io::ErrorKind::PermissionDenied, err))?;
+            match profile {
+                Some((previous, replace)) => {
+                    let template = crate::persist::OutputPath::new(state, previous)
+                        .map_err(|err| HostError::new(std::io::ErrorKind::PermissionDenied, err))?;
+                    crate::persist::publish_profile(output, bytes, template, replace).await
+                }
+                None => output.write(bytes.to_vec(), true, false).await,
+            }
+            .map_err(|error| {
+                let kind = error
+                    .downcast_ref::<std::io::Error>()
+                    .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+                HostError::new(kind, error)
+            })
         })
     }
 
@@ -932,11 +1089,16 @@ async fn read_process_stream<R: AsyncRead + Unpin>(
 }
 
 impl PrivilegedFileSystemHost for RealHost {
+    fn privileged_lock_path(&self) -> Option<PathBuf> {
+        Some(std::env::temp_dir().join("shine-admin.lockfile"))
+    }
+
     fn acquire_privileged_operation<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<PrivilegedOperationGuard>> + Send + 'a>> {
         Box::pin(async {
-            super::operation_lock::acquire(&std::env::temp_dir().join("shine-admin.lockfile")).await
+            super::operation_lock::acquire(&self.privileged_lock_path().expect("native lock path"))
+                .await
         })
     }
 
@@ -945,7 +1107,16 @@ impl PrivilegedFileSystemHost for RealHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(privileged_write(path, bytes))
+        Box::pin(privileged_write(None, path, bytes))
+    }
+
+    fn write_privileged_in_state<'a>(
+        &'a self,
+        state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(privileged_write(Some(state), path, bytes))
     }
 
     fn set_mode_privileged<'a>(
@@ -1009,39 +1180,51 @@ impl SplitDnsObservationHost for RealHost {
 }
 
 impl SplitDnsHost for RealHost {
+    fn change_split_dns_in_state<'a>(
+        &'a self,
+        state: &'a Path,
+        request: &'a SplitDnsRequest,
+        remove: bool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(change_split_dns(Some(state), request, remove))
+    }
+
     fn apply_split_dns<'a>(
         &'a self,
         request: &'a SplitDnsRequest,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            if request.os_id == "windows" {
-                apply_windows_split_dns(request).await?;
-            } else {
-                privileged_write(&request.resource, &request.content).await?;
-                if request.os_id == "ubuntu" {
-                    restart_systemd_resolved().await?;
-                }
-            }
-            Ok(())
-        })
+        Box::pin(change_split_dns(None, request, false))
     }
 
     fn remove_split_dns<'a>(
         &'a self,
         request: &'a SplitDnsRequest,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            if request.os_id == "windows" {
-                remove_windows_split_dns(request).await?;
-            } else {
-                privileged_remove(&request.resource).await?;
-                if request.os_id == "ubuntu" {
-                    restart_systemd_resolved().await?;
-                }
-            }
-            Ok(())
-        })
+        Box::pin(change_split_dns(None, request, true))
     }
+}
+
+async fn change_split_dns(
+    state: Option<&Path>,
+    request: &SplitDnsRequest,
+    remove: bool,
+) -> anyhow::Result<()> {
+    if request.os_id == "windows" {
+        return if remove {
+            remove_windows_split_dns(state, request).await
+        } else {
+            apply_windows_split_dns(state, request).await
+        };
+    }
+    if remove {
+        privileged_remove(&request.resource).await?;
+    } else {
+        privileged_write(state, &request.resource, &request.content).await?;
+    }
+    if request.os_id == "ubuntu" {
+        restart_systemd_resolved().await?;
+    }
+    Ok(())
 }
 
 fn split_dns_marker(item_id: &str) -> String {
@@ -1110,7 +1293,10 @@ impl PartialEq for WindowsNrptRule {
     }
 }
 
-async fn apply_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()> {
+async fn apply_windows_split_dns(
+    state: Option<&Path>,
+    request: &SplitDnsRequest,
+) -> anyhow::Result<()> {
     let marker = split_dns_marker(&request.item_id);
     let servers = request
         .servers
@@ -1123,27 +1309,97 @@ async fn apply_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()
         marker = powershell_quote(&marker),
         namespace = powershell_quote(&request.resource.display().to_string()),
     );
-    elevated_powershell(&script).await
+    elevated_powershell(state, &script).await
 }
 
-async fn remove_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<()> {
+async fn remove_windows_split_dns(
+    state: Option<&Path>,
+    request: &SplitDnsRequest,
+) -> anyhow::Result<()> {
     let marker = powershell_quote(&split_dns_marker(&request.item_id));
-    elevated_powershell(&format!("$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}")).await
+    elevated_powershell(state,&format!("$rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{marker}'}}); foreach($rule in $rules){{Remove-DnsClientNrptRule -Name $rule.Name -Force}}")).await
 }
 
-async fn elevated_powershell(script: &str) -> anyhow::Result<()> {
+// Administrator helpers can outlive the directory spelling selected at
+// lock acquisition. Keep ownership until cleanup, including spawn failures.
+struct AdminTemp {
+    path: PathBuf,
+    output: Option<crate::persist::OutputPath>,
+    held: std::fs::File,
+}
+
+impl AdminTemp {
+    async fn stage(state: Option<&Path>, path: PathBuf, bytes: &[u8]) -> anyhow::Result<Self> {
+        let output = state
+            .map(|state| crate::persist::OutputPath::new(state, &path))
+            .transpose()?;
+        // Keep the original Windows spelling for Windows PowerShell 5.1.
+        #[cfg(unix)]
+        let path = output.as_ref().map_or(path, |o| o.resolved.clone());
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path)?;
+        // PowerShell readers may deny write sharing. Keep a read handle on
+        // the same object before closing our exclusive creation handle.
+        let held = std::fs::File::open(&path)?;
+        super::operation_lock::verify_held_file(&path, &file, "administrator staging file")?;
+        let stage = Self { path, output, held };
+        stage.verify()?;
+        let mut writer = tokio::fs::File::from_std(file);
+        writer.write_all(bytes).await?;
+        writer.flush().await?;
+        drop(writer);
+        stage.verify()?;
+        Ok(stage)
+    }
+
+    fn verify(&self) -> anyhow::Result<()> {
+        if let Some(output) = &self.output {
+            output.verify()?;
+        }
+        super::operation_lock::verify_held_file(
+            &self.path,
+            &self.held,
+            "administrator staging file",
+        )
+    }
+}
+
+impl Drop for AdminTemp {
+    fn drop(&mut self) {
+        if self.verify().is_ok() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn elevated_powershell(state: Option<&Path>, script: &str) -> anyhow::Result<()> {
     let id = uuid::Uuid::new_v4();
-    let script_path = std::env::temp_dir().join(format!("shine-system-{id}.ps1"));
-    let result_path = std::env::temp_dir().join(format!("shine-system-{id}.result"));
+    let result_file = AdminTemp::stage(
+        state,
+        std::env::temp_dir().join(format!("shine-system-{id}.result")),
+        b"",
+    )
+    .await?;
+    let result_path = &result_file.path;
     let body = format!(
         "$ErrorActionPreference='Stop'\ntry {{\n{script}\nSet-Content -LiteralPath '{}' -Value 'ok'\nexit 0\n}} catch {{\nSet-Content -LiteralPath '{}' -Value $_.Exception.Message\nexit 1\n}}\n",
         powershell_quote(&result_path.display().to_string()),
         powershell_quote(&result_path.display().to_string())
     );
-    tokio::fs::write(&script_path, body).await?;
+    let script_file = AdminTemp::stage(
+        state,
+        std::env::temp_dir().join(format!("shine-system-{id}.ps1")),
+        body.as_bytes(),
+    )
+    .await?;
+    script_file.verify()?;
+    result_file.verify()?;
     let arguments = format!(
         "@('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{}\"')",
-        powershell_quote(&script_path.display().to_string())
+        powershell_quote(&script_file.path.display().to_string())
     );
     let wrapper = format!(
         "$p=Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList {arguments}; exit $p.ExitCode"
@@ -1153,27 +1409,41 @@ async fn elevated_powershell(script: &str) -> anyhow::Result<()> {
         .stdin(Stdio::inherit())
         .status()
         .await?;
-    let result = tokio::fs::read_to_string(&result_path)
+    result_file.verify()?;
+    let result = tokio::fs::read_to_string(result_path)
         .await
         .unwrap_or_else(|_| "elevated process did not return a result".to_string());
-    let _ = tokio::fs::remove_file(&script_path).await;
-    let _ = tokio::fs::remove_file(&result_path).await;
     if !status.success() {
         anyhow::bail!("elevated PowerShell operation failed: {}", result.trim());
     }
     Ok(())
 }
 
-async fn privileged_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+async fn privileged_write(state: Option<&Path>, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    let output = state
+        .map(|root| crate::persist::OutputPath::new(root, path))
+        .transpose()?;
+    let verify = || -> anyhow::Result<()> {
+        if let Some(output) = &output {
+            output.verify()?;
+        }
+        Ok(())
+    };
     if !RealHost::needs_unix_elevation() {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        verify()?;
         tokio::fs::write(path, content).await?;
         return Ok(());
     }
-    let temp = std::env::temp_dir().join(format!("shine-system-{}", uuid::Uuid::new_v4()));
-    tokio::fs::write(&temp, content).await?;
+    let temp = AdminTemp::stage(
+        state,
+        std::env::temp_dir().join(format!("shine-system-{}", uuid::Uuid::new_v4())),
+        content,
+    )
+    .await?;
+    verify()?;
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("split DNS resource has no parent"))?;
@@ -1183,16 +1453,16 @@ async fn privileged_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
         .status()
         .await?;
     if !mkdir.success() {
-        let _ = tokio::fs::remove_file(&temp).await;
         anyhow::bail!("administrator permission was not granted");
     }
+    temp.verify()?;
+    verify()?;
     let install = tokio::process::Command::new("sudo")
         .args(["-n", "install", "-m", "0644", "--"])
-        .arg(&temp)
+        .arg(&temp.path)
         .arg(path)
         .status()
         .await?;
-    let _ = tokio::fs::remove_file(&temp).await;
     if !install.success() {
         anyhow::bail!("failed to install privileged split DNS resource");
     }
@@ -1266,6 +1536,42 @@ async fn restart_systemd_resolved() -> anyhow::Result<()> {
 #[cfg(test)]
 mod atomic_write_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mirror_admin_staging_checks_location_and_retains_replacements() {
+        let root = std::env::temp_dir().join(format!("shine-admin-{}", uuid::Uuid::new_v4()));
+        let mirror = root.join("overlay");
+        std::fs::create_dir_all(&mirror).unwrap();
+        assert!(
+            AdminTemp::stage(Some(&root), mirror.join("script"), b"blocked")
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 0);
+        let path = root.join("script");
+        let stage = AdminTemp::stage(Some(&root), path.clone(), b"owned")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"owned");
+        assert!(
+            AdminTemp::stage(Some(&root), path.clone(), b"bad")
+                .await
+                .is_err()
+        );
+        std::fs::rename(&path, root.join("saved")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert!(stage.verify().is_err());
+        drop(stage);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let ordinary = root.join("result");
+        drop(
+            AdminTemp::stage(Some(&root), ordinary.clone(), b"")
+                .await
+                .unwrap(),
+        );
+        assert!(!ordinary.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn atomic_replacement_failure_preserves_destination_and_cleans_stage() {

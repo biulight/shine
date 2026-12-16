@@ -50,7 +50,14 @@ shine info shell/proxy --diff
 shine shell install proxy --replace-managed
 ```
 
-`--replace-managed` 会覆盖受管内容，包括你的本地修改。
+`--replace-managed` 可以覆盖受管设置。预设文件经过修改或归属不明时，Shine 不会接管。
+如果安装或升级因此停止，请先确认要使用哪份预设。
+
+- 使用自己的预设时，将 `SHINE_PRESETS` 指向包含 `shell/` 的来源根目录，再审阅计划。
+- 使用内置预设时，先备份冲突文件，再将它们移出 `~/.shine/presets/shell/<CATEGORY>/`。
+- 如果无法核实外部预设的快照，请先确认原始来源可用。旧版安装记录可能不包含完整的快照信息。
+  备份并移走对应的 `~/.shine/installed/shell/<CATEGORY>/` 目录，再重新安装需要的命令。
+  完成前，共用该快照的命令可能暂时无法使用。
 
 命令与已有文件冲突时，请先检查提示中的路径，再决定是否删除或替换。
 切换预设来源或更新 Shine 后，可运行 `shine upgrade shell/<CATEGORY>` 更新已安装命令。
@@ -87,17 +94,26 @@ shine shell recover
 
 不指定目标的 `shine shell uninstall` 会卸载全部已安装的 Shell 预设，并清理剩余的受管启动配置。
 在内部 Shell 缓存中，Shine 仅清理与安装记录和内置预设核对一致且未经修改的脚本。
-修改过的脚本、额外文件和无法核实的副本会保留。请先用 `shine shell uninstall --dry-run` 核对范围。
+修改过的脚本、额外文件和无法核实的副本（包括外部预设快照）会保留。请先用 `shine shell uninstall --dry-run` 核对范围。
 
 卸载和恢复不需要先授权被移除的代码。旧脚本若仍使用 `--purge`，请按
 [升级与迁移](./upgrading.md#upgrade-to-shine-26)移除该选项。
 
 ## 更新外部预设
 
-默认的 **snapshot（快照）模式**会运行安装或升级时审阅并缓存好的副本，因此编辑预设源文件后，
-需要你再次审阅并执行更新才会生效。
-使用 `shine update shell/<CATEGORY>` 查看变化，再运行 `shine upgrade shell/<CATEGORY>`。
-共享文件的变化可能影响同类别其他已安装命令，请检查计划列出的完整范围；未安装命令不会被自动安装。
+默认的 **snapshot（快照）模式**下，同一类别的已安装命令共用一份审阅过的副本。
+用 `shine update shell/<CATEGORY>` 查看变化，再用 `shine upgrade shell/<CATEGORY>` 一起更新已安装的命令。
+
+即使写了命令名，`shine upgrade shell/<CATEGORY>/<COMMAND>` 仍会升级整个类别中所有已安装的命令，
+不会添加未安装的命令。如果单独安装一个命令会替换另一个已安装命令的脚本，Shine 会停止。
+请先审阅并升级整个类别，再重试安装。
+
+即使只改了共享辅助文件，也请核对计划列出的每个已安装命令。每个受影响的外部命令
+都需要匹配的信任授权，或由你交互确认本次操作。使用 `--yes` 前，必须已具备所有必要授权。
+
+如果类别升级中断，且 Shine 提示需要恢复，请先运行 `shine shell recover`。
+随后重新运行 `shine upgrade shell/<CATEGORY>`。即使脚本内容已经一致，也请核对待更新的安装记录。
+完成升级后再卸载单个命令。
 
 live 模式会在下次调用时直接使用修改后的来源，需要 `--development` 授权。
 只有确实信任该来源的未来代码修改时才使用它；普通快照授权不能用于 live 模式。

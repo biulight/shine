@@ -506,6 +506,29 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
         .unwrap_err();
     assert!(error.to_string().contains("matching manifest receipt"));
     assert!(read_journal(&runtime).await.is_ok());
+    let evidence = read_journal(&runtime).await.unwrap();
+    let mirror = runtime.context().shine_dir.join("overlay");
+    runtime
+        .host()
+        .symlink(&runtime.context().home_dir.join(".config/demo"), &mirror)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .persist_app_operation(&AppManifest::default(), &execution)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .host()
+            .read(&runtime.context().shine_dir.join("app-manifest.toml"))
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(read_journal(&runtime).await.unwrap(), evidence);
+    runtime.host().remove_file(&mirror).await.unwrap();
     save_matching_receipt(&runtime, content).await;
     runtime
         .commit_app_managed_file_operation(&execution)

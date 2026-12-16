@@ -629,7 +629,7 @@ where
         match &file.install_strategy {
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(
-                    &self.host,
+                    &self.io(),
                     content,
                     destination,
                     is_managed,
@@ -640,7 +640,7 @@ where
             }
             AppInstallStrategy::Copy => {
                 install_bytes_with_host(
-                    &self.host,
+                    &self.io(),
                     content,
                     destination,
                     is_managed,
@@ -652,7 +652,7 @@ where
             AppInstallStrategy::JsonMerge { .. } if dry_run => Ok(InstallOutcome::DryRun),
             AppInstallStrategy::JsonMerge { managed_keys, .. } => {
                 install_json_merge(
-                    &self.host,
+                    &self.io(),
                     content,
                     destination,
                     current.as_deref(),
@@ -697,13 +697,13 @@ where
         }
         match &entry.install_strategy {
             AppInstallStrategy::Copy if entry.requires_admin => {
-                uninstall_privileged_entry(&self.host, entry, dry_run, force).await
+                uninstall_privileged_entry(&self.io(), entry, dry_run, force).await
             }
             AppInstallStrategy::Copy => {
-                uninstall_entry_with_host(&self.host, entry, dry_run, force).await
+                uninstall_entry_with_host(&self.io(), entry, dry_run, force).await
             }
             AppInstallStrategy::JsonMerge { managed_keys, .. } => {
-                uninstall_json_merge(&self.host, entry, dry_run, force, managed_keys).await
+                uninstall_json_merge(&self.io(), entry, dry_run, force, managed_keys).await
             }
         }
     }
@@ -1133,7 +1133,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .filter(|(logical, _)| *logical == target || logical.starts_with(&format!("{target}/")))
         {
             let destination = self.context.presets_dir.join(logical);
-            let overwrite = if let Some(plan) = plan {
+            if let Some(plan) = plan {
                 let relative = logical
                     .strip_prefix(target)
                     .unwrap_or(logical)
@@ -1147,29 +1147,35 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     })
                     .context("missing App cache plan step")?;
                 match step.action {
-                    PlanActionV1::None => continue,
-                    PlanActionV1::Create => false,
-                    PlanActionV1::Update => true,
+                    PlanActionV1::None | PlanActionV1::Preserve => continue,
+                    PlanActionV1::Create => {}
                     _ => bail!("App cache write was not approved"),
                 }
-            } else {
-                request.overwrite
-            };
-            let current = self.host.read(&destination).await;
-            let differs = match current {
-                Ok(_) if !overwrite => false,
-                Ok(current) => current != *bytes,
-                Err(error) if error.is_not_found() => true,
-                Err(error) => return Err(error.into_anyhow("reading app preset cache")),
-            };
-            if differs {
-                changed = true;
-                if !request.dry_run {
-                    self.host
-                        .write_atomic(&destination, bytes)
-                        .await
-                        .map_err(|error| error.into_anyhow("writing app preset cache"))?;
+            }
+            if !crate::runtime::file_claims::cache_parents_safe(
+                self.host(),
+                &self.context.presets_dir,
+                &destination,
+            )
+            .await
+            .context("checking app preset cache directory")?
+            {
+                if plan.is_some() {
+                    bail!("app preset cache directory changed after review");
                 }
+                continue;
+            }
+            match self.host.metadata(&destination).await {
+                Ok(_) if plan.is_none() => continue,
+                Ok(_) => bail!("App cache destination appeared after review"),
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into_anyhow("inspecting App cache")),
+            }
+            changed = true;
+            if !request.dry_run {
+                self.publish_cache_file(&destination, bytes)
+                    .await
+                    .context("writing app preset cache")?;
             }
         }
         let status = match (request.dry_run, changed) {
@@ -1214,6 +1220,23 @@ async fn load_manifest(
     };
     manifest.normalize_schema_version()?;
     Ok(manifest)
+}
+
+impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
+    pub(super) async fn persist_app_operation(
+        &self,
+        manifest: &AppManifest,
+        execution: &super::AppOperationExecutionV1,
+    ) -> Result<()> {
+        let paths = self.pending_app_file_paths().await?;
+        anyhow::ensure!(
+            !paths.is_empty(),
+            "missing App operation paths before receipt publication"
+        );
+        self.check_mirror_paths(&paths).await?;
+        save_manifest(&self.io(), &self.context.shine_dir, manifest).await?;
+        self.commit_app_managed_file_operation(execution).await
+    }
 }
 
 async fn save_manifest(

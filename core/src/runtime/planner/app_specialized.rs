@@ -68,7 +68,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .with_diagnostic_code("app_recovery_required"),
                 ],
-            );
+            )
+            .await;
         }
 
         let mut permissions = PermissionAccumulator::default();
@@ -244,7 +245,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             )
             .await?;
         }
-        finish_specialized_plan(self, PlanOperationV1::AppRefresh, state, permissions, steps)
+        finish_specialized_plan(self, PlanOperationV1::AppRefresh, state, permissions, steps).await
     }
 }
 
@@ -308,7 +309,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .with_diagnostic_code("app_recovery_required"),
                 ],
-            );
+            )
+            .await;
         }
         let mut permissions = PermissionAccumulator::default();
         permissions.declaration(
@@ -351,6 +353,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         });
         steps.push(step);
         steps.push(snapshot_cleanup);
-        finish_specialized_plan(self, operation, state, permissions, steps)
+        finish_specialized_plan(self, operation, state, permissions, steps).await
     }
 }

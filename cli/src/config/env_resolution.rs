@@ -150,7 +150,8 @@ impl Config {
         let mut inputs = vec![ConfigInput::capture(&self.shine_dir().join("env.toml")).await?];
         let mut paths = Vec::new();
         if let Some(overlay) = self.checked_presets_overlay_dir()? {
-            paths.push((EnvLayerKind::Overlay, overlay.join(super::PROJECT_ENV_FILE)));
+            let env = overlay.join(super::PROJECT_ENV_FILE);
+            paths.push((EnvLayerKind::Overlay, env));
         }
         paths.push((EnvLayerKind::GlobalConfig, self.global_config_path()));
         paths.push((
@@ -201,6 +202,14 @@ impl Config {
                 "configuration changed at {}; retry the command",
                 escape_controls(&path.display().to_string())
             );
+        }
+        if kind == EnvLayerKind::Overlay
+            && input.contents.is_some()
+            && let Some((url, branch, dir)) = self.active_overlay_git_source()
+        {
+            crate::git_pull::verified_source(url, branch, dir).await?;
+            crate::git_pull::recovery::check_pending(self.shine_dir())?;
+            input.verify().await?;
         }
         let mut values = BTreeMap::new();
         let mut descriptions = BTreeMap::new();
@@ -428,6 +437,49 @@ mod tests {
             assert_eq!(fs::read(path).await.unwrap(), b"[env]\n");
         }
         drop(guard);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    #[cfg(unix)]
+    async fn env_write_rechecks_the_physical_target_after_waiting_for_a_lock() {
+        use std::os::unix::fs::symlink;
+        let _guard = crate::test_support::env_lock();
+        let root = crate::test_support::make_temp_dir("env-lock-alias").await;
+        let state = root.join("state");
+        let mirror = state.join("overlay");
+        let manual = root.join("manual");
+        let alias = root.join("alias");
+        fs::create_dir_all(&mirror).await.unwrap();
+        fs::create_dir(&manual).await.unwrap();
+        symlink(&manual, &alias).unwrap();
+        let mut config = Config::new_for_test(&state);
+        config.presets_overlay_dir_override = Some(alias.clone());
+        config.resolve_env_layers().await.unwrap();
+        let options = EnvWriteOptions {
+            overlay: true,
+            ..Default::default()
+        };
+        let plan = EnvWritePlan::prepare(&config, "KEY", &options, false)
+            .await
+            .unwrap();
+        let lock = crate::config::env_write::lock_target(&plan.target.path)
+            .await
+            .unwrap();
+        let commit = plan.commit(&config, "KEY", Some("new"));
+        tokio::pin!(commit);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut commit)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&alias).await.unwrap();
+        symlink(&mirror, &alias).unwrap();
+        drop(lock);
+        assert!(commit.await.unwrap_err().to_string().contains("read-only"));
+        assert_eq!(std::fs::read_dir(mirror).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(manual).unwrap().count(), 1);
         fs::remove_dir_all(root).await.unwrap();
     }
 

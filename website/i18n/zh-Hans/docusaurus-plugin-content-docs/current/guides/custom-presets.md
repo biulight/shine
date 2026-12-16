@@ -31,6 +31,10 @@ Overlay 覆盖同路径文件，其余内容沿用基础来源。完整外部 `p
 查看命令输出中的 `Preset Source` 和 `Presets Overlay`，确认 Shine 当前使用的文件来源。
 请将示例路径和 `<PATH>` 替换为自己的目录，包含空格的路径需要加引号。
 
+如果 Shine 提示默认使用的 `$SHINE_CONFIG_DIR/presets/` 可能包含旧缓存，请先核对文件。
+审阅和安装时都将 `SHINE_PRESETS` 指向你要使用的预设根目录。即使目录相同，显式选择来源时的授权
+也不会自动用于隐式选择的 App 或 Shell 代码。
+
 ## 使用 Overlay 覆盖少量文件
 
 定制内置类别时，先创建 overlay 目录，复制该类别，再关联目录。例如，从 Surge 开始：
@@ -55,7 +59,8 @@ shine preset overlay info
 shine preset overlay unlink
 ```
 
-解除链接只移除用户设置，保留源文件。托管镜像目录仍是保留位置。需要写入的 overlay 请放在其他目录。
+解除链接只移除用户设置，保留源文件。托管镜像目录仍是保留位置。需要开发信任时，请保持 Git overlay
+关联或使用单独的工作副本。通过 `SHINE_PRESETS` 选择已解除关联的镜像无法获得开发信任。
 
 ### 使用 Git 镜像 Overlay
 
@@ -71,6 +76,17 @@ shine preset overlay info
 推送，再在各设备运行 `shine preset pull`。需要保留本地修改时，使用手动关联的 overlay。
 未指定 `--branch` 时，Shine 跟随远端默认分支。如果提示镜像路径被其他目录占用，请将该目录移到
 别处后重试。
+
+切换仓库或分支时，用新的来源重新运行 `shine preset overlay link --git`。如果已安装的命令直接
+指向镜像，请先卸载该命令，切换后再安装。Shine 会保留旧副本并显示路径，删除前请检查其中的本地文件。
+
+如果 Shine 提示切换中断，请在同一运行时单独运行 `shine preset pull`。这次调用只恢复用户配置
+中已保存的选择。检查 `shine preset overlay info` 的结果和保留的副本，确认需要同步后再运行一次
+拉取命令。如果恢复时报告冲突，请原样保留镜像及其同级目录，以便检查。
+
+如果 Shine 无法核实镜像，先用 `shine preset overlay info` 确认来源，再运行 `shine preset pull`。
+如果镜像未经核实导致 Shine 无法加载其中的 `shine.env.toml`，也按此处理。
+授权新来源前，用 `shine trust inspect <TARGET>` 复核受影响的授权。
 
 ## 导出完整预设
 
@@ -319,6 +335,11 @@ env = [{ source = "API_URL", sensitivity = "plain" }, { source = "SERVICE_TOKEN"
 使用输入注入时还需要 `shine`。Shine 不安装 Bun，外部类别可以使用
 [锁定依赖](#在外部-bun-预设中使用锁定依赖)。
 
+如果项目仍声明旧的 `presets_overlay_dir`，带输入声明的 Bun 启动器遇到来自项目外的值时
+会停止。请用 `shine env explain` 分别核对 `SERVICE_TOKEN` 和 `SERVICE_TOKEN_SECRET`，
+用户密文可能优先于项目明文。手动使用 `env run --no-workspace` 配合 `--with`，以相同的
+`bun --no-install` 或 `bun --install=fallback` 参数运行脚本时，也会执行这项检查。
+
 支持的入口类型与命令字段见[运行时](../reference/preset-configuration.md#runtimes)和
 [Shell](../reference/preset-configuration.md#shell) 参考。
 
@@ -453,7 +474,9 @@ network = [{ scope = "host", host = "api.example.com" }]
 
 快照信任在类别文件、元数据、来源层或可执行权限变化后需要重新审阅；它不会验证外部依赖、解释器、
 工具或下载内容。开发信任还会接受所选本地来源中的未来代码修改；移动来源、新增目标或所需能力都
-需要重新授权。仅在接受这一范围时使用开发信任；Shell 的 live 模式必须使用它。希望逐次审阅更新时，
+需要重新授权。对 Git 托管的 overlay，开发信任允许所选 URL 和分支的后续更新。
+更改其中任一项后，请重新审阅使用该 overlay 的代码。仅在接受这一范围时使用开发信任。
+Shell 的 live 模式必须使用它。希望逐次审阅更新时，
 请选择 snapshot 模式。
 
 显式 `info`/`update --run-generators` 同样需要持久信任；若只想授权一次生成操作，可使用交互式

@@ -171,11 +171,10 @@ async fn export_errors_wipe_owned_values_before_returning_without_publication() 
         let error = dotenv::finish_export(
             values,
             "test",
-            &output,
+            Some(crate::persist::OutputPath::new(&root, &output).unwrap()),
             &output,
             false,
             !render_error,
-            false,
         )
         .await
         .unwrap_err();
@@ -952,7 +951,8 @@ async fn plain_only_source_can_be_sealed_without_recipient() {
 
 #[cfg(unix)]
 fn shell_command(script: &str) -> [OsString; 3] {
-    ["sh", "-c", script].map(OsString::from)
+    // Concurrent backend fixtures temporarily replace PATH with their own tool directory.
+    ["/bin/sh", "-c", script].map(OsString::from)
 }
 
 #[tokio::test]

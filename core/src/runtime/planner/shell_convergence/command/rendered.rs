@@ -8,6 +8,7 @@ pub(super) enum RenderedCommandState {
 }
 pub(super) struct ShellCommandSource<'a> {
     pub canonical: &'a str,
+    pub logical: &'a str,
     pub source: &'a Path,
     pub rendered: &'a Path,
     pub transforms: &'a [String],
@@ -22,6 +23,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     ) -> Result<RenderedCommandState> {
         let ShellCommandSource {
             canonical,
+            logical,
             source,
             rendered,
             transforms: effective_transforms,
@@ -53,20 +55,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 Err(error) => return Err(error),
             };
-            let desired_mode = self
-                .host()
-                .metadata(source)
-                .await
-                .ok()
-                .and_then(|metadata| metadata.unix_mode)
-                .or_else(|| cfg!(unix).then_some(0o755));
+            let desired_mode = self.shell_rendered_mode(logical, source).await;
             rendered_current = if let Some(metadata) = &existing {
                 let current = self
                     .host()
                     .read(rendered)
                     .await
                     .map_err(|error| error.into_anyhow("reading Shell rendered output"))?;
-                current == desired_rendered && metadata.unix_mode == desired_mode
+                current == desired_rendered
+                    && crate::runtime::shell_action_executor::shell_unix_modes_match(
+                        metadata.unix_mode,
+                        desired_mode,
+                    )
             } else {
                 false
             };

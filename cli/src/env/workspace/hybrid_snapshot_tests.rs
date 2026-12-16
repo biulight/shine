@@ -43,19 +43,19 @@ async fn captured_sources_drive_cache_and_compilation() {
         .await
         .unwrap();
     let config = Config::new_for_test(&dir);
-    assert!(!involves_hybrid(&Encryption::default(), &captured).unwrap());
+    assert!(!preflight_sources(&config, &Encryption::default(), &captured).unwrap());
     assert_eq!(
         compile_captured_sources(&captured, &config).await.unwrap()["VALUE"],
         "captured"
     );
     let hybrid = capture_sources(std::slice::from_ref(&path)).await.unwrap();
-    assert!(involves_hybrid(&Encryption::default(), &hybrid).unwrap());
+    assert!(preflight_sources(&config, &Encryption::default(), &hybrid).unwrap());
     assert!(compile_captured_sources(&hybrid, &config).await.is_err());
     let policy = Encryption {
         backend: Some("hybrid".into()),
         ..Default::default()
     };
-    assert!(involves_hybrid(&policy, &captured).unwrap());
+    assert!(preflight_sources(&config, &policy, &captured).unwrap());
     tokio::fs::remove_dir_all(dir).await.unwrap();
 }
 #[tokio::test]
@@ -95,7 +95,8 @@ async fn replacement_preserves_source_and_policy_edits_and_missing_files() {
     let workspace = dir.join("shine.workspace.toml");
     tokio::fs::write(&source, "original").await.unwrap();
     tokio::fs::write(&workspace, "policy").await.unwrap();
-    let replace = |policy| replace_sealed_file(&source, b"sealed", "original", policy);
+    let target = crate::persist::OutputPath::new(&dir, &source).unwrap();
+    let replace = |policy| replace_sealed_file(target.clone(), b"sealed", "original", policy);
     tokio::fs::write(&workspace, "edited policy").await.unwrap();
     assert!(replace(Some((&workspace, "policy"))).await.is_err());
     assert_file_contents(&source, "original").await;
@@ -138,18 +139,26 @@ async fn seal_rejects_linked_sources_before_updating_any_file() {
         let err = handle_seal(&config, Some(&workspace), None, None, &[])
             .await
             .unwrap_err();
-        assert!(err.to_string().contains(if hard {
-            "one hard link"
-        } else {
-            "regular environment source"
-        }));
+        assert!(
+            err.to_string().contains(if hard {
+                "one hard link"
+            } else {
+                "regular environment source"
+            }),
+            "{err:#}"
+        );
         assert_file_contents(&dir.join("public.toml"), public).await;
         assert_file_contents(&dir.join("target.toml"), original).await;
         // The replacement boundary must also reject a link introduced after capture.
         assert!(
-            replace_sealed_file(&linked, b"sealed", original, None)
-                .await
-                .is_err()
+            replace_sealed_file(
+                crate::persist::OutputPath::new(&dir, &linked).unwrap(),
+                b"sealed",
+                original,
+                None
+            )
+            .await
+            .is_err()
         );
         assert_file_contents(&linked, original).await;
         tokio::fs::remove_file(&linked).await.unwrap();

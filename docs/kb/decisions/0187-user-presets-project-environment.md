@@ -1,6 +1,7 @@
 # 0187 — User presets, project execution environments and runtime ownership
 
-**Status** Accepted for Shine 3.0 planning, pending implementation
+**Status** Accepted for Shine 3.0. See the [implemented contracts](../../shine-3.0-prd.md#已落实的契约)
+and [remaining work](../../shine-3.0-prd.md#交付顺序与依赖).
 
 **Date** 2026-12-15
 

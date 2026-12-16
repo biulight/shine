@@ -74,6 +74,28 @@ struct Selection {
 }
 
 impl Selection {
+    fn lock_outputs(
+        &self,
+        state: &Path,
+        operation: FileGroupOperation,
+        remove_plaintext: bool,
+    ) -> Result<PathLocks> {
+        let mut outputs = Vec::new();
+        for (source, target) in &self.mappings {
+            if matches!(operation, FileGroupOperation::Seal) {
+                outputs.push(crate::persist::OutputPath::new(state, source)?);
+            }
+            if !matches!(operation, FileGroupOperation::Seal) || remove_plaintext {
+                outputs.push(crate::persist::OutputPath::new(state, target)?);
+            }
+        }
+        let locks = PathLocks::acquire(state, &self.root, &self.workspace_path, &self.mappings)?;
+        for output in outputs {
+            output.verify()?;
+        }
+        Ok(locks)
+    }
+
     async fn load(workspace: Option<&Path>, mode: Option<&str>, groups: &[String]) -> Result<Self> {
         let path = find_workspace_optional(workspace)?.context("workspace required")?;
         // Canonicalize only the workspace parent, so linked workspace files remain visible.
@@ -225,7 +247,11 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
     if command.dry_run {
         return Ok(());
     }
-    let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
+    let _locks = selected.lock_outputs(
+        config.shine_dir(),
+        FileGroupOperation::Seal,
+        command.remove_plaintext,
+    )?;
     selected.preflight(FileGroupOperation::Seal)?;
     let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
     let mut recipients = resolve_seal_encryption(
@@ -254,6 +280,10 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
             validate_cipher(&old.bytes)?;
         }
         previous.push(old);
+    }
+    // Removing plaintext requires a local round trip after encryption.
+    if command.remove_plaintext && recipients.backend() != BackendKind::Gpg {
+        config.decryption_identities()?;
     }
     match &mut recipients {
         EncryptRecipients::Hybrid(recipients) => recipients.prepare().await?,
@@ -290,6 +320,7 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
                 MAX_CIPHER,
             )?;
             filesystem::write_cipher(
+                config.shine_dir(),
                 &selected.root,
                 source,
                 encrypted[index].as_bytes(),
@@ -305,7 +336,7 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         if encrypted.iter().any(|value| value.starts_with("hybrid:"))
             && config.hybrid_decrypt_backend.is_none()
         {
-            let backend = secret::hybrid::select(&config.resolved_age_identities(), None).await?;
+            let backend = secret::hybrid::select(&config.decryption_identities()?, None).await?;
             config.hybrid_decrypt_backend = Some(
                 if backend == BackendKind::Gpg {
                     "gpg"
@@ -341,6 +372,7 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
                     written.verify(&selected.root)?;
                 }
                 file.verify(&selected.root)?;
+                crate::persist::OutputPath::new(config.shine_dir(), &file.path)?;
                 fs::remove_file(&file.path)?;
                 Ok::<_, anyhow::Error>(())
             })();
@@ -388,7 +420,7 @@ async fn export_inner(
     broker: bool,
     groups: &[String],
 ) -> Result<()> {
-    let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
+    let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Export, false)?;
     selected.preflight(FileGroupOperation::Export)?;
     let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
     let (captured, plain) = if broker {
@@ -412,13 +444,15 @@ async fn export_inner(
             .collect::<Result<Vec<_>>>()?;
         (captured, plain)
     } else {
-        decrypt_files(&mut config, selected).await?
+        let captured = prepare_files(&mut config, selected).await?;
+        let plain = decrypt_files(&config, &captured).await?;
+        (captured, plain)
     };
     selected.preflight(FileGroupOperation::Export)?;
     for file in &captured {
         file.verify(&selected.root)?;
     }
-    persist_export(selected, &captured, &plain).await?;
+    persist_export(config.shine_dir(), selected, &captured, &plain).await?;
     for (_, target) in &selected.mappings {
         println!(
             "Exported {}",
@@ -438,11 +472,12 @@ async fn export_inner(
 
 /// Keep rollback armed until every target has been written and all captured inputs rechecked.
 async fn persist_export(
+    state: &Path,
     selected: &Selection,
     captured: &[CapturedFile],
     plain: &[Zeroizing<Vec<u8>>],
 ) -> Result<()> {
-    let mut materialized = Materialized::new(&selected.root);
+    let mut materialized = Materialized::new(state, &selected.root);
     let result = async {
         for ((_, target), bytes) in selected.mappings.iter().zip(plain) {
             selected.verify()?;
@@ -492,6 +527,7 @@ pub async fn handle_run(config: &Config, command: &EnvRunCommand) -> Result<()> 
     if command.dry_run {
         return Ok(());
     }
+    run::review_explicit_identities(config, &explicit)?;
     let mut ready = platform::prepare(prepare_run(config, &selected, explicit)).await?;
     let result = platform::command_status(
         &command.command,
@@ -554,10 +590,12 @@ async fn prepare_run(
     selected: &Selection,
     explicit: Vec<(String, crate::env::StoredValue<'_>)>,
 ) -> Result<Ready> {
-    let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
+    let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Run, false)?;
     selected.preflight(FileGroupOperation::Run)?;
     let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
-    let (captured, plain) = decrypt_files(&mut config, selected).await?;
+    // Check identity selection across file groups, workspace and explicit mappings
+    // before decrypting a GPG file that may precede an unconfirmed age source.
+    let captured = prepare_files(&mut config, selected).await?;
     let (values, override_process_env) = load_run_values_effective(
         &config,
         &selected.workspace_path,
@@ -565,12 +603,13 @@ async fn prepare_run(
         true,
     )
     .await?;
+    let plain = decrypt_files(&config, &captured).await?;
     let explicit = run::materialize_explicit_values(&config, explicit).await?;
     selected.verify()?;
     for file in &captured {
         file.verify(&selected.root)?;
     }
-    let mut materialized = Materialized::new(&selected.root);
+    let mut materialized = Materialized::new(config.shine_dir(), &selected.root);
     for ((_, target), bytes) in selected.mappings.iter().zip(&plain) {
         materialized.create(target, bytes)?;
     }
@@ -591,16 +630,19 @@ fn validate_cipher(bytes: &[u8]) -> Result<&str> {
 }
 
 /// Capture every ciphertext before invoking any backend; retain zeroizing buffers through publication.
-async fn decrypt_files(
-    config: &mut Config,
-    selected: &Selection,
-) -> Result<(Vec<CapturedFile>, Vec<Zeroizing<Vec<u8>>>)> {
+async fn prepare_files(config: &mut Config, selected: &Selection) -> Result<Vec<CapturedFile>> {
     let captured = capture_files(selected)?;
+    secret::review_identities(
+        config,
+        captured.iter().map(|file| {
+            std::str::from_utf8(&file.bytes).expect("capture_files validated ciphertext text")
+        }),
+    )?;
     // Freeze a hybrid choice across all files and environment sources for this invocation.
     if captured.iter().any(|f| f.bytes.starts_with(b"hybrid:"))
         && config.hybrid_decrypt_backend.is_none()
     {
-        let backend = secret::hybrid::select(&config.resolved_age_identities(), None).await?;
+        let backend = secret::hybrid::select(&config.decryption_identities()?, None).await?;
         config.hybrid_decrypt_backend = Some(
             if backend == BackendKind::Gpg {
                 "gpg"
@@ -610,9 +652,16 @@ async fn decrypt_files(
             .into(),
         );
     }
+    Ok(captured)
+}
+
+async fn decrypt_files(
+    config: &Config,
+    captured: &[CapturedFile],
+) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     let mut plain = Vec::new();
     let mut total = 0;
-    for file in &captured {
+    for file in captured {
         let decoded = secret::decrypt_bytes(
             validate_cipher(&file.bytes)?,
             config,
@@ -624,7 +673,7 @@ async fn decrypt_files(
         ensure!(total <= MAX_TOTAL, "selected plaintext exceeds 64 MiB");
         plain.push(decoded);
     }
-    Ok((captured, plain))
+    Ok(plain)
 }
 
 fn capture_files(selected: &Selection) -> Result<Vec<CapturedFile>> {
@@ -721,7 +770,9 @@ mod export_tests {
             .collect();
         let plain = [Zeroizing::new(vec![0, 255]), Zeroizing::new(Vec::new())];
         let mut future =
-            Box::pin(async move { persist_export(&selected, &captured, &plain).await });
+            Box::pin(
+                async move { persist_export(&selected.root, &selected, &captured, &plain).await },
+            );
         assert!(
             future
                 .as_mut()

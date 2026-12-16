@@ -1,6 +1,10 @@
 use super::github::{GithubRelease, fetch_release, stable_upgrade_release, tagged_asset_url};
 use super::{ReleaseChannel, UpgradeResult, parse_release_tag, unix_timestamp_now};
 use crate::config::Config;
+use crate::{
+    env::workspace::file_groups::platform as native, persist::OutputPath,
+    self_install::program::StagedProgram,
+};
 use crate::{output::escape_controls, platform, version};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
@@ -9,6 +13,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use tar::Archive;
+#[cfg(test)]
 use tokio::fs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +28,8 @@ pub async fn upgrade_to_release(
     channel: ReleaseChannel,
     force_install: bool,
 ) -> Result<UpgradeResult> {
+    let (program, sync) = crate::self_install::upgrade_paths(config)?;
+    let original = native::path_identity(&program.resolved)?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("current package version must be valid semver")?;
     let current_display = version::semver();
@@ -62,11 +69,16 @@ pub async fn upgrade_to_release(
 
     let archive_bytes =
         super::download::release_archive(&asset.download_url, &asset.release_tag).await?;
-    let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+    program.verify()?;
+    anyhow::ensure!(
+        native::path_identity(&program.resolved)? == original,
+        "current program changed during download; retry"
+    );
     let _ = writeln!(std::io::stderr(), "Installing...");
     let installed_version = install_downloaded_archive(
         &archive_bytes,
-        &current_exe,
+        &program,
+        sync.as_ref(),
         platform::current_executable_name(),
     )
     .await?;
@@ -83,49 +95,61 @@ pub async fn upgrade_to_release(
         previous_display: current_display.to_string(),
         release_tag: asset.release_tag,
         installed_version,
-        installed_path: current_exe,
+        installed_path: program.declared().to_owned(),
     })
 }
 
 async fn install_downloaded_archive(
     archive_bytes: &[u8],
-    current_exe: &Path,
+    program: &OutputPath,
+    sync: Option<&OutputPath>,
     binary_name: &str,
 ) -> Result<String> {
     let extracted = extract_binary_from_archive(archive_bytes, binary_name)?;
-
-    let parent_dir = current_exe
-        .parent()
-        .context("current executable path must have a parent directory")?;
-    let staged_path = parent_dir.join(format!(
-        ".shine-upgrade-{}{}",
-        uuid::Uuid::new_v4(),
-        std::env::consts::EXE_SUFFIX
-    ));
-    let result = async {
-        fs::write(&staged_path, extracted).await.with_context(|| {
-            format!(
-                "failed to stage upgrade binary at {}",
-                escape_controls(&staged_path.display().to_string())
-            )
-        })?;
-        set_executable_permissions(&staged_path).await?;
-        let version = staged_binary_version(&staged_path).await?;
-        replace_current_binary(current_exe, &staged_path).await?;
-        Ok(version)
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&staged_path).await;
-    }
-    result
+    let verify = || -> Result<()> {
+        program.verify()?;
+        if let Some(copy) = sync {
+            copy.verify()?;
+        }
+        Ok(())
+    };
+    verify()?;
+    let path = &program.resolved;
+    let original = native::path_identity(path).with_context(|| {
+        format!(
+            "failed to prepare existing binary {}",
+            escape_controls(&path.display().to_string())
+        )
+    })?;
+    let stage = StagedProgram::stage(program, ".shine-upgrade-", extracted.as_slice(), 0o755)
+        .context("failed to stage upgrade binary")?;
+    verify()?;
+    let version = staged_binary_version(stage.path()).await?;
+    verify()?;
+    stage.verify()?;
+    replace_current_binary(program, &stage, original)?;
+    Ok(version)
 }
 
-async fn replace_current_binary(current_exe: &Path, staged_path: &Path) -> Result<()> {
-    let backup_path = current_exe.with_file_name(format!(".shine-backup-{}", uuid::Uuid::new_v4()));
-    match fs::rename(current_exe, &backup_path).await {
+fn replace_current_binary(
+    program: &OutputPath,
+    stage: &StagedProgram,
+    original: native::Identity,
+) -> Result<()> {
+    let current_exe = &program.resolved;
+    let backup = program.sibling(format!(".shine-backup-{}", uuid::Uuid::new_v4()).as_ref())?;
+    let backup_path = &backup.resolved;
+    anyhow::ensure!(
+        native::path_identity(current_exe)? == original,
+        "current program changed before upgrade; retry"
+    );
+    match native::publish_new(current_exe, backup_path) {
         Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
             if cfg!(windows) {
                 bail!(
                     "cannot replace {} due to insufficient permissions; rerun from an elevated terminal or install to a user-writable path",
@@ -148,30 +172,34 @@ async fn replace_current_binary(current_exe: &Path, staged_path: &Path) -> Resul
         }
     }
 
-    match fs::rename(staged_path, current_exe).await {
-        Ok(()) => {
-            let _ = fs::remove_file(&backup_path).await;
-            Ok(())
-        }
-        Err(err) => match fs::rename(&backup_path, current_exe).await {
-            Ok(()) => Err(err).with_context(|| {
-                format!(
-                    "failed to install upgraded binary at {}; \
-                             original binary has been restored",
-                    escape_controls(&current_exe.display().to_string())
-                )
-            }),
-            Err(rollback_err) => Err(err).with_context(|| {
-                format!(
-                    "failed to install upgraded binary at {} \
-                             and rollback also failed ({rollback_err:#}); \
-                             {} may be missing — reinstall from install.sh",
-                    escape_controls(&current_exe.display().to_string()),
-                    escape_controls(&current_exe.display().to_string())
-                )
-            }),
-        },
+    let verify_backup = || -> Result<()> {
+        program.verify()?;
+        backup.verify()?;
+        anyhow::ensure!(
+            native::path_identity(backup_path)? == original,
+            "upgrade backup changed"
+        );
+        Ok(())
+    };
+    let publish = || -> Result<()> {
+        verify_backup()?;
+        stage.verify()?;
+        native::publish_new(stage.path(), current_exe)
+    };
+    if let Err(error) = publish() {
+        let rollback = verify_backup().and_then(|()| native::publish_new(backup_path, current_exe));
+        return match rollback {
+            Ok(()) => Err(error
+                .context("failed to install upgraded binary; original binary has been restored")),
+            Err(failure) => Err(error.context(format!(
+                "upgrade rollback stopped ({failure:#}); inspect backup {}",
+                escape_controls(&backup_path.display().to_string())
+            ))),
+        };
     }
+    verify_backup()?;
+    let _ = std::fs::remove_file(backup_path);
+    Ok(())
 }
 
 fn extract_binary_from_archive(archive_bytes: &[u8], binary_name: &str) -> Result<Vec<u8>> {
@@ -300,35 +328,6 @@ fn parse_preview_release_commit(body: &str) -> Option<&str> {
     })
 }
 
-#[cfg(unix)]
-async fn set_executable_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs::metadata(path)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to read metadata for {}",
-                escape_controls(&path.display().to_string())
-            )
-        })?
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to mark {} as executable",
-                escape_controls(&path.display().to_string())
-            )
-        })
-}
-
-#[cfg(not(unix))]
-async fn set_executable_permissions(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::github::GithubReleaseAsset;
@@ -349,6 +348,14 @@ mod tests {
         assert_eq!(parse_binary_version_output("0.21.3"), None);
     }
 
+    async fn install_fixture(archive: &[u8], current: &Path, name: &str) -> Result<String> {
+        let output = OutputPath::new(
+            &current.parent().unwrap().parent().unwrap().join("state"),
+            current,
+        )
+        .context("failed to stage upgrade binary")?;
+        install_downloaded_archive(archive, &output, None, name).await
+    }
     fn archive_with_file(name: &str, content: &[u8]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = Builder::new(encoder);
@@ -361,6 +368,68 @@ mod tests {
             .expect("archive entry should be written");
         let encoder = builder.into_inner().expect("archive should finish");
         encoder.finish().expect("gzip should finish")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_mirror_redirect_during_probe_preserves_both_directories() {
+        let root = crate::test_support::make_temp_dir("shine-upgrade-redirect").await;
+        let mirror = root.join("overlay");
+        let original = root.join("original");
+        let alias = root.join("link");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let name = "shine";
+        fs::write(original.join(name), b"old").await.unwrap();
+        fs::write(mirror.join(name), b"untouched").await.unwrap();
+        let program = OutputPath::new(&root, &alias.join(name)).unwrap();
+        let archive = archive_with_file(
+            name,
+            br#"#!/bin/sh
+set -e
+cd "$(dirname "$0")/.."
+rm link
+ln -s overlay link
+echo 'shine 1.2.3'
+"#,
+        );
+        let error = install_downloaded_archive(&archive, &program, None, name)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("managed mirrors"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(original.join(name)).await.unwrap(), b"old");
+        assert_eq!(fs::read(mirror.join(name)).await.unwrap(), b"untouched");
+        assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 1);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_mirror_rollback_restores_only_the_original_when_staging_is_replaced() {
+        let root = crate::test_support::make_temp_dir("shine-upgrade-rollback").await;
+        let current = root.join("shine");
+        std::fs::write(&current, b"previous").unwrap();
+        let program = OutputPath::new(&root, &current).unwrap();
+        let original = native::path_identity(&current).unwrap();
+        let stage =
+            StagedProgram::stage(&program, ".test-", b"candidate".as_slice(), 0o755).unwrap();
+        let path = stage.path().to_owned();
+        std::fs::rename(&path, root.join("saved")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let error = replace_current_binary(&program, &stage, original).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("original binary has been restored"),
+            "{error:#}"
+        );
+        drop(stage);
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&current).unwrap(), b"previous");
+        assert!(native::path_identity(&current).unwrap() == original);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -378,7 +447,7 @@ mod tests {
         }
         for candidate in candidates {
             let archive = archive_with_file(name, candidate);
-            let result = install_downloaded_archive(&archive, &current, name).await;
+            let result = install_fixture(&archive, &current, name).await;
             assert!(result.is_err(), "{result:?}");
             assert_eq!(fs::read(&current).await.unwrap(), b"previous program");
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
@@ -410,6 +479,7 @@ mod tests {
         .await
         .unwrap();
         let build = std::process::Command::new("rustc")
+            .current_dir(&root)
             .arg(&source)
             .arg("-o")
             .arg(&probe)
@@ -424,9 +494,7 @@ mod tests {
             } else {
                 fs::create_dir(&parent).await.unwrap();
             }
-            let error = install_downloaded_archive(&archive, &binary, name)
-                .await
-                .unwrap_err();
+            let error = install_fixture(&archive, &binary, name).await.unwrap_err();
             assert!(
                 error
                     .chain()
@@ -457,9 +525,7 @@ mod tests {
             }
         }
         fs::write(&binary, b"previous program").await.unwrap();
-        let version = install_downloaded_archive(&archive, &binary, name)
-            .await
-            .unwrap();
+        let version = install_fixture(&archive, &binary, name).await.unwrap();
         assert_eq!(version, "1.2.3-preview");
         assert_eq!(fs::read(&binary).await.unwrap(), candidate);
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);

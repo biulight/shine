@@ -17,7 +17,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for action in &journal.action_ir.actions {
-            self.validate_rendered_action(&action.kind).await?;
+            self.validate_shell_action_paths(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::RemoveShellLauncher {
                     previous_receipt, ..
@@ -213,7 +213,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 | ShellAction::UpdateShellLauncher { .. } => {}
             }
         }
-        save_shell_operation_journal(self.host(), &self.context().shine_dir, &journal).await
+        save_shell_operation_journal(&self.io(), &self.context().shine_dir, &journal).await
     }
 
     pub(crate) async fn commit_shell_launcher_operation(
@@ -231,7 +231,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for action in &journal.action_ir.actions {
-            self.validate_rendered_action(&action.kind).await?;
+            self.validate_shell_action_paths(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { receipt, resources } => {
                     if matching_shell_receipt(&manifest, &action.target, receipt)
@@ -487,12 +487,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         for action in &journal.action_ir.actions {
-            self.validate_rendered_action(&action.kind).await?;
+            self.validate_shell_action_paths(&action.kind).await?;
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { .. } => {}
                 ShellAction::UpdateShellLauncher { resources, .. } => {
                     for resource in resources {
-                        self.host()
+                        self.io()
                             .remove_file(&resource.rollback)
                             .await
                             .map_err(|error| {
@@ -503,7 +503,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 ShellAction::RemoveShellLauncher { resources, .. }
                 | ShellAction::RemoveLegacyShellLauncher { resources } => {
                     for resource in resources {
-                        self.host()
+                        self.io()
                             .remove_file(&resource.rollback)
                             .await
                             .map_err(|error| {
@@ -517,7 +517,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     ..
                 } => {
                     if *previous_present {
-                        match self.host().remove_dir_all(rollback).await {
+                        match self.io().remove_dir_all(rollback).await {
                             Ok(()) => {}
                             Err(error) if error.is_not_found() => {}
                             Err(error) => {
@@ -528,7 +528,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 ShellAction::ReplaceShellCache { files, .. } => {
                     for file in files.iter().filter(|file| file.previous.is_some()) {
-                        match self.host().remove_file(&file.rollback).await {
+                        match self.io().remove_file(&file.rollback).await {
                             Ok(()) => {}
                             Err(error) if error.is_not_found() => {}
                             Err(error) => {
@@ -539,7 +539,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 ShellAction::RemoveShellCache { files, .. } => {
                     for file in files {
-                        match self.host().remove_file(&file.rollback).await {
+                        match self.io().remove_file(&file.rollback).await {
                             Ok(()) => {}
                             Err(error) if error.is_not_found() => {}
                             Err(error) => {
@@ -551,7 +551,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     }
                 }
                 ShellAction::RemoveShellSnapshot { rollback, .. } => {
-                    match self.host().remove_dir_all(rollback).await {
+                    match self.io().remove_dir_all(rollback).await {
                         Ok(()) => {}
                         Err(error) if error.is_not_found() => {}
                         Err(error) => {
@@ -563,7 +563,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 ShellAction::ReconcileShellProfile { files, .. } => {
                     for file in files.iter().filter(|file| file.previous.is_some()) {
-                        match self.host().remove_file(&file.rollback).await {
+                        match self.io().remove_file(&file.rollback).await {
                             Ok(()) => {}
                             Err(error) if error.is_not_found() => {}
                             Err(error) => {
@@ -576,7 +576,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     rollback, previous, ..
                 } => {
                     if previous.is_some() {
-                        match self.host().remove_file(rollback).await {
+                        match self.io().remove_file(rollback).await {
                             Ok(()) => {}
                             Err(error) if error.is_not_found() => {}
                             Err(error) => {
@@ -588,7 +588,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     }
                 }
                 ShellAction::RemoveShellRenderedFile { rollback, .. } => {
-                    match self.host().remove_file(rollback).await {
+                    match self.io().remove_file(rollback).await {
                         Ok(()) => {}
                         Err(error) if error.is_not_found() => {}
                         Err(error) => {
@@ -600,6 +600,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
             }
         }
-        remove_shell_operation_journal(self.host(), &self.context().shine_dir).await
+        remove_shell_operation_journal(&self.io(), &self.context().shine_dir).await
     }
 }

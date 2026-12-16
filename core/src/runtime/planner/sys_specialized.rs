@@ -54,7 +54,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .with_diagnostic_code("sys_recovery_required"),
                 ],
-            );
+            )
+            .await;
         }
         state.public("os-id", &request.os_id)?;
         state.public("item-id", &request.item_id)?;
@@ -89,7 +90,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     Some("profile-state"),
                     PlanActionV1::None,
                 )],
-            );
+            )
+            .await;
         }
         let sys_shell: &'static str = self.context().shell.into();
         self.validate_sys_profile_target(&request.os_id, sys_shell)?;
@@ -284,7 +286,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             state,
             permissions,
             vec![state_step, profile_step],
-        )?;
+        )
+        .await?;
         attach_sys_profile_boundaries(self, &mut plan, &request.os_id, &loaded.manifest, &enabled)?;
         if enabled.is_empty() {
             self.attach_base_profile_boundary(&mut plan, &request.os_id, &base_requirements);
@@ -349,7 +352,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     PlanStepV1::new("sys", Some("operation-journal"), PlanActionV1::Blocked)
                         .with_diagnostic_code("sys_recovery_required"),
                 ],
-            );
+            )
+            .await;
         }
         state.public("os-id", &request.os_id)?;
         state.public("items", serde_json::to_vec(&request.item_ids)?)?;
@@ -577,6 +581,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             &declared,
             uncomputable,
         );
+        super::code_boundaries::check_plan_outputs(self, &mut plan).await;
         plan.filesystem_review = filesystem_review;
         plan.author_capabilities = author;
         attach_code_boundaries(self, &mut plan, BTreeMap::new())?;
@@ -623,7 +628,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     PlanStepV1::new("sys", Some("operation-journal"), PlanActionV1::Blocked)
                         .with_diagnostic_code("sys_recovery_required"),
                 ],
-            );
+            )
+            .await;
         }
         let (manifest, bytes) = load_sys_manifest(self.host(), &self.context().shine_dir).await?;
         state.bytes("manifest:sys-init", bytes.as_deref())?;
@@ -699,7 +705,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 PlanActionV1::None,
             )
         }));
-        let mut plan = finish_specialized_plan(self, operation, state, permissions, steps)?;
+        let mut plan = finish_specialized_plan(self, operation, state, permissions, steps).await?;
         attach_sys_profile_boundaries(self, &mut plan, &request.os_id, &loaded.manifest, &enabled)?;
         self.attach_base_profile_boundary(&mut plan, &request.os_id, &requirements);
         Ok(plan)

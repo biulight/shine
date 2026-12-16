@@ -805,6 +805,27 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
     assert!(install(&new, false).await.is_err());
     let plan = new.plan_app_operation_recovery().await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    #[cfg(unix)]
+    {
+        // A detached mirror can start pointing at an existing destination
+        // without any change to the secret, rollback, receipt or journal.
+        let mirror = root.join(".shine/overlay");
+        let evidence = provider.journal().unwrap();
+        let receipt = provider.receipt().unwrap();
+        let calls = provider.calls.load(Ordering::SeqCst);
+        std::os::unix::fs::symlink(root.join("service/secrets"), &mirror).unwrap();
+        assert!(!new.plan_app_operation_recovery().await.unwrap().is_ready());
+        assert!(new.recover_app_operation_approved(&approval).await.is_err());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(provider.journal().unwrap(), evidence);
+        assert_eq!(provider.receipt().unwrap(), receipt);
+        assert_eq!(fs::read(mirror.join("password")).unwrap(), b"new");
+        assert_eq!(
+            fs::read(mirror.join("password.shine.secret.rollback")).unwrap(),
+            b"old"
+        );
+        fs::remove_file(mirror).unwrap();
+    }
     new.recover_app_operation_approved(&approval).await.unwrap();
     assert_eq!(
         fs::read(root.join("service/secrets/password")).unwrap(),
@@ -1219,6 +1240,7 @@ async fn app_secret_target_cannot_enter_reserved_paths_through_an_alias() {
     for (dir, diagnostic) in [
         (".shine/rendered/shell", "shell_output_reserved"),
         (".shine/tasks.lock", "shine_state_reserved"),
+        (".shine/overlay/sub", "shine_state_reserved"),
     ] {
         let (root, provider) = setup().await;
         let output = root.join(dir);

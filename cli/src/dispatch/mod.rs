@@ -78,8 +78,8 @@ async fn run_command(cli: Cli) -> Result<()> {
                 Config::for_user_registry()
             }
             Commands::Self_ {
-                command: SelfCommands::Install { .. } | SelfCommands::Upgrade { .. },
-            } => Box::pin(Config::initialize_user_settings()).await?,
+                command: command @ (SelfCommands::Install { .. } | SelfCommands::Upgrade { .. }),
+            } => Box::pin(cli::self_install::load_settings(command)).await?,
             Commands::App {
                 command: AppCommands::Recover { .. },
             }

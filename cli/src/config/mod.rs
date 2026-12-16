@@ -9,6 +9,7 @@ mod env_resolution;
 pub(crate) mod env_write;
 pub use env_resolution::{ConfigInput, EnvLayer, EnvLayerKind};
 pub use env_write::{EnvWriteOptions, EnvWritePlan};
+mod identity;
 mod load;
 mod save;
 
@@ -25,6 +26,14 @@ pub use env_layer::{validate_env_override_file, write_env_override_entry};
 const GLOBAL_CONFIG_FILE: &str = "config.toml";
 const PROJECT_CONFIG_FILE: &str = "shine.config.toml";
 const PROJECT_ENV_FILE: &str = "shine.env.toml";
+
+/// Pre-configuration commands must not discover projects or parse user settings.
+pub(crate) fn early_runtime_dir() -> anyhow::Result<PathBuf> {
+    match config_dir_override() {
+        Some(path) => Ok(path),
+        None => Ok(crate::home::default_config_and_presets_dir()?.0),
+    }
+}
 
 // TOML errors can retain source excerpts and include supplied values in their
 // messages. Keep caller-owned file/field context, but discard the parser chain.
@@ -113,6 +122,16 @@ fn is_snapshot_mode(value: &ExternalShellMode) -> bool {
     *value == ExternalShellMode::Snapshot
 }
 
+/// Presence only. Retired project settings can restrict an operation, never supply policy.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LegacyProject {
+    pub source: bool,
+    pub overlay: bool,
+    pub installation: bool,
+    pub identity: bool,
+    pub gpg_key: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
     /// Presets directory - computed at runtime, not serialized
@@ -124,16 +143,21 @@ pub struct Config {
     /// Path to the active config file.
     #[serde(skip)]
     config_path: PathBuf,
-    /// True when this config was loaded from a project presets config.
+    /// True when the execution view includes a project configuration.
     #[serde(skip)]
     is_project_config: bool,
-    /// Original active file plus the effective config at load time.
+    /// Execution views must recheck discovery even if no project was present.
+    #[serde(skip)]
+    checked_project: bool,
+    /// Original user file plus the effective user config at load time.
     /// Used to avoid materializing inherited env and configuration values when saving.
     #[serde(skip)]
     save_state: Option<ConfigSaveState>,
-    /// Whether the active project explicitly replaces the global age identity set.
     #[serde(skip)]
-    project_overrides_age_identities: bool,
+    pub(crate) legacy_project: LegacyProject,
+    /// Shared by workspace and broker clones, never persisted across invocations.
+    #[serde(skip)]
+    identity_review: identity::Review,
     /// Self uninstall reviews account startup files together after domain cleanup.
     #[serde(skip)]
     pub(crate) defer_shell_loaders: bool,
@@ -148,8 +172,8 @@ pub struct Config {
     pub last_cleared_schema_version: Option<u32>,
     #[serde(skip, default = "default_shell_type")]
     pub shell_type: ShellType,
-    /// Optional persistent presets_dir override stored in the active config.
-    /// Takes effect when neither SHINE_CONFIG_DIR nor SHINE_PRESETS is set.
+    /// Optional persistent presets_dir override stored in user settings.
+    /// Takes priority over runtime defaults unless SHINE_PRESETS is set.
     #[serde(
         rename = "presets_dir",
         default,
@@ -191,8 +215,8 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub app_default_dest_root_override: Option<PathBuf>,
-    /// Read presets from disk for an explicit source or the state-local default selected
-    /// by `SHINE_CONFIG_DIR`. Shell deployment then follows `external_shell_mode`.
+    /// Read presets from disk for an explicit source or a custom runtime default.
+    /// Shell deployment then follows `external_shell_mode`.
     #[serde(skip)]
     pub is_external_presets: bool,
     /// The implicit state-local presets directory can be absent before first use.
@@ -267,8 +291,6 @@ pub struct Config {
     /// Legacy project rules are restrictions only. Keep duplicates for conflict detection.
     #[serde(skip)]
     pub(crate) project_env_proxy: Vec<EnvProxyRule>,
-    #[serde(skip)]
-    project_overrides_overlay: bool,
     /// Per-variable descriptions read from detailed `[env]` entries.
     #[serde(skip)]
     pub env_descriptions: BTreeMap<String, String>,
@@ -373,8 +395,10 @@ impl Config {
         Self {
             config_path: dir.join("config.toml"),
             is_project_config: false,
+            checked_project: false,
             save_state: None,
-            project_overrides_age_identities: false,
+            legacy_project: LegacyProject::default(),
+            identity_review: Default::default(),
             defer_shell_loaders: false,
             shine_dir: dir.to_path_buf(),
             presets_dir: dir.join("presets"),
@@ -406,7 +430,6 @@ impl Config {
             env: default_env_map(),
             env_proxy: Vec::new(),
             project_env_proxy: Vec::new(),
-            project_overrides_overlay: false,
             env_descriptions: BTreeMap::new(),
             env_override_sources: BTreeMap::new(),
             env_description_sources: BTreeMap::new(),
@@ -414,39 +437,6 @@ impl Config {
             config_inputs: Vec::new(),
             env_pending: BTreeMap::new(),
         }
-    }
-
-    /// Age identity file(s) used to decrypt `age:`-tagged secrets, resolved
-    /// from `age_identity` plus `age_identities` (tilde-expanded) or, when
-    /// neither is set, the default path under `shine_dir` if it exists.
-    pub fn resolved_age_identities(&self) -> Vec<PathBuf> {
-        let mut identities = self
-            .age_identity
-            .iter()
-            .chain(self.age_identities.iter())
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| PathBuf::from(tilde_expand(value)))
-            .fold(Vec::new(), |mut paths, path| {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-                paths
-            });
-        if !identities.is_empty() {
-            return identities;
-        }
-        let default_path = self.shine_dir.join("age").join("identity.txt");
-        if default_path.is_file() {
-            identities.push(default_path);
-        }
-        identities
-    }
-
-    /// Whether the active project explicitly replaces global age identities.
-    pub fn project_overrides_age_identities(&self) -> bool {
-        self.project_overrides_age_identities
     }
 
     /// Return a clone of this config with `presets_dir_override` replaced.
@@ -498,7 +488,7 @@ impl Config {
     }
 
     /// Unlinking a checkout never turns its reserved location into a writable source.
-    pub(crate) fn check_manual_directory(&self, directory: &Path) -> anyhow::Result<()> {
+    pub(crate) fn check_manual_directory(&self, directory: &Path) -> anyhow::Result<PathBuf> {
         self.check_manual_outputs(directory, std::iter::empty())
     }
 
@@ -507,27 +497,9 @@ impl Config {
     pub(crate) fn check_manual_outputs<'a>(
         &self,
         directory: &Path,
-        mut outputs: impl Iterator<Item = &'a str>,
-    ) -> anyhow::Result<()> {
-        let key = |path: &Path| {
-            if cfg!(any(windows, target_os = "macos")) {
-                shine_core::runtime::secret_files::path_key(path)
-            } else {
-                path.to_path_buf()
-            }
-        };
-        let resolve =
-            |path: &Path| crate::persist::resolve_output_directory(&std::path::absolute(path)?);
-        let target = key(&resolve(directory)?);
-        let mirror = key(&resolve(&self.shine_dir().join("overlay"))?);
-        anyhow::ensure!(
-            !target.starts_with(&mirror)
-                && !mirror.strip_prefix(&target).is_ok_and(
-                    |relative| outputs.any(|file| key(Path::new(file)).starts_with(relative))
-                ),
-            "managed mirrors are read-only; choose a different directory"
-        );
-        Ok(())
+        outputs: impl Iterator<Item = &'a str>,
+    ) -> anyhow::Result<PathBuf> {
+        crate::persist::check_output_directory(self.shine_dir(), directory, outputs.map(Path::new))
     }
 
     pub fn active_presets_overlay_dir(&self) -> Option<&Path> {
@@ -539,6 +511,7 @@ impl Config {
     }
 
     pub(crate) fn checked_presets_overlay_dir(&self) -> anyhow::Result<Option<&Path>> {
+        crate::git_pull::recovery::check_pending(self.shine_dir())?;
         if let Some(dir) = self.presets_overlay_dir_override.as_deref() {
             return Ok(Some(dir));
         }
@@ -689,8 +662,10 @@ impl Default for Config {
             bin_dir: shine_dir.join("bin"),
             config_path: shine_dir.join("config.toml"),
             is_project_config: false,
+            checked_project: false,
             save_state: None,
-            project_overrides_age_identities: false,
+            legacy_project: LegacyProject::default(),
+            identity_review: Default::default(),
             defer_shell_loaders: false,
             shine_dir,
             home_dir,
@@ -720,7 +695,6 @@ impl Default for Config {
             env: BTreeMap::new(),
             env_proxy: Vec::new(),
             project_env_proxy: Vec::new(),
-            project_overrides_overlay: false,
             env_descriptions: BTreeMap::new(),
             env_override_sources: BTreeMap::new(),
             env_description_sources: BTreeMap::new(),
@@ -852,14 +826,18 @@ mod tests {
         config.age_identity = Some("   ".into());
         assert!(config.resolved_age_identities().is_empty());
 
-        let primary = "/tmp/my-identity.txt";
-        let additional = "/tmp/additional.txt";
-        config.age_identity = Some(primary.into());
-        assert_eq!(config.resolved_age_identities(), [PathBuf::from(primary)]);
-        config.age_identities = vec![additional.into(), primary.into(), "  ".into()];
+        let primary = dir.join("my-identity.txt");
+        let additional = dir.join("additional.txt");
+        config.age_identity = Some(primary.to_str().unwrap().into());
         assert_eq!(
             config.resolved_age_identities(),
-            [PathBuf::from(primary), PathBuf::from(additional)]
+            std::slice::from_ref(&primary)
         );
+        config.age_identities = vec![
+            additional.to_str().unwrap().into(),
+            primary.to_str().unwrap().into(),
+            "  ".into(),
+        ];
+        assert_eq!(config.resolved_age_identities(), [primary, additional]);
     }
 }

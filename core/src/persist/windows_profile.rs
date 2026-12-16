@@ -64,26 +64,29 @@ fn stage_like(template: &Path, temp: &Path) -> Result<File> {
 }
 
 pub async fn write_profile_like(path: &Path, bytes: &[u8], template: &Path) -> Result<()> {
-    write_profile_like_inner(path, bytes, template, false).await
+    write_profile_like_inner(path, bytes, template, false, || Ok(())).await
 }
 
 /// Replace a generated artifact while deriving its security from the active profile.
 pub async fn replace_profile_like(path: &Path, bytes: &[u8], template: &Path) -> Result<()> {
-    write_profile_like_inner(path, bytes, template, true).await
+    write_profile_like_inner(path, bytes, template, true, || Ok(())).await
 }
 
-async fn write_profile_like_inner(
+pub(super) async fn write_profile_like_inner(
     path: &Path,
     bytes: &[u8],
     template: &Path,
     replace_existing: bool,
+    verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
+    verify()?;
     let temp = path.with_file_name(format!(".shine-profile-{}", uuid::Uuid::new_v4()));
     let mut file = stage_like(template, &temp)?;
     let result = async {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        verify()?;
         if path == template {
             return replace_profile(path, &temp);
         }
@@ -93,6 +96,7 @@ async fn write_profile_like_inner(
         std::fs::hard_link(template, &link)?;
         let publish = async {
             replace_profile(&link, &temp)?;
+            verify()?;
             if replace_existing {
                 super::finalize_temp(&link, path).await
             } else {
@@ -100,13 +104,13 @@ async fn write_profile_like_inner(
             }
         }
         .await;
-        if publish.is_err() {
+        if publish.is_err() && verify().is_ok() {
             let _ = std::fs::remove_file(&link);
         }
         publish
     }
     .await;
-    if result.is_err() {
+    if result.is_err() && verify().is_ok() {
         let _ = std::fs::remove_file(&temp);
     }
     result.context("preserving Windows profile security")

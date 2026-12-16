@@ -326,7 +326,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         {
             steps.push(step);
             return Ok(PreparedAppPlan {
-                plan: finish_plan(self, request.operation, state, permissions, steps)?,
+                plan: finish_plan(self, request.operation, state, permissions, steps).await?,
                 installed_categories,
             });
         }
@@ -348,7 +348,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .with_diagnostic_code("app_recovery_required"),
             );
             return Ok(PreparedAppPlan {
-                plan: finish_plan(self, request.operation, state, permissions, steps)?,
+                plan: finish_plan(self, request.operation, state, permissions, steps).await?,
                 installed_categories,
             });
         }
@@ -424,7 +424,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
         }
         Ok(PreparedAppPlan {
-            plan: finish_plan(self, request.operation, state, permissions, steps)?,
+            plan: finish_plan(self, request.operation, state, permissions, steps).await?,
             installed_categories,
         })
     }
@@ -448,25 +448,44 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .filter(|(logical, _)| logical.starts_with(&prefix))
         {
             let destination = self.context().presets_dir.join(logical);
-            capture_path_state(self.host(), state, format!("cache:{logical}"), &destination)
-                .await?;
-            let current = read_optional(self.host(), &destination).await?;
-            let action = match current {
-                None => PlanActionV1::Create,
-                Some(current) if overwrite && current.as_slice() != desired.as_slice() => {
-                    PlanActionV1::Update
-                }
-                Some(_) => PlanActionV1::None,
-            };
             let relative = logical
                 .strip_prefix(&prefix)
                 .context("invalid App cache prefix")?;
             let mut step = PlanStepV1::new(
                 format!("app/{}", category.name),
                 Some(format!("preset-cache:{relative}")),
-                action,
+                PlanActionV1::None,
             );
-            if matches!(action, PlanActionV1::Create | PlanActionV1::Update) {
+            // App receipts describe installed files, never the physical source copy.
+            // Execution and transforms already use bytes from the captured snapshot.
+            if !crate::runtime::file_claims::cache_parents_safe(
+                self.host(),
+                &self.context().presets_dir,
+                &destination,
+            )
+            .await?
+            {
+                step.action = PlanActionV1::Preserve;
+                steps.push(step.with_diagnostic_code("app_cache_retained_for_unknown_ownership"));
+                continue;
+            }
+            capture_path_state(self.host(), state, format!("cache:{logical}"), &destination)
+                .await?;
+            let current = match self.host().metadata(&destination).await {
+                Ok(m) if m.kind == crate::runtime::FileKind::File => {
+                    read_optional(self.host(), &destination).await?
+                }
+                Ok(_) => {
+                    step.action = PlanActionV1::Preserve;
+                    steps.push(
+                        step.with_diagnostic_code("app_cache_retained_for_unknown_ownership"),
+                    );
+                    continue;
+                }
+                Err(e) if e.is_not_found() => None,
+                Err(e) => return Err(e.into_anyhow("inspecting App cache")),
+            };
+            if current.is_none() || (overwrite && current.as_deref() != Some(desired.as_slice())) {
                 if self.overlaps_overlay(&destination).await? {
                     step.action = PlanActionV1::Blocked;
                     steps.push(step.with_diagnostic_code("app_cache_overlay_conflict"));
@@ -480,6 +499,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     steps.push(step.with_diagnostic_code(reason));
                     continue;
                 }
+                if current.is_some() {
+                    step.action = PlanActionV1::Preserve;
+                    steps.push(
+                        step.with_diagnostic_code("app_cache_retained_for_unknown_ownership"),
+                    );
+                    continue;
+                }
+                step.action = PlanActionV1::Create;
                 permissions.implicit_for(
                     PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Write,

@@ -2,7 +2,7 @@
 use super::{
     BTreeMap, BaseDirs, CACHE_FORMAT_VERSION, CacheFile, CachedMode, Config, Context,
     EncryptRecipients, Path, PathBuf, Result, SECRET_PAYLOAD_VERSION, SecretPayload,
-    SensitiveValues, Zeroizing, atomic_write, bail, secret,
+    SensitiveValues, Zeroizing, bail, secret,
 };
 
 pub(super) fn cache_path(workspace_path: &Path, mode: &str) -> Result<PathBuf> {
@@ -51,6 +51,7 @@ pub(super) async fn read_valid_cache(
 }
 
 pub(super) async fn write_cache(
+    state: &Path,
     path: &Path,
     workspace_path: &Path,
     mode: &str,
@@ -58,6 +59,7 @@ pub(super) async fn write_cache(
     values: &BTreeMap<String, String>,
     recipients: &EncryptRecipients,
 ) -> Result<()> {
+    let output = crate::persist::OutputPath::new(state, path)?;
     let plaintext = Zeroizing::new(toml::to_string(&SecretPayload {
         version: SECRET_PAYLOAD_VERSION,
         values: values.clone().into(),
@@ -82,12 +84,7 @@ pub(super) async fn write_cache(
         modes,
     };
     let contents = toml::to_string(&cache)?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    atomic_write(path, contents.as_bytes()).await
+    output.write(contents, true, false).await
 }
 
 #[cfg(test)]

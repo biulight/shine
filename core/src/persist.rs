@@ -5,6 +5,9 @@
 //! then rename over the destination" sequence. This module is the single
 //! place that logic lives.
 
+mod output;
+pub use output::*;
+
 #[cfg(windows)]
 mod windows_profile;
 #[cfg(windows)]
@@ -37,6 +40,12 @@ pub(crate) async fn replace_profile_like(
     contents: &[u8],
     previous: &Path,
 ) -> Result<()> {
+    let permissions = profile_permissions(path, previous).await?;
+    atomic_write_with_permissions(path, contents, Some(permissions)).await
+}
+
+#[cfg(unix)]
+async fn profile_permissions(path: &Path, previous: &Path) -> Result<std::fs::Permissions> {
     let source = tokio::fs::symlink_metadata(previous).await?;
     anyhow::ensure!(
         source.is_file(),
@@ -51,7 +60,74 @@ pub(crate) async fn replace_profile_like(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => source.permissions().mode(),
         Err(error) => return Err(error.into()),
     };
-    atomic_write_with_permissions(path, contents, Some(std::fs::Permissions::from_mode(mode))).await
+    Ok(std::fs::Permissions::from_mode(mode))
+}
+
+/// The journal expects an absent destination and the final mode at first visibility.
+pub(crate) async fn create_rendered(
+    output: OutputPath,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<()> {
+    output.verify()?;
+    let path = output.resolved.clone();
+    tokio::fs::create_dir_all(path.parent().context("missing render parent")?).await?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let bits = unix_mode.context("missing Unix render mode")?;
+        PublicationMode::Exact(std::fs::Permissions::from_mode(bits & 0o7777))
+    };
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = unix_mode;
+        PublicationMode::Regular
+    };
+    checked_publication(&path, bytes.to_vec(), false, mode, move || output.verify()).await
+}
+
+pub async fn publish_profile(
+    output: OutputPath,
+    bytes: &[u8],
+    previous: OutputPath,
+    replace: bool,
+) -> Result<()> {
+    output.verify()?;
+    #[cfg(unix)]
+    {
+        // Both profile operations use replacement on Unix. The restrictive
+        // permissions can be held solely by the rollback file at this point.
+        let _ = replace;
+        let permissions = profile_permissions(&output.resolved, &previous.resolved).await?;
+        output.verify()?;
+        let path = output.resolved.clone();
+        tokio::fs::create_dir_all(path.parent().context("missing profile parent")?).await?;
+        checked_publication(
+            &path,
+            bytes.to_vec(),
+            true,
+            PublicationMode::Exact(permissions),
+            move || {
+                previous.verify()?;
+                output.verify()
+            },
+        )
+        .await
+    }
+    #[cfg(windows)]
+    {
+        windows_profile::write_profile_like_inner(
+            &output.resolved,
+            bytes,
+            &previous.resolved,
+            replace,
+            || {
+                previous.verify()?;
+                output.verify()
+            },
+        )
+        .await
+    }
 }
 
 async fn atomic_write_with_permissions(
@@ -104,6 +180,202 @@ pub async fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<()> {
     }
 
     finalize_temp(&temp, path).await
+}
+
+/// Publish a file in an existing parent. Check the caller's
+/// original path again after staging, and keep cleanup relative to the open directory.
+pub async fn write_checked(
+    path: &Path,
+    contents: impl AsRef<[u8]> + Send + 'static,
+    replace_existing: bool,
+    private: bool,
+    verify: impl Fn() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let mode = if private {
+        PublicationMode::Private
+    } else {
+        PublicationMode::Regular
+    };
+    checked_publication(path, contents, replace_existing, mode, verify).await
+}
+
+enum PublicationMode {
+    Regular,
+    Private,
+    #[cfg(unix)]
+    Exact(std::fs::Permissions),
+    Asset {
+        executable: bool,
+    },
+}
+
+/// Preserve the destination mode on overwrite and apply script permissions
+/// before the staged asset becomes visible.
+pub async fn publish_asset(
+    output: OutputPath,
+    bytes: Vec<u8>,
+    overwrite: bool,
+    executable: bool,
+) -> Result<()> {
+    let path = output.resolved.clone();
+    checked_publication(
+        &path,
+        bytes,
+        overwrite,
+        PublicationMode::Asset { executable },
+        move || {
+            output.verify()?;
+            match std::fs::symlink_metadata(&output.resolved) {
+                Ok(meta) => {
+                    anyhow::ensure!(meta.is_file(), "preset output is no longer a regular file");
+                    #[cfg(windows)]
+                    anyhow::ensure!(
+                        std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 == 0,
+                        "preset output is a reparse point"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+async fn checked_publication(
+    path: &Path,
+    contents: impl AsRef<[u8]> + Send + 'static,
+    replace_existing: bool,
+    mode: PublicationMode,
+    verify: impl Fn() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use cap_fs_ext::MetadataExt;
+        use cap_std::fs::{Dir, OpenOptions};
+        use std::io::Write;
+
+        let parent = path.parent().context("missing output directory")?;
+        #[cfg(unix)]
+        let dir = Dir::from_std_file(std::fs::File::open(parent)?);
+        #[cfg(windows)]
+        let dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+        let held = dir.dir_metadata()?;
+        let recheck = || -> Result<()> {
+            verify()?;
+            let fresh =
+                Dir::open_ambient_dir(parent, cap_std::ambient_authority())?.dir_metadata()?;
+            anyhow::ensure!(
+                (held.dev(), held.ino()) == (fresh.dev(), fresh.ino()),
+                "output directory changed; retry"
+            );
+            Ok(())
+        };
+        recheck()?;
+        let temp = format!(".shine-write-{}", uuid::Uuid::new_v4());
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let private = matches!(mode, PublicationMode::Private);
+        let executable = matches!(mode, PublicationMode::Asset { executable: true });
+        #[cfg(not(unix))]
+        let _ = executable;
+        #[cfg(unix)]
+        let exact_permissions = match mode {
+            PublicationMode::Exact(permissions) => Some(permissions),
+            _ => None,
+        };
+        #[cfg(not(unix))]
+        let exact_permissions: Option<std::fs::Permissions> = None;
+        #[cfg(unix)]
+        if private {
+            cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let permissions = if let Some(permissions) = exact_permissions {
+            Some(cap_std::fs::Permissions::from_std(permissions))
+        } else if replace_existing && !private {
+            match dir.symlink_metadata(path.file_name().context("missing output name")?) {
+                Ok(meta) if meta.is_file() => Some(meta.permissions()),
+                Ok(_) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        if let Some(mode) = &permissions {
+            use cap_std::fs::PermissionsExt;
+            cap_std::fs::OpenOptionsExt::mode(&mut options, mode.mode());
+        }
+        let mut file = dir.open_with(&temp, &options)?;
+        let staged = file.metadata()?;
+        #[cfg(unix)]
+        let permissions = if executable {
+            use cap_std::fs::PermissionsExt;
+            let mut mode = permissions.unwrap_or_else(|| staged.permissions());
+            mode.set_mode(mode.mode() | 0o111);
+            Some(mode)
+        } else {
+            permissions
+        };
+        let owns_temp = || -> Result<bool> {
+            let current = dir.symlink_metadata(&temp)?;
+            if !current.is_file() {
+                return Ok(false);
+            }
+            #[cfg(windows)]
+            let current = {
+                use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+                dir.open_with(
+                    &temp,
+                    OpenOptions::new().read(true).follow(FollowSymlinks::No),
+                )?
+                .metadata()?
+            };
+            Ok((current.dev(), current.ino()) == (staged.dev(), staged.ino()))
+        };
+        let result = (|| -> Result<()> {
+            file.write_all(contents.as_ref())?;
+            if let Some(mode) = permissions {
+                file.set_permissions(mode)?;
+            }
+            file.sync_all()?;
+            recheck()?;
+            anyhow::ensure!(owns_temp()?, "staging file changed; retry");
+            #[cfg(unix)]
+            {
+                let name = path.file_name().context("missing output name")?;
+                if replace_existing {
+                    dir.rename(&temp, &dir, name)?;
+                } else {
+                    dir.hard_link(&temp, &dir, name)?;
+                    dir.remove_file(&temp)?;
+                }
+            }
+            #[cfg(windows)]
+            replace_synced_blocking(&parent.join(&temp), &path, replace_existing)?;
+            Ok(())
+        })();
+        if result.is_err() && owns_temp().unwrap_or(false) {
+            let _ = dir.remove_file(&temp);
+        }
+        result?;
+        #[cfg(all(test, unix))]
+        if let Some(root) = std::env::var_os("SHINE_TEST_RENDER_ROOT")
+            && path == Path::new(&root).join("state/rendered/shell/demo/demo.sh")
+        {
+            use cap_std::fs::PermissionsExt;
+            anyhow::bail!(
+                "interrupted rendered publication, stage={:o}",
+                staged.permissions().mode() & 0o777
+            );
+        }
+        #[cfg(unix)]
+        dir.into_std_file().sync_all()?;
+        Ok(())
+    })
+    .await?
 }
 
 /// Durably publishes a private file without replacing any existing entry.
@@ -202,8 +474,13 @@ pub async fn finalize_temp_new(temp: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-// Keep blocking filesystem synchronization off the async runtime workers.
-async fn replace_synced(temp: &Path, dest: &Path, replace_existing: bool) -> std::io::Result<()> {
+/// Publish an already synced temporary file. Callers retain responsibility for
+/// identity-checked cleanup when publication fails.
+pub async fn replace_synced(
+    temp: &Path,
+    dest: &Path,
+    replace_existing: bool,
+) -> std::io::Result<()> {
     let temp = temp.to_path_buf();
     let dest = dest.to_path_buf();
     tokio::task::spawn_blocking(move || replace_synced_blocking(&temp, &dest, replace_existing))
@@ -319,6 +596,40 @@ pub async fn save_toml_atomic<T: serde::Serialize>(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checked_private_write_does_not_publish_through_a_replaced_directory() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("shine-publish-{}", uuid::Uuid::new_v4()));
+        let output = root.join("out");
+        let original = root.join("original");
+        let mirror = root.join("overlay");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir(&mirror).unwrap();
+        let path = output.join("config.toml");
+        fs::write(&path, "previous").unwrap();
+        let dir = root.clone();
+        let result = write_checked(&path, b"new".to_vec(), true, true, move || {
+            let out = dir.join("out");
+            if fs::read_dir(&out)?.count() == 2 {
+                fs::rename(&out, dir.join("original"))?;
+                std::os::unix::fs::symlink(dir.join("overlay"), &out)?;
+            }
+            Ok(())
+        })
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("directory changed")
+        );
+        assert_eq!(fs::read(original.join("config.toml")).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(original).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(mirror).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     async fn assert_create_only_publication(
         path: &Path,
         publish: impl AsyncFn(&Path, &[u8]) -> Result<()>,
@@ -382,6 +693,26 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage36_rendered_publication_preserves_concurrent_winner_and_mirror() {
+        let root = make_temp_dir("shine-rendered-new").await;
+        let path = root.join("rendered/shell/demo/file");
+        assert_create_only_publication(&path, async |path, bytes| {
+            create_rendered(
+                OutputPath::new(&root, path)?,
+                bytes,
+                cfg!(unix).then_some(0o600),
+            )
+            .await
+        })
+        .await;
+        #[cfg(unix)]
+        assert_owner_only(&path).await;
+        assert!(OutputPath::new(&root, &root.join("overlay/demo/file")).is_err());
+        assert!(!root.join("overlay").exists());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

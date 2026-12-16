@@ -7,6 +7,13 @@ use crate::output::escape_controls;
 use crate::preset_report::count_phrase;
 use crate::{colors, presets};
 
+pub(crate) fn write_template(force: bool, template: &str) -> Result<(PathBuf, bool)> {
+    let dir = std::env::current_dir()?;
+    let output =
+        crate::persist::OutputPath::new(&config::early_runtime_dir()?, &dir.join("shine.toml"))?;
+    shine_core::init_template::write_checked_template(&dir, force, template, || output.verify())
+}
+
 pub async fn handle_preset_copy(target: &str, force: bool) -> Result<()> {
     use anyhow::Context as _;
 
@@ -35,7 +42,8 @@ async fn copy_embedded_preset(
     force: bool,
 ) -> Result<presets::ExtractReport> {
     crate::commands::parse_copy_target(target).map_err(anyhow::Error::msg)?;
-    if presets::embedded_asset_paths(target).is_empty() {
+    let paths = presets::embedded_asset_paths(target);
+    if paths.is_empty() {
         bail!("built-in preset not found: {}", escape_controls(target));
     }
     presets::extract_embedded_prefix(target, target_dir, force).await
@@ -113,7 +121,7 @@ pub async fn handle_preset_export(
         crate::output::escape_controls(&target.display().to_string())
     );
 
-    let report = export.extract().await?;
+    let report = export.extract(config.shine_dir()).await?;
 
     let created = report.created.len();
     let overwritten = report.overwritten.len();
@@ -234,15 +242,14 @@ async fn handle_link(
                 );
                 return Ok(());
             }
-            if config::config_dir_override().is_some()
-                || std::env::var("SHINE_PRESETS")
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false)
+            if std::env::var("SHINE_PRESETS")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
             {
                 println!(
                     "{}",
                     colors::yellow(
-                        "Warning: SHINE_CONFIG_DIR or SHINE_PRESETS is set and takes priority over \
+                        "Warning: SHINE_PRESETS is set and takes priority over \
                          the user config at runtime. Unset the env var for this setting to take effect."
                     )
                 );
@@ -346,23 +353,32 @@ async fn handle_overlay_link_git(
         .filter(|b| !b.is_empty());
 
     let mirror = config.shine_dir().join("overlay");
-    if !std::fs::symlink_metadata(&mirror)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        anyhow::ensure!(
-            config
-                .overlay_git_source()
-                .is_some_and(|(previous, previous_branch, _)| previous == url
-                    && previous_branch == branch.as_deref()),
-            "managed overlay already exists; preserve the previous checkout and review its grants before changing sources"
-        );
-    }
+    let existing = !std::fs::symlink_metadata(&mirror)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let updated = config.clone().with_presets_overlay_git(Some(url), branch);
-    updated.save().await?;
-
     let (url, branch, dir) = updated
         .overlay_git_source()
         .expect("overlay Git source was just set");
+    use anyhow::Context as _;
+    let first = !existing
+        && config
+            .active_overlay_git_source()
+            .is_none_or(|(previous, selected, _)| previous == url && selected == branch)
+        && config.presets_overlay_dir_override.is_none();
+    if !first {
+        crate::git_pull::sync_overlay_selection(
+            url,
+            branch,
+            dir,
+            false,
+            crate::git_pull::Selection::Link(&updated),
+        )
+        .await
+        .context("managed overlay switch failed; check the previous checkout and settings")?;
+    } else {
+        // Preserve the first-clone retry contract when no previous source exists.
+        updated.save().await?;
+    }
     println!(
         "{}",
         colors::green(&format!(
@@ -383,12 +399,16 @@ async fn handle_overlay_link_git(
         crate::output::escape_controls(&dir.display().to_string())
     );
 
-    // Clone (or mirror, if already present) now so the overlay is usable right
-    // away instead of waiting for the next `shine preset pull`.
-    use anyhow::Context as _;
-    crate::git_pull::sync_managed_overlay(url, branch, dir, false)
-        .await
-        .context("overlay settings were saved, but synchronization failed; retry with 'shine preset pull'")?;
+    if first {
+        let saved = Config::load_global_runtime_for_dry_run().await?;
+        anyhow::ensure!(
+            saved.active_overlay_git_source() == Some((url, branch, dir)),
+            "overlay selection changed before first clone; retry"
+        );
+        crate::git_pull::sync_overlay_selection(url, branch, dir, false, crate::git_pull::Selection::Pull(&saved))
+            .await
+            .context("overlay settings were saved, but synchronization failed; retry with 'shine preset pull'")?;
+    }
     Ok(())
 }
 

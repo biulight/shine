@@ -70,6 +70,7 @@ async fn transfer_disconnect_and_cancellation_stop_silent_child_and_descendants(
 
 fn ctx_with(host: &str, ssh_options: Vec<&str>, control_path: Option<&str>) -> SessionContext {
     SessionContext {
+        state: std::env::temp_dir().join("state"),
         host: host.to_string(),
         ssh_options: ssh_options.into_iter().map(String::from).collect(),
         local_dir: PathBuf::from("/home/u/proj"),
@@ -706,6 +707,7 @@ fn resolve_local_sources_expands_glob_and_errors_on_no_match() {
     std::fs::write(dir.join("b.txt"), b"b").unwrap();
     std::fs::write(dir.join("c.log"), b"c").unwrap();
     let ctx = SessionContext {
+        state: std::env::temp_dir().join("state"),
         host: "dev".to_string(),
         ssh_options: vec![],
         local_dir: dir.clone(),

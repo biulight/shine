@@ -233,30 +233,53 @@ pub(crate) fn validate(encoded: &str) -> Result<()> {
     Envelope::parse(encoded).map(|_| ())
 }
 
-pub async fn decrypt(
+#[cfg(test)]
+async fn decrypt(
     encoded: &str,
     identities: &[PathBuf],
     preference: Option<&str>,
 ) -> Result<String> {
-    let plaintext = decrypt_bytes(encoded, identities, preference).await?;
+    decrypt_in(
+        &std::env::temp_dir().join("test-state"),
+        encoded,
+        identities,
+        preference,
+    )
+    .await
+}
+
+pub(super) async fn decrypt_in(
+    state: &std::path::Path,
+    encoded: &str,
+    identities: &[PathBuf],
+    preference: Option<&str>,
+) -> Result<String> {
+    let plaintext = decrypt_bytes(state, encoded, identities, preference).await?;
     Ok(std::str::from_utf8(&plaintext)
         .context("decrypted hybrid secret is not valid UTF-8")?
         .to_owned())
 }
 
 pub(super) async fn decrypt_bytes(
+    state: &std::path::Path,
     encoded: &str,
     identities: &[PathBuf],
     preference: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let envelope = Envelope::parse(encoded)?;
+    let output = super::exec::TempFile::plan(state, "shine-hybrid-key")?;
     let selected = select(identities, preference).await?;
     let wrapped = Zeroizing::new(match selected {
         BackendKind::Gpg => {
-            gpg::decrypt_hybrid_key(&B64.encode(&envelope.bytes[HEADER..envelope.gpg_end])).await?
+            gpg::decrypt_hybrid_key(
+                output,
+                &B64.encode(&envelope.bytes[HEADER..envelope.gpg_end]),
+            )
+            .await?
         }
         BackendKind::Age => {
             age::decrypt_hybrid_key(
+                output,
                 &B64.encode(&envelope.bytes[envelope.gpg_end..envelope.age_end]),
                 identities,
             )

@@ -129,19 +129,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             planned_links,
             scope,
         } = targets;
-        let (cache_replacements, cache) = if self.context().is_external_presets {
-            (Vec::new(), ShellCacheReport::default())
+        let (cache_replacements, cache, cache_receipts) = if self.context().is_external_presets {
+            (Vec::new(), ShellCacheReport::default(), BTreeMap::new())
         } else {
             self.prepare_shell_cache_replacements(&categories, &manifest_before, request.force)
                 .await?
         };
-        let cache_receipts = cache_replacements
-            .iter()
-            .flat_map(|replacement| replacement.receipt_transitions.iter())
-            .map(|transition| (transition.target.clone(), transition.desired.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let (transactional_snapshot_categories, snapshots_updated) =
-            self.prepare_shell_snapshots(&categories).await?;
+        let (transactional_snapshot_categories, snapshots_updated) = self
+            .prepare_shell_snapshots(&categories, &manifest_before)
+            .await?;
         let mut applicable_specs = Vec::new();
         let mut foreign_commands = BTreeSet::new();
         let mut links = empty_link_report();
@@ -163,7 +159,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 // Reuse that ownership boundary instead of dropping valid launchers.
                 let roots = self.shell_managed_roots(category, manifest_before.find(&target));
                 let probe = unlink_managed_command_with_host(
-                    self.host(),
+                    &self.io(),
                     &self.context().bin_dir,
                     &spec.link_name,
                     &roots,
@@ -283,7 +279,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         }
         let applied = link_executables_with_host(
-            self.host(),
+            &self.io(),
             &self.context().bin_dir,
             &legacy_specs,
             request.force,
@@ -362,6 +358,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .retain(|file| !foreign_commands.contains(&file.command_name));
         }
         let mut snapshot_replacements = Vec::new();
+        let mut planned_manifest = manifest_before.clone();
         for category in &manifest_categories {
             if !transactional_snapshot_categories.contains(&category.name) {
                 continue;
@@ -376,13 +373,57 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     desired: self.desired_shell_manifest_entry(category, file)?,
                 });
             }
+            let destination = self
+                .context()
+                .shine_dir
+                .join("installed/shell")
+                .join(&category.name);
+            let previous = crate::runtime::shell_action_executor::collect_shell_tree_for_action(
+                self.host(),
+                &destination,
+            )
+            .await?;
+            if let Some(files) = &previous {
+                let old = manifest_before
+                    .verified_snapshot_digest(&category.name, &destination, files)?
+                    .context("unverified previous Shell snapshot")?;
+                if scope == ShellManifestUpdateScope::Commands {
+                    let new = self.shell_snapshot_digest(&category.name)?;
+                    let inventory = self.shell_snapshot_identities(&category.name);
+                    // Transfer only inventory evidence. The sibling must already prove
+                    // the old tree and still consume the same file with the same bytes.
+                    for sibling in &mut planned_manifest.entries {
+                        if sibling.category != category.name
+                            || sibling.snapshot_digest != Some(old)
+                            || old == new
+                            || category
+                                .files
+                                .iter()
+                                .any(|f| f.command_name == sibling.command)
+                        {
+                            continue;
+                        }
+                        let relative = sibling.source_path.strip_prefix(&destination)?;
+                        if inventory
+                            .get(relative)
+                            .is_none_or(|(hash, _)| *hash != sibling.content_hash)
+                        {
+                            continue;
+                        }
+                        let previous = sibling.clone();
+                        sibling.snapshot_digest = Some(new);
+                        receipt_transitions.push(ShellReceiptTransition {
+                            target: canonical_target(sibling),
+                            previous: Some(previous),
+                            desired: sibling.clone(),
+                        });
+                    }
+                }
+            }
             snapshot_replacements.push(ShellSnapshotReplacement {
                 target: format!("shell/{}", category.name),
-                destination: self
-                    .context()
-                    .shine_dir
-                    .join("installed/shell")
-                    .join(&category.name),
+                destination,
+                previous,
                 files,
                 receipt_transitions,
             });
@@ -391,11 +432,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .prepare_shell_rendered_replacements(
                 &manifest_categories,
                 &manifest_before,
+                &cache_receipts,
                 request.force,
             )
             .await?;
         let profile_reconciliations = {
-            let mut planned_manifest = manifest_before.clone();
             let mut planned_entries = Vec::new();
             for category in &manifest_categories {
                 for file in &category.files {
@@ -451,7 +492,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .extend(launcher_updates.iter().map(|(_, _, spec, _)| {
                 command_path_for_name(&self.context().bin_dir, &spec.link_name)
             }));
-        self.update_shell_manifest_unlocked(&manifest_categories, scope)
+        let manifest_after = self
+            .update_shell_manifest_unlocked(
+                &manifest_categories,
+                scope,
+                &manifest_before,
+                planned_manifest,
+            )
             .await?;
         if let Some(execution) = &shell_execution {
             self.mark_shell_launcher_receipt_committed(execution)
@@ -482,6 +529,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
         };
         Ok(AppliedShellDelivery {
+            manifest_after,
             targets: ShellDeploymentTargets {
                 manifest_before,
                 categories,

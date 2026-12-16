@@ -1,5 +1,6 @@
 //! Persistent OS locks: waiting or dropping a guard never unlinks another lock.
 
+use super::FileSystemHost;
 use anyhow::{Context, Result, bail};
 use std::{fs::TryLockError, path::Path, time::Duration};
 
@@ -10,10 +11,22 @@ pub(super) const SYS_LOCK: &str = "sys-lifecycle.lock";
 pub(super) const SHELL_LOCK: &str = "shell-lifecycle.lock";
 
 impl<H: super::FileSystemHost> super::CoreRuntime<H> {
+    pub(super) async fn acquire_reviewed_operation(
+        &self,
+        approval: &crate::plan::PlanApprovalV1,
+    ) -> Result<super::PrivilegedOperationGuard> {
+        self.check_reviewed_outputs(&approval.approved_permissions)
+            .await?;
+        let guard = self.acquire_app_lifecycle_operation().await?;
+        self.check_reviewed_outputs(&approval.approved_permissions)
+            .await?;
+        Ok(guard)
+    }
+
     pub(super) async fn acquire_shell_lifecycle_operation(
         &self,
     ) -> Result<super::PrivilegedOperationGuard> {
-        self.host()
+        self.io()
             .acquire_operation_lock(&self.context().shine_dir.join(SHELL_LOCK))
             .await
     }
@@ -21,7 +34,7 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
     pub(super) async fn acquire_sys_lifecycle_operation(
         &self,
     ) -> Result<super::PrivilegedOperationGuard> {
-        self.host()
+        self.io()
             .acquire_operation_lock(&self.context().shine_dir.join(SYS_LOCK))
             .await
     }
@@ -29,7 +42,7 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
     pub(super) async fn acquire_app_lifecycle_operation(
         &self,
     ) -> Result<super::PrivilegedOperationGuard> {
-        self.host()
+        self.io()
             .acquire_operation_lock(&self.context().shine_dir.join(APP_LOCK))
             .await
     }
@@ -43,8 +56,10 @@ async fn acquire_with_timeout(
     path: &Path,
     timeout: Duration,
 ) -> Result<super::PrivilegedOperationGuard> {
-    let path = path.to_path_buf();
+    let lock_path = path.to_path_buf();
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let path = &lock_path;
+        crate::persist::check_lock_file(path, "operation")?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("creating operation lock directory")?;
         }
@@ -57,6 +72,11 @@ async fn acquire_with_timeout(
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
         let file = options.open(path).context("opening operation lock")?;
         if !file.metadata()?.is_file() {
             bail!("operation lock must be a regular file");
@@ -67,7 +87,10 @@ async fn acquire_with_timeout(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Box::new(file)),
+            Ok(()) => {
+                verify_held_file(path, &file, "operation lock")?;
+                return Ok(Box::new(file));
+            }
             Err(TryLockError::WouldBlock) => {
                 if tokio::time::Instant::now() >= deadline {
                     bail!("timed out waiting for operation lock");
@@ -84,9 +107,42 @@ async fn acquire_with_timeout(
     }
 }
 
+// Entries can be replaced while waiting for a lock or an external program.
+pub(super) fn verify_held_file(path: &Path, file: &std::fs::File, label: &str) -> Result<()> {
+    use cap_fs_ext::MetadataExt;
+    use cap_std::fs::File;
+    crate::persist::check_lock_file(path, "operation")?;
+    let held = File::from_std(file.try_clone()?).metadata()?;
+    let current = File::from_std(std::fs::File::open(path)?).metadata()?;
+    anyhow::ensure!(
+        held.nlink() == 1 && (held.dev(), held.ino()) == (current.dev(), current.ino()),
+        "{label} changed; retry"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mirror_lock_must_not_alias_another_file_or_change_while_waiting() {
+        let root = std::env::temp_dir().join(format!("shine-lock-test-{}", uuid::Uuid::new_v4()));
+        let path = root.join("operation.lock");
+        std::fs::create_dir_all(root.join("overlay")).unwrap();
+        let target = root.join("overlay/file");
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(acquire(&path).await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        std::fs::rename(&path, root.join("old.lock")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(verify_held_file(&path, &file, "operation lock").is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"keep");
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn timeout_preserves_the_holder_and_release_keeps_the_same_lock_file() {

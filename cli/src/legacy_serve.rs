@@ -12,14 +12,8 @@ const LAUNCHD_LABEL: &str = "top.biulight.shine.http";
 const SYSTEMD_UNIT: &str = "shine-http.service";
 const WINDOWS_TASK: &str = "Shine HTTP Server";
 
-/// A cheap observation only; links also need user attention, but are never followed.
-pub(crate) async fn has_registration(
-    host: &impl FileSystemHost,
-    platform: &str,
-    home: &Path,
-    xdg: Option<&Path>,
-) -> Result<bool> {
-    let path = match platform {
+fn registration_path(platform: &str, home: &Path, xdg: Option<&Path>) -> Option<PathBuf> {
+    Some(match platform {
         "macos" => home
             .join("Library/LaunchAgents")
             .join(format!("{LAUNCHD_LABEL}.plist")),
@@ -29,7 +23,29 @@ pub(crate) async fn has_registration(
             .unwrap_or_else(|| home.join(".config"))
             .join("systemd/user")
             .join(SYSTEMD_UNIT),
-        _ => return Ok(false),
+        _ => return None,
+    })
+}
+
+pub(crate) fn check_registration_output(state: &Path, home: &Path) -> Result<()> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    if let Some(path) = registration_path(std::env::consts::OS, home, xdg.as_deref())
+        && path.try_exists()?
+    {
+        crate::persist::OutputPath::new(state, &path)?;
+    }
+    Ok(())
+}
+
+/// A cheap observation only; links also need user attention, but are never followed.
+pub(crate) async fn has_registration(
+    host: &impl FileSystemHost,
+    platform: &str,
+    home: &Path,
+    xdg: Option<&Path>,
+) -> Result<bool> {
+    let Some(path) = registration_path(platform, home, xdg) else {
+        return Ok(false);
     };
     match host.metadata(&path).await {
         Ok(_) => Ok(true),
@@ -117,7 +133,14 @@ pub(crate) async fn has_native_service(host: &impl ProcessHost, platform: &str) 
 pub async fn handle_uninstall() -> Result<()> {
     let home = crate::home::effective_home_dir();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let removed = uninstall(&RealHost, std::env::consts::OS, &home, xdg.as_deref()).await?;
+    let removed = uninstall_in(
+        &RealHost,
+        std::env::consts::OS,
+        &home,
+        xdg.as_deref(),
+        &crate::config::early_runtime_dir()?,
+    )
+    .await?;
     crate::maintenance::invalidate_serve().await;
     println!(
         "{}",
@@ -130,24 +153,38 @@ pub async fn handle_uninstall() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 async fn uninstall(
     host: &(impl FileSystemHost + ProcessHost),
     platform: &str,
     home: &Path,
     xdg: Option<&Path>,
 ) -> Result<bool> {
+    uninstall_in(host, platform, home, xdg, &home.join(".shine")).await
+}
+
+async fn uninstall_in(
+    host: &(impl FileSystemHost + ProcessHost),
+    platform: &str,
+    home: &Path,
+    xdg: Option<&Path>,
+    state: &Path,
+) -> Result<bool> {
+    let registration = registration_path(platform, home, xdg);
     match platform {
         "macos" => {
-            let path = home
-                .join("Library/LaunchAgents")
-                .join(format!("{LAUNCHD_LABEL}.plist"));
+            let path = registration.context("missing launchd location")?;
             let exists = registration_exists(host, &path).await?;
+            let output = exists
+                .then(|| crate::persist::OutputPath::new(state, &path))
+                .transpose()?;
             let listed = run(host, "launchctl", &["list".into()]).await?;
             let loaded = String::from_utf8_lossy(&listed.stdout)
                 .lines()
                 .any(|line| line.split_whitespace().last() == Some(LAUNCHD_LABEL));
             if loaded {
-                if exists {
+                if let Some(output) = &output {
+                    output.verify()?;
                     run(
                         host,
                         "launchctl",
@@ -158,17 +195,14 @@ async fn uninstall(
                     run(host, "launchctl", &["remove".into(), LAUNCHD_LABEL.into()]).await?;
                 }
             }
-            if exists {
+            if let Some(output) = output {
+                output.verify()?;
                 remove_registration(host, &path).await?;
             }
             Ok(exists || loaded)
         }
         "linux" => {
-            let config_home = xdg
-                .filter(|path| path.is_absolute())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| home.join(".config"));
-            let path = config_home.join("systemd/user").join(SYSTEMD_UNIT);
+            let path = registration.context("missing systemd location")?;
             if !registration_exists(host, &path).await? {
                 if !has_native_service(host, platform).await? {
                     return Ok(false);
@@ -187,6 +221,7 @@ async fn uninstall(
                 .await?;
                 return Ok(true);
             }
+            let output = crate::persist::OutputPath::new(state, &path)?;
             run(
                 host,
                 "systemctl",
@@ -198,6 +233,7 @@ async fn uninstall(
                 ],
             )
             .await?;
+            output.verify()?;
             remove_registration(host, &path).await?;
             run(
                 host,
@@ -364,6 +400,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn self_mirror_blocks_xdg_registration_before_contacting_service_manager() {
+        let host = InMemoryHost::new();
+        let state = std::env::temp_dir().join("shine-legacy-state");
+        let xdg = state.join("overlay");
+        let path = xdg.join("systemd/user").join(SYSTEMD_UNIT);
+        host.put_file(&path, b"registered".to_vec());
+        let error = uninstall_in(&host, "linux", &state, Some(&xdg), &state)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("managed mirrors"),
+            "{error:#}"
+        );
+        assert!(runs(&host).is_empty());
+        assert_eq!(host.read(&path).await.unwrap(), b"registered");
     }
 
     #[tokio::test]

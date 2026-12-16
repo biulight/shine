@@ -152,6 +152,7 @@ mod tests {
             let (mut peer, stream) = tokio::io::duplex(2048);
             let tasks = new_connection_tasks();
             let context = Arc::new(SessionContext {
+                state: std::env::temp_dir().join("state"),
                 host: "never-connect.invalid".into(),
                 ssh_options: vec![],
                 local_dir: std::env::temp_dir(),

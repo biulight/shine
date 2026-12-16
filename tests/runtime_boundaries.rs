@@ -718,8 +718,12 @@ fn proxy_uses_install_state_and_still_honors_project_rules() {
     let fixture = Fixture::new();
     fixture.run_ok(&["env", "proxy", "install", "probe", "--with", "REVIEW_TOKEN"]);
     let launcher = fixture.state().join("bin/probe");
-    let output = Fixture::assert_ok(fixture.command(&launcher).output().unwrap());
-    assert_eq!(output.stdout, b"installed-value");
+    let output = fixture.command(&launcher).output().unwrap();
+    assert!(
+        !output.status.success()
+            && output.stdout.is_empty()
+            && String::from_utf8_lossy(&output.stderr).contains("authorization")
+    );
     fs::write(
         fixture.0.join("project/shine.config.toml"),
         "[[env_proxy]]\ncommand = 'probe'\nwith = ['REVIEW_TOKEN']\nenabled = false\n",
@@ -1025,6 +1029,12 @@ fn identity_force_stages_replacement_and_preserves_old_key_on_failure() {
 case "${SHINE_TEST_KEYGEN_MODE:-success}" in
 fail) printf 'partial' > "$2"; exit 13 ;;
 invalid) printf 'no recipient' > "$2" ;;
+swap)
+  stage="${2%/*}"
+  /bin/mv "$stage" "$stage.original" || exit 14
+  /bin/mkdir "$stage" || exit 15
+  printf 'keep' > "$stage/personal"
+  printf '# public key: age1review\n' > "$2" ;;
 *) printf '# public key: age1review\nAGE-SECRET-KEY-REVIEW\n' > "$2" ;;
 esac
 "#,
@@ -1074,4 +1084,69 @@ esac
         0o600
     );
     assert_no_staging();
+    let before = fs::read(&output).unwrap();
+    let swapped = run(true, "swap");
+    assert!(!swapped.status.success(), "{swapped:?}");
+    assert!(
+        String::from_utf8_lossy(&swapped.stderr).contains("staging directory changed"),
+        "{swapped:?}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), before);
+    assert!(
+        fs::read_dir(output.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|entry| fs::read(entry.path().join("personal")).is_ok_and(|data| data == b"keep"))
+    );
+}
+
+#[test]
+fn stage3_identity_publication_rechecks_parent_and_preserves_a_concurrent_creator() {
+    for mode in ["switch", "force", "race"] {
+        let f = Fixture::new();
+        let real = f.0.join("real");
+        let alias = f.0.join("alias");
+        let mirror = f.state().join("overlay");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(&mirror).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let keygen = f.0.join("tools/age-keygen");
+        fs::write(
+            &keygen,
+            r#"#!/bin/sh
+if [ "$MODE" = race ]; then
+    printf winner > "$REAL/id"
+else
+    /bin/rm "$ALIAS" && /bin/ln -s "$MIRROR" "$ALIAS" || exit 9
+fi
+printf '# public key: age1placeholder\n' > "$2"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(keygen, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cmd = f.shine();
+        cmd.env("REAL", &real)
+            .env("ALIAS", &alias)
+            .env("MIRROR", &mirror)
+            .env("MODE", mode)
+            .args(["env", "secret", "identity", "init", "--output"])
+            .arg(alias.join("id"));
+        if mode == "force" {
+            fs::write(real.join("id"), "original").unwrap();
+            cmd.arg("--force");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            usize::from(mode != "switch")
+        );
+        if mode != "switch" {
+            assert_eq!(
+                fs::read_to_string(real.join("id")).unwrap(),
+                if mode == "race" { "winner" } else { "original" }
+            );
+        }
+    }
 }

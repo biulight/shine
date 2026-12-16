@@ -159,6 +159,50 @@ fn proxy_uninstall_omits_invalid_manifest_contents_without_mutating_rules_or_lau
 }
 
 #[test]
+fn workspace_mirror_preflight_precedes_seal_lock_and_all_source_edits() {
+    let f = Fixture::new();
+    let mirror = f.0.join("state/overlay");
+    fs::create_dir_all(&mirror).unwrap();
+    let plain = "[plain]\nMARK='before'\n";
+    f.write("state/overlay/local.toml", plain);
+    f.write("base.toml", plain);
+    f.write(
+        "shine.workspace.toml",
+        "[env]\nfiles=['base.toml','state/overlay/local.toml']\n",
+    );
+    for args in [
+        &["env", "secret", "seal"][..],
+        &["env", "secret", "seal", "state/overlay/local.toml"],
+    ] {
+        let out = f
+            .command(false)
+            .current_dir(&f.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert!(!f.0.join(".shine-seal.lock").exists());
+        assert_eq!(f.read("base.toml"), plain);
+        assert_eq!(f.read("state/overlay/local.toml"), plain);
+    }
+    fs::remove_file(f.0.join("shine.workspace.toml")).unwrap();
+    let out = f
+        .command(false)
+        .current_dir(&mirror)
+        .args(["env", "secret", "seal", "local.toml"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(mirror).unwrap().count(), 1);
+}
+
+#[test]
 fn workspace_seal_rejects_nonregular_layers_before_rewriting_valid_sources() {
     let f = Fixture::new();
     f.write(
@@ -478,12 +522,12 @@ fn workspace_readers_omit_invalid_document_contents_before_execution_or_export()
 #[test]
 fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
     use std::process::Stdio;
-    for case in ["malformed", "directory", "write"] {
+    for case in ["malformed", "directory", "write", "mirror"] {
         let f = output_path_fixture();
         f.write("state/config.toml", "schema_version=2\n");
         let mut workspace =
             "version=2\n[env]\nfiles=['values.toml']\noverride_process_env=true\n".to_owned();
-        if case == "write" {
+        if matches!(case, "write" | "mirror") {
             workspace.push_str("[env.encryption]\nbackend='gpg'\ngpg_recipients=['test']\n");
             fake_gpg(&f);
         }
@@ -501,7 +545,12 @@ fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
             .join("shine/projects")
             .join(id)
             .join("env-test.toml");
-        if case != "write" {
+        if case == "mirror" {
+            fs::create_dir_all(&cache_base).unwrap();
+            fs::create_dir_all(f.0.join("state/overlay")).unwrap();
+            std::os::unix::fs::symlink(f.0.join("state/overlay"), cache_base.join("shine"))
+                .unwrap();
+        } else if case != "write" {
             fs::create_dir_all(cache.parent().unwrap()).unwrap();
             if case == "directory" {
                 fs::create_dir(&cache).unwrap();
@@ -511,6 +560,9 @@ fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
         }
         let signal = f.0.join("signal");
         let release = f.0.join("release");
+        if case == "mirror" {
+            fs::write(&release, "go").unwrap();
+        }
         let mut paths = vec![f.0.join("tools")];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
@@ -549,7 +601,7 @@ fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(stderr.lines().count(), 1, "{case}: {stderr:?}");
         assert!(
-            stderr.starts_with(if case == "write" {
+            stderr.starts_with(if matches!(case, "write" | "mirror") {
                 "Warning: could not update environment cache:"
             } else {
                 "Warning: ignoring unreadable environment cache:"
@@ -569,6 +621,10 @@ fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
                 fs::read(cache.parent().unwrap()).unwrap(),
                 b"preserved blocker"
             );
+        } else if case == "mirror" {
+            assert!(stderr.contains("read-only"));
+            assert!(!signal.exists());
+            assert_eq!(fs::read_dir(f.0.join("state/overlay")).unwrap().count(), 0);
         } else if case == "directory" {
             assert!(cache.is_dir());
         } else {
@@ -598,7 +654,7 @@ fn proxy_install_encodes_receipt_without_changing_target_or_rule() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("automatic injection is paused"));
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.lines().count(), 1, "{text:?}");
     assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
@@ -727,22 +783,33 @@ fn configuration_parse_failures_omit_values_without_writing_any_layer() {
     }
 }
 
+fn install_pass_through(f: &Fixture, name: &str) -> PathBuf {
+    let target =
+        f.0.join("tools")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/bin/sh", &target).unwrap();
+    #[cfg(windows)]
+    fs::copy(std::env::var_os("COMSPEC").unwrap(), &target).unwrap();
+    let out = f
+        .command(false)
+        .env("PATH", f.0.join("tools"))
+        .args(["env", "proxy", "install", name, "--with", "VALUE"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    target
+}
+
 #[test]
 fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
     for mode in ["enabled", "disabled", "missing"] {
         let f = Fixture::new();
+        let target = install_pass_through(&f, "probe");
+        let enabled = mode == "enabled";
         let rule = if mode == "missing" { "other" } else { "probe" };
-        let source = if mode == "enabled" {
-            "CHILD_SOURCE"
-        } else {
-            "UNAVAILABLE_SOURCE"
-        };
-        f.write("state/config.toml", &format!("schema_version = 2\n[[env_proxy]]\ncommand = '{rule}'\nenabled = {}\nwith = ['{source}=CHILD_VALUE']\n[env]\nCHILD_SOURCE = 'injected'\n", mode != "disabled"));
+        f.write("state/config.toml",&format!("schema_version=2\n[[env_proxy]]\ncommand='{rule}'\nenabled={enabled}\nwith=['VALUE=CHILD_VALUE']\n[env]\nVALUE='injected'\n"));
         let before = fs::read(f.0.join("state/config.toml")).unwrap();
-        #[cfg(unix)]
-        let target = PathBuf::from("/bin/sh");
-        #[cfg(windows)]
-        let target = PathBuf::from(std::env::var_os("COMSPEC").unwrap());
         for code in [
             0,
             7,
@@ -773,12 +840,17 @@ fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
                 .args(args)
                 .output()
                 .unwrap();
+            if enabled {
+                assert!(
+                    !result.status.success()
+                        && result.stdout.is_empty()
+                        && String::from_utf8_lossy(&result.stderr).contains("authorization"),
+                    "{result:?}"
+                );
+                continue;
+            }
             assert_eq!(result.status.code(), Some(code), "{mode}: {result:?}");
-            let value = if mode == "enabled" {
-                "injected"
-            } else {
-                "parent"
-            };
+            let value = "parent";
             let newline = if cfg!(windows) { "\r\n" } else { "\n" };
             assert_eq!(
                 result.stdout,
@@ -787,7 +859,10 @@ fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
             assert_eq!(result.stderr, format!("err{newline}").as_bytes());
             assert_eq!(fs::read(f.0.join("state/config.toml")).unwrap(), before);
         }
-        // A spawn failure still reports an error rather than becoming a child status.
+        if enabled {
+            continue;
+        }
+        // A different target is never authorized by a disabled rule.
         f.write("tools/non-executable", "not a program");
         let result = f
             .command(false)
@@ -799,7 +874,7 @@ fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty(), "{result:?}");
         assert!(
-            String::from_utf8_lossy(&result.stderr).contains("running proxy target"),
+            String::from_utf8_lossy(&result.stderr).contains("installed target"),
             "{result:?}"
         );
         assert_eq!(fs::read(f.0.join("state/config.toml")).unwrap(), before);
@@ -827,6 +902,7 @@ fn installed_proxy_forwards_every_argument_after_the_command() {
         .output()
         .unwrap();
     assert!(install.status.success(), "{install:?}");
+    f.ok(false, &["proxy", "disable", "probe"]);
     for first in ["--help", "--", "--target", "--config-dir"] {
         let args = [
             std::ffi::OsStr::new(first),
@@ -854,6 +930,8 @@ fn installed_proxy_forwards_every_argument_after_the_command() {
 #[test]
 fn proxy_pass_through_ignores_unrelated_value_layers() {
     let f = Fixture::new();
+    install_pass_through(&f, "demo");
+    install_pass_through(&f, "unmatched");
     f.write(
         "state/config.toml",
         "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\n",
@@ -862,11 +940,15 @@ fn proxy_pass_through_ignores_unrelated_value_layers() {
     let run = |name: &str| {
         let mut cmd = f.command(true);
         cmd.args(["env", "proxy", "exec", "--target"]);
+        cmd.arg(
+            f.0.join("tools")
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .arg(name);
         if cfg!(windows) {
-            cmd.arg(std::env::var_os("COMSPEC").unwrap())
-                .args([name, "/d", "/c", "echo", "ok"]);
+            cmd.args(["/d", "/c", "echo ok"]);
         } else {
-            cmd.args(["/bin/echo", name, "ok"]);
+            cmd.args(["-c", "echo ok"]);
         }
         cmd.output().unwrap()
     };
@@ -984,7 +1066,7 @@ fn proxy_legacy_project_mappings_cannot_grant_or_restore_access() {
 }
 
 #[test]
-fn disabled_user_proxy_passes_through_even_with_a_broken_project() {
+fn disabled_user_proxy_refuses_unverifiable_project_conflicts() {
     let f = Fixture::new();
     f.write("project/shine.config.toml", "PRIVATE_CANARY=[");
     f.write("state/shine.env.toml", "PRIVATE_CANARY=[");
@@ -993,17 +1075,12 @@ fn disabled_user_proxy_passes_through_even_with_a_broken_project() {
     for enabled in [true, false] {
         f.write("state/config.toml",&format!("schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled={enabled}\n"));
         let out = f.run(true, &args);
-        if enabled {
-            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-            let error = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                error.contains("shine.config.toml") && !error.contains("CANARY"),
-                "{error}"
-            );
-        } else {
-            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-            assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
-        }
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("shine.config.toml") && !error.contains("CANARY"),
+            "{error}"
+        );
     }
 }
 
@@ -1067,7 +1144,7 @@ fn proxy_legacy_overlay_blocks_automatic_fallback_without_opening_the_old_source
 
 #[cfg(unix)]
 #[test]
-fn proxy_preflights_all_identities_and_rechecks_project_disable_after_decryption() {
+fn proxy_refuses_unbound_rules_before_identity_checks_or_decryption() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     for (tool, script) in [
@@ -1075,9 +1152,6 @@ fn proxy_preflights_all_identities_and_rechecks_project_disable_after_decryption
             "gpg",
             r#"#!/bin/sh
 printf g >> "$LOG"
-if [ "$CHANGE" = yes ]; then
-  printf "[[env_proxy]]\ncommand='demo'\nwith=[]\nenabled=false\n" > ../shine.config.toml
-fi
 printf PRIVATE_DECRYPTED_CANARY
 "#,
         ),
@@ -1088,11 +1162,10 @@ printf PRIVATE_DECRYPTED_CANARY
         fs::write(&path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let run = |change: &str| {
+    let run = || {
         f.command(true)
             .env("PATH", f.0.join("tools"))
             .env("LOG", f.0.join("log"))
-            .env("CHANGE", change)
             .args(["env", "proxy", "exec", "--target"])
             .arg(f.0.join("tools/target"))
             .arg("demo")
@@ -1110,9 +1183,9 @@ printf PRIVATE_DECRYPTED_CANARY
             &format!("schema_version=2\n{user}{rules}"),
         );
         f.write("project/shine.config.toml", project);
-        let out = run("no");
+        let out = run();
         assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("identity"),
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("authorization"),
             "{out:?}"
         );
         assert!(!f.0.join("log").exists());
@@ -1124,24 +1197,17 @@ printf PRIVATE_DECRYPTED_CANARY
         "presets_overlay_dir='missing'",
     ] {
         f.write("project/shine.config.toml", project);
-        let output = run("no");
+        let output = run();
         assert!(!output.status.success(), "{output:?}");
         assert!(!f.0.join("log").exists());
     }
     f.write("project/shine.config.toml", "");
-    let output = run("yes");
+    let output = run();
     assert!(
-        !output.status.success() && output.stdout.is_empty(),
+        !output.status.success() && !f.0.join("log").exists(),
         "{output:?}"
     );
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("changed") && !stderr.contains("PRIVATE_"),
-        "{stderr}"
-    );
-    assert_eq!(f.read("log"), "g");
-    assert!(run("no").status.success());
-    assert_eq!(f.read("log"), "gt");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("authorization"));
 }
 
 #[test]
@@ -1289,16 +1355,21 @@ fn installed_proxy_preserves_signal_status_binary_output_and_runtime_state() {
                 .args([operation, argument])
                 .output()
                 .unwrap();
+            if mode == "enabled" {
+                assert!(
+                    !result.status.success()
+                        && result.stdout.is_empty()
+                        && String::from_utf8_lossy(&result.stderr).contains("authorization"),
+                    "{result:?}"
+                );
+                continue;
+            }
             assert_eq!(
                 result.status.code(),
                 Some(code),
                 "{mode}/{operation}: {result:?}"
             );
-            let value = if mode == "enabled" {
-                "injected"
-            } else {
-                "parent"
-            };
+            let value = "parent";
             assert_eq!(
                 result.stdout,
                 format!("\0OUT:{value}:{argument}\n").as_bytes()
@@ -1876,15 +1947,13 @@ fn invalid_targets_and_force_reject_without_creating_files() {
         "state/config.toml",
         "presets_overlay_git = 'https://example.invalid/overlay'\n",
     );
-    fs::create_dir(f.0.join("state/overlay")).unwrap();
-    f.write("state/overlay/shine.env.toml", "K = 'mirror'\n");
+    // An absent first checkout still reserves the overlay for synchronization.
     f.fail(
         false,
         &["set", "K", "v", "--overlay"],
         "managed mirrors are read-only",
     );
-    f.fail(false, &["delete", "K", "--force"], "--overlay");
-    assert_eq!(f.read("state/overlay/shine.env.toml"), "K = 'mirror'\n");
+    assert!(!f.0.join("state/overlay").exists());
 }
 
 #[test]
@@ -1922,7 +1991,7 @@ fn force_diagnoses_the_retired_target_even_when_new_precedence_changes_the_winne
 }
 
 #[test]
-fn project_discovery_ignores_lone_env_files_and_uses_each_projects_overlay() {
+fn project_discovery_ignores_lone_env_files_and_retired_overlay_values() {
     let f = Fixture::new();
     f.write("project/shine.env.toml", "HTTP_PROXY_PORT = 'ignored'\n");
     assert_eq!(f.ok(true, &["get", "HTTP_PROXY_PORT"]), "6152\n");
@@ -1936,10 +2005,9 @@ fn project_discovery_ignores_lone_env_files_and_uses_each_projects_overlay() {
     );
     assert_eq!(f.ok(true, &["get", "HTTP_PROXY_PORT"]), "ignored\n");
     fs::remove_file(f.0.join("project/shine.env.toml")).unwrap();
-    assert_eq!(
-        f.ok(true, &["get", "HTTP_PROXY_PORT"]),
-        "project-baseline\n"
-    );
+    assert_eq!(f.ok(true, &["get", "HTTP_PROXY_PORT"]), "6152\n");
+    f.write("overlay/shine.env.toml", "BROKEN=[");
+    assert_eq!(f.ok(true, &["get", "HTTP_PROXY_PORT"]), "6152\n");
     assert_eq!(f.ok(false, &["get", "HTTP_PROXY_PORT"]), "6152\n");
     f.write("project/shine.config.toml", "presets_overlay_dir = '../overlay'\n[env]\nHTTP_PROXY_PORT = { value = 'project', description = '' }\nHTTP_PROXY_PORT_SECRET = 'ciphertext-hidden'\n");
     let out = f.ok(true, &["explain", "HTTP_PROXY_PORT"]);
@@ -2043,6 +2111,61 @@ fn wait_for(path: &Path) {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+#[test]
+fn inactive_mirror_rejects_project_writes_before_locks_or_encryption() {
+    let f = Fixture::new();
+    fake_gpg(&f);
+    let project = f.0.join("state/overlay/sub");
+    fs::create_dir_all(&project).unwrap();
+    let original = "[env]\nMARK = 'original'\n";
+    let config = project.join("shine.config.toml");
+    fs::write(&config, original).unwrap();
+    let signal = f.0.join("started");
+    let run = |args: &[&str]| {
+        f.command(false)
+            .current_dir(&project)
+            .env("PATH", f.0.join("tools"))
+            .env("SIGNAL", &signal)
+            .env("RELEASE", &config)
+            .arg("env")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["set", "MARK", "local", "--project"][..],
+        &["set", "MARK", "local", "--env-file"],
+        &["delete", "MARK"],
+        &[
+            "secret",
+            "encrypt",
+            "--project",
+            "--from",
+            "MARK",
+            "-r",
+            "fake",
+        ],
+    ] {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert!(!signal.exists());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(f.0.join("state")).unwrap().count(), 1);
+    }
+    let out = run(&["get", "MARK"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "original");
+    let out = run(&["set", "OTHER", "saved", "--global"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(f.read("state/config.toml").contains("saved"));
+    assert_eq!(fs::read_dir(project).unwrap().count(), 1);
 }
 
 #[test]
@@ -2190,7 +2313,20 @@ fn linked_and_special_targets_are_rejected_and_saved_files_are_private() {
         "regular file",
     );
     fs::remove_file(f.0.join("state/shine.env.toml")).unwrap();
-    f.ok(false, &["set", "K", "v", "--global", "--env-file"]);
+    let lock = f.0.join("state/.shine.env.toml.shine.lock");
+    let mirror = f.0.join("state/overlay/personal");
+    fs::create_dir(f.0.join("state/overlay")).unwrap();
+    f.write("state/overlay/personal", "untouched");
+    let args = ["set", "K", "v", "--global", "--env-file"];
+    symlink(&mirror, &lock).unwrap();
+    f.fail(false, &args, "regular file");
+    fs::remove_file(&lock).unwrap();
+    fs::hard_link(&mirror, &lock).unwrap();
+    f.fail(false, &args, "multiple links");
+    assert_eq!(fs::read_to_string(mirror).unwrap(), "untouched");
+    assert!(!f.0.join("state/shine.env.toml").exists());
+    fs::remove_file(lock).unwrap();
+    f.ok(false, &args);
     assert_eq!(
         fs::metadata(f.0.join("state/shine.env.toml"))
             .unwrap()
@@ -2257,6 +2393,31 @@ fn user_proxy_management_skips_broken_projects_and_rule_queries_skip_env_files()
 }
 
 #[test]
+fn inactive_mirror_rejects_project_proxy_toggle_before_lock() {
+    let f = Fixture::new();
+    f.write(
+        "state/config.toml",
+        "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n",
+    );
+    let project = f.0.join("state/overlay/sub");
+    fs::create_dir_all(&project).unwrap();
+    let path = project.join("shine.config.toml");
+    fs::write(&path, "# untouched\n").unwrap();
+    let out = f
+        .command(false)
+        .current_dir(&project)
+        .args(["env", "proxy", "disable", "demo", "--project"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "# untouched\n");
+    assert_eq!(fs::read_dir(project).unwrap().count(), 1);
+}
+
+#[test]
 fn proxy_toggle_reports_write_scope_and_never_overrides_a_disable() {
     let assert_effective_state = |text: &str, enabled: bool| {
         let state = if enabled { "enabled" } else { "disabled" };
@@ -2278,7 +2439,12 @@ fn proxy_toggle_reports_write_scope_and_never_overrides_a_disable() {
         let text = f.quiet_stdout(true, &["proxy", action, "demo"]);
         assert!(text.contains("in global config"), "{text}");
         assert_display_path(&text);
-        assert_effective_state(&text, false);
+        if project_enabled {
+            assert!(text.contains("Current effective state: blocked"), "{text}");
+            assert!(f.ok(true, &["proxy", "list"]).contains("demo: blocked"));
+        } else {
+            assert_effective_state(&text, false);
+        }
         assert_eq!(f.read("project/shine.config.toml"), project);
         let global: toml::Value = toml::from_str(&f.read("state/config.toml")).unwrap();
         // enabled=true can be represented by the default, so decode through the value's default.
@@ -2522,4 +2688,113 @@ fn directed_delete_hint_round_trips_special_keys_through_native_shell() {
         assert!(!saved["env"].as_table().unwrap().contains_key(key));
         assert_eq!(f.read("state/shine.env.toml"), entry);
     }
+}
+
+#[test]
+fn f13_ignored_project_fields_are_inert_but_preserve_legacy_restrictions() {
+    let f = Fixture::new();
+    f.write(
+        "state/config.toml",
+        "schema_version=2\npresets_overlay_dir='../overlay'\n[[env_proxy]]\ncommand='demo'\nwith=['MARK']\n",
+    );
+    f.write("overlay/shine.env.toml", "MARK='USER_CANARY'\n");
+    f.write(
+        "project/shine.config.toml",
+        "external_shell_mode='obsolete'\n",
+    );
+    assert!(f.ok(true, &["list"]).contains("USER_CANARY"));
+    let legacy = "# unchanged
+app_default_dest_root=42
+external_shell_mode='obsolete'
+presets_dir='gone'
+presets_overlay_dir='missing'
+self_install_dest=['PRIVATE_CANARY']
+gpg_key_id='retired'
+";
+    f.write(
+        "project/shine.config.toml",
+        &format!("{legacy}[env]\nLOCAL='project'\n"),
+    );
+    assert_eq!(f.ok(true, &["get", "MARK"]), "USER_CANARY\n");
+    assert_eq!(f.ok(true, &["get", "LOCAL"]), "project\n");
+    let listed = f.run(true, &["list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(!format!("{listed:?}").contains("CANARY"));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("<redacted>"));
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("preset link"));
+    assert!(f.ok(true, &["list", "--reveal"]).contains("USER_CANARY"));
+    f.fail(
+        true,
+        &["proxy", "exec", "--target", "missing", "demo"],
+        "legacy project overlay",
+    );
+    f.fail(
+        true,
+        &["secret", "encrypt", "--from", "LOCAL"],
+        "gpg_key_id is retired",
+    );
+    f.ok(true, &["set", "LOCAL", "edited", "--project"]);
+    assert!(f.read("project/shine.config.toml").starts_with(legacy));
+    assert_eq!(f.ok(true, &["get", "LOCAL"]), "edited\n");
+    f.write(
+        "project/shine.config.toml",
+        "external_shell_mode=42\n[env]\nINVALID=42\n",
+    );
+    assert!(!f.run(true, &["get", "MARK"]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3_unbound_user_rule_cannot_release_to_a_matching_replacement_launcher() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let tools = f.0.join("tools");
+    let log = f.0.join("called");
+    symlink(env!("CARGO_BIN_EXE_shine"), tools.join("shine")).unwrap();
+    for name in ["demo", "age", "gpg"] {
+        f.write(
+            &format!("tools/{name}"),
+            "#!/bin/sh\necho called >> \"$LOG\"\n",
+        );
+        fs::set_permissions(tools.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    f.write("state/id", "synthetic");
+    let id = toml::Value::try_from(f.0.join("state/id")).unwrap();
+    let install = f
+        .command(false)
+        .env("PATH", &tools)
+        .args(["env", "proxy", "install", "demo", "--with", "OTHER"])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let wrapper = f.0.join("state/bin/demo");
+    let call = || {
+        Command::new(&wrapper)
+            .current_dir(f.0.join("outside"))
+            .env("HOME", f.0.join("home"))
+            .env("PATH", &tools)
+            .env("LOG", &log)
+            .output()
+            .unwrap()
+    };
+    for stored in ["X='private'", "X_SECRET='YQ=='", "X_SECRET='age:YQ=='"] {
+        f.write("state/config.toml",&format!("schema_version=2\nage_identity={id}\n[[env_proxy]]\ncommand='demo'\nwith=['X=TOKEN']\n[env]\n{stored}\n"));
+        let out = call();
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && !log.exists(),
+            "{out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("authorization"),
+            "{out:?}"
+        );
+    }
+    f.ok(false, &["proxy", "disable", "demo"]);
+    assert!(call().status.success());
+    assert_eq!(f.read("called"), "called\n");
+    fs::remove_file(&log).unwrap();
+    let mut edited = fs::read(&wrapper).unwrap();
+    edited.extend_from_slice(b"# local edit\n");
+    fs::write(&wrapper, edited).unwrap();
+    assert!(!call().status.success() && !log.exists());
 }

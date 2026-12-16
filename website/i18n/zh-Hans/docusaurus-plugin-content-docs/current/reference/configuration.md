@@ -76,7 +76,7 @@ enabled = false
 | `age_identity` | 解密 `age:` 密文时使用的身份文件路径，省略时可使用 `~/.shine/age/identity.txt` |
 | `age_identities` | 附加身份文件路径列表，排在 `age_identity` 之后并自动去重 |
 | `[env]` | 模板变量及 shell helper 使用的值 |
-| `[[env_proxy]]` | 透明命令包装规则：`command` 为裸命令名，`with` 为允许注入的 `KEY` 或 `KEY=ALIAS` 列表，`enabled` 默认为 `true` |
+| `[[env_proxy]]` | 命令包装规则，`command` 为裸命令名，`with` 为 `KEY` 或 `KEY=ALIAS` 列表，`enabled` 默认为 `true`。启用中的包装器当前会在启动目标前停止 |
 
 旧的 `gpg_key_id`、`[env.encryption].recipient` 或 `age1se...` 接收者可用
 `shine state migrate --dry-run` 预览转换，审阅后运行 `shine state migrate`。普通读取不会改写这些配置。
@@ -102,9 +102,9 @@ enabled = false
 | 查看已有授权 | `shine trust list` |
 | 撤销目标信任 | `shine trust revoke app/example` |
 
-快照授权涵盖目标所在的整个预设类别，以及已审阅的目标、来源和能力；变化后需要重新审阅。`--development`
-允许所显示本地来源中的代码继续修改，但目标、能力、来源目录或来源层变化后仍须授权。
-它不代表持续代码审阅，也不能替代每次操作前的计划确认。
+快照授权涵盖整个预设类别及已审阅的目标、来源层和能力，变化后需要重新审阅。`--development`
+允许所显示本地来源中的代码继续修改。目标、能力、来源层或实际目录变化时，请重新审阅授权。
+父目录链接改指其他位置、托管 Git overlay 更换仓库或指定分支时也一样。每次操作前仍需检查计划。
 
 `preset` 覆盖当前生效的目标，不包括将来新增的目标。旧授权即使仍可查看和撤销，也可能需要
 重新审阅。已停用的 `allow_app_hooks` 和 `allow_sys_code` 不再授予信任，请使用上面的信任命令。
@@ -133,9 +133,18 @@ DETAILED_VALUE = { value = "example", description = "供构建任务使用的示
 ## 项目配置
 
 需要项目值的命令从当前目录向上查找最近的 `shine.config.toml`。如果无法读取，请修复后重试。
-即使在项目内，预设管理、共享模板和安装也使用用户设置。配置中的相对路径以声明文件所在目录为基准。
+在现有项目之外运行 `shine init` 会创建仅含空 `[env]` 表的配置文件。同目录已有的
+`shine.env.toml` 随即参与项目取值。
 
-只有用户的 `config.toml` 可以授权代理映射。项目中唯一且已停用的 `[[env_proxy]]` 条目
+将项目环境值写入 `[env]`。将 `secret_backend`、`age_recipients` 和 `gpg_recipients`
+写在 `[env]` 之前的顶层。预设来源、overlay、共享模板以及 `external_shell_mode`、
+`app_default_dest_root`、`self_install_dest` 等安装设置均使用用户配置。运行旧脚本前请先检查，
+即使在项目内，`shine preset link` 和 `shine preset unlink` 也会修改用户配置。
+
+如果项目曾单独指定 overlay，请用 `shine env explain KEY` 逐一检查凭据及对应的 `KEY_SECRET`
+来自哪里。先明确设置项目所需的值，再移除旧 overlay 设置，以免回退到个人凭据。
+
+仅凭用户 `config.toml` 中的映射无法授权自动注入。项目中唯一且已停用的 `[[env_proxy]]` 条目
 会继续阻止注入。旧项目启用项或重复规则可能阻止对应命令运行。请在项目内运行
 `shine env proxy list`，先[核对包装器和规则](../guides/environment.md#为固定凭据变量安装透明代理)，再修改配置。
 
@@ -148,14 +157,17 @@ Shine 以调用时所在的目录解析相对的 `--config-dir`、`SHINE_CONFIG_
 子进程继承解析后的绝对路径。任务通过 `--cwd` 切换目录时，这些路径保持不变，嵌套的 Shine 命令
 从任务的工作目录查找项目。
 
-显式传入的 `--config-dir` 会在本次调用中覆盖 `SHINE_CONFIG_DIR`。下文的 `SHINE_CONFIG_DIR`
-均指最终选定的目录，也包括通过 `--config-dir` 指定的目录。它会改变全局配置和运行时状态目录。
-预设管理和补全按以下顺序选用第一个适用的来源。
+Shine 依次按 `--config-dir`、`SHINE_CONFIG_DIR`、`~/.shine` 确定用户配置和运行时状态目录。
+预设管理和补全按以下顺序选用第一个适用的基础来源。
 
 1. 本次调用指定的 `SHINE_PRESETS`
-2. 指定运行时目录时的 `$SHINE_CONFIG_DIR/presets/`
-3. 用户 `config.toml` 中的 `presets_dir`
-4. 内置预设
+2. 所选用户 `config.toml` 中的 `presets_dir`，相对路径以该文件所在目录为准
+3. 自定义运行时下的 `presets/` 子目录，允许为空或不存在
+4. `~/.shine` 对应的内置预设，即使显式指定该目录也一样
+
+如果显式指定的来源缺失，请恢复目录或更改选择。Shine 不会自动回退到其他来源。
+要继续使用 `~/.shine/presets/` 中自己的文件，请先检查内容，再用
+`shine preset link ~/.shine/presets` 显式选择该目录。
 
 外部预设或 overlay 根目录可以是符号链接；更改链接目标后需要重新审阅，失效的根目录链接会报错。
 预设树内部的链接不会被包含，请使用普通文件和目录；套接字、设备等特殊文件会被拒绝。
@@ -178,7 +190,7 @@ Overlay 在选定的基础预设来源上按相同相对路径覆盖文件，不
 
 ## Env 值覆盖顺序
 
-共享模板使用第 1–4 层。`shine env get` 等执行命令还使用第 5–6 层。旧项目 overlay 仍可在执行时替换第 2 层。
+共享模板使用第 1–4 层。`shine env get` 等执行命令还使用第 5–6 层。第 2 层只使用用户 overlay。
 同名环境值按以下顺序合并，后者覆盖前者。
 
 1. 内置默认值（仅运行时兜底）；

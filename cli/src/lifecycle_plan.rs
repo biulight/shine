@@ -600,6 +600,9 @@ fn blocked_plan_error(
     if diagnostics.contains("app_relocation_requires_upgrade") {
         reasons.push("an installed App file has moved in the preset; run `shine upgrade app/<category>` to review the relocation".into());
     }
+    if diagnostics.contains("shell_snapshot_sibling_source_changed") {
+        reasons.push("another installed command's source would change in the shared Shell snapshot. Review the whole category with `shine upgrade shell/<category>` before retrying".into());
+    }
     if diagnostics.contains("shell_snapshot_contains_missing_preset") {
         reasons.push("a shared Shell snapshot still serves an installed command whose Preset is missing; restore its Preset or explicitly uninstall that command before replacing the snapshot".to_string());
     }
@@ -772,6 +775,10 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "This path is reserved for Shine state. Choose a different target path."
     } else if diagnostics.contains("shell_output_reserved") {
         "Shine's rendered/shell directory is reserved for Shell. Choose a different target path."
+    } else if diagnostics.contains("shell_snapshot_unverified") {
+        "Shine cannot verify the installed Shell snapshot. Check the original source, then back up and move the affected installed/shell/<category> directory aside before reinstalling."
+    } else if diagnostics.contains("shell_cache_unverified") {
+        "Shine cannot verify ownership of an existing Shell preset. Select the source explicitly with SHINE_PRESETS or move the conflicting files aside before retrying."
     } else if diagnostics.contains("shell_cache_ownership_conflict") {
         "Shell cache changes overlap an App or Sys file or transaction path. Review those installation and recovery records before retrying."
     } else if diagnostics.contains("app_cache_overlay_conflict") {
@@ -3006,6 +3013,15 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
         assert!(rendered.contains("Steps\n      ~ shell/utils · shared-snapshot"));
         assert!(rendered.contains("Shell integration (internal)\n      ~ home:.zshrc"));
         assert!(!rendered.contains("~ shell/profile"));
+    }
+
+    #[test]
+    fn stage36_blocked_sibling_source_explains_category_review() {
+        let diagnostics =
+            std::collections::BTreeSet::from(["shell_snapshot_sibling_source_changed".to_string()]);
+        let error = blocked_plan_error(&[], &diagnostics);
+        assert!(error.contains("shine upgrade shell/<category>"), "{error}");
+        assert!(error.contains("no changes were made"), "{error}");
     }
 
     #[test]

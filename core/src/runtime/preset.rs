@@ -433,7 +433,7 @@ fn append_digest_frame(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(bytes);
 }
 
-fn category_root(root: &Path, logical_path: &str) -> Option<PathBuf> {
+pub(super) fn category_root(root: &Path, logical_path: &str) -> Option<PathBuf> {
     let mut components = logical_path.split('/');
     let kind = components.next()?;
     let category = components.next()?;

@@ -3,43 +3,51 @@
 //! tag, so `secret::mod` treats untagged base64 as GPG for backward
 //! compatibility with secrets encrypted before other backends existed.
 
+use crate::persist::OutputPath;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use tokio::process::Command;
 
-use super::exec::{
-    TempFile, decode_base64_to_file, encode_base64_single_line, write_stdin_and_wait,
-};
+use super::exec::{TempFile, encode_base64_single_line, write_stdin_and_wait};
 use crate::proc::ensure_command;
 
-pub async fn decrypt_base64_gpg_secret(encoded_secret: &str) -> Result<String> {
-    decrypt_base64_gpg(encoded_secret, false, false).await
+pub(super) async fn decrypt_base64_gpg_secret(state: &Path, encoded: &str) -> Result<String> {
+    decrypt_base64_gpg(
+        TempFile::plan(state, "shine-gpg-secret")?,
+        encoded,
+        false,
+        false,
+    )
+    .await
 }
 
-pub(super) async fn decrypt_hybrid_key(encoded: &str) -> Result<String> {
-    decrypt_base64_gpg(encoded, true, true).await
+pub(super) async fn decrypt_hybrid_key(output: OutputPath, encoded: &str) -> Result<String> {
+    decrypt_base64_gpg(output, encoded, true, true).await
 }
 
-pub(super) async fn decrypt_cache(encoded: &str) -> Result<String> {
-    decrypt_base64_gpg(encoded, false, true).await
+pub(super) async fn decrypt_cache(state: &Path, encoded: &str) -> Result<String> {
+    decrypt_base64_gpg(
+        TempFile::plan(state, "shine-gpg-secret")?,
+        encoded,
+        false,
+        true,
+    )
+    .await
 }
 
-async fn decrypt_base64_gpg(encoded_secret: &str, key: bool, strict: bool) -> Result<String> {
+async fn decrypt_base64_gpg(
+    output: OutputPath,
+    encoded_secret: &str,
+    key: bool,
+    strict: bool,
+) -> Result<String> {
     if encoded_secret.trim().is_empty() {
         bail!("secret is empty");
     }
 
     ensure_command("gpg")?;
 
-    let encrypted_file = TempFile::new("shine-gpg-secret").await?;
-    decode_base64_to_file(encoded_secret, encrypted_file.path()).await?;
-    let encrypted_meta = tokio::fs::metadata(encrypted_file.path())
-        .await
-        .with_context(|| format!("reading {}", encrypted_file.path().display()))?;
-    if encrypted_meta.len() == 0 {
-        bail!("decoded secret is empty");
-    }
-
+    let encrypted_file = TempFile::stage(output, encoded_secret).await?;
     decrypt_gpg_file(encrypted_file.path(), key, strict).await
 }
 
@@ -78,12 +86,13 @@ pub(super) async fn encrypt_bytes(plaintext: &[u8], recipients: &[String]) -> Re
 }
 
 pub(super) async fn decrypt_bytes(
+    state: &Path,
     encoded: &str,
     limit: usize,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let output = TempFile::plan(state, "shine-gpg-file")?;
     ensure_command("gpg")?;
-    let file = TempFile::new("shine-gpg-file").await?;
-    decode_base64_to_file(encoded, file.path()).await?;
+    let file = TempFile::stage(output, encoded).await?;
     let child = Command::new("gpg")
         .args(["--no-options", "--decrypt", "--output", "-"])
         .arg(file.path())
@@ -318,7 +327,9 @@ mod tests {
 
     #[tokio::test]
     async fn empty_secret_fails_before_external_commands() {
-        let err = decrypt_base64_gpg_secret("").await.unwrap_err();
+        let err = decrypt_base64_gpg_secret(&std::env::temp_dir().join("test-state"), "")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("secret is empty"), "{err:#}");
     }
 

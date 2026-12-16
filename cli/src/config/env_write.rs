@@ -65,6 +65,7 @@ impl WriteScope {
 pub struct EnvWritePlan {
     pub kind: EnvLayerKind,
     pub target: ConfigInput,
+    output: ConfigTarget,
     inputs: Vec<ConfigInput>,
     scope: WriteScope,
     context: Vec<Option<std::ffi::OsString>>,
@@ -90,6 +91,60 @@ fn context() -> Vec<Option<std::ffi::OsString>> {
     .collect()
 }
 
+fn lock_name(path: &Path) -> Result<std::ffi::OsString> {
+    let name = path.file_name().context("write target has no filename")?;
+    let mut lock = std::ffi::OsString::from(".");
+    lock.push(name);
+    lock.push(".shine.lock");
+    Ok(lock)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConfigTarget(crate::persist::OutputPath);
+
+impl ConfigTarget {
+    pub(crate) fn new(state: &Path, path: &Path) -> Result<Self> {
+        let target = Self(crate::persist::OutputPath::new(state, path)?);
+        target.check_lock()?;
+        Ok(target)
+    }
+
+    fn check_lock(&self) -> Result<PathBuf> {
+        let path = &self.0.resolved;
+        let lock = path.with_file_name(lock_name(path)?);
+        crate::persist::check_lock_file(&lock, "configuration")?;
+        Ok(lock)
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.0.verify()?;
+        self.check_lock()?;
+        Ok(())
+    }
+
+    pub(crate) async fn lock(&self) -> Result<shine_core::runtime::PrivilegedOperationGuard> {
+        self.0.verify()?;
+        let guard = RealHost.acquire_operation_lock(&self.check_lock()?).await?;
+        self.verify()?;
+        Ok(guard)
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn replace_existing(&self, contents: &[u8]) -> Result<()> {
+        self.verify()?;
+        crate::persist::publish_profile(self.0.clone(), contents, self.0.clone(), true).await
+    }
+
+    pub(crate) async fn write(&self, contents: Vec<u8>, replace: bool) -> Result<()> {
+        let target = self.clone();
+        crate::persist::write_checked(&self.0.resolved, contents, replace, true, move || {
+            target.verify()
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn lock_target(
     path: &Path,
 ) -> Result<shine_core::runtime::PrivilegedOperationGuard> {
@@ -97,12 +152,8 @@ pub(crate) async fn lock_target(
     tokio::fs::create_dir_all(parent).await?;
     // Canonical parent makes directory aliases share the same persistent OS lock.
     let parent = tokio::fs::canonicalize(parent).await?;
-    let name = path
-        .file_name()
-        .context("write target has no filename")?
-        .to_string_lossy();
     RealHost
-        .acquire_operation_lock(&parent.join(format!(".{name}.shine.lock")))
+        .acquire_operation_lock(&parent.join(lock_name(path)?))
         .await
 }
 
@@ -159,7 +210,6 @@ impl EnvWritePlan {
                 let overlay = config
                     .active_presets_overlay_dir()
                     .context("no active overlay")?;
-                config.check_manual_directory(overlay)?;
                 overlay.join(super::PROJECT_ENV_FILE)
             }
             EnvLayerKind::Builtin => unreachable!(),
@@ -260,6 +310,7 @@ impl EnvWritePlan {
                 example(winner_flags)
             );
         }
+        let output = ConfigTarget::new(config.shine_dir(), &path)?;
         let overlay_exists = config
             .env_layers
             .iter()
@@ -334,6 +385,7 @@ impl EnvWritePlan {
         Ok(Self {
             kind,
             target,
+            output,
             inputs: config.config_inputs.clone(),
             scope,
             context: context(),
@@ -373,17 +425,7 @@ impl EnvWritePlan {
         if key != self.key || value.is_none() != self.delete {
             bail!("env write request differs from preflight; retry the command");
         }
-        let verify_directory = || -> Result<()> {
-            if self.kind == EnvLayerKind::Overlay {
-                config.check_manual_directory(
-                    self.target.path.parent().context("overlay has no parent")?,
-                )?;
-            }
-            Ok(())
-        };
-        verify_directory()?;
-        let _guard = lock_target(&self.target.path).await?;
-        verify_directory()?;
+        let _guard = self.output.lock().await?;
         self.scope.verify()?;
         if context() != self.context
             || config.checked_presets_overlay_dir()?.is_some() != self.overlay_exists
@@ -428,6 +470,6 @@ impl EnvWritePlan {
                 }
             }
         }
-        crate::persist::atomic_write_private(&self.target.path, doc.to_string().as_bytes()).await
+        self.output.write(doc.to_string().into_bytes(), true).await
     }
 }

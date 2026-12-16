@@ -62,6 +62,61 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn mirror_upload_checks_the_receiving_runtime_before_handshake() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    fs::create_dir_all(&mirror).unwrap();
+    for (destination, dry_run) in [(None, false), (Some("nested/new"), false), (None, true)] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shine"));
+        cmd.current_dir(&mirror)
+            .env("SHINE_CONFIG_DIR", &state)
+            .env("SHINE_SSH_SESSION", "fixture")
+            .env("SHINE_SSH_TOKEN", "test")
+            .env("SHINE_SSH_REMOTE_SOCK", f.0.join("absent.sock"))
+            .args(["local", "upload", "input", "--force", "--scp"]);
+        if let Some(path) = destination {
+            cmd.arg(path);
+        }
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let output = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && err.contains(if dry_run {
+                    "could not reach"
+                } else {
+                    "managed mirrors"
+                }),
+            "{err}"
+        );
+        assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn mirror_ssh_refuses_redirected_session_before_listener_or_command() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("s");
+    let mirror = state.join("overlay");
+    fs::create_dir_all(&mirror).unwrap();
+    std::os::unix::fs::symlink(&mirror, state.join("run")).unwrap();
+    let ssh = fixture.0.join("bin/ssh");
+    fs::write(&ssh, "#!/bin/sh\necho called > marker\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.run(&state);
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("managed mirrors"),
+        "{output:?}"
+    );
+    assert!(!fixture.0.join("marker").exists());
+    assert_eq!(fs::read_dir(mirror).unwrap().count(), 0);
+}
+
+#[test]
 fn ssh_setup_failures_clean_up_session_resources() {
     for (state_dir, diagnostic) in [
         ("s".to_owned(), "failed to start ssh"),

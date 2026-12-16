@@ -224,7 +224,9 @@ impl<'a> PresetAssetReader<'a> {
     }
 
     pub async fn extract_all(&self, target_dir: &Path, overwrite: bool) -> Result<ExtractReport> {
-        self.prepare_export(target_dir, overwrite)?.extract().await
+        self.prepare_export(target_dir, overwrite)?
+            .extract(&crate::config::early_runtime_dir()?)
+            .await
     }
 }
 
@@ -244,12 +246,18 @@ impl PresetExport<'_> {
         Ok(&self.root)
     }
 
-    pub(crate) async fn extract(self) -> Result<ExtractReport> {
+    pub(crate) async fn extract(self, state: &Path) -> Result<ExtractReport> {
         self.verify_destination()?;
+        crate::persist::check_output_directory(
+            state,
+            &self.target,
+            self.output_paths().map(Path::new),
+        )?;
         let target_dir = &self.root;
         let overwrite = self.overwrite;
         let paths =
-            destinations::select(target_dir, self.embedded, &self.overrides, overwrite).await?;
+            destinations::select(state, target_dir, self.embedded, &self.overrides, overwrite)
+                .await?;
         extract_files_at_root(
             paths.iter().map(String::as_str),
             |path| {
@@ -261,6 +269,7 @@ impl PresetExport<'_> {
                     embedded_export_file(path)
                 }
             },
+            state,
             target_dir,
             &self.target,
             overwrite,
@@ -301,19 +310,23 @@ async fn extract_files<'a>(
     target_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
-    let root = resolve_output_directory(&std::path::absolute(target_dir)?)?;
-    extract_files_at_root(paths, read, &root, target_dir, overwrite).await
+    let state = crate::config::early_runtime_dir()?;
+    let root =
+        crate::persist::check_output_directory(&state, target_dir, paths.clone().map(Path::new))?;
+    extract_files_at_root(paths, read, &state, &root, target_dir, overwrite).await
 }
 
 async fn extract_files_at_root<'a>(
     paths: impl Iterator<Item = &'a str> + Clone,
     read: impl Fn(&str) -> Result<(Vec<u8>, bool)>,
+    state: &Path,
     target_dir: &Path,
     reported_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
     anyhow::ensure!(
-        resolve_output_directory(target_dir)? == target_dir,
+        crate::persist::check_output_directory(state, reported_dir, paths.clone().map(Path::new))?
+            == target_dir,
         "preset output directory changed before extraction"
     );
     fs::create_dir_all(target_dir).await?;
@@ -341,6 +354,11 @@ async fn extract_files_at_root<'a>(
         let dest = root.join(relative);
         let reported_dest = reported_dir.join(relative);
 
+        let output = crate::persist::OutputPath::new(state, &reported_dest)?;
+        anyhow::ensure!(
+            output.resolved == dest,
+            "preset output directory changed during extraction"
+        );
         check_extraction_parents(&root, &dest, true).await?;
         let previous = extraction_file_metadata(&dest).await?;
         if previous.is_some() && !overwrite {
@@ -356,16 +374,8 @@ async fn extract_files_at_root<'a>(
             source_executable
         };
 
-        if !write_extracted_file(
-            &root,
-            &dest,
-            &file,
-            previous.as_ref(),
-            overwrite,
-            executable,
-        )
-        .await?
-        {
+        check_extraction_parents(&root, &dest, false).await?;
+        if !write_extracted_file(output, file, overwrite, executable).await? {
             report.skipped.push(reported_dest);
             continue;
         }
@@ -453,61 +463,14 @@ async fn extraction_file_metadata(path: &Path) -> Result<Option<std::fs::Metadat
     }
 }
 
-struct ExtractionTemp(PathBuf);
-
-impl Drop for ExtractionTemp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 async fn write_extracted_file(
-    root: &Path,
-    dest: &Path,
-    bytes: &[u8],
-    previous: Option<&std::fs::Metadata>,
+    output: crate::persist::OutputPath,
+    bytes: Vec<u8>,
     overwrite: bool,
     executable: bool,
 ) -> Result<bool> {
-    use tokio::io::AsyncWriteExt;
-    check_extraction_parents(root, dest, true).await?;
-    let temp_path = dest.with_file_name(format!(".shine-extract-{}", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .await?;
-    let temp = ExtractionTemp(temp_path);
-    let permissions = previous
-        .map(std::fs::Metadata::permissions)
-        .unwrap_or(file.metadata().await?.permissions());
-    #[cfg(unix)]
-    let permissions = if executable {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = permissions;
-        permissions.set_mode(permissions.mode() | 0o111);
-        permissions
-    } else {
-        permissions
-    };
-    #[cfg(not(unix))]
-    let _ = executable;
-    file.set_permissions(permissions).await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    // Recheck after staging; publication replaces the directory entry instead
-    // of following a leaf symlink or modifying another name of a hard link.
-    check_extraction_parents(root, dest, true).await?;
-    let current = extraction_file_metadata(dest).await?;
-    if !overwrite && current.is_some() {
-        return Ok(false);
-    }
-    let result = if overwrite {
-        crate::persist::finalize_temp(&temp.0, dest).await
-    } else {
-        crate::persist::finalize_temp_new(&temp.0, dest).await
-    };
+    let dest = output.resolved.clone();
+    let result = crate::persist::publish_asset(output, bytes, overwrite, executable).await;
     match result {
         Ok(()) => Ok(true),
         Err(error)
@@ -932,6 +895,40 @@ mod tests {
         fs::remove_dir_all(root).await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mirror_extraction_rechecks_after_reading_the_asset() {
+        let _guard = crate::test_support::env_lock();
+        let root = make_temp_dir().await;
+        let out = root.join("out");
+        let state = root.join("state");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", &state);
+        }
+        let file = out.join("asset");
+        std::fs::write(&file, b"old").unwrap();
+        let result = extract_files(
+            std::iter::once("asset"),
+            |_| {
+                std::os::unix::fs::symlink(&out, state.join("overlay"))?;
+                Ok((b"changed".to_vec(), false))
+            },
+            &out,
+            true,
+        )
+        .await;
+        let bytes = std::fs::read(&file).unwrap();
+        let count = std::fs::read_dir(&out).unwrap().count();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.is_err() && bytes == b"old" && count == 1,
+            "{bytes:?}"
+        );
+    }
+
     #[tokio::test]
     async fn prepared_export_keeps_the_directory_selected_through_a_root_alias() {
         let root = make_temp_dir().await;
@@ -974,7 +971,7 @@ mod tests {
             fs::remove_dir(&alias).await.unwrap();
             link(&replacement);
         }
-        export.extract().await.unwrap();
+        export.extract(&root).await.unwrap();
         assert_eq!(fs::read(out.join("env.toml")).await.unwrap(), b"selected");
         fs::remove_dir_all(root).await.unwrap();
     }
@@ -1332,7 +1329,7 @@ mod tests {
             fs::write(out.join(first), b"existing").await.unwrap();
             let aliases = out.join(second).exists();
             let overrides = BTreeSet::from([format!("new/{first}"), format!("new/{second}")]);
-            let plan = destinations::select(&out, vec![], &overrides, true).await;
+            let plan = destinations::select(&dir, &out, vec![], &overrides, true).await;
             if aliases {
                 assert!(plan.unwrap_err().to_string().contains("same destination"));
             } else {
@@ -1348,7 +1345,7 @@ mod tests {
                 fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555))
                     .await
                     .unwrap();
-                let plan = destinations::select(&out, vec![], &existing, false).await;
+                let plan = destinations::select(&dir, &out, vec![], &existing, false).await;
                 fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))
                     .await
                     .unwrap();

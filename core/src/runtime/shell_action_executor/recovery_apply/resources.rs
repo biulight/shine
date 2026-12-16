@@ -22,7 +22,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     match observe_launcher_resource(self.host(), resource).await? {
                         LauncherObservation::Missing => {}
                         LauncherObservation::Exact => {
-                            self.host()
+                            self.io()
                                 .remove_file(resource.destination())
                                 .await
                                 .map_err(|error| {
@@ -66,7 +66,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         LauncherUpdateObservation::Stable => {}
                         LauncherUpdateObservation::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -75,13 +75,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherUpdateObservation::RestoreReplaced => {
-                            self.host()
+                            self.io()
                                 .remove_file(resource.desired.destination())
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("removing replacement Shell launcher")
                                 })?;
-                            self.host()
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -90,7 +90,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherUpdateObservation::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&resource.rollback)
                                 .await
                                 .map_err(|error| {
@@ -130,9 +130,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             &BTreeSet::from([action.target.clone()]),
                             vec![manifest_entry_from_receipt(previous_receipt)?],
                         );
-                        manifest
-                            .save(self.host(), &self.context().shine_dir)
-                            .await?;
+                        manifest.save(&self.io(), &self.context().shine_dir).await?;
                         changed = true;
                     }
                     ReceiptState::Matching if !committed => {}
@@ -146,7 +144,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         LauncherRemovalObservation::Stable => {}
                         LauncherRemovalObservation::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -155,7 +153,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherRemovalObservation::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&resource.rollback)
                                 .await
                                 .map_err(|error| {
@@ -194,7 +192,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         LauncherRemovalObservation::Stable => {}
                         LauncherRemovalObservation::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -203,7 +201,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherRemovalObservation::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&resource.rollback)
                                 .await
                                 .map_err(|error| {
@@ -265,7 +263,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 {
                     ShellSnapshotRecoveryAssessment::Stable => {}
                     ShellSnapshotRecoveryAssessment::RemoveStage => {
-                        self.host()
+                        self.io()
                             .remove_dir_all(stage)
                             .await
                             .map_err(|error| error.into_anyhow("removing staged Shell snapshot"))?;
@@ -273,11 +271,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     }
                     ShellSnapshotRecoveryAssessment::RestoreMoved => {
                         if self.host().metadata(stage).await.is_ok() {
-                            self.host().remove_dir_all(stage).await.map_err(|error| {
+                            self.io().remove_dir_all(stage).await.map_err(|error| {
                                 error.into_anyhow("removing staged Shell snapshot")
                             })?;
                         }
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -286,13 +284,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellSnapshotRecoveryAssessment::RestoreReplaced => {
-                        self.host()
+                        self.io()
                             .remove_dir_all(destination)
                             .await
                             .map_err(|error| {
                                 error.into_anyhow("removing replacement Shell snapshot")
                             })?;
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -301,7 +299,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellSnapshotRecoveryAssessment::RemoveCreated => {
-                        self.host()
+                        self.io()
                             .remove_dir_all(destination)
                             .await
                             .map_err(|error| {
@@ -310,12 +308,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellSnapshotRecoveryAssessment::CleanupRollback => {
-                        self.host()
-                            .remove_dir_all(rollback)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("cleaning Shell snapshot rollback")
-                            })?;
+                        self.io().remove_dir_all(rollback).await.map_err(|error| {
+                            error.into_anyhow("cleaning Shell snapshot rollback")
+                        })?;
                         changed = true;
                     }
                     ShellSnapshotRecoveryAssessment::Blocked => {
@@ -362,7 +357,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         ShellRenderedFileRecoveryAssessment::Stable => {}
                         ShellRenderedFileRecoveryAssessment::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -371,13 +366,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRecoveryAssessment::RestoreReplaced => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.destination)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("removing replacement Shell cache file")
                                 })?;
-                            self.host()
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -386,7 +381,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRecoveryAssessment::RemoveCreated => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.destination)
                                 .await
                                 .map_err(|error| {
@@ -395,7 +390,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRecoveryAssessment::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.rollback)
                                 .await
                                 .map_err(|error| {
@@ -447,7 +442,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         ShellRenderedFileRemovalRecoveryAssessment::Stable => {}
                         ShellRenderedFileRemovalRecoveryAssessment::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -456,7 +451,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRemovalRecoveryAssessment::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.rollback)
                                 .await
                                 .map_err(|error| {
@@ -512,7 +507,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 {
                     ShellTreeRemovalRecoveryAssessment::Stable => {}
                     ShellTreeRemovalRecoveryAssessment::RestoreMoved => {
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -521,12 +516,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellTreeRemovalRecoveryAssessment::CleanupRollback => {
-                        self.host()
-                            .remove_dir_all(rollback)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("cleaning removed Shell snapshot rollback")
-                            })?;
+                        self.io().remove_dir_all(rollback).await.map_err(|error| {
+                            error.into_anyhow("cleaning removed Shell snapshot rollback")
+                        })?;
                         changed = true;
                     }
                     ShellTreeRemovalRecoveryAssessment::Blocked => {
@@ -589,7 +581,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     {
                         ShellProfileFileRecoveryAssessment::Stable => {}
                         ShellProfileFileRecoveryAssessment::RestoreWholeMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -598,13 +590,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::RestoreWholeReplaced => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.destination)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("removing replacement Shell profile")
                                 })?;
-                            self.host()
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -613,7 +605,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::RemoveWholeCreated => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.destination)
                                 .await
                                 .map_err(|error| {
@@ -624,17 +616,17 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         ShellProfileFileRecoveryAssessment::RestoreSentinel => {
                             if journal.restoring_sentinels.insert(file.destination.clone()) {
                                 save_shell_operation_journal(
-                                    self.host(),
+                                    &self.io(),
                                     &self.context().shine_dir,
                                     journal,
                                 )
                                 .await?;
                             }
-                            restore_shell_profile_sentinel(self.host(), file).await?;
+                            restore_shell_profile_sentinel(&self.io(), file).await?;
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.rollback)
                                 .await
                                 .map_err(|error| {
@@ -692,7 +684,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 {
                     ShellRenderedFileRecoveryAssessment::Stable => {}
                     ShellRenderedFileRecoveryAssessment::RestoreMoved => {
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -701,13 +693,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellRenderedFileRecoveryAssessment::RestoreReplaced => {
-                        self.host()
-                            .remove_file(destination)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("removing replacement Shell rendered file")
-                            })?;
-                        self.host()
+                        self.io().remove_file(destination).await.map_err(|error| {
+                            error.into_anyhow("removing replacement Shell rendered file")
+                        })?;
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -716,16 +705,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellRenderedFileRecoveryAssessment::RemoveCreated => {
-                        self.host()
-                            .remove_file(destination)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("removing created Shell rendered file")
-                            })?;
+                        self.io().remove_file(destination).await.map_err(|error| {
+                            error.into_anyhow("removing created Shell rendered file")
+                        })?;
                         changed = true;
                     }
                     ShellRenderedFileRecoveryAssessment::CleanupRollback => {
-                        self.host().remove_file(rollback).await.map_err(|error| {
+                        self.io().remove_file(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning Shell rendered-file rollback")
                         })?;
                         changed = true;
@@ -777,7 +763,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 {
                     ShellRenderedFileRemovalRecoveryAssessment::Stable => {}
                     ShellRenderedFileRemovalRecoveryAssessment::RestoreMoved => {
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -786,7 +772,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellRenderedFileRemovalRecoveryAssessment::CleanupRollback => {
-                        self.host().remove_file(rollback).await.map_err(|error| {
+                        self.io().remove_file(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning removed Shell rendered-file rollback")
                         })?;
                         changed = true;

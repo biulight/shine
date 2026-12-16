@@ -2,17 +2,17 @@
 
 use super::*;
 
-pub(super) fn finish_plan<H>(
+pub(super) async fn finish_plan<H: FileSystemObservationHost>(
     runtime: &CoreRuntime<H>,
     operation: LifecycleOperation,
     state: StateCapture,
     permissions: PermissionAccumulator,
     steps: Vec<PlanStepV1>,
 ) -> Result<PlanV1> {
-    finish_specialized_plan(runtime, operation.into(), state, permissions, steps)
+    finish_specialized_plan(runtime, operation.into(), state, permissions, steps).await
 }
 
-pub(super) fn finish_specialized_plan<H>(
+pub(super) async fn finish_specialized_plan<H: FileSystemObservationHost>(
     runtime: &CoreRuntime<H>,
     operation: PlanOperationV1,
     mut state: StateCapture,
@@ -34,11 +34,37 @@ pub(super) fn finish_specialized_plan<H>(
         &declared,
         uncomputable,
     );
+    check_plan_outputs(runtime, &mut plan).await;
     plan.filesystem_review = filesystem_review;
     plan.code_analysis = analysis;
     plan.author_capabilities = author;
     attach_code_boundaries(runtime, &mut plan, code_entries)?;
     Ok(plan)
+}
+
+pub(super) async fn check_plan_outputs<H: FileSystemObservationHost>(
+    runtime: &CoreRuntime<H>,
+    plan: &mut PlanV1,
+) {
+    if !plan
+        .steps
+        .iter()
+        .any(|step| step.action == PlanActionV1::Blocked)
+        && runtime
+            .check_reviewed_outputs(&plan.permissions.required)
+            .await
+            .is_err()
+    {
+        let target = plan
+            .steps
+            .first()
+            .map_or("shine", |s| s.target.as_str())
+            .to_owned();
+        plan.steps.push(
+            PlanStepV1::new(target, None::<String>, PlanActionV1::Blocked)
+                .with_diagnostic_code(crate::runtime::file_claims::STATE_RESERVED),
+        );
+    }
 }
 
 pub(super) fn attach_code_boundaries<H>(
@@ -226,24 +252,23 @@ pub(super) fn code_boundary_trust<H>(
             .into_iter()
             .find(|requirement| requirement.capability == capability)
     } else if let Some(value) = target.strip_prefix("shell/") {
-        value
-            .split_once('/')
-            .and_then(|(category_name, command_name)| {
-                let category = runtime
-                    .shell_categories(Some(category_name))
-                    .ok()?
-                    .into_iter()
-                    .next()?;
-                let file = category
-                    .files
-                    .iter()
-                    .find(|file| file.command_name == command_name)?;
-                runtime
-                    .shell_external_code_requirements(&category, file)
-                    .ok()?
-                    .into_iter()
-                    .find(|requirement| requirement.capability == capability)
-            })
+        if let Some((name, command)) = value.split_once('/')
+            && let Some(category) = runtime
+                .shell_categories_or_missing(Some(name))?
+                .into_iter()
+                .next()
+            && let Some(file) = category
+                .files
+                .iter()
+                .find(|file| file.command_name == command)
+        {
+            runtime
+                .shell_external_code_requirements(&category, file)?
+                .into_iter()
+                .find(|requirement| requirement.capability == capability)
+        } else {
+            None
+        }
     } else {
         None
     };

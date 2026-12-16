@@ -27,7 +27,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 None => {}
                 Some(true) => {
                     remove_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         false,
                         "failed to remove committed managed JSON rollback material",
@@ -52,7 +52,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             JsonRecoveryAssessment::NotStarted => {}
             JsonRecoveryAssessment::RestoreByMove => {
                 move_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     destination,
                     false,
@@ -61,13 +61,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .await?;
             }
             JsonRecoveryAssessment::RestoreKeys => {
-                restore_json_keys_from_rollback(self.host(), destination, rollback, managed_keys)
+                restore_json_keys_from_rollback(&self.io(), destination, rollback, managed_keys)
                     .await?;
             }
             JsonRecoveryAssessment::AlreadyRestored => {
                 if matches!(rollback_current, RecoveryFileObservation::Regular(_, _)) {
                     remove_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         false,
                         "failed to remove restored managed JSON rollback material",
@@ -77,7 +77,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             JsonRecoveryAssessment::RemoveCreatedFile => {
                 remove_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     destination,
                     false,
                     "failed to remove interrupted managed JSON file",
@@ -90,7 +90,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 };
                 let removed = remove_managed_json_bytes(&bytes, managed_keys)?;
                 write_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     destination,
                     &removed,
                     false,
@@ -99,7 +99,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .await?;
                 if let Some(mode) = mode {
                     set_app_managed_mode(
-                        self.host(),
+                        &self.io(),
                         destination,
                         mode,
                         false,
@@ -140,7 +140,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 None => {}
                 Some(true) => {
                     remove_app_removal_path(
-                        self.host(),
+                        &self.io(),
                         rollback,
                         false,
                         "failed to remove committed managed JSON removal rollback material",
@@ -168,15 +168,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         if !matching_previous_app_receipt(manifest, action) {
             manifest.upsert(previous_removed_app_receipt(action)?);
-            manifest
-                .save(self.host(), &self.context().shine_dir)
-                .await?;
+            manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         match assessment {
             JsonRecoveryAssessment::NotStarted => {}
             JsonRecoveryAssessment::RestoreByMove => {
                 move_app_removal_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     destination,
                     false,
@@ -185,12 +183,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .await?;
             }
             JsonRecoveryAssessment::RestoreKeys => {
-                restore_json_keys_from_rollback(self.host(), destination, rollback, managed_keys)
+                restore_json_keys_from_rollback(&self.io(), destination, rollback, managed_keys)
                     .await?;
             }
             JsonRecoveryAssessment::AlreadyRestored => {
                 remove_app_removal_path(
-                    self.host(),
+                    &self.io(),
                     rollback,
                     false,
                     "failed to remove restored managed JSON rollback material",

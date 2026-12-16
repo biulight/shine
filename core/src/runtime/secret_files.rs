@@ -16,6 +16,14 @@ pub type SecretFuture<'a> = std::pin::Pin<
 >;
 
 pub trait SecretFileProvider: SecretFileIo {
+    /// Review the entire selected batch before releasing any individual file.
+    fn preflight_decryption<'a>(
+        &'a self,
+        _requests: &'a [FileReleaseRequest],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn decrypt<'a>(&'a self, request: &'a FileReleaseRequest) -> SecretFuture<'a>;
 }
 

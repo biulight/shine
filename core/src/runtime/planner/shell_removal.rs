@@ -19,7 +19,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .filter(|entry| shell_entry_selected(entry, selection.as_ref()))
             .collect::<Vec<_>>();
-        self.plan_legacy_shell_removal(selection, manifest, planning)
+        let legacy_removals = self
+            .plan_legacy_shell_removal(selection, manifest, !selected_entries.is_empty(), planning)
             .await?;
         let selected_keys = selected_entries
             .iter()
@@ -51,7 +52,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
                 .await?;
             }
-            self.plan_shell_snapshot_removal(category, planning).await?;
+            self.plan_shell_snapshot_removal(category, manifest, &legacy_removals, planning)
+                .await?;
         }
         self.plan_shell_purge_roots(request, &cache_files, planning)
             .await

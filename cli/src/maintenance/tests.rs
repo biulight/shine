@@ -209,7 +209,7 @@ async fn invalidated_tickets_and_duplicate_workers_do_not_execute_probes() {
     f.run_worker(ticket).await.unwrap();
     assert_eq!(f.runs(), 0);
     let ticket = f.inspect(false, now()).await.worker.unwrap();
-    let guard = store::lock(&f.scope.root.join("worker.lock")).unwrap();
+    let guard = store::lock(&f.scope.config_dir, &f.scope.root.join("worker.lock")).unwrap();
     assert!(f.run_worker(ticket).await.is_err());
     assert_eq!(f.runs(), 0);
     drop(guard);

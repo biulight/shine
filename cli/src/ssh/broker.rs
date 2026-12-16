@@ -114,13 +114,13 @@ impl BrokerSession {
         }
         // Freeze the explicitly named ciphertext from the execution view before
         // switching to user policy. Never reselect a same-name personal secret.
+        // A later remote request must never start a local stdin prompt.
+        if mode == BrokerMode::Serve {
+            config.decryption_identities()?;
+        }
         let user;
         let config = if config.is_project_config() {
             user = config.matching_user_settings().await?;
-            anyhow::ensure!(
-                !config.project_overrides_age_identities() || mode != BrokerMode::Serve,
-                "legacy project identity override requires review before serving broker requests"
-            );
             &user
         } else {
             config

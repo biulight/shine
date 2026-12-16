@@ -14,7 +14,13 @@ pub(super) enum RuleEdit {
     Remove,
 }
 
-pub(super) async fn save_locked(path: &Path, command: &str, edit: RuleEdit) -> Result<()> {
+pub(super) async fn save_locked(
+    target: &crate::config::env_write::ConfigTarget,
+    path: &Path,
+    command: &str,
+    edit: RuleEdit,
+) -> Result<()> {
+    target.verify()?;
     let input = ConfigInput::capture(path).await?;
     if matches!(edit, RuleEdit::ProjectToggle { .. }) {
         let nearest = crate::config::find_project_config(&std::env::current_dir()?)?;
@@ -30,9 +36,9 @@ pub(super) async fn save_locked(path: &Path, command: &str, edit: RuleEdit) -> R
     }
     #[cfg(windows)]
     if input.contents.is_some() {
-        return crate::persist::write_profile_like(path, contents.as_bytes(), path).await;
+        return target.replace_existing(contents.as_bytes()).await;
     }
-    crate::persist::atomic_write_private(path, contents.as_bytes()).await
+    target.write(contents.into_bytes(), true).await
 }
 
 pub(super) fn render(

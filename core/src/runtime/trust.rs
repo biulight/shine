@@ -331,13 +331,51 @@ impl<H> CoreRuntime<H> {
         permissions: PermissionSetV1,
     ) -> Result<TrustRequirementV1> {
         let paths = paths.into_iter().collect::<BTreeSet<_>>();
+        if self.context().overlay_source == super::OverlaySource::Unverified
+            && paths.iter().any(|path| self.presets().is_overlay(path))
+        {
+            bail!(
+                "unverified managed overlay; review the Git source and run 'shine preset pull' before using its code"
+            );
+        }
+        let mut code_digest = self.presets().code_digest_v1(paths.iter().copied())?;
+        let mut development_source = development_source(self, paths.iter().copied())?;
+        if let Some(categories) = &self.context().implicit_cache_categories
+            && (target.starts_with("app/") || target.starts_with("shell/"))
+            && paths.iter().any(|path| {
+                self.presets()
+                    .origin(path)
+                    .is_some_and(|origin| origin.source_kind == PresetSourceKind::External)
+            })
+        {
+            let category = target
+                .strip_prefix("shell/")
+                .and_then(|_| target.rsplit_once('/'))
+                .map_or(target, |(category, _)| category);
+            if categories.contains(category) {
+                bail!(
+                    "implicit preset source may contain an old Shine cache; set SHINE_PRESETS to the intended source root and review the code again"
+                );
+            }
+            // Retired releases may have extracted categories no longer in
+            // today's bundle. Never transfer pre-migration or explicit grants.
+            let scoped = |value: crate::plan::SnapshotDigestV1| -> Result<_> {
+                let mut digest = crate::plan::SnapshotDigestV1::builder("shine.implicit-preset.v1");
+                digest.add_observation("identity", value.as_hex())?;
+                Ok(digest.finish())
+            };
+            code_digest = scoped(code_digest)?;
+            if let Some(source) = &mut development_source {
+                source.identity = scoped(source.identity)?;
+            }
+        }
         Ok(TrustRequirementV1 {
             target: target.to_string(),
             capability,
-            code_digest: self.presets().code_digest_v1(paths.iter().copied())?,
+            code_digest,
             permissions_declared,
             permissions,
-            development_source: development_source(self, paths.iter().copied())?,
+            development_source,
         })
     }
 }
@@ -357,7 +395,18 @@ fn development_source<'a, H>(
         let Some(root) = origin.category_root.as_ref() else {
             return Ok(None);
         };
-        sources.insert((origin.source_kind, root.clone()));
+        let root = if let Some(roots) = &runtime.context().development_roots {
+            let Some(category) = roots
+                .get(&origin.source_kind)
+                .and_then(|physical| super::preset::category_root(physical, path))
+            else {
+                return Ok(None);
+            };
+            category
+        } else {
+            root.clone()
+        };
+        sources.insert((origin.source_kind, root));
     }
     if sources.is_empty() {
         return Ok(None);
@@ -365,6 +414,11 @@ fn development_source<'a, H>(
     let mut builder = crate::plan::SnapshotDigestV1::builder("development-source");
     let mut labels = Vec::with_capacity(sources.len());
     for (index, (kind, root)) in sources.into_iter().enumerate() {
+        if kind == PresetSourceKind::Overlay
+            && let super::OverlaySource::Managed(identity) = runtime.context().overlay_source
+        {
+            builder.add_observation(format!("source:{index}:managed-git"), identity.as_hex())?;
+        }
         let kind = match kind {
             PresetSourceKind::Embedded => "embedded",
             PresetSourceKind::External => "external",

@@ -9,6 +9,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         category: &crate::runtime::ShellCategory,
         file: &crate::runtime::ShellFile,
         manifest: &ShellManifest,
+        snapshot: SharedSnapshotAssessment,
         planning: &mut ShellPlanning,
     ) -> Result<()> {
         let state = &mut planning.state;
@@ -60,6 +61,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .plan_shell_command_rendered(
                 ShellCommandSource {
                     canonical: &canonical,
+                    logical: &logical_source,
                     source: &source,
                     rendered: &rendered,
                     transforms: effective_transforms,
@@ -138,8 +140,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if action == PlanActionV1::Create && !all_launcher_resources_absent {
             action = PlanActionV1::Blocked;
         }
+        // Keep the command-local action unchanged. A shared replacement still
+        // delivers code, and an interrupted category upgrade may owe a receipt.
+        let shared_effect = match (action, snapshot) {
+            (PlanActionV1::None, SharedSnapshotAssessment::Replacing) => {
+                Some(("shared-category-code", PlanActionV1::Preserve))
+            }
+            (PlanActionV1::None, SharedSnapshotAssessment::Current(digest))
+                if entry.is_some_and(|e| !e.snapshot_receipt_current(desired_source, digest)) =>
+            {
+                Some(("snapshot-receipt", PlanActionV1::Update))
+            }
+            _ => None,
+        };
         if request.operation != LifecycleOperation::Uninstall
-            && action != PlanActionV1::None
+            && (action != PlanActionV1::None || shared_effect.is_some())
             && !self.shell_command_trusted(category, file)?
         {
             steps.push(
@@ -156,7 +171,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     },
                 ),
             );
-            permissions.merge(file_permissions);
+            if action != PlanActionV1::None {
+                permissions.merge(file_permissions);
+            }
+            return Ok(());
+        }
+        if let Some((resource, effect)) = shared_effect {
+            steps.push(PlanStepV1::new(&canonical, Some(resource), effect));
             return Ok(());
         }
         let first_time_creation = request.operation == LifecycleOperation::Install

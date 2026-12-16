@@ -326,7 +326,7 @@ shine env secret identity list
 | --- | --- |
 | `env list` / `get` / `explain` / `set` / `delete` | 查看、追踪覆盖来源（`explain`）、写入或删除 `[env]` / `shine.env.toml` 变量 |
 | `env run` | 仅向单次命令注入指定变量、工作区密钥或临时密钥文件 |
-| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | 管理透明命令包装器，自动为常用命令注入固定凭据 |
+| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | 管理命令包装器。自动注入已暂停 |
 | `env workspace init` / `export` | 从 `.env` 导入创建工作区，或将工作区导出为 `.env` / 解密文件 |
 | `env secret encrypt` / `decrypt` / `export` | 加密单个变量、输出解密值或生成 Shell 导出语句 |
 | `env secret seal` | 封存工作区中待加密的变量或加密文件组 |

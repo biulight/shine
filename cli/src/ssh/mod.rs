@@ -60,6 +60,7 @@ use crate::config::Config;
 use crate::env::{EnvConfig, parse_env_specs, secret_key};
 use crate::secret;
 use crate::theme;
+use crate::{env::workspace::file_groups::platform as native, persist::OutputPath};
 
 /// Grace period given to still-running per-connection transfer tasks to
 /// notice the (by now closed) `ssh` tunnel and finish their own cleanup
@@ -188,22 +189,82 @@ pub async fn handle_local_status() -> Result<()> {
 
 /// Owns session resources from the first setup step, including early errors.
 struct SshSession {
-    directory: PathBuf,
+    directory: OutputPath,
+    held: std::fs::File,
+    context: Option<std::fs::File>,
+    #[cfg(unix)]
+    socket: Option<(u64, u64)>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     connections: agent::ConnectionTasks,
 }
 
 impl SshSession {
-    async fn create(directory: PathBuf) -> Result<Self> {
-        tokio::fs::create_dir_all(directory.parent().context("SSH session has no parent")?).await?;
-        // Establish exclusive ownership before arming cleanup, even if a
-        // pre-existing entry happens to use the generated session identifier.
-        tokio::fs::create_dir(&directory).await?;
-        Ok(Self {
+    async fn create(directory: OutputPath) -> Result<Self> {
+        directory.verify()?;
+        let parent = directory
+            .resolved
+            .parent()
+            .context("SSH session has no parent")?;
+        tokio::fs::create_dir_all(parent).await?;
+        directory.verify()?;
+        // Only arm cleanup after exclusive creation and pin the directory across SSH.
+        std::fs::create_dir(&directory.resolved)?;
+        let held = native::open_directory(&directory.resolved)?;
+        let session = Self {
             directory,
+            held,
+            context: None,
+            #[cfg(unix)]
+            socket: None,
             listener_task: None,
             connections: agent::new_connection_tasks(),
-        })
+        };
+        session.verify()?;
+        Ok(session)
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.directory.verify()?;
+        let current = native::open_directory(&self.directory.resolved)?;
+        anyhow::ensure!(
+            native::directory_identity(&current)? == native::directory_identity(&self.held)?,
+            "SSH session directory changed"
+        );
+        Ok(())
+    }
+
+    fn child(&self, name: &str) -> Result<OutputPath> {
+        self.verify()?;
+        self.directory
+            .related(&self.directory.declared().join(name))
+    }
+
+    #[cfg(unix)]
+    fn socket_id(&self) -> Result<(u64, u64)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(self.child("local.sock")?.resolved)?;
+        anyhow::ensure!(meta.file_type().is_socket(), "SSH session socket changed");
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        self.verify()?;
+        if let Some(held) = self.context.take() {
+            let path = self.child("context.toml")?;
+            anyhow::ensure!(
+                native::path_identity(&path.resolved)? == native::identity(&held)?,
+                "SSH session context changed"
+            );
+            std::fs::remove_file(path.resolved)?;
+        }
+        #[cfg(unix)]
+        if let Some(id) = self.socket {
+            anyhow::ensure!(self.socket_id()? == id, "SSH session socket changed");
+            std::fs::remove_file(self.child("local.sock")?.resolved)?;
+        }
+        self.verify()?;
+        std::fs::remove_dir(&self.directory.resolved)?;
+        Ok(())
     }
 
     async fn shutdown(&mut self) {
@@ -223,12 +284,10 @@ impl Drop for SshSession {
         if let Ok(mut connections) = self.connections.try_lock() {
             connections.abort_all();
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.directory)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(error) = self.cleanup() {
             eprintln!(
                 "Warning: could not clean SSH session {}: {}",
-                crate::output::escape_controls(&self.directory.display().to_string()),
+                crate::output::escape_controls(&self.directory.declared().display().to_string()),
                 crate::output::escape_controls(&error.to_string())
             );
         }
@@ -257,7 +316,11 @@ pub async fn handle_ssh(
         host,
         remote_command,
     } = split_ssh_args(args)?;
-    let forwarded_env = resolve_forwarded_env(config, with, with_secret).await?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let session_dir = config.shine_dir().join("run").join("ssh").join(&session_id);
+    let output = (remote_shell != RemoteShell::Windows)
+        .then(|| OutputPath::new(config.shine_dir(), &session_dir))
+        .transpose()?;
 
     // Windows OpenSSH executes remote commands through cmd.exe by default.
     // Do not create the POSIX-only transfer channel there; the encoded
@@ -273,7 +336,7 @@ pub async fn handle_ssh(
         {
             bail!("SSH secret broker requires the POSIX remote shell mode");
         }
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let forwarded_env = resolve_forwarded_env(config, with, with_secret).await?;
         let local_theme = theme::resolve_local_terminal_theme_for_injection();
         let wrapped_command = build_windows_wrapped_remote_command(
             &session_id,
@@ -290,7 +353,6 @@ pub async fn handle_ssh(
         return finish_ssh_status(run_ssh_with_ctrl_c(&mut cmd).await?);
     }
 
-    let session_id = uuid::Uuid::new_v4().to_string();
     let token = uuid::Uuid::new_v4().to_string();
     let broker_session = broker::BrokerSession::prepare(
         config,
@@ -306,18 +368,25 @@ pub async fn handle_ssh(
     )
     .await?;
 
+    let forwarded_env = resolve_forwarded_env(config, with, with_secret).await?;
     // An interrupt during the local terminal query exits with SIGINT. Query
     // before creating session resources which would otherwise need cleanup.
     let local_theme = theme::resolve_local_terminal_theme_for_injection();
-    let session_dir = config.shine_dir().join("run").join("ssh").join(&session_id);
-    let mut session = SshSession::create(session_dir.clone())
+    let mut session = SshSession::create(output.context("missing SSH session output")?)
         .await
         .with_context(|| format!("creating {}", session_dir.display()))?;
     // The remote host is always assumed Linux/macOS (see module docs), so
     // its socket is always a Unix socket regardless of the local platform.
     let remote_sock = format!("/tmp/.shine-ssh-{session_id}.sock");
 
+    // Preserve the short declared spelling for Unix socket path limits.
+    #[cfg(unix)]
+    session.child("local.sock")?;
     let (listener, local_forward_target) = bind_local_listener(&session_dir).await?;
+    #[cfg(unix)]
+    {
+        session.socket = Some(session.socket_id()?);
+    }
     let session_local_dir = std::env::current_dir().context("reading current directory")?;
 
     // Reuse the interactive connection as a control master so the rsync/scp
@@ -331,12 +400,16 @@ pub async fn handle_ssh(
     };
 
     let context = std::sync::Arc::new(session_context::SessionContext {
+        state: config.shine_dir().to_owned(),
         host: host.clone(),
         ssh_options: ssh_options.clone(),
         local_dir: session_local_dir.clone(),
         control_path: control_options.clone(),
     });
-    context.save(&session_dir).await?;
+    let target = session.child("context.toml")?;
+    context.save(&target).await?;
+    session.verify()?;
+    session.context = Some(native::open_read(&target.resolved)?);
 
     session.listener_task = Some(tokio::spawn(listener.serve(
         token.clone(),
@@ -370,6 +443,10 @@ pub async fn handle_ssh(
     // Ctrl-C no longer kills us before we get a chance to clean up. The ssh
     // child is in the same foreground process group and receives SIGINT
     // independently; we still await its exit so we don't race it.
+    session.verify()?;
+    if control_options.is_some() {
+        session.child("ctl.sock")?;
+    }
     let status = run_ssh_with_ctrl_c_broker(&mut cmd, broker_session.as_deref()).await;
 
     // Stop accepting new connections, then give any still-running transfer
@@ -465,6 +542,7 @@ async fn resolve_forwarded_env(
         resolved.insert(spec.target, value.to_string());
     }
 
+    let mut selected = Vec::new();
     for spec in secret_specs {
         validate_forward_target(&spec.target, &mut targets)?;
         if spec.source.ends_with("_SECRET") {
@@ -477,10 +555,14 @@ async fn resolve_forwarded_env(
         let ciphertext = env
             .get(&encrypted)
             .with_context(|| format!("{encrypted} is not set in the active config [env]"))?;
+        selected.push((spec.target, encrypted, ciphertext));
+    }
+    secret::review_identities(config, selected.iter().map(|(_, _, text)| *text))?;
+    for (target, encrypted, ciphertext) in selected {
         let value = secret::decrypt_with_config(ciphertext, config)
             .await
             .with_context(|| format!("decrypting {encrypted}"))?;
-        resolved.insert(spec.target, value);
+        resolved.insert(target, value);
     }
 
     Ok(resolved)
@@ -546,7 +628,11 @@ mod tests {
             } else {
                 "session中文"
             });
-            let session = SshSession::create(directory.clone()).await.unwrap();
+            let session = SshSession::create(
+                OutputPath::new(directory.parent().unwrap(), &directory).unwrap(),
+            )
+            .await
+            .unwrap();
             tokio::fs::remove_dir(&directory).await.unwrap();
             tokio::fs::write(&directory, b"replacement").await.unwrap();
             drop(session);
@@ -576,11 +662,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirror_ssh_cleanup_preserves_replaced_directory_and_unknown_files() {
+        let root = crate::test_support::make_temp_dir("shine-session-identity").await;
+        let dir = root.join("session");
+        let session = SshSession::create(OutputPath::new(&root, &dir).unwrap())
+            .await
+            .unwrap();
+        std::fs::rename(&dir, root.join("saved")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("context.toml"), b"keep").unwrap();
+        assert!(session.verify().is_err());
+        drop(session);
+        assert_eq!(std::fs::read(dir.join("context.toml")).unwrap(), b"keep");
+        let ctx = root.join("context");
+        let mut session = SshSession::create(OutputPath::new(&root, &ctx).unwrap())
+            .await
+            .unwrap();
+        let path = ctx.join("context.toml");
+        std::fs::write(&path, b"owned").unwrap();
+        session.context = Some(native::open_read(&path).unwrap());
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        #[cfg(windows)]
+        std::fs::rename(&path, root.join("previous")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        drop(session);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        let other = root.join("other");
+        let session = SshSession::create(OutputPath::new(&root, &other).unwrap())
+            .await
+            .unwrap();
+        std::fs::write(other.join("extra"), b"user").unwrap();
+        drop(session);
+        assert_eq!(std::fs::read(other.join("extra")).unwrap(), b"user");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mirror_ssh_cleanup_rechecks_the_mirror_after_command_exit() {
+        let root = crate::test_support::make_temp_dir("shine-session-rebind").await;
+        let dir = root.join("session");
+        let session = SshSession::create(OutputPath::new(&root, &dir).unwrap())
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&dir, root.join("overlay")).unwrap();
+        drop(session);
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn session_creation_preserves_an_existing_directory() {
         let directory = crate::test_support::make_temp_dir("shine-session-collision").await;
         let keep = directory.join("keep");
         tokio::fs::write(&keep, b"user contents").await.unwrap();
-        assert!(SshSession::create(directory.clone()).await.is_err());
+        assert!(
+            SshSession::create(OutputPath::new(directory.parent().unwrap(), &directory).unwrap())
+                .await
+                .is_err()
+        );
         assert_eq!(tokio::fs::read(keep).await.unwrap(), b"user contents");
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }

@@ -21,13 +21,12 @@ pub async fn handle_init(yes: bool) -> Result<()> {
             escape_controls(&path.display().to_string())
         ))
     );
-    println!(
-        "{}",
-        colors::dim(&format!(
-            "presets_dir = {}",
-            escape_controls(&display_dir.display().to_string())
-        ))
-    );
+    if std::fs::symlink_metadata(path.with_file_name("shine.env.toml")).is_ok() {
+        println!(
+            "{}",
+            colors::dim("Existing shine.env.toml will participate in project Env resolution.")
+        );
+    }
     Ok(())
 }
 
@@ -35,7 +34,7 @@ fn confirm_init(dir: &std::path::Path) -> Result<bool> {
     use std::io::Write as _;
 
     print!(
-        "Initialize {} as the shine presets directory? [y/N] ",
+        "Create a Shine project configuration in {}? [y/N] ",
         escape_controls(&dir.display().to_string())
     );
     std::io::stdout().flush()?;

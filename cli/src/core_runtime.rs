@@ -8,9 +8,9 @@ use crate::config::Config;
 use anyhow::{Context, Result};
 use directories::BaseDirs;
 use shine_core::runtime::{
-    CoreRuntime, MissingPresetRoots, PresetSnapshot, PresetSnapshotRequest, PresetSnapshotSource,
-    RealHost, RuntimeContext, RuntimePlatform, capture_embedded_preset_snapshot,
-    capture_preset_snapshot_with_policy,
+    CoreRuntime, MissingPresetRoots, OverlaySource, PresetSnapshot, PresetSnapshotRequest,
+    PresetSnapshotSource, PresetSourceKind, RealHost, RuntimeContext, RuntimePlatform,
+    capture_embedded_preset_snapshot, capture_preset_snapshot_with_policy,
 };
 
 pub(crate) type ConfiguredFrontend = shine_core::frontend::FrontendService<RealHost>;
@@ -169,29 +169,92 @@ async fn from_config_with_preset_mode(
     overlay: Option<&std::path::Path>,
     missing: MissingPresetRoots,
 ) -> Result<CoreRuntime<RealHost>> {
-    let context = context_from_config(config, is_external_presets, overlay).await?;
-    let snapshot = capture_source(
+    let mut context = context_from_config(config, is_external_presets, overlay).await?;
+    let (snapshot, source) = capture_source(
+        config,
         &context.presets_dir,
         is_external_presets,
         context.overlay_dir.as_deref(),
         missing,
     )
     .await?;
+    source.bind(&mut context);
+    bind_code_sources(config, &mut context, &snapshot).await?;
     Ok(CoreRuntime::new(RealHost, context, snapshot))
 }
 
+async fn overlay_source(
+    config: &Config,
+    overlay: Option<&std::path::Path>,
+    missing: MissingPresetRoots,
+) -> Result<OverlaySource> {
+    let Some((url, branch, dir)) = config
+        .active_overlay_git_source()
+        .filter(|_| overlay.is_some())
+    else {
+        return Ok(OverlaySource::Local);
+    };
+    // Inventory and cleanup may need the installed receipts of a retired source.
+    match crate::git_pull::selected_source(url, branch, dir).await {
+        Err(_) if missing == MissingPresetRoots::Allow => Ok(OverlaySource::Unverified),
+        result => result,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CodeSources {
+    overlay: OverlaySource,
+    roots: std::collections::BTreeMap<PresetSourceKind, std::path::PathBuf>,
+}
+
+impl CodeSources {
+    fn bind(&self, context: &mut RuntimeContext) {
+        context.overlay_source = self.overlay;
+        context.development_roots = Some(self.roots.clone());
+    }
+}
+
 async fn capture_source(
+    config: &Config,
     presets_dir: &std::path::Path,
     external: bool,
     overlay: Option<&std::path::Path>,
     missing: MissingPresetRoots,
-) -> Result<PresetSnapshot> {
+) -> Result<(PresetSnapshot, CodeSources)> {
+    let sources = || async {
+        crate::git_pull::recovery::check_pending(config.shine_dir())?;
+        let binding = overlay_source(config, overlay, missing).await?;
+        let mut roots = std::collections::BTreeMap::new();
+        // A detached mirror can be inspected like a local directory, but its
+        // name can be reused by a different checkout without user intervention.
+        if external && let Ok(root) = config.check_manual_directory(presets_dir) {
+            roots.insert(PresetSourceKind::External, root);
+        }
+        if let Some(path) = overlay {
+            match binding {
+                OverlaySource::Managed(_) => {
+                    roots.insert(PresetSourceKind::Overlay, std::fs::canonicalize(path)?);
+                }
+                OverlaySource::Local => {
+                    if let Ok(root) = config.check_manual_directory(path) {
+                        roots.insert(PresetSourceKind::Overlay, root);
+                    }
+                }
+                OverlaySource::Unverified => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(CodeSources {
+            overlay: binding,
+            roots,
+        })
+    };
+    let before = sources().await?;
     let source = if external {
         PresetSnapshotSource::External(presets_dir.to_owned())
     } else {
         PresetSnapshotSource::Embedded(embedded_preset_files())
     };
-    capture_preset_snapshot_with_policy(
+    let snapshot = capture_preset_snapshot_with_policy(
         &RealHost,
         PresetSnapshotRequest {
             source,
@@ -199,11 +262,17 @@ async fn capture_source(
         },
         missing,
     )
-    .await
+    .await?;
+    anyhow::ensure!(
+        before == sources().await?,
+        "preset source changed while capturing presets"
+    );
+    Ok((snapshot, before))
 }
 
 /// The compatibility report precedes trust loading; carry its exact source into the query phase.
 pub(crate) struct UpdatePresets {
+    source: CodeSources,
     pub(crate) snapshot: PresetSnapshot,
     pub(crate) overlay: Option<std::path::PathBuf>,
     pub(crate) managed_roots: Vec<std::path::PathBuf>,
@@ -235,7 +304,8 @@ impl UpdatePresets {
             }
             managed_roots.push(mirror);
         }
-        let snapshot = capture_source(
+        let (snapshot, source) = capture_source(
+            config,
             &base,
             config.is_external_presets,
             overlay.as_deref(),
@@ -243,6 +313,7 @@ impl UpdatePresets {
         )
         .await?;
         Ok(Self {
+            source,
             snapshot,
             overlay,
             managed_roots,
@@ -250,14 +321,58 @@ impl UpdatePresets {
     }
 
     pub(crate) async fn frontend(&self, config: &Config) -> Result<ConfiguredFrontend> {
-        let context =
+        let mut context =
             context_from_config(config, config.is_external_presets, self.overlay.as_deref())
                 .await?;
+        self.source.bind(&mut context);
+        bind_code_sources(config, &mut context, &self.snapshot).await?;
         Ok(observing_frontend(
             config,
             CoreRuntime::new(RealHost, context, self.snapshot.clone()),
         ))
     }
+}
+
+async fn bind_code_sources(
+    config: &Config,
+    context: &mut RuntimeContext,
+    snapshot: &PresetSnapshot,
+) -> Result<()> {
+    if !config.allow_missing_presets_root {
+        return Ok(());
+    }
+    // App cache copies don't have physical receipts. Use the distribution's
+    // category names, including edited or partial copies. A retired Shell
+    // category can also be recognized by a receipt for a state-local script.
+    let categories = context
+        .implicit_cache_categories
+        .get_or_insert_with(Default::default);
+    for path in crate::presets::embedded_asset_paths("") {
+        if let Some((domain, tail)) = path.split_once('/')
+            && matches!(domain, "app" | "shell")
+            && let Some((category, _)) = tail.split_once('/')
+            && snapshot.contains_category(domain, category)
+        {
+            categories.insert(format!("{domain}/{category}"));
+        }
+    }
+    if snapshot.paths().any(|p| p.starts_with("shell/")) {
+        let manifest =
+            shine_core::runtime::ShellManifest::load(&RealHost, &context.shine_dir).await?;
+        let base = crate::persist::resolve_output_directory(&context.presets_dir)?;
+        for entry in manifest.entries {
+            if entry.mode == shine_core::runtime::ExternalShellMode::Snapshot
+                && (entry.source_path.starts_with(&context.presets_dir)
+                    || entry.source_path.parent().is_some_and(|p| {
+                        crate::persist::resolve_output_directory(p)
+                            .is_ok_and(|dir| dir.starts_with(&base))
+                    }))
+            {
+                categories.insert(format!("shell/{}", entry.category));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn context_from_config(
@@ -295,6 +410,9 @@ async fn context_from_config(
         self_uninstall_shell_profiles: config.defer_shell_loaders,
         external_shell_mode: config.external_shell_mode,
         is_external_presets,
+        implicit_cache_categories: Default::default(),
+        overlay_source: OverlaySource::Local,
+        development_roots: None,
         trust_grants: crate::trust::load_store(config).await?.grants,
         linux_split_dns_ready: systemd_resolved_stub_active(),
         running_as_admin: !RealHost::needs_unix_elevation(),

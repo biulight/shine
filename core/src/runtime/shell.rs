@@ -3,6 +3,7 @@ pub use metadata::shell_catalog_command_names;
 use metadata::{ShellCategoryToml, normalize_shell_metadata_source, shell_logical_path};
 pub(super) use metadata::{is_native_shell_script, validate_declared_shell_sources};
 mod cache;
+pub(super) use cache::CacheDecision;
 mod delivery;
 mod inspect;
 mod lifecycle;
@@ -418,6 +419,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub async fn install_shell_completion(&self, force: bool) -> Result<ShellCompletionReport> {
+        let mut outputs = self.context().shell_config_paths.clone();
+        outputs.push(super::managed_shell_profile_path(
+            &self.context().shine_dir,
+            self.context().shell,
+        ));
+        self.check_mirror_paths(&outputs).await?;
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         if self.shell_operation_journal_bytes().await?.is_some() {
@@ -511,7 +518,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 let roots = self.shell_managed_roots(&category.name, None);
                 let probe = unlink_managed_command_with_host(
-                    self.host(),
+                    &self.io(),
                     &self.context().bin_dir,
                     std::ffi::OsStr::new(&file.command_name),
                     &roots,
@@ -699,23 +706,6 @@ impl<H> CoreRuntime<H> {
             .collect()
     }
 
-    pub(in crate::runtime) fn shell_category_requires_rendering(
-        &self,
-        category: &ShellCategory,
-    ) -> bool {
-        category.files.iter().any(|file| {
-            !file.transforms.is_empty()
-                || self
-                    .presets()
-                    .get(&format!(
-                        "shell/{}/{}",
-                        category.name,
-                        shell_logical_path(&file.source_rel)
-                    ))
-                    .is_some_and(has_template_annotation)
-        })
-    }
-
     pub(in crate::runtime) fn validate_shell_snapshot(
         &self,
         categories: &[ShellCategory],
@@ -879,6 +869,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn prepare_shell_snapshots(
         &self,
         categories: &[ShellCategory],
+        manifest: &ShellManifest,
     ) -> Result<(BTreeSet<String>, usize)> {
         let mut transactional = BTreeSet::new();
         if !self.context().is_external_presets
@@ -886,77 +877,21 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         {
             return Ok((transactional, 0));
         }
-        // Only transformed categories need their sources materialized before rendering.
-        // A current untransformed tree must never fall through to direct replacement.
-        let mut transformed = Vec::new();
+        // Render from the captured source. All snapshot swaps and consumer
+        // receipt changes must share the same recovery journal.
         for category in categories {
-            if self.shell_category_requires_rendering(category) {
-                transformed.push(category);
-            } else if !self.shell_snapshot_current(&category.name).await? {
+            let current = self.shell_snapshot_current(&category.name).await?;
+            anyhow::ensure!(
+                self.verified_shell_snapshot(&category.name, manifest)
+                    .await?
+                    .is_some(),
+                "unverified Shell snapshot"
+            );
+            if !current {
                 transactional.insert(category.name.clone());
             }
         }
-        let mut changed = transactional.len();
-        for category in transformed {
-            let destination = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(&category.name);
-            if self.shell_snapshot_current(&category.name).await? {
-                continue;
-            }
-            let stage = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(format!(".{}-{}", category.name, uuid::Uuid::new_v4()));
-            for file in self.shell_snapshot_files(&category.name) {
-                let path = stage.join(&file.relative_path);
-                self.host()
-                    .write_atomic(&path, &file.bytes)
-                    .await
-                    .map_err(|error| error.into_anyhow("staging Shell snapshot"))?;
-                if file.executable {
-                    self.host().set_executable(&path).await.map_err(|error| {
-                        error.into_anyhow("setting Shell snapshot executable mode")
-                    })?;
-                }
-            }
-            let backup = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(format!(
-                    ".{}-backup-{}",
-                    category.name,
-                    uuid::Uuid::new_v4()
-                ));
-            let had_destination = match self.host().metadata(&destination).await {
-                Ok(_) => {
-                    self.host()
-                        .rename(&destination, &backup)
-                        .await
-                        .map_err(|error| error.into_anyhow("backing up prior Shell snapshot"))?;
-                    true
-                }
-                Err(error) if error.is_not_found() => false,
-                Err(error) => return Err(error.into_anyhow("inspecting Shell snapshot")),
-            };
-            if let Err(error) = self.host().rename(&stage, &destination).await {
-                if had_destination {
-                    let _ = self.host().rename(&backup, &destination).await;
-                }
-                return Err(error.into_anyhow("installing Shell snapshot"));
-            }
-            if had_destination {
-                self.host()
-                    .remove_dir_all(&backup)
-                    .await
-                    .map_err(|error| error.into_anyhow("removing prior Shell snapshot backup"))?;
-            }
-            changed += 1;
-        }
+        let changed = transactional.len();
         Ok((transactional, changed))
     }
 
@@ -964,14 +899,27 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         &self,
         categories: &[ShellCategory],
         scope: ShellManifestUpdateScope,
-    ) -> Result<()> {
-        let mut manifest =
+        before: &ShellManifest,
+        mut planned: ShellManifest,
+    ) -> Result<ShellManifest> {
+        let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let previous = manifest.clone();
+        anyhow::ensure!(
+            &manifest == before,
+            "Shell receipts changed before publication"
+        );
         let mut entries = Vec::new();
         for category in categories {
             for file in &category.files {
-                let entry = self.shell_manifest_entry(category, file).await?;
+                let mut entry = self.shell_manifest_entry(category, file).await?;
+                let reviewed = planned
+                    .find(&canonical_target(&entry))
+                    .context("missing planned Shell receipt")?;
+                entry.cache_helpers.clone_from(&reviewed.cache_helpers);
+                anyhow::ensure!(
+                    &entry == reviewed,
+                    "Shell source changed before receipt publication"
+                );
                 let spec = shell_link_spec_from_manifest_entry(&entry)?;
                 let mut current = true;
                 for resource in prepare_launcher_resources(&self.context().bin_dir, &spec) {
@@ -983,11 +931,14 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 entries.push(entry);
             }
         }
-        manifest.replace_selection(scope, categories, entries);
-        if manifest == previous {
-            return Ok(());
+        // Start with the reviewed sibling transitions. Only publish selected
+        // receipts whose installed sources and launchers passed the checks above.
+        planned.replace_selection(scope, categories, entries);
+        if &planned != before {
+            self.check_pending_shell_outputs().await?;
+            save_shell_manifest_with_host(&self.io(), &self.context().shine_dir, &planned).await?;
         }
-        save_shell_manifest_with_host(self.host(), &self.context().shine_dir, &manifest).await
+        Ok(planned)
     }
 
     async fn shell_manifest_entry(
@@ -1045,17 +996,33 @@ impl<H> CoreRuntime<H> {
         } else {
             ExternalShellMode::Snapshot
         };
-        Ok(delivery.into_receipt(&category.name, &file.command_name, mode, bytes))
+        let mut entry = delivery.into_receipt(&category.name, &file.command_name, mode, bytes);
+        if self.context().is_external_presets && mode == ExternalShellMode::Snapshot {
+            entry.snapshot_digest = Some(self.shell_snapshot_digest(&category.name)?);
+        }
+        Ok(entry)
     }
 }
 
 impl<H: FileSystemHost> CoreRuntime<H> {
+    pub(super) async fn check_live_shell_output(&self, target: &str) -> Result<()> {
+        let manifest =
+            load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        for entry in &manifest.entries {
+            if canonical_target(entry) == target && !entry.transforms.is_empty() {
+                self.check_mirror_paths(&[&entry.rendered_path]).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn render_live_shell(&self, target: &str) -> Result<()>
     where
         H: PrivilegedFileSystemHost,
     {
+        self.check_live_shell_output(target).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        let _guard = self.host().acquire_privileged_operation().await?;
+        let _guard = self.io().acquire_privileged_operation().await?;
         if self.shell_operation_journal_bytes().await?.is_some() {
             bail!("an interrupted Shell operation requires explicit recovery");
         }
@@ -1096,7 +1063,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         {
             return Ok(());
         }
-        self.host()
+        self.io()
             .write_atomic(&entry.rendered_path, &rendered)
             .await
             .map_err(|error| error.into_anyhow("writing live rendered shell source"))?;
@@ -1107,7 +1074,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .ok()
             .and_then(|metadata| metadata.unix_mode)
             .unwrap_or(0o755);
-        self.host()
+        self.io()
             .set_mode(&entry.rendered_path, mode)
             .await
             .map_err(|error| error.into_anyhow("setting live rendered shell mode"))?;
@@ -1121,7 +1088,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         let directories = self.shell_cleanup_dirs(removed);
         // Children sort after their ancestors. A concurrent insertion makes removal a no-op.
         for dir in directories.into_iter().rev() {
-            self.host()
+            self.io()
                 .remove_dir_if_empty(&dir)
                 .await
                 .map_err(|error| error.into_anyhow("removing empty Shell directory"))?;
@@ -1342,6 +1309,7 @@ pub(super) async fn prepare_shell_profile_files(
 
 #[derive(Debug)]
 pub(in crate::runtime) enum ShellFileOwner {
+    Mirror,
     App,
     Sys,
 }
@@ -1349,6 +1317,7 @@ pub(in crate::runtime) enum ShellFileOwner {
 impl ShellFileOwner {
     pub(in crate::runtime) fn diagnostic(&self) -> &'static str {
         match self {
+            Self::Mirror => super::file_claims::STATE_RESERVED,
             Self::App => "app_shell_profile_ownership_conflict",
             Self::Sys => "sys_shell_profile_ownership_conflict",
         }
@@ -1370,6 +1339,9 @@ impl ShellClaims {
     ) -> Result<Option<ShellFileOwner>> {
         if paths.is_empty() {
             return Ok(None);
+        }
+        if runtime.check_mirror_paths(paths).await.is_err() {
+            return Ok(Some(ShellFileOwner::Mirror));
         }
         let app = match &self.app {
             Some(claims) => claims,
@@ -1625,6 +1597,12 @@ pub fn parse_shell_lifecycle_target(target: &str) -> Result<ShellTarget<'_>> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShellManifestEntry {
+    /// Exact cache helpers written by Shine. No uninstall rights are implied.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cache_helpers: std::collections::BTreeMap<PathBuf, u64>,
+    /// Inventory of a shared installed external snapshot, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_digest: Option<crate::plan::SnapshotDigestV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

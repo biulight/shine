@@ -50,7 +50,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             RelocationRecoveryAssessment::NotStarted => {}
             RelocationRecoveryAssessment::RemoveDesired => {
                 remove_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     desired_destination,
                     *desired_requires_admin,
                     "failed to remove interrupted App relocation destination",
@@ -63,7 +63,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             } => {
                 if remove_desired {
                     remove_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         desired_destination,
                         *desired_requires_admin,
                         "failed to remove interrupted App relocation destination",
@@ -75,7 +75,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         .as_ref()
                         .expect("relocation backup restoration assessment");
                     move_app_managed_path(
-                        self.host(),
+                        &self.io(),
                         previous_destination,
                         &backup.path,
                         *previous_requires_admin,
@@ -84,7 +84,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .await?;
                 }
                 move_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     previous_rollback,
                     previous_destination,
                     *previous_requires_admin,
@@ -94,7 +94,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             RelocationRecoveryAssessment::RemoveCommittedRollback => {
                 remove_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     previous_rollback,
                     *previous_requires_admin,
                     "failed to remove committed App relocation rollback material",
@@ -150,7 +150,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         )? {
             JsonRelocationRecoveryAssessment::RemoveCommittedRollback => {
                 remove_app_managed_path(
-                    self.host(),
+                    &self.io(),
                     previous_rollback,
                     false,
                     "failed to remove committed managed JSON relocation rollback material",
@@ -169,7 +169,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 match desired_assessment {
                     JsonRecoveryAssessment::RemoveCreatedFile => {
                         remove_app_managed_path(
-                            self.host(),
+                            &self.io(),
                             desired_destination,
                             false,
                             "failed to remove interrupted managed JSON relocation destination",
@@ -182,7 +182,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         };
                         let removed = remove_managed_json_bytes(bytes, desired_managed_keys)?;
                         write_app_managed_path(
-                            self.host(),
+                            &self.io(),
                             desired_destination,
                             &removed,
                             false,
@@ -191,7 +191,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         .await?;
                         if let Some(mode) = mode {
                             set_app_managed_mode(
-                                self.host(),
+                                &self.io(),
                                 desired_destination,
                                 *mode,
                                 false,
@@ -211,7 +211,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 match previous_assessment {
                     Some(JsonRecoveryAssessment::RestoreByMove) => {
                         move_app_managed_path(
-                            self.host(),
+                            &self.io(),
                             previous_rollback,
                             previous_destination,
                             false,
@@ -221,7 +221,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     }
                     Some(JsonRecoveryAssessment::RestoreKeys) => {
                         restore_json_keys_from_rollback(
-                            self.host(),
+                            &self.io(),
                             previous_destination,
                             previous_rollback,
                             previous_managed_keys,
@@ -231,7 +231,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     Some(JsonRecoveryAssessment::AlreadyRestored) => {
                         if matches!(rollback, RecoveryFileObservation::Regular(_, _)) {
                             remove_app_managed_path(
-                                self.host(),
+                                &self.io(),
                                 previous_rollback,
                                 false,
                                 "failed to remove restored managed JSON relocation rollback material",

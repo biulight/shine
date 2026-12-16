@@ -361,8 +361,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                         // The matching ownership receipt must be durable
                         // before the executor is allowed to clear the
                         // operation journal.
-                        save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                        self.commit_app_managed_file_operation(&execution).await?;
+                        self.persist_app_operation(manifest, &execution).await?;
                     }
                 }
                 changed.insert(assessment.category.name.clone());
@@ -379,8 +378,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 if !request.dry_run {
                     manifest.upsert(app_entry(&assessment, hash, Some(backup.clone())));
                     if let Some(execution) = journal_execution {
-                        save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                        self.commit_app_managed_file_operation(&execution).await?;
+                        self.persist_app_operation(manifest, &execution).await?;
                     }
                 }
                 changed.insert(assessment.category.name.clone());
@@ -462,7 +460,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             changed,
         } = state;
         if !request.dry_run {
-            save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
             let hooks = self
                 .run_app_hooks(
                     AppHookRequest {

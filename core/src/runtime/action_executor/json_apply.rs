@@ -66,7 +66,7 @@ where
             bail!("managed JSON source does not match the action IR identity");
         }
         let action_id = action.action_id.clone();
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -131,10 +131,10 @@ where
         }
         let merged = merge_managed_json_bytes(original.as_deref(), source, &managed_keys)?;
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         if original.is_some() {
             move_app_managed_path(
-                self.host(),
+                &self.io(),
                 &destination,
                 &rollback,
                 false,
@@ -143,7 +143,7 @@ where
             .await?;
         }
         write_app_managed_path(
-            self.host(),
+            &self.io(),
             &destination,
             &merged,
             false,
@@ -152,7 +152,7 @@ where
         .await?;
         if let Some(mode) = original_mode {
             set_app_managed_mode(
-                self.host(),
+                &self.io(),
                 &destination,
                 mode,
                 false,
@@ -161,7 +161,7 @@ where
             .await?;
         }
         journal.mark_applied(&action_id)?;
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);
         Ok(AppOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,
@@ -227,7 +227,7 @@ where
         if !app_removal_plan_authorizes(plan, action, forced) {
             bail!("managed JSON removal was not described by the approved security Plan");
         }
-        let operation_guard = self.host().acquire_privileged_operation().await?;
+        let operation_guard = self.io().acquire_privileged_operation().await?;
         if load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .is_some()
@@ -262,9 +262,9 @@ where
         let removed = remove_managed_json_bytes(&original, &managed_keys)?;
         let action_id = action.action_id.clone();
         let mut journal = AppOperationJournalV1::new(action_ir, approval.clone());
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         move_app_managed_path(
-            self.host(),
+            &self.io(),
             &destination,
             &rollback,
             false,
@@ -272,7 +272,7 @@ where
         )
         .await?;
         write_app_managed_path(
-            self.host(),
+            &self.io(),
             &destination,
             &removed,
             false,
@@ -281,7 +281,7 @@ where
         .await?;
         if let Some(mode) = original_mode {
             set_app_managed_mode(
-                self.host(),
+                &self.io(),
                 &destination,
                 mode,
                 false,
@@ -290,7 +290,7 @@ where
             .await?;
         }
         journal.mark_applied(&action_id)?;
-        save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+        save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);
         Ok(AppOperationExecutionV1 {
             operation_id: journal.action_ir.operation_id,

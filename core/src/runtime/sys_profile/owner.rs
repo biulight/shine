@@ -155,7 +155,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
 impl<H: FileSystemHost> CoreRuntime<H> {
     pub async fn lock_account_sys_profile(&self) -> Result<PrivilegedOperationGuard> {
-        self.host()
+        self.io()
             .acquire_operation_lock(&self.context().home_dir.join(".shine/sys-profile.lock"))
             .await
     }
@@ -164,7 +164,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         if self.recorded_profile_owner_matches(os).await? == Some(true) {
             return Ok(false);
         }
-        self.host()
+        self.io()
             .write_atomic(
                 &self.sys_profile_owner_path(os),
                 &serde_json::to_vec(&self.account_config_identity().await?)?,

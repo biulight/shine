@@ -41,8 +41,7 @@ pub(super) fn read_minimal_config(content: &str) -> anyhow::Result<MinimalConfig
     toml::from_str(content).map_err(super::config_parse_error)
 }
 
-/// Anchor explicit paths before any child can change cwd. Leave an implicit
-/// home implicit: exporting it would switch the preset source in 2.x.
+/// Anchor explicit paths before any child can change cwd.
 ///
 /// # Safety
 /// Call only during single-threaded startup, before any concurrent environment access.
@@ -134,15 +133,10 @@ pub(crate) struct ReadOnlyRuntimePaths {
 /// Resolve the active runtime paths without initializing `Config` or writing
 /// any state. Only user settings participate in catalog and migration discovery.
 pub(crate) fn discover_runtime_paths_read_only() -> Result<ReadOnlyRuntimePaths> {
-    let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
+    let (default_shine_dir, _) = default_config_and_presets_dir()?;
     let global_dir = preliminary_shine_dir_from_env(&default_shine_dir);
     let global = read_minimal_config_file(&global_dir.join(GLOBAL_CONFIG_FILE))?;
-    resolve_read_only_paths(
-        &default_shine_dir,
-        &default_presets_dir,
-        &global_dir,
-        global,
-    )
+    resolve_read_only_paths(&default_shine_dir, &global_dir, global)
 }
 
 pub(crate) async fn discover_migration_paths() -> Result<ReadOnlyRuntimePaths> {
@@ -165,7 +159,6 @@ fn read_minimal_config_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T
 
 fn resolve_read_only_paths(
     default_shine_dir: &Path,
-    default_presets_dir: &Path,
     global_dir: &Path,
     global: Option<MinimalConfig>,
 ) -> Result<ReadOnlyRuntimePaths> {
@@ -173,25 +166,22 @@ fn resolve_read_only_paths(
         .as_ref()
         .and_then(|config| config.presets_dir.as_deref())
         .map(|path| resolve_config_path(path, global_dir));
-    let (global_shine_dir, global_presets_dir, global_source) = resolve_runtime_config_dirs(
-        default_shine_dir,
-        default_presets_dir,
-        global_presets.as_deref(),
-        false,
-    );
+    let (global_presets_dir, global_source) =
+        resolve_presets_dir(global_dir, default_shine_dir, global_presets.as_deref());
+    crate::git_pull::recovery::check_pending(global_dir)?;
     let global_overlay = match global {
         Some(config) if config.presets_overlay_dir.is_some() => config
             .presets_overlay_dir
             .map(|path| resolve_config_path(&path, global_dir)),
         Some(config) if config.presets_overlay_git.is_some() => {
-            let dir = global_shine_dir.join("overlay");
+            let dir = global_dir.join("overlay");
             super::Config::managed_overlay_present(&dir)?.then_some(dir)
         }
         _ => None,
     };
 
     Ok(ReadOnlyRuntimePaths {
-        shine_dir: global_shine_dir,
+        shine_dir: global_dir.to_owned(),
         presets_dir: global_presets_dir,
         presets_overlay_dir: global_overlay,
         preset_root: global_source,
@@ -211,47 +201,33 @@ impl PresetRoot {
     }
 }
 
-/// Resolve the runtime (shine_dir, presets_dir) pair.
-///
-/// Priority (highest first):
-///   1. SHINE_PRESETS selects an invocation source independent of cwd projects.
-///   2. SHINE_CONFIG_DIR keeps its state-local fallback pending ownership checks.
-///   3. `config_toml_presets` — presets_dir from active config `presets_dir` key
-///   4. defaults
-///
-/// Returns the state directory, preset directory, and source selection.
-pub(super) fn resolve_runtime_config_dirs(
-    default_shine_dir: &Path,
-    default_presets_dir: &Path,
-    config_toml_presets: Option<&Path>,
-    has_local_config: bool,
-) -> (PathBuf, PathBuf, PresetRoot) {
-    let state = config_dir_override();
-    let dir = state.as_deref().unwrap_or(default_shine_dir);
-    let presets_env = std::env::var("SHINE_PRESETS").ok();
-    let explicit = presets_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if state.is_some() && !has_local_config && explicit.is_none() {
-        return (
-            dir.to_owned(),
-            dir.join("presets"),
-            PresetRoot::StateDefault,
-        );
+fn invocation_presets() -> Option<PathBuf> {
+    let value = std::env::var("SHINE_PRESETS").ok()?;
+    let path = value.trim();
+    (!path.is_empty()).then(|| PathBuf::from(tilde_expand(path)))
+}
+
+/// Select the source for the runtime whose user config was read. Only compare
+/// physical paths for classification. Keep the original path for consumers.
+pub(super) fn resolve_presets_dir(
+    state: &Path,
+    default: &Path,
+    configured: Option<&Path>,
+) -> (PathBuf, PresetRoot) {
+    if let Some(path) = invocation_presets().or_else(|| configured.map(Path::to_owned)) {
+        return (path, PresetRoot::Explicit);
     }
-    if let Some(path) = explicit.or_else(|| config_toml_presets.and_then(Path::to_str)) {
-        return (
-            dir.to_owned(),
-            tilde_expand(path).into(),
-            PresetRoot::Explicit,
+    let is_default = state == default
+        || matches!(
+            (crate::persist::resolve_output_directory(state), crate::persist::resolve_output_directory(default)),
+            (Ok(a), Ok(b)) if a == b
         );
-    }
-    let cache = match state.as_ref() {
-        Some(root) => root.join("presets"),
-        None => default_presets_dir.to_owned(),
+    let root = if is_default {
+        PresetRoot::Embedded
+    } else {
+        PresetRoot::StateDefault
     };
-    (dir.to_owned(), cache, PresetRoot::Embedded)
+    (state.join("presets"), root)
 }
 
 #[cfg(test)]
@@ -293,7 +269,6 @@ mod tests {
         config_dir: Option<&str>,
         presets_env: Option<&str>,
         toml_presets: Option<&str>,
-        local: bool,
     ) -> (PathBuf, PathBuf, bool) {
         let _guard = env_lock();
         // SAFETY: the guard serializes these changes and restores the caller's environment.
@@ -308,12 +283,9 @@ mod tests {
                 }
             }
         }
-        let (state, presets, root) = resolve_runtime_config_dirs(
-            Path::new("/default"),
-            Path::new("/default/presets"),
-            toml_presets.map(Path::new),
-            local,
-        );
+        let default = Path::new("/default");
+        let state = preliminary_shine_dir_from_env(default);
+        let (presets, root) = resolve_presets_dir(&state, default, toml_presets.map(Path::new));
         (state, presets, root != PresetRoot::Embedded)
     }
 
@@ -331,23 +303,28 @@ mod tests {
             (None, env, configured, from_env),
             (state, None, None, from_state),
             (state, env, None, ("/state", "/env", true)),
-            (state, None, configured, from_state),
+            (state, None, configured, ("/state", "/configured", true)),
+            (state, env, configured, ("/state", "/env", true)),
+            (
+                Some("/default"),
+                None,
+                None,
+                ("/default", "/default/presets", false),
+            ),
+            (
+                Some("/default"),
+                None,
+                Some("/default/presets"),
+                ("/default", "/default/presets", true),
+            ),
         ] {
             let (state_dir, presets_dir, external) = expected;
             assert_eq!(
-                resolve_with_overrides(config_dir, presets_env, toml_presets, false),
+                resolve_with_overrides(config_dir, presets_env, toml_presets),
                 (state_dir.into(), presets_dir.into(), external),
                 "SHINE_CONFIG_DIR={config_dir:?}, SHINE_PRESETS={presets_env:?}, presets_dir={toml_presets:?}"
             );
         }
-    }
-
-    #[test]
-    fn local_config_keeps_shine_config_dir_as_state_only() {
-        assert_eq!(
-            resolve_with_overrides(Some("/state"), None, Some("/project"), true),
-            ("/state".into(), "/project".into(), true)
-        );
     }
 
     #[tokio::test]

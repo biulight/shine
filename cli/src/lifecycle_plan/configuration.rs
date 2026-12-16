@@ -29,6 +29,9 @@ impl ConfigurationCheck for Inputs {
         Box::pin(async move {
             // A managed checkout can appear for the first time without an Env file.
             if let Some((path, expected)) = &self.managed_overlay {
+                if let Some(state) = path.parent() {
+                    crate::git_pull::recovery::check_pending(state)?;
+                }
                 let present = Config::managed_overlay_present(path)?;
                 ensure!(
                     present == *expected,
@@ -73,6 +76,15 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
                     .any(|l| l.kind == EnvLayerKind::Overlay),
             )
         });
+    if let Some((dir, true)) = &managed_overlay
+        && Config::managed_overlay_present(&dir.join(".git"))?
+    {
+        // A relink or sync can reuse both the directory and identical Env bytes.
+        // The local Git config holds origin and the verified selector/commit.
+        let path = dir.join(".git/config");
+        let version = file_version(&ConfigInput::capture(&path).await?);
+        files.push((path, version));
+    }
     let inputs = Inputs {
         files,
         managed_overlay,
@@ -94,4 +106,26 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
         revision: revision.finish().as_hex(),
         inputs,
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn managed_overlay_pending_switch_invalidates_a_waiting_plan() {
+    let state = crate::test_support::make_temp_dir("waiting-plan").await;
+    let inputs = Inputs {
+        files: vec![],
+        managed_overlay: Some((state.join("overlay"), false)),
+    };
+    inputs.verify().await.unwrap();
+    // A killed switch can leave the mirror absent, just as it was at review.
+    std::fs::write(state.join(".shine-overlay-clone-switch.json"), b"{}").unwrap();
+    assert!(
+        inputs
+            .verify()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("shine preset pull")
+    );
+    std::fs::remove_dir_all(state).unwrap();
 }

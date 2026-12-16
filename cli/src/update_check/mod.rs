@@ -281,14 +281,12 @@ async fn store_rate_limit_cache(
 }
 
 async fn write_cache(cache_path: &Path, cache: &UpdateCache) -> Result<()> {
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create update cache dir {}", parent.display()))?;
-    }
-
+    let state = cache_path.parent().context("missing cache directory")?;
+    let output = crate::persist::OutputPath::new(state, cache_path)
+        .with_context(|| format!("failed to create update cache dir {}", state.display()))?;
     let encoded = serde_json::to_vec_pretty(&cache).context("failed to serialize update cache")?;
-    fs::write(cache_path, encoded)
+    output
+        .write(encoded, true, false)
         .await
         .context("failed to write update cache")?;
     Ok(())
@@ -354,7 +352,10 @@ async fn guard_rate_limit_cooldown(
 /// rather than reading a stale "update required" entry left behind by a failed upgrade.
 pub async fn invalidate_update_cache(config: &Config) {
     let cache_path = config.shine_dir().join(UPDATE_CACHE_FILE);
-    if let Err(e) = fs::remove_file(&cache_path).await
+    let Ok(output) = crate::persist::OutputPath::new(config.shine_dir(), &cache_path) else {
+        return;
+    };
+    if let Err(e) = fs::remove_file(&output.resolved).await
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!(
