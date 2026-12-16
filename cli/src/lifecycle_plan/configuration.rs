@@ -62,7 +62,17 @@ impl ConfigurationCheck for Inputs {
     }
 }
 
-pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
+// Live uses the same user inputs, without computing a plan revision or
+// rereading the preset tree. Core verifies them under both render locks.
+pub(crate) async fn live_render_check(config: &Config) -> Result<Box<dyn ConfigurationCheck>> {
+    let mut inputs = capture_inputs(config).await?;
+    let state = std::path::absolute(config.shine_dir())?;
+    let identity = crate::persist::resolve_output_directory(&state)?;
+    inputs.roots.push((state, identity));
+    Ok(Box::new(inputs))
+}
+
+async fn capture_inputs(config: &Config) -> Result<Inputs> {
     let mut files = config
         .config_inputs
         .iter()
@@ -114,11 +124,16 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let inputs = Inputs {
+    Ok(Inputs {
         files,
         roots,
         managed_overlay,
-    };
+    })
+}
+
+pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
+    let active = config.config_path();
+    let inputs = capture_inputs(config).await?;
     inputs.verify().await?;
 
     let mut revision = SnapshotDigestV1::builder("shine-cli-config-v1");

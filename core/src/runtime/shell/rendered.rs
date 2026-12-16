@@ -67,7 +67,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     // Only Live invocation may retain an equivalent spelling of the installation root.
     // Deletion, transaction and recovery paths always use validate_shell_output above.
-    pub(super) async fn validate_live_output(&self, entry: &ShellManifestEntry) -> Result<()> {
+    pub(in crate::runtime) async fn validate_live_output(
+        &self,
+        entry: &ShellManifestEntry,
+        manifest: &ShellManifest,
+    ) -> Result<Option<crate::runtime::FileMetadata>> {
+        use crate::install::manifest::claim_key;
         use crate::runtime::file_claims::{SHELL_OUTPUT, directory_identity};
         let state = &self.context().shine_dir;
         let mut recorded = state.as_path();
@@ -95,40 +100,196 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 recorded = root;
             }
         }
-        if entry.runtime == "bun"
-            && entry
-                .source_path
+        // Both launch routes use the recorded preset root, not the caller's
+        // selection. Only that root may contain aliases or parent components.
+        let relative = entry
+            .rendered_path
+            .strip_prefix(recorded.join(SHELL_OUTPUT))?;
+        let suffix = Path::new("shell").join(relative);
+        if !entry.source_path.is_absolute()
+            || !entry.rendered_path.is_absolute()
+            || !relative.starts_with(&entry.category)
+            || relative.components().count() < 2
+            || !relative
                 .components()
-                .any(|c| c == std::path::Component::ParentDir)
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || !entry.source_path.ends_with(&suffix)
         {
-            // The caller may have no SHINE_PRESETS or a different one. The source
-            // root is the installation's recorded prefix before shell/<category>/... .
-            let relative = entry
-                .rendered_path
-                .strip_prefix(recorded.join(SHELL_OUTPUT))?;
-            let suffix = Path::new("shell").join(relative);
-            if !relative.starts_with(&entry.category)
-                || !relative
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-                || !entry.source_path.ends_with(&suffix)
+            bail!("invalid recorded Live Shell source");
+        }
+        let root = entry
+            .source_path
+            .ancestors()
+            .nth(suffix.components().count())
+            .context("invalid recorded Live Shell source root")?;
+        let expected = directory_identity(self.host(), root).await?.join(&suffix);
+        if !root.is_absolute()
+            || directory_identity(self.host(), &entry.source_path).await? != expected
+        {
+            bail!("redirected recorded Live Shell source");
+        }
+        let output = self
+            .validate_shell_output_at(recorded, &entry.rendered_path, None)
+            .await?;
+        // Command aliases may share one file, but a Live call cannot replace
+        // a snapshot or another source's rendering.
+        let destination = directory_identity(self.host(), recorded)
+            .await?
+            .join(SHELL_OUTPUT)
+            .join(relative);
+        let key = claim_key(&destination);
+        if key == claim_key(&expected) {
+            bail!("Live Shell output cannot replace its own source");
+        }
+        for peer in self
+            .rendered_consumers(manifest, &entry.rendered_path)
+            .await?
+        {
+            if peer.mode != ExternalShellMode::Live
+                || peer.transforms != entry.transforms
+                || (peer.source_path != entry.source_path
+                    && directory_identity(self.host(), &peer.source_path).await? != expected)
             {
-                bail!("invalid recorded Live Shell source");
-            }
-            let root = entry
-                .source_path
-                .ancestors()
-                .nth(suffix.components().count())
-                .context("invalid recorded Live Shell source root")?;
-            let expected = directory_identity(self.host(), root).await?.join(&suffix);
-            if !root.is_absolute()
-                || directory_identity(self.host(), &entry.source_path).await? != expected
-            {
-                bail!("redirected recorded Live Shell source");
+                bail!("conflicting receipts for shared Live Shell output");
             }
         }
-        self.validate_shell_output_at(recorded, &entry.rendered_path, None)
-            .await?;
+        if crate::runtime::launcher::UnrecordedLaunchers::default()
+            .consumes(
+                self.host(),
+                &self.context().bin_dir,
+                manifest,
+                &entry.rendered_path,
+                None,
+            )
+            .await?
+        {
+            bail!("unrecorded launcher uses the shared Shell output");
+        }
+        Ok(output)
+    }
+
+    // An untransformed command records a possible rendered path, but its
+    // launcher reads the original script. Removal keeps its own stricter rules.
+    pub(in crate::runtime) async fn rendered_consumers<'a>(
+        &self,
+        manifest: &'a ShellManifest,
+        output: &Path,
+    ) -> Result<Vec<&'a ShellManifestEntry>> {
+        use crate::{install::manifest::claim_key, runtime::file_claims::directory_identity};
+        let mut consumers = Vec::new();
+        let mut physical = None;
+        let name = claim_key(Path::new(
+            output.file_name().context("missing rendered filename")?,
+        ));
+        for peer in manifest.entries.iter().filter(|e| !e.transforms.is_empty()) {
+            if peer.rendered_path != output {
+                if !peer
+                    .rendered_path
+                    .file_name()
+                    .is_some_and(|n| claim_key(Path::new(n)) == name)
+                {
+                    continue;
+                }
+                if physical.is_none() {
+                    physical = Some(claim_key(&directory_identity(self.host(), output).await?));
+                }
+                if physical.as_ref()
+                    != Some(&claim_key(
+                        &directory_identity(self.host(), &peer.rendered_path).await?,
+                    ))
+                {
+                    continue;
+                }
+            }
+            consumers.push(peer);
+        }
+        Ok(consumers)
+    }
+
+    pub(in crate::runtime) fn same_rendering(
+        &self,
+        peer: &ShellManifestEntry,
+        source: &Path,
+        transforms: &[String],
+    ) -> bool {
+        let mode = if self.context().is_external_presets {
+            self.context().external_shell_mode
+        } else {
+            ExternalShellMode::Snapshot
+        };
+        peer.mode == mode && peer.source_path == source && peer.transforms == transforms
+    }
+
+    pub(in crate::runtime) async fn check_rendered_deployment(
+        &self,
+        categories: &[ShellCategory],
+        manifest: &ShellManifest,
+        replacements: &[ShellRenderedFileReplacement],
+    ) -> Result<()> {
+        let mut unrecorded = crate::runtime::launcher::UnrecordedLaunchers::default();
+        for category in categories {
+            for file in &category.files {
+                let logical = format!(
+                    "shell/{}/{}",
+                    category.name,
+                    shell_logical_path(&file.source_rel)
+                );
+                let desired = self
+                    .presets()
+                    .get(&logical)
+                    .context("missing Shell source")?;
+                let layout = self.shell_source_layout(&category.name, file, desired);
+                if layout.transforms.is_empty() {
+                    continue;
+                }
+                if unrecorded
+                    .consumes(
+                        self.host(),
+                        &self.context().bin_dir,
+                        manifest,
+                        &layout.rendered,
+                        Some(category),
+                    )
+                    .await?
+                {
+                    bail!("unrecorded launcher uses the shared Shell output");
+                }
+                let replacing = replacements
+                    .iter()
+                    .any(|item| item.destination == layout.rendered);
+                for peer in self.rendered_consumers(manifest, &layout.rendered).await? {
+                    if peer.category == category.name
+                        && category
+                            .files
+                            .iter()
+                            .any(|f| f.command_name == peer.command)
+                    {
+                        continue;
+                    }
+                    if replacing || !self.same_rendering(peer, &layout.source, &layout.transforms) {
+                        bail!("shared Shell rendering requires category review");
+                    }
+                }
+                if self.context().is_external_presets
+                    && self.context().external_shell_mode == ExternalShellMode::Live
+                {
+                    let metadata =
+                        self.host().metadata(&layout.source).await.map_err(|e| {
+                            e.into_anyhow("inspecting Live Shell deployment source")
+                        })?;
+                    if metadata.kind != FileKind::File
+                        || self
+                            .host()
+                            .read(&layout.source)
+                            .await
+                            .map_err(|e| e.into_anyhow("reading Live Shell deployment source"))?
+                            != desired
+                    {
+                        bail!("Live Shell source changed before publication");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

@@ -155,7 +155,13 @@ pub(crate) struct ShellProfilePreparedFile {
     pub desired_block_hash: Option<u64>,
 }
 
+pub(crate) struct ShellDeploymentReview<'a> {
+    pub before: &'a ShellManifest,
+    pub categories: &'a [super::ShellCategory],
+}
+
 pub(crate) struct ShellSharedReplacements<'a> {
+    pub deployment: Option<ShellDeploymentReview<'a>>,
     pub caches: &'a [ShellCacheReplacement],
     pub snapshots: &'a [ShellSnapshotReplacement],
     pub rendered_files: &'a [ShellRenderedFileReplacement],

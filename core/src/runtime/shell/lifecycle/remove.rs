@@ -256,6 +256,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let shell_execution = if let Some(approval) = approval {
             self.reconcile_shell_launchers_approved(
                 ShellSharedReplacements {
+                    deployment: None,
                     caches: &[],
                     snapshots: &[],
                     rendered_files: &[],

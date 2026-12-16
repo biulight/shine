@@ -575,7 +575,12 @@ async fn probe_launcher_parts(
                 PreparedLauncherResource::File {
                     destination: path.clone(),
                     bytes,
-                    unix_mode: metadata.unix_mode.map(|mode| mode & 0o777),
+                    // Windows companions have no Unix mode in the receipt.
+                    // A synthetic host can still report one.
+                    unix_mode: metadata
+                        .unix_mode
+                        .filter(|_| cfg!(unix))
+                        .map(|mode| mode & 0o777),
                 },
             )
         } else {
@@ -671,6 +676,100 @@ fn managed_relative_target(target: &Path, managed_root: &Path, bin_dir: &Path) -
         .strip_prefix(managed_root)
         .ok()
         .map(Path::to_path_buf)
+}
+
+// An installed launcher can outlive both its receipt and its catalog entry.
+// Inspect one bin level once per planning or publication boundary. Either
+// Windows companion can veto a write. Neither authorizes a mutation.
+#[derive(Default)]
+pub(super) struct UnrecordedLaunchers(Option<Vec<(OsString, PathBuf)>>);
+
+impl UnrecordedLaunchers {
+    pub(super) async fn consumes(
+        &mut self,
+        host: &impl FileSystemObservationHost,
+        bin: &Path,
+        manifest: &super::ShellManifest,
+        output: &Path,
+        selected: Option<&super::ShellCategory>,
+    ) -> Result<bool> {
+        use super::file_claims::directory_identity;
+        use crate::install::manifest::claim_key;
+        if self.0.is_none() {
+            let mut targets = Vec::new();
+            let paths = match host.read_dir(bin).await {
+                Ok(paths) => paths,
+                Err(e) if e.is_not_found() => Vec::new(),
+                Err(e) => return Err(e.into_anyhow("checking installed Shell launchers")),
+            };
+            let recorded = manifest
+                .entries
+                .iter()
+                .map(|e| claim_key(Path::new(&e.command)))
+                .collect::<HashSet<_>>();
+            for path in paths {
+                #[cfg(windows)]
+                if !path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case(OsStr::new("cmd"))
+                        || e.eq_ignore_ascii_case(OsStr::new("ps1"))
+                }) {
+                    continue;
+                }
+                let Some(name) = (if cfg!(windows) {
+                    path.file_stem()
+                } else {
+                    path.file_name()
+                }) else {
+                    continue;
+                };
+                if recorded.contains(&claim_key(Path::new(name))) {
+                    continue;
+                }
+                let meta = match host.metadata(&path).await {
+                    Ok(m) => m,
+                    // Sockets, FIFOs and devices cannot be managed launchers.
+                    Err(e) if e.is_not_found() || e.is_unsupported() => continue,
+                    Err(e) => return Err(e.into_anyhow("inspecting unrecorded launcher")),
+                };
+                let target = match meta.kind {
+                    FileKind::Directory => continue,
+                    FileKind::Symlink => host
+                        .read_link(&path)
+                        .await
+                        .map_err(|e| e.into_anyhow("reading unrecorded link"))?,
+                    FileKind::File => {
+                        let bytes = host
+                            .launcher_header(&path)
+                            .await
+                            .map_err(|e| e.into_anyhow("reading unrecorded launcher"))?;
+                        let text = String::from_utf8_lossy(&bytes);
+                        let Some(target) = shim_target_from_content(&text)
+                            .filter(|_| has_shim_managed_marker(&text))
+                        else {
+                            continue;
+                        };
+                        target
+                    }
+                };
+                targets.push((name.to_owned(), bin.join(target)));
+            }
+            self.0 = Some(targets);
+        }
+        let Some(targets) = self.0.as_ref().filter(|v| !v.is_empty()) else {
+            return Ok(false);
+        };
+        let destination = claim_key(&directory_identity(host, output).await?);
+        for (name, target) in targets {
+            if selected.is_some_and(|c| c.files.iter().any(|f| OsStr::new(&f.command_name) == name))
+            {
+                continue;
+            }
+            if claim_key(&directory_identity(host, target).await?) == destination {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 pub(super) enum SnapshotDependency {

@@ -93,9 +93,9 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/app/refresh_selection.rs` | Shared pure generated-file selection and exact receipt admission for planning and execution; each caller retains fresh capture and error ordering |
 | `core/src/runtime/app/cache.rs` | Cache boundaries and per-category cleanup scopes for App planning |
 | `core/src/runtime/app/upgrade.rs` | Upgrade phases under the lifecycle lock; typed unjournaled/update/relocation completion retains transaction guards through receipt save and commit |
-| `core/src/runtime/shell_launch.rs` | Installed-receipt Live Bun preparation under the operation lock; typed launch description |
+| `core/src/runtime/shell_launch.rs` | Shared locked Live rendering for Native and Bun, plus the typed Bun launch description |
 | `core/src/runtime/app_metadata.rs` | App snapshot parsing and effective destinations, including legacy `shine-dest` compatibility and shared parent-component rejection |
-| `core/src/runtime/shell.rs` | Shell models, lifecycle entry points, source-scoped Bun dependency policy, live render, launcher, cache, profile, and manifest helpers |
+| `core/src/runtime/shell.rs` | Shell models, lifecycle entry points, source-scoped Bun dependency policy, launcher, cache, profile, and manifest helpers |
 | `core/src/runtime/profile.rs` | Shell profile rendering, sentinel handling and runtime-scoped mutation helpers; rendering tests live here, CLI mutation regressions enter approved lifecycle/completion owners |
 | `core/src/runtime/shell/metadata.rs` | Snapshot-only metadata parsing, descriptions, explicit declarations, native discovery and platform/source admission; production owner for migrated description/discovery tests; no Host required |
 | `core/src/runtime/shell/inspect.rs` | Observation-only Shell inspection orchestration, per-command evidence, pure changes/status projection and receipt-only records |

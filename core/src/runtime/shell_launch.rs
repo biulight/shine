@@ -1,6 +1,7 @@
 //! Invocation-time preparation, separate from approved installation mutations.
 use super::shell::{
-    canonical_target, load_shell_manifest_with_host, shell_link_spec_from_manifest_entry,
+    ShellManifestEntry, canonical_target, load_shell_manifest_with_host,
+    shell_link_spec_from_manifest_entry,
 };
 use super::{BunDependencyMode, CoreRuntime, FileKind, FileSystemHost, PrivilegedFileSystemHost};
 use anyhow::{Context, Result, bail};
@@ -33,6 +34,31 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     /// Capture and render one receipt while holding the lifecycle operation lock.
     /// The returned description owns no lock, configuration values, or runtime.
     pub async fn prepare_live_bun_launch(&self, target: &str) -> Result<LiveBunLaunch> {
+        self.with_live_render(target, |entry| {
+            if entry.runtime != "bun" || entry.needs_source {
+                bail!("installed command is not a transformed Live Bun command");
+            }
+            let spec = shell_link_spec_from_manifest_entry(entry)?;
+            Ok(LiveBunLaunch {
+                script: entry.rendered_path.clone(),
+                dependencies: spec.bun_dependencies,
+                env: entry.env.clone(),
+            })
+        })
+        .await
+    }
+
+    pub async fn render_live_shell(&self, target: &str) -> Result<()> {
+        self.with_live_render(target, |_| Ok(())).await
+    }
+
+    // The legacy renderer also serves historical two-step Bun launchers.
+    // Prepare the caller's result from the exact receipt before any publication.
+    async fn with_live_render<T>(
+        &self,
+        target: &str,
+        prepare: impl FnOnce(&ShellManifestEntry) -> Result<T>,
+    ) -> Result<T> {
         validate_live_shell_target(target)?;
         self.check_live_shell_output(target).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
@@ -40,6 +66,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if self.shell_operation_journal_bytes().await?.is_some() {
             bail!("an interrupted Shell operation requires explicit recovery");
         }
+        self.verify_configuration().await?;
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let mut entries = manifest
@@ -52,22 +79,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if entries.next().is_some() {
             bail!("duplicate installed Shell target");
         }
-        if entry.mode != super::ExternalShellMode::Live
-            || entry.runtime != "bun"
-            || entry.transforms.is_empty()
-            || entry.needs_source
-        {
-            bail!("installed command is not a transformed Live Bun command");
+        if entry.mode != super::ExternalShellMode::Live {
+            bail!("shell command is not installed in live mode: {target}");
         }
-        let spec = shell_link_spec_from_manifest_entry(entry)?;
+        if entry.transforms.is_empty() {
+            bail!("installed Live command has no rendering step");
+        }
+        let result = prepare(entry)?;
         crate::install::transforms::validate(&entry.transforms)?;
         crate::env::validate_shell_env_targets(
             &crate::env::parse_env_specs(&entry.env)?,
             self.context().platform,
         )?;
-        if !entry.source_path.is_absolute() || !entry.rendered_path.is_absolute() {
-            bail!("invalid recorded Live Shell source or rendered path");
-        }
+        let output = self.validate_live_output(entry, &manifest).await?;
         let source = self
             .host()
             .metadata(&entry.source_path)
@@ -76,12 +100,50 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if source.kind != FileKind::File {
             bail!("Live Shell source must be a regular file");
         }
-        self.render_live_shell_entry(entry, target).await?;
-        Ok(LiveBunLaunch {
-            script: entry.rendered_path.clone(),
-            dependencies: spec.bun_dependencies,
-            env: entry.env.clone(),
-        })
+        let bytes = self
+            .host()
+            .read(&entry.source_path)
+            .await
+            .map_err(|error| error.into_anyhow("reading live source"))?;
+        let rendered =
+            crate::install::apply_transforms(&entry.transforms, &bytes, &self.context().env)
+                .with_context(|| format!("live transform failed for {target}"))?;
+        let path = &entry.rendered_path;
+        if let Some(current) = output {
+            let previous = self
+                .host()
+                .read(path)
+                .await
+                .map_err(|error| error.into_anyhow("reading live rendered shell source"))?;
+            if previous == rendered {
+                if let Some(mode) = source.unix_mode
+                    && !super::shell_action_executor::shell_unix_modes_match(
+                        current.unix_mode,
+                        Some(mode),
+                    )
+                {
+                    self.io()
+                        .set_mode(path, mode)
+                        .await
+                        .map_err(|error| error.into_anyhow("setting live rendered shell mode"))?;
+                }
+                return Ok(result);
+            }
+            self.host()
+                .replace_live_rendered_file(
+                    &self.context().shine_dir,
+                    path,
+                    &rendered,
+                    source.unix_mode,
+                )
+                .await
+        } else {
+            self.host()
+                .create_rendered_file(&self.context().shine_dir, path, &rendered, source.unix_mode)
+                .await
+        }
+        .context("writing live rendered shell source")?;
+        Ok(result)
     }
 }
 
@@ -128,7 +190,7 @@ mod tests {
             category: "demo".into(),
             command: "run".into(),
             mode: super::super::ExternalShellMode::Live,
-            source_path: root.join("external/run.ts"),
+            source_path: root.join("external/shell/demo/run.ts"),
             rendered_path: context.shine_dir.join("rendered/shell/demo/run.ts"),
             runtime: "bun".into(),
             bun_dependencies: None,
@@ -209,6 +271,126 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stage45_native_render_requires_a_unique_live_receipt() {
+        let (runtime, mut entry) = fixture();
+        entry.runtime = "native".into();
+        entry.source_path.set_file_name("run.sh");
+        entry.rendered_path.set_file_name("run.sh");
+        runtime
+            .host()
+            .put_file(&entry.source_path, b"@@VALUE@@".to_vec());
+        entry.env.clear();
+        entry.launcher_format = Some("runtime-bound-v1".into());
+        save(&runtime, vec![entry.clone(), entry.clone()]).await;
+        let before = effects(runtime.host());
+        assert!(runtime.render_live_shell(TARGET).await.is_err());
+        assert_eq!(effects(runtime.host()), before);
+        let mut untransformed = entry.clone();
+        untransformed.transforms.clear();
+        untransformed.launcher_format = None;
+        untransformed.launcher_config_dir = None;
+        save(&runtime, vec![untransformed]).await;
+        assert!(runtime.render_live_shell(TARGET).await.is_err());
+        save(&runtime, vec![entry.clone()]).await;
+        runtime.render_live_shell(TARGET).await.unwrap();
+        assert_eq!(
+            runtime.host().read(&entry.rendered_path).await.unwrap(),
+            b"current"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage45_rejects_misdirected_and_conflicting_shared_outputs() {
+        for case in [
+            "nested",
+            "category",
+            "sibling",
+            "different source",
+            "compatible",
+        ] {
+            let (runtime, mut entry) = fixture();
+            let mut entries = Vec::new();
+            match case {
+                "category" => {
+                    entry.rendered_path = runtime
+                        .context()
+                        .shine_dir
+                        .join("rendered/shell/other/run.ts")
+                }
+                "sibling" => entry.rendered_path.set_file_name("other.ts"),
+                _ => {
+                    let mut sibling = entry.clone();
+                    sibling.command = "other".into();
+                    if case == "nested" {
+                        sibling.rendered_path = runtime
+                            .context()
+                            .shine_dir
+                            .join("rendered/shell/demo/sub/rendered/shell/demo/run.ts");
+                        sibling.source_path = runtime
+                            .context()
+                            .presets_dir
+                            .join("shell/demo/sub/rendered/shell/demo/run.ts");
+                    }
+                    if case == "different source" {
+                        sibling.source_path = runtime
+                            .context()
+                            .shine_dir
+                            .join("alternate/shell/demo/run.ts");
+                        runtime
+                            .host()
+                            .put_file(&sibling.source_path, b"unrelated".to_vec());
+                    }
+                    entries.push(sibling);
+                }
+            }
+            entries.push(entry.clone());
+            save(&runtime, entries).await;
+            if matches!(case, "compatible" | "nested") {
+                runtime.prepare_live_bun_launch(TARGET).await.unwrap();
+                runtime.render_live_shell(TARGET).await.unwrap();
+            } else {
+                assert_rejected_without_effects(&runtime, TARGET, case).await;
+                assert!(runtime.render_live_shell(TARGET).await.is_err(), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stage45_live_publication_checks_mode_and_keeps_last_good_on_write_failure() {
+        let (runtime, entry) = fixture();
+        save(&runtime, vec![entry.clone()]).await;
+        let output = &entry.rendered_path;
+        runtime
+            .host()
+            .put_file_with_mode(output, b"current".to_vec(), 0o100600);
+        runtime
+            .host()
+            .put_file_with_mode(&entry.source_path, b"@@VALUE@@".to_vec(), 0o100700);
+        let before = effects(runtime.host());
+        runtime.prepare_live_bun_launch(TARGET).await.unwrap();
+        assert_eq!(
+            runtime.host().metadata(output).await.unwrap().unix_mode,
+            Some(0o100700)
+        );
+        let after = effects(runtime.host());
+        assert!(matches!(
+            &after[before.len()..],
+            [HostOperation::SetMode { .. }]
+        ));
+        runtime.render_live_shell(TARGET).await.unwrap();
+        assert_eq!(effects(runtime.host()), after);
+        runtime
+            .host()
+            .put_file(&entry.source_path, b"replacement".to_vec());
+        runtime.host().fail_write_after(output, 0);
+        assert!(runtime.prepare_live_bun_launch(TARGET).await.is_err());
+        assert_eq!(runtime.host().read(output).await.unwrap(), b"current");
+        assert_eq!(
+            runtime.host().metadata(output).await.unwrap().unix_mode,
+            Some(0o100700)
+        );
+    }
     #[tokio::test]
     async fn live_bun_invalid_receipts_fail_before_rendering() {
         let (runtime, entry) = fixture();

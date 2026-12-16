@@ -39,6 +39,10 @@ impl HostError {
         Self::new(error.kind(), error)
     }
 
+    pub(super) fn is_unsupported(&self) -> bool {
+        self.kind == std::io::ErrorKind::Unsupported
+    }
+
     pub fn is_not_found(&self) -> bool {
         self.kind == std::io::ErrorKind::NotFound
     }
@@ -75,6 +79,15 @@ pub trait FileSystemObservationHost {
         &'a self,
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HostError>> + Send + 'a>>;
+
+    /// The target marker is in the first few lines. Native hosts can avoid
+    /// loading unrelated programs in the installation's bin directory.
+    fn launcher_header<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HostError>> + Send + 'a>> {
+        self.read(path)
+    }
 
     fn metadata<'a>(
         &'a self,
@@ -116,6 +129,27 @@ pub trait FileSystemHost: FileSystemObservationHost + Sync {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>>;
+
+    /// Replace an existing shared Live output under the invocation locks.
+    fn replace_live_rendered_file<'a>(
+        &'a self,
+        _state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.write_atomic(path, bytes)
+                .await
+                .map_err(|e| e.into_anyhow("writing live rendered shell source"))?;
+            if let Some(mode) = unix_mode {
+                self.set_mode(path, mode)
+                    .await
+                    .map_err(|e| e.into_anyhow("setting live rendered shell mode"))?;
+            }
+            Ok(())
+        })
+    }
 
     /// Publish a rendered file exclusively, including its reviewed mode.
     fn create_rendered_file<'a>(
@@ -574,6 +608,31 @@ impl FileSystemObservationHost for RealHost {
         Box::pin(async move { tokio::fs::read(path).await.map_err(HostError::io) })
     }
 
+    fn launcher_header<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HostError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            #[cfg(windows)]
+            options.custom_flags(0x0020_0000);
+            let file = options.open(path).await.map_err(HostError::io)?;
+            if !file.metadata().await.map_err(HostError::io)?.is_file() {
+                return Ok(Vec::new());
+            }
+            // Accommodate even an extended Windows path encoded in UTF-8.
+            let mut bytes = Vec::new();
+            file.take(128 * 1024)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(HostError::io)?;
+            Ok(bytes)
+        })
+    }
+
     fn metadata<'a>(
         &'a self,
         path: &'a Path,
@@ -685,7 +744,20 @@ impl FileSystemHost for RealHost {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let output = crate::persist::OutputPath::new(state, path)?;
-            crate::persist::create_rendered(output, bytes, unix_mode).await
+            crate::persist::publish_rendered(output, bytes, unix_mode, false).await
+        })
+    }
+
+    fn replace_live_rendered_file<'a>(
+        &'a self,
+        state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let output = crate::persist::OutputPath::new(state, path)?;
+            crate::persist::publish_rendered(output, bytes, unix_mode, true).await
         })
     }
 

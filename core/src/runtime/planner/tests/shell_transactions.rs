@@ -244,6 +244,46 @@ async fn transformed_shell_install_transactions_rendered_output_before_receipt()
 }
 
 #[tokio::test]
+async fn stage45_shared_receipt_drift_during_admin_wait_blocks_before_publication() {
+    use crate::runtime::tests::poll_once;
+    let rt = runtime(transformed_shell_snapshot(b"new bytes"));
+    let host = rt.host();
+    let root = &rt.context().shine_dir;
+    let path = root.join("rendered/shell/demo/demo.sh");
+    host.put_file(&path, b"keep me".to_vec());
+    let request = shell_install_request();
+    let plan = rt.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let lock = host.acquire_privileged_operation().await.unwrap();
+    let run = rt.install_shells_approved(request, &approval);
+    tokio::pin!(run);
+    assert!(poll_once(run.as_mut()).await.is_pending());
+    let category = rt.shell_categories(Some("demo")).unwrap().remove(0);
+    let mut peer = rt
+        .desired_shell_manifest_entry(&category, &category.files[0])
+        .unwrap();
+    peer.command = "other".into();
+    peer.source_path = root.join("different/shell/demo/demo.sh");
+    let mut manifest = ShellManifest::default();
+    manifest.entries.push(peer);
+    manifest.save(host, root).await.unwrap();
+    let before = host.operations().len();
+    drop(lock);
+    assert!(run.await.is_err());
+    assert_eq!(host.read(&path).await.unwrap(), b"keep me");
+    assert_eq!(ShellManifest::load(host, root).await.unwrap(), manifest);
+    assert!(
+        host.metadata(&root.join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE))
+            .await
+            .is_err()
+    );
+    assert!(host.operations()[before..].iter().all(|op| matches!(
+        op,
+        HostOperation::AcquirePrivilegedOperation | HostOperation::Read(_)
+    )));
+}
+
+#[tokio::test]
 async fn stage42_shell_transaction_rejects_unreviewed_rendered_file_after_lock_wait() {
     use crate::runtime::tests::poll_once;
     // Exercise Core directly, without the CLI batch check.

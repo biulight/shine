@@ -748,9 +748,16 @@ afterward it preserves absence and cleans exact rollback. Unselected consumers a
 rendered files are preserved. Planning, apply, commit, recovery and live rendering validate
 the `rendered/shell` boundary under the selected state directory. App and managed Sys reject
 file targets there, at required ancestors and at reserved Shine control files, including aliases.
-Invocation-time live rendering takes the Shell lock,
-refuses a pending journal, and re-reads its receipt before atomically replacing last-known-good
-output.
+[Invocation-time Live rendering](../decisions/0205-shared-live-rendering.md) takes the
+Shell lifecycle and privileged operation locks in that order. It refuses pending recovery,
+checks user inputs again and requires one current receipt with a scoped source and output.
+New content is staged with its final mode. A mode-only correction uses guarded in-place access.
+
+Before installation or upgrade, bind the actual rendered consumers to the plan. An
+unselected consumer can block replacement. Commands in the same upgrade that share a
+rendering use one Shell transaction. Check receipts and Live sources after waiting for
+the operation lock, before publishing resources. Raw commands read the original source
+even when their receipts record a possible rendering destination.
 Shell planning and preparation share the [ownership checks](../decisions/0195-preset-cache-write-ownership.md).
 New receipts carry per-file evidence for written helpers or a shared external snapshot
 inventory digest. Before a shared replacement, capture affected sibling receipts and
@@ -812,11 +819,10 @@ or sourcing the rendered script. Both Bun routes reject reserved mapping targets
 value resolution, including aliases and Windows case variants.
 
 A `live-bun-v2` or `live-bun-v3` launcher binds its absolute installation root and calls hidden `__shell-launch`
-once. CLI loads the user Env layers and constructs the captured
-Core runtime. `prepare_live_bun_launch` holds the operation lock while refusing a pending Shell journal,
-validating one installed receipt and its env/transform/path contract, and rendering it. The description
-contains only the script path, dependency enum and env specs. CLI drops the runtime and releases the
-lock before loading project execution layers for nonempty mappings. Both this path and ordinary
+once. CLI loads the user Env layers and captures a check of their inputs.
+`prepare_live_bun_launch` uses the shared renderer and returns only the script path,
+dependency enum and env specs from that receipt. Core releases both locks and CLI drops the
+runtime before loading project execution layers for nonempty mappings. Both this path and ordinary
 Bun launchers check for [retired overlay fallback](../decisions/0200-automatic-injection-during-migration.md)
 before decrypting inputs and spawning Bun. Stdio/cwd are inherited,
 workspace discovery is absent, and the hidden route skips version notifications. Empty declarations

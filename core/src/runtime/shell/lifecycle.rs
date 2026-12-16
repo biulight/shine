@@ -75,7 +75,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if !request.dry_run {
             bail!("Shell install mutation requires snapshot-bound approval");
         }
-        let selected = self.select_shell_deployment(&request).await?;
+        let selected = self.select_shell_deployment(&request, None).await?;
         self.preview_shell_deployment(selected, LifecycleOperation::Install)
     }
 
@@ -86,7 +86,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         approval: &PlanApprovalV1,
         deployment_inputs: &mut ShellDeploymentInputs,
     ) -> Result<ShellLifecycleReport> {
-        let selected = self.select_shell_deployment(&request).await?;
+        let group = request.target.as_ref().and_then(|name| {
+            deployment_inputs
+                .render_groups
+                .iter()
+                .find(|g| g.contains(name))
+        });
+        let selected = self.select_shell_deployment(&request, group).await?;
         let prepared = self
             .prepare_shell_delivery(selected, &request, operation, deployment_inputs)
             .await?;

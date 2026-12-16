@@ -85,6 +85,86 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 return Ok(());
             }
         };
+        if !effective_transforms.is_empty() {
+            if planning
+                .deployment_inputs
+                .unrecorded
+                .consumes(
+                    self.host(),
+                    &self.context().bin_dir,
+                    manifest,
+                    &rendered,
+                    Some(category),
+                )
+                .await?
+            {
+                planning.steps.push(
+                    PlanStepV1::new(&canonical, Some("rendered-output"), PlanActionV1::Blocked)
+                        .with_diagnostic_code("shell_shared_render_requires_category"),
+                );
+                return Ok(());
+            }
+            let peers = self.rendered_consumers(manifest, &rendered).await?;
+            planning.state.bytes(
+                format!("render-consumers:{canonical}"),
+                Some(&serde_json::to_vec(&peers)?),
+            )?;
+            let mut group = BTreeSet::from([format!("{}/{}", category.name, file.command_name)]);
+            for peer in peers {
+                let name = format!("{}/{}", peer.category, peer.command);
+                if peer.category == category.name
+                    && category
+                        .files
+                        .iter()
+                        .any(|f| f.command_name == peer.command)
+                {
+                    group.insert(name);
+                } else if !rendered_current
+                    || !self.same_rendering(peer, &source, effective_transforms)
+                {
+                    planning.steps.push(
+                        PlanStepV1::new(&canonical, Some("rendered-output"), PlanActionV1::Blocked)
+                            .with_diagnostic_code("shell_shared_render_requires_category"),
+                    );
+                    planning.permissions.merge(file_permissions);
+                    return Ok(());
+                }
+            }
+            // Identical output today does not make different transform
+            // pipelines compatible after the next source or user Env edit.
+            let first = planning
+                .renderings
+                .entry(crate::install::manifest::claim_key(&rendered))
+                .or_insert_with(|| crate::runtime::ShellScriptTemplate {
+                    display_name: format!("{}/{}", category.name, file.command_name),
+                    source_path: source.clone(),
+                    rendered_path: rendered.clone(),
+                    transforms: effective_transforms.clone(),
+                });
+            if first.rendered_path != rendered
+                || first.source_path != source
+                || first.transforms != *effective_transforms
+            {
+                planning.steps.push(
+                    PlanStepV1::new(&canonical, Some("rendered-output"), PlanActionV1::Blocked)
+                        .with_diagnostic_code("shell_rendering_conflict"),
+                );
+                planning.permissions.merge(file_permissions);
+                return Ok(());
+            }
+            group.insert(first.display_name.clone());
+            if group.len() > 1 {
+                let groups = &mut planning.deployment_inputs.render_groups;
+                groups.retain(|other| {
+                    if other.is_disjoint(&group) {
+                        return true;
+                    }
+                    group.extend(other.iter().cloned());
+                    false
+                });
+                groups.push(group);
+            }
+        }
         let ShellPlanning {
             state,
             permissions,

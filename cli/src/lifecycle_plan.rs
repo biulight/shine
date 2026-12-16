@@ -6,6 +6,7 @@ pub(crate) use prepared::{
 };
 mod classification;
 mod configuration;
+pub(crate) use configuration::live_render_check;
 use configuration::verified_config;
 mod render;
 use render::*;
@@ -608,6 +609,12 @@ fn blocked_plan_error(
     }
     if diagnostics.contains("app_relocation_requires_upgrade") {
         reasons.push("an installed App file has moved in the preset; run `shine upgrade app/<category>` to review the relocation".into());
+    }
+    if diagnostics.contains("shell_rendering_conflict") {
+        reasons.push("commands sharing a rendered Shell script must use the same transforms in the same order. Use separate source files for different transformations".into());
+    }
+    if diagnostics.contains("shell_shared_render_requires_category") {
+        reasons.push("another command uses this rendered Shell script. Review the installed commands together with `shine upgrade shell/<category>` before retrying".into());
     }
     if diagnostics.contains("shell_snapshot_sibling_source_changed") {
         reasons.push("another installed command's source would change in the shared Shell snapshot. Review the whole category with `shine upgrade shell/<category>` before retrying".into());

@@ -1507,10 +1507,15 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   transformed, nonsourced Live Bun commands.
   Legacy receipts reconstruct the exact old templates. Format/root affect Plan and Action receipt
   identity, update, uninstall and recovery; old receipt readers reject new journal fields.
-  Preparation validates one unique canonical record and its regular, bounded paths under the same
-  operation lock, then renders once. CLI drops captured runtime inputs before declared env decryption
-  and Bun wait, using one layered Config and no workspace or version lookup. Rendering and launch
-  are not jointly transactional; output can change after lock release (ADR 0102).
+  CLI drops the runtime before resolving declared execution inputs, with no workspace or
+  version lookup. Rendering and launch are separate (ADR 0102).
+- **Live rendering is shared across projects.** Under both locks, reject a pending journal,
+  stale user inputs, ambiguous receipts, redirected sources and incompatible consumers.
+  Before deployment, check all actual consumers of the output. Only commands with
+  transforms use their recorded rendering. Keep deletion criteria independent.
+  Render once from user values. Equal bytes still require a mode check. Release the locks
+  before project lookup or decryption. A later launch failure must never roll back a peer's
+  output ([ADR 0205](../decisions/0205-shared-live-rendering.md)).
 - **External uninstall never deletes source.** It may remove Shine-owned snapshots, rendered
   files, manifest entries, and managed launchers, including legacy launchers pointing into the
   external tree. The external presets and overlay directories remain untouched.

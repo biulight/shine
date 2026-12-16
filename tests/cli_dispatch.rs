@@ -9517,6 +9517,77 @@ fn recovery_requires_the_selected_journal_even_in_a_broken_project() {
     }
 }
 
+#[test]
+fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_project() {
+    use shine_core::action::{
+        ActionIrV1, DeclarativeActionV1, ManagedFileCreationWithBackupSpecV1,
+    };
+    use shine_core::install::{backup_path, hash_content};
+
+    for domain in ["app", "sys"] {
+        let fixture = Fixture::new();
+        let state = fixture.0.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
+        fs::write(fixture.0.join("shine.env.toml"), "[broken").unwrap();
+        let destination = fixture.0.join("home/managed");
+        let backup = backup_path(&destination);
+        let original = b"original user file";
+        let published = b"new content\n";
+        fs::write(&destination, published).unwrap();
+        fs::write(&backup, original).unwrap();
+        let ir = ActionIrV1::new(
+            "restore-backup",
+            vec![DeclarativeActionV1::create_managed_file_with_backup(
+                "copy",
+                format!("{domain}/demo"),
+                "file",
+                ManagedFileCreationWithBackupSpecV1 {
+                    destination: destination.clone(),
+                    backup: backup.clone(),
+                    original_hash: hash_content(original),
+                    desired_hash: hash_content(published),
+                    requires_admin: false,
+                },
+            )],
+        );
+        ir.validate().unwrap();
+        let mut journal = serde_json::json!({
+            "schema_version": 1, "action_ir": ir,
+            "approval": { "schema_version": shine_core::plan::PLAN_APPROVAL_SCHEMA_VERSION,
+                "plan_fingerprint": "0".repeat(64), "approved_permissions": [] },
+        });
+        if domain == "app" {
+            journal["schema_version"] = 2.into();
+            journal["actions"] = serde_json::json!([{"action_id":"copy","state":"applied"}]);
+        } else {
+            journal["state"] = "applied".into();
+            journal["receipt"] = serde_json::json!({"desired": {
+                "os_id":"test", "item_id":"demo", "label":"demo", "status":"installed",
+                "updated_at":"test", "managed":true,
+                "receipt":{"driver":"managed-file","version":1,"destination":destination,
+                    "backup":backup,"content_hash":hash_content(published),"privileged":false}
+            }});
+        }
+        let path = state.join(format!("{domain}-operation-journal.toml"));
+        let bytes = toml::to_string(&journal).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let denied = fixture.run_no_color(&[domain, "recover"]);
+        assert!(
+            !denied.status.success()
+                && String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
+            "{domain}: {denied:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&destination).unwrap(), published);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        let restored = fixture.run_no_color(&[domain, "recover", "--yes"]);
+        assert!(restored.status.success(), "{domain}: {restored:?}");
+        assert_eq!(fs::read(&destination).unwrap(), original);
+        assert!(!path.exists() && !backup.exists());
+    }
+}
+
 #[tokio::test]
 async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing_committed_content()
 {

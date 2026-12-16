@@ -15,6 +15,20 @@ fn main() {
         let status = Command::new(env::var_os("PROBE_REAL_SHINE").unwrap()).args(env::args_os().skip(1)).status().unwrap();
         std::process::exit(status.code().unwrap_or(1));
     }
+    if env::current_exe().unwrap().file_stem().unwrap() == "gpg" {
+        assert_eq!(env::args().nth(1).as_deref(),Some("--decrypt"));
+        let dir = std::path::PathBuf::from(env::var_os("PROBE_GATE").unwrap());
+        fs::OpenOptions::new().write(true).create_new(true).open(dir.join("waiting")).unwrap();
+        let start=std::time::Instant::now();
+        while !dir.join("release").exists() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        print!("project-a");
+        if env::var_os("PROBE_FAIL").is_some(){std::process::exit(1);}
+        return;
+    }
+    if let Some(marker) = env::var_os("PROBE_BUN_STARTED") { fs::write(marker, b"started").unwrap(); }
     if env::var_os("PROBE_NESTED").is_some() {
         // The same nested invocation used by ccenv for a plaintext lookup.
         let result = Command::new("shine").args(["env","get","TOKEN"]).output().unwrap();
@@ -99,6 +113,22 @@ impl Fixture {
         select: impl FnOnce(&Path, PathBuf) -> PathBuf,
         presets: Option<&str>,
     ) -> Self {
+        let fixture = Self::uninstalled(env, select);
+        for args in [
+            &["trust", "grant", "shell/demo/run", "--development", "--yes"][..],
+            &["install", "shell/demo/run", "--yes"],
+        ] {
+            let mut command = fixture.shine();
+            if let Some(path) = presets {
+                command
+                    .env("SHINE_PRESETS", path)
+                    .current_dir(fixture.root.join("project"));
+            }
+            fixture.assert_ok(command.args(args).output().unwrap());
+        }
+        fixture
+    }
+    fn uninstalled(env: bool, select: impl FnOnce(&Path, PathBuf) -> PathBuf) -> Self {
         let root = std::env::temp_dir().join(format!("shine-live-bun-{}", uuid::Uuid::new_v4()));
         // This is a nondefault directory named .shine, with literal shell syntax in its parent.
         let state = root
@@ -147,20 +177,7 @@ impl Fixture {
             .unwrap();
         }
         let state = select(&root, state);
-        let fixture = Self { root, state };
-        for args in [
-            &["trust", "grant", "shell/demo/run", "--development", "--yes"][..],
-            &["install", "shell/demo/run", "--yes"],
-        ] {
-            let mut command = fixture.shine();
-            if let Some(path) = presets {
-                command
-                    .env("SHINE_PRESETS", path)
-                    .current_dir(fixture.root.join("project"));
-            }
-            fixture.assert_ok(command.args(args).output().unwrap());
-        }
-        fixture
+        Self { root, state }
     }
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
@@ -198,15 +215,18 @@ impl Fixture {
         command
     }
     fn launcher(&self) -> Command {
+        self.named_launcher("run")
+    }
+    fn named_launcher(&self, name: &str) -> Command {
         #[cfg(unix)]
         {
-            self.command(&self.state.join("bin/run"))
+            self.command(&self.state.join("bin").join(name))
         }
         #[cfg(windows)]
         {
             let mut command = self.command(Path::new("cmd.exe"));
             let entry = self.root.join("entry.cmd");
-            fs::copy(self.state.join("bin/run.cmd"), &entry).unwrap();
+            fs::copy(self.state.join("bin").join(format!("{name}.cmd")), &entry).unwrap();
             command.args(["/D", "/V:ON", "/C"]).arg(entry);
             command
         }
@@ -409,6 +429,7 @@ fn live_bun_missing_env_and_corrupt_secret_do_not_execute_or_leak() {
 fn live_bun_missing_binary_returns_127() {
     let fixture = Fixture::new(false);
     fs::remove_file(fixture.root.join("tools/bun")).unwrap();
+    fs::write(fixture.state.join("shine.env.toml"), "VALUE='published'").unwrap();
     let output = fixture
         .launcher()
         .env(
@@ -423,33 +444,256 @@ fn live_bun_missing_binary_returns_127() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(127));
+    assert_eq!(
+        fs::read_to_string(fixture.state.join("rendered/shell/demo/run.ts")).unwrap(),
+        "published\n"
+    );
 }
 
-#[cfg(unix)]
-#[test]
-fn live_bun_receipt_is_read_after_operation_lock_is_acquired() {
-    use shine_core::runtime::{PrivilegedFileSystemHost, RealHost};
-    let fixture = Fixture::new(true);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let guard = runtime
-        .block_on(RealHost.acquire_privileged_operation())
+// Wait for positive evidence that the launcher has read its inputs and owns
+// the Shell domain lock while we hold its private admin lock.
+fn while_launch_waits(f: &Fixture, mut command: Command, change: impl FnOnce()) -> Output {
+    use std::time::{Duration, Instant};
+    let tmp = f.root.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let blocker = fs::File::create(tmp.join("shine-admin.lockfile")).unwrap();
+    blocker.try_lock().unwrap();
+    let probe = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(f.state.join("shell-lifecycle.lock"))
         .unwrap();
-    let mut child = fixture
-        .launcher()
+    let mut child = command
+        .env("TMPDIR", &tmp)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert!(child.try_wait().unwrap().is_none());
-    let path = fixture.state.join("shell-manifest.toml");
-    let mut manifest: shine_core::runtime::ShellManifest =
-        toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    manifest.entries[0].env.clear();
-    fs::write(path, toml::to_string(&manifest).unwrap()).unwrap();
-    drop(guard);
-    let output = fixture.assert_ok(child.wait_with_output().unwrap());
-    assert!(output.contains("token=inherited-wrong"), "{output}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(error) => panic!("probing Shell lock: {error}"),
+            Ok(()) => probe.unlock().unwrap(),
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    change();
+    drop(blocker);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn live_bun_receipt_is_read_after_operation_lock_is_acquired() {
+    let f = Fixture::new(true);
+    let output = while_launch_waits(&f, f.launcher(), || {
+        let path = f.state.join("shell-manifest.toml");
+        let mut manifest: shine_core::runtime::ShellManifest =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        manifest.entries[0].env.clear();
+        fs::write(path, toml::to_string(&manifest).unwrap()).unwrap();
+    });
+    assert!(f.assert_ok(output).contains("token=inherited-wrong"));
+}
+
+#[test]
+fn stage45_render_rejects_stale_user_inputs_but_loads_project_after_unlock() {
+    let f = Fixture::new(true);
+    let rendered = f.state.join("rendered/shell/demo/run.ts");
+    let user = f.state.join("shine.env.toml");
+    let project = f.root.join("project/shine.env.toml");
+    for (route, value) in [("launch", "late"), ("render", "latest")] {
+        let mut render = f.shine();
+        render.args(["__shell-render", "shell/demo/run"]);
+        let command = if route == "launch" {
+            f.launcher()
+        } else {
+            render
+        };
+        let before = fs::read(&rendered).unwrap();
+        let output = while_launch_waits(&f, command, || {
+            fs::write(&user, format!("VALUE='{value}'\n")).unwrap();
+        });
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{route}: {output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("configuration changed"));
+        assert_eq!(fs::read(&rendered).unwrap(), before);
+        let result = f.assert_ok(while_launch_waits(&f, f.launcher(), || {
+            fs::write(
+                &project,
+                format!("TOKEN='project-{value}'\nVALUE='never-render'\n"),
+            )
+            .unwrap();
+        }));
+        assert!(
+            result.contains(&format!("token=project-{value}")),
+            "{result}"
+        );
+        assert_eq!(fs::read_to_string(&rendered).unwrap(), format!("{value}\n"));
+    }
+}
+
+#[test]
+fn stage45_pending_recovery_after_lock_wait_prevents_render_and_start() {
+    let f = Fixture::new(true);
+    let output = f.state.join("rendered/shell/demo/run.ts");
+    let old = fs::read(&output).unwrap();
+    let journal = f.state.join("shell-operation-journal.toml");
+    let started = f.root.join("started");
+    fs::write(f.state.join("shine.env.toml"), "VALUE='fresh'\n").unwrap();
+    let mut command = f.launcher();
+    command.env("PROBE_BUN_STARTED", &started);
+    let result = while_launch_waits(&f, command, || fs::write(&journal, "interrupted").unwrap());
+    assert!(!result.status.success() && !started.exists());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("failed to parse Shell operation journal"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), old);
+    assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+    fs::remove_file(journal).unwrap();
+    assert!(f.launch_ok().contains("script=fresh"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stage45_live_mode_only_repair_does_not_modify_a_hard_link_or_rewrite_bytes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let f = Fixture::new(false);
+    let output = f.state.join("rendered/shell/demo/run.ts");
+    let source = f.state.join("presets/shell/demo/run.ts");
+    let outside = f.root.join("other/keep");
+    let mode = |file: &Path| fs::metadata(file).unwrap().mode() & 0o777;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&output, &outside).unwrap();
+    let before = fs::metadata(&output).unwrap();
+    f.launch_failure();
+    assert_eq!(mode(&outside), 0o600);
+    fs::remove_file(outside).unwrap();
+    f.launch_ok();
+    assert_eq!(mode(&output), 0o700);
+    let after = fs::metadata(&output).unwrap();
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(f.state.join("shine.env.toml"), "VALUE='fresh'\n").unwrap();
+    assert!(f.launch_ok().contains("script=fresh"));
+    assert_eq!(mode(&output), 0o600);
+}
+
+#[test]
+fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer() {
+    use std::time::{Duration, Instant};
+    for fail in [false, true] {
+        let f = Fixture::new(true);
+        let second = f.root.join("second");
+        let tools = f.root.join("tools");
+        let rendered = f.state.join("rendered/shell/demo/run.ts");
+        let user = f.state.join("shine.env.toml");
+        let started = f.root.join("a.started");
+        fs::create_dir(&second).unwrap();
+        fs::write(
+            second.join("shine.config.toml"),
+            "[env]\nTOKEN='project-b'\nVALUE='not-b'\n",
+        )
+        .unwrap();
+        fs::write(
+            f.root.join("project/shine.env.toml"),
+            "TOKEN_SECRET='Y2lwaGVydGV4dA=='\nVALUE='not-a'\n",
+        )
+        .unwrap();
+        fs::write(&user, "VALUE='user-first'\n").unwrap();
+        fs::copy(
+            PROBE_BINARY.0.join(executable("probe")),
+            tools.join(executable("gpg")),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/bin/bash", tools.join("bash")).unwrap();
+        #[cfg(windows)]
+        let path = std::env::join_paths([
+            tools.clone(),
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32"),
+        ])
+        .unwrap();
+        #[cfg(unix)]
+        let path = &tools;
+        let mut a = f.launcher();
+        let mut b = f.launcher();
+        for cmd in [&mut a, &mut b] {
+            // Only the locally compiled probe is available as a secret backend.
+            cmd.env("PATH", path.as_os_str())
+                .env("TMPDIR", &f.root)
+                .env("TEMP", &f.root)
+                .env("TMP", &f.root)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        a.env("PROBE_GATE", &f.root)
+            .env("PROBE_BUN_STARTED", &started);
+        if fail {
+            a.env("PROBE_FAIL", "1");
+        }
+        let mut first = a.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !f.root.join("waiting").exists() {
+            if first.try_wait().unwrap().is_some() {
+                panic!("no decryption: {:?}", first.wait_with_output().unwrap());
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string(&rendered).unwrap(), "user-first\n");
+        assert!(!started.exists());
+        let before = fs::metadata(&rendered).unwrap().modified().unwrap();
+        let expected = if fail {
+            fs::write(&user, "VALUE='user-new'\n").unwrap();
+            "user-new"
+        } else {
+            "user-first"
+        };
+        let peer = b.current_dir(second).output().unwrap();
+        let published = fs::metadata(&rendered).unwrap().modified().unwrap();
+        fs::write(f.root.join("release"), "").unwrap();
+        let result = first.wait_with_output().unwrap();
+        let text = f.assert_ok(peer);
+        assert!(
+            text.contains("token=project-b") && text.contains(&format!("script={expected}")),
+            "{text}"
+        );
+        assert_eq!(started.exists(), !fail);
+        if fail {
+            assert!(!result.status.success() && result.stdout.is_empty());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                error.contains("gpg decrypt failed")
+                    && !error.contains("project-a")
+                    && !error.contains("Y2lwaGVydGV4dA=="),
+                "{error}"
+            );
+        } else {
+            let text = f.assert_ok(result);
+            assert!(
+                text.contains("token=project-a") && text.contains("script=user-first"),
+                "{text}"
+            );
+            assert_eq!(before, published);
+        }
+        assert_eq!(
+            fs::read_to_string(&rendered).unwrap(),
+            format!("{expected}\n")
+        );
+        assert_eq!(
+            fs::metadata(&rendered).unwrap().modified().unwrap(),
+            published
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1110,4 +1354,239 @@ fn stage44_reserved_declarations_block_delivery_and_preserve_explicit_env_run() 
             .output()
             .unwrap(),
     );
+}
+
+fn shared_commands(transformed_peer: bool) -> Fixture {
+    let f = Fixture::uninstalled(false, |_, state| state);
+    let path = f.state.join("presets/shell/demo/shine.toml");
+    let mut metadata = fs::read_to_string(&path).unwrap();
+    let peer = metadata[metadata.find("[[files]]").unwrap()..]
+        .replace("target = 'run'", "target = 'other'");
+    metadata.push_str(&if transformed_peer {
+        peer
+    } else {
+        peer.replace("transforms = ['template']\n", "")
+    });
+    fs::write(path, metadata).unwrap();
+    f
+}
+
+fn manage(f: &Fixture, args: &[&str]) {
+    f.assert_ok(f.shine().args(args).output().unwrap());
+}
+
+#[test]
+fn stage45_raw_live_command_is_not_a_shared_render_consumer() {
+    let f = shared_commands(false);
+    for target in ["shell/demo/run", "shell/demo/other"] {
+        manage(&f, &["trust", "grant", target, "--development", "--yes"]);
+    }
+    manage(&f, &["install", "shell/demo", "--yes"]);
+    assert!(f.launch_ok().contains("script=installed-template"));
+    let other = f.assert_ok(f.named_launcher("other").output().unwrap());
+    assert!(other.contains("script=@@VALUE@@"), "{other}");
+}
+
+#[test]
+fn stage45_live_install_cannot_replace_an_unselected_snapshot_script() {
+    let f = shared_commands(true);
+    let config = f.state.join("config.toml");
+    let live = fs::read_to_string(&config).unwrap();
+    fs::write(&config, live.replace("'live'", "'snapshot'")).unwrap();
+    manage(&f, &["trust", "grant", "shell/demo/run", "--yes"]);
+    manage(&f, &["install", "shell/demo/run", "--yes"]);
+    let receipt = f.state.join("shell-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    fs::write(&config, &live).unwrap();
+    manage(
+        &f,
+        &[
+            "trust",
+            "grant",
+            "shell/demo/other",
+            "--development",
+            "--yes",
+        ],
+    );
+    for template in ["new @@VALUE@@\n", "@@VALUE@@\n"] {
+        fs::write(f.state.join("presets/shell/demo/run.ts"), template).unwrap();
+        let out = f
+            .shine()
+            .args(["install", "shell/demo/other", "--yes"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert!(!f.state.join("shell-operation-journal.toml").exists());
+        assert!(
+            !f.state
+                .join(if cfg!(windows) {
+                    "bin/other.ps1"
+                } else {
+                    "bin/other"
+                })
+                .exists()
+        );
+        assert!(f.launch_ok().contains("script=installed-template"));
+    }
+    fs::write(&config, live.replace("'live'", "'snapshot'")).unwrap();
+    manage(&f, &["install", "shell/demo/other", "--yes"]);
+    manage(
+        &f,
+        &["trust", "grant", "shell/demo/run", "--development", "--yes"],
+    );
+    fs::write(&config, live).unwrap();
+    fs::write(
+        f.state.join("presets/shell/demo/run.ts"),
+        "both @@VALUE@@\n",
+    )
+    .unwrap();
+    manage(&f, &["upgrade", "shell/demo", "--yes"]);
+    assert!(f.launch_ok().contains("script=both installed-template"));
+    let entries: shine_core::runtime::ShellManifest =
+        toml::from_str(&fs::read_to_string(receipt).unwrap()).unwrap();
+    assert_eq!(entries.entries.len(), 2);
+    assert!(
+        entries
+            .entries
+            .iter()
+            .all(|e| e.mode == shine_core::runtime::ExternalShellMode::Live)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stage45_unrelated_special_bin_entry_does_not_block_live_render_or_upgrade() {
+    let f = Fixture::new(false);
+    let fifo = f.state.join("bin/unrelated");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(f.state.join("shine.env.toml"), "VALUE='updated'").unwrap();
+    assert!(f.launch_ok().contains("script=updated"));
+    manage(&f, &["upgrade", "shell/demo", "--yes"]);
+    assert!(fifo.exists());
+}
+
+#[test]
+fn stage45_missing_receipt_does_not_release_a_shared_rendered_launcher() {
+    let f = shared_commands(true);
+    let config = f.state.join("config.toml");
+    let live = fs::read_to_string(&config).unwrap();
+    fs::write(&config, live.replace("'live'", "'snapshot'")).unwrap();
+    manage(&f, &["trust", "grant", "shell/demo/run", "--yes"]);
+    manage(&f, &["install", "shell/demo/run", "--yes"]);
+    fs::remove_file(f.state.join("shell-manifest.toml")).unwrap();
+    fs::write(&config, live).unwrap();
+    fs::write(f.state.join("presets/shell/demo/run.ts"), "other @@VALUE@@").unwrap();
+    manage(
+        &f,
+        &[
+            "trust",
+            "grant",
+            "shell/demo/other",
+            "--development",
+            "--yes",
+        ],
+    );
+    let metadata = f.state.join("presets/shell/demo/shine.toml");
+    let contents = fs::read_to_string(&metadata).unwrap();
+    let (defaults, _) = contents.split_once("[[files]]").unwrap();
+    let (_, other) = contents.rsplit_once("[[files]]").unwrap();
+    for catalog in [contents.clone(), format!("{defaults}[[files]]{other}")] {
+        fs::write(&metadata, catalog).unwrap();
+        let out = f
+            .shine()
+            .args(["install", "shell/demo/other", "--yes"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("another command uses this rendered Shell script"),
+            "{out:?}"
+        );
+        assert!(f.launch_ok().contains("script=installed-template"));
+    }
+}
+
+#[test]
+fn stage45_shared_transform_order_is_reviewed_even_for_equal_bytes() {
+    for mode in ["live", "snapshot"] {
+        let f = shared_commands(true);
+        let config = f.state.join("config.toml");
+        fs::write(
+            &config,
+            fs::read_to_string(&config)
+                .unwrap()
+                .replace("'live'", &format!("'{mode}'")),
+        )
+        .unwrap();
+        let dir = f.state.join("presets/shell/demo");
+        let metadata = dir.join("shine.toml");
+        let equal = fs::read_to_string(&metadata)
+            .unwrap()
+            .replace("['template']", "['template','jsonc-to-json']");
+        let other = equal.replacen(
+            "['template','jsonc-to-json']",
+            "['jsonc-to-json','template']",
+            1,
+        );
+        fs::write(dir.join("run.ts"), r#"{"value":"@@VALUE@@"}"#).unwrap();
+        let grant = || {
+            for target in ["shell/demo/run", "shell/demo/other"] {
+                manage(&f, &["trust", "grant", target, "--development", "--yes"]);
+            }
+        };
+        fs::write(&metadata, &other).unwrap();
+        grant();
+        let rendered = f.state.join("rendered/shell/demo/run.ts");
+        let receipt = f.state.join("shell-manifest.toml");
+        let blocked = |command: &str| {
+            let out = f
+                .shine()
+                .args([command, "shell/demo", "--yes"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{mode} {command}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("same transforms"),
+                "{out:?}"
+            );
+            assert!(!f.state.join("shell-operation-journal.toml").exists());
+        };
+        blocked("install");
+        assert!(!rendered.exists() && !receipt.exists());
+        fs::write(&metadata, &equal).unwrap();
+        grant();
+        manage(&f, &["install", "shell/demo", "--yes"]);
+        let before = (fs::read(&receipt).unwrap(), fs::read(&rendered).unwrap());
+        for conflict in [
+            other,
+            equal.replacen("['template','jsonc-to-json']", "['jsonc-to-json']", 1),
+        ] {
+            fs::write(&metadata, conflict).unwrap();
+            grant();
+            for _ in 0..2 {
+                blocked("upgrade");
+                assert_eq!(
+                    (fs::read(&receipt).unwrap(), fs::read(&rendered).unwrap()),
+                    before
+                );
+            }
+        }
+        fs::write(&metadata, &equal).unwrap();
+        grant();
+        manage(&f, &["upgrade", "shell/demo", "--yes"]);
+        for cmd in ["run", "other"] {
+            assert!(
+                f.assert_ok(f.named_launcher(cmd).output().unwrap())
+                    .contains("installed-template")
+            );
+        }
+    }
 }

@@ -1,5 +1,29 @@
 # Lessons Learned
 
+## 2026-12-17 — Check both sides of Live publication
+
+Holding the admin lock and observing the Shell lock proves that user inputs were
+loaded. Change a missing sidecar there and check that the invocation stops. A plain
+lock acquisition alone does not recheck the configuration. After publication, block a
+synthetic decryptor and let a second project finish. Fail the first invocation and
+check the second output and timestamp. Include equal bytes with changed permissions
+([ADR 0205](decisions/0205-shared-live-rendering.md)).
+
+A Snapshot launcher kept its original receipt while a new Live command replaced the
+shared script it actually executed. Check consumer compatibility before deployment,
+including before the first write after a lock wait. A raw command with the same
+`rendered_path` does not consume that file. Test actual launch output for both commands.
+Remove the old command from the incoming catalog as well as the receipt file when
+testing a legacy launcher. It can still point at the rendered file.
+
+A replacement list omits consumers whose rendered bytes are current. Compare all
+selected transform lists during planning, even when no write is planned. Otherwise
+two aliases can disagree at launch or take turns replacing the same output on upgrade.
+
+Windows in-memory launcher probes reported a Unix mode absent from both real files
+and reconstructed resources. Compare platform-relevant evidence so a matching
+PowerShell and CMD pair can reach the approved update and recovery checks.
+
 ## 2026-12-17 — Vary the PowerShell location and script encoding
 
 Starting PowerShell inside the test project masks a missing child working directory.

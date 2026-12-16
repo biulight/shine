@@ -5,6 +5,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub(super) async fn select_shell_deployment(
         &self,
         request: &ShellLifecycleRequest,
+        group: Option<&BTreeSet<String>>,
     ) -> Result<ShellDeploymentSelection> {
         // Future-version rejection is deliberately the first stateful check.
         let manifest_before =
@@ -21,7 +22,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             && let Some(command) = target.command
         {
             for category in &mut categories {
-                category.files.retain(|file| file.command_name == command);
+                category.files.retain(|file| {
+                    file.command_name == command
+                        || group.is_some_and(|g| {
+                            g.contains(&format!("{}/{}", category.name, file.command_name))
+                        })
+                });
             }
             categories.retain(|category| !category.files.is_empty());
         }
@@ -449,6 +455,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let shell_execution = self
             .reconcile_shell_launchers_approved(
                 ShellSharedReplacements {
+                    deployment: Some(
+                        crate::runtime::shell_action_executor::ShellDeploymentReview {
+                            before: &manifest_before,
+                            categories: &manifest_categories,
+                        },
+                    ),
                     caches: &cache_replacements,
                     snapshots: &snapshot_replacements,
                     rendered_files: &rendered_replacements,

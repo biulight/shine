@@ -147,8 +147,19 @@ shine preset link ~/dotfiles/shine-presets --live
 ```
 
 Once installed in live mode, Shell and Bun source edits take effect on the next invocation.
-Template substitutions also refresh on each invocation; a failed substitution stops the command.
 Changes to `target`, `runtime`, `transforms`, or `env` still require `shine upgrade`.
+
+Live templates use user values to refresh the shared script on each invocation. For values that
+vary by project, declare Bun `env` inputs and read them from the process environment. A failed
+template substitution stops the command and keeps the previous script. If decryption or startup
+fails after rendering, fix that error and retry. Shine keeps the refreshed script, which another
+invocation may update again.
+
+If Shine blocks a change because another command uses the same rendered script, review
+the installed commands together with `shine upgrade shell/<CATEGORY>`. Retry the installation
+after resolving any conflicting deployment modes or sources. Commands that render the same
+source must apply the same transforms in the same order. Use separate source files if they
+need different transformations.
 
 To return to snapshot mode while keeping the same source, run
 `shine preset link ~/dotfiles/shine-presets` without `--live`. After switching either way, run

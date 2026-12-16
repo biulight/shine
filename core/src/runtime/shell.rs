@@ -48,6 +48,9 @@ use std::str::FromStr;
 pub(crate) struct ShellDeploymentInputs {
     pub(super) rendered: BTreeMap<PathBuf, Option<ShellFileIdentityV1>>,
     pub(super) launchers: BTreeMap<String, PreviousLauncher>,
+    // Only selected commands tied by a common rendering share an upgrade transaction.
+    pub(super) render_groups: Vec<BTreeSet<String>>,
+    pub(super) unrecorded: super::launcher::UnrecordedLaunchers,
 }
 
 pub const SHELL_MANIFEST_FILE: &str = "shell-manifest.toml";
@@ -535,7 +538,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             lifecycle: LifecycleResultV1::new(LifecycleOperation::Upgrade, false),
         };
         let mut updated_categories = BTreeSet::new();
-        for (category, command) in std::mem::take(&mut targets) {
+        while let Some((category, command)) = targets.pop_first() {
             let target = format!("{category}/{command}");
             if !available.contains(&(category.clone(), command.clone())) {
                 report.lifecycle.push(
@@ -561,12 +564,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     deployment_inputs,
                 )
                 .await?;
-            let canonical = format!("shell/{target}");
-            if run.lifecycle.outcomes.iter().any(|outcome| {
-                outcome.target == canonical && outcome.status == LifecycleStatus::Changed
-            }) {
-                report.updated_targets.push(target);
-                updated_categories.insert(category);
+            for file in run.categories.iter().flat_map(|c| &c.files) {
+                targets.remove(&(category.clone(), file.command_name.clone()));
+                let name = format!("{category}/{}", file.command_name);
+                let canonical = format!("shell/{name}");
+                if run.lifecycle.outcomes.iter().any(|outcome| {
+                    outcome.target == canonical && outcome.status == LifecycleStatus::Changed
+                }) {
+                    report.updated_targets.push(name);
+                    updated_categories.insert(category.clone());
+                }
             }
             report
                 .lifecycle
@@ -1001,70 +1008,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 self.check_mirror_paths(&[&entry.rendered_path]).await?;
             }
         }
-        Ok(())
-    }
-
-    pub async fn render_live_shell(&self, target: &str) -> Result<()>
-    where
-        H: PrivilegedFileSystemHost,
-    {
-        self.check_live_shell_output(target).await?;
-        let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        let _guard = self.io().acquire_privileged_operation().await?;
-        if self.shell_operation_journal_bytes().await?.is_some() {
-            bail!("an interrupted Shell operation requires explicit recovery");
-        }
-        let manifest =
-            load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let entry = manifest
-            .find(target)
-            .with_context(|| format!("live shell command is not installed: {target}"))?;
-        self.render_live_shell_entry(entry, target).await
-    }
-
-    pub(super) async fn render_live_shell_entry(
-        &self,
-        entry: &ShellManifestEntry,
-        target: &str,
-    ) -> Result<()> {
-        if entry.mode != ExternalShellMode::Live {
-            bail!("shell command is not installed in live mode: {target}");
-        }
-        if entry.transforms.is_empty() {
-            return Ok(());
-        }
-        self.validate_live_output(entry).await?;
-        let source = self
-            .host()
-            .read(&entry.source_path)
-            .await
-            .map_err(|error| error.into_anyhow("reading live source"))?;
-        let rendered =
-            crate::install::apply_transforms(&entry.transforms, &source, &self.context().env)
-                .with_context(|| format!("live transform failed for {target}"))?;
-        if self
-            .host()
-            .read(&entry.rendered_path)
-            .await
-            .is_ok_and(|current| current == rendered)
-        {
-            return Ok(());
-        }
-        self.io()
-            .write_atomic(&entry.rendered_path, &rendered)
-            .await
-            .map_err(|error| error.into_anyhow("writing live rendered shell source"))?;
-        let mode = self
-            .host()
-            .metadata(&entry.source_path)
-            .await
-            .ok()
-            .and_then(|metadata| metadata.unix_mode)
-            .unwrap_or(0o755);
-        self.io()
-            .set_mode(&entry.rendered_path, mode)
-            .await
-            .map_err(|error| error.into_anyhow("setting live rendered shell mode"))?;
         Ok(())
     }
 

@@ -366,6 +366,7 @@ impl PermissionAccumulator {
 }
 
 struct ShellPlanning {
+    renderings: BTreeMap<PathBuf, super::ShellScriptTemplate>,
     deployment_inputs: super::shell::ShellDeploymentInputs,
     claims: super::shell::ShellClaims,
     state: StateCapture,

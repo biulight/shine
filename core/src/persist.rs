@@ -63,11 +63,13 @@ async fn profile_permissions(path: &Path, previous: &Path) -> Result<std::fs::Pe
     Ok(std::fs::Permissions::from_mode(mode))
 }
 
-/// The journal expects an absent destination and the final mode at first visibility.
-pub(crate) async fn create_rendered(
+/// Lifecycle publication is exclusive. Live may replace a previously
+/// observed output. Set the final mode before the new bytes become visible.
+pub(crate) async fn publish_rendered(
     output: OutputPath,
     bytes: &[u8],
     unix_mode: Option<u32>,
+    replace: bool,
 ) -> Result<()> {
     output.verify()?;
     let path = output.resolved.clone();
@@ -83,7 +85,10 @@ pub(crate) async fn create_rendered(
         let _ = unix_mode;
         PublicationMode::Regular
     };
-    checked_publication(&path, bytes.to_vec(), false, mode, move || output.verify()).await
+    checked_publication(&path, bytes.to_vec(), replace, mode, move || {
+        output.verify()
+    })
+    .await
 }
 
 pub async fn publish_profile(
@@ -701,10 +706,11 @@ mod tests {
         let root = make_temp_dir("shine-rendered-new").await;
         let path = root.join("rendered/shell/demo/file");
         assert_create_only_publication(&path, async |path, bytes| {
-            create_rendered(
+            publish_rendered(
                 OutputPath::new(&root, path)?,
                 bytes,
                 cfg!(unix).then_some(0o600),
+                false,
             )
             .await
         })

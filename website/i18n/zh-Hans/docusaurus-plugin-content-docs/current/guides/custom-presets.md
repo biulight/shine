@@ -131,9 +131,16 @@ SHINE_PRESETS=~/dotfiles/shine-presets shine preset export
 shine preset link ~/dotfiles/shine-presets --live
 ```
 
-以 live 模式安装后，Shell 和 Bun 源文件的修改在下一次调用时生效；模板替换也会在每次调用时
-更新，替换失败就会停止命令。修改 `target`、`runtime`、`transforms` 或 `env` 后，仍需执行
-`shine upgrade`。
+以 live 模式安装后，Shell 和 Bun 源文件的修改在下一次调用时生效。修改 `target`、`runtime`、
+`transforms` 或 `env` 后，仍需执行 `shine upgrade`。
+
+每次调用时，Live 模板都用用户级的值刷新共享脚本。需要随项目变化的值，请在 Bun 命令的
+`env` 中声明，并从进程环境读取。模板替换失败时，命令停止，原脚本保留。如果渲染成功后
+解密或启动失败，请解决相应错误后重试。Shine 会保留刷新后的脚本，其他调用还可能再次更新它。
+
+如果其他命令也使用同一份渲染脚本，Shine 可能会阻止单独修改。请用
+`shine upgrade shell/<CATEGORY>` 一起审阅该分类的已安装命令，解决部署模式或来源冲突后再重试安装。
+多个命令渲染同一源文件时，转换步骤和顺序必须一致。需要不同转换时，请使用不同的源文件。
 
 保留同一来源并恢复 snapshot 模式时，运行不带 `--live` 的
 `shine preset link ~/dotfiles/shine-presets`。无论向哪个方向切换，都要对需要切换的已安装类别

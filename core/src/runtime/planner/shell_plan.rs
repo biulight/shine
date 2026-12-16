@@ -247,6 +247,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
 
         let mut planning = ShellPlanning {
+            renderings: Default::default(),
             claims: Default::default(),
             deployment_inputs: Default::default(),
             state,

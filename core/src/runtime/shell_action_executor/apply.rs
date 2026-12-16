@@ -49,6 +49,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         {
             bail!("an interrupted Shell operation requires explicit recovery");
         }
+        if let Some(review) = shared.deployment {
+            let current =
+                load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+            if current != *review.before {
+                bail!("Shell receipts changed before publication");
+            }
+            self.check_rendered_deployment(review.categories, &current, shared.rendered_files)
+                .await?;
+        }
         let mut pending = PreparedOperation::default();
         self.prepare_caches(shared.caches, &mut pending).await?;
         self.prepare_snapshots(shared.snapshots, &mut pending)
