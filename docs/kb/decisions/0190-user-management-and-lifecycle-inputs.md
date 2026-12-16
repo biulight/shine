@@ -2,6 +2,10 @@
 
 **Status** Accepted for Shine 3.0 stage 2
 
+[ADR 0201](0201-lifecycle-inputs-after-lock-waits.md) extends the check to source and
+trust observations. [ADR 0202](0202-first-action-upgrade-batch.md) defines when a batch
+must recheck all reviewed domains.
+
 ## Decision
 
 Select the runtime before project discovery for self installation and upgrade, Trust listing

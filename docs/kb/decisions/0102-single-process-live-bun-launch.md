@@ -5,6 +5,10 @@
 - **Evidence**: `core/src/runtime/{shell_launch,shell,launcher}.rs`, `cli/src/shells/deployment.rs`,
   `cli/src/env/{workspace,live_bun}.rs`, `tests/live_bun_launch.rs`
 
+Shine 3.0 retains this launch protocol. See [ADR 0203](0203-shell-launcher-compatibility.md)
+for receipt versions, [ADR 0204](0204-shell-runtime-binding.md) for the Windows v3 template
+and [ADR 0205](0205-shared-live-rendering.md) for current rendering and execution inputs.
+
 ## Context
 
 The old transformed Live Bun launcher renders through one Shine process and, with declared env,

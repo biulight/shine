@@ -1,6 +1,6 @@
 # 0205 — Share one Live rendering boundary
 
-**Status** Proposed for Shine 3.0 stage 4.5 (F20)
+**Status** Accepted for Shine 3.0 stage 4.5 (F20)
 
 ## Decision
 

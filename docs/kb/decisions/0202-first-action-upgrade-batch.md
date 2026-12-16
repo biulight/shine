@@ -1,6 +1,6 @@
 # 0202 — Recheck the upgrade batch at the first protected action
 
-**Status** Proposed for Shine 3.0 stage 4.2 (F11)
+**Status** Accepted for Shine 3.0 stage 4.2 (F11)
 
 ## Decision
 

@@ -1,7 +1,7 @@
 # Shine 3.0 整体架构设计与实施计划
 
-**状态**　2026-12-16 阶段 3「项目收缩与镜像保护」已通过复审，覆盖 F06、F13–F15 及旧代理过渡保护。
-下一阶段为[安装隔离](#交付顺序与依赖)。历史对照版本为 [`v2.14.2`（`bf70cf18`）](kb/operations/shine-3.0-baseline.md)。
+**状态**　2026-12-17 阶段 4「安装隔离」已通过复审，覆盖 F11、F12 的 Shell 部分和 F20。
+F12 的代理部分仍须在阶段 6D 联合复验。历史对照版本为 [`v2.14.2`（`bf70cf18`）](kb/operations/shine-3.0-baseline.md)。
 本文中的新字段、命令和行为均为 3.0 目标。当前版本行为以代码、测试及已生效的 ADR 为准。
 
 [产品路线图](ROADMAP.md#shine-30) · [架构决策](kb/decisions/0187-user-presets-project-environment.md) ·
@@ -47,6 +47,11 @@
   同名替代来源不能接管旧安装的 teardown，Git 换仓也不会继承[开发信任](kb/decisions/0196-implicit-code-and-managed-overlay-trust.md)。
 - 阶段 3 收缩了[项目配置字段](kb/decisions/0198-project-execution-fields.md)，安装策略和本机身份由用户配置决定。
   [旧身份路径确认](kb/decisions/0199-age-identity-review.md)只对本次调用有效，未确认时停止受影响的操作。
+- 阶段 4 在[取得锁后复查实际输入](kb/decisions/0201-lifecycle-inputs-after-lock-waits.md)，
+  [批量升级](kb/decisions/0202-first-action-upgrade-batch.md)在首次受保护操作前复查整批。后续失败保留已完成的变更。
+- 阶段 4 保留[历史 Shell 启动器的精确重建](kb/decisions/0203-shell-launcher-compatibility.md)，
+  经审查安装或升级后将[启动器绑定到安装目录](kb/decisions/0204-shell-runtime-binding.md)。
+  [共享渲染](kb/decisions/0205-shared-live-rendering.md)使用用户环境，释放锁后再按项目解析声明的进程输入。
 
 在阶段 6B 能验证目标与规则来自同一次授权前，[启用的代理规则会在解密和启动目标前停止](kb/decisions/0200-automatic-injection-during-migration.md)。
 旧项目 overlay 声明仍限制 Bun 启动器回退到用户凭据。
@@ -155,6 +160,8 @@ App 明确声明的 Workspace 文件组由预设和安装计划选择。保留
 | Native Live 与 sourced 脚本 | 渲染调用显式绑定 `R`，不能按目录末级名推断默认位置。保留原生命令和当前 shell 的 source 语义，不新增 Bun 专用的 `env` 声明 |
 
 原来依赖项目模板替换的预设可改用用户级固定值，支持动态注入的 Bun 命令也可声明进程变量。
+共享同一渲染文件的命令必须使用相同来源、部署模式和有序转换步骤。直接执行原始源码的命令不消费渲染文件。
+单选操作不能替未选中的命令改写脚本。整分类升级可一起审查并更新共享脚本的已安装命令。
 渲染前检查未完成的 Shell 事务。转换或发布前失败要保留上次有效输出，并阻止本次执行。
 发布成功后解密或启动失败，保留新渲染，不能回滚覆盖并发调用的结果。替换后同步或权限设置失败
 要报告错误，文件可能已更新。锁只保护渲染，释放后不保证脚本一直不变。
@@ -402,6 +409,10 @@ CLI 主版本、运行时配置 schema 和各领域磁盘格式分别管理。�
 2.14.2 的[代理规则](../cli/src/config/mod.rs)不识别新来源策略，旧启动器通过 PATH 调用 Shine，
 且[旧执行入口](../cli/src/commands/env.rs)要求 `--target`。不能依赖提高配置 schema 让旧程序拒绝注入。
 
+Shell 清单中存在 `runtime-bound-v1` 或 Windows 的 `live-bun-v3` 记录时写入 schema 3，
+2.14.2 无法读取。其余清单写入时保留 schema 2。旧模板的调用和查询不触发格式迁移。
+此边界只适用于 [Shell 清单](kb/decisions/0203-shell-launcher-compatibility.md)，不代表代理已完成降级验证。
+
 在写入新授权或移除旧停用项前，用隔离副本和真实旧二进制验证以下组合。覆盖项目内外、严格来源缺值、
 项目停用、用户停用和目标失配。记录后端是否被调用、程序是否启动及实际注入键。旧格式无法表达
 新限制时记录其原始行为，不把缺失的能力计为通过。
@@ -490,7 +501,7 @@ Core 负责快照、计划、执行、审批验证、归属、跨领域冲突和
 | 1 路径 | [入口](../cli/src/main.rs)、[发现](../cli/src/config/discovery.rs)、[任务](../cli/src/task/mod.rs)、[维护](../cli/src/maintenance/mod.rs)、[补全](../cli/src/completion.rs)、[Git](../cli/src/git_pull.rs) | F07。确定身份基准与首次使用规则。改变来源选择前先保护历史目录和父仓库 |
 | 2 加载 | [配置加载](../cli/src/config/load.rs)、[Env 分层](../cli/src/config/env_resolution.rs)、[分发](../cli/src/dispatch/mod.rs)、[提前分发](../cli/src/dispatch/before_config.rs) | F19。定义审批输入集合。用户级入口不依赖项目，保留执行值和描述来源。先识别旧停用、授权冲突及 overlay 回退风险 |
 | 3 项目收缩与镜像保护 | [配置保存](../cli/src/config/save.rs)、[来源命令](../cli/src/preset_commands.rs)、[初始化](../cli/src/init.rs)、[身份](../cli/src/env/identity.rs)、[文件归属](../core/src/runtime/file_claims.rs) | F06、F13–F15。首个写入变更前覆盖镜像边界。来源切换前核验缓存、teardown 和开发信任。删除项目覆盖，保留风险识别 |
-| 4 安装隔离 | [装配](../cli/src/core_runtime.rs)、[审批](../cli/src/lifecycle_plan.rs)、[Live](../cli/src/shells/deployment.rs)、[启动器](../core/src/runtime/launcher/templates.rs)、[渲染](../core/src/runtime/shell.rs)、[自卸载](../cli/src/self_install/uninstall.rs) | F11、F12 的 Shell 部分、F20。跨项目共享输出一致，等待锁后复查实际输入，验证历史模板重建和各领域恢复 |
+| 4 安装隔离 | [装配](../cli/src/core_runtime.rs)、[审批](../cli/src/lifecycle_plan.rs)、[Live](../cli/src/shells/deployment.rs)、[启动器](../core/src/runtime/launcher/templates.rs)、[渲染](../core/src/runtime/shell_launch.rs)、[自卸载](../cli/src/self_install/uninstall.rs) | F11、F12 的 Shell 部分、F20。跨项目共享输出一致，等待锁后复查实际输入，验证历史模板重建和各领域恢复 |
 | 5 身份与加密 | [身份路径](../cli/src/config/mod.rs)、[加密](../cli/src/env/commands.rs)、[目标](../cli/src/config/env_write.rs)、[Workspace](../cli/src/env/workspace.rs)、[Broker](../cli/src/ssh/broker.rs) | F08、F09。验证全部身份消费者、双向加密来源、缓存收件人和 Broker 独立授权，复查镜像保护 |
 | 6A 代理归属 | [代理生命周期](../cli/src/env/proxy.rs) 统一目标发现、归属判定、整组预检及回滚 | F01、F02。重装和两种卸载共用判定，保留旧格式识别 |
 | 6B 代理执行验证 | [代理分发](../cli/src/dispatch/environment.rs)、锁内捕获、旧目标限制、授权一致性证明和启动前复查 | F03。可拒绝目标失配、历史授权不明和不完整发布，解密等待不占用代理锁 |

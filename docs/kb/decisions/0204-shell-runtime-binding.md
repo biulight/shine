@@ -1,6 +1,6 @@
 # 0204 — Bind Shell launchers to their installation
 
-**Status** Proposed for Shine 3.0 stage 4.4 (F12)
+**Status** Accepted for Shine 3.0 stage 4.4 (F12)
 
 ## Decision
 

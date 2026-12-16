@@ -77,6 +77,20 @@ Git 使用本地仓库，age、GPG、代理目标和 teardown 均为合成探针
 | F19 [提前分发](../../../cli/src/dispatch/before_config.rs)、[加载](../../../cli/src/dispatch/mod.rs) | `converged_upgrade_does_not_initialize_an_empty_configuration` 保留空运行时。上表损坏 TOML 与 F13 损坏 sidecar 分开验证 | 逐项覆盖不可读项目、补全、拉取后重载、保存后复查及卸载最后检查 |
 | F20 [Live](../../../core/src/runtime/shell_launch.rs)、[启动测试](../../../tests/live_bun_launch.rs) | `live_bun_uses_project_config_above_global_env_for_rendering_and_injection` 模板和进程都取项目值。`live_bun_empty_env_exit_codes_and_errors` 转换失败保留旧输出，`live_bun_missing_env_and_corrupt_secret_do_not_execute_or_leak` 解密失败保留新渲染 | 模板改验用户值，进程仍取项目值。另验双项目并发和发布后启动失败 |
 
+## 阶段 4 的回归对照
+
+以下是 3.0 的断言入口。上表保留 2.14.2 的行为和当时的测试名。
+
+- F11 对照 `approval_and_shell_lock`。用[真实锁等待](../../../cli/src/lifecycle_plan/prepared/tests.rs)
+  验证用户输入、预设源码或持久授权变化使原审批失效。用[跨项目与整批升级](../../../tests/cli_dispatch.rs)
+  验证项目变更不影响安装，首个操作前复查其他领域。拉取后重装配见[覆盖层测试](../../../tests/preset_overlay.rs)。
+- F12 的 Shell 部分用[历史模板字节](../../../core/src/runtime/launcher/tests.rs)和
+  [升级恢复](../../../core/src/runtime/shell_launch.rs)验证兼容性。普通执行与检查不改写旧模板。
+  [格式与清单版本](../decisions/0203-shell-launcher-compatibility.md)单独验证，代理仍按降级矩阵验收。
+- F20 用[启动器集成测试](../../../tests/live_bun_launch.rs)分别核对共享脚本与子进程。
+  阻塞一个项目的合成解密后让另一个项目完成，前者失败不能撤销后者的发布。
+  [事务等待测试](../../../core/src/runtime/planner/tests/shell_transactions.rs)另验共享收据变化时发布前停止。
+
 ## 证据范围
 
 - 本地重放验证安装、配置、进程和磁盘结果。部分 Rust 测试使用内存主机或模拟 Windows 文件集合。

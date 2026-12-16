@@ -1,6 +1,6 @@
 # 0203 — Reconstruct Shell launchers before changing delivery
 
-**Status** Proposed for Shine 3.0 stage 4.3 (F12)
+**Status** Accepted for Shine 3.0 stage 4.3 (F12)
 
 ## Decision
 
@@ -12,7 +12,7 @@ template. Preserve the exact [Live Bun](0102-single-process-live-bun-launch.md) 
 | Format | Root | Use |
 | --- | --- | --- |
 | Absent | Absent | Historical templates |
-| `native-cmd-v2` | Absent | Native PowerShell source |
+| `native-cmd-v2` | Absent | Static native PowerShell scripts and historical transformed PowerShell launchers |
 | `live-bun-v2` | Absolute | Transformed Live Bun without sourcing on Unix and historical Windows installations |
 | `live-bun-v3` | Absolute | Transformed Live Bun without sourcing on Windows |
 | `runtime-bound-v1` | Absolute | Other nonsourced Bun commands and transformed Native Live, including sourced scripts |
@@ -31,7 +31,7 @@ Live rendering can use an equivalent recorded installation directory after check
 identity. Keep normal components and directory checks below the output root. This equivalence
 does not authorize removal, replacement or recovery through another spelling.
 
-Live Bun can use a separate preset root that the caller no longer selects. For a recorded
+Live commands can use a separate preset root that the caller no longer selects. For a recorded
 source containing parent components, derive the required `shell/<category>/<file>` suffix
 from the scoped rendered path. Require the same normal suffix on the source, resolve
 aliases before parents in its independent prefix, and check that the resolved source agrees

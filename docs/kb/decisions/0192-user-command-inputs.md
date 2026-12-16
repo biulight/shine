@@ -6,6 +6,9 @@
 
 [ADR 0198](0198-project-execution-fields.md) limits project fields and supersedes project overrides in 3.0.
 
+For Shell execution, [ADR 0204](0204-shell-runtime-binding.md) binds the installation
+and [ADR 0205](0205-shared-live-rendering.md) separates shared rendering from project lookup.
+
 ## Decision
 
 Choose the view before discovering projects. Management, catalogs, Trust review, lifecycle

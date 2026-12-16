@@ -1,6 +1,6 @@
 # 0201 — Recheck lifecycle inputs after lock waits
 
-**Status** Proposed for Shine 3.0 stage 4.1 (F11)
+**Status** Accepted for Shine 3.0 stage 4.1 (F11)
 
 ## Decision
 
