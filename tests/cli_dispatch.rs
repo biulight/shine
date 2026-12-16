@@ -16835,10 +16835,18 @@ fn self_uninstall_clears_only_the_user_destination_even_when_project_matches() {
     let project = fixture.0.join("project");
     let cwd = project.join("subdir");
     fs::create_dir_all(&cwd).unwrap();
+    let initial = fixture.0.join("initial/subdir");
+    fs::create_dir_all(&initial).unwrap();
+    fs::write(
+        fixture.0.join("initial/shine.config.toml"),
+        "self_install_dest='elsewhere'\n",
+    )
+    .unwrap();
+    let project_dir = std::cell::Cell::new(&initial);
     let run = |args: &[&str]| {
         let output = fixture
             .command()
-            .current_dir(&cwd)
+            .current_dir(project_dir.get())
             .env("PATH", &path)
             .env("SHINE_CONFIG_DIR", "../../state")
             .args(args)
@@ -16848,6 +16856,7 @@ fn self_uninstall_clears_only_the_user_destination_even_when_project_matches() {
         String::from_utf8(output.stdout).unwrap()
     };
     run(&["self", "install", "--dest", copy.to_str().unwrap()]);
+    project_dir.set(&cwd);
     let global = state.join("config.toml");
     let local = project.join("shine.config.toml");
     let global_config = "# global\nschema_version=2\nself_install_dest='program/shine'\n";
@@ -17204,9 +17213,14 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
         "export INIT_VERSION=one\ntouch \"$HOME/should-not-run\"\n",
     )
     .unwrap();
+    let project = fixture.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("shine.config.toml"), "presets_dir='missing'\n").unwrap();
+    let cwd = std::cell::Cell::new(&fixture.0);
     let run = |args: &[&str]| {
         fixture
             .command()
+            .current_dir(cwd.get())
             .env("SHELL", "/bin/zsh")
             .env("SHINE_PRESETS", &presets)
             .env("NO_COLOR", "1")
@@ -17235,6 +17249,7 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
     assert!(String::from_utf8_lossy(&applied.stdout).contains("current terminal was not reloaded"));
     assert_eq!(fs::read(&active).unwrap(), fs::read(&base).unwrap());
     let before = upgrade_tree_state(&fixture.0.join("home"));
+    cwd.set(&project);
     let again = run(&["sys", "init", "--yes"]);
     assert!(again.status.success(), "{again:?}");
     assert!(String::from_utf8_lossy(&again.stdout).contains("already up to date"));
@@ -18283,5 +18298,571 @@ mod stage38_parent_components {
         let f = mixed();
         run(&f, &["uninstall", "shell/tools/a", "--yes"], true);
         assert_eq!(fs::read(f.0.join("state/bin/b")).unwrap(), b"# b\n");
+    }
+}
+
+mod stage42 {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct Projects {
+        f: Fixture,
+        state: PathBuf,
+        sources: PathBuf,
+        app: PathBuf,
+        rendered: PathBuf,
+        sys: PathBuf,
+    }
+
+    impl Projects {
+        fn new(mode: &str) -> Self {
+            let f = sys_output_fixture();
+            let state = f.0.join("state");
+            let sources = state.join("presets");
+            let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+            let shell = sources.join("shell/tools");
+            fs::create_dir_all(&shell).unwrap();
+            fs::write(shell.join("shine.toml"),format!("metadata_schema_version=2\n[[files]]\nsource='{script}'\ntarget='tool'\ntransforms=['template']\n[files.permissions]\nschema_version=1\nenvironment=[{{name='TEAM',sensitivity='plain'}}]\n")).unwrap();
+            fs::write(shell.join(script), "# shell @@TEAM@@\n").unwrap();
+            let meta = write_app_fixture(&f, "demo", "demo", &["data"]);
+            fs::write(meta,"metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nenvironment=[{name='TEAM',sensitivity='plain'}]\n[[files]]\nsource='data'\ntransforms=['template']\n").unwrap();
+            fs::write(sources.join("app/demo/data"), "app @@TEAM@@").unwrap();
+            for os in ["macos", "ubuntu", "arch", "windows"] {
+                let dir = sources.join("sys").join(os);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("shine.toml"),"version=2\n[[items]]\nid='plain'\nlabel='Plain'\nmode='managed'\ndriver='managed-file'\npermissions={schema_version=1,environment=[{name='TEAM',sensitivity='plain'}]}\n[items.config]\nsource='managed.txt'\ntarget='~/.config/plain.txt'\ntransforms=['template']\n").unwrap();
+                fs::write(dir.join("managed.txt"), "sys @@TEAM@@").unwrap();
+            }
+            fs::write(
+                state.join("config.toml"),
+                format!("schema_version=2\nexternal_shell_mode='{mode}'\n"),
+            )
+            .unwrap();
+            for project in ["alpha", "beta"] {
+                let dir = f.0.join(project);
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("shine.config.toml"),format!("presets_dir='missing'\napp_default_dest_root='private'\n[env]\nTEAM='PROJECT_{project}'\n")).unwrap();
+                fs::write(
+                    dir.join("shine.env.toml"),
+                    format!("TEAM='SIDECAR_{project}'\n"),
+                )
+                .unwrap();
+            }
+            let this = Self {
+                app: f.0.join("home/demo/data"),
+                rendered: state.join("rendered/shell/tools").join(script),
+                sys: f.0.join("home/.config/plain.txt"),
+                f,
+                state,
+                sources,
+            };
+            this.user("one");
+            this
+        }
+
+        fn user(&self, value: &str) {
+            fs::write(
+                self.state.join("shine.env.toml"),
+                format!("TEAM='{value}'\n"),
+            )
+            .unwrap();
+        }
+
+        fn command(&self, project: &str, args: &[&str]) -> Command {
+            let mut c = self.f.command();
+            c.env("SHINE_PRESETS", &self.sources)
+                .env("NO_COLOR", "1")
+                .current_dir(self.f.0.join(project))
+                .args(args);
+            c
+        }
+
+        #[track_caller]
+        fn run(&self, project: &str, args: &[&str]) -> String {
+            let out = self.command(project, args).output().unwrap();
+            assert!(out.status.success(), "{project} {args:?}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                !text.contains("PROJECT_") && !text.contains("SIDECAR_"),
+                "{text}"
+            );
+            text
+        }
+
+        fn install(&self, development: bool) {
+            let mut grant = vec!["trust", "grant", "shell/tools/tool", "--yes"];
+            if development {
+                grant.push("--development");
+            }
+            self.run("alpha", &grant);
+            self.run("alpha", &["install", "shell/tools/tool", "--yes"]);
+            self.run("beta", &["install", "app/demo", "--yes"]);
+            self.run("alpha", &["sys", "apply", "plain", "--yes"]);
+            self.assert_outputs("one");
+        }
+
+        fn assert_outputs(&self, value: &str) {
+            assert_eq!(
+                fs::read_to_string(&self.app).unwrap(),
+                format!("app {value}")
+            );
+            assert_eq!(
+                fs::read_to_string(&self.rendered).unwrap(),
+                format!("# shell {value}\n")
+            );
+            assert_eq!(
+                fs::read_to_string(&self.sys).unwrap(),
+                format!("sys {value}")
+            );
+        }
+
+        fn blocked_upgrade(&self, domain: &str, change: impl FnOnce()) -> Output {
+            self.waiting_upgrade(
+                domain,
+                if domain == "admin" { "shell" } else { "app" },
+                &["upgrade", "--yes"],
+                change,
+            )
+        }
+
+        fn waiting_upgrade(
+            &self,
+            domain: &str,
+            held: &str,
+            args: &[&str],
+            change: impl FnOnce(),
+        ) -> Output {
+            let blocked = if domain == "admin" {
+                self.f.0.join("tmp/shine-admin.lockfile")
+            } else {
+                self.state.join(format!("{domain}-lifecycle.lock"))
+            };
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(blocked)
+                .unwrap();
+            lock.try_lock().unwrap();
+            let probe = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(self.state.join(format!("{held}-lifecycle.lock")))
+                .unwrap();
+            let mut child = self
+                .command("beta", args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                if domain != "sys" || fs::read(&self.app).unwrap_or_default() == b"app two" {
+                    match probe.try_lock() {
+                        Err(fs::TryLockError::WouldBlock) => break,
+                        Ok(()) => probe.unlock().unwrap(),
+                        Err(err) => panic!("{err}"),
+                    }
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "missing {domain} wait"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if domain == "admin" {
+                // Allow the initial observation under the lifecycle lock to finish.
+                std::thread::sleep(Duration::from_millis(350));
+                assert!(child.try_wait().unwrap().is_none());
+                assert!(matches!(
+                    probe.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            change();
+            drop(lock);
+            child.wait_with_output().unwrap()
+        }
+    }
+
+    #[test]
+    fn batch_rechecks_later_domains_after_first_lock_wait() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let before = fs::read(p.state.join("shell-manifest.toml")).unwrap();
+        let out = p.blocked_upgrade("shell", || fs::write(&p.app, "user edit").unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read_to_string(&p.rendered).unwrap(),
+            "# shell one\n",
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read(p.state.join("shell-manifest.toml")).unwrap(),
+            before
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("revalidate the App upgrade"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&p.app).unwrap(), b"user edit");
+        assert_eq!(fs::read(&p.sys).unwrap(), b"sys one");
+    }
+
+    #[test]
+    fn batch_waiting_on_admin_lock_observes_the_other_domains_but_ignores_projects() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let before = upgrade_tree_state(&p.state);
+        let out = p.blocked_upgrade("admin", || fs::write(&p.sys, "personal").unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read(&p.app).unwrap(), b"app one");
+        assert_eq!(fs::read(&p.sys).unwrap(), b"personal");
+        assert_eq!(before, upgrade_tree_state(&p.state));
+        fs::write(&p.sys, "sys one").unwrap();
+        let out = p.blocked_upgrade("admin", || {
+            fs::write(p.f.0.join("beta/shine.config.toml"), "bad=[").unwrap()
+        });
+        assert!(out.status.success(), "{out:?}");
+        p.assert_outputs("two");
+    }
+
+    #[test]
+    fn late_sys_failure_reports_completed_domains() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let out = p.blocked_upgrade("sys", || fs::write(&p.sys, "personal").unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read(&p.app).unwrap(), b"app two");
+        assert_eq!(fs::read(&p.rendered).unwrap(), b"# shell two\n");
+        assert_eq!(fs::read(&p.sys).unwrap(), b"personal");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Sys") && err.contains("Shell") && err.contains("App"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn projects_share_outputs_approvals_and_read_only_convergence() {
+        for mode in ["snapshot", "live"] {
+            let p = Projects::new(mode);
+            p.f.cache_current_version("state");
+            p.install(mode == "live");
+            let home = p.f.0.join("home");
+            let snapshot = || [upgrade_tree_state(&home), upgrade_tree_state(&p.state)];
+            let before = snapshot();
+            let args = ["upgrade", "--verbose", "--full-plan"];
+            let first = p.run("alpha", &args);
+            assert_eq!(first.matches("Fingerprint").count(), 3, "{first}");
+            assert!(first.contains("environment plain TEAM"), "{first}");
+            assert_eq!(first, p.run("beta", &args));
+            assert_eq!(
+                p.run("alpha", &["app", "info", "demo"]),
+                p.run("beta", &["app", "info", "demo"])
+            );
+            for target in ["app/demo/data", "sys/plain", "shell/tools/tool"] {
+                if target == "sys/plain" {
+                    p.run("beta", &["sys", "status"]);
+                } else {
+                    p.run("beta", &["update", target]);
+                }
+                p.run("beta", &["upgrade", target, "--yes"]);
+            }
+            assert_eq!(before, snapshot(), "{mode}");
+            fs::write(p.f.0.join("beta/shine.env.toml"), "invalid=[").unwrap();
+            assert_eq!(first, p.run("beta", &args));
+            assert_eq!(before, snapshot());
+            p.user("two");
+            p.run("alpha", &["upgrade", "app/demo", "--yes"]);
+            assert_eq!(fs::read(&p.app).unwrap(), b"app two");
+            assert_eq!(fs::read(&p.sys).unwrap(), b"sys one");
+            p.run("beta", &["upgrade", "sys/plain", "--yes"]);
+            p.run("beta", &["upgrade", "shell/tools/tool", "--yes"]);
+            p.assert_outputs("two");
+            p.user("three");
+            p.run("beta", &["upgrade", "--yes"]);
+            p.assert_outputs("three");
+            let after = snapshot();
+            assert_ne!(first, p.run("alpha", &args));
+            assert_eq!(after, snapshot());
+            // An Env permission still requires ordinary review even at equal
+            // bytes. Exercise actual convergence with a static source as well.
+            write_app_fixture(&p.f, "demo", "demo", &["data"]);
+            p.run("alpha", &["upgrade", "app/demo", "--yes"]);
+            assert_eq!(fs::read(&p.app).unwrap(), b"managed");
+            for domain in ["app", "sys", "shell"] {
+                fs::remove_file(p.state.join(format!("{domain}-lifecycle.lock"))).unwrap();
+            }
+            let converged = snapshot();
+            for project in ["alpha", "beta"] {
+                assert!(p.run(project, &args).contains("Nothing to upgrade."));
+                assert_eq!(converged, snapshot());
+            }
+            for target in ["app/demo", "shell/tools", "sys/plain"] {
+                if target == "sys/plain" {
+                    p.run("beta", &["sys", "uninstall", "plain", "--yes"]);
+                } else {
+                    p.run("beta", &["uninstall", target, "--yes"]);
+                }
+            }
+            for path in [&p.app, &p.rendered, &p.sys] {
+                assert!(!path.exists(), "{path:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_generator_runs_only_on_install_and_explicit_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Projects::new("snapshot");
+        p.f.cache_current_version("state");
+        let app = p.sources.join("app/demo");
+        let script = app.join("generate.sh");
+        fs::write(app.join("shine.toml"),"metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nfilesystem=[{access=['execute'],base='preset',path='generate.sh'}]\nenvironment=[{name='TEAM',sensitivity='plain'}]\n[[files]]\nsource='data'\ngenerator={script='generate.sh',env=[{source='TEAM',sensitivity='plain'}],when_env='TEAM',auto=false}\n").unwrap();
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$TEAM\" >> \"$HOME/calls\"\nprintf '%s' \"$TEAM\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        p.run("alpha", &["trust", "grant", "app/demo", "--yes"]);
+        p.run("alpha", &["install", "app/demo", "--yes"]);
+        let calls = p.f.0.join("home/calls");
+        assert_eq!(fs::read(&calls).unwrap(), b"one\n");
+        p.user("two");
+        let before = upgrade_tree_state(&p.state);
+        for args in [
+            &["app", "info", "demo"][..],
+            &["update", "app/demo"],
+            &["upgrade", "app/demo", "--yes"],
+            &["upgrade", "--yes"],
+        ] {
+            p.run("beta", args);
+            assert_eq!(fs::read(&calls).unwrap(), b"one\n");
+            assert_eq!(fs::read(&p.app).unwrap(), b"one");
+        }
+        assert_eq!(before, upgrade_tree_state(&p.state));
+        p.run("beta", &["app", "refresh", "demo", "data", "--yes"]);
+        assert_eq!(fs::read(&calls).unwrap(), b"one\ntwo\n");
+        assert_eq!(fs::read(&p.app).unwrap(), b"two");
+    }
+
+    #[test]
+    fn shell_command_suffix_updates_the_installed_category_across_projects() {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        let script = if cfg!(windows) {
+            "second.ps1"
+        } else {
+            "second.sh"
+        };
+        let meta = dir.join("shine.toml");
+        let text = fs::read_to_string(&meta).unwrap();
+        fs::write(
+            &meta,
+            format!("{text}\n[[files]]\nsource='{script}'\ntarget='second'\n"),
+        )
+        .unwrap();
+        fs::write(dir.join(script), "# before\n").unwrap();
+        for command in ["tool", "second"] {
+            p.run(
+                "alpha",
+                &["trust", "grant", &format!("shell/tools/{command}"), "--yes"],
+            );
+        }
+        p.run("alpha", &["install", "shell/tools", "--yes"]);
+        let other = p.state.join("installed/shell/tools").join(script);
+        assert_eq!(fs::read(&other).unwrap(), b"# before\n");
+        fs::write(dir.join(script), "# after\n").unwrap();
+        let args = ["upgrade", "shell/tools/tool", "--yes"];
+        p.run("beta", &["trust", "grant", "shell/tools/tool", "--yes"]);
+        let denied = p.command("beta", &args).output().unwrap();
+        assert!(!denied.status.success(), "{denied:?}");
+        assert_eq!(fs::read(&other).unwrap(), b"# before\n");
+        p.run("beta", &["trust", "grant", "shell/tools/second", "--yes"]);
+        p.run("beta", &args);
+        assert_eq!(fs::read(&other).unwrap(), b"# after\n");
+        assert!(
+            p.run("alpha", &["upgrade", "shell/tools"])
+                .contains("Nothing to upgrade.")
+        );
+    }
+
+    #[test]
+    fn first_wait_rechecks_both_app_files() {
+        let p = Projects::new("snapshot");
+        write_app_fixture(&p.f, "demo", "demo", &["data", "second"]);
+        p.run("alpha", &["install", "app/demo", "--yes"]);
+        let other = p.app.with_file_name("second");
+        for file in ["data", "second"] {
+            fs::write(p.sources.join("app/demo").join(file), "new").unwrap();
+        }
+        p.assert_pair("app", &p.app, &other, b"managed", b"new");
+    }
+
+    #[test]
+    fn first_wait_rechecks_both_sys_files() {
+        let p = Projects::new("snapshot");
+        for os in ["macos", "arch", "ubuntu", "windows"] {
+            let dir = p.sources.join("sys").join(os);
+            let path = dir.join("shine.toml");
+            let first = fs::read_to_string(&path).unwrap();
+            let second = first
+                .trim_start_matches("version=2\n")
+                .replace("id='plain'", "id='second'")
+                .replace("plain.txt", "second.txt");
+            fs::write(path, format!("{first}{second}")).unwrap();
+        }
+        for item in ["plain", "second"] {
+            p.run("alpha", &["sys", "apply", item, "--yes"]);
+        }
+        p.user("two");
+        p.assert_pair(
+            "sys",
+            &p.sys,
+            &p.sys.with_file_name("second.txt"),
+            b"sys one",
+            b"sys two",
+        );
+    }
+
+    #[test]
+    fn first_wait_rechecks_both_shell_outputs() {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        let name = if cfg!(windows) { "z.ps1" } else { "z.sh" };
+        let path = dir.join("shine.toml");
+        let first = fs::read_to_string(&path).unwrap();
+        let second = first
+            .trim_start_matches("metadata_schema_version=2\n")
+            .replace("tool", "z");
+        fs::write(path, format!("{first}{second}")).unwrap();
+        fs::write(dir.join(name), "# shell @@TEAM@@\n").unwrap();
+        for command in ["tool", "z"] {
+            p.run(
+                "alpha",
+                &["trust", "grant", &format!("shell/tools/{command}"), "--yes"],
+            );
+        }
+        p.run("alpha", &["install", "shell/tools", "--yes"]);
+        p.user("two");
+        p.assert_pair(
+            "shell",
+            &p.rendered,
+            &p.rendered.with_file_name(name),
+            b"# shell one\n",
+            b"# shell two\n",
+        );
+    }
+
+    impl Projects {
+        fn assert_pair(
+            &self,
+            domain: &str,
+            first: &std::path::Path,
+            second: &std::path::Path,
+            before: &[u8],
+            after: &[u8],
+        ) {
+            let manifest = self.state.join(format!("{domain}-manifest.toml"));
+            let receipt = fs::read(&manifest).unwrap();
+            let args = ["upgrade", "--yes"];
+            let out = self.waiting_upgrade("admin", domain, &args, || {
+                assert_eq!(fs::read(first).unwrap(), before);
+                assert_eq!(fs::read(second).unwrap(), before);
+                fs::write(second, "local edit").unwrap();
+            });
+            assert_eq!(fs::read(first).unwrap(), before, "{out:?}");
+            assert_eq!(fs::read(second).unwrap(), b"local edit", "{out:?}");
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+            assert!(
+                !self
+                    .state
+                    .join(format!("{domain}-operation-journal.toml"))
+                    .exists()
+            );
+            fs::write(second, before).unwrap();
+            let ok = self.waiting_upgrade("admin", domain, &args, || {
+                fs::write(self.f.0.join("beta/shine.env.toml"), "broken=[").unwrap()
+            });
+            assert!(ok.status.success(), "{ok:?}");
+            assert_eq!(fs::read(first).unwrap(), after);
+            assert_eq!(fs::read(second).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn first_wait_targeted_shell_keeps_a_concurrent_render_edit() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let args = ["upgrade", "shell/tools", "--yes"];
+        let receipt = fs::read(p.state.join("shell-manifest.toml")).unwrap();
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(&p.rendered).unwrap();
+            }
+            let out = p.waiting_upgrade("admin", "shell", &args, || {
+                fs::write(&p.rendered, "local edit").unwrap()
+            });
+            assert_eq!(fs::read(&p.rendered).unwrap(), b"local edit", "{out:?}");
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(
+                fs::read(p.state.join("shell-manifest.toml")).unwrap(),
+                receipt
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p.rendered, fs::Permissions::from_mode(0o644)).unwrap();
+            let out = p.waiting_upgrade("admin", "shell", &args, || {
+                fs::set_permissions(&p.rendered, fs::Permissions::from_mode(0o600)).unwrap()
+            });
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(
+                fs::metadata(&p.rendered).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn first_wait_after_legacy_link_publication_accepts_its_own_change() {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        fs::write(
+            dir.join("shine.toml"),
+            "metadata_schema_version=2\n[[files]]\nsource='tool.sh'\ntarget='tool'\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tool.sh"), "# never invoked\n").unwrap();
+        p.run("alpha", &["trust", "grant", "shell/tools/tool", "--yes"]);
+        let link = p.state.join("bin/tool");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("tool.sh"), &link).unwrap();
+        for file in [
+            p.f.0.join("tmp/shine-admin.lockfile"),
+            p.state.join("shell-lifecycle.lock"),
+        ] {
+            fs::File::options()
+                .append(true)
+                .create(true)
+                .open(file)
+                .unwrap();
+        }
+        let expected = p.state.join("installed/shell/tools/tool.sh");
+        let result = p.blocked_upgrade("admin", || {
+            assert_eq!(fs::read_link(&link).unwrap(), expected);
+            assert!(!expected.exists());
+        });
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::read(&link).unwrap(), b"# never invoked\n");
+        assert!(p.state.join("shell-manifest.toml").is_file());
     }
 }

@@ -1,5 +1,18 @@
 # Lessons Learned
 
+## 2026-12-16 — Vary which upgrade domain writes first
+
+Changing the App destination while Shell waited for its lock let Shell publish before
+App rejected the batch. When only Sys needed work, changing the already checked App
+receipt during the Sys lock wait had the same effect. Exercise both orders and a late
+Sys failure after Shell and App actually changed. Compare outputs and receipts separately
+from the exit status. Also change a second resource of the active domain during
+the privileged lock wait. Checking only other domains let App and Sys commit their first
+file and Shell overwrite an edited output. Then stall a third operation after two commits
+to catch false rejections of the operation's own writes. A legacy Shell link can already
+point to the new snapshot before the snapshot swap acquires its lock. Distinguish that
+publication from a skipped link. See [ADR 0202](decisions/0202-first-action-upgrade-batch.md).
+
 ## 2026-12-16 — Exercise both lock waits with prepared inputs
 
 Holding the Shell lock exposed a stale helper in the immutable runtime snapshot.

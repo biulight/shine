@@ -167,6 +167,10 @@ pub(super) fn capture_manifest_selection<T: serde::Serialize>(
     state.bytes(format!("{label}:entries"), Some(&encoded))
 }
 
+pub(super) fn path_observation(kind: FileKind, mode: Option<u32>, fingerprint: &str) -> String {
+    format!("{kind:?}:{}:{fingerprint}", mode.unwrap_or_default())
+}
+
 pub(super) async fn capture_path_state(
     host: &impl FileSystemObservationHost,
     state: &mut StateCapture,
@@ -200,12 +204,7 @@ pub(super) async fn capture_path_state_checked(
                     .unwrap_or_else(|_| "unreadable".to_string()),
                 FileKind::Directory => "none".to_string(),
             };
-            let value = format!(
-                "{:?}:{}:{}",
-                metadata.kind,
-                metadata.unix_mode.unwrap_or_default(),
-                fingerprint
-            );
+            let value = path_observation(metadata.kind, metadata.unix_mode, &fingerprint);
             state.public(label, value)?;
             Ok(Some(metadata.kind))
         }

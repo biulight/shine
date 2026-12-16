@@ -289,6 +289,17 @@ enum SecretFileAccess {
 pub trait ConfigurationCheck: Send + Sync {
     fn verify(&self) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
 
+    /// Legacy Shell links and receipt-only changes can precede the first
+    /// transaction. Notify only on actual publication, never on inspection.
+    fn record_unlocked_change(&self) {}
+
+    /// A new action that had to wait for the independent operation lock.
+    fn verify_contended(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        self.verify()
+    }
+
     /// A new action under an already checked domain lock, with no further lock wait.
     fn verify_uncontended(
         &self,
@@ -338,6 +349,26 @@ impl<H> CoreRuntime<H> {
             context,
             presets: std::sync::Arc::new(presets),
         }
+    }
+
+    /// Share immutable inputs for a batch recheck, without copying action
+    /// callbacks, decryption authority, transaction state or execution grants.
+    pub(crate) fn observation_runtime(&self) -> Self
+    where
+        H: Clone,
+    {
+        let mut runtime = Self::new(
+            self.host.clone(),
+            self.context.clone(),
+            self.presets().clone(),
+        );
+        runtime.secret_access = self.secret_access.as_ref().map(|access| {
+            SecretFileAccess::Observation(match access {
+                SecretFileAccess::Observation(io) => io.clone(),
+                SecretFileAccess::Provider(io) => io.clone(),
+            })
+        });
+        runtime
     }
 
     pub fn with_secret_file_provider(

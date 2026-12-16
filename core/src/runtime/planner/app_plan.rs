@@ -193,10 +193,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
     }
 
-    pub(in crate::runtime) async fn plan_apps_prepared(
-        &self,
-        request: AppPlanRequest,
-    ) -> Result<PlanV1> {
+    pub(crate) async fn plan_apps_prepared(&self, request: AppPlanRequest) -> Result<PlanV1> {
         Ok(self.plan_apps_with_scope(request).await?.plan)
     }
 

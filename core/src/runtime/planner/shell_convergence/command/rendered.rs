@@ -32,6 +32,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let ShellPlanning {
             state,
             steps,
+            rendered_inputs,
             typed_launcher_transaction,
             ..
         } = planning;
@@ -56,30 +57,46 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 Err(error) => return Err(error),
             };
             let desired_mode = self.shell_rendered_mode(logical, source).await;
-            rendered_current = if let Some(metadata) = &existing {
-                let current = self
-                    .host()
-                    .read(rendered)
-                    .await
-                    .map_err(|error| error.into_anyhow("reading Shell rendered output"))?;
-                current == desired_rendered
-                    && crate::runtime::shell_action_executor::shell_unix_modes_match(
-                        metadata.unix_mode,
-                        desired_mode,
-                    )
+            let current = if existing.is_some() {
+                Some(
+                    self.host()
+                        .read(rendered)
+                        .await
+                        .map_err(|error| error.into_anyhow("reading Shell rendered output"))?,
+                )
             } else {
-                false
+                None
             };
+            let mode = existing.as_ref().and_then(|m| m.unix_mode);
+            rendered_current = current.as_ref() == Some(&desired_rendered)
+                && crate::runtime::shell_action_executor::shell_unix_modes_match(
+                    mode,
+                    desired_mode,
+                );
             if !rendered_current {
                 let rollback = managed_file_rollback_path(rendered);
                 let rollback_occupied = self.shell_output_metadata(&rollback).await?.is_some();
-                capture_path_state(
-                    self.host(),
-                    state,
-                    format!("rendered:{canonical}"),
-                    rendered,
-                )
-                .await?;
+                // Use the same bytes for the Plan digest and the transaction precondition.
+                let label = format!("rendered:{canonical}");
+                let previous = if let Some(bytes) = current {
+                    state.public(
+                        label,
+                        path_observation(FileKind::File, mode, &sha256_hex(&bytes)),
+                    )?;
+                    Some(crate::action::ShellFileIdentityV1 {
+                        content_hash: crate::install::hash_content(&bytes),
+                        unix_mode: mode,
+                    })
+                } else {
+                    state.public(label, "missing")?;
+                    None
+                };
+                if let Some(other) =
+                    rendered_inputs.insert(rendered.to_path_buf(), previous.clone())
+                    && other != previous
+                {
+                    bail!("shared Shell rendered file changed during review");
+                }
                 capture_path_state(
                     self.host(),
                     state,

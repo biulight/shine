@@ -151,6 +151,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     )
                 }
             };
+            if previous_identity != rendered.previous {
+                bail!("Shell rendered file changed after Plan approval");
+            }
             let desired = ShellFileIdentityV1 {
                 content_hash: hash_content(&rendered.bytes),
                 unix_mode: rendered.unix_mode,

@@ -3,6 +3,12 @@
 use super::*;
 use crate::runtime::shell_action_executor::ShellProfilePreparedFile;
 
+pub(super) struct PreparedShellPlan {
+    pub(super) plan: PlanV1,
+    pub(super) profiles: Option<Vec<ShellProfilePreparedFile>>,
+    pub(super) rendered_inputs: crate::runtime::shell::RenderedInputs,
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn shell_launcher_is_managed(
         &self,
@@ -24,15 +30,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn plan_shells(&self, request: ShellPlanRequest) -> Result<PlanV1> {
-        let (plan, _) = self.prepare_shell_plan(&request).await?;
-        Ok(plan)
+        Ok(self.prepare_shell_plan(&request).await?.plan)
     }
 
-    // Keep the self-uninstall bytes private and paired with the plan that observed them.
+    // Pair private deployment and removal evidence with the exact Plan that observed it.
     pub(super) async fn prepare_shell_plan(
         &self,
         request: &ShellPlanRequest,
-    ) -> Result<(PlanV1, Option<Vec<ShellProfilePreparedFile>>)> {
+    ) -> Result<PreparedShellPlan> {
         let profiles = if self.context().self_uninstall_shell_profiles
             && request.operation == LifecycleOperation::Uninstall
             && request.target.is_none()
@@ -137,7 +142,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .with_diagnostic_code("shell_recovery_required"),
             );
             let plan = finish_plan(self, request.operation, state, permissions, steps).await?;
-            return Ok((plan, profiles));
+            return Ok(PreparedShellPlan {
+                plan,
+                profiles,
+                rendered_inputs: Default::default(),
+            });
         }
 
         if request.operation != LifecycleOperation::Install
@@ -239,6 +248,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let mut planning = ShellPlanning {
             claims: Default::default(),
+            rendered_inputs: Default::default(),
             state,
             permissions,
             steps,
@@ -269,6 +279,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let ShellPlanning {
             state,
             mut permissions,
+            rendered_inputs,
             steps,
             typed_launcher_transaction,
             ..
@@ -277,6 +288,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             add_shell_journal_permissions(self.context(), &mut permissions);
         }
         let plan = finish_plan(self, request.operation, state, permissions, steps).await?;
-        Ok((plan, profiles))
+        Ok(PreparedShellPlan {
+            plan,
+            profiles,
+            rendered_inputs,
+        })
     }
 }

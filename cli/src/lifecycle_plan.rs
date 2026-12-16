@@ -156,11 +156,25 @@ impl LifecyclePlanRequest {
     }
 }
 
+fn has_protected_action(plan: &PlanV1) -> bool {
+    plan.steps.iter().any(|step| {
+        matches!(
+            step.action,
+            PlanActionV1::Create
+                | PlanActionV1::Update
+                | PlanActionV1::Remove
+                | PlanActionV1::Execute
+        )
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct ReviewedLifecyclePlan {
     pub(crate) converged_upgrade: bool,
     request: LifecyclePlanRequest,
     approved: shine_core::frontend::ApprovedOperation,
+    has_upgrade_action: bool,
+    pending: Vec<shine_core::frontend::UpgradeObservation<RealHost>>,
 }
 
 impl ReviewedLifecyclePlan {
@@ -382,15 +396,7 @@ async fn review_plans_with_render_mode(
         needs_confirmation |= plan.code_boundaries.iter().any(|boundary| {
             boundary.trust == shine_core::plan::CodeTrustStateV2::OperationConfirmation
         });
-        needs_confirmation |= plan.steps.iter().any(|step| {
-            matches!(
-                step.action,
-                PlanActionV1::Create
-                    | PlanActionV1::Update
-                    | PlanActionV1::Remove
-                    | PlanActionV1::Execute
-            )
-        });
+        needs_confirmation |= has_protected_action(&plan);
         planned.push((request, plan));
     }
 
@@ -517,6 +523,9 @@ async fn review_plans_with_render_mode(
         .map(|((request, plan), human_review)| {
             Ok(ReviewedLifecyclePlan {
                 converged_upgrade: plan.is_converged_upgrade(),
+                pending: Vec::new(),
+                has_upgrade_action: plan.operation == shine_core::plan::PlanOperationV1::Upgrade
+                    && has_protected_action(&plan),
                 request,
                 approved: if yes {
                     human_review.approve_for_automation()
@@ -862,8 +871,19 @@ pub(crate) async fn execute_reviewed(
     interaction: &mut impl shine_core::runtime::RuntimeInteraction,
 ) -> Result<shine_core::frontend::OperationDetails> {
     let verified = verified_config(config).await?;
-    let check =
-        configuration::apply_inputs(config, &runtime, &reviewed.request, verified.inputs).await?;
+    let check = configuration::apply_inputs(
+        config,
+        &runtime,
+        &reviewed.request,
+        verified.inputs,
+        reviewed.has_upgrade_action.then(|| {
+            configuration::UpgradeStart::new(
+                reviewed.approved.upgrade_observation(&runtime),
+                reviewed.pending,
+            )
+        }),
+    )
+    .await?;
     let runtime = runtime.with_configuration_check(check);
     let trusted = shine_core::frontend::FrontendService::new(runtime)
         .with_configuration_revision(Some(verified.revision))

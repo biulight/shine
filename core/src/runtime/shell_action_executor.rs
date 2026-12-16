@@ -89,6 +89,7 @@ pub(crate) struct ShellSnapshotReplacement {
 }
 
 pub(crate) struct ShellRenderedFileReplacement {
+    pub previous: Option<ShellFileIdentityV1>,
     pub target: String,
     pub destination: PathBuf,
     pub bytes: Vec<u8>,

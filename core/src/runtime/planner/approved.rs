@@ -402,7 +402,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             purge: request.purge,
             input_versions: PlanningInputVersions::default(),
         };
-        let (plan, profiles) = self.prepare_shell_plan(&plan_request).await?;
+        let shell_plan::PreparedShellPlan { plan, profiles, .. } =
+            self.prepare_shell_plan(&plan_request).await?;
         if !plan.is_ready() {
             let mut reasons = Vec::new();
             for step in plan
@@ -445,7 +446,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         self.verify_configuration().await?;
-        approval.validate(&self.plan_shells(request.clone()).await?)?;
+        let prepared = self.prepare_shell_plan(&request).await?;
+        approval.validate(&prepared.plan)?;
         self.reconcile_shell_deployment(
             ShellLifecycleRequest {
                 target: request.target,
@@ -454,6 +456,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             },
             LifecycleOperation::Install,
             approval,
+            &prepared.rendered_inputs,
         )
         .await
     }
@@ -486,7 +489,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             None
         };
         self.verify_configuration().await?;
-        let (plan, profiles) = self.prepare_shell_plan(&request).await?;
+        let shell_plan::PreparedShellPlan { plan, profiles, .. } =
+            self.prepare_shell_plan(&request).await?;
         approval.validate(&plan)?;
         self.reconcile_shell_removal(request.target, request.purge, Some(approval), profiles)
             .await
@@ -505,12 +509,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         self.verify_configuration().await?;
-        approval.validate(&self.plan_shells(request.clone()).await?)?;
+        let prepared = self.prepare_shell_plan(&request).await?;
+        approval.validate(&prepared.plan)?;
         self.upgrade_shells(
             ShellUpgradeRequest {
                 category: request.target,
             },
             approval,
+            &prepared.rendered_inputs,
         )
         .await
     }

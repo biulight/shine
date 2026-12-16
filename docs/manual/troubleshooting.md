@@ -75,8 +75,12 @@ preview the same command with `--dry-run` first.
 
 ### An interrupted operation blocks later changes
 
-If a previous install, upgrade, or uninstall stopped mid-way, Shine pauses further writes until you
-run the matching recovery command:
+If `shine upgrade` stops, completed changes stay in place. If the plan changed while waiting
+for approval or a lock, check the reported changes and run `shine upgrade` again to review
+the remaining work.
+
+If Shine reports an interrupted installation, upgrade, or removal that requires recovery,
+run the matching command before retrying.
 
 ```bash
 shine app recover      # For Application presets
@@ -107,8 +111,8 @@ For `live` Shell development mode, grant development trust with `--development`.
 
 ### Shine is using an unexpected preset source
 
-External directories, project configuration, and environment variables can change the active source.
-Inspect what Shine currently sees:
+Preset sources and overlays come from user settings. Check the active selection from any
+directory.
 
 ```bash
 shine list
@@ -118,9 +122,8 @@ shine preset overlay info
 Check `Preset Source` and `Presets Overlay` in the output and compare with the
 [directory and source precedence rules](./reference/configuration.md#directory-and-source-precedence).
 
-To inspect account configuration alone, move outside projects containing `shine.config.toml`
-before checking the source. `SHINE_CONFIG_DIR` changes the account configuration and state directory;
-it does not disable project configuration discovery.
+If two terminals show different sources, compare `SHINE_CONFIG_DIR` and `SHINE_PRESETS` in
+both terminals. A project's `shine.config.toml` cannot select a different preset source.
 
 ### Installed configuration does not change after updating an environment value
 
@@ -131,8 +134,9 @@ it does not disable project configuration discovery.
 | Inspect pending changes | `shine update --verbose` |
 | Apply updates with detailed output | `shine upgrade --verbose` |
 
-If you use a project `shine.config.toml`, project `shine.env.toml`, or overlay, confirm the current
-working directory and check which layer wins with `shine env explain <KEY>`.
+Shared templates use the user environment. Editing a project value alone leaves them unchanged.
+Run `shine env explain <KEY>` outside any project to check the user value's source. Use
+`shine env set <KEY> <VALUE> --global` to change the user setting.
 
 If a private domain or `192.168.x.x` address is still intercepted by a terminal proxy, verify that
 `PROXY_NO_PROXY` includes the domain or CIDR, run `shine upgrade shell/proxy`, and reopen the

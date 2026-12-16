@@ -1436,3 +1436,50 @@ fn f15_managed_env_needs_checkout_evidence() {
             .success()
     );
 }
+
+#[test]
+fn stage42_update_and_upgrade_reload_pulled_env_before_planning() {
+    let f = Fixture::new();
+    fs::write(f.0.join("project/shine.env.toml"), "TEAM='PROJECT_ONLY'\n").unwrap();
+    fs::write(f.0.join("outside/shine.config.toml"), "bad=[").unwrap();
+    let app = f.0.join("remote/app/demo");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("shine.toml"),"metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nenvironment=[{name='TEAM',sensitivity='plain'}]\n[[files]]\nsource='data'\ntransforms=['template']\n").unwrap();
+    fs::write(app.join("data"), "selected @@TEAM@@").unwrap();
+    let publish = |value: &str| {
+        fs::write(
+            f.0.join("remote/shine.env.toml"),
+            format!("TEAM='{value}'\n"),
+        )
+        .unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", value]);
+    };
+    publish("one");
+    let link = f.link_git(true);
+    assert!(link.status.success(), "{link:?}");
+    fs::write(f.0.join("state/update-check.json"),serde_json::json!({
+        "latest_version":env!("CARGO_PKG_VERSION"),
+        "checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    }).to_string()).unwrap();
+    let run = |project, args: &[&str]| {
+        let out = f.run(project, args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(true, &["install", "app/demo", "--yes"]);
+    assert_eq!(f.read("demo/data"), b"selected one");
+    let receipt = f.read("state/app-manifest.toml");
+    publish("two");
+    let preview = run(false, &["update", "app/demo", "--pull", "--diff"]);
+    assert!(
+        preview.contains("selected two") && !preview.contains("PROJECT_ONLY"),
+        "{preview}"
+    );
+    assert_eq!(f.read("demo/data"), b"selected one");
+    assert_eq!(f.read("state/app-manifest.toml"), receipt);
+    publish("three");
+    run(true, &["upgrade", "--pull", "--yes"]);
+    assert_eq!(f.read("demo/data"), b"selected three");
+    assert_ne!(f.read("state/app-manifest.toml"), receipt);
+}

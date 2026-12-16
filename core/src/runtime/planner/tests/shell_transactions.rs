@@ -244,6 +244,54 @@ async fn transformed_shell_install_transactions_rendered_output_before_receipt()
 }
 
 #[tokio::test]
+async fn stage42_shell_transaction_rejects_unreviewed_rendered_file_after_lock_wait() {
+    use crate::runtime::tests::poll_once;
+    // Exercise Core directly, without the CLI batch check.
+    for change in ["create", "edit", "chmod", "remove"] {
+        let runtime = runtime(transformed_shell_snapshot(b"updated"));
+        let host = runtime.host();
+        let root = &runtime.context().shine_dir;
+        let output = root.join("rendered/shell/demo/demo.sh");
+        if change != "create" {
+            host.put_file(&output, b"old".to_vec());
+        }
+        let request = shell_install_request();
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let lock = host.acquire_privileged_operation().await.unwrap();
+        let task = runtime.install_shells_approved(request, &approval);
+        tokio::pin!(task);
+        assert!(poll_once(task.as_mut()).await.is_pending());
+        match change {
+            "remove" => host.remove_file(&output).await.unwrap(),
+            "chmod" => host.put_file_with_mode(&output, b"old".to_vec(), 0o100600),
+            _ => host.put_file(&output, b"mine".to_vec()),
+        }
+        let before = host.operations();
+        drop(lock);
+        let error = task.await.err().expect("stale Shell rendering");
+        assert!(
+            format!("{error:#}").contains("Shell rendered file changed"),
+            "{change}: {error:#}"
+        );
+        assert!(host.operations()[before.len()..].iter().all(|op| matches!(
+            op,
+            HostOperation::AcquirePrivilegedOperation | HostOperation::Read(_)
+        )));
+        assert!(
+            host.metadata(&root.join("shell-manifest.toml"))
+                .await
+                .is_err()
+        );
+        assert!(
+            host.metadata(&root.join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn transformed_shell_uninstall_transactions_rendered_output() {
     let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\necho rendered\n"));
     let install = shell_install_request();

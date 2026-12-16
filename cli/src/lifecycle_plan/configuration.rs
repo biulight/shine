@@ -145,12 +145,38 @@ pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
     })
 }
 
+type Observation = shine_core::frontend::UpgradeObservation<shine_core::runtime::RealHost>;
+
+pub(super) struct UpgradeStart {
+    current: Observation,
+    peers: Vec<Observation>,
+    started: AtomicBool,
+}
+
+impl UpgradeStart {
+    pub(super) fn new(current: Observation, peers: Vec<Observation>) -> Self {
+        Self {
+            current,
+            peers,
+            started: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Checkpoint {
+    Domain,
+    ContendedAction,
+    UncontendedAction,
+}
+
 struct ApplyInputs {
     config: Inputs,
     state: PathBuf,
     sources: Option<crate::core_runtime::LifecycleSources>,
     grants: Option<Vec<shine_core::trust::TrustGrantV1>>,
     stale: AtomicBool,
+    upgrade: Option<UpgradeStart>,
 }
 
 pub(super) async fn apply_inputs(
@@ -158,6 +184,7 @@ pub(super) async fn apply_inputs(
     runtime: &shine_core::runtime::CoreRuntime<shine_core::runtime::RealHost>,
     request: &super::LifecyclePlanRequest,
     inputs: Inputs,
+    upgrade: Option<UpgradeStart>,
 ) -> Result<Box<dyn ConfigurationCheck>> {
     use super::LifecyclePlanRequest::{AppRecovery, ShellRecovery, SysRecovery};
     // Only App and Shell recovery bind a preset digest. Recovery does not
@@ -180,12 +207,19 @@ pub(super) async fn apply_inputs(
         grants: (!matches!(request, AppRecovery | ShellRecovery | SysRecovery))
             .then(|| runtime.context().trust_grants.clone()),
         stale: AtomicBool::new(false),
+        upgrade,
     };
     check.verify_grants().await?;
     Ok(Box::new(check))
 }
 
 impl ApplyInputs {
+    fn mark_started(&self) {
+        if let Some(upgrade) = &self.upgrade {
+            upgrade.started.store(true, Ordering::Relaxed);
+        }
+    }
+
     async fn verify_grants(&self) -> Result<()> {
         if let Some(expected) = &self.grants {
             ensure!(
@@ -196,7 +230,7 @@ impl ApplyInputs {
         Ok(())
     }
 
-    async fn check(&self, tree: bool) -> Result<()> {
+    async fn check(&self, point: Checkpoint) -> Result<()> {
         ensure!(
             !self.stale.load(Ordering::Relaxed),
             "approval inputs changed; retry the command"
@@ -205,11 +239,31 @@ impl ApplyInputs {
         // lighter check must never revive a failed source or trust check.
         let result = async {
             crate::git_pull::recovery::check_pending(&self.state)?;
-            if tree && let Some(sources) = &self.sources {
-                sources.verify().await?;
+            if point != Checkpoint::UncontendedAction {
+                if let Some(upgrade) = &self.upgrade
+                    && !upgrade.started.load(Ordering::Relaxed)
+                {
+                    for domain in &upgrade.peers {
+                        domain.verify().await?;
+                    }
+                    // Core checks its own Plan at the domain gate. A second
+                    // lock wait invalidates that observation too.
+                    if point == Checkpoint::ContendedAction {
+                        upgrade.current.verify().await?;
+                    }
+                }
+                if let Some(sources) = &self.sources {
+                    sources.verify().await?;
+                }
             }
             self.config.verify().await?;
-            self.verify_grants().await
+            self.verify_grants().await?;
+            // Subsequent transactions can see our own committed receipts.
+            // Keep checking their inputs without replaying the original batch.
+            if point != Checkpoint::Domain {
+                self.mark_started();
+            }
+            Ok(())
         }
         .await;
         if result.is_err() {
@@ -220,12 +274,20 @@ impl ApplyInputs {
 }
 
 impl ConfigurationCheck for ApplyInputs {
+    fn record_unlocked_change(&self) {
+        self.mark_started();
+    }
+
     fn verify(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(self.check(true))
+        Box::pin(self.check(Checkpoint::Domain))
+    }
+
+    fn verify_contended(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.check(Checkpoint::ContendedAction))
     }
 
     fn verify_uncontended(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(self.check(false))
+        Box::pin(self.check(Checkpoint::UncontendedAction))
     }
 }
 

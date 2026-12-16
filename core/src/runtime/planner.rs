@@ -366,6 +366,7 @@ impl PermissionAccumulator {
 }
 
 struct ShellPlanning {
+    rendered_inputs: super::shell::RenderedInputs,
     claims: super::shell::ShellClaims,
     state: StateCapture,
     permissions: PermissionAccumulator,

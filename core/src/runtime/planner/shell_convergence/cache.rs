@@ -14,6 +14,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
             typed_launcher_transaction,
             claims,
+            ..
         } = planning;
 
         if !self.context().is_external_presets {

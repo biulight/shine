@@ -44,6 +44,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+pub(super) type RenderedInputs = BTreeMap<PathBuf, Option<ShellFileIdentityV1>>;
+
 pub const SHELL_MANIFEST_FILE: &str = "shell-manifest.toml";
 pub const SHELL_MANIFEST_SCHEMA_VERSION: u32 = 2;
 pub use crate::action::shell_receipt::{LIVE_BUN_LAUNCHER_FORMAT, NATIVE_CMD_LAUNCHER_FORMAT};
@@ -473,6 +475,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         request: ShellUpgradeRequest,
         approval: &PlanApprovalV1,
+        rendered_inputs: &RenderedInputs,
     ) -> Result<ShellUpgradeLifecycleReport> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
@@ -565,6 +568,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     },
                     LifecycleOperation::Upgrade,
                     approval,
+                    rendered_inputs,
                 )
                 .await?;
             let canonical = format!("shell/{target}");

@@ -606,16 +606,27 @@ pub(crate) async fn probe_managed_command_with_host(
     command: &OsStr,
     managed_roots: &[PathBuf],
 ) -> Result<ManagedLauncherProbe> {
-    let mut probe = probe_launcher_parts(host, bin_dir, command, async |target| {
-        Ok(managed_roots
-            .iter()
-            .any(|root| target_is_managed(target, root, bin_dir)))
-    })
+    let mut probe = probe_launcher_parts(
+        host,
+        bin_dir,
+        command,
+        LauncherCheck::Ownership(managed_roots),
+    )
     .await?;
     if !probe.conflicts.is_empty() {
         probe.resources.clear();
     }
     Ok(probe)
+}
+
+// Keep ownership separate from the broader dependency veto. A concrete
+// check also lets the observation future cross the batch verification port.
+enum LauncherCheck<'a> {
+    Ownership(&'a [PathBuf]),
+    Dependency {
+        root: &'a Path,
+        sources: &'a mut HashSet<PathBuf>,
+    },
 }
 
 // A conflicting companion prevents claiming a launcher, but cannot erase
@@ -624,7 +635,7 @@ async fn probe_launcher_parts(
     host: &impl FileSystemObservationHost,
     bin_dir: &Path,
     command: &OsStr,
-    mut matches: impl AsyncFnMut(&Path) -> Result<bool>,
+    mut check: LauncherCheck<'_>,
 ) -> Result<ManagedLauncherProbe> {
     let primary = command_path_for_name(bin_dir, command);
     #[cfg(unix)]
@@ -677,7 +688,24 @@ async fn probe_launcher_parts(
             conflicts.push(path);
             continue;
         };
-        if matches(&target).await? {
+        let matches = match &mut check {
+            LauncherCheck::Ownership(roots) => roots
+                .iter()
+                .any(|root| target_is_managed(&target, root, bin_dir)),
+            LauncherCheck::Dependency { root, sources } => {
+                use super::file_claims::directory_identity;
+                // Resolve aliases before walking up. Keep original paths for ownership.
+                let root = directory_identity(host, root).await?;
+                let path = directory_identity(host, &bin_dir.join(&target)).await?;
+                if let Some(source) = managed_relative_target(&path, &root, bin_dir) {
+                    sources.insert(source);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if matches {
             resources.push(resource);
         } else {
             conflicts.push(path);
@@ -764,20 +792,16 @@ pub(super) async fn snapshot_dependency(
     command: &OsStr,
     root: &Path,
 ) -> Result<Option<SnapshotDependency>> {
-    use super::file_claims::directory_identity;
     let mut sources = HashSet::new();
-    let parts = probe_launcher_parts(host, bin, command, async |target| {
-        // Resolve aliases before walking up on both sides. Keep receipt and
-        // launcher paths in their original spelling for ownership checks.
-        let root = directory_identity(host, root).await?;
-        let path = directory_identity(host, &bin.join(target)).await?;
-        if let Some(source) = managed_relative_target(&path, &root, bin) {
-            sources.insert(source);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    })
+    let parts = probe_launcher_parts(
+        host,
+        bin,
+        command,
+        LauncherCheck::Dependency {
+            root,
+            sources: &mut sources,
+        },
+    )
     .await?;
     if parts.resources.is_empty() {
         return Ok(None);

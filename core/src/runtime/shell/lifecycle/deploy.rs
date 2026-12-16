@@ -285,6 +285,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             request.force,
         )
         .await?;
+        if (!applied.created.is_empty() || !applied.overwritten.is_empty())
+            && let Some(check) = &self.configuration_check
+        {
+            check.record_unlocked_change();
+        }
         links.created.extend(applied.created);
         links.skipped.extend(applied.skipped);
         links.conflicts.extend(applied.conflicts);
@@ -313,6 +318,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         prepared: PreparedShellDelivery,
         request: &ShellLifecycleRequest,
         approval: &PlanApprovalV1,
+        rendered_inputs: &RenderedInputs,
     ) -> Result<AppliedShellDelivery> {
         let PreparedShellDelivery {
             targets,
@@ -434,6 +440,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 &manifest_before,
                 &cache_receipts,
                 request.force,
+                rendered_inputs,
             )
             .await?;
         let profile_reconciliations = {
@@ -504,6 +511,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             self.mark_shell_launcher_receipt_committed(execution)
                 .await?;
             self.commit_shell_launcher_operation(execution).await?;
+        } else if manifest_after != manifest_before
+            && let Some(check) = &self.configuration_check
+        {
+            check.record_unlocked_change();
         }
         let profile = {
             let managed = crate::runtime::managed_shell_profile_path(

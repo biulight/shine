@@ -243,7 +243,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for 
             }
             if let Some(check) = self.start {
                 if waited {
-                    check.verify().await?;
+                    check.verify_contended().await?;
                 } else {
                     check.verify_uncontended().await?;
                 }

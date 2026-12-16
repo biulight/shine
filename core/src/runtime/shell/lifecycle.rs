@@ -84,13 +84,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         request: ShellLifecycleRequest,
         operation: LifecycleOperation,
         approval: &PlanApprovalV1,
+        rendered_inputs: &RenderedInputs,
     ) -> Result<ShellLifecycleReport> {
         let selected = self.select_shell_deployment(&request).await?;
         let prepared = self
             .prepare_shell_delivery(selected, &request, operation)
             .await?;
         let applied = self
-            .apply_shell_delivery(prepared, &request, approval)
+            .apply_shell_delivery(prepared, &request, approval, rendered_inputs)
             .await?;
         Ok(shell_deployment_report(
             &self.context().bin_dir,

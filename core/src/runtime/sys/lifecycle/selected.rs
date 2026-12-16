@@ -77,7 +77,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             }
             let (resource, execution) = self
                 .execute_managed_sys_resource(request, item, manifest, approval)
-                .await?;
+                .await
+                .map_err(|error| match (request.operation, report.summary.updated) {
+                    (LifecycleOperation::Upgrade, 1) => error.context("1 Sys change was kept"),
+                    (LifecycleOperation::Upgrade, n) if n > 1 => {
+                        error.context(format!("{n} Sys changes were kept"))
+                    }
+                    _ => error,
+                })?;
             self.record_managed_resource_result(
                 request,
                 &item.id,

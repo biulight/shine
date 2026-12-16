@@ -151,6 +151,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         manifest_before: &ShellManifest,
         cache_receipts: &BTreeMap<String, ShellManifestEntry>,
         overwrite_embedded: bool,
+        rendered_inputs: &RenderedInputs,
     ) -> Result<(Vec<ShellRenderedFileReplacement>, ShellTemplateReport)> {
         let mut replacements = BTreeMap::<PathBuf, ShellRenderedFileReplacement>::new();
         let mut report = ShellTemplateReport::default();
@@ -218,6 +219,11 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                         continue;
                     }
                 }
+                // A change to a previously current output cannot create a new action.
+                let previous = rendered_inputs
+                    .get(&destination)
+                    .context("Shell rendered file changed after Plan approval")?
+                    .clone();
                 let target = format!("shell/{}/{}", category.name, file.command_name);
                 let desired_receipt = if self.context().is_external_presets
                     && self.context().external_shell_mode == ExternalShellMode::Snapshot
@@ -248,6 +254,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     replacements.insert(
                         destination.clone(),
                         ShellRenderedFileReplacement {
+                            previous,
                             target,
                             destination,
                             bytes: rendered,

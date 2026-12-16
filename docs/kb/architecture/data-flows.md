@@ -148,6 +148,13 @@ adapters consume them and receive their domain's typed Core report. The shared m
 still accepts its existing install/remove paths through a separate managed-Sys handoff. Neither
 handoff construction nor prevalidation replaces Core's fresh apply-time Plan/permission gate
 ([ADR 0123](../decisions/0123-typed-upgrade-handoffs-and-launcher-tests.md)).
+At the first planned create, update, remove or execute step, the domain's full input check also
+[reobserves the other Plans](../decisions/0202-first-action-upgrade-batch.md) using prepared
+analysis. A contended first action repeats the current domain check as well. Subsequent actions
+retain per-resource checks without replaying the initial batch. The Shell planner passes approved
+rendered-file identities to the transaction for comparison after the operation lock.
+On an execution error the CLI identifies
+the stopping domain and earlier domains with retained changes.
 The `self_install.rs` facade delegates configuration orchestration to `self_install/config_upgrade.rs`;
 Update checks (including explicit generator evaluation), release installation and local binary
 publication have separate owners.

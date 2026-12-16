@@ -15,6 +15,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
             typed_launcher_transaction,
             claims,
+            ..
         } = planning;
         let mut paths = Vec::new();
         let mut blocked = false;

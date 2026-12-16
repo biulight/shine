@@ -33,9 +33,25 @@ pub(crate) async fn prepare_upgrade_plans(
         matches!(&sys.request, LifecyclePlanRequest::Sys(request) if request.operation == LifecycleOperation::Upgrade),
         "upgrade requires a managed Sys upgrade Plan third"
     );
-    let shell = PreparedShellUpgrade::prepare(config, shell).await?;
-    let app = PreparedAppUpgrade::prepare(config, app).await?;
-    let sys = PreparedSysUpgrade(PreparedSysManaged::prepare(config, sys).await?);
+    let mut shell = PreparedShellUpgrade::prepare(config, shell).await?;
+    let mut app = PreparedAppUpgrade::prepare(config, app).await?;
+    let mut sys = PreparedSysUpgrade(PreparedSysManaged::prepare(config, sys).await?);
+    // No-ops, permission-only reviews and preserves can precede the first write.
+    // Keep their observations after consuming the one-shot handoffs.
+    let batch = [
+        (&mut shell.reviewed, &shell.runtime),
+        (&mut app.reviewed, &app.runtime),
+        (&mut sys.0.reviewed, &sys.0.runtime),
+    ];
+    if let Some(first) = batch.iter().position(|(plan, _)| plan.has_upgrade_action) {
+        let checks = batch
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != first)
+            .map(|(_, (plan, runtime))| plan.approved.upgrade_observation(runtime))
+            .collect();
+        batch[first].0.pending = checks;
+    }
     Ok(PreparedUpgradePlans { shell, app, sys })
 }
 

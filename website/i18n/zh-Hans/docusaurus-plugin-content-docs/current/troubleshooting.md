@@ -65,7 +65,10 @@ shine info app/starship --diff
 
 ### 操作中断后阻塞后续修改
 
-如果此前的安装、升级或卸载中途停止，Shine 会暂停后续写入，直到运行对应的恢复命令：
+如果 `shine upgrade` 中途停止，已完成的改动会保留。如果计划在等待批准或获取锁时发生变化，
+请先核对提示中的改动，再次运行 `shine upgrade` 审阅剩余工作。
+
+如果 Shine 提示上次安装、升级或卸载中断且需要恢复，请先运行对应的命令，再重试。
 
 ```bash
 shine app recover      # 应用预设
@@ -92,7 +95,7 @@ shine trust list                # 查看当前授权
 
 ### 使用的不是预期预设
 
-外部目录、项目配置和环境变量都可能改变当前预设来源。先查看当前生效状态：
+预设来源和 overlay 由用户设置决定。可以在任意目录查看当前选择。
 
 ```bash
 shine list
@@ -101,8 +104,8 @@ shine preset overlay info
 
 核对输出中的 `Preset Source` 与 `Presets Overlay`，并与[目录与来源优先级](./reference/configuration.md#目录与来源优先级)对照。
 
-如果只想检查账户配置，请先切换到没有 `shine.config.toml` 的项目之外，再查看来源。
-`SHINE_CONFIG_DIR` 只切换账户配置与状态目录，不会关闭当前项目配置的查找。
+如果两个终端显示的来源不同，请对比两边的 `SHINE_CONFIG_DIR` 和 `SHINE_PRESETS`。
+项目的 `shine.config.toml` 无法另选预设来源。
 
 ### 修改 env 后配置没有变化
 
@@ -113,7 +116,8 @@ shine preset overlay info
 | 详细检查待更新内容 | `shine update --verbose` |
 | 更新配置并显示详细输出 | `shine upgrade --verbose` |
 
-如果使用项目 `shine.config.toml`、项目 `shine.env.toml` 或 overlay，请确认当前工作目录，并用 `shine env explain <KEY>` 查看实际生效层。
+共享模板使用用户环境，只改项目变量不会改变模板内容。请在项目之外运行 `shine env explain <KEY>`
+核对用户值的来源。要修改用户设置，可使用 `shine env set <KEY> <VALUE> --global`。
 
 如果问题表现为私有域名或 `192.168.x.x` 地址仍然被终端代理接管，请确认 `PROXY_NO_PROXY` 包含对应域名或网段，运行 `shine upgrade shell/proxy` 并重新打开终端；完整排查见知识库中的[终端代理误拦截 ZeroTier 私有域名的排查与修复](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier)。
 

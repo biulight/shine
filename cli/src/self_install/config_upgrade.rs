@@ -3,7 +3,7 @@
 mod summary;
 use crate::config::{self, Config};
 use crate::{apps, colors, output, shells, sys};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use shine_core::lifecycle::LifecycleOperation;
 use shine_core::runtime::{
     AppPlanRequest, PlanningInputVersions, ShellPlanRequest, SysManagedPlanRequest,
@@ -74,7 +74,11 @@ pub async fn handle_config_upgrade(
             prepared.shell,
             &mut sep,
         ))
-        .await?;
+        .await
+        .context("Upgrade stopped during Shell")?;
+    let shell_changed = shell_lifecycle.summary().changed > 0
+        || shell_report.path_changed
+        || cache_updated(&shell_lifecycle);
     let (app_report, app_lifecycle) = Box::pin(
         apps::handle_upgrade_installed_with_output_with_result_prepared(
             config,
@@ -84,14 +88,26 @@ pub async fn handle_config_upgrade(
             &mut sep,
         ),
     )
-    .await?;
+    .await
+    .context(if shell_changed {
+        "Upgrade stopped during App. Shell changes were kept"
+    } else {
+        "Upgrade stopped during App"
+    })?;
+    let app_changed = app_lifecycle.summary().changed > 0 || cache_updated(&app_lifecycle);
     let (sys_report, sys_lifecycle) = Box::pin(sys::handle_upgrade_managed_with_result_prepared(
         config,
         verbose,
         prepared.sys,
         &mut sep,
     ))
-    .await?;
+    .await
+    .context(match (shell_changed, app_changed) {
+        (true, true) => "Upgrade stopped during Sys. Shell and App changes were kept",
+        (true, false) => "Upgrade stopped during Sys. Shell changes were kept",
+        (false, true) => "Upgrade stopped during Sys. App changes were kept",
+        (false, false) => "Upgrade stopped during Sys",
+    })?;
 
     let updated =
         changed_shell_categories(&shell_lifecycle) + changed_app_categories(&app_lifecycle);

@@ -114,7 +114,58 @@ pub struct ApprovedOperation {
     operation_code_grants: Vec<crate::trust::TrustGrantV1>,
 }
 
+/// Read-only evidence for the first active domain of a batch. It cannot
+/// reconstruct an ApprovedOperation or expose operation-local code grants.
+pub struct UpgradeObservation<H> {
+    runtime: CoreRuntime<H>,
+    request: ReviewRequest,
+    expected: PlanApprovalV1,
+}
+
+impl<H> std::fmt::Debug for UpgradeObservation<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradeObservation").finish_non_exhaustive()
+    }
+}
+
+impl<H: FileSystemObservationHost + SplitDnsObservationHost> UpgradeObservation<H> {
+    pub async fn verify(&self) -> anyhow::Result<()> {
+        // Never schedule fresh code analysis while holding a lifecycle lock.
+        use anyhow::Context;
+        let (domain, current) = match &self.request {
+            ReviewRequest::App(r) if r.operation == LifecycleOperation::Upgrade => {
+                ("App", self.runtime.plan_apps_prepared(r.clone()).await)
+            }
+            ReviewRequest::Shell(r) if r.operation == LifecycleOperation::Upgrade => {
+                ("Shell", self.runtime.plan_shells(r.clone()).await)
+            }
+            ReviewRequest::Sys(r) if r.operation == LifecycleOperation::Upgrade => {
+                ("Sys", self.runtime.plan_managed_sys(r.clone()).await)
+            }
+            _ => anyhow::bail!("expected a batch upgrade"),
+        };
+        current
+            .and_then(|plan| self.expected.validate(&plan).map_err(Into::into))
+            .with_context(|| format!("Could not revalidate the {domain} upgrade"))?;
+        Ok(())
+    }
+}
+
 impl ApprovedOperation {
+    pub fn upgrade_observation<H: Clone>(
+        &self,
+        prepared: &CoreRuntime<H>,
+    ) -> UpgradeObservation<H> {
+        let mut runtime = prepared.observation_runtime();
+        runtime.analysis = self.analysis.clone();
+        runtime.operation_code_grants = self.operation_code_grants.clone();
+        UpgradeObservation {
+            runtime,
+            request: self.request.clone(),
+            expected: self.approval.clone(),
+        }
+    }
+
     pub fn permissions(&self) -> &PermissionSetV1 {
         &self.approval.approved_permissions
     }

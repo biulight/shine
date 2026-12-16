@@ -292,7 +292,11 @@ bugs. Check this list before changing the modules named in each entry.
   Sys Upgrade request in the established order before any runtime preparation; every preparation
   succeeds before any domain executes. Prepared handoffs are consumed, not cloned or reconstructed
   by adapters. These internal types do not authorize mutation: existing Core locks, fresh Plan and
-  exact permission checks still run at apply time (ADR 0123).
+  exact permission checks still run at apply time (ADR 0123). The domain with the first protected
+  action also [rechecks both peers](../decisions/0202-first-action-upgrade-batch.md) after lock
+  waits, including peers whose earlier reviews needed no action. Waiting for a domain's first
+  privileged operation also requires a fresh check of that domain. Later actions keep their own
+  preconditions, including approved prior Shell rendered file identities. Prior commits stand.
 - **Target upgrade summaries retain domain-specific units.** App counts changed categories and
   preserved non-auxiliary resources; Shell counts changed non-cache-only categories plus PATH and
   lifecycle conflicts; Sys counts changed resources plus preserved/conflicting resources. Fatal App
