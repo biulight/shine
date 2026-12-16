@@ -16,8 +16,8 @@ use super::launcher::{
 };
 use super::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
 use super::shell_action_executor::{
-    ShellCacheRemoval, ShellCacheReplacement, ShellCacheReplacementFile, ShellLauncherCreation,
-    ShellLauncherRemoval, ShellLauncherUpdate, ShellLegacyLauncherRemoval,
+    PreviousLauncher, ShellCacheRemoval, ShellCacheReplacement, ShellCacheReplacementFile,
+    ShellLauncherCreation, ShellLauncherRemoval, ShellLauncherUpdate, ShellLegacyLauncherRemoval,
     ShellProfilePreparedFile, ShellProfileReconciliation, ShellReceiptRemoval,
     ShellReceiptTransition, ShellRenderedFileRemoval, ShellRenderedFileReplacement,
     ShellSharedReplacements, ShellSnapshotFile, ShellSnapshotRemoval, ShellSnapshotReplacement,
@@ -44,10 +44,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub(super) type RenderedInputs = BTreeMap<PathBuf, Option<ShellFileIdentityV1>>;
+#[derive(Default)]
+pub(crate) struct ShellDeploymentInputs {
+    pub(super) rendered: BTreeMap<PathBuf, Option<ShellFileIdentityV1>>,
+    pub(super) launchers: BTreeMap<String, PreviousLauncher>,
+}
 
 pub const SHELL_MANIFEST_FILE: &str = "shell-manifest.toml";
-pub const SHELL_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub const SHELL_MANIFEST_SCHEMA_VERSION: u32 = 3;
+const HISTORICAL_SHELL_SCHEMA: u32 = 2;
+#[cfg(test)]
 pub use crate::action::shell_receipt::{LIVE_BUN_LAUNCHER_FORMAT, NATIVE_CMD_LAUNCHER_FORMAT};
 use crate::action::shell_receipt::{
     LauncherFormat, ReceiptDependencies, ReceiptRuntime, ShellReceiptConfiguration,
@@ -97,8 +103,10 @@ pub struct BunRuntimeSpec {
     pub dependency_hash: Option<u64>,
 }
 
-pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) -> Result<LinkSpec> {
-    let delivery = ShellReceiptConfiguration {
+fn receipt_configuration(
+    entry: &ShellManifestEntry,
+) -> Result<crate::action::shell_receipt::ValidatedShellConfiguration> {
+    ShellReceiptConfiguration {
         format: entry.launcher_format.as_deref(),
         config_dir: entry.launcher_config_dir.as_deref(),
         mode: match entry.mode {
@@ -111,11 +119,11 @@ pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) ->
         needs_source: entry.needs_source,
         dependencies: entry.bun_dependencies.as_deref(),
     }
-    .validate()?;
-    let live_launch_config = match delivery.format {
-        LauncherFormat::LiveBunV2 { config_dir } => Some(config_dir.to_path_buf()),
-        LauncherFormat::Legacy | LauncherFormat::NativeCmdV2 => None,
-    };
+    .validate()
+}
+
+pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) -> Result<LinkSpec> {
+    let delivery = receipt_configuration(entry)?;
     let runtime = match delivery.runtime {
         ReceiptRuntime::Native => LinkRuntime::Native,
         ReceiptRuntime::Bun => LinkRuntime::Bun,
@@ -132,9 +140,7 @@ pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) ->
     let render_target = (entry.mode == ExternalShellMode::Live && !entry.transforms.is_empty())
         .then(|| format!("shell/{}/{}", entry.category, entry.command));
     Ok(LinkSpec {
-        native_cmd_literal_path: delivery.format == LauncherFormat::NativeCmdV2,
-        live_launch_config,
-
+        format: delivery.format,
         source,
         link_name: OsString::from(&entry.command),
         runtime,
@@ -373,22 +379,6 @@ fn embedded_shell_cache_mode(logical: &str) -> Option<u32> {
     }
 }
 
-impl<H> CoreRuntime<H> {
-    pub(crate) fn live_bun_launcher_config(
-        &self,
-        runtime: LinkRuntime,
-        transforms: bool,
-        needs_source: bool,
-    ) -> Option<PathBuf> {
-        (self.context().is_external_presets
-            && self.context().external_shell_mode == ExternalShellMode::Live
-            && runtime == LinkRuntime::Bun
-            && transforms
-            && !needs_source)
-            .then(|| self.context().shine_dir.clone())
-    }
-}
-
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn installed_shell_source_commands(
         &self,
@@ -475,7 +465,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         request: ShellUpgradeRequest,
         approval: &PlanApprovalV1,
-        rendered_inputs: &RenderedInputs,
+        deployment_inputs: &mut ShellDeploymentInputs,
     ) -> Result<ShellUpgradeLifecycleReport> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
@@ -568,7 +558,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     },
                     LifecycleOperation::Upgrade,
                     approval,
-                    rendered_inputs,
+                    deployment_inputs,
                 )
                 .await?;
             let canonical = format!("shell/{target}");
@@ -902,9 +892,8 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     async fn update_shell_manifest_unlocked(
         &self,
         categories: &[ShellCategory],
-        scope: ShellManifestUpdateScope,
         before: &ShellManifest,
-        mut planned: ShellManifest,
+        planned: ShellManifest,
     ) -> Result<ShellManifest> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
@@ -912,7 +901,6 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             &manifest == before,
             "Shell receipts changed before publication"
         );
-        let mut entries = Vec::new();
         for category in categories {
             for file in &category.files {
                 let mut entry = self.shell_manifest_entry(category, file).await?;
@@ -929,15 +917,9 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                 for resource in prepare_launcher_resources(&self.context().bin_dir, &spec) {
                     current &= prepared_launcher_resource_is_exact(self.host(), &resource).await?;
                 }
-                if !current {
-                    continue;
-                }
-                entries.push(entry);
+                anyhow::ensure!(current, "Shell launcher changed before receipt publication");
             }
         }
-        // Start with the reviewed sibling transitions. Only publish selected
-        // receipts whose installed sources and launchers passed the checks above.
-        planned.replace_selection(scope, categories, entries);
         if &planned != before {
             self.check_pending_shell_outputs().await?;
             save_shell_manifest_with_host(&self.io(), &self.context().shine_dir, &planned).await?;
@@ -1049,8 +1031,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         if entry.transforms.is_empty() {
             return Ok(());
         }
-        self.validate_shell_output(&entry.rendered_path, None)
-            .await?;
+        self.validate_live_output(entry).await?;
         let source = self
             .host()
             .read(&entry.source_path)
@@ -1551,13 +1532,16 @@ pub(crate) fn normalize_shell_manifest(manifest: &mut ShellManifest) -> Result<(
             {
                 bail!("new Shell launcher format requires manifest schema version 2");
             }
-            manifest.schema_version = SHELL_MANIFEST_SCHEMA_VERSION;
         }
-        SHELL_MANIFEST_SCHEMA_VERSION => {}
+        HISTORICAL_SHELL_SCHEMA | SHELL_MANIFEST_SCHEMA_VERSION => {}
         version => bail!(
             "shell manifest schema version {version} is newer than this Shine supports ({SHELL_MANIFEST_SCHEMA_VERSION})"
         ),
     }
+    if manifest.required_schema()? > manifest.schema_version.max(HISTORICAL_SHELL_SCHEMA) {
+        bail!("runtime-bound Shell launcher format requires manifest schema version 3");
+    }
+    manifest.schema_version = SHELL_MANIFEST_SCHEMA_VERSION;
     Ok(())
 }
 
@@ -1566,13 +1550,7 @@ async fn save_shell_manifest_with_host(
     shine_dir: &Path,
     manifest: &ShellManifest,
 ) -> Result<()> {
-    if manifest.schema_version != SHELL_MANIFEST_SCHEMA_VERSION {
-        bail!(
-            "cannot write shell manifest schema version {}; expected {SHELL_MANIFEST_SCHEMA_VERSION}",
-            manifest.schema_version
-        );
-    }
-    let bytes = toml::to_string_pretty(manifest).context("failed to serialize shell manifest")?;
+    let bytes = manifest.encode()?;
     host.write_atomic(&shine_dir.join(SHELL_MANIFEST_FILE), bytes.as_bytes())
         .await
         .map_err(|error| error.into_anyhow("failed to write shell manifest"))
@@ -1652,6 +1630,40 @@ impl Default for ShellManifest {
 }
 
 impl ShellManifest {
+    /// Exact persisted bytes, including the version used for an empty self-removal receipt.
+    pub fn encode(&self) -> Result<String> {
+        if self.schema_version != SHELL_MANIFEST_SCHEMA_VERSION {
+            bail!(
+                "cannot write shell manifest schema version {}; expected {SHELL_MANIFEST_SCHEMA_VERSION}",
+                self.schema_version
+            );
+        }
+        // Keep 2.x readers compatible until the first explicit runtime-bound delivery.
+        #[derive(Serialize)]
+        struct WireManifest<'a> {
+            schema_version: u32,
+            entries: &'a [ShellManifestEntry],
+        }
+        toml::to_string_pretty(&WireManifest {
+            schema_version: self.required_schema()?,
+            entries: &self.entries,
+        })
+        .context("failed to serialize shell manifest")
+    }
+
+    fn required_schema(&self) -> Result<u32> {
+        let mut version = HISTORICAL_SHELL_SCHEMA;
+        for entry in &self.entries {
+            if matches!(
+                receipt_configuration(entry)?.format,
+                LauncherFormat::RuntimeBoundV1 { .. }
+            ) {
+                version = SHELL_MANIFEST_SCHEMA_VERSION;
+            }
+        }
+        Ok(version)
+    }
+
     pub async fn load(
         host: &impl super::FileSystemObservationHost,
         shine_dir: &(impl AsRef<Path> + ?Sized),
@@ -1817,9 +1829,7 @@ content_hash = 1
         )
         .unwrap();
         assert!(
-            !shell_link_spec_from_manifest_entry(&entry)
-                .unwrap()
-                .native_cmd_literal_path
+            shell_link_spec_from_manifest_entry(&entry).unwrap().format == LauncherFormat::Legacy
         );
         entry.launcher_format = Some(NATIVE_CMD_LAUNCHER_FORMAT.into());
         let round_trip: ShellManifestEntry =
@@ -1827,7 +1837,8 @@ content_hash = 1
         assert!(
             shell_link_spec_from_manifest_entry(&round_trip)
                 .unwrap()
-                .native_cmd_literal_path
+                .format
+                == LauncherFormat::NativeCmdV2
         );
         entry.runtime = "bun".into();
         assert!(shell_link_spec_from_manifest_entry(&entry).is_err());
@@ -2164,7 +2175,7 @@ content_hash = 1
                 .contains("schema_version = 2")
         );
 
-        tokio::fs::write(&path, "schema_version = 3\nentries = []\n")
+        tokio::fs::write(&path, "schema_version = 4\nentries = []\n")
             .await
             .unwrap();
         assert!(

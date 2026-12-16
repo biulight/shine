@@ -6,7 +6,7 @@ use crate::runtime::shell_action_executor::ShellProfilePreparedFile;
 pub(super) struct PreparedShellPlan {
     pub(super) plan: PlanV1,
     pub(super) profiles: Option<Vec<ShellProfilePreparedFile>>,
-    pub(super) rendered_inputs: crate::runtime::shell::RenderedInputs,
+    pub(super) deployment_inputs: crate::runtime::shell::ShellDeploymentInputs,
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
@@ -145,7 +145,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             return Ok(PreparedShellPlan {
                 plan,
                 profiles,
-                rendered_inputs: Default::default(),
+                deployment_inputs: Default::default(),
             });
         }
 
@@ -248,7 +248,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let mut planning = ShellPlanning {
             claims: Default::default(),
-            rendered_inputs: Default::default(),
+            deployment_inputs: Default::default(),
             state,
             permissions,
             steps,
@@ -279,7 +279,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let ShellPlanning {
             state,
             mut permissions,
-            rendered_inputs,
+            deployment_inputs,
             steps,
             typed_launcher_transaction,
             ..
@@ -291,7 +291,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         Ok(PreparedShellPlan {
             plan,
             profiles,
-            rendered_inputs,
+            deployment_inputs,
         })
     }
 }

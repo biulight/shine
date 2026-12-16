@@ -25,7 +25,7 @@ struct PreparedShellDelivery {
     cache: ShellCacheReport,
     links: LinkReport,
     launcher_creations: Vec<(String, LinkSpec, ShellManifestEntry)>,
-    launcher_updates: Vec<(String, ShellManifestEntry, LinkSpec, ShellManifestEntry)>,
+    launcher_updates: Vec<(String, PreviousLauncher, LinkSpec, ShellManifestEntry)>,
     foreign_commands: BTreeSet<String>,
 }
 struct AppliedShellDelivery {
@@ -84,14 +84,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         request: ShellLifecycleRequest,
         operation: LifecycleOperation,
         approval: &PlanApprovalV1,
-        rendered_inputs: &RenderedInputs,
+        deployment_inputs: &mut ShellDeploymentInputs,
     ) -> Result<ShellLifecycleReport> {
         let selected = self.select_shell_deployment(&request).await?;
         let prepared = self
-            .prepare_shell_delivery(selected, &request, operation)
+            .prepare_shell_delivery(selected, &request, operation, deployment_inputs)
             .await?;
         let applied = self
-            .apply_shell_delivery(prepared, &request, approval, rendered_inputs)
+            .apply_shell_delivery(prepared, &request, approval, deployment_inputs)
             .await?;
         Ok(shell_deployment_report(
             &self.context().bin_dir,

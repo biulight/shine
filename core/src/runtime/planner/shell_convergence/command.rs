@@ -16,6 +16,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let canonical = format!("shell/{}/{}", category.name, file.command_name);
         let entry = manifest.find(&canonical);
+        // Read/recover bound receipts before enabling their selection for new installs.
+        if request.operation != LifecycleOperation::Uninstall
+            && entry.is_some_and(|e| {
+                e.launcher_format.as_deref()
+                    == Some(crate::action::shell_receipt::RUNTIME_BOUND_LAUNCHER_FORMAT)
+            })
+        {
+            bail!("cannot downgrade a runtime-bound Shell launcher");
+        }
         let link = command_path_for_name(&self.context().bin_dir, file.command_name.as_ref());
         let exists = self.host().metadata(&link).await.is_ok();
         if request.operation != LifecycleOperation::Install && entry.is_none() && !exists {
@@ -40,9 +49,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             state,
             &mut file_permissions,
         )?;
-        let managed = self
-            .shell_launcher_is_managed(&category.name, &file.command_name, entry)
-            .await?;
+        let probe = crate::runtime::shell::probe_shell_launcher(
+            self.host(),
+            self.context(),
+            &category.name,
+            &file.command_name,
+            entry,
+        )
+        .await?;
+        let managed = !probe.resources.is_empty() && probe.conflicts.is_empty();
         let source = self.shell_deployment_source_path(&category.name, &file.source_rel);
         let rendered = self.shell_rendered_path(&category.name, &file.source_rel);
         let logical_source = format!("shell/{}/{}", category.name, logical_path(&file.source_rel));
@@ -187,14 +202,25 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut managed_update = false;
         let mut rollback_occupied = false;
         let mut managed_update_permissions = Vec::new();
-        if action == PlanActionV1::Update
-            && managed
-            && let Some(entry) = entry
-        {
-            let previous_spec = shell_link_spec_from_manifest_entry(entry)?;
-            let previous_resources =
-                prepare_launcher_resources(&self.context().bin_dir, &previous_spec);
-            if previous_resources.len() == desired_resources.len()
+        // A normal install can transition a verified receipt. It cannot silently
+        // switch an unrecorded launcher or repair drift from a recorded one.
+        let mut requires_replacement = false;
+        if action == PlanActionV1::Update && managed && !link_current {
+            let previous_resources = probe.resources;
+            if request.operation == LifecycleOperation::Install && !request.force {
+                requires_replacement = match entry {
+                    Some(entry) => {
+                        prepare_launcher_resources(
+                            &self.context().bin_dir,
+                            &shell_link_spec_from_manifest_entry(entry)?,
+                        ) != previous_resources
+                    }
+                    None => true,
+                };
+            }
+            if requires_replacement {
+                action = PlanActionV1::Blocked;
+            } else if previous_resources.len() == desired_resources.len()
                 && previous_resources
                     .iter()
                     .zip(&desired_resources)
@@ -239,6 +265,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     }
                 }
                 managed_update = previous_exact && changed_resource;
+                if managed_update {
+                    planning.deployment_inputs.launchers.insert(
+                        canonical.clone(),
+                        crate::runtime::shell_action_executor::PreviousLauncher {
+                            receipt: entry.cloned(),
+                            resources: previous_resources,
+                        },
+                    );
+                } else {
+                    action = PlanActionV1::Blocked;
+                }
+            } else {
+                action = PlanActionV1::Blocked;
             }
         }
         if managed_update && rollback_occupied {
@@ -294,7 +333,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
         let mut step = PlanStepV1::new(&canonical, None::<String>, action);
         if action == PlanActionV1::Blocked {
-            step = step.with_diagnostic_code(if rollback_occupied {
+            step = step.with_diagnostic_code(if requires_replacement {
+                "shell_legacy_launcher_requires_replacement"
+            } else if rollback_occupied {
                 "shell_launcher_rollback_occupied"
             } else if !all_launcher_resources_absent && !exists {
                 "shell_launcher_resource_conflict"

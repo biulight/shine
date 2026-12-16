@@ -17,9 +17,17 @@ pub(super) fn unix_bun_launcher_content(
     name: &str,
     bun_dependencies: BunDependencyMode,
     env: &[String],
+    binding: Option<&Path>,
 ) -> String {
     let target = source.display().to_string();
     let quoted_target = shell_single_quote(&target);
+    let root = binding.map(|dir| shell_single_quote(&dir.display().to_string()));
+    let config_arg = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("--config-dir {dir} "));
+    let prefix = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("SHINE_CONFIG_DIR={dir} "));
     let quoted_name = shell_single_quote(name);
     let install_arg = bun_dependencies.install_arg();
     // Empty `env` reproduces the v1 launcher byte-for-byte (no `shine` dependency);
@@ -28,7 +36,7 @@ pub(super) fn unix_bun_launcher_content(
     let (shine_check, runner) = if env.is_empty() {
         (
             String::new(),
-            format!("exec bun {install_arg} {quoted_target} \"$@\"\n"),
+            format!("{prefix}exec bun {install_arg} {quoted_target} \"$@\"\n"),
         )
     } else {
         let with_args = env
@@ -43,7 +51,7 @@ pub(super) fn unix_bun_launcher_content(
                  exit 127\nfi\n"
             ),
             format!(
-                "exec shine env run --no-workspace {with_args} -- bun {install_arg} {quoted_target} \"$@\"\n"
+                "exec shine {config_arg}env run --no-workspace {with_args} -- bun {install_arg} {quoted_target} \"$@\"\n"
             ),
         )
     };
@@ -67,13 +75,14 @@ pub(super) fn unix_live_launcher_content(
     bun_dependencies: BunDependencyMode,
     env: &[String],
     render_target: &str,
+    binding: Option<&Path>,
 ) -> String {
     let target = source.display().to_string();
     let quoted_source = shell_single_quote(&target);
     let quoted_name = shell_single_quote(name);
     let quoted_render_target = shell_single_quote(render_target);
-    let config_dir = live_config_dir(source);
-    let config_arg = if config_dir.file_name() == Some(OsStr::new(".shine")) {
+    let config_dir = binding.map_or_else(|| live_config_dir(source), Path::to_path_buf);
+    let config_arg = if binding.is_none() && config_dir.file_name() == Some(OsStr::new(".shine")) {
         String::new()
     } else {
         format!(
@@ -200,7 +209,7 @@ pub(super) fn live_config_dir(rendered_source: &Path) -> PathBuf {
         })
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 pub(super) fn powershell_shim_content(
     source: &Path,
     runtime: LinkRuntime,
@@ -208,13 +217,20 @@ pub(super) fn powershell_shim_content(
     bun_dependencies: BunDependencyMode,
     env: &[String],
     render_target: Option<&str>,
+    binding: Option<&Path>,
 ) -> String {
     let target = windows_native_path(source);
     let escaped = powershell_single_quote_contents(&target);
+    let root = binding.map(|dir| powershell_single_quote_contents(&windows_native_path(dir)));
+    let bound_arg = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("--config-dir '{dir}' "));
     let render = render_target.map_or_else(String::new, |render_target| {
         let render_target = powershell_single_quote_contents(render_target);
         let config_dir = powershell_single_quote_contents(&windows_native_path(&live_config_dir(source)));
-        let config_arg = if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
+        let config_arg = if binding.is_some() {
+            bound_arg.clone()
+        } else if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
             String::new()
         } else {
             format!("--config-dir '{config_dir}' ")
@@ -230,7 +246,13 @@ pub(super) fn powershell_shim_content(
             let bun_check = format!(
                 "if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires Bun, which was not found on PATH. Install from https://bun.sh')\n  exit 127\n}}\n"
             );
-            if env.is_empty() {
+            if env.is_empty()
+                && let Some(root) = root
+            {
+                format!(
+                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{bun_check}$oldRoot = $env:SHINE_CONFIG_DIR\ntry {{\n  $env:SHINE_CONFIG_DIR = '{root}'\n  & bun {install_arg} '{escaped}' @args\n  $code = $LASTEXITCODE\n}} finally {{ $env:SHINE_CONFIG_DIR = $oldRoot }}\nexit $code\n"
+                )
+            } else if env.is_empty() {
                 format!(
                     "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}& bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
                 )
@@ -241,7 +263,7 @@ pub(super) fn powershell_shim_content(
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}if (-not (Get-Command shine -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires the shine command, which was not found on PATH.')\n  exit 127\n}}\n& shine env run --no-workspace {with_args} -- bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
+                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}if (-not (Get-Command shine -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires the shine command, which was not found on PATH.')\n  exit 127\n}}\n& shine {bound_arg}env run --no-workspace {with_args} -- bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
                 )
             }
         }
@@ -268,11 +290,34 @@ pub(super) fn cmd_shim_content(
     bun_dependencies: BunDependencyMode,
     env: &[String],
     render_target: Option<&str>,
+    binding: Option<&Path>,
 ) -> String {
-    let target = windows_native_path(source);
+    let marker = windows_native_path(source);
+    let (header, target) = if binding.is_some() {
+        (
+            format!(
+                "@echo off\r\ngoto :shine_launch\r\nREM shine-managed\r\nREM shine-target: {marker}\r\n:shine_launch\r\nsetlocal DisableDelayedExpansion\r\n"
+            ),
+            marker.replace('%', "%%"),
+        )
+    } else {
+        (
+            format!("@echo off\r\nREM shine-managed\r\nREM shine-target: {marker}\r\n"),
+            marker,
+        )
+    };
+    let root = binding.map(|dir| windows_native_path(dir).replace('%', "%%"));
+    let bound_arg = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("--config-dir \"{dir}\" "));
+    let prefix = root.as_ref().map_or_else(String::new, |dir| {
+        format!("set \"SHINE_CONFIG_DIR={dir}\"\r\n")
+    });
     let render = render_target.map_or_else(String::new, |render_target| {
         let config_dir = windows_native_path(&live_config_dir(source));
-        let config_arg = if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
+        let config_arg = if binding.is_some() {
+            bound_arg.clone()
+        } else if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
             String::new()
         } else {
             format!("--config-dir \"{config_dir}\" ")
@@ -288,9 +333,7 @@ pub(super) fn cmd_shim_content(
                 "where bun >nul 2>nul\r\nif errorlevel 1 (\r\n  echo shine: {name} requires Bun, which was not found on PATH. Install from https://bun.sh 1>&2\r\n  exit /b 127\r\n)\r\n"
             );
             if env.is_empty() {
-                format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}{bun_check}bun {install_arg} \"{target}\" %*\r\n"
-                )
+                format!("{header}{render}{bun_check}{prefix}bun {install_arg} \"{target}\" %*\r\n")
             } else {
                 let with_args = env
                     .iter()
@@ -298,20 +341,22 @@ pub(super) fn cmd_shim_content(
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}{bun_check}where shine >nul 2>nul\r\nif errorlevel 1 (\r\n  echo shine: {name} requires the shine command, which was not found on PATH. 1>&2\r\n  exit /b 127\r\n)\r\nshine env run --no-workspace {with_args} -- bun {install_arg} \"{target}\" %*\r\n"
+                    "{header}{render}{bun_check}where shine >nul 2>nul\r\nif errorlevel 1 (\r\n  echo shine: {name} requires the shine command, which was not found on PATH. 1>&2\r\n  exit /b 127\r\n)\r\nshine {bound_arg}env run --no-workspace {with_args} -- bun {install_arg} \"{target}\" %*\r\n"
                 )
             }
         }
         LinkRuntime::Native => {
-            let escaped = powershell_single_quote_contents(&target);
-            let bash_target = bash_compatible_path(source);
+            let escaped = if binding.is_some() {
+                target.clone()
+            } else {
+                powershell_single_quote_contents(&target)
+            };
+            let bash_target = target.replace('\\', "/");
             match source.extension().and_then(|e| e.to_str()) {
                 Some("ps1") => format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{escaped}\" %*\r\n"
+                    "{header}{render}powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{escaped}\" %*\r\n"
                 ),
-                _ => format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}bash \"{bash_target}\" %*\r\n"
-                ),
+                _ => format!("{header}{render}bash \"{bash_target}\" %*\r\n"),
             }
         }
     }

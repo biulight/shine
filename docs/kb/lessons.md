@@ -1,5 +1,22 @@
 # Lessons Learned
 
+## 2026-12-16 — Check the old command during a blocked upgrade
+
+A receiptless link switched before the snapshot lock wait. Editing user Env during the
+wait correctly stopped the upgrade but left the command dangling. Check the link while
+blocked, after rejection and after recovery. Mix a receiptless link with a new command
+in an ordinary category install. Publishing only the new receipt can strand the snapshot
+and profile between two recoverable states. Repeat with a Live command gaining a transform
+and a Snapshot link redirected after installation. A repair can have the same receipt
+on both sides, so interrupt both marker publication and rollback cleanup.
+
+Change only the second command’s metadata in a shared category. A first command may
+advance its sibling’s inventory digest without changing the sibling source. Check the
+exact committed transition before accepting the new digest.
+
+Also exercise final self removal when changing the manifest schema. Hashing an empty in-memory manifest disagreed with the compatible
+version written by the transaction. See [ADR 0203](decisions/0203-shell-launcher-compatibility.md).
+
 ## 2026-12-16 — Vary which upgrade domain writes first
 
 Changing the App destination while Shell waited for its lock let Shell publish before
@@ -9,9 +26,7 @@ Sys failure after Shell and App actually changed. Compare outputs and receipts s
 from the exit status. Also change a second resource of the active domain during
 the privileged lock wait. Checking only other domains let App and Sys commit their first
 file and Shell overwrite an edited output. Then stall a third operation after two commits
-to catch false rejections of the operation's own writes. A legacy Shell link can already
-point to the new snapshot before the snapshot swap acquires its lock. Distinguish that
-publication from a skipped link. See [ADR 0202](decisions/0202-first-action-upgrade-batch.md).
+to catch false rejections of the operation's own writes. See [ADR 0202](decisions/0202-first-action-upgrade-batch.md).
 
 ## 2026-12-16 — Exercise both lock waits with prepared inputs
 

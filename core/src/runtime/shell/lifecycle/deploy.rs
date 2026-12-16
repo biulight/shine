@@ -121,6 +121,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         selected: ShellDeploymentSelection,
         request: &ShellLifecycleRequest,
         operation: LifecycleOperation,
+        inputs: &ShellDeploymentInputs,
     ) -> Result<PreparedShellDelivery> {
         let ShellDeploymentSelection { targets, specs } = selected;
         let ShellDeploymentTargets {
@@ -173,6 +174,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .await
                     .is_ok_and(|metadata| metadata.kind == FileKind::Symlink);
                 if !probe.skipped.is_empty() && !stale_symlink {
+                    anyhow::ensure!(
+                        !inputs.launchers.contains_key(&target),
+                        "Shell launcher changed after Plan approval"
+                    );
                     foreign_commands.insert(command);
                     links.conflicts.push(LinkConflict {
                         link_path,
@@ -231,49 +236,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             } else {
                 false
             };
-            if all_absent {
+            if let Some(previous) = inputs.launchers.get(&target) {
+                launcher_updates.push((target, previous.clone(), spec, desired_receipt));
+            } else if all_absent {
                 launcher_creations.push((target, spec, desired_receipt));
-            } else if let Some(previous_receipt) = manifest_before.find(&target)
-                && *previous_receipt != desired_receipt
-            {
-                let previous_spec = shell_link_spec_from_manifest_entry(previous_receipt)?;
-                let previous_resources =
-                    prepare_launcher_resources(&self.context().bin_dir, &previous_spec);
-                let same_shape = previous_resources.len() == resources.len()
-                    && previous_resources
-                        .iter()
-                        .zip(&resources)
-                        .all(|(previous, desired)| previous.destination() == desired.destination());
-                let mut exact = same_shape;
-                let mut changed = false;
-                let mut rollback_absent = true;
-                if same_shape {
-                    for (previous, desired) in previous_resources.iter().zip(&resources) {
-                        exact &= prepared_launcher_resource_is_exact(self.host(), previous).await?;
-                        if previous != desired {
-                            changed = true;
-                            let rollback = managed_file_rollback_path(previous.destination());
-                            match self.host().metadata(&rollback).await {
-                                Err(error) if error.is_not_found() => {}
-                                Ok(_) => rollback_absent = false,
-                                Err(error) => {
-                                    return Err(error
-                                        .into_anyhow("inspecting Shell launcher rollback path"));
-                                }
-                            }
-                        }
-                    }
-                }
-                if exact && changed && rollback_absent {
-                    launcher_updates.push((
-                        target,
-                        previous_receipt.clone(),
-                        spec,
-                        desired_receipt,
-                    ));
-                } else {
-                    legacy_specs.push(spec);
-                }
             } else {
                 legacy_specs.push(spec);
             }
@@ -318,7 +284,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         prepared: PreparedShellDelivery,
         request: &ShellLifecycleRequest,
         approval: &PlanApprovalV1,
-        rendered_inputs: &RenderedInputs,
+        deployment_inputs: &mut ShellDeploymentInputs,
     ) -> Result<AppliedShellDelivery> {
         let PreparedShellDelivery {
             targets,
@@ -349,9 +315,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let launcher_update_refs = launcher_updates
             .iter()
             .map(
-                |(target, previous_receipt, desired_spec, desired_receipt)| ShellLauncherUpdate {
+                |(target, previous, desired_spec, desired_receipt)| ShellLauncherUpdate {
                     target: target.clone(),
-                    previous_receipt: previous_receipt.clone(),
+                    previous,
                     desired_spec,
                     desired_receipt: desired_receipt.clone(),
                 },
@@ -364,6 +330,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .retain(|file| !foreign_commands.contains(&file.command_name));
         }
         let mut snapshot_replacements = Vec::new();
+        let mut sibling_digests = Vec::new();
         let mut planned_manifest = manifest_before.clone();
         for category in &manifest_categories {
             if !transactional_snapshot_categories.contains(&category.name) {
@@ -416,10 +383,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         {
                             continue;
                         }
+                        let target = canonical_target(sibling);
+                        if let Some(pending) = deployment_inputs.launchers.get(&target) {
+                            anyhow::ensure!(
+                                pending.receipt.as_ref() == Some(sibling),
+                                "Shell sibling receipt changed after Plan approval"
+                            );
+                            sibling_digests.push((target.clone(), new));
+                        }
                         let previous = sibling.clone();
                         sibling.snapshot_digest = Some(new);
                         receipt_transitions.push(ShellReceiptTransition {
-                            target: canonical_target(sibling),
+                            target,
                             previous: Some(previous),
                             desired: sibling.clone(),
                         });
@@ -440,7 +415,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 &manifest_before,
                 &cache_receipts,
                 request.force,
-                rendered_inputs,
+                deployment_inputs,
             )
             .await?;
         let profile_reconciliations = {
@@ -502,7 +477,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let manifest_after = self
             .update_shell_manifest_unlocked(
                 &manifest_categories,
-                scope,
                 &manifest_before,
                 planned_manifest,
             )
@@ -511,6 +485,17 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             self.mark_shell_launcher_receipt_committed(execution)
                 .await?;
             self.commit_shell_launcher_operation(execution).await?;
+            // Advance only the inventory evidence this transaction actually committed.
+            // Later launchers still compare every receipt field under their own lock.
+            for (target, digest) in sibling_digests {
+                if let Some(receipt) = deployment_inputs
+                    .launchers
+                    .get_mut(&target)
+                    .and_then(|pending| pending.receipt.as_mut())
+                {
+                    receipt.snapshot_digest = Some(digest);
+                }
+            }
         } else if manifest_after != manifest_before
             && let Some(check) = &self.configuration_check
         {

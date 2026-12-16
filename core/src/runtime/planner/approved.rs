@@ -446,7 +446,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         self.verify_configuration().await?;
-        let prepared = self.prepare_shell_plan(&request).await?;
+        let mut prepared = self.prepare_shell_plan(&request).await?;
         approval.validate(&prepared.plan)?;
         self.reconcile_shell_deployment(
             ShellLifecycleRequest {
@@ -456,7 +456,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             },
             LifecycleOperation::Install,
             approval,
-            &prepared.rendered_inputs,
+            &mut prepared.deployment_inputs,
         )
         .await
     }
@@ -509,14 +509,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         self.verify_configuration().await?;
-        let prepared = self.prepare_shell_plan(&request).await?;
+        let mut prepared = self.prepare_shell_plan(&request).await?;
         approval.validate(&prepared.plan)?;
         self.upgrade_shells(
             ShellUpgradeRequest {
                 category: request.target,
             },
             approval,
-            &prepared.rendered_inputs,
+            &mut prepared.deployment_inputs,
         )
         .await
     }

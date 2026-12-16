@@ -83,18 +83,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             required,
             ..
         } = review;
-        Ok(match &action.kind {
-            ActionKindV1::UpdateShellLauncher {
+        Ok(match ShellAction::from_kind(&action.kind)? {
+            ShellAction::UpdateShellLauncher {
                 previous_receipt,
                 desired_receipt,
                 resources,
             } => {
                 let previous_state =
-                    matching_shell_receipt(manifest, &action.target, previous_receipt);
+                    previous_launcher_matches(manifest, &action.target, previous_receipt);
                 let desired_state =
                     matching_shell_receipt(manifest, &action.target, desired_receipt);
-                let committed = desired_state == ReceiptState::Matching;
-                if !committed && previous_state != ReceiptState::Matching {
+                let committed = desired_state == ReceiptState::Matching
+                    && (previous_receipt != Some(desired_receipt)
+                        || review.journal.receipt_committed.contains(&action.action_id));
+                if !committed && !previous_state {
                     (
                         PlanActionV1::Blocked,
                         "shell_recovery_receipt_conflict",

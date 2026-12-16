@@ -27,25 +27,20 @@ pub(in crate::runtime) struct DesiredShellDelivery {
 
 impl DesiredShellDelivery {
     pub(in crate::runtime) fn launcher_format(&self) -> Option<&'static str> {
-        if self.spec.live_launch_config.is_some() {
-            Some(LIVE_BUN_LAUNCHER_FORMAT)
-        } else if self.spec.native_cmd_literal_path {
-            Some(NATIVE_CMD_LAUNCHER_FORMAT)
-        } else {
-            None
-        }
+        self.spec.format.name()
     }
 
     pub(in crate::runtime) fn receipt_is_current(&self, entry: &ShellManifestEntry) -> bool {
         entry.mode == self.mode
             && entry.source_path == self.layout.source
+            && (self.layout.transforms.is_empty() || entry.rendered_path == self.layout.rendered)
             && entry.runtime == self.runtime_name()
             && entry.bun_dependencies.as_deref() == self.bun.dependency_mode.as_manifest_value()
             && entry.dependency_hash == self.bun.dependency_hash
             && entry.transforms == self.layout.transforms
             && entry.env == self.spec.env
             && entry.needs_source == self.needs_source
-            && entry.launcher_config_dir == self.spec.live_launch_config
+            && entry.launcher_config_dir.as_deref() == self.spec.format.config_dir()
             && entry.launcher_format.as_deref() == self.launcher_format()
     }
 
@@ -68,7 +63,7 @@ impl DesiredShellDelivery {
             snapshot_digest: None,
             launcher_format: self.launcher_format().map(str::to_string),
             runtime: self.runtime_name().to_string(),
-            launcher_config_dir: self.spec.live_launch_config,
+            launcher_config_dir: self.spec.format.config_dir().map(Path::to_owned),
             category: category.to_owned(),
             command: command.to_owned(),
             mode,
@@ -121,15 +116,25 @@ impl<H> CoreRuntime<H> {
     ) -> Result<DesiredShellDelivery> {
         let bun = self.shell_bun_runtime_spec(category, file)?;
         let spec = LinkSpec {
-            native_cmd_literal_path: uses_native_cmd_literal_path(
-                file.runtime,
-                layout.effective_source(),
-            ),
-            live_launch_config: self.live_bun_launcher_config(
-                file.runtime,
-                !layout.transforms.is_empty(),
-                file.needs_source,
-            ),
+            format: if self.context().is_external_presets
+                && self.context().external_shell_mode == ExternalShellMode::Live
+                && file.runtime == LinkRuntime::Bun
+                && !layout.transforms.is_empty()
+                && !file.needs_source
+            {
+                LauncherFormat::LiveBunV2 {
+                    config_dir: self
+                        .context()
+                        .launcher_root
+                        .as_ref()
+                        .unwrap_or(&self.context().shine_dir)
+                        .clone(),
+                }
+            } else if uses_native_cmd_literal_path(file.runtime, layout.effective_source()) {
+                LauncherFormat::NativeCmdV2
+            } else {
+                LauncherFormat::Legacy
+            },
             source: layout.effective_source().to_path_buf(),
             link_name: file.command_name.clone().into(),
             runtime: file.runtime,

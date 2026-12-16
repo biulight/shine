@@ -18833,7 +18833,7 @@ mod stage42 {
     }
     #[cfg(unix)]
     #[test]
-    fn first_wait_after_legacy_link_publication_accepts_its_own_change() {
+    fn stage43_legacy_link_waits_for_snapshot_and_fresh_approval() {
         let p = Projects::new("snapshot");
         let dir = p.sources.join("shell/tools");
         fs::write(
@@ -18857,12 +18857,294 @@ mod stage42 {
                 .unwrap();
         }
         let expected = p.state.join("installed/shell/tools/tool.sh");
-        let result = p.blocked_upgrade("admin", || {
-            assert_eq!(fs::read_link(&link).unwrap(), expected);
+        let original = dir.join("tool.sh");
+        for input in [p.state.join("shine.env.toml"), original.clone()] {
+            let before = fs::read(&input).unwrap();
+            let result = p.blocked_upgrade("admin", || {
+                fs::write(&input, "# changed during wait\n").unwrap();
+            });
+            assert!(!result.status.success(), "{result:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), original);
             assert!(!expected.exists());
+            assert!(!p.state.join("shell-manifest.toml").exists());
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            assert!(!p.state.join("bin/tool.shine.rollback").exists());
+            assert_eq!(fs::read(&link).unwrap(), fs::read(&original).unwrap());
+            fs::write(input, before).unwrap();
+        }
+        let mut during = None;
+        let result = p.blocked_upgrade("admin", || {
+            during = Some(fs::read_link(&link).unwrap());
+            fs::write(p.f.0.join("beta/shine.config.toml"), "[").unwrap();
         });
+        assert_eq!(during.unwrap(), original);
+        assert_eq!(fs::read_link(&link).unwrap(), expected);
+        assert_eq!(fs::read(&original).unwrap(), b"# never invoked\n");
         assert!(result.status.success(), "{result:?}");
         assert_eq!(fs::read(&link).unwrap(), b"# never invoked\n");
         assert!(p.state.join("shell-manifest.toml").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_ordinary_install_blocks_legacy_switch_before_shared_writes() {
+        for selection in ["shell/tools", "shell/tools/a"] {
+            let p = Projects::new("snapshot");
+            let dir = p.sources.join("shell/tools");
+            fs::write(dir.join("shine.toml"),"metadata_schema_version=2\n[[files]]\nsource='a.sh'\ntarget='a'\n[[files]]\nsource='b.sh'\ntarget='b'\n").unwrap();
+            for tool in ["a", "b"] {
+                fs::write(dir.join(format!("{tool}.sh")), format!("# inert {tool}\n")).unwrap();
+            }
+            for tool in ["a", "b"] {
+                p.run(
+                    "alpha",
+                    &["trust", "grant", &format!("shell/tools/{tool}"), "--yes"],
+                );
+            }
+            let original = dir.join("a.sh");
+            let link = p.state.join("bin/a");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            let out = p
+                .command("alpha", &["install", selection, "--yes"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), original);
+            for missing in [
+                "shell-operation-journal.toml",
+                "shell-manifest.toml",
+                "bin/b",
+                "bin/a.shine.rollback",
+                "installed/shell/tools",
+                "shell/profile.sh",
+            ] {
+                assert!(
+                    p.state.join(missing).symlink_metadata().is_err(),
+                    "{missing}: {out:?}"
+                );
+            }
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("--replace-managed"),
+                "{out:?}"
+            );
+            p.run(
+                "beta",
+                &["install", "shell/tools", "--replace-managed", "--yes"],
+            );
+            let manifest = fs::read_to_string(p.state.join("shell-manifest.toml")).unwrap();
+            for tool in ["a", "b"] {
+                assert_eq!(
+                    fs::read_link(p.state.join("bin").join(tool)).unwrap(),
+                    p.state.join(format!("installed/shell/tools/{tool}.sh"))
+                );
+                assert!(manifest.contains(&format!("command = \"{tool}\"")));
+            }
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            p.run("alpha", &["upgrade", "shell/tools", "--yes"]);
+            p.run("alpha", &["uninstall", "shell/tools", "--yes"]);
+            assert!(original.is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    fn legacy_switch(mode: &str) -> Projects {
+        let p = Projects::new(mode);
+        let dir = p.sources.join("shell/tools");
+        let mut meta =
+            String::from("metadata_schema_version=2\n[[files]]\nsource='a.sh'\ntarget='a'\n");
+        if mode == "live" {
+            meta.push_str("transforms=['template']\n");
+        }
+        meta.push_str("[[files]]\nsource='b.sh'\ntarget='b'\n");
+        fs::write(dir.join("shine.toml"), meta).unwrap();
+        fs::write(dir.join("a.sh"), "# original\n").unwrap();
+        fs::write(dir.join("b.sh"), "# b\n").unwrap();
+        for name in ["a", "b"] {
+            let target = format!("shell/tools/{name}");
+            let mut args = vec!["trust", "grant", &target, "--yes"];
+            if mode == "live" {
+                args.push("--development");
+            }
+            p.run("alpha", &args);
+        }
+        let link = p.state.join("bin/a");
+        if mode == "snapshot" {
+            p.run("alpha", &["install", "shell/tools/a", "--yes"]);
+            fs::remove_file(&link).unwrap();
+        }
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.sh"), &link).unwrap();
+        for file in [
+            p.f.0.join("tmp/shine-admin.lockfile"),
+            p.state.join("shell-lifecycle.lock"),
+        ] {
+            fs::File::options()
+                .append(true)
+                .create(true)
+                .open(file)
+                .unwrap();
+        }
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_install_blocks_live_switch_and_snapshot_receipt_drift() {
+        for mode in ["snapshot", "live"] {
+            let p = legacy_switch(mode);
+            let manifest = p.state.join("shell-manifest.toml");
+            let before = fs::read(&manifest).ok();
+            let out = p
+                .command("alpha", &["install", "shell/tools", "--yes"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert!(
+                p.state.join("bin/b").symlink_metadata().is_err(),
+                "{mode}: {out:?}"
+            );
+            assert_eq!(fs::read(&manifest).ok(), before);
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            assert!(!p.state.join("rendered/shell/tools/a.sh").exists());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--replace-managed"));
+            p.run(
+                "beta",
+                &["install", "shell/tools", "--replace-managed", "--yes"],
+            );
+            assert!(p.state.join("bin/b").exists());
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_live_switch_and_snapshot_repair_wait_for_approval() {
+        for mode in ["snapshot", "live"] {
+            let p = legacy_switch(mode);
+            let original = p.sources.join("shell/tools/a.sh");
+            let link = p.state.join("bin/a");
+            let manifest = p.state.join("shell-manifest.toml");
+            let before = fs::read(&manifest).ok();
+            let mut during = None;
+            let out = p.blocked_upgrade("admin", || {
+                during = fs::read_link(&link).ok();
+                p.user("edited");
+            });
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(during.as_ref(), Some(&original), "{mode}: {out:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), original);
+            assert_eq!(fs::read(&link).unwrap(), b"# original\n");
+            assert_eq!(fs::read(&manifest).ok(), before);
+            assert!(!p.state.join("rendered/shell/tools/a.sh").exists());
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            p.run("alpha", &["upgrade", "shell/tools", "--yes"]);
+            if mode == "live" {
+                assert!(
+                    fs::read_to_string(&link)
+                        .unwrap()
+                        .contains("__shell-render")
+                );
+                p.run("alpha", &["__shell-render", "shell/tools/a"]);
+            } else {
+                assert_eq!(
+                    fs::read_link(&link).unwrap(),
+                    p.state.join("installed/shell/tools/a.sh")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn sibling_upgrade(changed: &str, repair: bool) -> Projects {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        let metadata = |selected: &str| {
+            let mut value = String::from("metadata_schema_version=2\n");
+            for tool in ["a", "b"] {
+                value.push_str(&format!("[[files]]\nsource='{tool}.sh'\ntarget='{tool}'\n"));
+                if tool == selected {
+                    value.push_str("transforms=['template']\n");
+                }
+            }
+            fs::write(dir.join("shine.toml"), value).unwrap();
+        };
+        let grant = || {
+            for tool in ["a", "b"] {
+                p.run(
+                    "alpha",
+                    &["trust", "grant", &format!("shell/tools/{tool}"), "--yes"],
+                );
+            }
+        };
+        for file in ["a.sh", "b.sh", "helper"] {
+            fs::write(dir.join(file), "# original\n").unwrap();
+        }
+        metadata("");
+        grant();
+        p.run("alpha", &["install", "shell/tools", "--yes"]);
+        if repair {
+            let link = p.state.join("bin").join(changed);
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir.join(format!("{changed}.sh")), &link).unwrap();
+            fs::write(dir.join("helper"), "# changed\n").unwrap();
+        } else {
+            metadata(changed);
+        }
+        grant();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_shared_snapshot_passes_only_committed_sibling_receipts() {
+        for (changed, target, repair) in [
+            ("b", None, false),
+            ("b", Some("shell/tools"), false),
+            ("b", Some("shell/tools/b"), false),
+            ("a", Some("shell/tools"), false),
+            ("b", Some("shell/tools"), true),
+        ] {
+            let p = sibling_upgrade(changed, repair);
+            let mut args = vec!["upgrade", "--yes"];
+            args.extend(target);
+            p.run("beta", &args);
+            let tree = p.state.join("installed/shell/tools");
+            let expected = if repair {
+                assert_eq!(fs::read(tree.join("helper")).unwrap(), b"# changed\n");
+                tree
+            } else {
+                p.state.join("rendered/shell/tools")
+            };
+            assert_eq!(
+                fs::read_link(p.state.join("bin").join(changed)).unwrap(),
+                expected.join(format!("{changed}.sh"))
+            );
+            let manifest = p.state.join("shell-manifest.toml");
+            let before = fs::read(&manifest).unwrap();
+            p.run("beta", &args);
+            assert_eq!(fs::read(&manifest).unwrap(), before);
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_shared_snapshot_refuses_external_receipt_changes() {
+        let p = sibling_upgrade("b", false);
+        let path = p.state.join("shell-manifest.toml");
+        let mut m: shine_core::runtime::ShellManifest =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        m.entries
+            .iter_mut()
+            .find(|e| e.command == "b")
+            .unwrap()
+            .needs_source = true;
+        let modified = toml::to_string(&m).unwrap();
+        let out = p.blocked_upgrade("admin", || fs::write(&path, &modified).unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), modified);
+        assert!(!p.state.join("rendered/shell/tools/b.sh").exists());
+        assert!(!p.state.join("shell-operation-journal.toml").exists());
     }
 }

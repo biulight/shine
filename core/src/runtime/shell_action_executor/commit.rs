@@ -209,6 +209,35 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         journal.receipt_committed.push(action.action_id.clone());
                     }
                 }
+                ShellAction::UpdateShellLauncher {
+                    previous_receipt: Some(previous),
+                    desired_receipt,
+                    resources,
+                } if previous == desired_receipt => {
+                    if !journal.applied.contains(&action.action_id)
+                        || matching_shell_receipt(&manifest, &action.target, desired_receipt)
+                            != ReceiptState::Matching
+                    {
+                        bail!("Shell launcher repair cannot commit without its original receipt");
+                    }
+                    for resource in resources {
+                        if observe_launcher_resource(self.host(), &resource.desired).await?
+                            != LauncherObservation::Exact
+                            || observe_launcher_resource_at(
+                                self.host(),
+                                &resource.previous,
+                                &resource.rollback,
+                            )
+                            .await?
+                                != LauncherObservation::Exact
+                        {
+                            bail!("Shell launcher repair changed before commit");
+                        }
+                    }
+                    if !journal.receipt_committed.contains(&action.action_id) {
+                        journal.receipt_committed.push(action.action_id.clone());
+                    }
+                }
                 ShellAction::CreateShellLauncher { .. }
                 | ShellAction::UpdateShellLauncher { .. } => {}
             }
@@ -250,8 +279,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 ShellAction::UpdateShellLauncher {
                     desired_receipt,
                     resources,
-                    ..
+                    previous_receipt,
                 } => {
+                    if previous_receipt == Some(desired_receipt)
+                        && !journal.receipt_committed.contains(&action.action_id)
+                    {
+                        bail!("Shell launcher repair requires a commit marker");
+                    }
                     if matching_shell_receipt(&manifest, &action.target, desired_receipt)
                         != ReceiptState::Matching
                     {

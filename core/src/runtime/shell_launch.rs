@@ -4,7 +4,7 @@ use super::shell::{
 };
 use super::{BunDependencyMode, CoreRuntime, FileKind, FileSystemHost, PrivilegedFileSystemHost};
 use anyhow::{Context, Result, bail};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub struct LiveBunLaunch {
@@ -27,10 +27,6 @@ fn validate_live_shell_target(target: &str) -> Result<()> {
         bail!("expected canonical shell/<category>/<command> target");
     }
     Ok(())
-}
-
-fn absolute_without_parent(path: &Path) -> bool {
-    path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
@@ -64,18 +60,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             bail!("installed command is not a transformed Live Bun command");
         }
         let spec = shell_link_spec_from_manifest_entry(entry)?;
-        if spec
-            .live_launch_config
-            .as_ref()
-            .is_some_and(|root| root != &self.context().shine_dir)
-        {
-            bail!("Shell launcher installation directory does not match runtime");
-        }
         crate::install::transforms::validate(&entry.transforms)?;
         crate::env::parse_env_specs(&entry.env)?;
-        if !absolute_without_parent(&entry.source_path)
-            || !absolute_without_parent(&entry.rendered_path)
-        {
+        if !entry.source_path.is_absolute() || !entry.rendered_path.is_absolute() {
             bail!("invalid recorded Live Shell source or rendered path");
         }
         let source = self
@@ -158,13 +145,16 @@ mod tests {
     }
 
     async fn save(runtime: &CoreRuntime<InMemoryHost>, entries: Vec<ShellManifestEntry>) {
-        ShellManifest {
-            entries,
-            ..ShellManifest::default()
-        }
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+        // Include malformed receipt bytes that a normal save rejects.
+        runtime.host().put_file(
+            runtime.context().shine_dir.join("shell-manifest.toml"),
+            toml::to_string(&ShellManifest {
+                entries,
+                ..ShellManifest::default()
+            })
+            .unwrap()
+            .into_bytes(),
+        );
     }
 
     async fn assert_rejected_without_effects(
@@ -359,6 +349,20 @@ mod tests {
             &manifest_path,
             toml::to_string(&manifest).unwrap().into_bytes(),
         );
+        let historical = runtime.host().read(&manifest_path).await.unwrap();
+        runtime.inspect_shells().await.unwrap();
+        runtime.prepare_live_bun_launch(TARGET).await.unwrap();
+        assert_eq!(
+            runtime.host().read(&manifest_path).await.unwrap(),
+            historical
+        );
+        for resource in &old_resources {
+            assert!(
+                prepared_launcher_resource_is_exact(runtime.host(), resource)
+                    .await
+                    .unwrap()
+            );
+        }
         request.operation = LifecycleOperation::Upgrade;
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
         assert!(plan.is_ready(), "{plan:?}");
@@ -436,6 +440,96 @@ mod tests {
                 .unwrap()
                 .entries
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn stage43_bound_receipt_requires_v3_and_survives_interrupted_removal() {
+        use super::super::launcher::{
+            apply_prepared_launcher_resource, prepare_launcher_resources,
+            prepared_launcher_resource_is_exact,
+        };
+        use crate::lifecycle::LifecycleOperation;
+        use crate::plan::PlanApprovalV1;
+        use crate::runtime::{PlanningInputVersions, ShellPlanRequest};
+        let (mut runtime, mut entry) = fixture();
+        runtime.context_mut_for_test().is_external_presets = true;
+        runtime.context_mut_for_test().external_shell_mode = super::super::ExternalShellMode::Live;
+        entry.launcher_format = Some("runtime-bound-v1".into());
+        entry.transforms.clear();
+        let host = runtime.host();
+        let state = &runtime.context().shine_dir;
+        let path = state.join("shell-manifest.toml");
+        let manifest = ShellManifest {
+            entries: vec![entry.clone()],
+            ..ShellManifest::default()
+        };
+        manifest.save(host, state).await.unwrap();
+        let wire = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
+        assert!(wire.contains("schema_version = 3"));
+        host.put_file(
+            &path,
+            wire.replace("schema_version = 3", "schema_version = 2")
+                .into_bytes(),
+        );
+        assert!(ShellManifest::load(host, state).await.is_err());
+        host.put_file(&path, wire.into_bytes());
+        let resources = prepare_launcher_resources(
+            &runtime.context().bin_dir,
+            &shell_link_spec_from_manifest_entry(&entry).unwrap(),
+        );
+        for resource in &resources {
+            apply_prepared_launcher_resource(host, resource)
+                .await
+                .unwrap();
+            let text = String::from_utf8(host.read(resource.destination()).await.unwrap()).unwrap();
+            assert!(text.contains("--config-dir") && text.contains("env run --no-workspace"));
+            assert!(!text.contains("__shell-launch"));
+        }
+        let request = ShellPlanRequest {
+            operation: LifecycleOperation::Uninstall,
+            target: Some("demo/run".into()),
+            force: false,
+            purge: false,
+            input_versions: PlanningInputVersions::default(),
+        };
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        assert!(plan.is_ready(), "{plan:?}");
+        host.fail_write_after(&path, 0);
+        assert!(
+            runtime
+                .uninstall_shells_approved(
+                    request.clone(),
+                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+        assert!(recovery.is_ready(), "{recovery:?}");
+        runtime
+            .recover_shell_operation_approved(
+                &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap(),
+            )
+            .await
+            .unwrap();
+        for resource in &resources {
+            assert!(
+                prepared_launcher_resource_is_exact(host, resource)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(ShellManifest::load(host, state).await.unwrap(), manifest);
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        runtime
+            .uninstall_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8(host.read(&path).await.unwrap())
+                .unwrap()
+                .contains("schema_version = 2")
         );
     }
 }

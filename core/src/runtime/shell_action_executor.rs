@@ -56,9 +56,15 @@ pub(crate) struct ShellLauncherCreation<'a> {
     pub receipt: ShellManifestEntry,
 }
 
+#[derive(Clone)]
+pub(crate) struct PreviousLauncher {
+    pub receipt: Option<ShellManifestEntry>,
+    pub resources: Vec<PreparedLauncherResource>,
+}
+
 pub(crate) struct ShellLauncherUpdate<'a> {
     pub target: String,
-    pub previous_receipt: ShellManifestEntry,
+    pub previous: &'a PreviousLauncher,
     pub desired_spec: &'a LinkSpec,
     pub desired_receipt: ShellManifestEntry,
 }
@@ -257,6 +263,17 @@ impl ShellOperationJournalV1 {
         }
         for action in &self.action_ir.actions {
             ShellAction::from_kind(&action.kind)?;
+            if let ActionKindV1::MigrateLegacyShellLauncher {
+                desired_receipt, ..
+            } = &action.kind
+                && action.target
+                    != format!(
+                        "shell/{}/{}",
+                        desired_receipt.category, desired_receipt.command
+                    )
+            {
+                bail!("Shell migration target does not match receipt");
+            }
         }
         for path in &self.restoring_sentinels {
             if !self.action_ir.actions.iter().any(|action| {
@@ -312,11 +329,32 @@ fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     async fn validate_shell_action_paths(&self, action: &ActionKindV1) -> Result<()> {
         use ActionKindV1::*;
+        if let MigrateLegacyShellLauncher {
+            desired_receipt,
+            resources,
+            ..
+        } = action
+        {
+            let entry = manifest_entry_from_receipt(desired_receipt)?;
+            let spec = shell_link_spec_from_manifest_entry(&entry)?;
+            let bin = &self.context().bin_dir;
+            let expected = prepare_launcher_resources(bin, &spec);
+            for resource in resources {
+                if resource.desired.destination().parent() != Some(bin.as_path())
+                    || !expected
+                        .iter()
+                        .any(|r| resource_contract(r) == resource.desired)
+                {
+                    bail!("invalid Shell launcher migration destination or content");
+                }
+            }
+        }
         let paths: Vec<&Path> = match action {
             CreateShellLauncher { resources, .. } => {
                 resources.iter().map(|r| r.destination()).collect()
             }
-            UpdateShellLauncher { resources, .. } => resources
+            UpdateShellLauncher { resources, .. }
+            | MigrateLegacyShellLauncher { resources, .. } => resources
                 .iter()
                 .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
                 .collect(),
@@ -1651,6 +1689,26 @@ mod tests {
         live.launcher_format = Some("live-bun-v2".into());
         live.launcher_config_dir = Some(std::env::temp_dir().join("shine-receipt-config"));
         cases.push((live.clone(), true));
+        let mut bound = live.clone();
+        bound.launcher_format = Some("runtime-bound-v1".into());
+        cases.push((bound.clone(), false)); // single-process Live Bun is still v2
+        bound.transforms.clear();
+        cases.push((bound.clone(), true));
+        bound.mode = super::super::ExternalShellMode::Snapshot;
+        bound.bun_dependencies = Some("locked".into());
+        bound.transforms = vec!["template".into()];
+        cases.push((bound.clone(), true));
+        bound.needs_source = true;
+        cases.push((bound.clone(), false));
+        bound.runtime = "native".into();
+        bound.bun_dependencies = None;
+        cases.push((bound.clone(), false)); // native snapshot has no renderer
+        bound.mode = super::super::ExternalShellMode::Live;
+        cases.push((bound.clone(), true));
+        bound.needs_source = false;
+        cases.push((bound.clone(), true));
+        bound.launcher_config_dir = None;
+        cases.push((bound, false));
         for change in 0..8 {
             let mut invalid = live.clone();
             match change {

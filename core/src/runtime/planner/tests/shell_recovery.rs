@@ -1192,6 +1192,147 @@ async fn live_render_refuses_to_run_while_shell_recovery_is_pending() {
     assert!(error.to_string().contains("requires explicit recovery"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stage43_same_receipt_repair_needs_positive_commit_evidence() {
+    for committed in [false, true] {
+        let runtime = external_demo_runtime(b"#!/bin/sh\n");
+        let install = shell_install_request();
+        let plan = runtime.plan_shells(install.clone()).await.unwrap();
+        runtime
+            .install_shells_approved(
+                install.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            )
+            .await
+            .unwrap();
+        let manifest = shell_manifest(&runtime).await;
+        let host = runtime.host();
+        let launcher = runtime.context().bin_dir.join("demo");
+        let current = host.read_link(&launcher).await.unwrap();
+        let old = runtime.context().presets_dir.join("shell/demo/demo.sh");
+        host.remove_file(&launcher).await.unwrap();
+        host.symlink(&old, &launcher).await.unwrap();
+        let rollback = managed_file_rollback_path(&launcher);
+        let journal = shell_journal_path(&runtime);
+        let request = ShellPlanRequest {
+            operation: LifecycleOperation::Upgrade,
+            ..install
+        };
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        if committed {
+            host.fail_remove_after(&rollback, 0);
+        } else {
+            host.fail_write_after(&journal, 2);
+        }
+        assert!(
+            runtime
+                .upgrade_shells_approved(
+                    request,
+                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(host.read_link(&launcher).await.unwrap(), current);
+        assert_eq!(host.read_link(&rollback).await.unwrap(), old);
+        assert_eq!(shell_manifest(&runtime).await, manifest);
+        let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+        assert!(recovery.is_ready(), "{recovery:?}");
+        assert_plan_diagnostic(
+            &recovery,
+            if committed {
+                "shell_recovery_cleanup_launcher_rollback"
+            } else {
+                "shell_recovery_restore_previous_launcher"
+            },
+        );
+        approve_and_recover_shell(&runtime, &recovery).await;
+        assert_eq!(
+            host.read_link(&launcher).await.unwrap(),
+            if committed { current } else { old }
+        );
+        assert_eq!(shell_manifest(&runtime).await, manifest);
+        assert!(host.metadata(&rollback).await.is_err());
+        assert!(host.metadata(&journal).await.is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage43_interrupted_migration_restores_unrecorded_link_and_allows_retry() {
+    for fail_at_marker in [false, true] {
+        let runtime = external_demo_runtime(b"#!/bin/sh\n");
+        let host = runtime.host();
+        let launcher = runtime.context().bin_dir.join("demo");
+        let old = runtime.context().presets_dir.join("shell/demo/demo.sh");
+        let new = runtime
+            .context()
+            .shine_dir
+            .join("installed/shell/demo/demo.sh");
+        host.symlink(&old, &launcher).await.unwrap();
+        let request = ShellPlanRequest {
+            operation: LifecycleOperation::Upgrade,
+            ..shell_install_request()
+        };
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let journal = shell_journal_path(&runtime);
+        if fail_at_marker {
+            host.fail_write_after(&journal, 4);
+        } else {
+            host.fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
+        }
+        runtime
+            .upgrade_shells_approved(request.clone(), &approval)
+            .await
+            .err()
+            .expect("interruption");
+        let rollback = managed_file_rollback_path(&launcher);
+        assert_eq!(host.read_link(&launcher).await.unwrap(), new);
+        assert_eq!(host.read_link(&rollback).await.unwrap(), old);
+        assert_eq!(
+            shell_manifest(&runtime)
+                .await
+                .find("shell/demo/demo")
+                .is_some(),
+            fail_at_marker
+        );
+        host.remove_file(&launcher).await.unwrap();
+        host.put_file(&launcher, b"foreign".to_vec());
+        assert!(
+            !runtime
+                .plan_shell_operation_recovery()
+                .await
+                .unwrap()
+                .is_ready()
+        );
+        assert_eq!(host.read(&launcher).await.unwrap(), b"foreign");
+        host.remove_file(&launcher).await.unwrap();
+        host.symlink(&new, &launcher).await.unwrap();
+        let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+        assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_launcher");
+        approve_and_recover_shell(&runtime, &recovery).await;
+        assert_eq!(host.read_link(&launcher).await.unwrap(), old);
+        assert!(
+            shell_manifest(&runtime)
+                .await
+                .find("shell/demo/demo")
+                .is_none()
+        );
+        for path in [&new, &rollback, &journal] {
+            assert!(host.metadata(path).await.is_err());
+        }
+        let retry = runtime.plan_shells(request.clone()).await.unwrap();
+        runtime
+            .upgrade_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&retry).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(host.read_link(&launcher).await.unwrap(), new);
+        assert!(host.metadata(&rollback).await.is_err());
+    }
+}
+
 #[tokio::test]
 async fn external_shell_snapshot_marker_failure_restores_receipts_tree_and_launcher() {
     let script = b"#!/bin/sh\necho external\n";
@@ -2547,6 +2688,73 @@ async fn changed_shell_tree(target: &str, change_b: bool) -> CoreRuntime<InMemor
     );
     seed(&updated);
     updated
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage43_pending_launcher_advances_only_after_exact_sibling_commit() {
+    for change in ["failed commit", "digest", "receipt", "launcher"] {
+        let rt = updated_shared_shell(false).await;
+        let host = rt.host();
+        let b = rt.context().bin_dir.join("b");
+        let old = rt.context().presets_dir.join("shell/demo/b.sh");
+        host.remove_file(&b).await.unwrap();
+        host.symlink(&old, &b).await.unwrap();
+        let op = LifecycleOperation::Upgrade;
+        let mut batch = rt
+            .prepare_shell_plan(&shared_request("demo", op))
+            .await
+            .unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&batch.plan).unwrap();
+        let inputs = &mut batch.deployment_inputs;
+        let key = "shell/demo/b";
+        let original = inputs.launchers[key].receipt.clone().unwrap();
+        let request = |name: &str| ShellLifecycleRequest {
+            target: Some(format!("demo/{name}")),
+            dry_run: false,
+            force: true,
+        };
+        if change == "failed commit" {
+            host.fail_write_after(shell_journal_path(&rt), 2);
+        }
+        let first = rt
+            .reconcile_shell_deployment(request("a"), op, &approval, inputs)
+            .await;
+        if change == "failed commit" {
+            assert!(first.is_err());
+            assert_eq!(inputs.launchers[key].receipt.as_ref(), Some(&original));
+            continue;
+        }
+        first.unwrap();
+        let mut manifest = shell_manifest(&rt).await;
+        assert_eq!(inputs.launchers[key].receipt.as_ref(), manifest.find(key));
+        let entry = manifest
+            .entries
+            .iter_mut()
+            .find(|e| e.command == "b")
+            .unwrap();
+        assert_ne!(entry.snapshot_digest, original.snapshot_digest);
+        match change {
+            "digest" => entry.snapshot_digest = original.snapshot_digest,
+            "receipt" => entry.needs_source = true,
+            _ => {
+                host.remove_file(&b).await.unwrap();
+                host.put_file(&b, b"outside edit".to_vec());
+            }
+        }
+        manifest.save(host, &rt.context().shine_dir).await.unwrap();
+        let second = rt
+            .reconcile_shell_deployment(request("b"), op, &approval, inputs)
+            .await;
+        assert!(second.is_err(), "{change}");
+        assert_eq!(shell_manifest(&rt).await, manifest);
+        if change == "launcher" {
+            assert_eq!(host.read(&b).await.unwrap(), b"outside edit");
+        } else {
+            assert_eq!(host.read_link(&b).await.unwrap(), old);
+        }
+        assert!(host.metadata(&shell_journal_path(&rt)).await.is_err());
+    }
 }
 
 #[tokio::test]

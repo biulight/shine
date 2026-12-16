@@ -61,10 +61,86 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         destination: &Path,
         rollback: Option<&Path>,
     ) -> Result<Option<crate::runtime::FileMetadata>> {
+        self.validate_shell_output_at(&self.context().shine_dir, destination, rollback)
+            .await
+    }
+
+    // Only Live invocation may retain an equivalent spelling of the installation root.
+    // Deletion, transaction and recovery paths always use validate_shell_output above.
+    pub(super) async fn validate_live_output(&self, entry: &ShellManifestEntry) -> Result<()> {
+        use crate::runtime::file_claims::{SHELL_OUTPUT, directory_identity};
+        let state = &self.context().shine_dir;
+        let mut recorded = state.as_path();
+        if let Some(binding) = entry.launcher_config_dir.as_deref() {
+            let physical = directory_identity(self.host(), state).await?;
+            if directory_identity(self.host(), binding).await? != physical {
+                bail!("Shell launcher installation directory does not match runtime");
+            }
+            if !entry.rendered_path.starts_with(state.join(SHELL_OUTPUT)) {
+                let root = entry
+                    .rendered_path
+                    .ancestors()
+                    .filter(|p| p.ends_with(SHELL_OUTPUT))
+                    .find(|p| {
+                        entry
+                            .rendered_path
+                            .strip_prefix(p)
+                            .is_ok_and(|tail| tail.starts_with(&entry.category))
+                    })
+                    .and_then(|p| p.parent()?.parent())
+                    .context("invalid recorded Shell output root")?;
+                if !root.is_absolute() || directory_identity(self.host(), root).await? != physical {
+                    bail!("Shell output is outside the installed runtime");
+                }
+                recorded = root;
+            }
+        }
+        if entry.runtime == "bun"
+            && entry
+                .source_path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            // The caller may have no SHINE_PRESETS or a different one. The source
+            // root is the installation's recorded prefix before shell/<category>/... .
+            let relative = entry
+                .rendered_path
+                .strip_prefix(recorded.join(SHELL_OUTPUT))?;
+            let suffix = Path::new("shell").join(relative);
+            if !relative.starts_with(&entry.category)
+                || !relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                || !entry.source_path.ends_with(&suffix)
+            {
+                bail!("invalid recorded Live Shell source");
+            }
+            let root = entry
+                .source_path
+                .ancestors()
+                .nth(suffix.components().count())
+                .context("invalid recorded Live Shell source root")?;
+            let expected = directory_identity(self.host(), root).await?.join(&suffix);
+            if !root.is_absolute()
+                || directory_identity(self.host(), &entry.source_path).await? != expected
+            {
+                bail!("redirected recorded Live Shell source");
+            }
+        }
+        self.validate_shell_output_at(recorded, &entry.rendered_path, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn validate_shell_output_at(
+        &self,
+        state: &Path,
+        destination: &Path,
+        rollback: Option<&Path>,
+    ) -> Result<Option<crate::runtime::FileMetadata>> {
         use crate::runtime::file_claims::{SHELL_OUTPUT, directory_identity};
         use std::path::Component;
 
-        let state = &self.context().shine_dir;
         let root = state.join(SHELL_OUTPUT);
         let relative = destination
             .strip_prefix(&root)
@@ -80,7 +156,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let parent = destination
             .parent()
             .context("missing Shell output parent")?;
-        let mut dir = state.clone();
+        let mut dir = state.to_owned();
         for component in parent.strip_prefix(state)?.components() {
             dir.push(component);
             match self.host().metadata(&dir).await {
@@ -151,7 +227,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         manifest_before: &ShellManifest,
         cache_receipts: &BTreeMap<String, ShellManifestEntry>,
         overwrite_embedded: bool,
-        rendered_inputs: &RenderedInputs,
+        deployment_inputs: &ShellDeploymentInputs,
     ) -> Result<(Vec<ShellRenderedFileReplacement>, ShellTemplateReport)> {
         let mut replacements = BTreeMap::<PathBuf, ShellRenderedFileReplacement>::new();
         let mut report = ShellTemplateReport::default();
@@ -220,7 +296,8 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     }
                 }
                 // A change to a previously current output cannot create a new action.
-                let previous = rendered_inputs
+                let previous = deployment_inputs
+                    .rendered
                     .get(&destination)
                     .context("Shell rendered file changed after Plan approval")?
                     .clone();

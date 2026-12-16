@@ -982,7 +982,7 @@ mod tests {
         let config = Config::new_for_test(&dir);
         fs::write(
             config.shine_dir().join("shell-manifest.toml"),
-            "schema_version = 3\nentries = []\n",
+            "schema_version = 4\nentries = []\n",
         )
         .await
         .unwrap();

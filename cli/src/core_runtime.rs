@@ -460,9 +460,16 @@ async fn context_from_config(
     };
     let presets_dir = absolute(config.presets_dir())?;
     let overlay_root = overlay.map(absolute).transpose()?;
+    let shine_dir = absolute(config.shine_dir())?;
+    let launcher_root = shine_dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        .then(|| crate::persist::resolve_output_directory(&shine_dir))
+        .transpose()?;
     Ok(RuntimeContext {
+        launcher_root,
         home_dir: absolute(&config.home_dir)?,
-        shine_dir: absolute(config.shine_dir())?,
+        shine_dir,
         presets_dir,
         bin_dir: absolute(config.bin_dir())?,
         cache_dir: bases.cache_dir().to_path_buf(),

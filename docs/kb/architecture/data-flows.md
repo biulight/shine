@@ -780,9 +780,10 @@ and removes shared category material only after the last installed command is go
 entries are never removed.
 
 Every mutating or dry-run Shell lifecycle entry loads `shell-manifest.toml` before extraction,
-snapshot, render, launcher, receipt, or profile work. Legacy v0 normalizes in memory, successful
-mutations save schema v2 (legacy v0/v1 normalize in memory), read-only status/update does not rewrite it, and a future version fails
-before mutation. The Shell adapter emits one `shell/<category>/<command>` outcome per installed or
+snapshot, render, launcher, receipt, or profile work. Normalize supported schemas in memory.
+Read-only status/update preserves the file. Mutations write v2 unless a runtime-bound-v1 entry
+requires v3. Self removal computes the expected empty receipt with the same encoder.
+Reject future versions before mutation. The Shell adapter emits one `shell/<category>/<command>` outcome per installed or
 selected command. Read-only update maps typed row changes to `pending` plus write-preview effects;
 foreign launcher ownership is `conflict`, not pending, and upgrade preserves that launcher and its
 receipt. Shared cache/snapshot/rendered effects attach to affected commands without turning source
@@ -817,9 +818,16 @@ The Windows PowerShell entry explicitly encodes argv for `ProcessStartInfo` with
 disabled, preserving empty args, literal `--`, quotes and trailing backslashes under PowerShell 5.1.
 It starts the PATH-resolved Shine executable with inherited stdio/cwd; no additional shell is spawned.
 
-Missing format fields select the frozen legacy launcher. Schema-2 manifest plus strict Action receipt
-fields protect new formats from old readers. Upgrade, uninstall and recovery reconstruct resources
-from the captured format/root, including both Windows shims (ADR 0102).
+Missing format fields select the frozen legacy launcher. Upgrade, uninstall and recovery
+reconstruct resources from the captured format/root, including both Windows shims.
+For Snapshot and Live, carry approved launcher resources through the privileged lock wait.
+An ordinary install blocks on a required switch if a previous receipt is missing or its
+launcher has changed. Upgrades and explicit replacements journal the previous resources.
+Verify every selected launcher before publishing the exact set of planned receipts.
+A repair with identical old and new receipts needs a separate commit marker. Transfer
+the committed sibling inventory digest to the pending launcher check only after the prior
+snapshot transaction succeeds. Retain all other approved fields and resources. See
+[ADR 0203](../decisions/0203-shell-launcher-compatibility.md).
 
 ## App install (`shine app install <category>`)
 

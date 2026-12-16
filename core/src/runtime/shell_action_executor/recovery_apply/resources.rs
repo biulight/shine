@@ -47,17 +47,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     ) -> Result<bool> {
         let RecoveryState { manifest, .. } = recovery;
         let mut changed = false;
-        match &action.kind {
-            ActionKindV1::UpdateShellLauncher {
+        match ShellAction::from_kind(&action.kind)? {
+            ShellAction::UpdateShellLauncher {
                 previous_receipt,
                 desired_receipt,
                 resources,
             } => {
                 let committed = matching_shell_receipt(manifest, &action.target, desired_receipt)
-                    == ReceiptState::Matching;
+                    == ReceiptState::Matching
+                    && (previous_receipt != Some(desired_receipt)
+                        || recovery
+                            .journal
+                            .receipt_committed
+                            .contains(&action.action_id));
                 if !committed
-                    && matching_shell_receipt(manifest, &action.target, previous_receipt)
-                        != ReceiptState::Matching
+                    && !previous_launcher_matches(manifest, &action.target, previous_receipt)
                 {
                     bail!("Shell receipt changed after recovery approval");
                 }

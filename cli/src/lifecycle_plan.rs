@@ -621,6 +621,9 @@ fn blocked_plan_error(
                 .to_string(),
         );
     }
+    if diagnostics.contains("shell_legacy_launcher_requires_replacement") {
+        reasons.push("an existing Shell launcher differs from its installation record or has no record. Inspect it, then review `shine upgrade shell/<category>` or retry installation with `--replace-managed`".into());
+    }
     if diagnostics.contains("shell_foreign_launcher_conflict") {
         reasons.push("a Shell launcher has an ownership conflict; inspect the blocked target and resolve the conflict before retrying (existing files were preserved)".to_string());
     }

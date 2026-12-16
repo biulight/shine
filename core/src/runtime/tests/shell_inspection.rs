@@ -683,8 +683,7 @@ async fn shell_inspection_snapshot_observation_failure_stays_a_pending_update() 
         original.host(),
         &context.bin_dir,
         &[LinkSpec {
-            native_cmd_literal_path: false,
-            live_launch_config: None,
+            format: crate::runtime::LauncherFormat::Legacy,
             source: root.join("run.ts"),
             link_name: "run".into(),
             runtime: LinkRuntime::Bun,

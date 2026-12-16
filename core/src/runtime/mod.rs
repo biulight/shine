@@ -56,6 +56,7 @@ mod validation;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use crate::action::shell_receipt::LauncherFormat;
 pub use action_executor::{
     APP_OPERATION_JOURNAL_FILE, AppOperationExecutionV1, AppRecoveryReportV1,
 };
@@ -176,6 +177,8 @@ pub enum OverlaySource {
 /// ambient process state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeContext {
+    /// Physical launcher binding when the selected state path traverses a parent.
+    pub launcher_root: Option<PathBuf>,
     pub home_dir: PathBuf,
     pub shine_dir: PathBuf,
     pub presets_dir: PathBuf,
@@ -218,6 +221,7 @@ impl RuntimeContext {
         platform: RuntimePlatform,
     ) -> Self {
         Self {
+            launcher_root: None,
             cache_dir: shine_dir.join("cache"),
             data_dir: home_dir.join(".local/share"),
             app_default_dest_root: home_dir.join(".config"),

@@ -1467,7 +1467,12 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   only its selected managed launcher/receipt and preserve installed siblings.
   A receiptless compatible legacy launcher uses its own exact-resource removal journal and positive
   commit marker; planning, execution, and recovery must share the same ownership probe and must not
-  invent a historical receipt.
+  invent a historical receipt. For managed launcher updates, retain the approved previous
+  resource until the snapshot or rendered file is published. Block ordinary installation
+  before writing if the launcher needs replacement and has drifted or lacks a receipt.
+  Verify every selected launcher before publishing any receipts. Distinguish an absent
+  receipt from an unchanged one. Repairs with unchanged receipts require positive commit
+  markers (ADR 0203).
 - **External source selection and installed state are separate.** Snapshot mode materializes
   effective shell categories below `<shine_dir>/installed/shell/`; launchers must never point at
   the user-owned external tree unless `external_shell_mode = "live"` is explicit.
@@ -1475,6 +1480,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   verified siblings consuming unchanged sources. Journal those transitions with the tree, including
   transformed categories. A current tree with a stale command receipt still requires an
   approved update. Check the source hash and inventory digest after verifying ownership.
+  Advance pending launcher evidence only by the sibling digest transition that this
+  upgrade committed after checking the entire old receipt (ADR 0203).
   On Unix, external snapshot renders are owner-only (0600 or 0700).
 - **Shell snapshot delivery retains captured executable intent.** Both transactional raw trees and
   transformed snapshots restore executable flags from immutable Preset inputs, never by reopening
@@ -1485,7 +1492,12 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   target recorded in `shell-manifest.toml`; the renderer writes only below `rendered_dir`, stores
   no env values in the manifest, uses atomic replacement, and fails rather than executing stale
   output after a transform error.
-- **Single-process Live Bun launch is receipt-bound.** Schema-2 Shell receipts record
+- **Launcher format and root are validated together.** Only `runtime-bound-v1` requires
+  schema 3. Preserve legacy bytes, require an absolute binding without parent components,
+  and keep alias equivalence for invocation separate from resource deletion. Resolve
+  parent traversals in the recorded Live Bun source root independently of the installation
+  root. Never allow them in the command-relative suffix (ADR 0203).
+- **Single-process Live Bun launch is receipt-bound.** Shell receipts since schema 2 record
   `live-bun-v2` and an explicit installation root only for transformed, nonsourced Live Bun commands.
   Legacy receipts reconstruct the exact old templates. Format/root affect Plan and Action receipt
   identity, update, uninstall and recovery; old receipt readers reject new journal fields.

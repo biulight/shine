@@ -694,7 +694,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             // Only the reviewed script removals and an empty manifest are expected.
             cleanup.shell_scripts.clear();
             let path = config.shine_dir().join("shell-manifest.toml");
-            let empty = toml::to_string_pretty(&shine_core::runtime::ShellManifest::default())?;
+            let empty = shine_core::runtime::ShellManifest::default().encode()?;
             cleanup.files.retain(|(p, _)| *p != path);
             cleanup
                 .files

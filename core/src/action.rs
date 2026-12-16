@@ -877,6 +877,13 @@ pub enum ActionKindV1 {
         desired_receipt: Box<ShellLauncherReceiptV1>,
         resources: Vec<ShellLauncherUpdateResourceV1>,
     },
+    MigrateLegacyShellLauncher {
+        /// False for an unrecorded launcher. A repair keeps the matching receipt
+        /// throughout and needs an explicit commit marker.
+        receipt_unchanged: bool,
+        desired_receipt: Box<ShellLauncherReceiptV1>,
+        resources: Vec<ShellLauncherUpdateResourceV1>,
+    },
     RemoveShellLauncher {
         previous_receipt: Box<ShellLauncherReceiptV1>,
         resources: Vec<ShellLauncherRemovalResourceV1>,
@@ -1180,7 +1187,7 @@ pub struct ShellLauncherReceiptV1 {
 impl ShellLauncherReceiptV1 {
     pub(crate) fn validated_configuration(
         &self,
-    ) -> anyhow::Result<shell_receipt::ValidatedShellConfiguration<'_>> {
+    ) -> anyhow::Result<shell_receipt::ValidatedShellConfiguration> {
         shell_receipt::ShellReceiptConfiguration {
             format: self.launcher_format.as_deref(),
             config_dir: self.launcher_config_dir.as_deref(),

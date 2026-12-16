@@ -1,4 +1,5 @@
 mod templates;
+use super::LauncherFormat;
 pub(crate) use templates::uses_native_cmd_literal_path;
 use templates::*;
 
@@ -74,10 +75,7 @@ pub(crate) struct ManagedLauncherProbe {
 
 #[derive(Clone)]
 pub struct LinkSpec {
-    /// Corrected native CMD path format; false reconstructs legacy receipt bytes.
-    pub native_cmd_literal_path: bool,
-    /// Explicit installation root for the single-process Live Bun format.
-    pub live_launch_config: Option<PathBuf>,
+    pub format: LauncherFormat,
     pub source: PathBuf,
     pub link_name: OsString,
     pub runtime: LinkRuntime,
@@ -89,42 +87,6 @@ pub struct LinkSpec {
     pub env: Vec<String>,
     /// Canonical installed target to lazily render before execution in external live mode.
     pub render_target: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-struct LauncherInput<'a> {
-    source: &'a Path,
-    runtime: LinkRuntime,
-    bun_dependencies: BunDependencyMode,
-    env: &'a [String],
-    render_target: Option<&'a str>,
-    live_launch_config: Option<&'a Path>,
-}
-impl<'a> From<&'a LinkSpec> for LauncherInput<'a> {
-    fn from(spec: &'a LinkSpec) -> Self {
-        Self {
-            source: &spec.source,
-            runtime: spec.runtime,
-            bun_dependencies: spec.bun_dependencies,
-            env: &spec.env,
-            render_target: spec.render_target.as_deref(),
-            live_launch_config: spec.live_launch_config.as_deref(),
-        }
-    }
-}
-impl LauncherInput<'_> {
-    fn spec(self, link_name: OsString, native_cmd_literal_path: bool) -> LinkSpec {
-        LinkSpec {
-            source: self.source.to_path_buf(),
-            link_name,
-            runtime: self.runtime,
-            bun_dependencies: self.bun_dependencies,
-            env: self.env.to_vec(),
-            render_target: self.render_target.map(str::to_string),
-            live_launch_config: self.live_launch_config.map(Path::to_path_buf),
-            native_cmd_literal_path,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,30 +115,37 @@ pub(crate) fn prepare_launcher_resources(
     spec: &LinkSpec,
 ) -> Vec<PreparedLauncherResource> {
     let link_path = command_path_for_name(bin_dir, &spec.link_name);
+    let binding = match &spec.format {
+        LauncherFormat::RuntimeBoundV1 { config_dir } => Some(config_dir.as_path()),
+        _ => None,
+    };
     #[cfg(unix)]
     {
-        let content =
-            if let (Some(config), Some(target)) = (&spec.live_launch_config, &spec.render_target) {
-                Some(unix_live_bun_launch_content(&spec.source, config, target))
-            } else if let Some(target) = spec.render_target.as_deref() {
-                Some(unix_live_launcher_content(
-                    &spec.source,
-                    &launcher_command_name(&link_path),
-                    spec.runtime,
-                    spec.bun_dependencies,
-                    &spec.env,
-                    target,
-                ))
-            } else if spec.runtime == LinkRuntime::Bun {
-                Some(unix_bun_launcher_content(
-                    &spec.source,
-                    &launcher_command_name(&link_path),
-                    spec.bun_dependencies,
-                    &spec.env,
-                ))
-            } else {
-                None
-            };
+        let content = if let (LauncherFormat::LiveBunV2 { config_dir: config }, Some(target)) =
+            (&spec.format, &spec.render_target)
+        {
+            Some(unix_live_bun_launch_content(&spec.source, config, target))
+        } else if let Some(target) = spec.render_target.as_deref() {
+            Some(unix_live_launcher_content(
+                &spec.source,
+                &launcher_command_name(&link_path),
+                spec.runtime,
+                spec.bun_dependencies,
+                &spec.env,
+                target,
+                binding,
+            ))
+        } else if spec.runtime == LinkRuntime::Bun {
+            Some(unix_bun_launcher_content(
+                &spec.source,
+                &launcher_command_name(&link_path),
+                spec.bun_dependencies,
+                &spec.env,
+                binding,
+            ))
+        } else {
+            None
+        };
         match content {
             Some(content) => vec![PreparedLauncherResource::File {
                 destination: link_path,
@@ -192,37 +161,41 @@ pub(crate) fn prepare_launcher_resources(
     #[cfg(not(unix))]
     {
         let name = launcher_command_name(&link_path);
-        let ps1 =
-            if let (Some(config), Some(target)) = (&spec.live_launch_config, &spec.render_target) {
-                powershell_live_bun_launch_content(&spec.source, config, target)
+        let ps1 = if let (LauncherFormat::LiveBunV2 { config_dir: config }, Some(target)) =
+            (&spec.format, &spec.render_target)
+        {
+            powershell_live_bun_launch_content(&spec.source, config, target)
+        } else {
+            powershell_shim_content(
+                &spec.source,
+                spec.runtime,
+                &name,
+                spec.bun_dependencies,
+                &spec.env,
+                spec.render_target.as_deref(),
+                binding,
+            )
+        };
+        let cmd = if let (LauncherFormat::LiveBunV2 { config_dir: config }, Some(target)) =
+            (&spec.format, &spec.render_target)
+        {
+            cmd_live_bun_launch_content(&spec.source, config, target)
+        } else {
+            let content = cmd_shim_content(
+                &spec.source,
+                spec.runtime,
+                &name,
+                spec.bun_dependencies,
+                &spec.env,
+                spec.render_target.as_deref(),
+                binding,
+            );
+            if spec.format == LauncherFormat::NativeCmdV2 {
+                correct_native_cmd_path(content, &spec.source)
             } else {
-                powershell_shim_content(
-                    &spec.source,
-                    spec.runtime,
-                    &name,
-                    spec.bun_dependencies,
-                    &spec.env,
-                    spec.render_target.as_deref(),
-                )
-            };
-        let cmd =
-            if let (Some(config), Some(target)) = (&spec.live_launch_config, &spec.render_target) {
-                cmd_live_bun_launch_content(&spec.source, config, target)
-            } else {
-                let content = cmd_shim_content(
-                    &spec.source,
-                    spec.runtime,
-                    &name,
-                    spec.bun_dependencies,
-                    &spec.env,
-                    spec.render_target.as_deref(),
-                );
-                if spec.native_cmd_literal_path {
-                    correct_native_cmd_path(content, &spec.source)
-                } else {
-                    content
-                }
-            };
+                content
+            }
+        };
         vec![
             PreparedLauncherResource::File {
                 destination: link_path.clone(),
@@ -332,23 +305,10 @@ async fn host_remove_link(host: &impl FileSystemHost, link_path: &Path) -> Resul
 
 async fn host_create_link(
     host: &impl FileSystemHost,
-    link_path: &Path,
-    input: LauncherInput<'_>,
+    bin_dir: &Path,
+    spec: &LinkSpec,
 ) -> Result<()> {
-    let name = {
-        #[cfg(unix)]
-        let name = link_path.file_name();
-        #[cfg(not(unix))]
-        let name = link_path.file_stem();
-        name.unwrap_or_default().to_os_string()
-    };
-    let spec = input.spec(
-        name,
-        uses_native_cmd_literal_path(input.runtime, input.source),
-    );
-    for resource in
-        prepare_launcher_resources(link_path.parent().unwrap_or_else(|| Path::new("")), &spec)
-    {
+    for resource in prepare_launcher_resources(bin_dir, spec) {
         apply_prepared_launcher_resource(host, &resource).await?;
     }
     Ok(())
@@ -356,17 +316,11 @@ async fn host_create_link(
 
 async fn host_launcher_status(
     host: &impl FileSystemObservationHost,
+    bin_dir: &Path,
     link_path: &Path,
-    input: LauncherInput<'_>,
+    spec: &LinkSpec,
 ) -> Result<LauncherStatus> {
-    let LauncherInput {
-        source,
-        runtime,
-        bun_dependencies,
-        env,
-        render_target,
-        live_launch_config,
-    } = input;
+    let source = &spec.source;
     let content = match host.read(link_path).await {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -389,46 +343,22 @@ async fn host_launcher_status(
         return Ok(LauncherStatus::NotManaged);
     }
 
-    if live_launch_config.is_some() {
-        let spec = input.spec(launcher_command_name(link_path).into(), false);
-        let resources =
-            prepare_launcher_resources(link_path.parent().unwrap_or_else(|| Path::new("")), &spec);
-        for resource in resources {
-            if !prepared_launcher_resource_is_exact(host, &resource).await? {
+    for resource in prepare_launcher_resources(bin_dir, spec) {
+        // Legacy byte checks ignore the mode of the file we already read.
+        if spec.format.config_dir().is_none()
+            && let PreparedLauncherResource::File {
+                destination, bytes, ..
+            } = &resource
+            && destination == link_path
+        {
+            if content.as_bytes() != bytes {
                 return Ok(LauncherStatus::Stale);
             }
+        } else if !prepared_launcher_resource_is_exact(host, &resource).await? {
+            return Ok(LauncherStatus::Stale);
         }
-        return Ok(LauncherStatus::Current);
     }
-    let name = launcher_command_name(link_path);
-    #[cfg(unix)]
-    let current = if let Some(target) = render_target {
-        content == unix_live_launcher_content(source, &name, runtime, bun_dependencies, env, target)
-    } else {
-        runtime == LinkRuntime::Bun
-            && content == unix_bun_launcher_content(source, &name, bun_dependencies, env)
-    };
-    #[cfg(not(unix))]
-    let current = {
-        let expected_ps1 =
-            powershell_shim_content(source, runtime, &name, bun_dependencies, env, render_target);
-        let mut expected_cmd =
-            cmd_shim_content(source, runtime, &name, bun_dependencies, env, render_target);
-        if uses_native_cmd_literal_path(runtime, source) {
-            expected_cmd = correct_native_cmd_path(expected_cmd, source);
-        }
-        let cmd_current = host
-            .read(&link_path.with_extension("cmd"))
-            .await
-            .ok()
-            .is_some_and(|bytes| bytes == expected_cmd.as_bytes());
-        content == expected_ps1 && cmd_current
-    };
-    Ok(if current {
-        LauncherStatus::Current
-    } else {
-        LauncherStatus::Stale
-    })
+    Ok(LauncherStatus::Current)
 }
 
 async fn host_source_is_linkable(_host: &impl FileSystemHost, path: &Path) -> bool {
@@ -489,7 +419,7 @@ pub async fn link_executables_with_host(
                     report.skipped.push(link_path);
                 } else if overwrite {
                     host_remove_link(host, &link_path).await?;
-                    host_create_link(host, &link_path, LauncherInput::from(spec)).await?;
+                    host_create_link(host, bin_dir, spec).await?;
                     report.overwritten.push(link_path);
                 } else {
                     report.conflicts.push(LinkConflict {
@@ -499,17 +429,16 @@ pub async fn link_executables_with_host(
                     });
                 }
             }
-            Ok(_) => match host_launcher_status(host, &link_path, LauncherInput::from(spec)).await?
-            {
+            Ok(_) => match host_launcher_status(host, bin_dir, &link_path, spec).await? {
                 LauncherStatus::Current => report.skipped.push(link_path),
                 LauncherStatus::Stale => {
                     host_remove_link(host, &link_path).await?;
-                    host_create_link(host, &link_path, LauncherInput::from(spec)).await?;
+                    host_create_link(host, bin_dir, spec).await?;
                     report.overwritten.push(link_path);
                 }
                 LauncherStatus::NotManaged if overwrite => {
                     host_remove_link(host, &link_path).await?;
-                    host_create_link(host, &link_path, LauncherInput::from(spec)).await?;
+                    host_create_link(host, bin_dir, spec).await?;
                     report.overwritten.push(link_path);
                 }
                 LauncherStatus::NotManaged => report.conflicts.push(LinkConflict {
@@ -519,53 +448,13 @@ pub async fn link_executables_with_host(
                 }),
             },
             Err(error) if error.is_not_found() => {
-                host_create_link(host, &link_path, LauncherInput::from(spec)).await?;
+                host_create_link(host, bin_dir, spec).await?;
                 report.created.push(link_path);
             }
             Err(error) => return Err(error.into_anyhow("inspecting shell launcher")),
         }
     }
     Ok(report)
-}
-
-pub(super) async fn link_is_current_with_host(
-    host: &impl FileSystemObservationHost,
-    link_path: &Path,
-    source: &Path,
-    runtime: LinkRuntime,
-    bun_dependencies: BunDependencyMode,
-    env: &[String],
-    render_target: Option<&str>,
-) -> Result<bool> {
-    match host.metadata(link_path).await {
-        Ok(metadata) if metadata.kind == FileKind::Symlink => {
-            if runtime != LinkRuntime::Native || render_target.is_some() {
-                return Ok(false);
-            }
-            Ok(host
-                .read_link(link_path)
-                .await
-                .is_ok_and(|target| target == source))
-        }
-        Ok(_) => Ok(matches!(
-            host_launcher_status(
-                host,
-                link_path,
-                LauncherInput {
-                    source,
-                    runtime,
-                    bun_dependencies,
-                    env,
-                    render_target,
-                    live_launch_config: None,
-                }
-            )
-            .await?,
-            LauncherStatus::Current
-        )),
-        Err(error) if error.is_not_found() => Ok(false),
-        Err(error) => Err(error.into_anyhow("inspecting shell launcher")),
-    }
 }
 
 pub async fn unlink_managed_command_with_host(

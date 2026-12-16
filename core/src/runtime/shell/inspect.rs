@@ -1,7 +1,6 @@
 //! Read-only Shell inspection: host observations followed by pure report projection.
 use super::delivery::DesiredShellDelivery;
 use super::*;
-use crate::runtime::launcher::link_is_current_with_host;
 use crate::runtime::planner::shell_snapshot_tree_current;
 use crate::runtime::{InspectionChange, InspectionFileStatus, ShellFileInspection};
 use crate::runtime::{PresetSnapshot, RuntimeContext};
@@ -233,7 +232,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .context("missing Shell source")?;
         let layout = self.shell_source_layout(&category.name, file, raw_source);
         let source_path = layout.source.clone();
-        let effective_source = layout.effective_source().to_path_buf();
         let read_content = async |layout: &ShellSourceLayout| -> Result<_> {
             let desired = crate::install::apply_transforms(
                 &layout.transforms,
@@ -270,31 +268,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             None
         };
         let delivery = self.desired_shell_delivery(&category.name, file, layout)?;
-        let bun = delivery.bun;
-        let runtime_env = &delivery.spec.env;
-        let render_target = &delivery.spec.render_target;
-        let live_launch_config = &delivery.spec.live_launch_config;
-        let link_current = if live_launch_config.is_some() {
-            let spec = &delivery.spec;
-            let mut exact = true;
-            for resource in prepare_launcher_resources(&self.context().bin_dir, spec) {
-                exact &= prepared_launcher_resource_is_exact(self.host(), &resource).await?;
+        let mut link_current = link_exists;
+        if link_current {
+            for resource in prepare_launcher_resources(&self.context().bin_dir, &delivery.spec) {
+                link_current &= prepared_launcher_resource_is_exact(self.host(), &resource).await?;
             }
-            exact
-        } else if link_exists {
-            link_is_current_with_host(
-                self.host(),
-                &link_path,
-                &effective_source,
-                file.runtime,
-                bun.dependency_mode,
-                runtime_env,
-                render_target.as_deref(),
-            )
-            .await?
-        } else {
-            false
-        };
+        }
         let entry = target.entry;
         let live_trust_review_required = self.context().is_external_presets
             && entry.is_some_and(|entry| entry.mode == ExternalShellMode::Live)
@@ -481,6 +460,21 @@ impl ShellCommandObservation {
                     .unwrap_or_else(|| "legacy".into()),
                 desired_launcher_format.unwrap_or("legacy").into(),
             );
+            if entry.launcher_config_dir.as_deref() != delivery.spec.format.config_dir() {
+                push_inspection_change(
+                    &mut changes,
+                    "launcher config directory",
+                    entry
+                        .launcher_config_dir
+                        .as_ref()
+                        .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+                    delivery
+                        .spec
+                        .format
+                        .config_dir()
+                        .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+                );
+            }
             if entry.source_path != layout.source {
                 changes.push(InspectionChange::SourceRelocated {
                     from: entry.source_path.clone(),

@@ -15,6 +15,17 @@ pub(super) fn matching_shell_receipt(
     }
 }
 
+pub(super) fn previous_launcher_matches(
+    manifest: &ShellManifest,
+    target: &str,
+    previous: Option<&ShellLauncherReceiptV1>,
+) -> bool {
+    match previous {
+        Some(entry) => matching_shell_receipt(manifest, target, entry) == ReceiptState::Matching,
+        None => manifest.find(target).is_none(),
+    }
+}
+
 pub(super) fn shell_receipts_match_previous(
     manifest: &ShellManifest,
     transitions: &[ShellReceiptTransitionV1],

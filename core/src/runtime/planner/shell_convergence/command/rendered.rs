@@ -32,7 +32,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let ShellPlanning {
             state,
             steps,
-            rendered_inputs,
+            deployment_inputs,
             typed_launcher_transaction,
             ..
         } = planning;
@@ -91,8 +91,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     state.public(label, "missing")?;
                     None
                 };
-                if let Some(other) =
-                    rendered_inputs.insert(rendered.to_path_buf(), previous.clone())
+                if let Some(other) = deployment_inputs
+                    .rendered
+                    .insert(rendered.to_path_buf(), previous.clone())
                     && other != previous
                 {
                     bail!("shared Shell rendered file changed during review");

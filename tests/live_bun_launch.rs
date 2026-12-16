@@ -79,6 +79,16 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new(env: bool) -> Self {
+        Self::with_root(env, |_, state| state)
+    }
+    fn with_root(env: bool, select: impl FnOnce(&Path, PathBuf) -> PathBuf) -> Self {
+        Self::with_paths(env, select, None)
+    }
+    fn with_paths(
+        env: bool,
+        select: impl FnOnce(&Path, PathBuf) -> PathBuf,
+        presets: Option<&str>,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!("shine-live-bun-{}", uuid::Uuid::new_v4()));
         // This is a nondefault directory named .shine, with literal shell syntax in its parent.
         let state = root
@@ -126,12 +136,19 @@ impl Fixture {
             )
             .unwrap();
         }
+        let state = select(&root, state);
         let fixture = Self { root, state };
         for args in [
             &["trust", "grant", "shell/demo/run", "--development", "--yes"][..],
             &["install", "shell/demo/run", "--yes"],
         ] {
-            fixture.assert_ok(fixture.shine().args(args).output().unwrap());
+            let mut command = fixture.shine();
+            if let Some(path) = presets {
+                command
+                    .env("SHINE_PRESETS", path)
+                    .current_dir(fixture.root.join("project"));
+            }
+            fixture.assert_ok(command.args(args).output().unwrap());
         }
         fixture
     }
@@ -663,5 +680,110 @@ fn stage3_bun_declared_values_do_not_inherit_personal_values_from_a_retired_over
                 && String::from_utf8_lossy(&out.stderr).contains("legacy project overlay"),
             "{out:?}"
         );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn stage43_live_bun_resolves_alias_before_parent_without_rewriting_resources() {
+    let f = Fixture::with_root(true, |root, state| {
+        let child = state.join("child");
+        fs::create_dir(&child).unwrap();
+        std::os::unix::fs::symlink(child, root.join("via")).unwrap();
+        root.join("via/..")
+    });
+    let manifest = f.state.join("shell-manifest.toml");
+    let before = fs::read_to_string(&manifest).unwrap();
+    let receipt: toml::Value = toml::from_str(&before).unwrap();
+    let entry = &receipt["entries"][0];
+    assert_eq!(
+        Path::new(entry["launcher_config_dir"].as_str().unwrap()),
+        f.state.canonicalize().unwrap()
+    );
+    assert!(
+        entry["rendered_path"]
+            .as_str()
+            .unwrap()
+            .contains("/via/../rendered/")
+    );
+    assert!(f.launch_ok().contains("script=installed-template"));
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+    assert!(!f.root.join("rendered").exists());
+    f.assert_ok(
+        f.shine()
+            .args(["uninstall", "shell/demo/run", "--yes"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!f.state.join("bin/run").exists());
+}
+
+#[test]
+fn stage43_unknown_format_preserves_launcher_and_receipt() {
+    let f = Fixture::new(true);
+    let manifest = f.state.join("shell-manifest.toml");
+    let broken = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("live-bun-v2", "future-format");
+    fs::write(&manifest, &broken).unwrap();
+    let launcher = f.state.join(if cfg!(windows) {
+        "bin/run.ps1"
+    } else {
+        "bin/run"
+    });
+    let bytes = fs::read(&launcher).unwrap();
+    for args in [
+        &["shell", "info", "demo/run"][..],
+        &["upgrade", "--yes"],
+        &["uninstall", "shell/demo/run", "--yes"],
+        &["self", "uninstall", "--dry-run"],
+    ] {
+        let out = f.shine().args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("launcher format"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), broken);
+        assert_eq!(fs::read(&launcher).unwrap(), bytes);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn stage43_live_bun_independent_source_resolves_alias_before_parent() {
+    for src in ["../sources", "../alias/.."] {
+        let f = Fixture::with_paths(
+            true,
+            |root, state| {
+                let dir = root.join("sources");
+                fs::rename(state.join("presets"), &dir).unwrap();
+                fs::create_dir(dir.join("child")).unwrap();
+                std::os::unix::fs::symlink(dir.join("child"), root.join("alias")).unwrap();
+                state
+            },
+            Some(src),
+        );
+        let path = f.state.join("shell-manifest.toml");
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            before.contains(&format!("/project/{src}/shell/demo/run.ts")),
+            "{before}"
+        );
+        for cwd in ["project", "other"] {
+            let text = f.assert_ok(f.launcher().current_dir(f.root.join(cwd)).output().unwrap());
+            assert!(text.contains("script=installed-template"), "{text}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let output = f.state.join("rendered/shell/demo/run.ts");
+        let rendered = fs::read(&output).unwrap();
+        let edited = before.replace(
+            &format!("/project/{src}/shell/demo/run.ts"),
+            &format!("/project/{src}/shell/demo/../../elsewhere.ts"),
+        );
+        fs::write(f.root.join("sources/elsewhere.ts"), "different").unwrap();
+        fs::write(&path, edited).unwrap();
+        f.launch_failure();
+        assert_eq!(fs::read(output).unwrap(), rendered);
     }
 }

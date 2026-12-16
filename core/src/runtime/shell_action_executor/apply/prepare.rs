@@ -501,10 +501,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         resources: &[ShellLauncherUpdate<'_>],
         pending: &mut PreparedOperation,
     ) -> Result<()> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        let manifest =
+            load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         for update in resources {
-            let previous_spec = shell_link_spec_from_manifest_entry(&update.previous_receipt)?;
-            let previous_resources =
-                prepare_launcher_resources(&self.context().bin_dir, &previous_spec);
+            if manifest.find(&update.target) != update.previous.receipt.as_ref() {
+                bail!("Shell launcher receipt changed after Plan approval");
+            }
+            let previous_resources = &update.previous.resources;
             let desired_resources =
                 prepare_launcher_resources(&self.context().bin_dir, update.desired_spec);
             if previous_resources.len() != desired_resources.len()
@@ -522,9 +528,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             for (previous, desired) in previous_resources.iter().zip(desired_resources) {
                 let previous = resource_contract(previous);
                 let desired_contract = resource_contract(&desired);
-                if previous == desired_contract {
-                    continue;
-                }
                 if observe_launcher_resource(self.host(), &previous).await?
                     != LauncherObservation::Exact
                 {
@@ -532,6 +535,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         "Shell launcher changed after Plan approval: {}",
                         previous.destination().display()
                     );
+                }
+                if previous == desired_contract {
+                    continue;
                 }
                 let rollback = managed_file_rollback_path(previous.destination());
                 match self.host().metadata(&rollback).await {
@@ -559,14 +565,30 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 bail!("Shell launcher update contains no changed launcher resource");
             }
             pending.steps.push(PreparedShellStep {
-                action: DeclarativeActionV1::update_shell_launcher(
-                    format!("update-launcher:{}", update.target),
-                    &update.target,
-                    "launcher",
-                    receipt_contract(&update.previous_receipt),
-                    receipt_contract(&update.desired_receipt),
-                    action_resources,
-                ),
+                action: match &update.previous.receipt {
+                    Some(entry) if entry != &update.desired_receipt => {
+                        DeclarativeActionV1::update_shell_launcher(
+                            format!("update-launcher:{}", update.target),
+                            &update.target,
+                            "launcher",
+                            receipt_contract(entry),
+                            receipt_contract(&update.desired_receipt),
+                            action_resources,
+                        )
+                    }
+                    previous => DeclarativeActionV1 {
+                        action_id: format!("migrate-launcher:{}", update.target),
+                        target: update.target.clone(),
+                        resource: "launcher".into(),
+                        kind: ActionKindV1::MigrateLegacyShellLauncher {
+                            receipt_unchanged: previous.is_some(),
+                            desired_receipt: Box::new(receipt_contract(&update.desired_receipt)),
+                            resources: action_resources,
+                        },
+                        rollback:
+                            crate::action::RollbackSupportV1::RestorePreviousLauncherIfUnchanged,
+                    },
+                },
                 prepared: PreparedShellAction::Update(prepared_resources),
             });
         }

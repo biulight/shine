@@ -108,6 +108,7 @@ fn native_cmd_paths_preserve_apostrophes_and_legacy_reconstruction() {
             BunDependencyMode::Disabled,
             &[],
             None,
+            None,
         );
         let target = windows_native_path(source);
         assert!(legacy.contains(&format!("-File \"{}\"", target.replace('\'', "''"))));
@@ -131,8 +132,7 @@ fn native_cmd_shim_executes_powershell_file_in_apostrophe_directory() {
     let source = root.join("payload/probe.ps1");
     std::fs::write(&source, "[Console]::Write($args[0]); exit 17\n").unwrap();
     let spec = LinkSpec {
-        native_cmd_literal_path: true,
-        live_launch_config: None,
+        format: LauncherFormat::NativeCmdV2,
         source,
         link_name: "probe".into(),
         runtime: LinkRuntime::Native,
@@ -194,8 +194,7 @@ fn recognizes_powershell_unix_and_cmd_managed_markers() {
 #[cfg(unix)]
 fn native_spec(source: &Path) -> LinkSpec {
     LinkSpec {
-        native_cmd_literal_path: false,
-        live_launch_config: None,
+        format: LauncherFormat::Legacy,
         source: source.into(),
         link_name: link_stem(source),
         runtime: LinkRuntime::Native,
@@ -548,8 +547,7 @@ fn locked_bun_spec(source: &Path, name: &str) -> LinkSpec {
 
 fn bun_spec_with_env(source: &Path, name: &str, env: Vec<String>) -> LinkSpec {
     LinkSpec {
-        native_cmd_literal_path: false,
-        live_launch_config: None,
+        format: LauncherFormat::Legacy,
 
         source: source.to_path_buf(),
         link_name: OsString::from(name),
@@ -767,7 +765,6 @@ async fn bun_launcher_refreshes_when_env_declaration_changes() {
     fs::remove_dir_all(&bin).await.unwrap();
 }
 
-#[cfg(not(unix))]
 #[test]
 fn shell_shims_pass_bash_compatible_paths_on_windows() {
     let source = PathBuf::from(r"C:\Users\me\.shine\rendered\shell\utils\copyfile.sh");
@@ -779,6 +776,7 @@ fn shell_shims_pass_bash_compatible_paths_on_windows() {
         BunDependencyMode::Disabled,
         &[],
         None,
+        None,
     );
     let cmd = cmd_shim_content(
         &source,
@@ -786,6 +784,7 @@ fn shell_shims_pass_bash_compatible_paths_on_windows() {
         "copyfile",
         BunDependencyMode::Disabled,
         &[],
+        None,
         None,
     );
 
@@ -801,8 +800,9 @@ async fn host_launchers_match_transaction_resources_and_capture_live_config() {
     let bin = root.join("bin");
     let host = InMemoryHost::new();
     let mut spec = LinkSpec {
-        native_cmd_literal_path: false,
-        live_launch_config: Some(root.join("state-a")),
+        format: LauncherFormat::LiveBunV2 {
+            config_dir: root.join("state-a"),
+        },
         source: root.join("presets/demo/tool.ts"),
         link_name: "tool".into(),
         runtime: LinkRuntime::Bun,
@@ -830,7 +830,9 @@ async fn host_launchers_match_transaction_resources_and_capture_live_config() {
     );
     let again = link_and_check_resources(&spec).await;
     assert_eq!(again.skipped, installed.created);
-    spec.live_launch_config = Some(root.join("state-b"));
+    spec.format = LauncherFormat::LiveBunV2 {
+        config_dir: root.join("state-b"),
+    };
     let refreshed = link_and_check_resources(&spec).await;
     assert_eq!(refreshed.overwritten, installed.created);
 }
@@ -892,8 +894,8 @@ fn launcher_template_bytes_remain_compatible() {
     let source = Path::new("/captured root/O'Connor/$tools/run.ts");
     let env = vec!["SOURCE=TARGET".to_string(), "PLAIN".to_string()];
     let cases = [
-        unix_bun_launcher_content(source, "run", BunDependencyMode::Disabled, &[]),
-        unix_bun_launcher_content(source, "run", BunDependencyMode::Locked, &env),
+        unix_bun_launcher_content(source, "run", BunDependencyMode::Disabled, &[], None),
+        unix_bun_launcher_content(source, "run", BunDependencyMode::Locked, &env, None),
         unix_live_launcher_content(
             source,
             "run",
@@ -901,6 +903,7 @@ fn launcher_template_bytes_remain_compatible() {
             BunDependencyMode::Locked,
             &env,
             "demo/run",
+            None,
         ),
         unix_live_launcher_content(
             source,
@@ -909,6 +912,7 @@ fn launcher_template_bytes_remain_compatible() {
             BunDependencyMode::Disabled,
             &[],
             "demo/run",
+            None,
         ),
         unix_live_bun_launch_content(source, Path::new("/captured config"), "demo/run"),
         powershell_live_bun_launch_content(source, Path::new("/captured config"), "demo/run"),
@@ -920,6 +924,7 @@ fn launcher_template_bytes_remain_compatible() {
             BunDependencyMode::Disabled,
             &[],
             None,
+            None,
         ),
         correct_native_cmd_path(
             cmd_shim_content(
@@ -928,6 +933,7 @@ fn launcher_template_bytes_remain_compatible() {
                 "run",
                 BunDependencyMode::Disabled,
                 &[],
+                None,
                 None,
             ),
             Path::new(r"C:\Users\O'Connor\run.ps1"),
@@ -951,4 +957,50 @@ fn launcher_template_bytes_remain_compatible() {
             "8bdc6e0f573f3efe2d7211257766e4d90ed55179d87844d4a8d918e6e6c2f466"
         ]
     );
+}
+
+#[test]
+fn stage43_bound_templates_distinguish_explicit_roots_from_single_process_live_bun() {
+    let source = Path::new(r"\\?\C:\O'Connor\%VAR%!\run.ps1");
+    let root = Path::new(r"\\?\C:\O'Connor\%VAR%!\.shine");
+    let target = Some("shell/demo/run");
+    let native = LinkRuntime::Native;
+    let disabled = BunDependencyMode::Disabled;
+    let ps = powershell_shim_content(source, native, "run", disabled, &[], target, Some(root));
+    let cmd = cmd_shim_content(source, native, "run", disabled, &[], target, Some(root));
+    assert!(
+        ps.contains(r"--config-dir 'C:\O''Connor\%VAR%!\.shine' __shell-render"),
+        "{ps}"
+    );
+    assert!(
+        cmd.contains(r#"--config-dir "C:\O'Connor\%%VAR%%!\.shine" __shell-render"#),
+        "{cmd}"
+    );
+    assert!(cmd.contains(r#"-File "C:\O'Connor\%%VAR%%!\run.ps1""#));
+    assert!(cmd.contains("setlocal DisableDelayedExpansion"));
+    for args in [&[][..], &["TOKEN=ALIAS".to_string()]] {
+        let ps = powershell_shim_content(
+            source,
+            LinkRuntime::Bun,
+            "run",
+            disabled,
+            args,
+            None,
+            Some(root),
+        );
+        let cmd = cmd_shim_content(
+            source,
+            LinkRuntime::Bun,
+            "run",
+            disabled,
+            args,
+            None,
+            Some(root),
+        );
+        for text in [ps, cmd] {
+            assert_eq!(text.contains("SHINE_CONFIG_DIR"), args.is_empty());
+            assert_eq!(text.contains("--config-dir"), !args.is_empty());
+            assert!(!text.contains("__shell-launch"));
+        }
+    }
 }
