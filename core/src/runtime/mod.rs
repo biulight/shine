@@ -90,6 +90,7 @@ pub use lint::{
     PresetLintSummaryV1, lint_preset_path,
 };
 pub use memory::InMemoryHost;
+pub use operation_lock::HeldLocks;
 pub use pack::{
     PRESET_BUNDLE_SCHEMA_VERSION, PresetPackArtifactV1, PresetPackArtifactV2, PresetPackArtifactV3,
     PresetPackReportV1, PresetPackReportV2, PresetPackReportV3, pack_preset_path,
@@ -329,6 +330,7 @@ pub struct CoreRuntime<H> {
     secret_changes: std::sync::Mutex<std::collections::BTreeSet<String>>,
     secret_access: Option<SecretFileAccess>,
     configuration_check: Option<Box<dyn ConfigurationCheck>>,
+    held_locks: operation_lock::HeldLocks,
     self_uninstall_check: Option<Box<dyn SelfUninstallCheck<H>>>,
     host: H,
     installer_color: bool,
@@ -343,6 +345,7 @@ impl<H> CoreRuntime<H> {
             operation_code_grants: Vec::new(),
             secret_access: None,
             configuration_check: None,
+            held_locks: Default::default(),
             self_uninstall_check: None,
             secret_changes: std::sync::Mutex::new(Default::default()),
             analysis: CodeAnalysisSession::default(),
@@ -392,14 +395,14 @@ impl<H> CoreRuntime<H> {
         if let Some(check) = &self.configuration_check {
             check.verify().await?;
         }
-        Ok(())
+        self.held_locks.verify()
     }
 
     async fn verify_action_inputs(&self) -> anyhow::Result<()> {
         if let Some(check) = &self.configuration_check {
             check.verify_uncontended().await?;
         }
-        Ok(())
+        self.held_locks.verify()
     }
 
     pub fn with_self_uninstall_check(mut self, check: Box<dyn SelfUninstallCheck<H>>) -> Self {

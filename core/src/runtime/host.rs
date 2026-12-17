@@ -124,6 +124,12 @@ pub trait FileSystemHost: FileSystemObservationHost + Sync {
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<PrivilegedOperationGuard>> + Send + 'a>>;
 
+    /// A native lock can be detached from its path while its owner waits
+    /// for another lock. Keyed in-memory locks have no filesystem entry.
+    fn acquire_tracked_operation_lock<'a>(&'a self, path: &'a Path) -> TrackedLock<'a> {
+        Box::pin(async move { Ok((self.acquire_operation_lock(path).await?, None)) })
+    }
+
     fn write_atomic<'a>(
         &'a self,
         path: &'a Path,
@@ -267,6 +273,18 @@ pub trait FileSystemHost: FileSystemObservationHost + Sync {
 /// Minimal privileged filesystem primitives. Core performs ownership,
 /// backup/conflict and receipt decisions before invoking these operations.
 pub type PrivilegedOperationGuard = Box<dyn Send>;
+
+type TrackedLock<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = anyhow::Result<(
+                    PrivilegedOperationGuard,
+                    Option<std::sync::Weak<std::fs::File>>,
+                )>,
+            > + Send
+            + 'a,
+    >,
+>;
 
 type ObservedLock<'a> =
     Pin<Box<dyn Future<Output = anyhow::Result<(PrivilegedOperationGuard, bool)>> + Send + 'a>>;
@@ -697,6 +715,10 @@ impl FileSystemHost for RealHost {
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<PrivilegedOperationGuard>> + Send + 'a>> {
         Box::pin(super::operation_lock::acquire(path))
+    }
+
+    fn acquire_tracked_operation_lock<'a>(&'a self, path: &'a Path) -> TrackedLock<'a> {
+        Box::pin(super::operation_lock::acquire_tracked(path))
     }
 
     fn set_mode<'a>(

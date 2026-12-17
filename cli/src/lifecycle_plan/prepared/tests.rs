@@ -316,7 +316,8 @@ async fn prepare_install(
         _ => unreachable!(),
     }
     let reviewed = if one_time_consent {
-        let revision = crate::lifecycle_plan::verified_config(config)
+        let runtime_identity = crate::lifecycle_plan::configuration::RuntimeIdentity::default();
+        let revision = crate::lifecycle_plan::verified_config(config, runtime_identity.clone())
             .await
             .unwrap()
             .revision;
@@ -330,6 +331,7 @@ async fn prepare_install(
             .unwrap();
         assert!(review.ensure_automation_allowed().is_err());
         ReviewedLifecyclePlan {
+            runtime_identity,
             converged_upgrade: false,
             pending: vec![],
             has_upgrade_action: false,
@@ -503,6 +505,43 @@ async fn waiting_app_rechecks_env_after_admin_lock() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn stage46_review_and_preparation_bind_the_runtime_directory() {
+    let (root, config) = config();
+    std::fs::create_dir(&root).unwrap();
+    let old = root.with_extension("old");
+    for prepared in [false, true] {
+        let reviewed = reviews(&config, &["shell", "app", "sys"]).await;
+        let replace = || {
+            std::fs::rename(&root, &old).unwrap();
+            std::fs::create_dir(&root).unwrap();
+        };
+        let error = if prepared {
+            let plans = prepare_upgrade_plans(&config, reviewed).await.unwrap();
+            replace();
+            plans
+                .shell
+                .execute(
+                    &config,
+                    Default::default(),
+                    &mut NullObserver,
+                    &mut Interaction,
+                )
+                .await
+                .err()
+        } else {
+            replace();
+            prepare_upgrade_plans(&config, reviewed).await.err()
+        }
+        .expect("approval cannot transfer to another directory");
+        assert!(format!("{error:#}").contains("configuration"), "{error:#}");
+        assert!(!root.join("app-lifecycle.lock").exists());
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&old, &root).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn prepared_batch_rejects_redirected_identical_source_before_first_domain() {
@@ -550,7 +589,10 @@ async fn failed_full_source_check_cannot_be_revived_by_a_later_file() {
         &config,
         &runtime,
         &request(&config, "app"),
-        verified_config(&config).await.unwrap().inputs,
+        verified_config(&config, Default::default())
+            .await
+            .unwrap()
+            .inputs,
         None,
     )
     .await

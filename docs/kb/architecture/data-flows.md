@@ -125,7 +125,10 @@ validation. Explicit `--pull` retains its separate source synchronization behavi
 Before reporting convergence and at review, preparation and apply, the CLI verifies the
 [loaded configuration inputs](../decisions/0190-user-management-and-lifecycle-inputs.md).
 A private revision binds the active path and each selected file's path, presence and digest.
-The revision also binds selected preset paths and their resolved directories. Before dispatch
+The revision also binds selected preset paths, their resolved directories and the resolved
+runtime path. All domains share the [first observed runtime directory](../decisions/0206-runtime-directory-and-held-locks.md).
+Core checks the held native lock handles against their current paths after waits and before
+guarded writes. Before dispatch
 and under domain locks, the CLI [rechecks the sources and grants](../decisions/0201-lifecycle-inputs-after-lock-waits.md)
 behind the prepared runtime. Core repeats the check after private path locking, after
 App secret preparation and when a new transaction waits for the privileged lock.
@@ -752,6 +755,8 @@ file targets there, at required ancestors and at reserved Shine control files, i
 Shell lifecycle and privileged operation locks in that order. It refuses pending recovery,
 checks user inputs again and requires one current receipt with a scoped source and output.
 New content is staged with its final mode. A mode-only correction uses guarded in-place access.
+After releasing the locks and resolving project values, Live Bun checks that the installation
+directory still matches before starting the child. A peer refresh in the same directory is allowed.
 
 Before installation or upgrade, bind the actual rendered consumers to the plan. An
 unselected consumer can block replacement. Commands in the same upgrade that share a
@@ -824,7 +829,9 @@ once. CLI loads the user Env layers and captures a check of their inputs.
 dependency enum and env specs from that receipt. Core releases both locks and CLI drops the
 runtime before loading project execution layers for nonempty mappings. Both this path and ordinary
 Bun launchers check for [retired overlay fallback](../decisions/0200-automatic-injection-during-migration.md)
-before decrypting inputs and spawning Bun. Stdio/cwd are inherited,
+before decrypting inputs. Each route [rechecks the installation directory and script location](../decisions/0206-runtime-directory-and-held-locks.md)
+before passing resolved values to Bun. The script may use a different spelling of the
+installation root or an independent preset directory. Stdio/cwd are inherited,
 workspace discovery is absent, and the hidden route skips version notifications. Empty declarations
 still allow template rendering, but never inject the whole Config env table. Later env/spawn errors
 leave successful rendered output in place; shared output remains mutable after preparation.

@@ -685,6 +685,10 @@ bugs. Check this list before changing the modules named in each entry.
   and trust observations before journal publication. Use `io()` for commit and rollback so
   a later edit cannot strand an earlier operation. Recovery has its own fresh approval
   ([ADR 0201](../decisions/0201-lifecycle-inputs-after-lock-waits.md)).
+- **A held lock must still protect the selected installation.** Equal configuration bytes
+  and a matching canonical name cannot establish that identity. Check the runtime directory
+  and every held native lifecycle lock after subsequent waits. Never redirect transaction
+  cleanup to a different installation ([ADR 0206](../decisions/0206-runtime-directory-and-held-locks.md)).
 - **App mutation serializes the entire manifest lifecycle per configuration directory.** Approved
   install, uninstall, upgrade, generator refresh, artifact execution, and recovery acquire the
   `FileSystemHost` operation lock before replanning and approval validation, retaining it through
@@ -1500,8 +1504,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **Bun and Live rendering use the installation directory.** Preserve the caller's cwd.
   Only inject declared values. For ordinary Bun with no declarations set `SHINE_CONFIG_DIR`
   on the child without starting Shine. Reject mappings to that name or `SHINE_PRESETS`
-  before decryption, including Windows case variants. Source Native Live output in the
-  caller's session when sourced (ADR 0204).
+  before decryption, including Windows case variants. Ordinary Bun and transformed Live Bun
+  must [recheck the installation and script directories](../decisions/0206-runtime-directory-and-held-locks.md)
+  before passing declared values to the child. Keep the resolved script path stable while
+  allowing atomic refresh at that location. Source Native Live output in the caller's
+  session when sourced (ADR 0204).
 - **Single-process Live Bun launch is receipt-bound.** Shell receipts since schema 2 record
   `live-bun-v2` (v3 on new Windows deliveries) and an explicit installation root only for
   transformed, nonsourced Live Bun commands.

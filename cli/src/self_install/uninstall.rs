@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use shine_core::{
     lifecycle::{LifecycleOperation, LifecycleStatus},
     plan::{PlanActionV1, PlanV1},
-    runtime::{CoreRuntime, FileSystemHost, RealHost, ShellPlanRequest, SysRunManifest},
+    runtime::{CoreRuntime, RealHost, ShellPlanRequest, SysRunManifest},
 };
 use std::{
     collections::BTreeSet,
@@ -580,6 +580,8 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     config.defer_shell_loaders = true;
     let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     let os = sys::detect_os_id().await?;
+    let installation =
+        crate::lifecycle_plan::RuntimeDirectory::capture(config.shine_dir(), Default::default())?;
     let preview = Cleanup::capture(&config, &runtime, &os).await?;
     println!(
         "Shine uninstall · configuration {}",
@@ -639,6 +641,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     if legacy {
         legacy_serve::check_registration_output(config.shine_dir(), &config.home_dir)?;
     }
+    installation.verify()?;
     let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
     if !work.proxies.is_empty() {
         config = env::proxy::reload_after_removal(config, &work.proxies).await?;
@@ -682,6 +685,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             );
         }
         confirm_removal("Apply the displayed final cleanup?", yes)?;
+        installation.verify()?;
         cleanup.check_outputs(&config)?;
         if work.shell {
             // Never tear down shared dependencies while the final decision is still pending.
@@ -700,10 +704,11 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
                 .files
                 .push((path, shine_core::digest::sha256_hex(empty.as_bytes())));
         }
+        let locks = runtime.held_locks();
         let mut guards = Vec::new();
         for name in LOCKS {
             let path = OutputPath::new(config.shine_dir(), &config.shine_dir().join(name))?;
-            guards.push(RealHost.acquire_operation_lock(&path.resolved).await?);
+            guards.push(locks.acquire(&RealHost, &path.resolved).await?);
             path.verify()?;
         }
         let _account_guard = runtime.lock_account_sys_profile().await?;
@@ -711,6 +716,11 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             Some((path, _, _)) => Some(ConfigTarget::new(config.shine_dir(), path)?.lock().await?),
             None => None,
         };
+        let verify_installation = || -> Result<()> {
+            installation.verify()?;
+            locks.verify()
+        };
+        verify_installation()?;
         let mut current_config = Config::load_user_read_only().await?;
         current_config.defer_shell_loaders = true;
         ensure!(
@@ -736,11 +746,13 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         cleanup.check_outputs(&current_config)?;
         let state = current_config.shine_dir();
         for (path, hash, text) in &cleanup.loaders {
+            verify_installation()?;
             let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
             rewrite_existing(output, text.as_bytes(), false).await?;
         }
         for (path, hash) in &cleanup.files {
+            verify_installation()?;
             let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
             output.verify()?;
@@ -748,10 +760,12 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
                 .with_context(|| format!("removing {}", show(path)))?;
         }
         if let Some((path, hash, text)) = &cleanup.config_edit {
+            verify_installation()?;
             let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
             rewrite_existing(output, text.as_bytes(), true).await?;
         }
+        verify_installation()?;
         receipt::remove(&config, &cleanup.copies)?;
     }
     if !current_tracked && cleanup.copies.is_empty() {

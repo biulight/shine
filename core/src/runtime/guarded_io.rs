@@ -12,6 +12,7 @@ type Call<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type FileResult<T> = Result<T, HostError>;
 
 pub(super) struct GuardedIo<'a, H> {
+    locks: &'a super::operation_lock::HeldLocks,
     host: &'a H,
     state: &'a Path,
     start: Option<&'a dyn super::ConfigurationCheck>,
@@ -30,6 +31,7 @@ impl<H> CoreRuntime<H> {
     pub(super) fn io(&self) -> GuardedIo<'_, H> {
         GuardedIo {
             start: None,
+            locks: &self.held_locks,
             host: self.host(),
             state: &self.context().shine_dir,
         }
@@ -38,6 +40,7 @@ impl<H> CoreRuntime<H> {
 
 impl<H: FileSystemObservationHost> GuardedIo<'_, H> {
     async fn check(&self, paths: &[&Path]) -> anyhow::Result<()> {
+        self.locks.verify()?;
         let reserved = ReservedPaths::new(self.host, self.state).await?;
         for path in paths {
             reserved.check_mirror(self.host, path).await?;
@@ -46,6 +49,7 @@ impl<H: FileSystemObservationHost> GuardedIo<'_, H> {
     }
 
     async fn check_trees(&self, paths: &[&Path]) -> anyhow::Result<()> {
+        self.locks.verify()?;
         let reserved = ReservedPaths::new(self.host, self.state).await?;
         for path in paths {
             reserved.check_tree(self.host, path).await?;
@@ -141,7 +145,7 @@ impl<H: FileSystemHost> FileSystemHost for GuardedIo<'_, H> {
             self.check_in_place(path)
                 .await
                 .map_err(|e| e.into_anyhow("checking in-place operation"))?;
-            let guard = self.host.acquire_operation_lock(path).await?;
+            let guard = self.locks.acquire(self.host, path).await?;
             self.check_in_place(path)
                 .await
                 .map_err(|e| e.into_anyhow("checking in-place operation"))?;
@@ -343,6 +347,7 @@ mod tests {
         std::fs::hard_link(&source, &path).unwrap();
         let io = GuardedIo {
             start: None,
+            locks: &Default::default(),
             host: &RealHost,
             state: &root,
         };
@@ -372,6 +377,7 @@ mod tests {
         std::fs::create_dir_all(&alias).unwrap();
         let io = GuardedIo {
             start: None,
+            locks: &Default::default(),
             host: &RealHost,
             state: &state,
         };
@@ -436,6 +442,7 @@ mod tests {
             .unwrap();
         let io = GuardedIo {
             start: None,
+            locks: &Default::default(),
             host: &host,
             state,
         };
@@ -459,6 +466,7 @@ mod tests {
         host.symlink(&mirror, &alias).await.unwrap();
         let io = GuardedIo {
             start: None,
+            locks: &Default::default(),
             host: &host,
             state,
         };

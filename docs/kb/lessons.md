@@ -1,5 +1,20 @@
 # Lessons Learned
 
+## 2026-12-17 — Swap the runtime while a second lock is held
+
+Keep the preset source outside two identical runtime directories. Hold the second
+directory's lock and the admin lock, then probe the first directory's lifecycle lock.
+Redirect an alias, exchange directories at the same path, or replace one lock entry.
+Check both installations, the destination and the launch probe. A stale operation
+could write the second manifest even after a file failed. Also swap directories
+while a synthetic decryptor waits. Exercise ordinary Bun separately from transformed
+Live Bun. Snapshot templates still use the ordinary path, and a script in a replacement
+directory could receive the first installation's values. Test both `current/..`
+and `clean/../current`. Redirecting only `current` can leave the resolved
+`--config-dir` unchanged while the script moves to another installation. Recreating
+the equivalent alias and atomically refreshing the script in place must still work.
+See [ADR 0206](decisions/0206-runtime-directory-and-held-locks.md).
+
 ## 2026-12-17 — Check both sides of Live publication
 
 Holding the admin lock and observing the Shell lock proves that user inputs were

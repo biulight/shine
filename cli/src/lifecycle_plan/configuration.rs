@@ -1,6 +1,6 @@
 //! Bind approval to the files behind the resolved settings, including absent inputs.
 use crate::config::{Config, ConfigInput, EnvLayerKind};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use shine_core::{digest::sha256_hex, plan::SnapshotDigestV1, runtime::ConfigurationCheck};
 use std::{
     future::Future,
@@ -16,11 +16,77 @@ pub(super) struct VerifiedConfig {
     pub inputs: Inputs,
 }
 
-// Retain only paths and digests across lock waits, never another copy of Env values.
+// Share the first observed directory handle across all domains of one
+// review. A fresh installation may create it when taking its first lock.
+pub(crate) type RuntimeIdentity = std::sync::Arc<std::sync::OnceLock<same_file::Handle>>;
+
 pub(super) struct Inputs {
     files: Vec<(PathBuf, String)>,
     managed_overlay: Option<(PathBuf, bool)>,
     roots: Vec<(PathBuf, PathBuf)>,
+    pub(super) state: RuntimeDirectory,
+}
+
+#[derive(Clone)]
+pub(crate) struct RuntimeDirectory {
+    path: PathBuf,
+    resolved: PathBuf,
+    pub(super) identity: RuntimeIdentity,
+}
+
+impl RuntimeDirectory {
+    const CHANGED: &'static str =
+        "runtime directory changed after configuration review; retry the command";
+    pub(crate) fn capture(path: &std::path::Path, identity: RuntimeIdentity) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let resolved = crate::persist::resolve_output_directory(&path)?;
+        let state = Self {
+            path,
+            resolved,
+            identity,
+        };
+        state.observe_directory()?;
+        Ok(state)
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        ensure!(
+            crate::persist::resolve_output_directory(&self.path)? == self.resolved,
+            Self::CHANGED
+        );
+        self.observe_directory()
+    }
+
+    fn observe_directory(&self) -> Result<()> {
+        // A long-lived Windows directory capability can prevent renames.
+        // Observe with ordinary sharing instead. On Unix require a directory
+        // even if a special file appeared since path resolution.
+        #[cfg(windows)]
+        let opened = same_file::Handle::from_path(&self.path);
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(&self.path)
+                .and_then(same_file::Handle::from_file)
+        };
+        let current = match opened {
+            Ok(handle) => handle,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && self.identity.get().is_none() =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error).context(Self::CHANGED),
+        };
+        if let Err(handle) = self.identity.set(current) {
+            ensure!(self.identity.get() == Some(&handle), Self::CHANGED);
+        }
+        Ok(())
+    }
 }
 
 fn file_version(input: &ConfigInput) -> String {
@@ -33,6 +99,7 @@ fn file_version(input: &ConfigInput) -> String {
 impl ConfigurationCheck for Inputs {
     fn verify(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
+            self.state.verify()?;
             // A managed checkout can appear for the first time without an Env file.
             if let Some((path, expected)) = &self.managed_overlay {
                 if let Some(state) = path.parent() {
@@ -64,15 +131,16 @@ impl ConfigurationCheck for Inputs {
 
 // Live uses the same user inputs, without computing a plan revision or
 // rereading the preset tree. Core verifies them under both render locks.
-pub(crate) async fn live_render_check(config: &Config) -> Result<Box<dyn ConfigurationCheck>> {
-    let mut inputs = capture_inputs(config).await?;
-    let state = std::path::absolute(config.shine_dir())?;
-    let identity = crate::persist::resolve_output_directory(&state)?;
-    inputs.roots.push((state, identity));
-    Ok(Box::new(inputs))
+pub(crate) async fn live_render_check(
+    config: &Config,
+) -> Result<(Box<dyn ConfigurationCheck>, RuntimeDirectory)> {
+    let inputs = capture_inputs(config, Default::default()).await?;
+    let state = inputs.state.clone();
+    Ok((Box::new(inputs), state))
 }
 
-async fn capture_inputs(config: &Config) -> Result<Inputs> {
+async fn capture_inputs(config: &Config, identity: RuntimeIdentity) -> Result<Inputs> {
+    let state = RuntimeDirectory::capture(config.shine_dir(), identity)?;
     let mut files = config
         .config_inputs
         .iter()
@@ -125,19 +193,27 @@ async fn capture_inputs(config: &Config) -> Result<Inputs> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Inputs {
+        state,
         files,
         roots,
         managed_overlay,
     })
 }
 
-pub(super) async fn verified_config(config: &Config) -> Result<VerifiedConfig> {
+pub(super) async fn verified_config(
+    config: &Config,
+    identity: RuntimeIdentity,
+) -> Result<VerifiedConfig> {
     let active = config.config_path();
-    let inputs = capture_inputs(config).await?;
+    let inputs = capture_inputs(config, identity).await?;
     inputs.verify().await?;
 
     let mut revision = SnapshotDigestV1::builder("shine-cli-config-v1");
     revision.add_observation("active", active.as_os_str().as_encoded_bytes())?;
+    revision.add_observation(
+        "runtime",
+        inputs.state.resolved.as_os_str().as_encoded_bytes(),
+    )?;
     for (index, (path, resolved)) in inputs.roots.iter().enumerate() {
         revision.add_observation(format!("root:{index}"), path.as_os_str().as_encoded_bytes())?;
         revision.add_observation(
@@ -311,6 +387,7 @@ impl ConfigurationCheck for ApplyInputs {
 async fn managed_overlay_pending_switch_invalidates_a_waiting_plan() {
     let state = crate::test_support::make_temp_dir("waiting-plan").await;
     let inputs = Inputs {
+        state: RuntimeDirectory::capture(&state, Default::default()).unwrap(),
         files: vec![],
         roots: vec![],
         managed_overlay: Some((state.join("overlay"), false)),

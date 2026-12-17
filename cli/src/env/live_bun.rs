@@ -1,14 +1,61 @@
 //! Receipt-prepared Bun launch; no workspace discovery or nested Shine invocation.
 use super::workspace::{command_builder, finish_command_status, resolve_explicit_values};
-use crate::config::Config;
+use crate::{config::Config, lifecycle_plan::RuntimeDirectory};
 use anyhow::{Context, Result};
-use std::{collections::BTreeMap, ffi::OsString};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 use zeroize::Zeroize;
+
+// Both Bun routes preserve the script spelling (including aliases and
+// parent components). Its directory can change independently of --config-dir.
+pub(super) struct BunLaunchPaths {
+    installation: RuntimeDirectory,
+    script: PathBuf,
+    target: Option<(PathBuf, RuntimeDirectory)>,
+}
+
+impl BunLaunchPaths {
+    pub(super) fn capture(installation: RuntimeDirectory, script: &Path) -> Result<Self> {
+        let target = match script.canonicalize() {
+            Ok(path) => {
+                let parent = path.parent().unwrap_or(&path);
+                let directory = RuntimeDirectory::capture(parent, Default::default())?;
+                Some((path, directory))
+            }
+            // An identical manual env run can pass a Bun option or package
+            // name instead of an installed script. Leave its lookup to Bun.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            installation,
+            script: script.to_owned(),
+            target,
+        })
+    }
+
+    pub(super) fn verify(self) -> Result<()> {
+        self.installation.verify()?;
+        // An atomic refresh in the same directory can change the file inode.
+        let unchanged = match (self.target, self.script.canonicalize()) {
+            (Some((path, directory)), Ok(current)) => current == path && directory.verify().is_ok(),
+            (None, Err(error)) => error.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        };
+        anyhow::ensure!(unchanged, "Bun script location changed; retry the command");
+        Ok(())
+    }
+}
 
 pub(crate) async fn run_declared_bun(
     launch: shine_core::runtime::LiveBunLaunch,
     args: &[OsString],
+    state: RuntimeDirectory,
 ) -> Result<()> {
+    let paths = BunLaunchPaths::capture(state, &launch.script)?;
     let mut explicit = if launch.env.is_empty() {
         super::workspace::SensitiveValues::default()
     } else {
@@ -22,6 +69,9 @@ pub(crate) async fn run_declared_bun(
         launch.script.into_os_string(),
     ];
     command.extend_from_slice(args);
+    // Project decryption may have waited after both render locks were
+    // released. A peer can refresh the script in the same installation.
+    paths.verify()?;
     let result = launch_status(&command, &explicit).await;
     explicit.zeroize();
     match result {

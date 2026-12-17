@@ -499,6 +499,45 @@ fn live_bun_receipt_is_read_after_operation_lock_is_acquired() {
     assert!(f.assert_ok(output).contains("token=inherited-wrong"));
 }
 
+#[cfg(unix)]
+#[path = "support/runtime_swap.rs"]
+mod runtime_swap;
+
+#[cfg(unix)]
+#[test]
+fn stage46_live_swap_blocks_publication_and_launch() {
+    use runtime_swap::{duplicate, files};
+    let f = Fixture::with_paths(
+        true,
+        |root, state| {
+            fs::rename(state.join("presets"), root.join("external")).unwrap();
+            state
+        },
+        Some("../external"),
+    );
+    let a = f.root.join("old");
+    let b = f.root.join("new");
+    let started = f.root.join("started");
+    fs::write(f.state.join("shine.env.toml"), "VALUE='fresh'\n").unwrap();
+    let held = duplicate(&f.state, &b, "shell");
+    let before = files(&f.state);
+    let mut command = f.launcher();
+    command.env("PROBE_BUN_STARTED", &started);
+    let out = while_launch_waits(&f, command, || {
+        fs::rename(&f.state, &a).unwrap();
+        fs::rename(&b, &f.state).unwrap();
+    });
+    assert!(!out.status.success() && !started.exists(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("retry"),
+        "{out:?}"
+    );
+    assert_eq!(files(&a), before);
+    assert_eq!(files(&f.state), before);
+    drop(held);
+    assert!(f.launch_ok().contains("script=fresh"));
+}
+
 #[test]
 fn stage45_render_rejects_stale_user_inputs_but_loads_project_after_unlock() {
     let f = Fixture::new(true);
@@ -587,13 +626,53 @@ fn stage45_live_mode_only_repair_does_not_modify_a_hard_link_or_rewrite_bytes() 
     assert_eq!(mode(&output), 0o600);
 }
 
+fn decrypt_probe_path(f: &Fixture) -> std::ffi::OsString {
+    let tools = f.root.join("tools");
+    fs::copy(
+        PROBE_BINARY.0.join(executable("probe")),
+        tools.join(executable("gpg")),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/bin/bash", tools.join("bash")).unwrap();
+    #[cfg(windows)]
+    {
+        std::env::join_paths([
+            tools,
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32"),
+        ])
+        .unwrap()
+    }
+    #[cfg(unix)]
+    {
+        tools.into_os_string()
+    }
+}
+
+fn wait_for_decryption(f: &Fixture, command: &mut Command) -> std::process::Child {
+    use std::time::{Duration, Instant};
+    let mut first = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f.root.join("waiting").exists() {
+        if first.try_wait().unwrap().is_some() {
+            panic!("no decryption: {:?}", first.wait_with_output().unwrap());
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    first
+}
+
 #[test]
 fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer() {
-    use std::time::{Duration, Instant};
-    for fail in [false, true] {
+    for (fail, swap) in [
+        (false, false),
+        (true, false),
+        #[cfg(unix)]
+        (false, true),
+    ] {
         let f = Fixture::new(true);
         let second = f.root.join("second");
-        let tools = f.root.join("tools");
         let rendered = f.state.join("rendered/shell/demo/run.ts");
         let user = f.state.join("shine.env.toml");
         let started = f.root.join("a.started");
@@ -609,21 +688,7 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
         )
         .unwrap();
         fs::write(&user, "VALUE='user-first'\n").unwrap();
-        fs::copy(
-            PROBE_BINARY.0.join(executable("probe")),
-            tools.join(executable("gpg")),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/bin/bash", tools.join("bash")).unwrap();
-        #[cfg(windows)]
-        let path = std::env::join_paths([
-            tools.clone(),
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32"),
-        ])
-        .unwrap();
-        #[cfg(unix)]
-        let path = &tools;
+        let path = decrypt_probe_path(&f);
         let mut a = f.launcher();
         let mut b = f.launcher();
         for cmd in [&mut a, &mut b] {
@@ -640,15 +705,7 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
         if fail {
             a.env("PROBE_FAIL", "1");
         }
-        let mut first = a.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !f.root.join("waiting").exists() {
-            if first.try_wait().unwrap().is_some() {
-                panic!("no decryption: {:?}", first.wait_with_output().unwrap());
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let first = wait_for_decryption(&f, &mut a);
         assert_eq!(fs::read_to_string(&rendered).unwrap(), "user-first\n");
         assert!(!started.exists());
         let before = fs::metadata(&rendered).unwrap().modified().unwrap();
@@ -660,8 +717,28 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
         };
         let peer = b.current_dir(second).output().unwrap();
         let published = fs::metadata(&rendered).unwrap().modified().unwrap();
+        if swap {
+            // The first caller has released both locks. It must not hand
+            // its resolved values to a different installation's script.
+            fs::rename(&f.state, f.root.join("original")).unwrap();
+            fs::create_dir_all(rendered.parent().unwrap()).unwrap();
+            fs::write(&rendered, "different installation").unwrap();
+        }
         fs::write(f.root.join("release"), "").unwrap();
         let result = first.wait_with_output().unwrap();
+        if swap {
+            assert!(!result.status.success() && !started.exists(), "{result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("retry"),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&rendered).unwrap(), b"different installation");
+            assert_eq!(
+                fs::read(f.root.join("original/rendered/shell/demo/run.ts")).unwrap(),
+                b"user-first\n"
+            );
+            continue;
+        }
         let text = f.assert_ok(peer);
         assert!(
             text.contains("token=project-b") && text.contains(&format!("script={expected}")),
@@ -1134,6 +1211,295 @@ fn ordinary_bun(env: bool, locked: bool) -> Fixture {
         }
         state
     })
+}
+
+#[cfg(unix)]
+enum Invocation {
+    Launcher,
+    Alias,
+    ParentThenAlias,
+    AliasThenParent,
+    Manual,
+}
+
+#[cfg(unix)]
+fn bun_swap(mode: &str, template: bool, invocation: Invocation) {
+    use std::os::unix::fs::symlink;
+    let parent_first = matches!(invocation, Invocation::ParentThenAlias);
+    let alias_first = matches!(invocation, Invocation::AliasThenParent);
+    let alias = matches!(invocation, Invocation::Alias) || parent_first || alias_first;
+    let manual = matches!(invocation, Invocation::Manual);
+    let install = |marker: &str, link: bool| {
+        Fixture::with_root(true, |root, state| {
+            let config = format!(
+                "schema_version=2\nexternal_shell_mode='{mode}'\n[env]\nTOKEN='base'\nVALUE='user'\n"
+            );
+            fs::write(state.join("config.toml"), config).unwrap();
+            let dir = state.join("presets/shell/demo");
+            if !template {
+                let path = dir.join("shine.toml");
+                let metadata = fs::read_to_string(&path).unwrap();
+                fs::write(path, metadata.replace("transforms = ['template']\n", "")).unwrap();
+            }
+            fs::write(dir.join("run.ts"), format!("{marker} @@VALUE@@\n")).unwrap();
+            if alias_first {
+                fs::create_dir(state.join("child")).unwrap();
+            }
+            if !link {
+                return state;
+            }
+            let current = root.join("current");
+            if alias_first {
+                symlink(state.join("child"), &current).unwrap();
+                current.join("..")
+            } else {
+                symlink(&state, &current).unwrap();
+                if parent_first {
+                    fs::create_dir(root.join("clean")).unwrap();
+                    root.join("clean/../current")
+                } else {
+                    current
+                }
+            }
+        })
+    };
+    let f = install("first", alias);
+    let other = install("second", false);
+    let path = decrypt_probe_path(&f);
+    let started = f.root.join("started");
+    let secret = "TOKEN_SECRET='Y2lwaGVydGV4dA=='\n";
+    let user_only = alias && !alias_first;
+    let input = if user_only {
+        f.state.join("shine.env.toml")
+    } else {
+        f.root.join("project/shine.env.toml")
+    };
+    fs::write(input, secret).unwrap();
+
+    // The original installation and an equivalent relink both remain valid.
+    // With a user-only value use a cwd without any project inputs.
+    for replace in [false, true] {
+        let mut command = if manual {
+            let mut cmd = f.shine();
+            let independent = f.root.join("project/manual.ts");
+            fs::write(&independent, "first manual").unwrap();
+            cmd.current_dir(f.root.join("project"))
+                .args([
+                    "env",
+                    "run",
+                    "--no-workspace",
+                    "--with",
+                    "TOKEN=ALIAS",
+                    "--",
+                    "bun",
+                    "--one-off",
+                ])
+                .arg(independent);
+            cmd
+        } else {
+            f.launcher()
+        };
+        command
+            .env("PROBE_GATE", &f.root)
+            .env("PROBE_BUN_STARTED", &started)
+            .env("PATH", &path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if user_only {
+            command.current_dir(f.root.join("other"));
+        }
+        let child = wait_for_decryption(&f, &mut command);
+        assert!(!started.exists());
+        let refresh = (parent_first || alias_first) && !replace;
+        if alias {
+            let current = f.root.join("current");
+            let original = fs::read_link(&current).unwrap();
+            let new_target = if alias_first {
+                other.state.join("child")
+            } else {
+                other.state.clone()
+            };
+            fs::remove_file(&current).unwrap();
+            symlink(if replace { &new_target } else { &original }, &current).unwrap();
+            if refresh {
+                let tree = if template {
+                    "rendered"
+                } else if mode == "live" {
+                    "presets"
+                } else {
+                    "installed"
+                };
+                let script = f.state.join(tree).join("shell/demo/run.ts");
+                assert!(script.is_file(), "{script:?}");
+                let temp = script.with_extension("tmp");
+                fs::write(&temp, "first refreshed").unwrap();
+                fs::rename(temp, script).unwrap();
+            }
+        } else if replace {
+            fs::rename(&f.state, f.root.join("old")).unwrap();
+            fs::rename(&other.state, &f.state).unwrap();
+        }
+        fs::write(f.root.join("release"), "").unwrap();
+        let output = child.wait_with_output().unwrap();
+        if replace && !manual {
+            assert!(
+                !started.exists() && !output.status.success(),
+                "{mode}, template={template}, alias={alias}: unexpected launch"
+            );
+            let message = String::from_utf8_lossy(&output.stderr);
+            let reason = if parent_first || alias_first {
+                "Bun script location changed"
+            } else {
+                "runtime directory changed"
+            };
+            assert!(
+                output.stdout.is_empty() && message.contains(reason) && message.contains("retry")
+            );
+            assert!(!message.contains("project-a") && !message.contains("Y2lwaGVydGV4dA=="));
+        } else {
+            let text = f.assert_ok(output);
+            if refresh {
+                assert!(text.contains("script=first refreshed"));
+            }
+            assert!(
+                started.exists()
+                    && text.contains("token=project-a")
+                    && text.contains("script=first ")
+            );
+            for name in ["waiting", "release", "started"] {
+                fs::remove_file(f.root.join(name)).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_ordinary_snapshot_rechecks_before_bun() {
+    bun_swap("snapshot", false, Invocation::Launcher);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_ordinary_snapshot_template_rechecks_before_bun() {
+    bun_swap("snapshot", true, Invocation::Launcher);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_ordinary_live_rechecks_before_bun() {
+    bun_swap("live", false, Invocation::Launcher);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_ordinary_alias_rechecks_before_bun() {
+    for (mode, template) in [("snapshot", false), ("snapshot", true), ("live", false)] {
+        bun_swap(mode, template, Invocation::Alias);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_script_alias_snapshot() {
+    bun_swap("snapshot", false, Invocation::ParentThenAlias);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_script_alias_snapshot_template() {
+    bun_swap("snapshot", true, Invocation::ParentThenAlias);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_script_alias_live() {
+    bun_swap("live", false, Invocation::ParentThenAlias);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_script_alias_live_template() {
+    bun_swap("live", true, Invocation::ParentThenAlias);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_script_alias_before_parent() {
+    for mode in ["snapshot", "live"] {
+        for template in [false, true] {
+            bun_swap(mode, template, Invocation::AliasThenParent);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_independent_live_script_directory_is_bound_across_decryption() {
+    let f = Fixture::with_paths(
+        true,
+        |root, state| {
+            let dir = root.join("external/shell/demo");
+            fs::rename(state.join("presets"), root.join("external")).unwrap();
+            let metadata = dir.join("shine.toml");
+            let text = fs::read_to_string(&metadata).unwrap();
+            fs::write(&metadata, text.replace("transforms = ['template']\n", "")).unwrap();
+            state
+        },
+        Some("../external"),
+    );
+    let tools = decrypt_probe_path(&f);
+    fs::write(
+        f.root.join("project/shine.env.toml"),
+        "TOKEN_SECRET='Y2lwaGVydGV4dA=='\n",
+    )
+    .unwrap();
+    let dir = f.root.join("external/shell/demo");
+    let script = dir.join("run.ts");
+    let started = f.root.join("started");
+    for change in ["refresh", "directory", "missing"] {
+        if change == "missing" {
+            fs::remove_file(&script).unwrap();
+        }
+        let mut command = f.launcher();
+        command
+            .env("PROBE_GATE", &f.root)
+            .env("PROBE_BUN_STARTED", &started)
+            .env("PATH", &tools)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = wait_for_decryption(&f, &mut command);
+        if change == "directory" {
+            fs::rename(&dir, f.root.join("previous")).unwrap();
+            fs::create_dir(&dir).unwrap();
+        }
+        let staged = dir.join("new.ts");
+        fs::write(&staged, "fresh").unwrap();
+        fs::rename(&staged, &script).unwrap();
+        fs::write(f.root.join("release"), "").unwrap();
+        let output = child.wait_with_output().unwrap();
+        if change == "refresh" {
+            assert!(f.assert_ok(output).contains("script=fresh"));
+            fs::remove_file(&started).unwrap();
+        } else {
+            assert!(
+                !started.exists() && !output.status.success() && output.stdout.is_empty(),
+                "{change}: unexpected launch"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Bun script location changed")
+            );
+        }
+        for name in ["waiting", "release"] {
+            fs::remove_file(f.root.join(name)).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage46_unrelated_manual_bun_keeps_explicit_run_behavior() {
+    bun_swap("live", false, Invocation::Manual);
 }
 
 #[test]

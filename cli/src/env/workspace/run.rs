@@ -20,14 +20,25 @@ pub async fn handle_run(
     command: &[OsString],
 ) -> Result<()> {
     // Old ordinary launchers and an identical manual invocation have the same argv.
-    if no_workspace
+    let bun_paths = if no_workspace
         && !secret_broker
+        && !with.is_empty()
         && command.len() >= 3
         && command[0] == "bun"
         && (command[1] == "--no-install" || command[1] == "--install=fallback")
     {
         check_declared_bun(config, with)?;
-    }
+        let installation = crate::lifecycle_plan::RuntimeDirectory::capture(
+            config.shine_dir(),
+            Default::default(),
+        )?;
+        Some(crate::env::live_bun::BunLaunchPaths::capture(
+            installation,
+            Path::new(&command[2]),
+        )?)
+    } else {
+        None
+    };
     let selected = select_explicit_values(config, with)?;
     review_explicit_identities(config, &selected)?;
     if !secret_broker && !broker_secrets.is_empty() {
@@ -81,6 +92,11 @@ pub async fn handle_run(
     };
 
     let explicit = materialize_explicit_values(config, selected).await?;
+    // Resolving declared values can wait for decryption. The script path
+    // must still belong to the same installation when Bun starts.
+    if let Some(paths) = bun_paths {
+        paths.verify()?;
+    }
     run_command(command, values, override_process_env, explicit).await
 }
 

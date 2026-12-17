@@ -115,6 +115,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .read(path)
                 .await
                 .map_err(|error| error.into_anyhow("reading live rendered shell source"))?;
+            self.held_locks.verify()?;
             if previous == rendered {
                 if let Some(mode) = source.unix_mode
                     && !super::shell_action_executor::shell_unix_modes_match(
@@ -138,6 +139,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 )
                 .await
         } else {
+            self.held_locks.verify()?;
             self.host()
                 .create_rendered_file(&self.context().shine_dir, path, &rendered, source.unix_mode)
                 .await

@@ -2,7 +2,12 @@
 
 use super::FileSystemHost;
 use anyhow::{Context, Result, bail};
-use std::{fs::TryLockError, path::Path, time::Duration};
+use std::{
+    fs::{File, TryLockError},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 pub(super) const APP_LOCK: &str = "app-lifecycle.lock";
 
@@ -11,6 +16,11 @@ pub(super) const SYS_LOCK: &str = "sys-lifecycle.lock";
 pub(super) const SHELL_LOCK: &str = "shell-lifecycle.lock";
 
 impl<H: super::FileSystemHost> super::CoreRuntime<H> {
+    /// Final self-uninstall also holds the account lock on this runtime.
+    pub fn held_locks(&self) -> &HeldLocks {
+        &self.held_locks
+    }
+
     pub(super) async fn acquire_reviewed_operation(
         &self,
         approval: &crate::plan::PlanApprovalV1,
@@ -48,6 +58,65 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
     }
 }
 
+/// Check native locks across successive waits. The caller retains the
+/// returned guards. Observations expire as soon as a guard is dropped.
+#[derive(Default)]
+pub struct HeldLocks(Mutex<Vec<HeldLock>>);
+
+struct HeldLock {
+    path: PathBuf,
+    file: Weak<File>,
+    stale: bool,
+}
+
+impl HeldLocks {
+    pub async fn acquire(
+        &self,
+        host: &impl FileSystemHost,
+        path: &Path,
+    ) -> Result<super::PrivilegedOperationGuard> {
+        self.verify()?;
+        let (guard, file) = host.acquire_tracked_operation_lock(path).await?;
+        if let Some(file) = file {
+            self.track(path, file);
+        }
+        self.verify()?;
+        Ok(guard)
+    }
+
+    fn track(&self, path: &Path, file: Weak<File>) {
+        let mut locks = self.0.lock().unwrap();
+        locks.retain(|lock| lock.file.strong_count() != 0);
+        locks.push(HeldLock {
+            path: path.to_owned(),
+            file,
+            stale: false,
+        });
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        for lock in self.0.lock().unwrap().iter_mut() {
+            if let Some(file) = lock.file.upgrade() {
+                // A per-file failure must not authorize the next file.
+                if lock.stale || verify_held_file(&lock.path, &file, "lifecycle lock").is_err() {
+                    lock.stale = true;
+                    bail!("lifecycle lock changed; retry the command");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn acquire_tracked(
+    path: &Path,
+) -> Result<(super::PrivilegedOperationGuard, Option<Weak<File>>)> {
+    let (file, _) = acquire_with_timeout(path, Duration::from_secs(30)).await?;
+    let file = Arc::new(file);
+    let weak = Arc::downgrade(&file);
+    Ok((Box::new(file), Some(weak)))
+}
+
 pub(super) async fn acquire(path: &Path) -> Result<super::PrivilegedOperationGuard> {
     Ok(acquire_observed(path).await?.0)
 }
@@ -55,13 +124,11 @@ pub(super) async fn acquire(path: &Path) -> Result<super::PrivilegedOperationGua
 pub(super) async fn acquire_observed(
     path: &Path,
 ) -> Result<(super::PrivilegedOperationGuard, bool)> {
-    acquire_with_timeout(path, Duration::from_secs(30)).await
+    let (file, waited) = acquire_with_timeout(path, Duration::from_secs(30)).await?;
+    Ok((Box::new(file), waited))
 }
 
-async fn acquire_with_timeout(
-    path: &Path,
-    timeout: Duration,
-) -> Result<(super::PrivilegedOperationGuard, bool)> {
+async fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<(File, bool)> {
     let lock_path = path.to_path_buf();
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
         let path = &lock_path;
@@ -96,7 +163,7 @@ async fn acquire_with_timeout(
         match file.try_lock() {
             Ok(()) => {
                 verify_held_file(path, &file, "operation lock")?;
-                return Ok((Box::new(file), waited));
+                return Ok((file, waited));
             }
             Err(TryLockError::WouldBlock) => {
                 waited = true;
@@ -149,6 +216,33 @@ mod tests {
         assert!(verify_held_file(&path, &file, "operation lock").is_err());
         assert_eq!(std::fs::read(target).unwrap(), b"keep");
         drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage46_lock_replacement_invalidates_only_the_current_guard() {
+        let root = std::env::temp_dir().join(format!("shine-lock-test-{}", uuid::Uuid::new_v4()));
+        let path = root.join(APP_LOCK);
+        let old = root.join("old.lock");
+        let locks = HeldLocks::default();
+        let guard = locks
+            .acquire(&crate::runtime::RealHost, &path)
+            .await
+            .unwrap();
+        locks.verify().unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(locks.verify().is_err());
+        std::fs::rename(&old, &path).unwrap();
+        assert!(locks.verify().is_err());
+        drop(guard);
+        let next = locks
+            .acquire(&crate::runtime::RealHost, &path)
+            .await
+            .unwrap();
+        locks.verify().unwrap();
+        drop(next);
         std::fs::remove_dir_all(root).unwrap();
     }
 

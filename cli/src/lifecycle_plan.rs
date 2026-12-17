@@ -6,8 +6,8 @@ pub(crate) use prepared::{
 };
 mod classification;
 mod configuration;
-pub(crate) use configuration::live_render_check;
 use configuration::verified_config;
+pub(crate) use configuration::{RuntimeDirectory, live_render_check};
 mod render;
 use render::*;
 pub(crate) use render::{permission_group, permission_name, styled_action_name};
@@ -171,6 +171,7 @@ fn has_protected_action(plan: &PlanV1) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct ReviewedLifecyclePlan {
+    runtime_identity: configuration::RuntimeIdentity,
     pub(crate) converged_upgrade: bool,
     request: LifecyclePlanRequest,
     approved: shine_core::frontend::ApprovedOperation,
@@ -280,7 +281,7 @@ pub(crate) async fn finish_converged_upgrade(
     {
         return Ok(false);
     }
-    let config_digest = verified_config(config).await?.display;
+    let config_digest = verified_config(config, Default::default()).await?.display;
     if verbose {
         crate::config::print_presets_note(config);
         if crate::presentation::full_upgrade_plan() {
@@ -312,7 +313,7 @@ async fn review_plans_with_render_mode(
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     let code_confirmation =
         !yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let verified = verified_config(config).await?;
+    let verified = verified_config(config, Default::default()).await?;
     let config_digest = verified.display;
     let revision = verified.revision;
     let requests: Vec<_> = requests.into_iter().collect();
@@ -523,6 +524,7 @@ async fn review_plans_with_render_mode(
         .zip(human_reviews)
         .map(|((request, plan), human_review)| {
             Ok(ReviewedLifecyclePlan {
+                runtime_identity: verified.inputs.state.identity.clone(),
                 converged_upgrade: plan.is_converged_upgrade(),
                 pending: Vec::new(),
                 has_upgrade_action: plan.operation == shine_core::plan::PlanOperationV1::Upgrade
@@ -857,7 +859,9 @@ pub(crate) async fn prepare_runtime(
     config: &Config,
     reviewed: &ReviewedLifecyclePlan,
 ) -> Result<CoreRuntime<RealHost>> {
-    let revision = verified_config(config).await?.revision;
+    let revision = verified_config(config, reviewed.runtime_identity.clone())
+        .await?
+        .revision;
     let runtime = reviewed.request.configure_runtime(
         runtime_for_requests(config, std::slice::from_ref(&reviewed.request)).await?,
     );
@@ -880,7 +884,7 @@ pub(crate) async fn execute_reviewed(
     observer: &mut impl shine_core::runtime::RuntimeObserver,
     interaction: &mut impl shine_core::runtime::RuntimeInteraction,
 ) -> Result<shine_core::frontend::OperationDetails> {
-    let verified = verified_config(config).await?;
+    let verified = verified_config(config, reviewed.runtime_identity.clone()).await?;
     let check = configuration::apply_inputs(
         config,
         &runtime,

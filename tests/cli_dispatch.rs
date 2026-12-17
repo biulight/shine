@@ -9581,6 +9581,33 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         assert_eq!(fs::read(&destination).unwrap(), published);
         assert_eq!(fs::read(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            let other = fixture.0.join("other");
+            let old = fixture.0.join("old");
+            let held = runtime_swap::duplicate(&state, &other, domain);
+            let refused = during_admin_wait(
+                &fixture,
+                domain,
+                fixture.command().args([domain, "recover", "--yes"]),
+                || {
+                    fs::rename(&state, &old).unwrap();
+                    fs::rename(&other, &state).unwrap();
+                },
+            );
+            assert!(
+                !refused.status.success()
+                    && String::from_utf8_lossy(&refused.stderr).contains("retry"),
+                "{refused:?}"
+            );
+            assert_eq!(runtime_swap::files(&old), runtime_swap::files(&state));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+            assert_eq!(fs::read(&destination).unwrap(), published);
+            assert_eq!(fs::read(&backup).unwrap(), original);
+            drop(held);
+            fs::rename(&state, &other).unwrap();
+            fs::rename(&old, &state).unwrap();
+        }
         let restored = fixture.run_no_color(&[domain, "recover", "--yes"]);
         assert!(restored.status.success(), "{domain}: {restored:?}");
         assert_eq!(fs::read(&destination).unwrap(), original);
@@ -10107,28 +10134,17 @@ fn stage41_unreadable_project_does_not_block_capture_or_lock_recheck() {
     }
 }
 
-fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf)) {
+fn during_admin_wait(
+    f: &Fixture,
+    domain: &str,
+    command: &mut Command,
+    change: impl FnOnce(),
+) -> Output {
     use std::time::{Duration, Instant};
-    let f = Fixture::new();
-    let sources = stage41_sources(&f);
-    let state = f.0.join("state");
-    fs::create_dir(sources.join("other")).unwrap();
-    fs::create_dir(f.0.join("manual")).unwrap();
-    fs::write(
-        state.join("config.toml"),
-        "schema_version=2\npresets_overlay_dir='../manual'\n",
-    )
-    .unwrap();
-    fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
-    fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
     let blocker = fs::File::create(f.0.join("tmp/shine-admin.lockfile")).unwrap();
     blocker.try_lock().unwrap();
-    let probe = fs::File::create(state.join("app-lifecycle.lock")).unwrap();
-    let mut child = f
-        .command()
-        .current_dir(&sources)
-        .env("SHINE_PRESETS", &sources)
-        .args(["install", "app/demo", "--yes"])
+    let probe = fs::File::create(f.0.join(format!("state/{domain}-lifecycle.lock"))).unwrap();
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -10145,10 +10161,34 @@ fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf))
     }
     std::thread::sleep(Duration::from_millis(150));
     assert!(child.try_wait().unwrap().is_none());
-    let changed = sources.join(path);
-    change(changed.clone());
+    change();
     drop(blocker);
-    let output = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf)) {
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    let state = f.0.join("state");
+    fs::create_dir(sources.join("other")).unwrap();
+    fs::create_dir(f.0.join("manual")).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='../manual'\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
+    fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
+    let changed = sources.join(path);
+    let output = during_admin_wait(
+        &f,
+        "app",
+        f.command()
+            .current_dir(&sources)
+            .env("SHINE_PRESETS", &sources)
+            .args(["install", "app/demo", "--yes"]),
+        || change(changed.clone()),
+    );
     assert_eq!(output.status.success(), allowed, "{path}: {output:?}");
     if !allowed {
         let expected = if let Err(error) = fs::read(changed) {
@@ -16805,6 +16845,45 @@ mod self_uninstall_profiles {
     }
 
     #[test]
+    fn stage46_final_uninstall_rechecks_earlier_domain_locks() {
+        let install = Installation::new();
+        let state = &install.state;
+        let blocker = fs::File::create(state.join("trust.lock")).unwrap();
+        blocker.try_lock().unwrap();
+        let probe = fs::File::create(state.join("sys-lifecycle.lock")).unwrap();
+        let before = runtime_swap::files(state);
+        let mut child = install
+            .command(&install.copy, ZSH.0)
+            .args(["self", "uninstall", "--yes"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match probe.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => break,
+                Err(error) => panic!("{error}"),
+                Ok(()) => probe.unlock().unwrap(),
+            }
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let path = state.join("app-lifecycle.lock");
+        fs::remove_file(&path).unwrap();
+        let replacement = fs::File::create(&path).unwrap();
+        replacement.try_lock().unwrap();
+        drop(blocker);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success() && install.copy.is_file(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("retry"),
+            "{out:?}"
+        );
+        assert_eq!(runtime_swap::files(state), before);
+    }
+
+    #[test]
     fn rechecks_scripts_and_programs_after_waiting_for_locks() {
         enum Change {
             EditScript,
@@ -18372,6 +18451,10 @@ mod stage38_parent_components {
     }
 }
 
+#[cfg(unix)]
+#[path = "support/runtime_swap.rs"]
+mod runtime_swap;
+
 mod stage42 {
     use super::*;
     use std::time::{Duration, Instant};
@@ -18552,6 +18635,117 @@ mod stage42 {
             change();
             drop(lock);
             child.wait_with_output().unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    fn swapped_runtime(domain: &str, args: &[&str], alias: bool, equivalent: bool) {
+        use runtime_swap::{duplicate, files};
+        use std::os::unix::fs::symlink;
+
+        let mut p = Projects::new("snapshot");
+        let independent = p.f.0.join("external");
+        fs::rename(&p.sources, &independent).unwrap();
+        p.sources = independent;
+        let a = p.f.0.join("a");
+        let b = p.f.0.join("b");
+        if alias {
+            fs::rename(&p.state, &a).unwrap();
+            symlink(&a, &p.state).unwrap();
+        }
+        if domain == "shell" {
+            p.run("alpha", &["trust", "grant", "shell/tools/tool", "--yes"]);
+        }
+        if args[0] == "upgrade" {
+            p.run("alpha", &["install", "app/demo", "--yes"]);
+            fs::write(p.sources.join("app/demo/data"), "new @@TEAM@@").unwrap();
+        }
+        fs::File::create(p.f.0.join("tmp/shine-admin.lockfile")).unwrap();
+        fs::File::create(p.state.join(format!("{domain}-lifecycle.lock"))).unwrap();
+        let held = duplicate(&p.state, &b, domain);
+        let before = files(&p.state);
+        let home = p.f.0.join("home");
+        let targets = files(&home);
+        let out = p.waiting_upgrade("admin", domain, args, || {
+            if alias {
+                fs::remove_file(&p.state).unwrap();
+                symlink(if equivalent { &a } else { &b }, &p.state).unwrap();
+            } else {
+                fs::rename(&p.state, &a).unwrap();
+                fs::rename(&b, &p.state).unwrap();
+            }
+        });
+        assert_eq!(out.status.success(), equivalent, "{args:?}: {out:?}");
+        if equivalent {
+            assert_eq!(fs::read(&p.app).unwrap(), b"app one");
+            assert!(a.join("app-manifest.toml").is_file());
+            assert_eq!(files(&b), before);
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("retry"),
+                "{out:?}"
+            );
+            assert_eq!(files(&home), targets);
+            assert_eq!(files(&a), before);
+            assert_eq!(files(&p.state), before);
+            drop(held);
+            p.run("beta", args);
+            assert!(p.state.join(format!("{domain}-manifest.toml")).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_redirected_runtime_stops_before_any_domain_write() {
+        for (domain, args) in [
+            ("app", &["install", "app/demo", "--yes"][..]),
+            ("app", &["upgrade", "app/demo", "--yes"]),
+            ("app", &["upgrade", "--yes"]),
+            ("shell", &["install", "shell/tools/tool", "--yes"]),
+            ("sys", &["sys", "apply", "plain", "--yes"]),
+        ] {
+            swapped_runtime(domain, args, true, false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_replacing_runtime_at_the_same_path_stops_install() {
+        swapped_runtime("app", &["install", "app/demo", "--yes"], false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_relinking_to_the_same_runtime_allows_install() {
+        swapped_runtime("app", &["install", "app/demo", "--yes"], true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_shell_checks_both_held_locks_after_admin_wait() {
+        for domain in ["app", "shell"] {
+            let p = Projects::new("snapshot");
+            let args = ["install", "shell/tools/tool", "--yes"];
+            p.run("alpha", &["trust", "grant", "shell/tools/tool", "--yes"]);
+            fs::File::create(p.f.0.join("tmp/shine-admin.lockfile")).unwrap();
+            fs::File::create(p.state.join("shell-lifecycle.lock")).unwrap();
+            let lock = p.state.join(format!("{domain}-lifecycle.lock"));
+            let other = p.f.0.join("replacement");
+            let held = fs::File::create(&other).unwrap();
+            held.try_lock().unwrap();
+            let before = runtime_swap::files(&p.state);
+            let out = p.waiting_upgrade("admin", "shell", &args, || {
+                fs::rename(&other, &lock).unwrap();
+            });
+            assert!(!out.status.success(), "{domain}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("retry"),
+                "{out:?}"
+            );
+            assert_eq!(runtime_swap::files(&p.state), before);
+            drop(held);
+            p.run("beta", &args);
+            assert!(p.rendered.exists());
         }
     }
 
