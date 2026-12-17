@@ -4,7 +4,7 @@ use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::fs;
 
 use super::discovery::{
@@ -64,6 +64,29 @@ enum Initialization {
     Ready,
     Created(super::ConfigInput),
     Reload,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ProjectCheck {
+    // None means the execution view, which must rediscover from the current cwd.
+    directory: Option<PathBuf>,
+    selected: Option<PathBuf>,
+}
+
+impl ProjectCheck {
+    fn discover(directory: Option<&Path>) -> Result<Option<super::discovery::ProjectConfig>> {
+        let root = match directory {
+            Some(dir) => dir
+                .canonicalize()
+                .context("resolving workspace policy directory")?,
+            None => std::env::current_dir().context("resolving current directory")?,
+        };
+        find_project_config(&root)
+    }
+
+    pub(super) fn unchanged(&self) -> Result<bool> {
+        Ok(Self::discover(self.directory.as_deref())?.map(|p| p.path) == self.selected)
+    }
 }
 
 impl Config {
@@ -180,8 +203,7 @@ impl Config {
             LoadMode::ProxyExec(_) => true,
         };
         if needs_project {
-            config.apply_current_project().await?;
-            config.checked_project = true;
+            config.apply_project(None).await?;
         }
         if matches!(mode, LoadMode::Initialize | LoadMode::InitializeWithoutEnv) {
             if matches!(mode, LoadMode::Initialize) {
@@ -226,9 +248,32 @@ impl Config {
         Ok(config)
     }
 
-    async fn apply_current_project(&mut self) -> Result<()> {
-        let current_dir = std::env::current_dir().context("resolving current directory")?;
-        let Some(project_config) = find_project_config(&current_dir)? else {
+    /// Start with user defaults even when --with already loaded a caller project.
+    /// Keep both sets of inputs for the single identity confirmation.
+    pub(crate) async fn workspace_settings(&self, selected: &Path) -> Result<Self> {
+        let mut config = if self.is_project_config() {
+            let mut user = self.matching_user_settings().await?;
+            user.config_inputs.clone_from(&self.config_inputs);
+            user.project_checks.clone_from(&self.project_checks);
+            user
+        } else {
+            self.clone()
+        };
+        let parent = selected
+            .parent()
+            .context("workspace or source has no parent")?;
+        config.apply_project(Some(parent)).await?;
+        config.legacy_project.identity |= self.legacy_project.identity;
+        Ok(config)
+    }
+
+    async fn apply_project(&mut self, directory: Option<&Path>) -> Result<()> {
+        let project = ProjectCheck::discover(directory)?;
+        self.project_checks.push(ProjectCheck {
+            directory: directory.map(Path::to_owned),
+            selected: project.as_ref().map(|p| p.path.clone()),
+        });
+        let Some(project_config) = project else {
             return Ok(());
         };
         let project_input = super::ConfigInput::capture(&project_config.path).await?;

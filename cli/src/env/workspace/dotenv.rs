@@ -42,7 +42,11 @@ pub async fn handle_export(
     validate_mode(mode)?;
     let workspace_path = find_workspace_optional(workspace_arg)?
         .context("shine.workspace.toml was not found; pass --workspace")?;
-    let local_config = local_cache::load_config(config, &workspace_path).await?;
+    let local_config = if include_secrets && !dry_run {
+        local_cache::load_config(config, &workspace_path).await?
+    } else {
+        local_cache::with_preference(config.clone(), &workspace_path).await?
+    };
     let config = &local_config;
     let workspace = load_workspace(&workspace_path).await?;
     let sources = resolve_sources(&workspace_path, &workspace.env.files, mode)?;

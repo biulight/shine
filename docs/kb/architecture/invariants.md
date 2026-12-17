@@ -1686,6 +1686,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   reinterpret stored ciphertext. Only hybrid consults the local decrypt
   preference (personal workspace override over global default for local handlers); failure or cancellation never switches backends. Parse and bound the
   envelope before any tool invocation, and authenticate both wrappers before release.
+- **Workspace encryption defaults belong to the selected definition.** For ordinary
+  seal, file groups and new ordinary cache writes, look up each missing setting in the
+  nearest project from the resolved Workspace directory, then user settings. Keep
+  caller Env values and their hybrid decryption preference separate even when a file
+  group is selected ([ADR 0208](../decisions/0208-workspace-encryption-owner.md)).
 - **Ordinary seal checks the whole selection before processing any file.** A nonblank old
   payload requires a safe decryption temp directory. Any secret declaration requires
   recipients before backend probes, decryption, password prompts or the first replacement.

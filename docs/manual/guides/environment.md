@@ -562,7 +562,11 @@ shine env run --mode production -- bun run build
 ```
 
 By default, `seal` processes workspace sources. Pass a file to seal only that source, or use
-`--workspace <FILE>` for another workspace. `-r/--recipient` temporarily overrides recipients.
+`--workspace <FILE>` for another workspace. A single file still uses the selected or
+automatically discovered workspace's encryption settings. If there is no workspace,
+Shine looks for the nearest `shine.config.toml` starting in the file's directory, then
+uses your user defaults for missing settings. For GPG or age, `-r/--recipient` overrides
+the recipient list for this command.
 
 Existing process variables override the workspace by default. With
 `env.override_process_env = true`, workspace values win. Explicit `--with` always has highest

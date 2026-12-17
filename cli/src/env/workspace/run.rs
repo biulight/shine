@@ -40,11 +40,11 @@ pub async fn handle_run(
         None
     };
     let selected = select_explicit_values(config, with)?;
-    review_explicit_identities(config, &selected)?;
     if !secret_broker && !broker_secrets.is_empty() {
         bail!("--secret requires --secret-broker");
     }
     if secret_broker {
+        review_explicit_identities(config, &selected)?;
         let explicit = materialize_explicit_values(config, selected).await?;
         let argv = broker_command_argv(command)?;
         if no_workspace {
@@ -80,8 +80,11 @@ pub async fn handle_run(
         find_workspace_optional(workspace_arg)?
     };
     let (values, override_process_env) = if let Some(workspace_path) = workspace_path {
-        load_run_values(config, &workspace_path, mode_arg, false).await?
+        let local = local_cache::load_config(config, &workspace_path).await?;
+        review_explicit_identities(&local, &selected)?;
+        load_run_values_effective(&local, &workspace_path, mode_arg, false).await?
     } else {
+        review_explicit_identities(config, &selected)?;
         if !no_workspace && selected.is_empty() {
             bail!("shine.workspace.toml was not found; pass --workspace or --no-workspace");
         }
@@ -98,17 +101,6 @@ pub async fn handle_run(
         paths.verify()?;
     }
     run_command(command, values, override_process_env, explicit).await
-}
-
-pub(super) async fn load_run_values(
-    config: &Config,
-    workspace_path: &Path,
-    mode_arg: Option<&str>,
-    allow_file_only: bool,
-) -> Result<(SensitiveValues, bool)> {
-    let local_config = local_cache::load_config(config, workspace_path).await?;
-    let config = &local_config;
-    load_run_values_effective(config, workspace_path, mode_arg, allow_file_only).await
 }
 
 pub(super) async fn load_run_values_effective(

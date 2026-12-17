@@ -146,9 +146,9 @@ pub struct Config {
     /// True when the execution view includes a project configuration.
     #[serde(skip)]
     is_project_config: bool,
-    /// Execution views must recheck discovery even if no project was present.
+    /// A Workspace and explicit --with values can depend on different projects.
     #[serde(skip)]
-    checked_project: bool,
+    project_checks: Vec<load::ProjectCheck>,
     /// Original user file plus the effective user config at load time.
     /// Used to avoid materializing inherited env and configuration values when saving.
     #[serde(skip)]
@@ -395,7 +395,7 @@ impl Config {
         Self {
             config_path: dir.join("config.toml"),
             is_project_config: false,
-            checked_project: false,
+            project_checks: Vec::new(),
             save_state: None,
             legacy_project: LegacyProject::default(),
             identity_review: Default::default(),
@@ -662,7 +662,7 @@ impl Default for Config {
             bin_dir: shine_dir.join("bin"),
             config_path: shine_dir.join("config.toml"),
             is_project_config: false,
-            checked_project: false,
+            project_checks: Vec::new(),
             save_state: None,
             legacy_project: LegacyProject::default(),
             identity_review: Default::default(),

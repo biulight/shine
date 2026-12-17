@@ -10656,9 +10656,18 @@ fn run_json_review(
 
 #[cfg(unix)]
 fn run_terminal_review(
-    mut cmd: Command,
+    cmd: Command,
     confirm_plan: bool,
     mut answer: impl FnMut(&str) -> Option<&'static [u8]>,
+) -> (std::process::ExitStatus, String, bool) {
+    run_terminal_review_with_pid(cmd, confirm_plan, |text, _| answer(text))
+}
+
+#[cfg(unix)]
+fn run_terminal_review_with_pid(
+    mut cmd: Command,
+    confirm_plan: bool,
+    mut answer: impl FnMut(&str, u32) -> Option<&'static [u8]>,
 ) -> (std::process::ExitStatus, String, bool) {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
@@ -10692,7 +10701,7 @@ fn run_terminal_review(
             break status;
         }
         let output = String::from_utf8_lossy(&transcript);
-        if let Some(input) = answer(&output) {
+        if let Some(input) = answer(&output, child.id()) {
             master.write_all(input).unwrap();
         } else if !approved && output.contains("Apply this upgrade?") {
             master
@@ -13911,6 +13920,175 @@ fn mirror_directory_link(target: &std::path::Path, link: &std::path::Path) {
             .unwrap();
         assert!(result.status.success(), "{result:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
+    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    let caller = f.0.join("caller");
+    let owner = f.0.join("owner");
+    fs::create_dir(&caller).unwrap();
+    fs::create_dir(&owner).unwrap();
+    fs::write(f.0.join("state/config.toml"), "schema_version=2\n").unwrap();
+    // Only the caller supplies the age mapping. Only the owner requires review.
+    fs::write(
+        caller.join("shine.config.toml"),
+        "[env]\nTOKEN_SECRET='age:YQ=='\n",
+    )
+    .unwrap();
+    fs::write(owner.join("shine.config.toml"), "age_identity='legacy'").unwrap();
+    fs::write(owner.join("shine.workspace.toml"),"version=3\n[env]\ndefault_mode='dev'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='key'\n").unwrap();
+    // Structural GPG packet for the file, age only for the explicit mapping.
+    fs::write(owner.join("key.enc"), "wQoDAAAAAAAAAAAB0gEB").unwrap();
+    let tools = f.0.join("tmp");
+    let log = f.0.join("calls");
+    for (name, body) in [
+        ("age", "exit 9"),
+        ("gpg", "printf file"),
+        ("target", "test -s ../owner/key"),
+    ] {
+        let path = tools.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {name} >> \"$LOG\"\n{body}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let run = |with: bool| {
+        let mut cmd = f.command();
+        cmd.current_dir(&caller);
+        cmd.env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(tools.clone())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap(),
+        )
+        .env("LOG", &log)
+        .args([
+            "env",
+            "run",
+            "--workspace",
+            "../owner/shine.workspace.toml",
+            "--file-group",
+            "keys",
+        ]);
+        if with {
+            cmd.args(["--with", "TOKEN"]);
+        }
+        cmd.args(["--", "target"]);
+        cmd
+    };
+    let mut sent = None;
+    let mut stalled = None;
+    let (status, text, _) = run_terminal_review_with_pid(run(true), false, |text, pid| {
+        if !text.contains("Use these identities for this invocation?") {
+            return None;
+        }
+        if let Some(start) = sent {
+            if stalled.is_none() && Instant::now().duration_since(start) > Duration::from_secs(3) {
+                stalled = Some(run(false).output().unwrap());
+                return Some(b"n\n"); // Unblock a regressed process before reporting the failure.
+            }
+        } else {
+            // The PTY is not the child's controlling terminal. Signal only this CLI.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGINT) }, 0);
+            sent = Some(Instant::now());
+        }
+        None
+    });
+    assert!(
+        sent.is_some() && stalled.is_none(),
+        "SIGINT stalled, concurrent retry: {stalled:?}, {text}"
+    );
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{text}");
+    assert!(text.contains("legacy project identity settings"), "{text}");
+    assert!(!log.exists() && !owner.join("key").exists());
+    let retry = run(false).output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(fs::read_to_string(log).unwrap(), "gpg\ntarget\n");
+    assert!(!owner.join("key").exists());
+}
+
+#[test]
+fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption() {
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=2\n[env]\nTOKEN_SECRET='age:YQ=='\n",
+    )
+    .unwrap();
+    let nested = f.0.join("owner").join("nested");
+    let caller = f.0.join("caller");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&caller).unwrap();
+    mirror_directory_link(&nested, &caller.join("alias"));
+    fs::write(f.0.join("owner/shine.config.toml"), "age_identity='old'").unwrap();
+    fs::write(
+        nested.join("custom.toml"),
+        "version=2\n[env]\ndefault_mode='dev'\nfiles=['values.toml']\n",
+    )
+    .unwrap();
+    fs::write(
+        nested.join("values.toml"),
+        "version=1\n[plain]\nPUBLIC='ok'\n",
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = f.command();
+        cmd.current_dir(&caller).env("PATH", f.0.join("tmp")).args([
+            "env",
+            "run",
+            "--workspace",
+            "alias/custom.toml",
+            "--with",
+            "TOKEN",
+            "--",
+            "never-run",
+        ]);
+        cmd
+    };
+    let out = command().output().unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("legacy project identity settings"),
+        "{out:?}"
+    );
+    // Both initially absent project files must be rediscovered after the one prompt.
+    #[cfg(unix)]
+    for dir in [&caller, &nested] {
+        let file = dir.join("shine.config.toml");
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(command(), false, |text| {
+            if !answered && text.contains("Use these identities") {
+                answered = true;
+                fs::write(&file, "[env]\n").unwrap();
+                return Some(b"yes\n");
+            }
+            None
+        });
+        assert!(
+            answered
+                && !status.success()
+                && text.contains("project changed during identity confirmation"),
+            "{text}"
+        );
+        fs::remove_file(file).unwrap();
+    }
+    fs::create_dir(nested.join("shine.config.toml")).unwrap();
+    let out = command().output().unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("must be a regular file"),
+        "{out:?}"
+    );
 }
 
 #[test]

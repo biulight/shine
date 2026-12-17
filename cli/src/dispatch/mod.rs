@@ -129,16 +129,15 @@ async fn run_command(cli: Cli) -> Result<()> {
                 }
                 _ => Box::pin(Config::load_read_only_without_env()).await?,
             },
-            // Workspace definitions supply their own data. Only explicit --with
-            // mappings need Env layers. Keep project crypto settings for local
-            // decryption and sealing until the identity migration.
+            // Local handlers discover the project from the selected workspace
+            // or file. Only explicit --with mappings need the cwd Env layers.
             Commands::Env {
                 command: EnvCommands::Run(cmd),
             } if cmd.with.is_empty() => {
                 if cmd.no_workspace || cmd.secret_broker || cmd.dry_run {
                     Config::for_user_registry()
                 } else {
-                    Box::pin(Config::load_read_only_without_env()).await?
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
                 }
             }
             Commands::Env {
@@ -154,7 +153,7 @@ async fn run_command(cli: Cli) -> Result<()> {
                 {
                     Config::for_user_registry()
                 } else {
-                    Box::pin(Config::load_read_only_without_env()).await?
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
                 }
             }
             Commands::Env {
@@ -166,7 +165,7 @@ async fn run_command(cli: Cli) -> Result<()> {
                 if cmd.dry_run {
                     Config::for_user_registry()
                 } else {
-                    Box::pin(Config::load_read_only_without_env()).await?
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
                 }
             }
             Commands::Env { .. } => Box::pin(Config::load_read_only()).await?,

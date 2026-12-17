@@ -13,11 +13,15 @@ struct LocalConfig {
 }
 
 pub(super) async fn load_config(config: &Config, workspace: &Path) -> Result<Config> {
+    let effective = config.workspace_settings(workspace).await?;
+    with_preference(effective, workspace).await
+}
+
+pub(super) async fn with_preference(mut effective: Config, workspace: &Path) -> Result<Config> {
     let path = workspace
         .parent()
         .context("workspace has no parent")?
         .join(LOCAL_CONFIG);
-    let mut effective = config.clone();
     let contents = match tokio::fs::read_to_string(&path).await {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(effective),

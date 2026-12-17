@@ -271,10 +271,17 @@ gpg_recipients = ["user@example.com", "team-backup@example.com"]
 Sources merge in list order. Current process variables win by default;
 `env.override_process_env = true` lets workspace values replace them.
 
-Workspace encryption settings override global defaults. For `shine env secret seal`, explicit
-`--backend` and `--recipient` options take priority over workspace settings. Keep shared team
-recipient lists in `[env.encryption]`. Recipients are public information; private identity files
-and machine-local `age_identity`/`age_identities` paths must stay out of the shared repository.
+When sealing sources or file groups with GPG or age, Shine reads the backend and its
+recipient list from `[env.encryption]`. The same rules apply when writing an ordinary
+environment cache. Shine looks up each missing setting in the nearest
+`shine.config.toml` starting from the selected workspace directory,
+then in your user settings. If you run from project A with `--workspace` pointing to project B,
+check B's settings before sharing the ciphertext. Explicit `--backend` and `--recipient` options
+on `shine env secret seal` take priority.
+
+Keep shared team recipient lists in `[env.encryption]`. Recipients are public information.
+Keep private identity files and machine-local `age_identity`/`age_identities` paths out of
+the shared repository.
 
 Create a source with plaintext entries and secrets to enter during sealing:
 
@@ -299,8 +306,10 @@ API_TOKEN = false
 Sealing encrypts pending values and changes their entries to `true`. `shine env run` combines
 plain and decrypted values in source order.
 
-`shine env run --with KEY[=ALIAS]` injects a value from current Shine `[env]`, preferring
-`KEY_SECRET` and then `KEY`. Explicit injection overrides workspace and process values.
+`shine env run --with KEY[=ALIAS]` looks up `KEY_SECRET` and then `KEY` in the environment
+of the directory where you run the command. Even with `--workspace` or `--file-group`,
+these explicit values use your user preference for hybrid decryption and override
+workspace and process values.
 
 ## Hybrid workspace encryption
 
@@ -308,6 +317,12 @@ plain and decrypted values in source order.
 `age_recipients`, each with a nonblank entry. GPG entries must be locally available
 full 40-hex primary public-key fingerprints. Global recipients are not merged.
 Merely configuring both lists does not enable hybrid.
+
+If the workspace specifies `backend = "hybrid"` or an environment source contains
+hybrid ciphertext, `shine env run` encrypts the local cache only for the selected
+backend's workspace recipients. If that list is missing or empty, Shine reads the
+source files directly and skips the cache. Hybrid secrets used only in file groups
+or `--with` mappings do not change how the environment is cached.
 
 Set `hybrid_decrypt_backend = "gpg"` or `"age"` in global `config.toml`.
 Local workspace operations may override this field in `shine.config.local.toml`

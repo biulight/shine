@@ -14,6 +14,14 @@ const PROBE: &str = r##"
 use std::{env,fs,io::{Read,Write},process::Command,time::Duration};
 fn main() {
  let args:Vec<_>=env::args_os().skip(1).collect();
+ if let Some(path)=env::var_os("PROBE_RECIPIENTS") {
+  let tool=env::current_exe().unwrap();
+  let recipients:Vec<_>=args.windows(2).filter(|a| a[0]=="-r").map(|a| a[1].to_str().unwrap()).collect();
+  if !recipients.is_empty() {
+   writeln!(fs::OpenOptions::new().append(true).create(true).open(path).unwrap(),
+            "{} {}",tool.file_stem().unwrap().to_str().unwrap(),recipients.join(",")).unwrap();
+  }
+ }
  if env::current_exe().unwrap().file_stem().unwrap()=="git" {
   std::io::stderr().write_all(env::var("PROBE_GIT_STDERR").unwrap().as_bytes()).unwrap();
   std::io::stdout().write_all(env::var("PROBE_GIT_STDOUT").unwrap().as_bytes()).unwrap();
@@ -176,6 +184,7 @@ impl Fixture {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shine"));
         cmd.current_dir(&self.root)
             .env("SHINE_CONFIG_DIR", self.root.join("state"))
+            .env_remove("PROBE_RECIPIENTS")
             .env(
                 "PATH",
                 std::env::join_paths(std::iter::once(PROBE_BINARY.0.clone()).chain(
@@ -1869,6 +1878,318 @@ fn f08_list_and_secret_export_ignore_both_cwd_decoys_and_never_downgrade() {
         assert!(rejected.stdout.is_empty() && !log.exists());
         error(rejected, "identity file not found");
     }
+}
+
+// The caller has its own project below the selected definition. A lexical
+// ancestor walk over "../custom.toml" would incorrectly rediscover the caller.
+fn policy_fixture(owner: &str, workspace: &str) -> Fixture {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    let f = Fixture::new();
+    f.runtime_identity();
+    fs::create_dir(f.root.join("caller")).unwrap();
+    fs::write(f.root.join("caller/shine.config.toml"),
+        "secret_backend='age'\nage_recipients=['age1caller']\ngpg_recipients=['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA']\n[env]\nTOKEN='caller-value'\n").unwrap();
+    fs::write(
+        f.root.join("state/config.toml"),
+        "schema_version=2\ngpg_recipients=['user']\nhybrid_decrypt_backend='age'\n",
+    )
+    .unwrap();
+    if !owner.is_empty() {
+        fs::write(f.root.join("shine.config.toml"), owner).unwrap();
+    }
+    fs::remove_file(f.root.join("shine.workspace.toml")).unwrap();
+    fs::write(f.root.join("custom.toml"), format!(
+        "version=3\n[env]\ndefault_mode='test'\nmodes=['test']\nfiles=['values.toml']\n[env.encryption]\n{workspace}\n[[file_groups.signing.files]]\nsource='.secrets/{{mode}}/key.enc'\ntarget='.signing/key'\n"
+    )).unwrap();
+    let data = B64.encode(b"age-encryption.org/v1\nversion=1\n[values]\nTEST_ALIAS='workspace'\n");
+    fs::write(
+        f.root.join("values.toml"),
+        format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='age:{data}'\n"),
+    )
+    .unwrap();
+    f
+}
+
+impl Fixture {
+    fn policy_command(&self, args: &[&str]) -> Command {
+        let home = self.root.join("home");
+        fs::write(self.root.join("gpg-calls"), "").unwrap();
+        for dir in ["AppData/Local", "AppData/Roaming"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let mut cmd = self.command();
+        cmd.current_dir(self.root.join("caller"))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData/Local"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env_remove("SUDO_USER")
+            .env_remove("TEST_ALIAS")
+            .env("PROBE_RECIPIENTS", self.root.join("recipients"))
+            .env("PROBE_BACKEND_LOG", self.root.join("called"))
+            .env("PROBE_AGE_TRANSPORT", self.root.join("age-calls"))
+            .env("PROBE_DECRYPT_LOG", self.root.join("gpg-calls"))
+            .args(["env"])
+            .args(args);
+        cmd
+    }
+}
+
+const WORKSPACE_WRITES: &[&[&str]] = &[
+    &["secret", "seal"],
+    &["secret", "seal", "--file-group", "signing"],
+    &["run"],
+];
+
+#[test]
+fn f09_recipient_log_is_opt_in_for_each_fixture() {
+    // Inject a parent environment without changing any parallel test's process.
+    let f = Fixture::new();
+    if std::env::var_os("SHINE_TEST_RECIPIENT_CHILD").is_some() {
+        good(f.seal(&[]));
+        println!("sealed fixture");
+        return;
+    }
+    let sink = f.root.join("unrelated-log");
+    fs::write(&sink, "untouched\n").unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "f09_recipient_log_is_opt_in_for_each_fixture",
+            "--nocapture",
+        ])
+        .env("SHINE_TEST_RECIPIENT_CHILD", "1")
+        .env("PROBE_RECIPIENTS", &sink)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("sealed fixture"),
+        "{out:?}"
+    );
+    good(out);
+    assert_eq!(fs::read_to_string(sink).unwrap(), "untouched\n");
+}
+
+#[test]
+fn f09_workspace_writes_inherit_only_the_selected_project_or_user() {
+    let project = "secret_backend='gpg'\ngpg_recipients=['owner','backup']";
+    let shared = "gpg_recipients=['team']";
+    for (owner, workspace, flags, expected) in [
+        ("", "", &[][..], "gpg user"),
+        (project, "", &[], "gpg owner,backup"),
+        (project, shared, &[], "gpg team"),
+        (project, shared, &["-r", "one"], "gpg one"),
+        (
+            project,
+            "backend='age'\nage_recipients=['age1team']",
+            &[],
+            "age age1team",
+        ),
+        (
+            project,
+            shared,
+            &["--backend", "age", "-r", "age1one"],
+            "age age1one",
+        ),
+    ] {
+        for &args in WORKSPACE_WRITES {
+            let run = args[0] == "run";
+            if run && !flags.is_empty() {
+                continue;
+            }
+            let f = policy_fixture(owner, workspace);
+            let mut cmd = f.policy_command(args);
+            cmd.args(["--workspace", "../custom.toml"]).args(flags);
+            if run {
+                cmd.args(["--with", "TOKEN=TEST_ALIAS", "--", "probe", "read-alias"]);
+            }
+            let output = cmd.output().unwrap();
+            if run {
+                assert_eq!(output.stdout, b"caller-value\n", "{output:?}");
+                // Drop the explicit override so the child must see the cached
+                // Workspace value. A write warning or source retry is not a hit.
+                let age = f.root.join("age-calls");
+                fs::write(&age, "").unwrap();
+                let hit = f
+                    .policy_command(&[
+                        "run",
+                        "--workspace",
+                        "../custom.toml",
+                        "--",
+                        "probe",
+                        "read-alias",
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(hit.stdout, b"workspace\n", "{hit:?}");
+                good(hit);
+                let calls = (
+                    fs::read_to_string(&age).unwrap(),
+                    fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
+                );
+                let expected_calls = if expected.starts_with("age ") {
+                    ("readback\n", "")
+                } else {
+                    ("", "decrypt\n")
+                };
+                assert_eq!((calls.0.as_str(), calls.1.as_str()), expected_calls);
+            }
+            good(output);
+            assert_eq!(
+                fs::read_to_string(f.root.join("recipients")).unwrap(),
+                format!("{expected}\n"),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn f09_workspace_ignores_unneeded_caller_but_requires_valid_owner() {
+    for &args in WORKSPACE_WRITES {
+        for broken_owner in [false, true] {
+            let f = policy_fixture("gpg_recipients=['owner']", "");
+            let broken = if broken_owner {
+                "shine.config.toml"
+            } else {
+                "caller/shine.config.toml"
+            };
+            fs::write(f.root.join(broken), "gpg_recipients='PRIVATE_CANARY'").unwrap();
+            let mut cmd = f.policy_command(args);
+            cmd.arg("--workspace").arg(f.root.join("custom.toml"));
+            if args[0] == "run" {
+                cmd.args(["--", "probe", "read-alias"]);
+            }
+            let out = cmd.output().unwrap();
+            if broken_owner {
+                assert!(!String::from_utf8_lossy(&out.stderr).contains("PRIVATE_CANARY"));
+                error(out, "Failed to parse project config");
+                assert!(!f.root.join("called").exists());
+            } else {
+                good(out);
+                assert_eq!(
+                    fs::read_to_string(f.root.join("recipients")).unwrap(),
+                    "gpg owner\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn f09_workspace_hybrid_cannot_borrow_either_project_list() {
+    for &args in WORKSPACE_WRITES {
+        let f = policy_fixture(
+            "age_recipients=['age1owner']\ngpg_recipients=['BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB']",
+            "backend='hybrid'",
+        );
+        let mut cmd = f.policy_command(args);
+        cmd.args(["--workspace", "../custom.toml"]);
+        if args[0] == "run" {
+            cmd.args(["--with", "TOKEN", "--", "probe", "read-alias"]);
+        }
+        error(cmd.output().unwrap(), "hybrid requires both workspace");
+        assert!(!f.root.join("called").exists());
+    }
+}
+
+#[test]
+fn f09_standalone_seal_uses_source_parent_without_workspace_preferences() {
+    let f = policy_fixture("gpg_recipients=['owner']", "");
+    fs::write(f.root.join("shine.config.local.toml"), "invalid=[").unwrap();
+    good(
+        f.policy_command(&["secret", "seal", "../values.toml"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("recipients")).unwrap(),
+        "gpg owner\n"
+    );
+}
+
+#[test]
+fn f09_workspace_reviews_the_owner_and_explicit_execution_project_before_tools() {
+    for (owner, caller) in [
+        ("age_identity='old'", "[env]\nTOKEN='x'"),
+        ("", "age_identity='old'\n[env]\nTOKEN='x'"),
+    ] {
+        let f = policy_fixture(owner, "");
+        fs::write(f.root.join("caller/shine.config.toml"), caller).unwrap();
+        let out = f
+            .policy_command(&[
+                "run",
+                "--workspace",
+                "../custom.toml",
+                "--with",
+                "TOKEN",
+                "--",
+                "probe",
+                "read-alias",
+            ])
+            .output()
+            .unwrap();
+        error(out, "legacy project identity settings");
+        assert!(!f.root.join("called").exists());
+    }
+}
+
+#[test]
+fn f09_file_group_with_uses_user_preference_and_caller_value() {
+    let f = policy_fixture("[env]\nTOKEN='wrong'", "");
+    let order = f.root.join("decrypt-order");
+    fs::write(&order, "").unwrap();
+    fs::write(
+        f.root.join("caller/shine.config.toml"),
+        format!(
+            "[env]\nTOKEN_SECRET='{}'",
+            hybrid_file_fixture(b"caller-value")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("shine.config.local.toml"),
+        "hybrid_decrypt_backend='gpg'",
+    )
+    .unwrap();
+    fs::create_dir_all(f.root.join(".secrets/test")).unwrap();
+    fs::remove_file(f.root.join(".signing/key")).unwrap();
+    fs::write(
+        f.root.join(".secrets/test/key.enc"),
+        hybrid_file_fixture(b"file"),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("values.toml"),
+        "version=1\n[plain]\nTEST_ALIAS='workspace'\n",
+    )
+    .unwrap();
+    let out = f
+        .policy_command(&[
+            "run",
+            "--workspace",
+            "../custom.toml",
+            "--file-group",
+            "signing",
+            "--with",
+            "TOKEN=TEST_ALIAS",
+            "--",
+            "probe",
+            "read-alias",
+        ])
+        .env("PROBE_DECRYPT_LOG", &order)
+        .env("PROBE_AGE_TRANSPORT", &order)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"caller-value\n", "{out:?}");
+    good(out);
+    // The GPG file decrypt must precede the explicit mapping's age unwrap.
+    assert_eq!(fs::read_to_string(order).unwrap(), "decrypt\nunwrap\n");
+    assert_eq!(
+        fs::read_to_string(f.root.join("recipients")).unwrap(),
+        "gpg user\n"
+    );
 }
 
 #[test]

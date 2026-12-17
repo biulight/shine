@@ -1,5 +1,22 @@
 # Lessons Learned
 
+## 2026-12-18 — Keep explicit identity review interruptible
+
+Moving the synchronous `--with` prompt into file-group preparation blocked the cancellation
+branch of the same Tokio select. On a Unix PTY the command still held path locks after
+SIGINT. Review the explicit selection before installing the preparation handlers and reuse
+the reviewed configuration. The [PTY regression](../../tests/cli_dispatch.rs) interrupts at
+the prompt, checks that no crypto backend ran and retries the same file group.
+
+## 2026-12-18 — Check the recipient on a Workspace cache miss
+
+Selecting a different Workspace changed the source files and personal preference but
+left the caller project's defaults in place. A successful child process hid the wrong
+cache recipient. The [cross-project tests](../../tests/workspace_secret_files.rs)
+check the actual recipient arguments for ordinary seal, file groups and a fresh cache,
+and the child value for an explicit caller mapping. A directory alias or `..` in the
+definition path can also send a lexical ancestor search back into the caller project.
+
 ## 2026-12-18 — Preflight the last old payload before sealing the first source
 
 With the system temp directory inside the mirror, ordinary seal could rewrite a plain

@@ -519,7 +519,9 @@ shine env run --mode production -- bun run build
 ```
 
 `seal` 默认处理 workspace 引用的环境文件。可用 `shine env secret seal <FILE>` 只处理一个文件，
-或通过 `--workspace <FILE>` 指定其他 workspace；`-r/--recipient` 可临时覆盖接收者。
+或通过 `--workspace <FILE>` 指定其他工作区。单独封存文件时仍使用指定或自动发现的工作区加密设置。
+没有工作区时，Shine 从该文件所在目录向上查找最近的 `shine.config.toml`，缺少的设置由用户配置补齐。
+使用 GPG 或 age 时，可用 `-r/--recipient` 临时覆盖本次命令的接收者名单。
 
 默认情况下，当前进程已经存在的环境变量优先于 workspace。设置
 `env.override_process_env = true` 后改由 workspace 值覆盖；显式 `--with` 始终具有最高

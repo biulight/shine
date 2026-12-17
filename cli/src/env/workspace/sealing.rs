@@ -63,7 +63,11 @@ pub async fn handle_seal(
     lock_target.verify()?;
     let local_config = match &workspace_path {
         Some(path) => local_cache::load_config(config, path).await?,
-        None => config.clone(),
+        None => {
+            config
+                .workspace_settings(&absolute_from_current(lock_scope)?)
+                .await?
+        }
     };
     let config = &local_config;
     let workspace_snapshot = match &workspace_path {
@@ -201,7 +205,7 @@ pub async fn handle_seal(
 }
 
 /// Resolve the backend + recipients to encrypt with for `seal`/`run`, in
-/// CLI > workspace `env.encryption` > config precedence. Returns `None` when
+/// CLI > workspace `env.encryption` > owning project > user precedence. Returns `None` when
 /// nothing is configured anywhere, so sealing secretless files never
 /// requires a recipient.
 pub(super) fn resolve_seal_encryption(

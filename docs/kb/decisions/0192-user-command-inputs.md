@@ -28,7 +28,8 @@ by a link to another URL or branch. An unlinked mirror stays reserved.
 
 Use the loaded schema for warnings. Registry-only routes need no settings read.
 Workspace previews and plain dotenv exports omit project loading unless explicit Env
-mappings require it. Workspace crypto operations retain the existing project policy.
+mappings require it. [ADR 0208](0208-workspace-encryption-owner.md) selects the project
+for local Workspace cryptography from the chosen definition or standalone source.
 
 Execution Env still discovers projects, including historical overlay and identity inputs.
 [Proxy restrictions](0191-legacy-proxy-restrictions.md) remain mandatory. Transformed Live Bun

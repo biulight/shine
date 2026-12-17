@@ -169,11 +169,9 @@ impl Config {
             matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
             "age identity confirmation cancelled"
         );
-        if self.checked_project {
-            let current = super::find_project_config(&std::env::current_dir()?)?;
+        for project in &self.project_checks {
             ensure!(
-                current.as_ref().map(|p| p.path.as_path())
-                    == self.is_project_config().then(|| self.config_path()),
+                project.unchanged()?,
                 "project changed during identity confirmation; retry"
             );
         }

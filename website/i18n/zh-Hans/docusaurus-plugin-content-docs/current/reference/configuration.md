@@ -247,9 +247,13 @@ gpg_recipients = ["user@example.com", "team-backup@example.com"]
 
 环境源按 `files` 顺序合并。默认保留当前进程已经存在的变量；设置 `env.override_process_env = true` 后，改由工作区值覆盖。
 
-工作区加密设置覆盖全局默认值。执行 `shine env secret seal` 时，显式 `--backend` 和
-`--recipient` 选项优先于工作区设置。团队接收者名单放在 `[env.encryption]` 中；接收者
-是公开信息，但私有身份文件及本机 `age_identity`/`age_identities` 路径不能提交到共享仓库。
+使用 GPG 或 age 封存环境源或文件组时，Shine 优先从 `[env.encryption]` 读取后端及该后端的
+接收者名单。写入普通环境缓存时也遵循这一规则。若有缺项，Shine 从所选工作区目录向上查找最近的
+`shine.config.toml`，仍缺少的设置由用户配置补齐。从项目 A 运行命令并通过 `--workspace` 选择项目 B 时，
+请在分享密文前检查 B 的设置。`shine env secret seal` 显式指定的 `--backend` 和 `--recipient` 优先级最高。
+
+团队接收者名单放在 `[env.encryption]` 中。接收者是公开信息。私有身份文件及本机
+`age_identity`/`age_identities` 路径不能提交到共享仓库。
 
 创建包含普通变量和待封存密钥的环境源文件：
 
@@ -273,14 +277,19 @@ API_TOKEN = false
 
 封存会加密待处理值，并将对应条目改为 `true`。`shine env run` 按环境源顺序合并普通值和解密值。
 
-`shine env run --with KEY[=ALIAS]` 还可注入当前 Shine 配置 `[env]` 中的值。它优先读取
-`KEY_SECRET`，不存在时读取 `KEY`；显式注入值覆盖工作区和当前进程中的同名变量。
+`shine env run --with KEY[=ALIAS]` 从运行命令的目录所对应的环境中先查找 `KEY_SECRET`，
+再查找 `KEY`。即使指定了 `--workspace` 或 `--file-group`，显式注入的值仍使用用户配置中的
+混合解密偏好，并覆盖工作区和当前进程中的同名变量。
 
 ## 工作区混合加密
 
 `env.encryption.backend = "hybrid"` 要求工作区同时提供 `gpg_recipients` 和
 `age_recipients`，每组至少一个非空项。GPG 项必须是本机已有公钥的完整 40 位十六进制
 主密钥指纹。两组均不合并全局接收者；仅同时配置两组不会启用 hybrid。
+
+工作区指定了 `backend = "hybrid"`，或环境源中包含混合密文时，`shine env run` 只使用
+工作区中与所选后端对应的接收者名单加密本地缓存。如果该名单缺失或为空，Shine 会直接读取
+环境源文件并跳过缓存。仅在文件组或 `--with` 映射中使用混合密文不会改变环境缓存规则。
 
 在本机全局 `config.toml` 中设置 `hybrid_decrypt_backend = "gpg"` 或 `"age"`。
 本机工作区操作可用工作区旁的 `shine.config.local.toml` 覆盖此字段；文件或字段缺失则继承

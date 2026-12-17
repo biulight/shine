@@ -33,9 +33,12 @@ optional plaintext removal rereads/decrypts all written sources and verifies sna
 deletion starts. There is no multi-file transaction or automatic build writeback.
 
 Run and dry-run first validate every `--with` target and select its encrypted or plaintext source
-from the active config, preferring the encrypted entry. Run then decrypts selected files,
-compiles ordinary workspace env when present, resolves the selected explicit values, rechecks inputs,
-and creates private absent targets with an ownership guard. It supervises the child process group
+from the active config, preferring the encrypted entry. After the dry-run return, review
+explicit identities with both projects' inputs before intercepting signals or taking locks.
+Under the locks, repeat preflight and prepare file decryption. Compile workspace values when
+present and decrypt files using the Workspace preference. Resolve explicit values with the
+user preference. Run rechecks inputs and creates private absent targets with an ownership
+guard. It supervises the child process group
 or Windows Job Object, cleans owned files by handle identity and owned empty directories, drops locks
 and captured inputs, then propagates the child status. Preparation cancellation drops guards.
 Existing/replaced targets are never automatically adopted. Metadata-only dry-run stops before
@@ -1808,9 +1811,16 @@ Completion does not load trust state.
 
 ## Environment command runner
 
-Workspace previews without explicit mappings and plaintext-only dotenv export do not
-need the cwd project. Local sealing, decryption and workspace execution retain project
-crypto settings. Only explicit `--with` mappings require the layered Env files.
+Local Workspace cryptography starts with user settings. After selecting the definition,
+`Config::workspace_settings` discovers the nearest project from its resolved directory.
+Standalone seal uses the source directory. Only a selected Workspace supplies personal
+hybrid preferences. Previews without mappings and plaintext-only dotenv exports skip
+project discovery. See [ADR 0208](../decisions/0208-workspace-encryption-owner.md).
+
+With `--with`, keep the caller's layered Env and user decryption preference for explicit
+values. Rebuild Workspace defaults from matching user settings if a caller project was
+loaded. Share the identity decision across both views and recheck each project's
+discovery after confirmation, including an initially absent project.
 
 `env/workspace.rs::handle_run` optionally loads and merges workspace environment sources, then
 adds each repeated `--with KEY[=ALIAS]` value from the active config `[env]`. Explicit values use

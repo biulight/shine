@@ -414,7 +414,6 @@ async fn export_inner(
 ) -> Result<()> {
     let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Export, false)?;
     selected.preflight(FileGroupOperation::Export)?;
-    let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
     let (captured, plain) = if broker {
         let captured = capture_files(selected)?;
         let request = file_release_request(selected, groups, &captured)?;
@@ -436,6 +435,7 @@ async fn export_inner(
             .collect::<Result<Vec<_>>>()?;
         (captured, plain)
     } else {
+        let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
         let captured = prepare_files(&mut config, selected).await?;
         let plain = decrypt_files(&config, &captured).await?;
         (captured, plain)
@@ -519,8 +519,11 @@ pub async fn handle_run(config: &Config, command: &EnvRunCommand) -> Result<()> 
     if command.dry_run {
         return Ok(());
     }
-    run::review_explicit_identities(config, &explicit)?;
-    let mut ready = platform::prepare(prepare_run(config, &selected, explicit)).await?;
+    // The synchronous terminal review must remain interruptible. Do it before
+    // prepare intercepts SIGINT or acquires locks, using both projects' inputs.
+    let local = local_cache::load_config(config, &selected.workspace_path).await?;
+    run::review_explicit_identities(&local, &explicit)?;
+    let mut ready = platform::prepare(prepare_run(config, local, &selected, explicit)).await?;
     let result = platform::command_status(
         &command.command,
         &ready.values,
@@ -578,15 +581,13 @@ impl Drop for Ready {
 }
 
 async fn prepare_run(
-    config: &Config,
+    caller: &Config,
+    mut config: Config,
     selected: &Selection,
     explicit: Vec<(String, crate::env::StoredValue<'_>)>,
 ) -> Result<Ready> {
     let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Run, false)?;
     selected.preflight(FileGroupOperation::Run)?;
-    let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
-    // Check identity selection across file groups, workspace and explicit mappings
-    // before decrypting a GPG file that may precede an unconfirmed age source.
     let captured = prepare_files(&mut config, selected).await?;
     let (values, override_process_env) = load_run_values_effective(
         &config,
@@ -596,7 +597,7 @@ async fn prepare_run(
     )
     .await?;
     let plain = decrypt_files(&config, &captured).await?;
-    let explicit = run::materialize_explicit_values(&config, explicit).await?;
+    let explicit = run::materialize_explicit_values(caller, explicit).await?;
     selected.verify()?;
     for file in &captured {
         file.verify(&selected.root)?;
