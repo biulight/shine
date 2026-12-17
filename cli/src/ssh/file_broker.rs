@@ -297,14 +297,7 @@ pub async fn decrypt(
         .any(|m| request.ciphertexts[&m.source].starts_with("hybrid:"))
         && config.hybrid_decrypt_backend.is_none()
     {
-        let backend = crate::secret::hybrid::select(&config.decryption_identities()?, None).await?;
-        config.hybrid_decrypt_backend = Some(
-            match backend {
-                crate::secret::BackendKind::Gpg => "gpg",
-                _ => "age",
-            }
-            .into(),
-        );
+        crate::secret::hybrid::select_for_batch(&mut config).await?;
     }
     let mut total = 0;
     let mut result = Vec::new();

@@ -95,6 +95,15 @@ Git 使用本地仓库，age、GPG、代理目标和 teardown 均为合成探针
   解密期间仅改指脚本路径中的别名，即使配置目录不变也应阻止启动。
   重建指向原目录的别名、在原目录中原子刷新脚本应继续成功。
 
+## 阶段 5 的身份回归对照
+
+对照 `relative_identity`，用 `-E 'test(f08_) | test(f14_)'` 检查用户身份、终端确认与拒绝。
+[CLI](../../../tests/cli_dispatch.rs) 在两个调用目录放置同名文件，并在确认时增删默认身份。
+[Workspace 与 App](../../../tests/workspace_secret_files.rs)、[Bun 启动器](../../../tests/live_bun_launch.rs)
+和 [SSH 与 Broker](../../../cli/src/ssh/broker/tests.rs) 的合成后端核对实际身份参数和文件内容。
+将临时目录指向镜像时，hybrid 自动选择也不能启动版本探测。代理继续按
+[过渡规则](../decisions/0200-automatic-injection-during-migration.md) 停止自动注入。
+
 ## 证据范围
 
 - 本地重放验证安装、配置、进程和磁盘结果。部分 Rust 测试使用内存主机或模拟 Windows 文件集合。

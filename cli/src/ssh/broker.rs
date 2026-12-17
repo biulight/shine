@@ -212,6 +212,10 @@ impl BrokerSession {
             .collect::<Vec<_>>();
         let _confirmation = self.confirm("direct", argv, &refs).await?;
 
+        secret::review_identities(
+            &self.config,
+            selected.iter().map(|item| item.ciphertext.as_str()),
+        )?;
         let mut values = BTreeMap::new();
         for item in selected {
             // The digest is frozen with the ciphertext at session start and is

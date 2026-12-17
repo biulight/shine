@@ -190,10 +190,28 @@ pub async fn encrypt(plain: &[u8], recipients: &Recipients) -> Result<String> {
     encode(&material[24..], nonce, &g, &a, plain)
 }
 
-pub(crate) async fn select(
-    identities: &[PathBuf],
-    preference: Option<&str>,
-) -> Result<BackendKind> {
+pub(crate) fn backend_name(backend: BackendKind) -> &'static str {
+    match backend {
+        BackendKind::Gpg => "gpg",
+        BackendKind::Age => "age",
+        BackendKind::Hybrid => unreachable!("hybrid decryption requires a selected backend"),
+    }
+}
+
+/// Freeze one backend for a batch. Automatic selection can run `age --version`
+/// before any individual decrypt has planned its private ciphertext file.
+pub(crate) async fn select_for_batch(config: &mut crate::config::Config) -> Result<BackendKind> {
+    let identities = config.decryption_identities()?;
+    let preference = config.hybrid_decrypt_backend.as_deref();
+    if preference.is_none() {
+        super::exec::TempFile::plan(config.shine_dir(), "shine-hybrid-key")?;
+    }
+    let selected = select(&identities, preference).await?;
+    config.hybrid_decrypt_backend = Some(backend_name(selected).into());
+    Ok(selected)
+}
+
+async fn select(identities: &[PathBuf], preference: Option<&str>) -> Result<BackendKind> {
     if let Some(preference) = preference {
         return match preference.parse::<BackendKind>()? {
             BackendKind::Hybrid => bail!("hybrid_decrypt_backend must be gpg or age"),

@@ -1,6 +1,7 @@
 //! Personal workspace preferences and single-backend hybrid compilation caches.
 //! Deliberately called only by local workspace handlers, never broker snapshots.
 use super::*;
+use secret::hybrid::backend_name;
 
 const LOCAL_CONFIG: &str = "shine.config.local.toml";
 const VERSION: u32 = 2;
@@ -36,14 +37,6 @@ pub(super) async fn load_config(config: &Config, workspace: &Path) -> Result<Con
         effective.hybrid_decrypt_backend = Some(backend_name(backend).into());
     }
     Ok(effective)
-}
-
-fn backend_name(backend: BackendKind) -> &'static str {
-    match backend {
-        BackendKind::Gpg => "gpg",
-        BackendKind::Age => "age",
-        BackendKind::Hybrid => unreachable!("local cache requires a selected backend"),
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,13 +90,8 @@ pub(super) async fn compile(
     if !validate_sources(sources)? {
         return compile_captured_sources(sources, config).await;
     }
-    let selected = secret::hybrid::select(
-        &config.decryption_identities()?,
-        config.hybrid_decrypt_backend.as_deref(),
-    )
-    .await?;
     let mut effective = config.clone();
-    effective.hybrid_decrypt_backend = Some(backend_name(selected).into());
+    let selected = secret::hybrid::select_for_batch(&mut effective).await?;
     let recipients = clean_recipients(match selected {
         BackendKind::Gpg => &policy.gpg_recipients,
         BackendKind::Age => &policy.age_recipients,

@@ -119,6 +119,14 @@ async fn test_session(
     .await
     .unwrap()
     .unwrap();
+    let interaction = attach_interaction(&mut session, root);
+    (session, interaction)
+}
+
+fn attach_interaction(
+    session: &mut Arc<BrokerSession>,
+    root: &std::path::Path,
+) -> Arc<TestInteraction> {
     let interaction = Arc::new(TestInteraction {
         guard_path: root.join("confirmation-active"),
         confirmations: AtomicUsize::new(0),
@@ -126,8 +134,8 @@ async fn test_session(
         displays: Mutex::new(Vec::new()),
         prompts: Mutex::new(Vec::new()),
     });
-    Arc::get_mut(&mut session).unwrap().interaction = interaction.clone();
-    (session, interaction)
+    Arc::get_mut(session).unwrap().interaction = interaction.clone();
+    interaction
 }
 fn snapshot() -> WorkspaceSnapshot {
     WorkspaceSnapshot {
@@ -621,6 +629,238 @@ async fn file_enrollment_preserves_legacy_names_and_requires_same_host_for_updat
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
+fn age_probe(root: &std::path::Path) -> PathBuf {
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let source = tools.join("age.rs");
+    std::fs::write(&source, r#"
+use std::{env,fs,io::Write,path::PathBuf};
+fn main() {
+    let mut log=fs::OpenOptions::new().append(true).create(true).open("calls").unwrap();
+    let args:Vec<_>=env::args_os().skip(1).collect();
+    if env::current_exe().unwrap().file_stem().unwrap()=="gpg" {
+        writeln!(log,"gpg").unwrap();
+        assert!(std::path::Path::new("confirmation-active").exists());
+        assert_eq!(args[0],"--decrypt");
+        std::io::stdout().write_all(&fs::read(args.last().unwrap()).unwrap()).unwrap();
+        return;
+    }
+    if args[0]=="--version" { println!("1.3.0"); writeln!(log,"version").unwrap(); return; }
+    assert_eq!(args.len(),4);
+    assert_eq!(args[0],"-d");
+    assert_eq!(args[1],"-i");
+    let expected=PathBuf::from(env::var_os("SHINE_CONFIG_DIR").unwrap()).join("age/identity.txt");
+    assert_eq!(PathBuf::from(&args[2]),expected);
+    assert_eq!(fs::read(&args[2]).unwrap(),b"authorized");
+    writeln!(log,"{}",if std::path::Path::new("confirmation-active").exists() {"approved"} else {"forwarded"}).unwrap();
+    let data=fs::read(&args[3]).unwrap();
+    std::io::stdout().write_all(data.strip_prefix(b"age-encryption.org/v1\n").unwrap_or(&data)).unwrap();
+}
+"#).unwrap();
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("--out-dir")
+            .arg(&tools)
+            .status()
+            .unwrap()
+            .success()
+    );
+    tools
+}
+
+#[tokio::test]
+async fn f08_broker_rechecks_the_whole_request_before_the_first_gpg_call() {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    use std::fs;
+    let guard = crate::test_support::env_lock();
+    let root = crate::test_support::make_temp_dir("broker-default-change").await;
+    let tools = age_probe(&root);
+    let exe = std::env::consts::EXE_SUFFIX;
+    fs::copy(
+        tools.join(format!("age{exe}")),
+        tools.join(format!("gpg{exe}")),
+    )
+    .unwrap();
+    let state = root.join("state");
+    fs::create_dir_all(state.join("age")).unwrap();
+    let default = state.join("age/identity.txt");
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    fs::write(
+        root.join("shine.config.toml"),
+        "age_identity='ignored'\n[env]\nONE_SECRET='b25l'\nTWO_SECRET='age:dHdv'\n",
+    )
+    .unwrap();
+    // SAFETY: env_lock restores cwd and overrides. Only the two probes are on PATH.
+    unsafe {
+        std::env::set_var("SHINE_CONFIG_DIR", &state);
+        std::env::remove_var("SHINE_PRESETS");
+        std::env::set_var("PATH", &tools);
+    }
+    std::env::set_current_dir(&root).unwrap();
+    let keys = ["ONE".to_owned(), "TWO".to_owned()];
+    let argv = ["tool".to_owned()];
+    let mut workspace = snapshot();
+    workspace.workspace_contents = "version=1\n[env]\nfiles=['first.toml','second.toml']\n".into();
+    workspace.sources = [
+        ("first.toml", "ONE", "one", ""),
+        ("second.toml", "TWO", "two", "age:"),
+    ]
+    .into_iter()
+    .map(|(path, key, value, prefix)| {
+        let payload = B64.encode(format!("version=1\n[values]\n{key}='{value}'\n"));
+        broker::SourceSnapshot {
+            path: path.into(),
+            contents: format!(
+                "version=1\n[secret]\n{key}=true\n[payload]\ndata='{prefix}{payload}'\n"
+            ),
+        }
+    })
+    .collect();
+    let mut gpg_only = workspace.clone();
+    gpg_only.workspace_contents = "version=1\n[env]\nfiles=['first.toml']\n".into();
+    gpg_only.sources.truncate(1);
+    let calls = root.join("calls");
+    let mut premature = Vec::new();
+    for (before, after) in [(true, true), (true, false), (false, true)] {
+        if before {
+            fs::write(&default, "authorized").unwrap();
+        }
+        assert_eq!(default.is_file(), before);
+        let config = Config::load_read_only().await.unwrap();
+        // Model the successful startup prompt without granting release approval.
+        config.record_identity_review_for_test();
+        let mut session = BrokerSession::prepare(
+            &config,
+            "dev",
+            true,
+            &[],
+            &keys,
+            false,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let interaction = attach_interaction(&mut session, &root);
+        for (name, source, release) in [
+            ("mixed", &workspace, &keys[..]),
+            ("gpg", &gpg_only, &keys[..1]),
+        ] {
+            Arc::get_mut(&mut session)
+                .unwrap()
+                .policies
+                .policies
+                .push(broker::BrokerPolicy {
+                    name: name.into(),
+                    ssh_target: "dev".into(),
+                    project: "demo".into(),
+                    workspace_sha256: broker::sha256(source.workspace_contents.as_bytes()),
+                    remote_workspace: Some(source.workspace_path.clone()),
+                    allow: vec![broker::allow_from_snapshot(source, release, &argv).unwrap()],
+                });
+        }
+        if !after {
+            fs::remove_file(&default).unwrap();
+        } else if !before {
+            fs::write(&default, "authorized").unwrap();
+        }
+        for route in ["direct", "workspace"] {
+            let result = if route == "direct" {
+                session
+                    .handle_direct(&keys, &argv, "direct-mixed-0001")
+                    .await
+            } else {
+                session
+                    .handle_workspace(&workspace, &argv, "workspace-mixed-0001")
+                    .await
+            };
+            if before == after {
+                let values = result.unwrap();
+                assert_eq!((&*values["ONE"], &*values["TWO"]), ("one", "two"));
+                assert_eq!(
+                    fs::read_to_string(&calls).unwrap(),
+                    "gpg\nversion\napproved\n"
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    Config::is_identity_selection_error(&error),
+                    "{route}: {error:#}"
+                );
+                if calls.exists() {
+                    premature.push((before, after, route, fs::read_to_string(&calls).unwrap()));
+                }
+            }
+            if calls.exists() {
+                fs::remove_file(&calls).unwrap();
+            }
+        }
+        let values = session
+            .handle_direct(&keys[..1], &argv, "direct-only-gpg-0001")
+            .await
+            .unwrap();
+        assert_eq!(values["ONE"], "one");
+        let values = session
+            .handle_workspace(&gpg_only, &argv, "workspace-only-gpg-0001")
+            .await
+            .unwrap();
+        assert_eq!(values["ONE"], "one");
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "gpg\ngpg\n");
+        fs::remove_file(&calls).unwrap();
+        assert_eq!(interaction.confirmation_count(), 4);
+        if after {
+            fs::remove_file(&default).unwrap();
+        }
+    }
+    drop(guard);
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        premature.is_empty(),
+        "backend ran before identity rejection: {premature:?}"
+    );
+}
+
+#[tokio::test]
+async fn f08_broker_checks_temp_before_hybrid_file_selection() {
+    let guard = crate::test_support::env_lock();
+    let root = crate::test_support::make_temp_dir("broker-hybrid-temp").await;
+    let tools = age_probe(&root);
+    let mirror = root.join("overlay");
+    std::fs::create_dir(&mirror).unwrap();
+    std::fs::create_dir(root.join("age")).unwrap();
+    std::fs::write(root.join("age/identity.txt"), "authorized").unwrap();
+    let mut request = file_request();
+    request.ciphertexts.insert(
+        "key.enc".into(),
+        include_str!("../../secret/hybrid-vector.txt").trim().into(),
+    );
+    let config = Config::new_for_test(&root);
+    // SAFETY: env_lock restores cwd and all overrides, even on panic.
+    unsafe {
+        std::env::set_var("SHINE_CONFIG_DIR", &root);
+        std::env::set_var("PATH", &tools);
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            std::env::set_var(key, &mirror);
+        }
+    }
+    std::env::set_current_dir(&root).unwrap();
+    let err = super::super::file_broker::decrypt(&config, &request)
+        .await
+        .unwrap_err();
+    assert!(!root.join("calls").exists(), "{err:#}");
+    assert!(
+        std::fs::read_dir(&mirror).unwrap().next().is_none(),
+        "{err:#}"
+    );
+    assert!(format!("{err:#}").contains("read-only"), "{err:#}");
+    drop(guard);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn file_release_requires_separate_policy_and_rejection_consumes_nonce() {
     let root = crate::test_support::make_temp_dir("file-broker-authorization").await;
@@ -692,29 +932,52 @@ async fn file_inspection_never_releases_plaintext() {
 }
 
 #[tokio::test]
-async fn direct_broker_mapping_preserves_project_ciphertext_without_importing_project_policy() {
+async fn f08_broker_and_ssh_use_local_identity_with_independent_release_approval() {
+    use super::super::resolve_forwarded_env;
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    use shine_core::runtime::secret_files::{AppReleaseBinding, SecretFilePermissions};
     let _guard = crate::test_support::env_lock();
     let root = crate::test_support::make_temp_dir("broker-execution").await;
     let state = root.join("state");
-    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(state.join("age")).unwrap();
+    std::fs::write(state.join("age/identity.txt"), "authorized").unwrap();
+    std::fs::create_dir(root.join("age")).unwrap();
+    std::fs::write(root.join("age/identity.txt"), "decoy").unwrap();
+    let tools = age_probe(&root);
     std::fs::write(
         state.join("config.toml"),
-        "secret_backend='age'\n[env]\nTOKEN_SECRET='account'",
+        "schema_version=2\nsecret_backend='age'\n[env]\nTOKEN_SECRET='account'",
     )
     .unwrap();
     std::fs::write(
         root.join("shine.config.toml"),
-        "secret_backend='gpg'\n[env]\nTOKEN_SECRET='project'",
+        "secret_backend='gpg'\n[env]\nTOKEN_SECRET='age:cHJvamVjdA=='",
     )
     .unwrap();
     // SAFETY: env_lock serializes environment changes and restores cwd and overrides.
     unsafe {
         std::env::set_var("SHINE_CONFIG_DIR", &state);
         std::env::remove_var("SHINE_PRESETS");
+        std::env::set_var("PATH", &tools);
     }
     std::env::set_current_dir(&root).unwrap();
     let config = Config::load_read_only().await.unwrap();
-    let session = BrokerSession::prepare(
+    let calls = root.join("calls");
+    assert!(
+        resolve_forwarded_env(&config, &[], &["TOKEN".into(), "MISSING".into()])
+            .await
+            .is_err()
+    );
+    assert!(!calls.exists());
+    assert_eq!(
+        resolve_forwarded_env(&config, &[], &["TOKEN=REMOTE".into()])
+            .await
+            .unwrap()["REMOTE"],
+        "project"
+    );
+    assert_eq!(std::fs::read(&calls).unwrap(), b"version\nforwarded\n");
+    std::fs::remove_file(&calls).unwrap();
+    let mut session = BrokerSession::prepare(
         &config,
         "dev",
         true,
@@ -729,9 +992,113 @@ async fn direct_broker_mapping_preserves_project_ciphertext_without_importing_pr
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(session.direct[0].ciphertext, "project");
+    assert_eq!(session.direct[0].ciphertext, "age:cHJvamVjdA==");
     assert_eq!(session.config.secret_backend.as_deref(), Some("age"));
     assert!(!session.config.is_project_config());
+    let interaction = attach_interaction(&mut session, &root);
+    interaction.reject.store(true, Ordering::SeqCst);
+    let direct = ["TOKEN".into()];
+    assert!(
+        session
+            .handle_direct(&direct, &[], "f08-direct-denied")
+            .await
+            .is_err()
+    );
+    assert!(!calls.exists());
+    interaction.reject.store(false, Ordering::SeqCst);
+    std::fs::write(
+        root.join("shine.config.toml"),
+        "[env]\nTOKEN_SECRET='replacement'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        session
+            .handle_direct(&direct, &[], "f08-direct-allowed")
+            .await
+            .unwrap()["TOKEN"],
+        "project"
+    );
+
+    let mut snapshot = snapshot();
+    let data = B64.encode(b"version=1\n[values]\nAPI_TOKEN='workspace'\n");
+    snapshot.sources[0].contents = snapshot.sources[0]
+        .contents
+        .replace("not-decrypted-by-inspection", &format!("age:{data}"));
+    let argv = ["tool".into()];
+    Arc::get_mut(&mut session)
+        .unwrap()
+        .policies
+        .policies
+        .push(broker::BrokerPolicy {
+            name: "exact".into(),
+            ssh_target: "dev".into(),
+            project: "demo".into(),
+            workspace_sha256: broker::sha256(snapshot.workspace_contents.as_bytes()),
+            remote_workspace: Some(snapshot.workspace_path.clone()),
+            allow: vec![
+                broker::allow_from_snapshot(&snapshot, &["API_TOKEN".into()], &argv).unwrap(),
+            ],
+        });
+    assert_eq!(
+        session
+            .handle_workspace(&snapshot, &argv, "f08-workspace-allow")
+            .await
+            .unwrap()["API_TOKEN"],
+        "workspace"
+    );
+    let mut request = file_request();
+    request.ciphertexts.insert(
+        "key.enc".into(),
+        format!("age:{}", B64.encode(b"age-encryption.org/v1\n\x00\xff")),
+    );
+    for operation in ["export", "install"] {
+        if operation == "install" {
+            request.operation = operation.into();
+            request.app = Some(AppReleaseBinding {
+                category: "demo".into(),
+                metadata: "demo".into(),
+                snapshot_sha256: "a".repeat(64),
+            });
+            request.permissions.insert(
+                "private/key".into(),
+                SecretFilePermissions {
+                    uid: None,
+                    gid: None,
+                    mode: 0o600,
+                },
+            );
+        }
+        let count = interaction.confirmation_count();
+        assert!(
+            session
+                .handle_files(&request, false, &format!("f08-files-deny-{operation}"))
+                .await
+                .is_err()
+        );
+        assert_eq!(interaction.confirmation_count(), count);
+        Arc::get_mut(&mut session)
+            .unwrap()
+            .policies
+            .file_policies
+            .push(super::super::file_broker::FilePolicy {
+                name: operation.into(),
+                ssh_target: "dev".into(),
+                descriptor: super::super::file_broker::descriptor(&request).unwrap(),
+            });
+        let FileResult::Plain(files) = session
+            .handle_files(&request, false, &format!("f08-files-allow-{operation}"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected file release")
+        };
+        assert_eq!(files[0].as_slice(), b"\x00\xff");
+    }
+    assert_eq!(interaction.confirmation_count(), 5);
+    assert_eq!(
+        std::fs::read_to_string(calls).unwrap(),
+        "version\napproved\n".repeat(4)
+    );
     drop(_guard);
     std::fs::remove_dir_all(root).unwrap();
 }

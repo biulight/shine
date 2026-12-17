@@ -1,5 +1,21 @@
 # Lessons Learned
 
+## 2026-12-17 — Recheck a Broker batch after release approval
+
+The implicit default identity can appear or disappear during an SSH session.
+Per-item checks caught the change only after an earlier GPG item had already
+run. Exercise both direct and Workspace requests with GPG first, and verify
+zero backend calls on a changed selection. Keep a GPG-only request as a control.
+
+## 2026-12-17 — Check the temporary path before automatic hybrid selection
+
+The Workspace cache and file Broker can choose a backend before decrypting a
+single item. Checking the path only when staging the wrapped key let the age
+version probe run with a temporary directory inside a managed mirror. Plan the
+temporary destination before the batch probe and check it again for each actual
+decrypt. A regression needs a usable identity and an age probe that records
+version checks as well as decryptions.
+
 ## 2026-12-17 — Recover a paired phone without replacing concurrent identity edits
 
 An invalid edit can block reload after pairing. Even a valid reload can go stale

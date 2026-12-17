@@ -4,7 +4,7 @@ use super::sources;
 use super::{
     BTreeMap, BTreeSet, Binding, Config, Context, Path, Result, SensitiveValues, SourceFile,
     SourceSnapshot, WorkspaceSnapshot, Zeroize, bail, capture_sources, effective_bindings,
-    find_workspace_optional, parse_source, parse_workspace, resolve_sources, validate_mode,
+    find_workspace_optional, parse_source, parse_workspace, resolve_sources, secret, validate_mode,
 };
 
 /// Reads one workspace/mode exactly once for SSH broker hashing and execution.
@@ -110,6 +110,12 @@ pub async fn decrypt_broker_snapshot(
         .filter(|key| matches!(bindings.get(*key), Some(Binding::Secret(_))))
         .cloned()
         .collect::<BTreeSet<_>>();
+    secret::review_identities(
+        config,
+        parsed_sources
+            .iter()
+            .map(|source| source.payload.data.as_str()),
+    )?;
     let mut values = SensitiveValues::default();
     for (index, (source, parsed)) in snapshot.sources.iter().zip(&parsed_sources).enumerate() {
         let path = Path::new(&source.path);

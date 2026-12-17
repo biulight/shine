@@ -28,6 +28,18 @@ fn main() {
         if env::var_os("PROBE_FAIL").is_some(){std::process::exit(1);}
         return;
     }
+    if env::current_exe().unwrap().file_stem().unwrap() == "age" {
+        let args:Vec<_>=env::args_os().skip(1).collect();
+        if args[0]=="--version" { println!("1.3.0"); return; }
+        assert_eq!(args.len(),4);
+        assert_eq!(args[0],"-d");
+        assert_eq!(args[1],"-i");
+        assert_eq!(args[2],env::var_os("PROBE_IDENTITY").unwrap());
+        assert_eq!(fs::read(&args[2]).unwrap(),b"runtime");
+        assert_eq!(fs::read(&args[3]).unwrap(),b"project");
+        print!("decrypted");
+        return;
+    }
     if let Some(marker) = env::var_os("PROBE_BUN_STARTED") { fs::write(marker, b"started").unwrap(); }
     if env::var_os("PROBE_NESTED").is_some() {
         // The same nested invocation used by ccenv for a plaintext lookup.
@@ -661,6 +673,51 @@ fn wait_for_decryption(f: &Fixture, command: &mut Command) -> std::process::Chil
         std::thread::sleep(Duration::from_millis(5));
     }
     first
+}
+
+#[test]
+fn f08_ordinary_and_live_bun_use_runtime_identity_for_project_ciphertext() {
+    for (mode, template) in [("snapshot", false), ("live", true)] {
+        let f = Fixture::with_root(true, |_, state| {
+            fs::write(
+                state.join("config.toml"),
+                format!("schema_version=2\nexternal_shell_mode='{mode}'\n[env]\nVALUE='user'\n"),
+            )
+            .unwrap();
+            if !template {
+                let path = state.join("presets/shell/demo/shine.toml");
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(path, text.replace("transforms = ['template']\n", "")).unwrap();
+            }
+            state
+        });
+        let identity = f.state.join("age/identity.txt");
+        fs::create_dir(f.state.join("age")).unwrap();
+        fs::write(&identity, "runtime").unwrap();
+        fs::copy(
+            PROBE_BINARY.0.join(executable("probe")),
+            f.root.join("tools").join(executable("age")),
+        )
+        .unwrap();
+        for project in ["project", "other"] {
+            let cwd = f.root.join(project);
+            fs::create_dir(cwd.join("age")).unwrap();
+            fs::write(cwd.join("age/identity.txt"), "decoy").unwrap();
+            fs::write(
+                cwd.join("shine.config.toml"),
+                "[env]\nTOKEN_SECRET='age:cHJvamVjdA=='\n",
+            )
+            .unwrap();
+            fs::write(cwd.join("shine.env.toml"), "VALUE='template'\n").unwrap();
+            let out = f
+                .launcher()
+                .current_dir(&cwd)
+                .env("PROBE_IDENTITY", &identity)
+                .output()
+                .unwrap();
+            assert!(f.assert_ok(out).contains("token=decrypted"));
+        }
+    }
 }
 
 #[test]

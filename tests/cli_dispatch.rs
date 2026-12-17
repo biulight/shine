@@ -17902,6 +17902,71 @@ printf decrypted
 
 #[cfg(unix)]
 #[test]
+fn f08_review_rechecks_appearance_and_removal_of_the_runtime_default() {
+    use std::os::unix::fs::PermissionsExt;
+    for existed in [false, true] {
+        let f = Fixture::new();
+        f.cache_current_version("state");
+        let state = f.0.join("state");
+        fs::create_dir(state.join("age")).unwrap();
+        let default = state.join("age/identity.txt");
+        if existed {
+            fs::write(&default, "before").unwrap();
+        }
+        fs::write(
+            state.join("config.toml"),
+            "schema_version=2\n[env]\nONE_SECRET='YQ=='\nTWO_SECRET='age:YQ=='\n",
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("shine.config.toml"),
+            "age_identity='old-project-key'\n",
+        )
+        .unwrap();
+        let calls = f.0.join("calls");
+        for name in ["gpg", "age", "target"] {
+            let path = f.0.join("tmp").join(name);
+            fs::write(&path, "#!/bin/sh\n: > \"$CALLS\"\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut cmd = f.command();
+        cmd.env("PATH", f.0.join("tmp")).env("CALLS", &calls).args([
+            "env",
+            "run",
+            "--no-workspace",
+            "--with",
+            "ONE",
+            "--with",
+            "TWO",
+            "--",
+            "target",
+        ]);
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(cmd, false, |text| {
+            if !answered && text.contains("Use these identities") {
+                assert_eq!(text.contains(default.to_str().unwrap()), existed);
+                if existed {
+                    fs::remove_file(&default).unwrap();
+                } else {
+                    fs::write(&default, "after").unwrap();
+                }
+                answered = true;
+                return Some(b"yes\n");
+            }
+            None
+        });
+        assert!(
+            answered
+                && !status.success()
+                && text.contains("identities changed during confirmation")
+                && !calls.exists(),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn f14_review_binds_runtime_paths_once_before_tools_and_never_prompts_a_proxy() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();

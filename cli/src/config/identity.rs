@@ -195,6 +195,15 @@ impl Config {
 mod tests {
     use super::*;
 
+    impl Config {
+        pub(crate) fn record_identity_review_for_test(&self) {
+            assert!(self.identity_review_required());
+            self.identity_review
+                .set(Ok(self.resolved_age_identities()))
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn f14_resolves_from_runtime_and_falls_back_only_for_an_empty_set() {
         let root = crate::test_support::make_temp_dir("shine-f14").await;
@@ -239,11 +248,11 @@ mod tests {
     fn stage36_changed_selection_is_fatal_even_after_successful_review() {
         let mut config = Config::new_for_test(&std::env::temp_dir());
         config.age_identity = Some("relative".into());
-        config
-            .identity_review
-            .set(Ok(vec![config.shine_dir().join("relative")]))
-            .unwrap();
-        assert!(config.decryption_identities().is_ok());
+        config.record_identity_review_for_test();
+        assert_eq!(
+            config.decryption_identities().unwrap(),
+            [config.shine_dir().join("relative")]
+        );
         config.age_identity = Some("different".into());
         let error = config.decryption_identities().unwrap_err().context("cache");
         assert!(Config::is_identity_selection_error(&error));

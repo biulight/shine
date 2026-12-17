@@ -10,7 +10,7 @@ use std::{
 #[cfg(unix)]
 use std::path::Path;
 
-const PROBE: &str = r#"
+const PROBE: &str = r##"
 use std::{env,fs,io::{Read,Write},process::Command,time::Duration};
 fn main() {
  let args:Vec<_>=env::args_os().skip(1).collect();
@@ -22,6 +22,39 @@ fn main() {
  if env::current_exe().unwrap().file_stem().unwrap()=="age" {
   if let Some(log)=env::var_os("PROBE_BACKEND_LOG") { fs::write(log,"called").unwrap(); }
   if args.iter().any(|a| a=="--version") { println!("1.3.0"); return; }
+  if let Some(expected)=env::var_os("PROBE_IDENTITY") {
+   if args[0]=="-d" {
+    assert_eq!(args.len(),4);
+    assert_eq!(args[1],"-i");
+    assert_eq!(std::path::Path::new(&args[2]),std::path::Path::new(&expected));
+    assert_eq!(fs::read(&args[2]).unwrap(),b"# recipient: age1runtime\nAGE-PLUGIN-PHONE-1RUNTIME\n");
+   }
+  }
+  if let Some(log)=env::var_os("PROBE_AGE_TRANSPORT") {
+   let mut log=fs::OpenOptions::new().append(true).create(true).open(log).unwrap();
+   let header=b"age-encryption.org/v1\n";
+   let generated=b"probe-output\n";
+   if args[0]=="-e" || args[0]=="-r" {
+    writeln!(log,"encrypt").unwrap();
+    std::io::stdout().write_all(header).unwrap();
+    std::io::stdout().write_all(generated).unwrap();
+    std::io::copy(&mut std::io::stdin(),&mut std::io::stdout()).unwrap();
+   } else {
+    assert_eq!(args[0],"-d");
+    let bytes=fs::read(args.last().unwrap()).unwrap();
+    let payload=bytes.strip_prefix(header).unwrap();
+    let (action,payload)=if let Some(bytes)=payload.strip_prefix(generated) {
+     ("readback",bytes)
+    } else if payload.starts_with(b"shine-hybrid-key-v1:") {
+     ("unwrap",payload)
+    } else {
+     ("decrypt",payload)
+    };
+    writeln!(log,"{action}").unwrap();
+    std::io::stdout().write_all(payload).unwrap();
+   }
+   return;
+  }
   eprintln!("phone-authorization-prompt");
   if env::var_os("PROBE_FAIL_DECRYPT").is_some() { std::process::exit(2); }
   if fs::read(args.last().unwrap()).unwrap().ends_with(b"empty") { return; }
@@ -87,7 +120,7 @@ fn main() {
  }
  if let Some(code)=env::var_os("PROBE_EXIT") { std::process::exit(code.to_str().unwrap().parse().unwrap()); }
 }
-"#;
+"##;
 
 struct Probe(PathBuf);
 impl Drop for Probe {
@@ -153,19 +186,20 @@ impl Fixture {
         cmd
     }
     fn seal(&self, extra: &[&str]) -> Output {
-        self.command()
-            .args([
-                "env",
-                "secret",
-                "seal",
-                "--file-group",
-                "signing",
-                "--file-group",
-                "account",
-            ])
-            .args(extra)
-            .output()
-            .unwrap()
+        self.seal_command().args(extra).output().unwrap()
+    }
+    fn seal_command(&self) -> Command {
+        let mut cmd = self.command();
+        cmd.args([
+            "env",
+            "secret",
+            "seal",
+            "--file-group",
+            "signing",
+            "--file-group",
+            "account",
+        ]);
+        cmd
     }
     fn run(&self, mode: &str) -> Command {
         let mut cmd = self.command();
@@ -289,6 +323,19 @@ impl Fixture {
         )
         .unwrap();
         identity
+    }
+
+    fn runtime_identity(&self) -> PathBuf {
+        let path = self.root.join("state/age/identity.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "# recipient: age1runtime\nAGE-PLUGIN-PHONE-1RUNTIME\n",
+        )
+        .unwrap();
+        fs::create_dir_all(self.root.join("age")).unwrap();
+        fs::write(self.root.join("age/identity.txt"), "cwd decoy").unwrap();
+        path
     }
 
     fn prepare(&self) {
@@ -1731,7 +1778,7 @@ fn file_export_age_preserves_binary_files_and_phone_authorization() {
     f.assert_exported_files();
 }
 
-// Frozen hybrid wire fixture: the stand-in GPG wrapper transports the data key;
+// Frozen hybrid wire fixture: both stand-in wrappers transport the data key;
 // the real in-process AEAD still authenticates the envelope and binary plaintext.
 fn hybrid_file_fixture(plaintext: &[u8]) -> String {
     use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -1747,14 +1794,14 @@ fn hybrid_file_fixture(plaintext: &[u8]) -> String {
     gpg.extend_from_slice(&((wrapped.len() + 1) as u32).to_be_bytes());
     gpg.push(1);
     gpg.extend_from_slice(wrapped.as_bytes());
-    let age = b"age-encryption.org/v1\nfixture";
+    let age = format!("age-encryption.org/v1\n{wrapped}");
     let mut bytes = vec![1, 1];
     bytes.extend_from_slice(&nonce);
     for length in [gpg.len(), age.len(), plaintext.len() + 16] {
         bytes.extend_from_slice(&(length as u32).to_be_bytes());
     }
     bytes.extend_from_slice(&gpg);
-    bytes.extend_from_slice(age);
+    bytes.extend_from_slice(age.as_bytes());
     let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
     let data = cipher
         .encrypt(
@@ -1767,6 +1814,258 @@ fn hybrid_file_fixture(plaintext: &[u8]) -> String {
         .unwrap();
     bytes.extend_from_slice(&data);
     format!("hybrid:{}", B64.encode(bytes))
+}
+
+#[test]
+fn f08_list_and_secret_export_ignore_both_cwd_decoys_and_never_downgrade() {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    let f = Fixture::new();
+    let identity = f.runtime_identity();
+    let cipher = B64.encode(b"age-encryption.org/v1\nprotected");
+    let config = f.root.join("state/config.toml");
+    let env = format!("[env]\nTOKEN='plain-decoy'\nTOKEN_SECRET='age:{cipher}'\n");
+    let log = f.root.join("age-calls");
+    for project in ["A", "B"] {
+        let cwd = f.root.join(project);
+        fs::create_dir_all(cwd.join("age")).unwrap();
+        fs::write(cwd.join("shine.config.toml"), "[env]\n").unwrap();
+        fs::write(
+            cwd.join("age/identity.txt"),
+            "# recipient: age1decoy\nAGE-PLUGIN-PHONE-1DECOY\n",
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            f.command()
+                .current_dir(&cwd)
+                .env("PROBE_IDENTITY", &identity)
+                .env("PROBE_AGE_TRANSPORT", &log)
+                .args(["env", "secret"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        fs::write(&config, format!("schema_version=2\n{env}")).unwrap();
+        let listed = run(&["identity", "list"]);
+        assert!(
+            listed.status.success()
+                && String::from_utf8_lossy(&listed.stdout).ends_with("  age1runtime\n"),
+            "{listed:?}"
+        );
+        let export = run(&["export", "TOKEN"]);
+        assert!(
+            export.status.success()
+                && String::from_utf8_lossy(&export.stdout).contains("protected"),
+            "{export:?}"
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), "decrypt\n");
+        fs::remove_file(&log).unwrap();
+        let missing = toml::Value::try_from(f.root.join("state/missing")).unwrap();
+        fs::write(
+            &config,
+            format!("schema_version=2\nage_identity={missing}\n{env}"),
+        )
+        .unwrap();
+        let rejected = run(&["export", "TOKEN"]);
+        assert!(rejected.stdout.is_empty() && !log.exists());
+        error(rejected, "identity file not found");
+    }
+}
+
+#[test]
+fn f08_workspace_decrypts_with_runtime_identity_on_miss_hit_export_and_reseal() {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    for hybrid in [false, true] {
+        let f = Fixture::new();
+        let identity = f.runtime_identity();
+        let payload = b"version=1\n[values]\nTEST_ALIAS='synthetic'\n";
+        let data = if hybrid {
+            hybrid_file_fixture(payload)
+        } else {
+            format!(
+                "age:{}",
+                B64.encode([b"age-encryption.org/v1\n".as_slice(), payload].concat())
+            )
+        };
+        fs::write(
+            f.root.join("values.toml"),
+            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
+        )
+        .unwrap();
+        fs::write(
+            f.root.join("shine.workspace.toml"),
+            concat!(
+                "version=2\n[env]\ndefault_mode='test'\nfiles=['values.toml']\n",
+                "[env.encryption]\nbackend='age'\nage_recipients=['age1fixture']\n",
+            ),
+        )
+        .unwrap();
+        // Give automatic selection exactly one available backend.
+        let bin = f.root.join("tools");
+        fs::create_dir(&bin).unwrap();
+        for name in ["age", "age-plugin-phone", "probe"] {
+            fs::copy(PROBE_BINARY.0.join(exe(name)), bin.join(exe(name))).unwrap();
+        }
+        let home = f.root.join("home");
+        for dir in ["AppData/Local", "AppData/Roaming"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let log = f.root.join("age-calls");
+        let command = |args: &[&str]| {
+            let mut cmd = f.command();
+            cmd.env("PATH", &bin)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("APPDATA", home.join("AppData/Roaming"))
+                .env("LOCALAPPDATA", home.join("AppData/Local"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env_remove("SUDO_USER")
+                .env_remove("TEST_ALIAS")
+                .env("PROBE_IDENTITY", &identity)
+                .env("PROBE_AGE_TRANSPORT", &log)
+                .args(args);
+            cmd
+        };
+        let check = |args: &[&str], expected: &str| {
+            fs::write(&log, "").unwrap();
+            let out = command(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                expected,
+                "{args:?}: {out:?}"
+            );
+            out.stdout
+        };
+        let run = ["env", "run", "--", "probe", "read-alias"];
+        let first = if hybrid {
+            "unwrap\nencrypt\n"
+        } else {
+            "decrypt\nencrypt\n"
+        };
+        assert_eq!(check(&run, first), b"synthetic\n");
+        assert_eq!(check(&run, "readback\n"), b"synthetic\n");
+        // A warm cache must not bypass a newly required review or try the source on refusal.
+        let config = f.root.join("state/config.toml");
+        let user = fs::read(&config).unwrap();
+        fs::write(
+            &config,
+            "schema_version=2\nage_identity='age/identity.txt'\n",
+        )
+        .unwrap();
+        let child = f.root.join("child-started");
+        fs::remove_file(&child).unwrap();
+        fs::remove_file(&log).unwrap();
+        let rejected = command(&run)
+            .env("PROBE_BACKEND_LOG", &log)
+            .output()
+            .unwrap();
+        error(rejected, "confirmation requires a terminal");
+        assert!(!log.exists() && !child.exists());
+        fs::write(config, user).unwrap();
+        check(
+            &[
+                "env",
+                "workspace",
+                "export",
+                "--format",
+                "dotenv",
+                "--mode",
+                "test",
+                "--include-secrets",
+                "--output",
+                "out.env",
+            ],
+            if hybrid { "unwrap\n" } else { "decrypt\n" },
+        );
+        assert!(
+            fs::read_to_string(f.root.join("out.env"))
+                .unwrap()
+                .contains("synthetic")
+        );
+        if !hybrid {
+            check(&["env", "secret", "seal"], "decrypt\nencrypt\n");
+        }
+    }
+}
+
+#[test]
+fn f08_file_groups_read_back_with_runtime_identity_before_plaintext_removal() {
+    let f = Fixture::new();
+    let identity = f.runtime_identity();
+    let log = f.root.join("age-calls");
+    let workspace = f.root.join("shine.workspace.toml");
+    let text = fs::read_to_string(&workspace).unwrap();
+    fs::write(
+        workspace,
+        text.replace(
+            "backend='gpg'\ngpg_recipients=['test']",
+            "backend='age'\nage_recipients=['age1fixture']",
+        ),
+    )
+    .unwrap();
+    let mut seal = f.seal_command();
+    seal.arg("--remove-plaintext");
+    for (mut cmd, expected) in [
+        (seal, "encrypt\nencrypt\nreadback\nreadback\n"),
+        (f.run("check"), "readback\nreadback\n"),
+        (f.export(), "readback\nreadback\n"),
+    ] {
+        fs::write(&log, "").unwrap();
+        good(
+            cmd.env("PROBE_IDENTITY", &identity)
+                .env("PROBE_AGE_TRANSPORT", &log)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+    }
+    f.assert_exported_files();
+}
+
+#[test]
+fn f08_hybrid_auto_selection_checks_temp_before_any_backend_probe() {
+    for files in [false, true] {
+        let f = Fixture::sealed();
+        f.runtime_identity();
+        let mirror = f.root.join("state/overlay");
+        fs::create_dir(&mirror).unwrap();
+        let log = f.root.join("backend");
+        let mut command = if files {
+            fs::write(
+                f.root.join(".secrets/test/key.enc"),
+                hybrid_file_fixture(b"key"),
+            )
+            .unwrap();
+            f.export()
+        } else {
+            fs::write(
+                f.root.join("shine.workspace.toml"),
+                "version=2\n[env]\nfiles=['values.toml']\n",
+            )
+            .unwrap();
+            let data = hybrid_file_fixture(b"version=1\n[values]\nTEST_ALIAS='synthetic'\n");
+            fs::write(
+                f.root.join("values.toml"),
+                format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
+            )
+            .unwrap();
+            let mut command = f.command();
+            command.args(["env", "run", "--mode", "test", "--", "probe", "read-alias"]);
+            command
+        };
+        let out = command
+            .env("PROBE_BACKEND_LOG", &log)
+            .env("TMPDIR", &mirror)
+            .env("TMP", &mirror)
+            .env("TEMP", &mirror)
+            .output()
+            .unwrap();
+        assert!(!log.exists(), "files={files}: {out:?}");
+        error(out, "read-only");
+        assert!(!f.root.join("child-started").exists());
+        f.assert_plaintext_dirs_absent();
+        assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -1857,6 +2156,7 @@ fn stage3_app_reviews_all_selected_modes_before_local_decryption() {
     )
     .unwrap();
     let log = f.root.join("calls");
+    let identity = f.runtime_identity();
     let run = || {
         f.command()
             .env("HOME", &home)
@@ -1865,7 +2165,11 @@ fn stage3_app_reviews_all_selected_modes_before_local_decryption() {
             .env("LOCALAPPDATA", home.join("AppData/Local"))
             .env_remove("SUDO_USER")
             .env_remove("SHINE_PRESETS")
+            .env_remove("SHINE_SSH_SESSION")
+            .env_remove("SHINE_SSH_TOKEN")
+            .env_remove("SHINE_SSH_REMOTE_SOCK")
             .env("PROBE_BACKEND_LOG", &log)
+            .env("PROBE_IDENTITY", &identity)
             .args(["app", "install", "demo", "--yes"])
             .output()
             .unwrap()
@@ -1889,6 +2193,13 @@ fn stage3_app_reviews_all_selected_modes_before_local_decryption() {
     good(run());
     assert!(
         log.exists() && home.join("service/a.txt").exists() && !home.join("service/b.txt").exists()
+    );
+    fs::write(f.root.join("state/config.toml"), "schema_version=2\n").unwrap();
+    fs::write(app.join("shine.toml"), manifest).unwrap();
+    good(run());
+    assert_eq!(
+        fs::read(home.join("service/b.txt")).unwrap(),
+        [0, 255, 10, 13, 128]
     );
 }
 

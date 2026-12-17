@@ -1929,6 +1929,11 @@ confirmation returns an owning guard that spans subsequent decryption or enrollm
 dropping it restores termios and resumes SSH on success, error or cancellation. The blocking terminal
 task also retains its restoration guard if its async caller is cancelled before completion (ADR 0128).
 
+After release authorization, recheck the reviewed identity selection for the entire direct
+request or all captured Workspace payloads before invoking any backend. If the implicit
+default appeared or disappeared after review, a mixed request stops before even an earlier
+GPG item. A GPG-only request needs no age identity check.
+
 For a direct remote request, `shine env run --no-workspace --secret-broker --secret KEY[=ALIAS]
 -- <argv>` sends only the requested mapping and argv. The local agent checks the SSH session's
 `--allow-secret` list, pauses the interactive SSH child, restores the local TTY for an explicit

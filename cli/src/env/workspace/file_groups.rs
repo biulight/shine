@@ -336,15 +336,7 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         if encrypted.iter().any(|value| value.starts_with("hybrid:"))
             && config.hybrid_decrypt_backend.is_none()
         {
-            let backend = secret::hybrid::select(&config.decryption_identities()?, None).await?;
-            config.hybrid_decrypt_backend = Some(
-                if backend == BackendKind::Gpg {
-                    "gpg"
-                } else {
-                    "age"
-                }
-                .into(),
-            );
+            secret::hybrid::select_for_batch(&mut config).await?;
         }
         let mut written = Vec::new();
         for ((source, _), expected) in selected.mappings.iter().zip(&plain) {
@@ -642,15 +634,7 @@ async fn prepare_files(config: &mut Config, selected: &Selection) -> Result<Vec<
     if captured.iter().any(|f| f.bytes.starts_with(b"hybrid:"))
         && config.hybrid_decrypt_backend.is_none()
     {
-        let backend = secret::hybrid::select(&config.decryption_identities()?, None).await?;
-        config.hybrid_decrypt_backend = Some(
-            if backend == BackendKind::Gpg {
-                "gpg"
-            } else {
-                "age"
-            }
-            .into(),
-        );
+        secret::hybrid::select_for_batch(config).await?;
     }
     Ok(captured)
 }
