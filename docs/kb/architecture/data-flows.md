@@ -1728,6 +1728,10 @@ Write options choose scope and file independently of the current source. Preflig
 implicit shadowed writes and rejects retired force. Check the actual parent of every directed
 target against the [reserved mirror](../decisions/0194-overlay-reservation-and-clone-staging.md)
 and inspect the lock entry before encryption. Capture the target and configuration inputs.
+For [directed encryption](../decisions/0207-directed-encryption-scope.md), resolve the exact
+`--from` key in the captured view and compare its value layer with the planned destination.
+Reject a missing or out-of-scope value before probing tools. Stdin bypasses this lookup.
+Printing ciphertext without a destination uses user settings.
 Encryption runs outside locks. Commit rechecks the destination across the canonical target-parent
 `.<filename>.shine.lock` wait, verifies inputs and context, then rechecks the destination after
 private staging. Config saves, proxy config mutations and recipient migrations coordinate on that same lock.
@@ -2011,10 +2015,10 @@ Every call site that decrypts a stored secret (`env secret decrypt`, `env secret
 `env secret seal`/`env run`) goes through `secret::decrypt_with_config(ciphertext, config)`, which inspects the
 ciphertext for an `age:` or `hybrid:` prefix (`secret::parse_tagged_ciphertext`) and dispatches to
 `secret::age`/`secret::gpg` or the authenticated hybrid envelope accordingly; untagged ciphertext is always GPG. Decryption never
-reads `Config::secret_backend` — only the tag decides. Encryption (`env secret encrypt`, workspace
-`env secret seal`) instead resolves a `secret::EncryptRecipients` (CLI `-r`/`--backend` > workspace
-`env.encryption` > `config.toml` `gpg_recipients`/`age_recipients`/`secret_backend` > GPG default)
-and calls `secret::encrypt_secret`, which tags age output and leaves GPG output untagged. See
+reads `Config::secret_backend` — only the tag decides. Single-key `encrypt` selects settings by
+[destination](../decisions/0207-directed-encryption-scope.md). Workspace `seal` also consults
+`env.encryption`. Both pass the resolved recipients to `secret::encrypt_secret`, whose GPG and
+age branches reject empty output before encoding. Only age gets an `age:` prefix. See
 [ADR 0008](../decisions/0008-age-secret-backend-tagged-ciphertext.md) for the full rationale.
 Shell export resolves `KEY_SECRET` before plaintext `KEY`, decrypts the selected secret through
 that route, then rejects NUL before rendering any shell code. Its diagnostic omits the value;

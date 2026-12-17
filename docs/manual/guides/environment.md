@@ -89,9 +89,6 @@ scope's environment file; for `--overlay` it is optional because both forms use 
 In scripts, select the destination explicitly instead of depending on the working directory.
 
 Use `--global` to edit user settings even when the current project configuration is broken.
-With `env secret encrypt --global --from KEY`, Shine reads `KEY` and the default encryption
-settings from the user layers only. If the key exists only in the project, encryption stops
-before calling the backend. To supply a value explicitly, use stdin with `--global --set KEY_SECRET`.
 
 After a global edit, check the global result first. A separate warning that project overrides
 could not be verified means the edit was saved. Fix the project and run `shine env explain KEY`
@@ -111,9 +108,20 @@ Choose the operation and storage location you need:
 | Write the project env file | `shine env set HTTP_PROXY_PORT 8081 --project --env-file` |
 | Write the manual overlay | `shine env set HTTP_PROXY_PORT 6152 --overlay` |
 | Delete from the global env file | `shine env delete HTTP_PROXY_PORT --global --env-file` |
-| Save an encrypted copy of the effective `MY_TOKEN` as `MY_TOKEN_SECRET` in the project env file | `shine env secret encrypt --from MY_TOKEN --set MY_TOKEN_SECRET --project --env-file` |
+| Encrypt the project's `MY_TOKEN` as `MY_TOKEN_SECRET` in the project env file | `shine env secret encrypt --from MY_TOKEN --project --env-file` |
 
-The encryption command above preserves the plaintext `MY_TOKEN` in its original layer.
+`env secret encrypt --from KEY` leaves the plaintext in place and saves the ciphertext as
+`KEY_SECRET` unless you choose another name with `--set`. The destination determines where Shine looks for `KEY`.
+
+- For a project write, including the default inside a project, Shine checks the project's
+  `shine.env.toml` first, then `[env]` in `shine.config.toml`. Project encryption settings can inherit user defaults.
+- For `--global`, a manual `--overlay`, or the default outside a project, Shine reads the value
+  and encryption settings only from user layers.
+
+If the key exists only in the other scope, Shine stops before calling GPG or age. To copy a value
+across scopes, check the destination's recipients and supply the bytes on stdin with
+`--set KEY_SECRET` and an explicit target. Omit `--from`. With neither `--from` nor `--set`,
+Shine encrypts stdin using user defaults and prints the ciphertext.
 
 <details>
 <summary>Storage rules and write edge cases</summary>
@@ -240,7 +248,7 @@ Set one or more default recipients in `~/.shine/config.toml`:
 gpg_recipients = ["user@example.com", "team-backup@example.com"]
 ```
 
-Encrypt an existing plaintext value into another key:
+To encrypt a user value and check it, run these commands outside a project.
 
 ```bash
 shine env secret encrypt --from MY_TOKEN --set MY_TOKEN_SECRET

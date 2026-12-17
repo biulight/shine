@@ -104,6 +104,13 @@ Git 使用本地仓库，age、GPG、代理目标和 teardown 均为合成探针
 将临时目录指向镜像时，hybrid 自动选择也不能启动版本探测。代理继续按
 [过渡规则](../decisions/0200-automatic-injection-during-migration.md) 停止自动注入。
 
+## 阶段 5 的定向加密回归对照
+
+对照 `cross_scope` 的两个定向写入，用 [Env CLI 测试](../../../tests/env_configuration.rs)
+的 `-E 'test(f09_)'` 核对双向拒绝时零调用、同名值和标准输入的实际字节、收件人参数以及写入位置。
+加密期间更改明文来源或收件人时，保留并发编辑和原目标。合成后端只记录 Shine 传入的参数，
+不能据此判断真实 GPG 配置是否添加其他收件人。跨 Workspace 的 seal 另验。
+
 ## 证据范围
 
 - 本地重放验证安装、配置、进程和磁盘结果。部分 Rust 测试使用内存主机或模拟 Windows 文件集合。

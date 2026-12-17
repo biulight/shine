@@ -1190,6 +1190,9 @@ bugs. Check this list before changing the modules named in each entry.
   targets can maintain shadowed entries and must distinguish saved location from effectiveness.
   Explicit `--global` edits bind only user inputs, including the encryption source and policy.
   Project shadowing is a best-effort observation after mandatory user reload (ADR 0189).
+  [Directed encryption](../decisions/0207-directed-encryption-scope.md) requires the winning
+  `--from` value and destination to share a scope, even for implicit writes. Only encryption
+  settings can fall back from project to user during this lookup.
   Delete requires a local entry, restores inheritance and never removes another key/layer. Old
   env `--force` rejects without writing; managed Git mirrors always reject env mutation.
 - **Config writes serialize final snapshot validation and replacement per target.** Env writes,
@@ -1705,6 +1708,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   their existing bytes; lossy display aliases must never select another project's cache directory.
   Cache decryption failure/cancellation is terminal. Personal workspace preferences are trusted
   local input; broker requests cannot supply them (ADR 0085).
+- **Single-backend `secret::encrypt_secret` requires nonempty ciphertext.** Its GPG and age
+  adapters reject empty stdout before encoding, even on success. A bare `age:` tag is invalid.
 - **GPG ciphertext stays untagged.** Adding a tag to existing GPG secrets, or changing the `age:`
   prefix, breaks every secret encrypted before the change.
 - **Persistent file export transfers ownership only after complete preparation and writes.**

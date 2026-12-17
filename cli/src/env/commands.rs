@@ -464,10 +464,16 @@ fn validate_env_export_key(key: &str) -> Result<()> {
         bail!("env secret export key must not be empty");
     };
     if !(first == '_' || first.is_ascii_alphabetic()) {
-        bail!("env secret export key must start with a letter or underscore: {key}");
+        bail!(
+            "env secret export key must start with a letter or underscore: {}",
+            escape_controls(key)
+        );
     }
     if !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric()) {
-        bail!("env secret export key must contain only letters, digits, and underscores: {key}");
+        bail!(
+            "env secret export key must contain only letters, digits, and underscores: {}",
+            escape_controls(key)
+        );
     }
     Ok(())
 }
@@ -619,15 +625,19 @@ pub async fn handle_encrypt(
     let backend = resolve_encrypt_backend(config, backend)?;
     let recipients = resolve_encrypt_recipients(backend, recipients, config)?;
     let plaintext = if let Some(key) = from_key {
-        let env = EnvConfig::from_config(config);
-        let Some(value) = env.get(key) else {
-            let scope = if target.global {
-                "global environment"
-            } else {
-                "active config [env]"
-            };
-            bail!("{} is not set in the {scope}", escape_controls(key));
-        };
+        let kind = plan.as_ref().expect("--from selects a write target").kind;
+        let value = config
+            .env_value_layer(key)
+            .filter(|layer| layer.kind.is_project() == kind.is_project())
+            .and_then(|layer| layer.values.get(key))
+            .with_context(|| {
+                let scope = if kind.is_project() { "project" } else { "user" };
+                format!(
+                    "--from {} is not defined in the {scope} environment for the {} target. Use --set without --from to supply plaintext via stdin",
+                    escape_controls(key),
+                    kind.label()
+                )
+            })?;
         value.as_bytes().to_vec()
     } else {
         let mut input = Vec::new();

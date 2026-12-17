@@ -42,6 +42,7 @@ impl Fixture {
         .env_remove("SUDO_USER")
         .env_remove("SHINE_PRESETS")
         .env_remove("SHINE_CONFIG_DIR")
+        .env_remove("SHINE_TEST_ENCRYPT_LOG")
         .arg("--config-dir")
         .arg(self.0.join("state"));
         cmd
@@ -1877,53 +1878,309 @@ fn explicit_global_writes_survive_invalid_projects_without_changing_implicit_sco
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn explicit_global_encryption_uses_only_user_plaintext_and_recipients() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.write(
+const ENCRYPT_LAYERS: [(&str, &str); 5] = [
+    (
         "state/config.toml",
-        "gpg_recipients=['user']\npresets_overlay_dir='../overlay'\n",
-    );
-    f.write("overlay/shine.env.toml", "SOURCE='USER_CANARY'\n");
-    f.write(
+        "presets_overlay_dir='../overlay'\ngpg_recipients=['user']\n[env]\nPERSONAL='USER_CANARY'\nSOURCE='CONFIG_CANARY'\n",
+    ),
+    ("overlay/shine.env.toml", "BASE='OVERLAY_CANARY'\n"),
+    (
+        "state/shine.env.toml",
+        "SOURCE='USER_ENV_CANARY'\nSOURCE_USER='USER_ENV_CANARY'\nEQUAL='SAME_CANARY'\n",
+    ),
+    (
         "project/shine.config.toml",
-        "gpg_recipients=['project']\n[env]\nSOURCE='PROJECT_CANARY'\nONLY_HERE='PROJECT_CANARY'\n",
-    );
-    f.write(
-        "tools/gpg",
-        r#"#!/bin/sh
-printf x >> "$PROBE"
-IFS= read -r value
-[ "$*" = "--encrypt --output - -r user" ] && [ "$value" = USER_CANARY ] || exit 1
-printf ciphertext
-"#,
-    );
-    fs::set_permissions(f.0.join("tools/gpg"), fs::Permissions::from_mode(0o755)).unwrap();
-    let run = |key: &str| {
-        f.command(true)
-            .env("PATH", f.0.join("tools"))
-            .env("PROBE", f.0.join("calls"))
-            .args(["env", "secret", "encrypt", "--global", "--from", key])
-            .output()
-            .unwrap()
+        "secret_backend='age'\nage_recipients=['age1project']\n[env]\nLOCAL='PROJECT_CANARY'\nSOURCE='PROJECT_CONFIG_CANARY'\nEQUAL='SAME_CANARY'\n",
+    ),
+    (
+        "project/shine.env.toml",
+        "SOURCE='PROJECT_ENV_CANARY'\nOTHER_SECRET='ONLY_SECRET_CANARY'\n",
+    ),
+];
+
+fn encryption_fixture() -> Fixture {
+    let f = Fixture::new();
+    for (file, contents) in ENCRYPT_LAYERS {
+        f.write(file, contents);
+    }
+    fake_encryption_tools(&f);
+    f
+}
+
+fn encrypt_command(f: &Fixture, project: bool, args: &str) -> Command {
+    let mut cmd = f.command(project);
+    cmd.env("PATH", f.0.join("tools"))
+        .env("SHINE_TEST_ENCRYPT_LOG", "1")
+        .args(["env", "secret", "encrypt"])
+        .args(args.split_ascii_whitespace());
+    cmd
+}
+
+fn contains_plaintext(out: &Output) -> bool {
+    const MARKER: &[u8] = b"CANARY";
+    [&out.stdout, &out.stderr]
+        .iter()
+        .any(|bytes| bytes.windows(MARKER.len()).any(|window| window == MARKER))
+}
+
+#[test]
+fn f09_binary_output_cannot_hide_plaintext_from_the_test_probe() {
+    let mut out = Output {
+        status: Default::default(),
+        stdout: b"\xffCANARY\0".to_vec(),
+        stderr: Vec::new(),
     };
-    let missing = run("ONLY_HERE");
+    assert!(contains_plaintext(&out));
+    std::mem::swap(&mut out.stdout, &mut out.stderr);
+    assert!(contains_plaintext(&out));
+}
+
+#[track_caller]
+fn assert_encryption_rejected(project: bool, args: &str, reason: &str) {
+    let f = encryption_fixture();
+    let out = encrypt_command(&f, project, args).output().unwrap();
+    assert!(!f.0.join("calls").exists(), "{args:?}: {}", f.read("calls"));
     assert!(
-        !missing.status.success() && !f.0.join("calls").exists(),
-        "{missing:?}"
+        !out.status.success() && out.stdout.is_empty(),
+        "{args:?}: {out:?}"
     );
-    let saved = run("SOURCE");
-    assert!(saved.status.success(), "{saved:?}");
-    assert_eq!(f.read("calls"), "x");
-    assert!(f.read("state/config.toml").contains("SOURCE_SECRET"));
     assert!(
-        !f.read("project/shine.config.toml")
-            .contains("SOURCE_SECRET")
+        String::from_utf8_lossy(&out.stderr).contains(reason),
+        "{args:?}: {out:?}"
     );
-    for output in [missing, saved] {
-        assert!(!format!("{output:?}").contains("CANARY"));
+    assert!(!contains_plaintext(&out));
+    for (file, original) in ENCRYPT_LAYERS {
+        assert_eq!(f.read(file), original);
+    }
+}
+
+#[test]
+fn f09_project_encryption_rejects_user_plaintext_before_any_probe() {
+    for args in [
+        "--project --from PERSONAL",
+        "--project --env-file --from SOURCE_USER",
+        "--from BASE",
+        "--env-file --from PERSONAL --set CUSTOM --backend gpg -r chosen",
+        "--from HTTP_PROXY_PORT",
+    ] {
+        assert_encryption_rejected(true, args, "project environment");
+    }
+}
+
+#[test]
+fn f09_user_encryption_rejects_project_plaintext_and_invalid_targets_skip_tools() {
+    for args in [
+        "--global --from LOCAL",
+        "--global --env-file --from LOCAL",
+        "--overlay --from LOCAL",
+    ] {
+        assert_encryption_rejected(true, args, "user environment");
+    }
+    assert_encryption_rejected(false, "--project --from PERSONAL", "requires an existing");
+    assert_encryption_rejected(true, "--from LOCAL --force", "retired");
+    assert_encryption_rejected(true, "--from LOCAL --set OTHER_SECRET", "shadowed");
+    // An encrypted sibling is not a plaintext source.
+    assert_encryption_rejected(true, "--from OTHER --set CUSTOM", "OTHER");
+    assert_encryption_rejected(true, "--global", "require --set or --from");
+}
+
+const GPG: &str = "gpg --encrypt --output - -r user\n";
+const AGE: &str = "age --version\nage -e -r age1project\n";
+
+#[test]
+fn f09_invalid_inferred_keys_escape_controls_before_any_probe() {
+    let f = encryption_fixture();
+    for (key, escaped) in [
+        ("\nFORGED\u{1b}", r"\nFORGED\u{1b}"),
+        ("KEY\nFORGED\u{1b}", r"KEY\nFORGED\u{1b}"),
+    ] {
+        let out = encrypt_command(&f, true, "--from")
+            .arg(key)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains(escaped) && !error.contains(key), "{error:?}");
+        assert!(!f.0.join("calls").exists());
+    }
+}
+
+fn assert_empty_age_rejected(args: &str) {
+    let f = encryption_fixture();
+    let target = "project/shine.env.toml";
+    let original = "LOCAL_SECRET='age:Y2lwaGVydGV4dA=='\n";
+    f.write(target, original);
+    f.write("empty-output", "");
+    f.write("stdin", "PROJECT_CANARY");
+    let out = encrypt_command(&f, true, args)
+        .stdin(fs::File::open(f.0.join("stdin")).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(f.read("calls"), AGE);
+    assert_eq!(f.read("input"), "PROJECT_CANARY");
+    assert_eq!(f.read(target), original, "{out:?}");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no ciphertext"),
+        "{out:?}"
+    );
+    assert!(!contains_plaintext(&out));
+}
+
+#[test]
+fn f09_empty_age_output_preserves_existing_ciphertext() {
+    assert_empty_age_rejected("--project --env-file --from LOCAL");
+}
+
+#[test]
+fn f09_empty_age_output_never_prints_a_bare_tag() {
+    assert_empty_age_rejected("--backend age -r age1project");
+}
+
+#[track_caller]
+fn assert_encrypted(
+    project: bool,
+    args: &str,
+    stdin: &[u8],
+    expected: &[u8],
+    calls: &str,
+    destination: Option<(&str, &str)>,
+) -> String {
+    use std::{io::Write, process::Stdio};
+    let f = encryption_fixture();
+    let mut child = encrypt_command(&f, project, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    assert!(!contains_plaintext(&out));
+    assert_eq!(f.read("calls"), calls, "{args}");
+    assert_eq!(fs::read(f.0.join("input")).unwrap(), expected, "{args}");
+    let ciphertext = if calls.starts_with("age ") {
+        "age:Y2lwaGVydGV4dA=="
+    } else {
+        "Y2lwaGVydGV4dA=="
+    };
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for (file, original) in ENCRYPT_LAYERS {
+        if let Some((_, key)) = destination.filter(|(target, _)| *target == file) {
+            let saved: toml::Table = f.read(file).parse().unwrap();
+            let entries = saved.get("env").map_or(&saved, |v| v.as_table().unwrap());
+            assert_eq!(entries[key].as_str(), Some(ciphertext));
+            assert!(stdout.contains(&format!("Saved {key} in ")), "{stdout}");
+            assert!(!stdout.contains(ciphertext));
+        } else {
+            assert_eq!(f.read(file), original);
+        }
+    }
+    if destination.is_none() {
+        assert_eq!(stdout, format!("{ciphertext}\n"));
+    }
+    stdout
+}
+
+#[test]
+fn f09_from_uses_the_winning_value_and_policy_in_the_destination_scope() {
+    let project = "project/shine.config.toml";
+    let project_env = "project/shine.env.toml";
+    let user = "state/config.toml";
+    let user_env = "state/shine.env.toml";
+    let overlay = "overlay/shine.env.toml";
+    let source = "SOURCE_SECRET";
+    for (args, input, file, key) in [
+        ("--from SOURCE", "PROJECT_ENV_CANARY", project, source),
+        (
+            "--env-file --from LOCAL",
+            "PROJECT_CANARY",
+            project_env,
+            "LOCAL_SECRET",
+        ),
+        (
+            "--project --from EQUAL",
+            "SAME_CANARY",
+            project,
+            "EQUAL_SECRET",
+        ),
+    ] {
+        assert_encrypted(true, args, b"", input.as_bytes(), AGE, Some((file, key)));
+    }
+    for (in_project, args, input, file, key) in [
+        (
+            true,
+            "--global --from SOURCE",
+            "USER_ENV_CANARY",
+            user,
+            source,
+        ),
+        (
+            true,
+            "--global --env-file --from BASE",
+            "OVERLAY_CANARY",
+            user_env,
+            "BASE_SECRET",
+        ),
+        (
+            true,
+            "--overlay --from SOURCE",
+            "USER_ENV_CANARY",
+            overlay,
+            source,
+        ),
+        (false, "--from SOURCE", "USER_ENV_CANARY", user, source),
+        (
+            false,
+            "--env-file --from HTTP_PROXY_PORT",
+            "6152",
+            user_env,
+            "HTTP_PROXY_PORT_SECRET",
+        ),
+    ] {
+        assert_encrypted(
+            in_project,
+            args,
+            b"",
+            input.as_bytes(),
+            GPG,
+            Some((file, key)),
+        );
+    }
+    let receipt = assert_encrypted(
+        true,
+        "--project --from LOCAL --set OTHER_SECRET --backend gpg -r chosen",
+        b"",
+        b"PROJECT_CANARY",
+        "gpg --encrypt --output - -r chosen\n",
+        Some((project, "OTHER_SECRET")),
+    );
+    assert!(receipt.contains("remains shadowed"));
+}
+
+#[test]
+fn f09_stdin_preserves_bytes_and_print_uses_user_policy_inside_project() {
+    let bytes = b"\0\xffCANARY\r\n";
+    for (args, calls, destination) in [
+        (
+            "--set CUSTOM",
+            AGE,
+            Some(("project/shine.config.toml", "CUSTOM")),
+        ),
+        (
+            "--global --set CUSTOM",
+            GPG,
+            Some(("state/config.toml", "CUSTOM")),
+        ),
+        ("", GPG, None),
+        (
+            "--backend age -r age1cli",
+            "age --version\nage -e -r age1cli\n",
+            None,
+        ),
+    ] {
+        assert_encrypted(true, args, bytes, bytes, calls, destination);
     }
 }
 
@@ -2043,19 +2300,32 @@ fn fake_gpg(f: &Fixture) {
 
 #[cfg(windows)]
 fn fake_gpg(f: &Fixture) {
-    // A native probe lets Windows exercise the same preflight/commit handshake
-    // without a shell shim or a real encryption tool/keyring.
-    static PROBE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    fake_encryption_tools(f);
+}
+
+fn fake_encryption_tools(f: &Fixture) {
+    static PROBE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let probe = PROBE.get_or_init(|| {
-        let root = std::env::temp_dir().join(format!("shine-env-gpg-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
+        let root = f.0.join("tools");
         let source = root.join("gpg.rs");
-        let binary = root.join("gpg.exe");
+        let binary = root.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
         fs::write(
             &source,
             r#"
-use std::{env, fs, io::{self, Read}, path::Path, thread, time::{Duration, Instant}};
+use std::{env, fs, io::{self, Read, Write}, path::Path, thread, time::{Duration, Instant}};
 fn main() {
+    if env::var_os("SHINE_TEST_ENCRYPT_LOG").is_some() {
+        let tool = env::current_exe().unwrap();
+        let dir = tool.parent().unwrap().parent().unwrap();
+        let mut log = fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
+        let args = env::args().skip(1).collect::<Vec<_>>().join(" ");
+        writeln!(log, "{} {args}", tool.file_stem().unwrap().to_str().unwrap()).unwrap();
+        if args == "--version" { println!("1.3.0"); return; }
+        io::copy(&mut io::stdin(), &mut fs::File::create(dir.join("input")).unwrap()).unwrap();
+        if dir.join("empty-output").exists() { return; }
+        print!("ciphertext");
+        return;
+    }
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input).unwrap();
     fs::write(env::var_os("SIGNAL").unwrap(), b"").unwrap();
@@ -2077,24 +2347,48 @@ fn main() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        binary
+        fs::read(binary).unwrap()
     });
-    fs::copy(probe, f.0.join("tools/gpg.exe")).unwrap();
+    for tool in ["gpg", "age"] {
+        let path =
+            f.0.join(format!("tools/{tool}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&path, probe).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 }
 
 fn encrypt_child(f: &Fixture, signal: &Path, release: &Path, key: &str) -> std::process::Child {
+    blocked_encryption(
+        f,
+        false,
+        signal,
+        release,
+        &["--set", key, "--global", "-r", "fake"],
+    )
+}
+
+fn blocked_encryption(
+    f: &Fixture,
+    project: bool,
+    signal: &Path,
+    release: &Path,
+    args: &[&str],
+) -> std::process::Child {
     use std::process::Stdio;
     let mut paths = vec![f.0.join("tools")];
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    f.command(false)
+    f.command(project)
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env("SIGNAL", signal)
         .env("RELEASE", release)
-        .args([
-            "env", "secret", "encrypt", "--from", "SOURCE", "--set", key, "--global", "-r", "fake",
-        ])
+        .args(["env", "secret", "encrypt", "--from", "SOURCE"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2226,6 +2520,61 @@ fn encryption_preflight_rejects_before_tool_and_changes_during_tool_reject_commi
     assert!(!out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("retry"));
     assert_eq!(f.read("state/config.toml"), target);
+}
+
+#[test]
+fn f09_project_encryption_rechecks_both_source_layers_and_recipient_policy() {
+    let project = "project/shine.config.toml";
+    let sidecar = "project/shine.env.toml";
+    let user = "state/config.toml";
+    for (changed, edited, args) in [
+        (sidecar, "SOURCE='edited'\n", &[][..]),
+        (project, "[env]\nSOURCE='edited'\n", &["--env-file"]),
+        (user, "gpg_recipients=['changed']\n", &["--env-file"]),
+        (
+            project,
+            "gpg_recipients=['changed']\n[env]\nSOURCE='original'\n",
+            &["--env-file"],
+        ),
+    ] {
+        let f = Fixture::new();
+        fake_gpg(&f);
+        let files = [
+            (user, "gpg_recipients=['user']\n"),
+            (
+                project,
+                "[env]\nSOURCE='original'\nSOURCE_SECRET='retained'\n",
+            ),
+            (
+                sidecar,
+                if args.is_empty() {
+                    "SOURCE='override'\n"
+                } else {
+                    "SOURCE_SECRET='retained'\n"
+                },
+            ),
+        ];
+        for (file, original) in files {
+            f.write(file, original);
+        }
+        let signal = f.0.join("started");
+        let child = blocked_encryption(&f, true, &signal, &f.0.join("release"), args);
+        wait_for(&signal);
+        f.write(changed, edited);
+        f.write("release", "");
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("retry"),
+            "{out:?}"
+        );
+        for (file, original) in files {
+            assert_eq!(
+                f.read(file),
+                if file == changed { edited } else { original }
+            );
+        }
+    }
 }
 
 #[test]

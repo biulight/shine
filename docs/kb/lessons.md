@@ -1,5 +1,20 @@
 # Lessons Learned
 
+## 2026-12-18 — Check age output before adding the tag
+
+A synthetic age process consumed stdin and exited successfully without writing ciphertext.
+Adding the tag turned an empty result into a nonempty `age:` string that replaced an existing
+secret. Reject empty bytes in the adapter. Exercise both saving and printing in the
+[CLI regressions](../../tests/env_configuration.rs), and search both output streams for
+plaintext markers as raw bytes. Debug formatting can render non-UTF-8 output as numbers.
+
+## 2026-12-17 — A merged Env value can reach project recipients
+
+A project write selected the correct output but read a user-only key from the merged map.
+The [directed encryption regressions](../../tests/env_configuration.rs) check the bytes and
+recipients together. Include an implicit project target and an equal-value project override.
+Check for zero version probes on rejection, since a failed tool invocation can mask a bad lookup.
+
 ## 2026-12-17 — Recheck a Broker batch after release approval
 
 The implicit default identity can appear or disappear during an SSH session.

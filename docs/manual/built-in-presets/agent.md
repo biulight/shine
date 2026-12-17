@@ -23,18 +23,19 @@ The bundled choices use these keys:
 | DeepSeek | DeepSeek API Key | `DEEPSEEK_API_KEY_SECRET` |
 | Qwen | Qwen API Key | `QWEN_API_KEY_SECRET` |
 
-To encrypt a new key directly from standard input (without storing plaintext in Shine first;
-`encrypt` reads raw stdin bytes until EOF without stripping newlines, so avoid trailing newlines and
-avoid leaving real keys in shell history):
+For a personal key, use `--global` even inside a project. To avoid storing plaintext in Shine,
+pass a new key on stdin. Shine reads raw bytes until EOF and keeps newlines. Avoid trailing
+newlines and keep real keys out of shell history.
 
 ```bash
-printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --set DEEPSEEK_API_KEY_SECRET
+printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --global --set DEEPSEEK_API_KEY_SECRET
 ```
 
-Or, if `DEEPSEEK_API_KEY` is already stored as plaintext in Shine, encrypt it from that existing entry:
+If you already store `DEEPSEEK_API_KEY` in your user settings, encrypt that entry directly.
+For a key stored in the project, use `--project` in place of `--global` after checking the project recipients.
 
 ```bash
-shine env secret encrypt --from DEEPSEEK_API_KEY --set DEEPSEEK_API_KEY_SECRET
+shine env secret encrypt --global --from DEEPSEEK_API_KEY
 ```
 
 Encryption leaves the original plaintext entry in place. After confirming an encrypted launch below,

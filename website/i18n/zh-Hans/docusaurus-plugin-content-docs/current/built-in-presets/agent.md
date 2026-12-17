@@ -22,17 +22,19 @@ sidebar_position: 2
 | DeepSeek | DeepSeek API Key | `DEEPSEEK_API_KEY_SECRET` |
 | Qwen | Qwen API Key | `QWEN_API_KEY_SECRET` |
 
-首次录入密钥时，可直接通过标准输入加密保存，无需先在 Shine 中存明文（不带 `--from` 时
-会读取标准输入的原始字节直到 EOF 且不会去掉换行符，请注意不要带末尾换行，也避免把真实密钥留进 Shell 历史）：
+保存个人密钥时，即使在项目目录内也请使用 `--global`。首次录入可通过标准输入加密保存，
+无需先在 Shine 中存明文。Shine 读取原始字节直到 EOF 并保留换行符。请避免末尾换行，
+也不要把真实密钥留在 Shell 历史里。
 
 ```bash
-printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --set DEEPSEEK_API_KEY_SECRET
+printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --global --set DEEPSEEK_API_KEY_SECRET
 ```
 
-若 Shine 中已经以明文保存了 `DEEPSEEK_API_KEY`，也可以直接将其转存为密文：
+若用户设置中已保存明文 `DEEPSEEK_API_KEY`，可直接加密该条目。
+如果密钥保存在项目中，请先核对项目接收者，再将下方的 `--global` 换成 `--project`。
 
 ```bash
-shine env secret encrypt --from DEEPSEEK_API_KEY --set DEEPSEEK_API_KEY_SECRET
+shine env secret encrypt --global --from DEEPSEEK_API_KEY
 ```
 
 加密不会删除原明文条目。确认下文的加密凭据启动成功后，再从对应的

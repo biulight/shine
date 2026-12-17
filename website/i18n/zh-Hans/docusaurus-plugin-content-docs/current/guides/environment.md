@@ -83,11 +83,7 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 添加 `--env-file`；对 `--overlay`，加与不加都指向同一个文件。脚本中应明确指定写入位置，
 避免依赖执行时的目录。
 
-当前项目配置损坏时，仍可用 `--global` 修改用户设置。执行
-`env secret encrypt --global --from KEY` 时，Shine 只从用户层读取 `KEY` 和默认加密设置。
-如果只有项目定义了该键，Shine 会在调用加密后端前停止。要明确提供待加密的值，可通过标准输入传入，
-并指定 `--global --set KEY_SECRET`。
-
+当前项目配置损坏时，仍可用 `--global` 修改用户设置。
 全局编辑完成后，先查看全局生效结果。如果另有警告提示无法核对项目覆盖，说明编辑已经保存。
 修复项目后，运行 `shine env explain KEY` 查看项目中实际生效的来源。
 
@@ -103,9 +99,18 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 | 写入项目 env 文件 | `shine env set HTTP_PROXY_PORT 8081 --project --env-file` |
 | 写入手动 overlay | `shine env set HTTP_PROXY_PORT 6152 --overlay` |
 | 从全局 env 文件删除 | `shine env delete HTTP_PROXY_PORT --global --env-file` |
-| 加密当前生效的 `MY_TOKEN`，将密文以 `MY_TOKEN_SECRET` 保存到项目 env 文件中 | `shine env secret encrypt --from MY_TOKEN --set MY_TOKEN_SECRET --project --env-file` |
+| 加密项目中的 `MY_TOKEN`，将密文以 `MY_TOKEN_SECRET` 保存到项目 env 文件中 | `shine env secret encrypt --from MY_TOKEN --project --env-file` |
 
-上述加密命令会保留原配置层中的明文 `MY_TOKEN`。
+`env secret encrypt --from KEY` 会保留原明文，默认将密文保存为 `KEY_SECRET`，也可用 `--set`
+指定其他名称。写入位置决定了 Shine 在哪里查找 `KEY`。
+
+- 写入项目时（包括在项目内默认写入），先查项目的 `shine.env.toml`，再查 `shine.config.toml`
+  的 `[env]`。项目的加密设置可以继承用户默认值。
+- 使用 `--global`、手动 `--overlay` 或在项目外默认写入时，只从用户层读取变量值和加密设置。
+
+如果只有另一范围定义了该键，Shine 会在调用 GPG 或 age 前停止。确需跨范围复制时，先核对目标的接收者，
+再明确指定写入位置和 `--set KEY_SECRET`，通过标准输入传入原始字节，省略 `--from`。
+同时省略 `--from` 和 `--set` 时，Shine 默认按用户加密设置加密标准输入并打印密文。
 
 <details>
 <summary>存储规则与写入边界说明</summary>
@@ -223,7 +228,7 @@ Shine 会核对记录的目标和已安装的包装器，再转发参数。子�
 gpg_recipients = ["user@example.com", "team-backup@example.com"]
 ```
 
-将已有明文变量加密并保存为另一个 key：
+要加密并核对用户层已有的明文变量，请在项目目录外执行以下命令。
 
 ```bash
 shine env secret encrypt --from MY_TOKEN --set MY_TOKEN_SECRET

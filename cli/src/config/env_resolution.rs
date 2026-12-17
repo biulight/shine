@@ -32,6 +32,9 @@ impl EnvLayerKind {
     pub fn is_config(self) -> bool {
         matches!(self, Self::GlobalConfig | Self::ProjectConfig)
     }
+    pub(crate) fn is_project(self) -> bool {
+        matches!(self, Self::ProjectConfig | Self::ProjectEnv)
+    }
 }
 
 #[derive(Clone, Debug)]

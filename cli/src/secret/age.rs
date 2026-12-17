@@ -413,6 +413,9 @@ async fn encrypt_age(plaintext: &[u8], recipients: &[&str]) -> Result<Vec<u8>> {
     if !output.status.success() {
         bail!("age encrypt failed");
     }
+    if output.stdout.is_empty() {
+        bail!("age encrypt returned no ciphertext");
+    }
     Ok(output.stdout)
 }
 

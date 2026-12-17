@@ -358,7 +358,7 @@ pub enum EnvSecretSubcommand {
         #[arg(long = "as", value_name = "ALIAS")]
         alias: Option<String>,
     },
-    /// Encrypt stdin and print ciphertext (GPG by default, or age with --backend age)
+    /// Encrypt stdin or a stored value and print or save the ciphertext
     Encrypt(EnvEncryptCommand),
     /// Seal workspace environment secrets or explicitly selected binary file groups
     Seal(EnvSealCommand),
@@ -377,8 +377,8 @@ pub struct EnvEncryptCommand {
     /// Store ciphertext in the selected env layer instead of printing it
     #[arg(long)]
     pub set: Option<String>,
-    /// Read plaintext from an effective Shine storage key instead of stdin
-    #[arg(long)]
+    /// Read KEY only from the target's scope (project or user) and save to KEY_SECRET unless --set is given
+    #[arg(long, value_name = "KEY")]
     pub from: Option<String>,
     #[command(flatten)]
     pub target: crate::config::EnvWriteOptions,
