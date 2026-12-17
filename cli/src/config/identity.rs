@@ -1,6 +1,6 @@
 //! Select only user identities. A historical project may require review but
 //! can never contribute an identity path to a backend.
-use super::{Config, ConfigInput};
+use super::Config;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, ensure};
 use std::io::{IsTerminal, Write};
@@ -169,18 +169,7 @@ impl Config {
             matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
             "age identity confirmation cancelled"
         );
-        for project in &self.project_checks {
-            ensure!(
-                project.unchanged()?,
-                "project changed during identity confirmation; retry"
-            );
-        }
-        for input in &self.config_inputs {
-            ensure!(
-                &ConfigInput::capture_sync(&input.path)? == input,
-                "configuration changed during identity confirmation; retry"
-            );
-        }
+        self.verify_loaded_inputs("identity confirmation")?;
         ensure!(
             paths == self.resolved_age_identities(),
             "user age identities changed during confirmation; retry"

@@ -12,6 +12,14 @@ use std::path::Path;
 
 const PROBE: &str = r##"
 use std::{env,fs,io::{Read,Write},process::Command,time::Duration};
+fn barrier() {
+ if let Some(ready)=env::var_os("PROBE_READY") {
+  fs::write(ready, "ready").unwrap();
+  let release=env::var_os("PROBE_RELEASE").unwrap();
+  let deadline=std::time::Instant::now()+Duration::from_secs(20);
+  while !std::path::Path::new(&release).exists() { assert!(std::time::Instant::now()<deadline); std::thread::sleep(Duration::from_millis(10)); }
+ }
+}
 fn main() {
  let args:Vec<_>=env::args_os().skip(1).collect();
  if let Some(path)=env::var_os("PROBE_RECIPIENTS") {
@@ -23,6 +31,11 @@ fn main() {
   }
  }
  if env::current_exe().unwrap().file_stem().unwrap()=="git" {
+  if let Some(dir)=env::var_os("PROBE_GIT_STAGING").map(std::path::PathBuf::from)
+   && dir.join("key.enc").is_file()
+   && fs::read_dir(dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".shine-cipher-")) {
+   barrier();
+  }
   std::io::stderr().write_all(env::var("PROBE_GIT_STDERR").unwrap().as_bytes()).unwrap();
   std::io::stdout().write_all(env::var("PROBE_GIT_STDOUT").unwrap().as_bytes()).unwrap();
   std::process::exit(env::var("PROBE_GIT_EXIT").unwrap().parse().unwrap());
@@ -72,16 +85,16 @@ fn main() {
  if env::current_exe().unwrap().file_stem().unwrap()=="gpg" {
   if let Some(log)=env::var_os("PROBE_BACKEND_LOG") { fs::write(log,"called").unwrap(); }
   if let Some(path)=env::var_os("PROBE_MUTATE") { fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n# changed\n").unwrap(); }
-  if args.iter().any(|a| a=="--decrypt") {
+  let decrypt=args.iter().any(|a| a=="--decrypt");
+  if decrypt {
    if let Some(log)=env::var_os("PROBE_DECRYPT_LOG") {
     writeln!(fs::OpenOptions::new().append(true).open(log).unwrap(), "decrypt").unwrap();
    }
-   if let Some(ready)=env::var_os("PROBE_READY") {
-    fs::write(ready, "ready").unwrap();
-    let release=env::var_os("PROBE_RELEASE").unwrap();
-    let deadline=std::time::Instant::now()+Duration::from_secs(20);
-    while !std::path::Path::new(&release).exists() { assert!(std::time::Instant::now()<deadline); std::thread::sleep(Duration::from_millis(10)); }
-   }
+  }
+  if decrypt != env::var_os("PROBE_WAIT_ENCRYPT").is_some() {
+   barrier();
+  }
+  if decrypt {
    if env::var_os("PROBE_FAIL_DECRYPT").is_some() { eprintln!("must-not-leak-plaintext"); std::process::exit(2); }
    if let Some(path)=env::var_os("PROBE_FAIL_SECOND") {
     if std::path::Path::new(&path).exists() { std::process::exit(2); }
@@ -185,6 +198,9 @@ impl Fixture {
         cmd.current_dir(&self.root)
             .env("SHINE_CONFIG_DIR", self.root.join("state"))
             .env_remove("PROBE_RECIPIENTS")
+            .env_remove("PROBE_READY")
+            .env_remove("PROBE_WAIT_ENCRYPT")
+            .env_remove("PROBE_GIT_STAGING")
             .env(
                 "PATH",
                 std::env::join_paths(std::iter::once(PROBE_BINARY.0.clone()).chain(
@@ -255,8 +271,10 @@ impl Fixture {
         self.export_groups("test", &["signing", "account"])
     }
     fn blocked_export(&self) -> Child {
-        self.export()
-            .env("PROBE_READY", self.root.join("export-ready"))
+        self.blocked(self.export())
+    }
+    fn blocked(&self, mut cmd: Command) -> Child {
+        cmd.env("PROBE_READY", self.root.join("export-ready"))
             .env("PROBE_RELEASE", self.root.join("export-release"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -266,10 +284,10 @@ impl Fixture {
     fn await_export(&self, child: &mut Child) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !self.root.join("export-ready").exists() {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "export exited before backend barrier"
-            );
+            if let Some(status) = child.try_wait().unwrap() {
+                let stderr = std::io::read_to_string(child.stderr.take().unwrap()).unwrap();
+                panic!("command exited before backend barrier: {status} {stderr}");
+            }
             assert!(
                 Instant::now() < deadline,
                 "export never reached backend barrier"
@@ -279,6 +297,16 @@ impl Fixture {
     }
     fn release_export(&self) {
         fs::write(self.root.join("export-release"), "go").unwrap();
+    }
+    fn during_seal(&self, mut cmd: Command, encrypt: bool, edit: impl FnOnce()) -> Output {
+        if encrypt {
+            cmd.env("PROBE_WAIT_ENCRYPT", "1");
+        }
+        let mut child = self.blocked(cmd);
+        self.await_export(&mut child);
+        edit();
+        self.release_export();
+        child.wait_with_output().unwrap()
     }
     fn sealed() -> Self {
         let fixture = Self::new();
@@ -1969,6 +1997,376 @@ fn f09_recipient_log_is_opt_in_for_each_fixture() {
     );
     good(out);
     assert_eq!(fs::read_to_string(sink).unwrap(), "untouched\n");
+}
+
+fn seal_policy_races(group: bool) {
+    let mut stale = Vec::new();
+    for change in ["user", "project", "nearer", "workspace", "source", "caller"] {
+        let owner = if change == "user" {
+            ""
+        } else {
+            "gpg_recipients=['owner']"
+        };
+        let f = policy_fixture(owner, "");
+        let root = f.root.join("nested");
+        fs::create_dir_all(root.join(".secrets/test")).unwrap();
+        for name in ["custom.toml", "values.toml", ".signing"] {
+            fs::rename(f.root.join(name), root.join(name)).unwrap();
+        }
+        let cipher = root.join(".secrets/test/key.enc");
+        fs::write(&cipher, "wQoDAAAAAAAAAAAB0gEB").unwrap();
+        let destination = if group {
+            cipher
+        } else {
+            root.join("values.toml")
+        };
+        let before = fs::read(&destination).unwrap();
+        let mut cmd = f.policy_command(&["secret", "seal", "--workspace", "../nested/custom.toml"]);
+        if group {
+            cmd.args(["--file-group", "signing"]);
+        }
+        let edited = match change {
+            "user" => f.root.join("state/config.toml"),
+            "project" => f.root.join("shine.config.toml"),
+            "nearer" => root.join("shine.config.toml"),
+            "workspace" => root.join("custom.toml"),
+            "source" => destination.clone(),
+            "caller" => f.root.join("caller/shine.config.toml"),
+            _ => unreachable!(),
+        };
+        let replacement = "gpg_recipients=['PRIVATE_EDIT_CANARY']\n";
+        let out = f.during_seal(cmd, true, || fs::write(&edited, replacement).unwrap());
+        assert_eq!(fs::read_to_string(&edited).unwrap(), replacement);
+        assert_eq!(
+            fs::read(root.join(".signing/key")).unwrap(),
+            [0, 255, 10, 13, 128]
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("recipients")).unwrap(),
+            if change == "user" {
+                "gpg user\n"
+            } else {
+                "gpg owner\n"
+            }
+        );
+        if change == "caller" {
+            good(out);
+            assert_ne!(fs::read(destination).unwrap(), before);
+            continue;
+        }
+        if out.status.success() {
+            stale.push(change);
+            continue;
+        }
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("PRIVATE_EDIT_CANARY"));
+        if edited != destination {
+            assert_eq!(fs::read(destination).unwrap(), before);
+        }
+    }
+    assert!(stale.is_empty(), "published despite changes to {stale:?}");
+}
+
+#[test]
+fn f09_ordinary_seal_rechecks_policy_before_publication() {
+    seal_policy_races(false);
+}
+
+#[test]
+fn f09_file_group_seal_rechecks_policy_before_publication() {
+    seal_policy_races(true);
+}
+
+#[test]
+fn f09_standalone_seal_detects_new_owner_or_workspace() {
+    for name in ["shine.config.toml", "caller/shine.workspace.toml"] {
+        let f = policy_fixture("", "");
+        let source = f.root.join("values.toml");
+        let before = fs::read(&source).unwrap();
+        let cmd = f.policy_command(&["secret", "seal", "../values.toml"]);
+        let out = f.during_seal(cmd, true, || {
+            fs::write(f.root.join(name), "gpg_recipients=['other']").unwrap()
+        });
+        assert!(
+            !out.status.success(),
+            "{name} appeared during standalone seal"
+        );
+        assert_eq!(fs::read(source).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f09_seal_rejects_retargeted_workspace_directories_and_replaced_locks() {
+    use std::os::unix::fs::symlink;
+    let mut stale = Vec::new();
+    for group in [false, true] {
+        for redirect in [false, true] {
+            let f = policy_fixture("", "");
+            let source = f.root.join("values.toml");
+            let before = fs::read(&source).unwrap();
+            let alias = f.root.join("caller/alias");
+            symlink(&f.root, &alias).unwrap();
+            let temp = f.root.join("temp");
+            fs::create_dir(&temp).unwrap();
+            let mut cmd = f.policy_command(&["secret", "seal", "--workspace", "alias/custom.toml"]);
+            cmd.env("TMPDIR", &temp).env("PATH", &PROBE_BINARY.0);
+            if group {
+                cmd.args(["--file-group", "signing"]);
+            }
+            let out = f.during_seal(cmd, true, || {
+                if redirect {
+                    fs::remove_file(&alias).unwrap();
+                    symlink(f.root.join("state"), &alias).unwrap();
+                } else {
+                    let path = if group {
+                        let dir = temp.join(format!("shine-file-group-locks-{}", unsafe {
+                            libc::geteuid()
+                        }));
+                        fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
+                    } else {
+                        f.root.join(".shine-seal.lock")
+                    };
+                    fs::rename(&path, temp.join("held")).unwrap();
+                    fs::write(path, "replacement").unwrap();
+                }
+            });
+            if out.status.success() {
+                stale.push((group, redirect));
+                continue;
+            }
+            assert_eq!(fs::read(source).unwrap(), before);
+            assert!(!f.root.join(".secrets/test/key.enc").exists());
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "published after (group, redirect): {stale:?}"
+    );
+}
+
+#[test]
+fn f09_seal_rechecks_hybrid_preference_and_reports_partial_progress() {
+    for existed in [false, true] {
+        let f = policy_fixture("", "");
+        let local = f.root.join("shine.config.local.toml");
+        if existed {
+            fs::write(&local, "hybrid_decrypt_backend='age'").unwrap();
+        }
+        let first = f.root.join("first.toml");
+        fs::write(&first, "version=1\n[plain]\nPUBLIC='keep'\n").unwrap();
+        let ws = f.root.join("custom.toml");
+        fs::write(
+            &ws,
+            fs::read_to_string(&ws)
+                .unwrap()
+                .replace("['values.toml']", "['first.toml','values.toml']"),
+        )
+        .unwrap();
+        let last = f.root.join("values.toml");
+        let data = hybrid_file_fixture(b"version=1\n[values]\nTOKEN='private'\n");
+        let original = format!("version=1\n[secret]\nTOKEN=true\n[payload]\ndata='{data}'\n");
+        fs::write(&last, &original).unwrap();
+        let cmd = f.policy_command(&["secret", "seal", "--workspace", "../custom.toml"]);
+        let out = f.during_seal(cmd, true, || {
+            fs::write(&local, "hybrid_decrypt_backend='gpg'").unwrap()
+        });
+        error(out, "1 completed");
+        assert!(fs::read_to_string(first).unwrap().contains("[payload]"));
+        assert_eq!(fs::read_to_string(last).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(f.root.join("age-calls")).unwrap(),
+            "unwrap\n"
+        );
+    }
+}
+
+impl Fixture {
+    // Pause Git when key.enc exists alongside a synced staging file.
+    fn seal_with_staging_probe(&self) -> Command {
+        let dir = self.root.join(".secrets/test");
+        let bin = self.root.join("git-bin");
+        fs::create_dir(&bin).unwrap();
+        fs::copy(PROBE_BINARY.0.join(exe("probe")), bin.join(exe("git"))).unwrap();
+        let mut cmd = self.seal_command();
+        cmd.env(
+            "PATH",
+            std::env::join_paths([&bin, &PROBE_BINARY.0]).unwrap(),
+        )
+        .env(
+            "PROBE_GIT_STDERR",
+            "fatal: not a git repository (or any of the parent directories): .git\n",
+        )
+        .env("PROBE_GIT_STDOUT", "")
+        .env("PROBE_GIT_EXIT", "128")
+        .env("PROBE_GIT_STAGING", &dir);
+        cmd
+    }
+}
+
+#[test]
+fn f09_file_group_seal_rechecks_after_staging_and_keeps_completed_files() {
+    for changed in [
+        "shine.workspace.toml",
+        "shine.config.toml",
+        "other/password",
+    ] {
+        let f = Fixture::new();
+        let dir = f.root.join(".secrets/test");
+        let cmd = f.seal_with_staging_probe();
+        // The last Git check sees both the first publication and the second private stage.
+        let out = f.during_seal(cmd, false, || {
+            fs::write(f.root.join(changed), "concurrent edit").unwrap()
+        });
+        error(out, "1 completed");
+        assert_eq!(
+            fs::read_to_string(f.root.join(changed)).unwrap(),
+            "concurrent edit"
+        );
+        assert!(dir.join("key.enc").is_file());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert!(f.root.join(".signing/key").exists() && f.root.join("other/password").exists());
+    }
+}
+
+#[test]
+fn f09_file_group_seal_preserves_old_cipher_on_in_place_stage_edit() {
+    use std::io::{Seek, SeekFrom, Write};
+    let f = Fixture::new();
+    good(f.seal(&[]));
+    let dir = f.root.join(".secrets/test");
+    let second = dir.join("password.enc");
+    let original = fs::read(&second).unwrap();
+    fs::remove_file(dir.join("key.enc")).unwrap();
+    // Exercise the last partial chunk as well as the first full read.
+    let password = vec![42; 12_345];
+    fs::write(f.root.join("other/password"), &password).unwrap();
+    let out = f.during_seal(f.seal_with_staging_probe(), false, || {
+        let stage = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".shine-cipher-")
+            })
+            .unwrap();
+        let held = same_file::Handle::from_path(&stage).unwrap();
+        let before = fs::read(&stage).unwrap();
+        let mut edited = fs::OpenOptions::new().write(true).open(&stage).unwrap();
+        edited.seek(SeekFrom::End(-1)).unwrap();
+        edited.write_all(&[before[before.len() - 1] ^ 1]).unwrap();
+        assert_eq!(held, same_file::Handle::from_path(&stage).unwrap());
+        assert_eq!(before.len(), fs::read(&stage).unwrap().len());
+    });
+    assert_eq!(
+        fs::read(&second).unwrap(),
+        original,
+        "old ciphertext overwritten: {out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ciphertext staging file changed"),
+        "{out:?}"
+    );
+    error(out, "1 completed");
+    assert!(dir.join("key.enc").is_file());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    assert_eq!(
+        fs::read(f.root.join(".signing/key")).unwrap(),
+        [0, 255, 10, 13, 128]
+    );
+    assert_eq!(fs::read(f.root.join("other/password")).unwrap(), password);
+    good(f.seal(&[]));
+    assert_ne!(fs::read(second).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn f09_file_group_seal_interrupt_stops_between_existing_ciphertexts() {
+    let f = Fixture::new();
+    good(f.seal(&[]));
+    let dir = f.root.join(".secrets/test");
+    let first = dir.join("key.enc");
+    let second = dir.join("password.enc");
+    let old_first = fs::read(&first).unwrap();
+    let old_second = fs::read(&second).unwrap();
+    fs::write(f.root.join(".signing/key"), b"new key").unwrap();
+    fs::write(f.root.join("other/password"), b"new password").unwrap();
+    let mut child = f.blocked(f.seal_with_staging_probe());
+    f.await_export(&mut child);
+    assert_eq!(fs::read(&first).unwrap(), old_first);
+    // Signal only the CLI, leaving Git blocked until the test releases it.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    f.release_export();
+    let out = child.wait_with_output().unwrap();
+    assert_ne!(fs::read(first).unwrap(), old_first);
+    assert_eq!(
+        fs::read(second).unwrap(),
+        old_second,
+        "continued after SIGINT: {out:?}"
+    );
+    error(out, "file-group preparation interrupted");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    assert_eq!(fs::read(f.root.join(".signing/key")).unwrap(), b"new key");
+    assert_eq!(
+        fs::read(f.root.join("other/password")).unwrap(),
+        b"new password"
+    );
+}
+
+#[test]
+fn f09_file_group_removal_rechecks_policy_after_verification() {
+    let f = policy_fixture("", "");
+    let cmd = f.policy_command(&[
+        "secret",
+        "seal",
+        "--workspace",
+        "../custom.toml",
+        "--file-group",
+        "signing",
+        "--remove-plaintext",
+    ]);
+    let out = f.during_seal(cmd, false, || {
+        fs::write(f.root.join("state/config.toml"), "gpg_recipients=['other']").unwrap()
+    });
+    assert!(!out.status.success(), "stale cleanup succeeded");
+    assert!(f.root.join(".secrets/test/key.enc").is_file());
+    assert_eq!(
+        fs::read(f.root.join(".signing/key")).unwrap(),
+        [0, 255, 10, 13, 128]
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
+        "decrypt\n"
+    );
+}
+
+#[test]
+fn f09_file_group_removal_rejects_substituted_ciphertext_before_decrypting_it() {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    let f = Fixture::new();
+    let second = f.root.join(".secrets/test/password.enc");
+    let calls = f.root.join("decrypts");
+    fs::write(&calls, "").unwrap();
+    let mut cmd = f.seal_command();
+    cmd.arg("--remove-plaintext")
+        .env("PROBE_DECRYPT_LOG", &calls);
+    let mut substituted = String::new();
+    let out = f.during_seal(cmd, false, || {
+        // Only the synthetic packet header differs. Both packets decrypt to the same bytes.
+        let mut packet = B64.decode(fs::read(&second).unwrap()).unwrap();
+        packet[5] ^= 1;
+        substituted = B64.encode(packet);
+        fs::write(&second, &substituted).unwrap();
+    });
+    assert!(!out.status.success(), "substitution accepted");
+    assert_eq!(fs::read_to_string(calls).unwrap(), "decrypt\n");
+    assert_eq!(fs::read_to_string(second).unwrap(), substituted);
+    assert_eq!(
+        fs::read(f.root.join(".signing/key")).unwrap(),
+        [0, 255, 10, 13, 128]
+    );
+    assert_eq!(fs::read(f.root.join("other/password")).unwrap(), b"");
 }
 
 #[test]

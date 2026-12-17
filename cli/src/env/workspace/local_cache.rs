@@ -17,17 +17,48 @@ pub(super) async fn load_config(config: &Config, workspace: &Path) -> Result<Con
     with_preference(effective, workspace).await
 }
 
-pub(super) async fn with_preference(mut effective: Config, workspace: &Path) -> Result<Config> {
+pub(super) async fn with_preference(effective: Config, workspace: &Path) -> Result<Config> {
+    Ok(capture_preference(effective, workspace).await?.0)
+}
+
+pub(super) struct Preference {
+    path: PathBuf,
+    contents: Option<String>,
+}
+
+impl Preference {
+    pub(super) fn verify(&self) -> Result<()> {
+        let current = optional_text(std::fs::read_to_string(&self.path))?;
+        anyhow::ensure!(
+            current == self.contents,
+            "workspace decryption preference changed; retry"
+        );
+        Ok(())
+    }
+}
+
+fn optional_text(result: std::io::Result<String>) -> std::io::Result<Option<String>> {
+    match result {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn capture_preference(
+    mut effective: Config,
+    workspace: &Path,
+) -> Result<(Config, Preference)> {
     let path = workspace
         .parent()
         .context("workspace has no parent")?
         .join(LOCAL_CONFIG);
-    let contents = match tokio::fs::read_to_string(&path).await {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(effective),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let contents = optional_text(tokio::fs::read_to_string(&path).await)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let Some(text) = contents.as_deref() else {
+        return Ok((effective, Preference { path, contents }));
     };
-    let local: LocalConfig = toml::from_str(&contents)
+    let local: LocalConfig = toml::from_str(text)
         .map_err(crate::config::config_parse_error)
         .with_context(|| format!("parsing {}", path.display()))?;
     if let Some(preference) = local.hybrid_decrypt_backend {
@@ -40,7 +71,7 @@ pub(super) async fn with_preference(mut effective: Config, workspace: &Path) -> 
         }
         effective.hybrid_decrypt_backend = Some(backend_name(backend).into());
     }
-    Ok(effective)
+    Ok((effective, Preference { path, contents }))
 }
 
 #[derive(Serialize, Deserialize)]

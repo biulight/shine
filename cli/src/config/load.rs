@@ -267,6 +267,22 @@ impl Config {
         Ok(config)
     }
 
+    pub(crate) fn verify_loaded_inputs(&self, operation: &str) -> Result<()> {
+        for project in &self.project_checks {
+            anyhow::ensure!(
+                project.unchanged()?,
+                "project changed during {operation}; retry"
+            );
+        }
+        for input in &self.config_inputs {
+            anyhow::ensure!(
+                &super::ConfigInput::capture_sync(&input.path)? == input,
+                "configuration changed during {operation}; retry"
+            );
+        }
+        Ok(())
+    }
+
     async fn apply_project(&mut self, directory: Option<&Path>) -> Result<()> {
         let project = ProjectCheck::discover(directory)?;
         self.project_checks.push(ProjectCheck {

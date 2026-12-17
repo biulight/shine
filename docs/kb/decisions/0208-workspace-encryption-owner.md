@@ -23,5 +23,20 @@ user preference even in file-group runs. For [identity review](0199-age-identity
 combine historical identity signals from participating projects and check both discoveries
 and captured configuration files after the prompt. Broker authorization remains separate.
 
-This refines [ADR 0192](0192-user-command-inputs.md). Policy selection alone does not
-invalidate existing ordinary caches or verify policy changes during encryption.
+## Sealing and plaintext removal
+
+Keep the selected backend and ordered recipients fixed. Under the existing
+[ordinary seal lock](0185-env-seal-lock.md) or [file-group locks](0110-workspace-secret-file-groups.md),
+repeat Workspace and project discovery and compare the loaded user and owner documents
+before publication. This includes initial absence. Compare the personal preference file
+when resealing an old hybrid payload or verifying hybrid files for removal. A change
+stops the operation even if the resulting recipients might be equivalent.
+
+Verify the held locks and the current file's inputs after private staging. Before
+decrypting a published file for removal, compare its exact ciphertext with the generated
+bytes. Recheck the verified files, policy and plaintext before each deletion. Keep
+completed operations and report partial progress. An editor ignoring locks can still
+race the last comparison and filesystem operation.
+
+This refines [ADR 0192](0192-user-command-inputs.md). Existing ordinary cache validity
+is a separate decision.

@@ -28,9 +28,16 @@ this includes the workspace definition and absent mapping paths.
 Git preflight reads the complete repository index as NUL-delimited paths and compares the same
 case/Unicode keys against the repository-relative target, even from a nested working directory
 or when the tracked working file has been deleted.
-Sealing prepares all ciphertext, rechecks snapshots and writes sources atomically per file;
-optional plaintext removal rereads/decrypts all written sources and verifies snapshots before
-deletion starts. There is no multi-file transaction or automatic build writeback.
+Sealing prepares all ciphertext. After syncing each private stage, repeat mapping and Git
+checks before comparing the plaintext, selected Workspace, policy, locks and old destination.
+Read back the stage through its creation handle and compare the exact bytes and length
+with the generated ciphertext. Drop the handle after the path identity check for Windows
+publication. Poll cancellation between files, keeping the final checks and publication
+of each file synchronous.
+For optional plaintext removal, compare each written source with the generated ciphertext
+before decrypting it. Verify all round trips before starting deletion. Recheck the written
+files, policy, locks and current plaintext before each removal. There is no multi-file transaction
+or automatic build writeback.
 
 Run and dry-run first validate every `--with` target and select its encrypted or plaintext source
 from the active config, preferring the encrypted entry. After the dry-run return, review
@@ -2082,8 +2089,9 @@ Hybrid sealing resolves exact GPG public encryption keys with option
 files disabled and preflights both encryption branches before decrypting old payloads.
 A fresh OS-random data key encrypts one payload;
 GPG and age wrap its versioned nonce-bound key record. The complete header and wrappers are AEAD
-associated data. Private temporary output is prepared before final workspace/source comparisons
-and replacing rename. Partial multi-file success is reported, never rolled back over external edits.
+associated data. The blocking publication task retains the seal lock through staging and rename.
+Its final check includes the held lock's identity, [policy inputs](../decisions/0208-workspace-encryption-owner.md),
+Workspace and source bytes. Partial multi-file success is reported, never rolled back over external edits.
 
 Local `hybrid_decrypt_backend` selects one hybrid unwrap after any broker release approval.
 Local workspace run/seal/export may override the global default from `shine.config.local.toml`

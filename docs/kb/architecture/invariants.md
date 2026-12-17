@@ -1691,6 +1691,12 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   nearest project from the resolved Workspace directory, then user settings. Keep
   caller Env values and their hybrid decryption preference separate even when a file
   group is selected ([ADR 0208](../decisions/0208-workspace-encryption-owner.md)).
+- **Sealing rechecks policy at the point of publication.** Compare discovery, loaded
+  configuration inputs, applicable personal preference and held lock identities after
+  staging. For file groups, identity and length alone cannot detect an in-place edit.
+  Equivalent plaintext does not prove the intended recipients. Require the generated
+  ciphertext bytes before publication and again before readback decryption.
+  Recheck all verified ciphertexts and the policy before each plaintext removal.
 - **Ordinary seal checks the whole selection before processing any file.** A nonblank old
   payload requires a safe decryption temp directory. Any secret declaration requires
   recipients before backend probes, decryption, password prompts or the first replacement.

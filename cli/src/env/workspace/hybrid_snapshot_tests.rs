@@ -96,7 +96,27 @@ async fn replacement_preserves_source_and_policy_edits_and_missing_files() {
     tokio::fs::write(&source, "original").await.unwrap();
     tokio::fs::write(&workspace, "policy").await.unwrap();
     let target = crate::persist::OutputPath::new(&dir, &source).unwrap();
-    let replace = |policy| replace_sealed_file(target.clone(), b"sealed", "original", policy);
+    // A pre-staging check alone would still publish after this veto.
+    let staged_dir = dir.clone();
+    let err = replace_sealed_file(target.clone(), b"sealed", "original", None, move || {
+        for entry in std::fs::read_dir(&staged_dir)? {
+            if entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".shine-write-")
+            {
+                anyhow::bail!("policy changed after staging");
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("policy changed after staging"));
+    assert_file_contents(&source, "original").await;
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let replace =
+        |policy| replace_sealed_file(target.clone(), b"sealed", "original", policy, || Ok(()));
     tokio::fs::write(&workspace, "edited policy").await.unwrap();
     assert!(replace(Some((&workspace, "policy"))).await.is_err());
     assert_file_contents(&source, "original").await;
@@ -155,7 +175,8 @@ async fn seal_rejects_linked_sources_before_updating_any_file() {
                 crate::persist::OutputPath::new(&dir, &linked).unwrap(),
                 b"sealed",
                 original,
-                None
+                None,
+                || Ok(())
             )
             .await
             .is_err()

@@ -5,8 +5,9 @@
 
 ## Decision
 
-Local workspace run, seal, and export read `shine.config.local.toml` beside the
-selected workspace once. Only `hybrid_decrypt_backend` is accepted; absence inherits
+Local workspace run, seal, and export select the preference once from `shine.config.local.toml`
+beside the selected workspace. [Sealing](0208-workspace-encryption-owner.md) rechecks the
+input without switching backends. Only `hybrid_decrypt_backend` is accepted; absence inherits
 the global preference, while invalid content fails. Shared `shine.config.toml`
 continues to exclude this field. The personal file is ignored by Git and is trusted
 as local project input, without a new approval prompt. Git ignore is not a security

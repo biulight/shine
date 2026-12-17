@@ -229,7 +229,7 @@ pub(crate) fn check_git(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct PathLocks(Vec<File>);
+pub(crate) struct PathLocks(Vec<(PathBuf, File)>);
 impl PathLocks {
     pub fn acquire(
         state: &Path,
@@ -258,14 +258,23 @@ impl PathLocks {
             let file = platform::lock_file(&path)?;
             file.try_lock()
                 .context("another Shine file-group operation is active; retry when it finishes")?;
-            files.push(file);
+            files.push((path, file));
         }
         Ok(Self(files))
+    }
+    pub fn verify(&self) -> Result<()> {
+        for (path, file) in &self.0 {
+            ensure!(
+                platform::path_identity(path)? == platform::identity(file)?,
+                "file-group lock changed; retry"
+            );
+        }
+        Ok(())
     }
 }
 impl Drop for PathLocks {
     fn drop(&mut self) {
-        for file in &self.0 {
+        for (_, file) in &self.0 {
             let _ = file.unlock();
         }
     }
@@ -419,12 +428,13 @@ impl Drop for Materialized {
     }
 }
 
-pub(crate) async fn write_cipher(
+pub(crate) fn write_cipher(
     state: &Path,
     root: &Path,
     path: &Path,
     bytes: &[u8],
     previous: Option<CapturedFile>,
+    verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let output = OutputPath::new(state, path)?;
     let mut parents = Materialized::new(state, root);
@@ -434,14 +444,27 @@ pub(crate) async fn write_cipher(
         .context("parent required")?
         .join(format!(".shine-cipher-{}", uuid::Uuid::new_v4()));
     let mut staged = None;
-    let result = async {
-        use std::io::Write;
+    let result = (|| {
+        use std::io::{Seek, Write};
         output.verify()?;
         let mut file = platform::create_private(&temp)?;
         staged = Some(platform::identity(&file)?);
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
+        verify()?;
+        // Git inspection can wait. Identity alone misses an in-place edit.
+        // Compare through the original handle without allocating a second ciphertext.
+        file.rewind()?;
+        let mut buffer = [0; 8192];
+        for expected in bytes.chunks(buffer.len()) {
+            let chunk = &mut buffer[..expected.len()];
+            file.read_exact(chunk)?;
+            ensure!(chunk == expected, "ciphertext staging file changed");
+        }
+        ensure!(
+            file.metadata()?.len() == bytes.len() as u64,
+            "ciphertext staging file changed"
+        );
         verify_optional(root, path, previous.as_ref(), MAX_CIPHER)?;
         let replacing = previous.is_some();
         // MoveFileExW cannot replace an open destination, even when its snapshot handle
@@ -453,15 +476,14 @@ pub(crate) async fn write_cipher(
             Some(platform::path_identity(&temp)?) == staged,
             "ciphertext staging file changed"
         );
-        if replacing {
-            crate::persist::replace_synced(&temp, path, true).await?;
-        } else {
-            platform::publish_new(&temp, path)?;
-        }
-        platform::sync_cipher_parents(root, path)?;
+        drop(file);
+        // No await between verification and publication: cancellation cannot
+        // drop the path locks while a queued replacement is still pending.
+        platform::publish_cipher(&temp, path, replacing)?;
+        platform::sync_cipher_parents(root, path)
+            .context("ciphertext published but directory sync failed")?;
         Ok::<_, anyhow::Error>(())
-    }
-    .await;
+    })();
     if output.verify().is_ok() && staged.is_some() && platform::path_identity(&temp).ok() == staged
     {
         let _ = fs::remove_file(&temp);

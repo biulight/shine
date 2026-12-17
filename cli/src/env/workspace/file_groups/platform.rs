@@ -30,8 +30,10 @@ pub(crate) async fn prepare<T>(future: impl std::future::Future<Output = Result<
         }
     };
     tokio::select! {
-        result = future => result,
+        // A pending signal must win when preparation resumes between files.
+        biased;
         _ = cancelled => bail!("file-group preparation interrupted; inspect any reported cleanup failures before retrying"),
+        result = future => result,
     }
 }
 
@@ -42,7 +44,7 @@ mod windows;
 pub(crate) use windows::{
     Identity, command_status, create_private, directory_identity, identity, is_link,
     lock_directory, lock_file, open_directory, open_read, path_identity, private_directory,
-    publish_new, sync_cipher_parents, verify_acl,
+    publish_cipher, publish_new, sync_cipher_parents, verify_acl,
 };
 
 #[cfg(unix)]
@@ -176,6 +178,16 @@ pub(crate) fn path_key(path: &Path) -> Vec<u8> {
         .nfd()
         .collect::<String>()
         .into_bytes()
+}
+
+#[cfg(unix)]
+pub(crate) fn publish_cipher(temp: &Path, path: &Path, replace: bool) -> Result<()> {
+    if replace {
+        fs::rename(temp, path)?;
+        Ok(())
+    } else {
+        publish_new(temp, path)
+    }
 }
 
 #[cfg(unix)]

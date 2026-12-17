@@ -96,11 +96,16 @@ impl Selection {
         Ok(locks)
     }
 
-    async fn load(workspace: Option<&Path>, mode: Option<&str>, groups: &[String]) -> Result<Self> {
+    fn resolve_workspace(workspace: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
         let path = find_workspace_optional(workspace)?.context("workspace required")?;
         // Canonicalize only the workspace parent, so linked workspace files remain visible.
         let root = fs::canonicalize(path.parent().context("workspace parent required")?)?;
         let workspace_path = root.join(path.file_name().context("workspace filename required")?);
+        Ok((root, workspace_path))
+    }
+
+    async fn load(workspace: Option<&Path>, mode: Option<&str>, groups: &[String]) -> Result<Self> {
+        let (root, workspace_path) = Self::resolve_workspace(workspace)?;
         check_path(&root, &workspace_path)?;
         let workspace_bytes = fs::read_to_string(&workspace_path)?;
         let workspace = parse_workspace(&workspace_path, &workspace_bytes)?;
@@ -169,11 +174,20 @@ impl Selection {
     }
 
     fn verify(&self) -> Result<()> {
+        self.verify_workspace()?;
+        self.verify_mappings()
+    }
+
+    fn verify_workspace(&self) -> Result<()> {
         check_path(&self.root, &self.workspace_path)?;
         ensure!(
             fs::read_to_string(&self.workspace_path)? == self.workspace_bytes,
             "workspace changed during file-group operation"
         );
+        Ok(())
+    }
+
+    fn verify_mappings(&self) -> Result<()> {
         for (source, target) in &self.mappings {
             check_path(&self.root, source)?;
             check_path(&self.root, target)?;
@@ -247,13 +261,15 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
     if command.dry_run {
         return Ok(());
     }
-    let _locks = selected.lock_outputs(
+    let locks = selected.lock_outputs(
         config.shine_dir(),
         FileGroupOperation::Seal,
         command.remove_plaintext,
     )?;
     selected.preflight(FileGroupOperation::Seal)?;
-    let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
+    let effective = config.workspace_settings(&selected.workspace_path).await?;
+    let (mut config, preference) =
+        local_cache::capture_preference(effective, &selected.workspace_path).await?;
     let mut recipients = resolve_seal_encryption(
         command.backend.as_deref(),
         &command.recipients,
@@ -261,6 +277,21 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         &config,
     )?
     .context("file sealing requires encryption recipients")?;
+    let uses_preference = command.remove_plaintext && recipients.backend() == BackendKind::Hybrid;
+    let verify_policy = |config: &Config| -> Result<()> {
+        ensure!(
+            Selection::resolve_workspace(command.workspace.as_deref())?.1
+                == selected.workspace_path,
+            "workspace selection changed during file-group sealing; retry"
+        );
+        // Git inspection may have blocked since the previous workspace read.
+        selected.verify_workspace()?;
+        config.verify_loaded_inputs("file-group sealing")?;
+        if uses_preference {
+            preference.verify()?;
+        }
+        locks.verify()
+    };
     let mut plain = Vec::new();
     let mut previous = Vec::new();
     let mut cipher_total = 0;
@@ -305,31 +336,29 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         validate_cipher(value.as_bytes())?;
         encrypted.push(value);
     }
-    selected.verify()?;
+    selected.verify_mappings()?;
+    verify_policy(&config)?;
     for file in &plain {
         file.verify(&selected.root)?;
     }
     for (index, (source, _)) in selected.mappings.iter().enumerate() {
-        let result = async {
-            selected.verify()?;
-            plain[index].verify(&selected.root)?;
-            filesystem::verify_optional(
-                &selected.root,
-                source,
-                previous[index].as_ref(),
-                MAX_CIPHER,
-            )?;
-            filesystem::write_cipher(
-                config.shine_dir(),
-                &selected.root,
-                source,
-                encrypted[index].as_bytes(),
-                previous[index].take(),
-            )
-            .await
+        // Give prepare a cancellation point between synchronous publications.
+        if index != 0 {
+            tokio::task::yield_now().await;
         }
-        .await;
-        result.with_context(|| format!("sealing stopped: {index} completed; {} and later files not confirmed; plaintext retained", source.display()))?;
+        let result = filesystem::write_cipher(
+            config.shine_dir(),
+            &selected.root,
+            source,
+            encrypted[index].as_bytes(),
+            previous[index].take(),
+            || {
+                selected.verify_mappings()?;
+                plain[index].verify(&selected.root)?;
+                verify_policy(&config)
+            },
+        );
+        result.with_context(|| format!("sealing stopped: {index} completed; {} and later files not confirmed; plaintext retained", escape_controls(&source.display().to_string())))?;
         println!("Sealed {}", escape_controls(&source.display().to_string()));
     }
     if command.remove_plaintext {
@@ -339,8 +368,15 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
             secret::hybrid::select_for_batch(&mut config).await?;
         }
         let mut written = Vec::new();
-        for ((source, _), expected) in selected.mappings.iter().zip(&plain) {
+        for (((source, _), expected), ciphertext) in
+            selected.mappings.iter().zip(&plain).zip(&encrypted)
+        {
+            verify_policy(&config)?;
             let file = CapturedFile::read(&selected.root, source, MAX_CIPHER)?;
+            ensure!(
+                file.bytes.as_slice() == ciphertext.as_bytes(),
+                "published ciphertext changed before verification; plaintext retained"
+            );
             let text = validate_cipher(&file.bytes)?;
             let decoded = secret::decrypt_bytes(text, &config, MAX_FILE)
                 .await
@@ -359,19 +395,20 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         }
         for (removed, file) in plain.iter().enumerate() {
             let result = (|| {
-                selected.verify()?;
+                selected.verify_mappings()?;
                 for written in &written {
                     written.verify(&selected.root)?;
                 }
-                file.verify(&selected.root)?;
                 crate::persist::OutputPath::new(config.shine_dir(), &file.path)?;
+                verify_policy(&config)?;
+                file.verify(&selected.root)?;
                 fs::remove_file(&file.path)?;
                 Ok::<_, anyhow::Error>(())
             })();
             result.with_context(|| {
                 format!(
                     "plaintext cleanup stopped: {removed} removed; {} and later files retained",
-                    file.path.display()
+                    escape_controls(&file.path.display().to_string())
                 )
             })?;
             println!(

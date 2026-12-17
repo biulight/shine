@@ -7,6 +7,7 @@ use super::{
     resolve_sources, secret, value,
 };
 use crate::persist::OutputPath;
+use std::sync::Arc;
 
 const MISSING_RECIPIENTS: &str = "recipients are required; pass --recipient/--backend, set env.encryption in shine.workspace.toml, or set gpg_recipients/age_recipients";
 
@@ -61,15 +62,17 @@ pub async fn handle_seal(
     }
     let lock = acquire_seal_lock(lock_scope, &lock_target)?;
     lock_target.verify()?;
-    let local_config = match &workspace_path {
-        Some(path) => local_cache::load_config(config, path).await?,
-        None => {
-            config
-                .workspace_settings(&absolute_from_current(lock_scope)?)
-                .await?
+    let local_config = config
+        .workspace_settings(&absolute_from_current(lock_scope)?)
+        .await?;
+    let (local_config, preference) = match &workspace_path {
+        Some(path) => {
+            let (config, preference) = local_cache::capture_preference(local_config, path).await?;
+            (config, Some(preference))
         }
+        None => (local_config, None),
     };
-    let config = &local_config;
+    let config = Arc::new(local_config);
     let workspace_snapshot = match &workspace_path {
         Some(path) => Some(tokio::fs::read_to_string(path).await?),
         None => None,
@@ -85,7 +88,7 @@ pub async fn handle_seal(
         workspace
             .as_ref()
             .map(|workspace| &workspace.env.encryption),
-        config,
+        &config,
     )?;
 
     let candidates = if let Some(file) = file {
@@ -129,6 +132,7 @@ pub async fn handle_seal(
     let captured = capture_sources(&files).await?;
     let mut contains_secrets = false;
     let mut needs_decryption = false;
+    let mut uses_preference = false;
     for (path, contents) in &captured {
         let source = parse_source(
             path,
@@ -138,10 +142,11 @@ pub async fn handle_seal(
         )?;
         contains_secrets |= !source.secret.is_empty();
         needs_decryption |= source.has_payload();
-        secret::review_identities(config, std::iter::once(source.payload.data.as_str()))?;
+        secret::review_identities(&config, std::iter::once(source.payload.data.as_str()))?;
         if let (BackendKind::Hybrid, encoded) =
             secret::parse_tagged_ciphertext(&source.payload.data)
         {
+            uses_preference = true;
             secret::hybrid::validate(encoded).with_context(|| {
                 format!(
                     "checking hybrid payload in {}",
@@ -168,9 +173,33 @@ pub async fn handle_seal(
     if contains_secrets && let Some(EncryptRecipients::Age(recipients)) = &encryption {
         secret::preflight_age_recipients(recipients).await?;
     }
+    // Keep the held lock alive through the blocking publication task, including
+    // its second check after the private staging file has been synced.
+    let discover = workspace_arg.is_none();
+    let selected = workspace_path.clone();
+    let inputs = Arc::clone(&config);
+    let verify = Arc::new(move || -> Result<()> {
+        if discover {
+            anyhow::ensure!(
+                find_workspace_optional(None)? == selected,
+                "workspace selection changed during sealing; retry"
+            );
+        }
+        inputs.verify_loaded_inputs("sealing")?;
+        if let Some(preference) = preference.as_ref().filter(|_| uses_preference) {
+            preference.verify()?;
+        }
+        lock_target.verify()?;
+        crate::persist::check_lock_file(&lock_target.resolved, "seal")?;
+        anyhow::ensure!(
+            same_file::Handle::from_path(&lock_target.resolved)? == lock,
+            "seal lock changed; source not updated; retry"
+        );
+        Ok(())
+    });
     for (completed, ((path, contents), target)) in captured.iter().zip(targets).enumerate() {
         let result = async {
-            lock_target.verify()?;
+            verify()?;
             target.verify()?;
             if let Some((path, original)) =
                 workspace_path.as_deref().zip(workspace_snapshot.as_deref())
@@ -180,22 +209,19 @@ pub async fn handle_seal(
             let contents = contents
                 .as_deref()
                 .context("source disappeared before sealing")?;
-            let updated = prepare_sealed_file(path, contents, config, encryption.as_ref()).await?;
-            lock_target.verify()?;
-            anyhow::ensure!(
-                same_file::Handle::from_path(&lock_target.resolved)? == lock,
-                "seal lock changed; source not updated; retry"
-            );
+            let updated = prepare_sealed_file(path, contents, &config, encryption.as_ref()).await?;
+            let verify = Arc::clone(&verify);
             replace_sealed_file(
                 target,
                 updated.as_bytes(),
                 contents,
                 workspace_path.as_deref().zip(workspace_snapshot.as_deref()),
+                move || verify(),
             )
             .await
         }
         .await;
-        result.with_context(|| format!("sealing stopped: {completed} completed, current file {} not updated, {} unprocessed; retry after resolving the error", path.display(), captured.len() - completed - 1))?;
+        result.with_context(|| format!("sealing stopped: {completed} completed, current file {} not confirmed, {} unprocessed; check the current file before retrying", crate::output::escape_controls(&path.display().to_string()), captured.len() - completed - 1))?;
         println!(
             "sealed {}",
             crate::output::escape_controls(&path.display().to_string())
@@ -427,6 +453,7 @@ pub(super) async fn replace_sealed_file(
     contents: &[u8],
     original: &str,
     workspace: Option<(&Path, &str)>,
+    verify: impl Fn() -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let workspace =
         workspace.map(|(path, bytes)| (path.to_owned(), Zeroizing::new(bytes.to_owned())));
@@ -438,6 +465,7 @@ pub(super) async fn replace_sealed_file(
         true,
         true,
         move || {
+            verify()?;
             target.verify()?;
             if let Some((path, original)) = &workspace {
                 verify_snapshot(path, original)?;
