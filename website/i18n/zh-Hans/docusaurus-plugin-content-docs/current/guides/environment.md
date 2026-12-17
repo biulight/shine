@@ -423,7 +423,12 @@ shine env secret identity init --phone --label "Work Mac" --transport adb --adb-
 配对中断时，按插件文档使用 `setup --resume` 或 `setup --cleanup`，不要另起一次配对代替恢复。
 
 指纹确认成功后，Shine 将身份路径加入用户的全局 `age_identities`。配对和 `shine env secret identity list`
-使用用户设置。若配对成功但保存配置失败，按 Shine 输出的配置手工补充即可，已有配对仍然有效。
+使用用户设置。
+
+若配对成功后 Shine 无法重新读取或保存配置，配对仍然有效，无需重新配对。
+打开最新的用户 `config.toml`，保留所有已有身份。若之前依赖隐式默认身份 `age/identity.txt`，
+先把它的绝对路径列在首位。若顶层 `age_identities` 数组中还没有手机身份路径，
+将 Shine 输出的路径连同引号一起追加到数组中，再运行 `shine env secret identity list` 核对接收者。
 
 该命令不会修改 `secret_backend` 或添加接收者。将输出的接收者和验证过的恢复接收者
 加入项目的 `shine.workspace.toml`：

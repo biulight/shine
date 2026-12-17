@@ -5,7 +5,7 @@
 use crate::commands::PhoneRecipientType;
 use anyhow::{Context, Result, bail};
 use bech32::{Hrp, primitives::decode::CheckedHrpstring};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,11 +34,6 @@ struct PhoneSetupResult {
     schema_version: u16,
     identity_path: PathBuf,
     recipient: String,
-}
-
-#[derive(Serialize)]
-struct ManualAgeIdentities<'a> {
-    age_identities: &'a [String],
 }
 
 pub async fn handle_phone_identity_init(
@@ -76,22 +71,32 @@ pub async fn handle_phone_identity_init(
     let identity_value = result
         .identity_path
         .to_str()
-        .context("phone identity path is not valid Unicode")?
-        .to_owned();
-    let mut global = Config::load_global_runtime_for_dry_run().await?;
-    add_age_identity_path(&mut global, &result.identity_path, identity_value);
-    if let Err(error) = global.save().await {
-        let manual = toml::to_string(&ManualAgeIdentities {
-            age_identities: &global.age_identities,
-        })
-        .unwrap_or_else(|_| "age_identities = [\"<phone identity path>\"]\n".to_string());
-        eprintln!(
-            "Phone pairing succeeded, but Shine could not update {}. The pairing remains active; do not start another setup. Add this to the global config manually:\n\n{}",
-            escape_controls(&path_display::format(global.config_path())),
-            manual.trim_end()
-        );
-        return Err(error).context("saving the phone identity in global Shine config");
-    }
+        .context("phone identity path is not valid Unicode")?;
+    // Even a freshly reloaded list can go stale while waiting for the save lock.
+    // Pairing is complete, so the generic config retry advice is unsafe here.
+    let recovery = |action: &str| {
+        anyhow::anyhow!(
+            "Phone pairing succeeded, but Shine could not {action} {}. \
+             The pairing remains active; do not start another setup. \
+             Check the current config and fix any errors. Keep existing identities. \
+             If you use the implicit default identity, list its absolute path first. \
+             Append this TOML string to the top-level age_identities array if missing:\n\n{}",
+            escape_controls(&path_display::format(config.config_path())),
+            toml::Value::String(identity_value.to_owned()),
+        )
+    };
+    let mut global = Config::load_global_runtime_for_dry_run()
+        .await
+        .map_err(|_| recovery("reload"))?;
+    add_age_identity_path(
+        &mut global,
+        &result.identity_path,
+        identity_value.to_owned(),
+    );
+    global
+        .save()
+        .await
+        .map_err(|_| recovery("save changes to"))?;
 
     println!(
         "{}",
@@ -526,19 +531,14 @@ fn validate_phone_recipient(recipient: &str, recipient_type: PhoneRecipientType)
 }
 
 fn add_age_identity_path(config: &mut Config, path: &Path, value: String) {
-    if config.age_identity.is_none() && config.age_identities.is_empty() {
-        let implicit = config
-            .resolved_age_identities()
-            .into_iter()
-            .filter_map(|existing| existing.to_str().map(str::to_owned))
-            .collect::<Vec<_>>();
-        config.age_identities.extend(implicit);
-    }
-    if !config
-        .resolved_age_identities()
-        .iter()
-        .any(|item| item == path)
+    let current = config.resolved_age_identities();
+    // Appending the first explicit path would otherwise disable the implicit default.
+    if !config.has_explicit_age_identities()
+        && let Some(default) = current.first().and_then(|path| path.to_str())
     {
+        config.age_identities.push(default.to_owned());
+    }
+    if !current.iter().any(|item| item == path) {
         config.age_identities.push(value);
     }
 }
@@ -1108,7 +1108,6 @@ printf '%s\n' '{}'
     async fn adding_phone_identity_preserves_implicit_default_identity() {
         let dir =
             std::env::temp_dir().join(format!("shine-phone-identity-{}", uuid::Uuid::new_v4()));
-        let mut config = Config::new_for_test(&dir);
         let default_path = dir.join("age").join("identity.txt");
         let phone_path = dir.join("phone.txt");
         tokio::fs::create_dir_all(default_path.parent().unwrap())
@@ -1118,15 +1117,41 @@ printf '%s\n' '{}'
             .await
             .unwrap();
 
-        add_age_identity_path(
-            &mut config,
-            &phone_path,
-            phone_path.to_string_lossy().into_owned(),
-        );
-        assert_eq!(
-            config.resolved_age_identities(),
-            vec![default_path, phone_path]
-        );
+        let register = |config: &mut Config| {
+            add_age_identity_path(config, &phone_path, phone_path.to_str().unwrap().to_owned());
+        };
+        let default = std::slice::from_ref(&default_path);
+        for (primary, extra, prior) in [
+            (None, vec![], default),
+            (Some("  "), vec![], default),
+            (None, vec!["", "  "], default),
+            (Some(" "), vec!["\t", ""], default),
+            (
+                Some("missing"),
+                vec!["  ", "second"],
+                &[dir.join("missing"), dir.join("second")],
+            ),
+            (
+                Some(" "),
+                vec!["first", "second", "first"],
+                &[dir.join("first"), dir.join("second")],
+            ),
+        ] {
+            let mut config = Config::new_for_test(&dir);
+            config.age_identity = primary.map(str::to_owned);
+            config.age_identities = extra.into_iter().map(str::to_owned).collect();
+            let mut expected = prior.to_vec();
+            expected.push(phone_path.clone());
+            register(&mut config);
+            assert_eq!(config.resolved_age_identities(), expected);
+            let saved = config.age_identities.clone();
+            register(&mut config);
+            assert_eq!(config.age_identities, saved);
+        }
+        tokio::fs::remove_file(default_path).await.unwrap();
+        let mut config = Config::new_for_test(&dir);
+        register(&mut config);
+        assert_eq!(config.resolved_age_identities(), [phone_path]);
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 

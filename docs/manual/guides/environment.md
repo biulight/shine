@@ -456,8 +456,13 @@ or a discovery error, resolve it before retrying. Do not start another pairing t
 interrupted setup; follow the plugin's `setup --resume` or `setup --cleanup` instructions.
 
 After fingerprint confirmation, Shine adds the identity path to the user's global `age_identities`.
-Pairing and `shine env secret identity list` use user settings. If pairing succeeds but
-saving configuration fails, apply the configuration printed by Shine. The pairing remains active.
+Pairing and `shine env secret identity list` use user settings.
+
+If pairing succeeds but Shine cannot reload or save the configuration, the pairing remains
+active. Do not pair again. Open the latest user `config.toml` and keep all existing identities.
+If you rely on the implicit default `age/identity.txt`, list its absolute path first.
+Append the quoted path Shine printed to the top-level `age_identities` array if missing,
+then verify the recipient with `shine env secret identity list`.
 
 The command does not change `secret_backend` or add recipients. Put the printed recipient and your
 verified recovery recipient in the project's `shine.workspace.toml`:

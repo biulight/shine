@@ -65,8 +65,22 @@ printf '%s\n' "$PHONE_TEST_JSON"
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn run(&self, extra: &[&str], fail: bool, recipient: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_shine"))
+    fn edit_config_during_setup(&self, edit: &str) {
+        self.script(
+            "age-plugin-phone",
+            &format!(
+                r#"printf '%s\n' "$@" >> "$PHONE_TEST_ARGS"
+printf x >> "$PHONE_TEST_CALLS"
+printf '%s' {} > "$SHINE_CONFIG_DIR/config.toml" || exit 12
+printf '%s\n' "$PHONE_TEST_JSON""#,
+                shine_core::shell_quote::posix_single_quote(edit)
+            ),
+        );
+    }
+
+    fn setup_command(&self, extra: &[&str], fail: bool, recipient: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
+        command
             .args(["env", "secret", "identity", "init", "--phone"])
             .args(extra)
             .current_dir(self.root.join("project"))
@@ -85,9 +99,12 @@ printf '%s\n' "$PHONE_TEST_JSON"
                 })
                 .to_string(),
             )
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, extra: &[&str], fail: bool, recipient: &str) -> Output {
+        self.setup_command(extra, fail, recipient).output().unwrap()
     }
 
     fn paired_args(&self, extra: &[&str]) -> String {
@@ -136,6 +153,27 @@ fn macos_phone_cli_appends_stub_and_preserves_existing_configuration() {
 }
 
 #[test]
+fn f08_phone_pairing_preserves_default_after_blank_user_entries() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("state/config.toml");
+    let initial = format!(
+        "age_identity = '  '\nage_identities = ['', ' ']\n{}",
+        fixture.original_config
+    );
+    fs::write(&config, &initial).unwrap();
+    fixture.paired_args(&["--label", "Work Mac"]);
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    let mut expected: toml::Value = toml::from_str(&initial).unwrap();
+    for path in ["state/age/identity.txt", "phone identity.txt"] {
+        expected["age_identities"]
+            .as_array_mut()
+            .unwrap()
+            .push(toml::Value::try_from(fixture.root.join(path)).unwrap());
+    }
+    assert_eq!(saved, expected);
+}
+
+#[test]
 fn macos_phone_cli_resolves_default_label_and_forwards_explicit_transport() {
     let fixture = Fixture::new();
     let args = fixture.paired_args(&["--transport", "adb", "--adb-serial", "device serial"]);
@@ -162,9 +200,130 @@ fn macos_phone_cli_failure_never_retries_or_updates_config() {
         let fixture = Fixture::new();
         let output = fixture.run(&["--label", "Work Mac"], fail, recipient);
         assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("pairing remains active"));
         assert_eq!(fs::read_to_string(fixture.root.join("calls")).unwrap(), "x");
         fixture.assert_config_unchanged();
     }
+}
+
+#[test]
+fn phone_pairing_reports_manual_recovery_when_config_reload_fails() {
+    for edit in [
+        "age_identities = [\"PRIVATE_CANARY\"",
+        "hybrid_decrypt_backend = \"PRIVATE_CANARY\"",
+    ] {
+        let fixture = Fixture::new();
+        let config = fixture.root.join("state/config.toml");
+        fs::write(&config, "age_identities = ['old-identity']\n").unwrap();
+        let stub = fixture.root.join("phone identity.txt");
+        let before = fs::read(&stub).unwrap();
+        fixture.edit_config_during_setup(edit);
+        let output = fixture.run(&["--label", "Work Mac"], false, TAG);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read(fixture.root.join("calls")).unwrap(), b"x");
+        assert_eq!(fs::read_to_string(&config).unwrap(), edit);
+        assert_eq!(fs::read(&stub).unwrap(), before);
+        assert!(!fixture.root.join("state/.config.toml.shine.lock").exists());
+
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("pairing remains active; do not start another setup"));
+        assert!(stderr.contains("config.toml") && stderr.contains("age_identities"));
+        assert!(stderr.contains("default identity"));
+        assert!(!stderr.to_ascii_lowercase().contains("private_canary"));
+        assert!(!stderr.contains("old-identity") && !stderr.contains("AGE-PLUGIN-PHONE-"));
+        let (_, value) = stderr.split_once("\n\n").unwrap();
+        let snippet: toml::Table = format!("path = {value}").parse().unwrap();
+        assert_eq!(snippet["path"].as_str(), stub.to_str());
+    }
+}
+
+#[test]
+fn phone_pairing_preserves_identity_added_while_waiting_for_the_save_lock() {
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let state = fixture.root.join("state");
+    let config = state.join("config.toml");
+    let stub = fixture.root.join("phone identity.txt");
+    let before = fs::read(&stub).unwrap();
+    fs::write(
+        &config,
+        "schema_version=2\nage_identities = ['old-identity']\n",
+    )
+    .unwrap();
+    let lock_path = state.join(".config.toml.shine.lock");
+    let lock = fs::File::create_new(&lock_path).unwrap();
+    lock.try_lock().unwrap();
+    let mut child = fixture
+        .setup_command(&["--label", "Work Mac"], false, TAG)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // The CLI opens this lock only after reloading the user configuration.
+    // Observe that exact file in the child instead of guessing when setup finished.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let opened = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &child.id().to_string(), "-Ff", "--"])
+            .arg(&lock_path)
+            .output()
+            .unwrap();
+        if opened.status.success() && !opened.stdout.is_empty() {
+            break;
+        }
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let result = child.wait_with_output().unwrap();
+            panic!("CLI did not open the held configuration lock: {opened:?} {result:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let edit = "schema_version=2\nage_identities = ['old-identity', 'concurrent']\n";
+    fs::write(&config, edit).unwrap();
+    drop(lock);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read_to_string(&config).unwrap(), edit);
+    assert_eq!(fs::read(&stub).unwrap(), before);
+    assert_eq!(fs::read(fixture.root.join("calls")).unwrap(), b"x");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("pairing remains active; do not start another setup"));
+    assert!(stderr.contains("could not save") && stderr.contains("if missing"));
+    assert!(
+        !stderr.contains("retry the command")
+            && !stderr.contains("old-identity")
+            && !stderr.contains("age_identities ="),
+        "{stderr}"
+    );
+    let (_, value) = stderr.split_once("\n\n").unwrap();
+    let repaired: toml::Table = format!("age_identities = ['old-identity', 'concurrent', {value}]")
+        .parse()
+        .unwrap();
+    assert_eq!(repaired["age_identities"][2].as_str(), stub.to_str());
+}
+
+#[test]
+fn phone_pairing_appends_to_the_configuration_edited_during_setup() {
+    let fixture = Fixture::new();
+    fixture.edit_config_during_setup("age_identities = ['concurrent']\nsecret_backend = 'age'\n");
+    fixture.paired_args(&["--label", "Work Mac"]);
+    let saved: toml::Table = fs::read_to_string(fixture.root.join("state/config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(saved["secret_backend"].as_str(), Some("age"));
+    assert_eq!(
+        saved["age_identities"],
+        toml::Value::try_from([
+            PathBuf::from("concurrent"),
+            fixture.root.join("phone identity.txt")
+        ])
+        .unwrap()
+    );
 }
 
 #[test]

@@ -1669,7 +1669,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   but it must not allocate, discover, copy, remove, or repair plugin TPM/Secure Enclave keys, replay, locator, pairing,
   or recovery state. A failed Shine config write never authorizes cleanup. Phone setup does not
   change the default secret backend or add a phone-only recipient set. Receipt paths are display-escaped;
-  stored identity paths and TOML recovery assignments preserve the original values (see
+  stored identity paths and TOML recovery strings preserve the original values. After pairing,
+  a reload or save failure must offer only the validated path to append to the current list.
+  Never suggest replacing the list or repeating setup (see
   [ADR 0075](../decisions/0075-phone-identity-setup-handoff.md)).
 - **Identity confirmation binds one invocation.** User identity paths resolve from the selected
   runtime after home expansion. Never try cwd or a project key. Review the complete affected

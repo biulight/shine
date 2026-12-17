@@ -13684,14 +13684,16 @@ fn age_preflight_diagnostics_encode_fields_without_running_tools_or_exposing_pla
 fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
     use std::os::unix::fs::PermissionsExt;
     let recipient = "age1phone1qypkk9737tsjcsj8lz7wdetr53q0yacr0kqjm6en5r62zw29mzvv99sa27n9c";
-    for save_fails in [false, true] {
+    for failure in [None, Some("reload"), Some("save")] {
         let fixture = display_path_fixture();
         let state = fixture.0.join("state");
         fs::create_dir(&state).unwrap();
         let config =
             "schema_version=2\nsecret_backend='gpg'\nage_recipients=['recovery-placeholder']\n";
         fs::write(state.join("config.toml"), config).unwrap();
-        let stub = fixture.0.join("phone\nSTUB\r\t\u{1b}\\literal.txt");
+        let stub = fixture
+            .0
+            .join("phone\nSTUB\r\t\u{1b}\\literal \"quote\" '中文'.txt");
         let contents = format!("# recipient: {recipient}\nAGE-PLUGIN-PHONE-1EXAMPLE\n");
         fs::write(&stub, &contents).unwrap();
         let bin = fixture.0.join("test-bin");
@@ -13702,16 +13704,25 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
             "recipient": recipient,
         });
         let program = bin.join("age-plugin-phone");
+        let invalid = "bad = ['PRIVATE_CANARY'";
+        let edit = if failure == Some("reload") {
+            format!(
+                "printf '%s' {} > \"$SHINE_CONFIG_DIR/config.toml\" || exit 12",
+                shine_core::shell_quote::posix_single_quote(invalid)
+            )
+        } else {
+            String::new()
+        };
         fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf 'called\\n' >> \"$SHINE_TEST_CALLS\"\nprintf '%s\\n' {}\n",
+                "#!/bin/sh\nprintf 'called\\n' >> \"$SHINE_TEST_CALLS\"\n{edit}\nprintf '%s\\n' {}\n",
                 shine_core::shell_quote::posix_single_quote(&payload.to_string())
             ),
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        if save_fails {
+        if failure == Some("save") {
             // Fail the config lock without touching plugin-owned state or depending on UID.
             fs::create_dir(state.join(".config.toml.shine.lock")).unwrap();
         }
@@ -13720,6 +13731,8 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
             .command()
             .env("PATH", &bin)
             .env("NO_COLOR", "1")
+            .env("RUST_BACKTRACE", "0")
+            .env("RUST_LIB_BACKTRACE", "0")
             .env("SHINE_TEST_CALLS", &calls)
             .args([
                 "env",
@@ -13736,32 +13749,53 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
             .unwrap();
         assert_eq!(
             output.status.code(),
-            Some(if save_fails { 1 } else { 0 }),
+            Some(if failure.is_some() { 1 } else { 0 }),
             "{output:?}"
         );
         assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
         assert_eq!(fs::read_to_string(&stub).unwrap(), contents);
         let saved = fs::read_to_string(state.join("config.toml")).unwrap();
-        let identities = if save_fails {
+        let identities = if let Some(action) = failure {
             assert!(output.stdout.is_empty());
-            assert_eq!(saved, config);
+            assert_eq!(saved, if action == "reload" { invalid } else { config });
             let stderr = String::from_utf8(output.stderr).unwrap();
-            let (notice, remaining) = stderr.split_once("\n\n").unwrap();
+            let (notice, value) = stderr.split_once("\n\n").unwrap();
+            assert!(notice.contains(&format!("could not {action}")), "{notice}");
             assert!(notice.contains("pairing remains active; do not start another setup"));
+            assert!(!stderr.contains("PRIVATE_CANARY") && !stderr.contains("retry the command"));
             assert!(
                 !notice.contains(['\r', '\t', '\u{1b}']) && !notice.contains("\nFORGED"),
                 "{notice:?}"
             );
-            let (manual, error) = remaining.split_once("\nError:").unwrap();
-            assert!(error.contains("saving the phone identity in global Shine config"));
-            manual.parse::<toml::Table>().unwrap()
+            // Use the exact printed value in a repaired config and reopen the stub in a new CLI.
+            let repaired = format!("{config}age_identities = [{value}]\n");
+            fs::write(state.join("config.toml"), &repaired).unwrap();
+            let listed = fixture
+                .command()
+                .env("PATH", &bin)
+                .env("NO_COLOR", "1")
+                .env("SHINE_TEST_CALLS", &calls)
+                .args(["env", "secret", "identity", "list"])
+                .output()
+                .unwrap();
+            assert!(
+                listed.status.success() && listed.stderr.is_empty(),
+                "{listed:?}"
+            );
+            assert!(
+                String::from_utf8(listed.stdout)
+                    .unwrap()
+                    .ends_with(&format!("  {recipient}\n"))
+            );
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
+            repaired.parse::<toml::Table>().unwrap()
         } else {
             assert!(output.stderr.is_empty());
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(!stdout.contains(['\r', '\t', '\u{1b}']), "{stdout:?}");
             assert!(!stdout.contains("\nFORGED") && !stdout.contains("\nSTUB"));
             assert!(
-                stdout.contains(r"phone\nSTUB\r\t\u{1b}\literal.txt"),
+                stdout.contains(r#"phone\nSTUB\r\t\u{1b}\literal "quote" '中文'.txt"#),
                 "{stdout}"
             );
             assert!(stdout.contains(&format!("  recipient: {recipient}\n")));
@@ -17774,6 +17808,95 @@ fn f14_unattended_identity_review_precedes_decryption_and_broker_start() {
         assert_eq!(fs::read_to_string(&file).unwrap(), settings);
         assert_eq!(fs::read_to_string(&project).unwrap(), old);
         assert!(!f.0.join("state/run/ssh").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f08_age_reads_the_same_runtime_identities_from_two_projects() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    let state = f.0.join("state");
+    let tools = f.0.join("tmp");
+    let log = f.0.join("calls");
+    let age = tools.join("age");
+    fs::write(
+        &age,
+        r#"#!/bin/sh
+echo "$1" >> "$LOG"
+if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+[ "$1" = -d ] || exit 10
+shift
+for name in $EXPECTED; do
+    [ "$1" = -i ] && [ "$2" = "$SHINE_CONFIG_DIR/$name" ] || exit 11
+    IFS= read -r marker < "$2" && [ "$marker" = "runtime-$name" ] || exit 12
+    shift 2
+done
+[ "$#" = 1 ] && [ -f "$1" ] || exit 13
+printf decrypted
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(age, fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in ["state", "project-a", "project-b"] {
+        let root = f.0.join(dir);
+        fs::create_dir_all(root.join("age")).unwrap();
+        for name in ["first", "second", "age/identity.txt"] {
+            let marker = if dir == "state" { "runtime" } else { dir };
+            fs::write(root.join(name), format!("{marker}-{name}\n")).unwrap();
+        }
+    }
+    for dir in ["project-a", "project-b"] {
+        let cwd = f.0.join(dir);
+        fs::write(cwd.join("shine.config.toml"), "[env]\n").unwrap();
+        fs::write(cwd.join("missing"), "decoy").unwrap();
+        for (settings, expected, review) in [
+            ("age_identity='first'", "first", true),
+            ("age_identities=['second','first']", "second first", true),
+            (
+                "age_identity=' first '\nage_identities=['','second','first']",
+                "first second",
+                true,
+            ),
+            (
+                "age_identity=' '\nage_identities=['']",
+                "age/identity.txt",
+                false,
+            ),
+            ("age_identities=['first','missing']", "", true),
+        ] {
+            let user = format!("schema_version=2\n{settings}\n[env]\nK='age:YQ=='\n");
+            fs::write(state.join("config.toml"), &user).unwrap();
+            let mut cmd = f.command();
+            cmd.current_dir(&cwd)
+                .env("PATH", &tools)
+                .env("LOG", &log)
+                .env("EXPECTED", expected)
+                .args(["env", "secret", "decrypt", "K"]);
+            let mut answered = false;
+            let (status, text, _) = run_terminal_review(cmd, false, |text| {
+                if !answered && text.contains("Use these identities") {
+                    assert!(!log.exists());
+                    answered = true;
+                    return Some(b"yes\n");
+                }
+                None
+            });
+            assert_eq!(answered, review, "{text}");
+            assert_eq!(status.success(), !expected.is_empty(), "{text}");
+            if expected.is_empty() {
+                assert!(
+                    text.contains("identity file not found") && !log.exists(),
+                    "{text}"
+                );
+            } else {
+                assert!(text.ends_with("decrypted"), "{text}");
+                assert_eq!(fs::read_to_string(&log).unwrap(), "--version\n-d\n");
+                fs::remove_file(&log).unwrap();
+            }
+            assert_eq!(fs::read_to_string(state.join("config.toml")).unwrap(), user);
+        }
     }
 }
 

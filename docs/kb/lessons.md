@@ -1,5 +1,21 @@
 # Lessons Learned
 
+## 2026-12-17 — Recover a paired phone without replacing concurrent identity edits
+
+An invalid edit can block reload after pairing. Even a valid reload can go stale
+while Shine waits for the save lock. The snapshot check protects the file, but
+copying a suggested replacement array could still discard another writer's identity.
+Offer only the validated stub path as a TOML string to append if missing. Suppress
+the generic retry advice because pairing already succeeded.
+
+## 2026-12-17 — Preserve the default identity when pairing a phone
+
+Blank entries in either user identity setting still allow the default file during
+decryption. Checking the raw list length before appending a phone stub dropped that
+file from the next selection. Use the same explicit path resolution for both operations.
+Check the saved list with blank entries and with a missing explicit path, which must
+never enable the default.
+
 ## 2026-12-17 — Swap the runtime while a second lock is held
 
 Keep the preset source outside two identical runtime directories. Hold the second

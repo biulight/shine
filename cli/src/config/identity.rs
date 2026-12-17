@@ -60,6 +60,10 @@ impl Config {
         )
     }
 
+    pub(crate) fn has_explicit_age_identities(&self) -> bool {
+        !self.user_identities().0.is_empty()
+    }
+
     /// Only a nonempty, fully specified historical set can be compared without
     /// probing a project path or relying on the presence of a fallback file.
     pub(super) fn project_identity_needs_review(&self, table: &toml::Table) -> bool {
