@@ -203,6 +203,208 @@ fn workspace_mirror_preflight_precedes_seal_lock_and_all_source_edits() {
     assert_eq!(fs::read_dir(mirror).unwrap().count(), 1);
 }
 
+const SEAL_AGE: &str = "backend='age'\nage_recipients=['age1test']\n";
+const SEAL_HYBRID: &str = "backend='hybrid'\nage_recipients=['age1test']\ngpg_recipients=['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA']\n";
+
+fn seal_fixture(policy: &str, source: &str) -> Fixture {
+    let f = Fixture::new();
+    fake_encryption_tools(&f);
+    f.write("state/config.toml", "schema_version=2\n");
+    f.write(
+        "outside/shine.workspace.toml",
+        &format!("[env]\nfiles=['first.toml','last.toml']\n[env.encryption]\n{policy}"),
+    );
+    f.write("outside/last.toml", source);
+    f
+}
+
+fn ordinary_seal(f: &Fixture) -> Command {
+    let mut command = f.command(false);
+    command
+        .env("PATH", f.0.join("tools"))
+        .env("SHINE_TEST_ENCRYPT_LOG", "seal")
+        .args(["env", "secret", "seal"]);
+    command
+}
+
+fn old_source() -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let data = STANDARD.encode("version=1\n[values]\nTOKEN='OLD_CANARY'\n");
+    format!("[secret]\nTOKEN=true\nNEW='NEW_CANARY'\n[payload]\ndata='{data}'\n")
+}
+
+fn seal_with_mirror_temp(f: &Fixture) -> Command {
+    let mirror = f.0.join("state/overlay");
+    fs::create_dir(&mirror).unwrap();
+    let mut cmd = ordinary_seal(f);
+    cmd.env("TMPDIR", &mirror)
+        .env("TMP", &mirror)
+        .env("TEMP", &mirror);
+    cmd
+}
+
+#[test]
+fn f09_seal_mirror_temp_rejects_before_recipient_probes_or_first_write() {
+    let source = old_source();
+    for policy in [SEAL_AGE, SEAL_HYBRID, "gpg_recipients=['test']\n"] {
+        let f = seal_fixture(policy, &source);
+        f.write("outside/first.toml", PLAIN_SOURCE);
+        let out = seal_with_mirror_temp(&f).output().unwrap();
+        assert!(!f.0.join("calls").exists(), "{policy}: {}", f.read("calls"));
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert!(!contains_plaintext(&out));
+        assert!(!f.0.join("outside/.shine-seal.lock").exists());
+        assert_eq!(f.read("outside/first.toml"), PLAIN_SOURCE);
+        assert_eq!(f.read("outside/last.toml"), source);
+        assert_eq!(fs::read_dir(f.0.join("state/overlay")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn f09_seal_standalone_checks_temp_only_for_existing_payloads() {
+    let source = old_source();
+    let f = seal_fixture("", &source);
+    fs::remove_file(f.0.join("outside/shine.workspace.toml")).unwrap();
+    let mut cmd = seal_with_mirror_temp(&f);
+    #[cfg(unix)]
+    {
+        let alias = f.0.join("alias");
+        std::os::unix::fs::symlink(f.0.join("state/overlay"), &alias).unwrap();
+        cmd.env("TMPDIR", alias);
+    }
+    cmd.args(["last.toml", "--backend", "age", "-r", "age1test"]);
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        "{out:?}"
+    );
+    assert!(!f.0.join("calls").exists());
+    assert!(!f.0.join("outside/.shine-seal.lock").exists());
+    assert_eq!(f.read("outside/last.toml"), source);
+
+    f.write(
+        "outside/last.toml",
+        "[secret]\nTOKEN='NEW_CANARY'\n[payload]\ndata='  '\n",
+    );
+    let out = cmd.output().unwrap();
+    assert!(out.status.success() && !contains_plaintext(&out), "{out:?}");
+    assert_eq!(f.read("calls"), "age version\nage version\nage encrypt\n");
+    assert!(f.read("outside/last.toml").contains("age:Y2lwaGVydGV4dA=="));
+    assert_eq!(fs::read_dir(f.0.join("state/overlay")).unwrap().count(), 0);
+}
+
+#[test]
+fn f09_seal_missing_recipients_stop_before_decrypt_prompt_or_first_write() {
+    for (policy, source) in [
+        ("backend='age'\n", old_source()),
+        ("backend='gpg'\n", "[secret]\nTOKEN=false\n".into()),
+    ] {
+        let f = seal_fixture(policy, &source);
+        f.write("outside/first.toml", PLAIN_SOURCE);
+        let out = ordinary_seal(&f).output().unwrap();
+        assert!(!f.0.join("calls").exists(), "{}", f.read("calls"));
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("recipients are required"),
+            "{out:?}"
+        );
+        assert!(!contains_plaintext(&out));
+        assert_eq!(f.read("outside/first.toml"), PLAIN_SOURCE);
+        assert_eq!(f.read("outside/last.toml"), source);
+    }
+}
+
+#[test]
+fn f09_seal_empty_age_output_keeps_pending_plaintext() {
+    let source = "[secret]\nTOKEN='NEW_CANARY'\n";
+    let f = seal_fixture(SEAL_AGE, source);
+    f.write("empty-age-encrypt", "");
+    let out = ordinary_seal(&f).output().unwrap();
+    assert_eq!(f.read("calls"), "age version\nage version\nage encrypt\n");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no ciphertext"));
+    assert!(!contains_plaintext(&out));
+    assert_eq!(f.read("outside/last.toml"), source);
+}
+
+#[test]
+fn f09_seal_rejects_malformed_hybrid_before_any_probe_or_replacement() {
+    for (policy, data, first) in [
+        (SEAL_HYBRID, "hybrid:bad", PLAIN_SOURCE.to_owned()),
+        (SEAL_AGE, "hybrid:AA==", old_source()),
+        ("gpg_recipients=['test']\n", "hybrid:", old_source()),
+    ] {
+        let last = format!("[secret]\nTOKEN=true\nNEW='NEW_CANARY'\n[payload]\ndata='{data}'\n");
+        let f = seal_fixture(policy, &last);
+        f.write("outside/first.toml", &first);
+        // The bare "hybrid:" input also occurs in backtrace symbols like hybrid::validate.
+        let out = ordinary_seal(&f)
+            .env("RUST_BACKTRACE", "0")
+            .env("RUST_LIB_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("last.toml"),
+            "{out:?}"
+        );
+        assert!(
+            stderr.contains("invalid hybrid Base64")
+                || stderr.contains("truncated hybrid envelope"),
+            "{out:?}"
+        );
+        assert!(
+            !contains_plaintext(&out) && !stderr.contains(data),
+            "{out:?}"
+        );
+        assert_eq!(f.read("outside/last.toml"), last);
+        assert_eq!(f.read("outside/first.toml"), first);
+        assert!(!f.0.join("calls").exists(), "{}", f.read("calls"));
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
+fn f09_seal_hybrid_rejects_empty_probes_and_wrappers_at_the_failing_tool() {
+    let source = old_source();
+    let calls = "gpg version\nage version\ngpg keys\ngpg probe\nage version\nage probe\ngpg decrypt\ngpg wrap\nage version\nage wrap\n";
+    for failure in ["", "gpg probe", "age probe", "gpg wrap", "age wrap"] {
+        let f = seal_fixture(SEAL_HYBRID, &source);
+        if !failure.is_empty() {
+            f.write(&format!("empty-{}", failure.replace(' ', "-")), "");
+        }
+        let out = ordinary_seal(&f).output().unwrap();
+        assert!(!contains_plaintext(&out), "{out:?}");
+        if failure.is_empty() {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(f.read("calls"), calls);
+            assert!(f.read("outside/last.toml").contains("hybrid:"));
+            // Re-seal the valid envelope through the synthetic GPG wrapper.
+            f.write(
+                "state/config.toml",
+                "schema_version=2\nhybrid_decrypt_backend='gpg'\n",
+            );
+            f.write("calls", "");
+            let resealed = ordinary_seal(&f).output().unwrap();
+            assert!(
+                resealed.status.success() && !contains_plaintext(&resealed),
+                "{resealed:?}"
+            );
+            assert_eq!(f.read("calls"), calls);
+        } else {
+            let end = calls.find(failure).unwrap() + failure.len() + 1;
+            assert_eq!(f.read("calls"), &calls[..end], "{failure}: {out:?}");
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("no ciphertext"));
+            assert_eq!(f.read("outside/last.toml"), source);
+        }
+    }
+}
+
 #[test]
 fn workspace_seal_rejects_nonregular_layers_before_rewriting_valid_sources() {
     let f = Fixture::new();
@@ -2314,10 +2516,37 @@ fn fake_encryption_tools(f: &Fixture) {
             r#"
 use std::{env, fs, io::{self, Read, Write}, path::Path, thread, time::{Duration, Instant}};
 fn main() {
-    if env::var_os("SHINE_TEST_ENCRYPT_LOG").is_some() {
+    if let Some(mode) = env::var_os("SHINE_TEST_ENCRYPT_LOG") {
         let tool = env::current_exe().unwrap();
         let dir = tool.parent().unwrap().parent().unwrap();
         let mut log = fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
+        if mode == "seal" {
+            let name = tool.file_stem().unwrap().to_str().unwrap();
+            let has = |flag: &str| env::args_os().any(|arg| arg == flag);
+            if has("--version") {
+                writeln!(log, "{name} version").unwrap();
+                println!("{}", if name == "gpg" { "2.4.0" } else { "1.3.0" });
+            } else if has("--list-keys") {
+                writeln!(log, "{name} keys").unwrap();
+                println!("pub:u:2048:1:0:0:0:::::e:\nfpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:");
+            } else if has("--decrypt") || has("-d") {
+                writeln!(log, "{name} decrypt").unwrap();
+                io::stdout().write_all(&fs::read(env::args_os().last().unwrap()).unwrap()).unwrap();
+            } else {
+                let mut input = Vec::new();
+                io::stdin().read_to_end(&mut input).unwrap();
+                let action = if input == b"shine hybrid recipient preflight v1" { "probe" }
+                    else if input.starts_with(b"shine-hybrid-key-v1:") { "wrap" } else { "encrypt" };
+                writeln!(log, "{name} {action}").unwrap();
+                if dir.join(format!("empty-{name}-{action}")).exists() { return; }
+                if action == "wrap" && name == "gpg" {
+                    io::stdout().write_all(&input).unwrap();
+                } else {
+                    print!("ciphertext");
+                }
+            }
+            return;
+        }
         let args = env::args().skip(1).collect::<Vec<_>>().join(" ");
         writeln!(log, "{} {args}", tool.file_stem().unwrap().to_str().unwrap()).unwrap();
         if args == "--version" { println!("1.3.0"); return; }

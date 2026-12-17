@@ -1,5 +1,15 @@
 # Lessons Learned
 
+## 2026-12-18 — Preflight the last old payload before sealing the first source
+
+With the system temp directory inside the mirror, ordinary seal could rewrite a plain
+source and probe recipients before a later decrypt failed. A malformed hybrid envelope
+in the last source caused the same partial write. Validate the stored tag and structure
+independently of the selected output backend. Missing recipients could also trigger an
+unnecessary decrypt. The [seal regressions](../../tests/env_configuration.rs) distinguish
+empty output from a successful hybrid probe and from an actual key wrap. A wrapper length
+check at final encoding alone cannot protect the earlier probe.
+
 ## 2026-12-18 — Check age output before adding the tag
 
 A synthetic age process consumed stdin and exited successfully without writing ciphertext.

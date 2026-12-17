@@ -2062,8 +2062,13 @@ decryption wrapper remains (ADR 0137).
 
 Ordinary source sealing checks the lock and candidate destinations against the mirror before
 creating its one exclusive lock beside the selected workspace or standalone source.
-It captures the workspace under the lock and rejects sources that alias the lock before
-capturing source contents. Hybrid sealing resolves exact GPG public encryption keys with option
+If the system temporary directory fails the output check, inspect candidate sources for old
+payloads before creating the lock. Only decryption needs that directory. Under the lock, capture
+the workspace again and reject aliases of the held lock before taking source snapshots.
+Check decryption paths, required recipients and the structure of every old hybrid envelope
+before any tool, password prompt or replacement. This includes resealing for a different
+backend. Each decrypt still checks its own temporary file.
+Hybrid sealing resolves exact GPG public encryption keys with option
 files disabled and preflights both encryption branches before decrypting old payloads.
 A fresh OS-random data key encrypts one payload;
 GPG and age wrap its versioned nonce-bound key record. The complete header and wrappers are AEAD

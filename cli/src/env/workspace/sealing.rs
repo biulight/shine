@@ -8,6 +8,8 @@ use super::{
 };
 use crate::persist::OutputPath;
 
+const MISSING_RECIPIENTS: &str = "recipients are required; pass --recipient/--backend, set env.encryption in shine.workspace.toml, or set gpg_recipients/age_recipients";
+
 pub async fn handle_seal(
     config: &Config,
     workspace_arg: Option<&Path>,
@@ -28,13 +30,32 @@ pub async fn handle_seal(
     let lock_target = OutputPath::new(state, &lock_path)?;
     // This first read only selects potential writes. Capture the authoritative policy
     // and sources under the lock, including any changes before acquisition.
-    if let Some(file) = file {
-        OutputPath::new(state, &absolute_from_current(file)?)?;
-    } else if let Some(path) = &workspace_path {
-        let text = tokio::fs::read_to_string(path).await?;
-        for path in workspace_sources(path, &parse_workspace(path, &text)?)? {
-            if path.try_exists()? {
-                OutputPath::new(state, &path)?;
+    let preliminary = if let Some(file) = file {
+        vec![absolute_from_current(file)?]
+    } else {
+        let text = tokio::fs::read_to_string(lock_scope).await?;
+        workspace_sources(lock_scope, &parse_workspace(lock_scope, &text)?)?
+    };
+    let check_temp =
+        || crate::persist::check_output_directory(state, &std::env::temp_dir(), std::iter::empty());
+    let temp = check_temp();
+    for path in &preliminary {
+        let exists = path.try_exists()?;
+        if file.is_some() || exists {
+            OutputPath::new(state, path)?;
+        }
+        if temp.is_err() && exists {
+            validate_seal_source(path)?;
+        }
+    }
+    // Only old payloads need a private decryption file. If temp is unavailable,
+    // determine whether it is a destination before creating the persistent lock.
+    if let Err(error) = temp {
+        for (path, contents) in capture_sources(&preliminary).await? {
+            if let Some(contents) = contents
+                && parse_source(&path, &contents)?.has_payload()
+            {
+                return Err(error);
             }
         }
     }
@@ -103,6 +124,7 @@ pub async fn handle_seal(
     }
     let captured = capture_sources(&files).await?;
     let mut contains_secrets = false;
+    let mut needs_decryption = false;
     for (path, contents) in &captured {
         let source = parse_source(
             path,
@@ -111,7 +133,24 @@ pub async fn handle_seal(
                 .context("source disappeared before sealing")?,
         )?;
         contains_secrets |= !source.secret.is_empty();
+        needs_decryption |= source.has_payload();
         secret::review_identities(config, std::iter::once(source.payload.data.as_str()))?;
+        if let (BackendKind::Hybrid, encoded) =
+            secret::parse_tagged_ciphertext(&source.payload.data)
+        {
+            secret::hybrid::validate(encoded).with_context(|| {
+                format!(
+                    "checking hybrid payload in {}",
+                    crate::output::escape_controls(&path.display().to_string())
+                )
+            })?;
+        }
+    }
+    if needs_decryption {
+        check_temp()?;
+    }
+    if contains_secrets {
+        encryption.as_ref().context(MISSING_RECIPIENTS)?;
     }
     if let Some(EncryptRecipients::Hybrid(recipients)) = &mut encryption {
         recipients.prepare().await?;
@@ -304,9 +343,7 @@ pub(super) async fn prepare_sealed_file(
     let encoded = if new_values.values.is_empty() {
         String::new()
     } else {
-        let encryption = encryption.context(
-            "recipients are required; pass --recipient/--backend, set env.encryption in shine.workspace.toml, or set gpg_recipients/age_recipients",
-        )?;
+        let encryption = encryption.context(MISSING_RECIPIENTS)?;
         let plaintext = Zeroizing::new(toml::to_string(&new_values)?);
         secret::encrypt_secret(plaintext.as_bytes(), encryption).await?
     };

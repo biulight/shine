@@ -11,6 +11,12 @@ pub(super) enum SealHint {
     Omit,
 }
 
+impl SourceFile {
+    pub(super) fn has_payload(&self) -> bool {
+        !self.payload.data.trim().is_empty()
+    }
+}
+
 pub(super) fn validate_sealed_source(
     path: &Path,
     source: &SourceFile,
@@ -50,7 +56,7 @@ pub(super) async fn decrypt_source_payload(
     source: &SourceFile,
     config: &Config,
 ) -> Result<SensitiveValues> {
-    if source.payload.data.trim().is_empty() {
+    if !source.has_payload() {
         return Ok(SensitiveValues::default());
     }
     let plaintext = Zeroizing::new(

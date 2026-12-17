@@ -1686,9 +1686,13 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   reinterpret stored ciphertext. Only hybrid consults the local decrypt
   preference (personal workspace override over global default for local handlers); failure or cancellation never switches backends. Parse and bound the
   envelope before any tool invocation, and authenticate both wrappers before release.
+- **Ordinary seal checks the whole selection before processing any file.** A nonblank old
+  payload requires a safe decryption temp directory. Any secret declaration requires
+  recipients before backend probes, decryption, password prompts or the first replacement.
 - **Hybrid sealing binds the complete workspace and source snapshots.** Resolve and
   preflight exact public recipients before old-payload decryption; both wrappers must
-  succeed. Hold the single seal lock beside the workspace (beside the source for a standalone seal)
+  produce nonempty output for both the probe and the data key. Hold the single seal lock
+  beside the workspace (beside the source for a standalone seal)
   from snapshot capture through private atomic replacement. Compare complete bytes immediately
   before rename. Noncooperating editor races
   in that final interval are outside the portable lock guarantee (ADR 0084).

@@ -54,10 +54,19 @@ impl Recipients {
         age::preflight_age().await?;
         self.gpg = gpg::resolve_hybrid_recipients(&self.gpg).await?;
         let probe = b"shine hybrid recipient preflight v1";
-        gpg::encrypt_hybrid_key(probe, &self.gpg).await?;
+        self.wrap_gpg(probe).await?;
         age::encrypt_age_secret_to_base64(probe, &self.age).await?;
         self.prepared = true;
         Ok(())
+    }
+
+    async fn wrap_gpg(&self, input: &[u8]) -> Result<Vec<u8>> {
+        let wrapped = gpg::encrypt_hybrid_key(input, &self.gpg).await?;
+        ensure!(
+            !wrapped.is_empty(),
+            "hybrid GPG encryption returned no ciphertext"
+        );
+        Ok(wrapped)
     }
 }
 
@@ -184,7 +193,7 @@ pub async fn encrypt(plain: &[u8], recipients: &Recipients) -> Result<String> {
     let mut wrapped = Zeroizing::new(String::from(KEY_PREFIX));
     // encode_string avoids an unprotected intermediate copy of the key.
     B64.encode_string(material.as_slice(), &mut wrapped);
-    let g = gpg::encrypt_hybrid_key(wrapped.as_bytes(), &recipients.gpg).await?;
+    let g = recipients.wrap_gpg(wrapped.as_bytes()).await?;
     let a = age::encrypt_age_secret_to_base64(wrapped.as_bytes(), &recipients.age).await?;
     let a = B64.decode(a).context("invalid age wrapper output")?;
     encode(&material[24..], nonce, &g, &a, plain)
