@@ -25,6 +25,8 @@ Version 3 workspace + explicit groups + mode → root-constrained mappings → m
 → shared path locks → captured workspace and file bytes → existing tagged binary crypto.
 Overlap checks and lock hashes share Unicode canonical-decomposition and case-folded path keys;
 this includes the workspace definition and absent mapping paths.
+Check the declared temporary directory before creating the lock directory. Keep its
+resolved destination and recheck the original spelling with the held locks during sealing.
 Git preflight reads the complete repository index as NUL-delimited paths and compares the same
 case/Unicode keys against the repository-relative target, even from a nested working directory
 or when the tracked working file has been deleted.
@@ -42,9 +44,12 @@ or automatic build writeback.
 Run and dry-run first validate every `--with` target and select its encrypted or plaintext source
 from the active config, preferring the encrypted entry. After the dry-run return, review
 explicit identities with both projects' inputs before intercepting signals or taking locks.
-Under the locks, repeat preflight and prepare file decryption. Compile workspace values when
-present and decrypt files using the Workspace preference. Resolve explicit values with the
-user preference. Run rechecks inputs and creates private absent targets with an ownership
+Under the locks, repeat preflight and capture the selected file ciphertexts. Before automatic
+hybrid selection, require at least one present source if `env.files` is nonempty. Check the
+captured sources for unsealed declarations and malformed hybrid envelopes. Freeze one choice
+for Workspace values and files. A hybrid file alone does not change the environment
+cache policy. Resolve explicit values with the user preference.
+Run rechecks inputs and creates private absent targets with an ownership
 guard. It supervises the child process group
 or Windows Job Object, cleans owned files by handle identity and owned empty directories, drops locks
 and captured inputs, then propagates the child status. Preparation cancellation drops guards.
@@ -1826,8 +1831,10 @@ project discovery. See [ADR 0208](../decisions/0208-workspace-encryption-owner.m
 
 With `--with`, keep the caller's layered Env and user decryption preference for explicit
 values. Rebuild Workspace defaults from matching user settings if a caller project was
-loaded. Share the identity decision across both views and recheck each project's
-discovery after confirmation, including an initially absent project.
+loaded. Without `--with`, local age identity selection still checks the caller's
+historical declaration without applying its Env or encryption defaults. Share the
+identity decision across both views and recheck each project's discovery and captured
+configuration after confirmation, including an initially absent project.
 
 `env/workspace.rs::handle_run` optionally loads and merges workspace environment sources, then
 adds each repeated `--with KEY[=ALIAS]` value from the active config `[env]`. Explicit values use

@@ -102,7 +102,11 @@ pub(super) fn cache_context(
     format!("sha256:{}", shine_core::digest::sha256_hex(&encoded))
 }
 
-fn validate_sources(sources: &CapturedSources) -> Result<bool> {
+pub(super) fn validate_sources(sources: &CapturedSources) -> Result<bool> {
+    // Missing layers are optional only while at least one declared source exists.
+    if !sources.is_empty() && sources.iter().all(|(_, contents)| contents.is_none()) {
+        bail!("none of the configured environment source files exist");
+    }
     let mut has_payload = false;
     for (path, contents) in sources {
         let Some(contents) = contents else { continue };

@@ -119,11 +119,31 @@ impl Config {
             paths.iter().all(|path| path.is_absolute()),
             "cannot resolve age identity relative to the runtime; set an absolute user path"
         );
-        if self.identity_review_required() || self.identity_review.get().is_some() {
+        let caller = if self.identity_review.get().is_none() {
+            self.workspace_caller_input()?
+        } else {
+            None
+        };
+        let caller_legacy = if let Some(input) = &caller
+            && !self.config_inputs.contains(input)
+        {
+            let text = input
+                .contents
+                .as_deref()
+                .context("project config disappeared; retry")?;
+            let table = toml::from_str(text)
+                .map_err(super::config_parse_error)
+                .context("checking historical identities in the calling project")?;
+            self.project_identity_needs_review(&table)
+        } else {
+            false
+        };
+        if caller_legacy || self.identity_review_required() || self.identity_review.get().is_some()
+        {
             let approved = self
                 .identity_review
                 .get_or_init(|| {
-                    self.review_identities(&paths)
+                    self.review_identities(&paths, caller_legacy, caller.as_ref())
                         .map(|()| paths.clone())
                         .map_err(|e| e.to_string())
                 })
@@ -137,8 +157,13 @@ impl Config {
         Ok(paths)
     }
 
-    fn review_identities(&self, paths: &[PathBuf]) -> Result<()> {
-        let reason = if self.legacy_project.identity {
+    fn review_identities(
+        &self,
+        paths: &[PathBuf],
+        caller_legacy: bool,
+        caller: Option<&super::ConfigInput>,
+    ) -> Result<()> {
+        let reason = if caller_legacy || self.legacy_project.identity {
             "legacy project identity settings have been ignored"
         } else {
             "relative age identity paths now use the user configuration directory"
@@ -170,6 +195,10 @@ impl Config {
             "age identity confirmation cancelled"
         );
         self.verify_loaded_inputs("identity confirmation")?;
+        ensure!(
+            self.workspace_caller_input()?.as_ref() == caller,
+            "calling project changed during identity confirmation; retry"
+        );
         ensure!(
             paths == self.resolved_age_identities(),
             "user age identities changed during confirmation; retry"

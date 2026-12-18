@@ -1,5 +1,43 @@
 # Lessons Learned
 
+## 2026-12-18 — Check environment sources before selecting a file backend
+
+A valid hybrid file in `env run` triggered `age --version` before a truncated environment
+envelope failed. With both tools available, backend selection also masked an unsealed
+declaration or a missing set of environment files. Check the same captured sources
+used for compilation. A nonempty list needs at least one present layer, which may
+contain only plaintext. File-only Workspaces can omit the list. Count the candidate
+probe separately from the version checks for individual encrypt and decrypt operations.
+
+## 2026-12-18 — Keep unknown backend values out of diagnostics
+
+Trimming and lowercasing a backend name preserved embedded control bytes from both
+CLI and TOML inputs. Report the fixed choices. For an exact stderr comparison,
+clear inherited `FORCE_COLOR` and `CLICOLOR_FORCE` as well as setting `NO_COLOR`
+so the CLI's own styling cannot mask the source of an escape sequence.
+
+## 2026-12-18 — Isolate inherited test probe controls
+
+An isolated Shine home still let the Bun probe overwrite a parent's marker and the age
+probe reject a valid fixture identity. Clear optional controls on the fixture command
+before each test supplies its own. Inject sentinel paths through a child test process
+to avoid changing parallel tests. Use a directory for the ready marker so a leaked
+rename fails before the probe enters its wait loop.
+
+## 2026-12-18 — Keep caller identity history separate from Workspace defaults
+
+Running from a nested project without `--with` skipped confirmation when that project
+had cleared the identity list. Check the caller's historical selection even when the
+parent Workspace supplies all values. The [terminal regression](../../tests/cli_dispatch.rs)
+also changes the nearest project while the prompt is open.
+
+## 2026-12-18 — Check the original temp path before file-group locking
+
+Canonicalizing `R/overlay/../temp` first allowed locking and ciphertext replacement.
+Readback then rejected the original path. Apply the same mirror check before locking
+and keep the [directory binding](../../cli/src/env/workspace/file_groups/filesystem.rs)
+through publication so a redirected alias also stops the write.
+
 ## 2026-12-18 — Change inherited recipients without touching sources
 
 An ordinary cache hit survived a change of project recipients because its key covered

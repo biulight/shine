@@ -41,7 +41,10 @@ fn main() {
   std::process::exit(env::var("PROBE_GIT_EXIT").unwrap().parse().unwrap());
  }
  if env::current_exe().unwrap().file_stem().unwrap()=="age" {
-  if let Some(log)=env::var_os("PROBE_BACKEND_LOG") { fs::write(log,"called").unwrap(); }
+  if let Some(log)=env::var_os("PROBE_BACKEND_LOG") {
+   let action=if args[0]=="--version" {"version"} else if args[0]=="-d" {"decrypt"} else {"encrypt"};
+   writeln!(fs::OpenOptions::new().append(true).create(true).open(log).unwrap(),"age {action}").unwrap();
+  }
   if args.iter().any(|a| a=="--version") { println!("1.3.0"); return; }
   if let Some(expected)=env::var_os("PROBE_IDENTITY") {
    if args[0]=="-d" {
@@ -211,6 +214,7 @@ impl Fixture {
             .env_remove("PROBE_MUTATE")
             .env_remove("PROBE_FAIL_SECOND")
             .env_remove("PROBE_BACKEND_LOG")
+            .env_remove("PROBE_IDENTITY")
             .env_remove("PROBE_AGE_TRANSPORT")
             .env_remove("PROBE_DECRYPT_LOG")
             .env_remove("PROBE_RECIPIENTS")
@@ -399,6 +403,58 @@ impl Fixture {
         fs::remove_dir(self.root.join("other")).unwrap();
     }
 }
+#[cfg(unix)]
+#[test]
+fn f06_file_group_seal_checks_declared_temp_before_locks_and_publication() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    good(f.seal(&[]));
+    let cipher = f.root.join(".secrets/test/key.enc");
+    let old = fs::read(&cipher).unwrap();
+    let plain = f.root.join(".signing/key");
+    fs::write(&plain, b"updated").unwrap();
+    let mirror = f.root.join("state/overlay");
+    let safe = f.root.join("state/temp");
+    let alias = f.root.join("alias");
+    let log = f.root.join("called");
+    fs::create_dir(&mirror).unwrap();
+    fs::create_dir(&safe).unwrap();
+    symlink(&safe, mirror.join("outside")).unwrap();
+    let command = |temp: &Path| {
+        let mut cmd = f.seal_command();
+        cmd.arg("--remove-plaintext")
+            .env("TMPDIR", temp)
+            .env("PROBE_BACKEND_LOG", &log);
+        cmd
+    };
+    for temp in [mirror.join("../temp"), mirror.join("outside")] {
+        let out = command(&temp).output().unwrap();
+        assert!(
+            !log.exists() && fs::read(&cipher).unwrap() == old,
+            "backend={}, replaced={}, {out:?}",
+            log.exists(),
+            fs::read(&cipher).unwrap() != old
+        );
+        error(out, "read-only");
+        assert_eq!(fs::read_dir(&safe).unwrap().count(), 0);
+        assert_eq!(fs::read(&plain).unwrap(), b"updated");
+    }
+    symlink(&safe, &alias).unwrap();
+    let out = f.during_seal(command(&alias), true, || {
+        fs::remove_file(&alias).unwrap();
+        symlink(&mirror, &alias).unwrap();
+    });
+    assert!(log.exists());
+    error(out, "read-only");
+    assert_eq!(fs::read(&cipher).unwrap(), old);
+    assert_eq!(fs::read(&plain).unwrap(), b"updated");
+    fs::remove_file(&alias).unwrap();
+    symlink(&safe, &alias).unwrap();
+    good(command(&alias).output().unwrap());
+    assert!(!plain.exists());
+    assert_ne!(fs::read(&cipher).unwrap(), old);
+}
+
 #[test]
 fn workspace_mirror_preflight_covers_file_group_writes_and_lock_directory() {
     for (action, from, to) in [
@@ -2487,6 +2543,7 @@ fn f09_probe_write_paths_are_opt_in_for_each_fixture() {
             "--nocapture",
         ])
         .env("SHINE_TEST_RECIPIENT_CHILD", "1")
+        .env("PROBE_IDENTITY", &existing)
         .env("PROBE_RECIPIENTS", &sink)
         .env("PROBE_BACKEND_LOG", &sink)
         .env("PROBE_AGE_TRANSPORT", &sink)
@@ -3016,6 +3073,133 @@ fn f09_standalone_seal_uses_source_parent_without_workspace_preferences() {
 }
 
 #[test]
+fn f14_workspace_without_with_keeps_gpg_independent_of_caller_identities() {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    let f = cache_fixture(false);
+    fs::write(
+        f.root.join("caller/shine.config.toml"),
+        "age_identities=[]\ngpg_recipients='unused'",
+    )
+    .unwrap();
+    let data = B64.encode(
+        [
+            &[0; 19][..],
+            b"version=1\n[values]\nTEST_ALIAS='workspace'\n",
+        ]
+        .concat(),
+    );
+    fs::write(
+        f.root.join("values.toml"),
+        format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
+    )
+    .unwrap();
+    f.cache_run();
+    assert_eq!(
+        fs::read_to_string(f.root.join("recipients")).unwrap(),
+        "gpg owner\n"
+    );
+}
+
+#[test]
+fn f14_workspace_without_with_reviews_the_caller_before_decryption() {
+    let f = policy_fixture("", "backend='age'\nage_recipients=['age1team']");
+    let identity = f.root.join("state/user.key");
+    fs::rename(f.root.join("state/age/identity.txt"), &identity).unwrap();
+    let same = format!(
+        "age_identity={}\n",
+        toml::Value::try_from(&identity).unwrap()
+    );
+    fs::write(
+        f.root.join("state/config.toml"),
+        format!("schema_version=2\n{same}"),
+    )
+    .unwrap();
+    let caller = f.root.join("caller/shine.config.toml");
+    let source = f.root.join("values.toml");
+    let original = fs::read(&source).unwrap();
+    let log = f.root.join("called");
+    let child = f.root.join("caller/child-started");
+    let run = |args: &[&str]| {
+        f.policy_command(args)
+            .env("PROBE_IDENTITY", &identity)
+            .output()
+            .unwrap()
+    };
+    let explicit = [
+        "run",
+        "--workspace",
+        "../custom.toml",
+        "--",
+        "probe",
+        "read-alias",
+    ];
+    for warm in [false, true] {
+        if warm {
+            fs::write(&caller, format!("{same}gpg_recipients='unused'")).unwrap();
+            good(run(&explicit));
+            assert!(f.cache_file("").is_file());
+            fs::remove_file(&log).unwrap();
+            fs::remove_file(&child).unwrap();
+        }
+        fs::write(
+            &caller,
+            if warm {
+                "age_identity='old'"
+            } else {
+                "age_identities=[]"
+            },
+        )
+        .unwrap();
+        for args in [
+            explicit.as_slice(),
+            &["secret", "seal", "--workspace", "../custom.toml"],
+            &[
+                "workspace",
+                "export",
+                "--workspace",
+                "../custom.toml",
+                "--format",
+                "dotenv",
+                "--mode",
+                "test",
+                "--include-secrets",
+                "--output",
+                "out.env",
+            ],
+            &[
+                "secret",
+                "seal",
+                "--workspace",
+                "../custom.toml",
+                "--file-group",
+                "signing",
+                "--remove-plaintext",
+            ],
+        ] {
+            let out = run(args);
+            assert!(
+                !log.exists() && !child.exists(),
+                "{args:?} warm={warm}: {out:?}"
+            );
+            error(out, "legacy project identity settings");
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert!(!f.root.join("caller/out.env").exists());
+            assert!(!f.root.join(".secrets/test/key.enc").exists());
+        }
+    }
+    fs::rename(
+        f.root.join("custom.toml"),
+        f.root.join("shine.workspace.toml"),
+    )
+    .unwrap();
+    error(
+        run(&["run", "--", "probe", "read-alias"]),
+        "legacy project identity settings",
+    );
+    assert!(!log.exists() && !child.exists());
+}
+
+#[test]
 fn f09_workspace_reviews_the_owner_and_explicit_execution_project_before_tools() {
     for (owner, caller) in [
         ("age_identity='old'", "[env]\nTOKEN='x'"),
@@ -3247,6 +3431,171 @@ fn f08_file_groups_read_back_with_runtime_identity_before_plaintext_removal() {
         assert_eq!(fs::read_to_string(&log).unwrap(), expected);
     }
     f.assert_exported_files();
+}
+
+fn hybrid_group_fixture() -> (Fixture, PathBuf) {
+    let f = policy_fixture("", "age_recipients=['age1workspace']");
+    fs::write(f.root.join("state/config.toml"), "schema_version=2\n").unwrap();
+    fs::create_dir_all(f.root.join(".secrets/test")).unwrap();
+    fs::remove_file(f.root.join(".signing/key")).unwrap();
+    fs::write(
+        f.root.join(".secrets/test/key.enc"),
+        hybrid_file_fixture(b"file"),
+    )
+    .unwrap();
+    let age_only = f.root.join("tools");
+    fs::create_dir(&age_only).unwrap();
+    for name in ["age", "age-plugin-phone", "probe"] {
+        fs::copy(PROBE_BINARY.0.join(exe(name)), age_only.join(exe(name))).unwrap();
+    }
+    (f, age_only)
+}
+
+fn run_hybrid_group(f: &Fixture, bin: &std::path::Path, action: &str) -> Output {
+    f.policy_command(&[
+        "run",
+        "--workspace",
+        "../custom.toml",
+        "--file-group",
+        "signing",
+        "--",
+        "probe",
+        action,
+    ])
+    .env("PATH", bin)
+    .env("PROBE_IDENTITY", f.root.join("state/age/identity.txt"))
+    .output()
+    .unwrap()
+}
+
+#[test]
+fn f09_hybrid_file_group_checks_missing_sources_before_selection() {
+    let (f, age_only) = hybrid_group_fixture();
+    let target = f.root.join(".signing/key");
+    let cipher = f.root.join(".secrets/test/key.enc");
+    let original = fs::read(&cipher).unwrap();
+    let workspace = f.root.join("custom.toml");
+    let template = fs::read_to_string(&workspace).unwrap();
+    let layers = template.replace("['values.toml']", "['missing.toml','env.{mode}.toml']");
+    let calls = f.root.join("called");
+    let child = f.root.join("caller/child-started");
+    let hybrid = layers.replace(
+        "[env.encryption]",
+        &format!("[env.encryption]\nbackend='hybrid'\ngpg_recipients=['{CACHE_GPG}']"),
+    );
+    for policy in [&layers, &hybrid] {
+        fs::write(&workspace, policy).unwrap();
+        for bin in [&age_only, &PROBE_BINARY.0] {
+            let out = run_hybrid_group(&f, bin, "read-alias");
+            assert!(!calls.exists() && out.stdout.is_empty(), "{out:?}");
+            error(out, "none of the configured environment source files exist");
+            assert!(!child.exists() && !target.exists());
+            assert_eq!(fs::read(&cipher).unwrap(), original);
+        }
+    }
+    // A preview uses only the file mappings, even with no available environment layers.
+    let preview = f
+        .policy_command(&[
+            "run",
+            "--workspace",
+            "../custom.toml",
+            "--file-group",
+            "signing",
+            "--dry-run",
+            "--",
+            "never-run",
+        ])
+        .output()
+        .unwrap();
+    good(preview);
+    assert!(!calls.exists() && !target.exists());
+
+    // A single present layer is sufficient, even without any encrypted payload.
+    fs::write(
+        f.root.join("env.test.toml"),
+        "[plain]\nTEST_ALIAS='public'\n",
+    )
+    .unwrap();
+    for policy in [&layers, &hybrid] {
+        fs::write(&workspace, policy).unwrap();
+        let out = run_hybrid_group(&f, &age_only, "read-alias");
+        assert_eq!(out.stdout, b"public\n", "{out:?}");
+        good(out);
+        assert!(child.exists() && !target.exists());
+        fs::remove_file(&child).unwrap();
+    }
+    for files in ["", "files=[]"] {
+        fs::write(&workspace, template.replace("files=['values.toml']", files)).unwrap();
+        let out = run_hybrid_group(&f, &age_only, "output");
+        assert_eq!(out.stdout, [0, 255, 10, 13, 128], "{out:?}");
+        good(out);
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn f09_hybrid_file_group_checks_environment_before_auto_selection() {
+    let (f, age_only) = hybrid_group_fixture();
+    let cipher = f.root.join(".secrets/test/key.enc");
+    let original = fs::read_to_string(&cipher).unwrap();
+    let source = f.root.join("values.toml");
+    let ordinary = fs::read(&source).unwrap();
+    let log = f.root.join("called");
+    let child = f.root.join("caller/child-started");
+    let run = |path: &std::path::Path| run_hybrid_group(&f, path, "read-alias");
+    let write_source = |data: &str| {
+        fs::write(
+            &source,
+            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
+        )
+        .unwrap();
+    };
+    let reject = |bin: &std::path::Path, reason: &str| {
+        let before = fs::read(&source).unwrap();
+        let out = run(bin);
+        assert!(
+            !log.exists(),
+            "unexpected calls: {:?}, {out:?}",
+            fs::read_to_string(&log)
+        );
+        error(out, reason);
+        assert!(!child.exists() && !f.root.join(".signing/key").exists());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read_to_string(&cipher).unwrap(), original);
+    };
+    write_source("hybrid:AA==");
+    reject(&age_only, "truncated hybrid envelope");
+    reject(&PROBE_BINARY.0, "truncated hybrid envelope");
+    fs::write(&source, "[secret]\nTEST_ALIAS='pending'\n").unwrap();
+    reject(&PROBE_BINARY.0, "not sealed");
+
+    // An ordinary age source must not decrypt before the file backend is decided.
+    fs::write(&source, ordinary).unwrap();
+    error(run(&PROBE_BINARY.0), "both hybrid backends are available");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "age version\n");
+    assert!(!child.exists() && !f.root.join(".signing/key").exists());
+    write_source(&hybrid_file_fixture(
+        b"version=1\n[values]\nTEST_ALIAS='workspace'\n",
+    ));
+    let actions = f.root.join("age-calls");
+    for (cache, expected) in [
+        ("age version\nage encrypt\n", "unwrap\nencrypt\nunwrap\n"),
+        ("", "readback\nunwrap\n"),
+    ] {
+        fs::write(&log, "").unwrap();
+        fs::write(&actions, "").unwrap();
+        let out = run(&age_only);
+        assert_eq!(out.stdout, b"workspace\n", "{out:?}");
+        good(out);
+        // One candidate check, then each tool invocation checks its executable.
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("age version\nage version\nage decrypt\n{cache}age version\nage decrypt\n")
+        );
+        assert_eq!(fs::read_to_string(&actions).unwrap(), expected);
+        assert!(child.exists() && !f.root.join(".signing/key").exists());
+        fs::remove_file(&child).unwrap();
+    }
 }
 
 #[test]

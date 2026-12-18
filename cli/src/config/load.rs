@@ -267,6 +267,21 @@ impl Config {
         Ok(config)
     }
 
+    /// Without --with, only an identity consumer needs the caller's historical
+    /// declaration. Keep it out of Workspace policy and publication inputs.
+    pub(super) fn workspace_caller_input(&self) -> Result<Option<super::ConfigInput>> {
+        if self.project_checks.is_empty()
+            || self.project_checks.iter().any(|p| p.directory.is_none())
+        {
+            // User-only view, or execution view already captured from cwd.
+            return Ok(None);
+        }
+        let Some(project) = ProjectCheck::discover(None)? else {
+            return Ok(None);
+        };
+        super::ConfigInput::capture_sync(&project.path).map(Some)
+    }
+
     pub(crate) fn verify_loaded_inputs(&self, operation: &str) -> Result<()> {
         for project in &self.project_checks {
             anyhow::ensure!(

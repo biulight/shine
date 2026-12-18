@@ -229,7 +229,10 @@ pub(crate) fn check_git(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct PathLocks(Vec<(PathBuf, File)>);
+pub(crate) struct PathLocks {
+    directory: OutputPath,
+    files: Vec<(PathBuf, File)>,
+}
 impl PathLocks {
     pub fn acquire(
         state: &Path,
@@ -237,8 +240,14 @@ impl PathLocks {
         workspace: &Path,
         mappings: &[(PathBuf, PathBuf)],
     ) -> Result<Self> {
-        let base = fs::canonicalize(std::env::temp_dir())?.join(platform::lock_directory()?);
-        let directory = OutputPath::new(state, &base)?;
+        // Keep the same declared temp path as readback, including aliases and '..'.
+        let temp = std::env::temp_dir();
+        let directory = OutputPath::new(state, &temp.join(platform::lock_directory()?))?;
+        let base = &directory.resolved;
+        ensure!(
+            base.parent() == Some(fs::canonicalize(&temp)?.as_path()),
+            "temporary directory changed; retry"
+        );
         let paths = std::iter::once(workspace).chain(
             mappings
                 .iter()
@@ -251,7 +260,7 @@ impl PathLocks {
         }
         let mut files = Vec::new();
         directory.verify()?;
-        platform::private_directory(&base)?;
+        platform::private_directory(base)?;
         for key in keys {
             let path = base.join(key);
             directory.verify()?;
@@ -260,10 +269,11 @@ impl PathLocks {
                 .context("another Shine file-group operation is active; retry when it finishes")?;
             files.push((path, file));
         }
-        Ok(Self(files))
+        Ok(Self { directory, files })
     }
     pub fn verify(&self) -> Result<()> {
-        for (path, file) in &self.0 {
+        self.directory.verify()?;
+        for (path, file) in &self.files {
             ensure!(
                 platform::path_identity(path)? == platform::identity(file)?,
                 "file-group lock changed; retry"
@@ -274,7 +284,7 @@ impl PathLocks {
 }
 impl Drop for PathLocks {
     fn drop(&mut self) {
-        for (_, file) in &self.0 {
+        for (_, file) in &self.files {
             let _ = file.unlock();
         }
     }

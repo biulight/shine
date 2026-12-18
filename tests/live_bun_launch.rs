@@ -204,6 +204,18 @@ impl Fixture {
             .env("PROBE_EXPAND", "incorrect-expanded-path")
             .env("PROBE_REAL_SHINE", env!("CARGO_BIN_EXE_shine"))
             .env("PROBE_SHINE_LOG", self.root.join("shine.log"))
+            // Only the individual test may enable probe writes, waits or overrides.
+            .env_remove("PROBE_BUN_STARTED")
+            .env_remove("PROBE_READY")
+            .env_remove("PROBE_READ_STDIN")
+            .env_remove("PROBE_STDIN_READY")
+            .env_remove("PROBE_SIGNAL")
+            .env_remove("PROBE_EXIT")
+            .env_remove("PROBE_NESTED")
+            .env_remove("PROBE_ROOT")
+            .env_remove("PROBE_GATE")
+            .env_remove("PROBE_FAIL")
+            .env_remove("PROBE_IDENTITY")
             .env("INHERITED", "retained")
             .env_remove("UNDECLARED")
             .env("ALIAS", "inherited-wrong")
@@ -322,6 +334,41 @@ fn live_bun_renders_user_env_and_injects_project_env() {
     assert!(
         output.contains("script=global-sidecar-template"),
         "{output}"
+    );
+}
+
+#[test]
+fn live_bun_probe_controls_are_opt_in() {
+    let dir =
+        Probe(std::env::temp_dir().join(format!("shine-bun-parent-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&dir.0).unwrap();
+    let started = dir.0.join("started");
+    let stdin = dir.0.join("stdin");
+    let ready = dir.0.join("ready");
+    fs::write(&started, "untouched").unwrap();
+    // A leaked PROBE_READY must fail the rename before the probe's infinite wait.
+    fs::create_dir(&ready).unwrap();
+    let case = "live_bun_empty_env_exit_codes_and_errors";
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
+        .env("PROBE_BUN_STARTED", &started)
+        .env("PROBE_READ_STDIN", "1")
+        .env("PROBE_STDIN_READY", &stdin)
+        .env("PROBE_READY", &ready)
+        .env("PROBE_EXIT", "73")
+        .output()
+        .unwrap();
+    assert_eq!(
+        (
+            fs::read_to_string(&started).unwrap(),
+            stdin.exists(),
+            ready.with_extension("pending").exists()
+        ),
+        ("untouched".into(), false, false)
+    );
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains(case),
+        "{out:?}"
     );
 }
 

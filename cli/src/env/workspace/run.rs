@@ -1,9 +1,10 @@
 //! Run for workspace environments.
 use super::{
     BTreeMap, Config, Context, OsString, Path, Result, SensitiveValues, Zeroize, bail, cache,
-    capture_sources, command_builder, compile_captured_sources, find_workspace_optional,
-    finish_command_status, local_cache, merge_broker_values, parse_workspace, preflight_sources,
-    resolve_seal_encryption, resolve_sources, secret, snapshot_for_broker, validate_mode,
+    capture_sources, command_builder, compile_captured_sources, file_groups,
+    find_workspace_optional, finish_command_status, local_cache, merge_broker_values,
+    parse_workspace, preflight_sources, resolve_seal_encryption, resolve_sources, secret,
+    snapshot_for_broker, validate_mode,
 };
 use crate::env::{StoredValue, parse_env_specs, stored_value_from_map};
 
@@ -79,13 +80,13 @@ pub async fn handle_run(
         find_workspace_optional(workspace_arg)?
     };
     let (values, override_process_env) = if let Some(workspace_path) = workspace_path {
-        let (local, preference) = local_cache::load_inputs(config, &workspace_path).await?;
+        let (mut local, preference) = local_cache::load_inputs(config, &workspace_path).await?;
         review_explicit_identities(&local, &selected)?;
         load_run_values_effective(
-            &local,
+            &mut local,
             &workspace_path,
             mode_arg,
-            false,
+            &[],
             workspace_arg,
             preference,
         )
@@ -111,10 +112,10 @@ pub async fn handle_run(
 }
 
 pub(super) async fn load_run_values_effective(
-    config: &Config,
+    config: &mut Config,
     workspace_path: &Path,
     mode_arg: Option<&str>,
-    allow_file_only: bool,
+    files: &[file_groups::filesystem::CapturedFile],
     workspace_arg: Option<&Path>,
     preference: local_cache::Preference,
 ) -> Result<(SensitiveValues, bool)> {
@@ -125,7 +126,8 @@ pub(super) async fn load_run_values_effective(
         .context("environment mode is required; pass --mode or set env.default_mode")?;
     validate_mode(mode)?;
     if workspace.env.files.is_empty() {
-        if allow_file_only {
+        if !files.is_empty() {
+            file_groups::select_file_backend(config, files, None).await?;
             return Ok((
                 SensitiveValues::default(),
                 workspace.env.override_process_env,
@@ -136,14 +138,16 @@ pub(super) async fn load_run_values_effective(
     let sources = resolve_sources(workspace_path, &workspace.env.files, mode)?;
     let captured = capture_sources(&sources).await?;
     let hybrid = preflight_sources(config, &workspace.env.encryption, &captured)?;
-    let mut effective = config.clone();
     let encryption = if hybrid {
-        local_cache::select(&mut effective, &workspace.env.encryption, &captured).await?
+        local_cache::select(config, &workspace.env.encryption, &captured).await?
     } else {
         resolve_seal_encryption(None, &[], Some(&workspace.env.encryption), config)?
     };
+    // Reuse the choice made after validating hybrid sources. Files alone may
+    // still need a choice before any ordinary cache or source decryption.
+    file_groups::select_file_backend(config, files, (!hybrid).then_some(&captured)).await?;
     let values = if hybrid && encryption.is_none() {
-        compile_captured_sources(&captured, &effective).await?
+        compile_captured_sources(&captured, config).await?
     } else {
         cache::Inputs {
             workspace: workspace_path.to_owned(),
@@ -152,7 +156,7 @@ pub(super) async fn load_run_values_effective(
             workspace_bytes,
             sources: captured,
             preference: hybrid.then_some(preference),
-            config: effective,
+            config: config.clone(),
         }
         .compile(encryption.as_ref())
         .await?

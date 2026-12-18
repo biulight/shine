@@ -14016,6 +14016,117 @@ fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
     assert!(!owner.join("key").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn f14_workspace_without_with_rechecks_caller_after_one_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    let caller = f.0.join("sub");
+    fs::create_dir(&caller).unwrap();
+    let project = caller.join("shine.config.toml");
+    let owner = f.0.join("shine.config.toml");
+    let key = f.0.join("state/user.key");
+    fs::write(&key, "user").unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        format!(
+            "schema_version=2\nage_identity={}\n",
+            toml::Value::try_from(&key).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "version=2\n[env]\ndefault_mode='dev'\nfiles=['one.toml','two.toml']\n",
+    )
+    .unwrap();
+    for name in ["one.toml", "two.toml"] {
+        fs::write(
+            f.0.join(name),
+            "version=1\n[secret]\nKEY=true\n[payload]\ndata='age:YQ=='\n",
+        )
+        .unwrap();
+    }
+    let log = f.0.join("calls");
+    let age = f.0.join("tmp/age");
+    fs::write(
+        &age,
+        r#"#!/bin/sh
+echo "$1" >> "$LOG"
+if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+[ "$1" = -d ] && [ "$2" = -i ] && [ "$3" = "$SHINE_CONFIG_DIR/user.key" ] || exit 1
+printf 'version=1\n[values]\nKEY="synthetic"\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&age, fs::Permissions::from_mode(0o700)).unwrap();
+    for case in ["deny", "edit", "nearer", "approve"] {
+        if case == "nearer" {
+            fs::remove_file(&project).unwrap();
+            fs::write(&owner, "age_identities=[]").unwrap();
+        } else {
+            fs::write(&project, "age_identities=[]").unwrap();
+        }
+        let mut cmd = f.command();
+        cmd.current_dir(&caller)
+            .env_remove("KEY")
+            .env("LOG", &log)
+            .env("PATH", f.0.join("tmp"))
+            .args([
+                "env",
+                "run",
+                "--",
+                "/bin/sh",
+                "-c",
+                "test \"$KEY\" = synthetic",
+            ]);
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(cmd, false, |text| {
+            if answered || !text.contains("Use these identities") {
+                return None;
+            }
+            answered = true;
+            assert!(!log.exists());
+            match case {
+                "deny" => return Some(b"no\n"),
+                "edit" | "nearer" => fs::write(&project, "[env]").unwrap(),
+                _ => (),
+            }
+            Some(b"yes\n")
+        });
+        assert_eq!(
+            text.matches("Use these identities").count(),
+            1,
+            "{case}: {text}"
+        );
+        assert_eq!(status.success(), case == "approve", "{case}: {text}");
+        match case {
+            "nearer" => {
+                assert!(
+                    text.contains("project changed during identity confirmation"),
+                    "{text}"
+                );
+                fs::remove_file(&owner).unwrap();
+            }
+            "edit" => assert!(
+                text.contains("calling project changed during identity confirmation"),
+                "{text}"
+            ),
+            "approve" => assert_eq!(
+                fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .filter(|s| *s == "-d")
+                    .count(),
+                2
+            ),
+            _ => assert!(text.contains("confirmation cancelled"), "{text}"),
+        }
+        assert_eq!(log.exists(), case == "approve");
+    }
+}
+
 #[test]
 fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption() {
     let f = Fixture::new();

@@ -53,9 +53,7 @@ impl FromStr for BackendKind {
             "gpg" => Ok(Self::Gpg),
             "age" => Ok(Self::Age),
             "hybrid" => Ok(Self::Hybrid),
-            other => {
-                bail!("unknown secret backend \"{other}\"; expected \"gpg\", \"age\" or \"hybrid\"")
-            }
+            _ => bail!("unknown secret backend; expected \"gpg\", \"age\" or \"hybrid\""),
         }
     }
 }

@@ -473,7 +473,8 @@ async fn export_inner(
         (captured, plain)
     } else {
         let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
-        let captured = prepare_files(&mut config, selected).await?;
+        let captured = prepare_files(&config, selected)?;
+        select_file_backend(&mut config, &captured, None).await?;
         let plain = decrypt_files(&config, &captured).await?;
         (captured, plain)
     };
@@ -635,12 +636,12 @@ async fn prepare_run(
 ) -> Result<Ready> {
     let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Run, false)?;
     selected.preflight(FileGroupOperation::Run)?;
-    let captured = prepare_files(&mut config, selected).await?;
+    let captured = prepare_files(&config, selected)?;
     let (values, override_process_env) = load_run_values_effective(
-        &config,
+        &mut config,
         &selected.workspace_path,
         Some(&selected.mode),
-        true,
+        &captured,
         workspace_arg,
         preference,
     )
@@ -672,7 +673,7 @@ fn validate_cipher(bytes: &[u8]) -> Result<&str> {
 }
 
 /// Capture every ciphertext before invoking any backend; retain zeroizing buffers through publication.
-async fn prepare_files(config: &mut Config, selected: &Selection) -> Result<Vec<CapturedFile>> {
+fn prepare_files(config: &Config, selected: &Selection) -> Result<Vec<CapturedFile>> {
     let captured = capture_files(selected)?;
     secret::review_identities(
         config,
@@ -680,13 +681,23 @@ async fn prepare_files(config: &mut Config, selected: &Selection) -> Result<Vec<
             std::str::from_utf8(&file.bytes).expect("capture_files validated ciphertext text")
         }),
     )?;
-    // Freeze a hybrid choice across all files and environment sources for this invocation.
-    if captured.iter().any(|f| f.bytes.starts_with(b"hybrid:"))
-        && config.hybrid_decrypt_backend.is_none()
+    Ok(captured)
+}
+
+pub(super) async fn select_file_backend(
+    config: &mut Config,
+    files: &[CapturedFile],
+    ordinary_sources: Option<&CapturedSources>,
+) -> Result<()> {
+    if config.hybrid_decrypt_backend.is_none()
+        && files.iter().any(|f| f.bytes.starts_with(b"hybrid:"))
     {
+        if let Some(sources) = ordinary_sources {
+            local_cache::validate_sources(sources)?;
+        }
         secret::hybrid::select_for_batch(config).await?;
     }
-    Ok(captured)
+    Ok(())
 }
 
 async fn decrypt_files(

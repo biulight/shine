@@ -2190,6 +2190,48 @@ const GPG: &str = "gpg --encrypt --output - -r user\n";
 const AGE: &str = "age --version\nage -e -r age1project\n";
 
 #[test]
+fn f09_unknown_backend_omits_untrusted_bytes_before_any_probe() {
+    let invalid = "bad\nFORGED\r\t\u{1b}[31mbackend";
+    let value = toml::Value::String(invalid.into());
+    let f = encryption_fixture();
+    let mut cli = encrypt_command(&f, true, "--backend");
+    cli.arg(invalid);
+    let seal = seal_fixture(&format!("backend={value}\n"), PLAIN_SOURCE);
+    let reject = |f: &Fixture, mut cmd: Command| {
+        let out = cmd
+            .env("NO_COLOR", "1")
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env("RUST_LIB_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            out.stdout.is_empty() && !f.0.join("calls").exists(),
+            "{out:?}"
+        );
+        assert_eq!(
+            out.stderr, b"Error: unknown secret backend; expected \"gpg\", \"age\" or \"hybrid\"\n",
+            "{out:?}"
+        );
+    };
+    reject(&f, cli);
+    reject(&seal, ordinary_seal(&seal));
+    assert_eq!(seal.read("outside/last.toml"), PLAIN_SOURCE);
+    for (file, args) in [
+        ("state/config.toml", "--global --from PERSONAL"),
+        ("project/shine.config.toml", "--project --from LOCAL"),
+    ] {
+        let f = encryption_fixture();
+        let original = f.read(file).replace("secret_backend='age'\n", "");
+        let config = format!("secret_backend={value}\n{original}");
+        f.write(file, &config);
+        reject(&f, encrypt_command(&f, true, args));
+        assert_eq!(f.read(file), config);
+    }
+}
+
+#[test]
 fn f09_invalid_inferred_keys_escape_controls_before_any_probe() {
     let f = encryption_fixture();
     for (key, escaped) in [
