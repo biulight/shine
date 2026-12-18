@@ -24,7 +24,7 @@ fn main() {
  let args:Vec<_>=env::args_os().skip(1).collect();
  if let Some(path)=env::var_os("PROBE_RECIPIENTS") {
   let tool=env::current_exe().unwrap();
-  let recipients:Vec<_>=args.windows(2).filter(|a| a[0]=="-r").map(|a| a[1].to_str().unwrap()).collect();
+  let recipients:Vec<_>=args.windows(2).filter(|a| a[0]=="-r" || a[0]=="--recipient").map(|a| a[1].to_str().unwrap()).collect();
   if !recipients.is_empty() {
    writeln!(fs::OpenOptions::new().append(true).create(true).open(path).unwrap(),
             "{} {}",tool.file_stem().unwrap().to_str().unwrap(),recipients.join(",")).unwrap();
@@ -72,6 +72,11 @@ fn main() {
      ("decrypt",payload)
     };
     writeln!(log,"{action}").unwrap();
+    if action=="readback" && env::var_os("PROBE_FAIL_DECRYPT").is_some() {
+     eprintln!("phone denied\r\nfake-row\t\x1b[31m");
+     std::process::exit(2);
+    }
+    if env::var_os("PROBE_PAUSE_SOURCE").is_some() { barrier(); }
     std::io::stdout().write_all(payload).unwrap();
    }
    return;
@@ -83,6 +88,11 @@ fn main() {
   return;
  }
  if env::current_exe().unwrap().file_stem().unwrap()=="gpg" {
+  if args.iter().any(|a| a=="--list-keys") {
+   assert!(args.iter().any(|a| a=="--no-options"));
+   println!("pub:u:2048:1:0:0:0:::::e:\nfpr:::::::::{}:",args.last().unwrap().to_str().unwrap());
+   return;
+  }
   if let Some(log)=env::var_os("PROBE_BACKEND_LOG") { fs::write(log,"called").unwrap(); }
   if let Some(path)=env::var_os("PROBE_MUTATE") { fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n# changed\n").unwrap(); }
   let decrypt=args.iter().any(|a| a=="--decrypt");
@@ -104,6 +114,7 @@ fn main() {
    std::io::stdout().write_all(&bytes[19..]).unwrap();
   } else {
    let mut input=Vec::new();std::io::stdin().read_to_end(&mut input).unwrap();
+   if env::var_os("PROBE_EMPTY_ENCRYPT").is_some() { return; }
    let mut output=vec![0xc1,10,3,0,0,0,0,0,0,0,0,1,0xd2,0xff];
    output.extend_from_slice(&((input.len()+1) as u32).to_be_bytes()); output.push(1);output.extend(input);
    std::io::stdout().write_all(&output).unwrap();
@@ -197,9 +208,16 @@ impl Fixture {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shine"));
         cmd.current_dir(&self.root)
             .env("SHINE_CONFIG_DIR", self.root.join("state"))
+            .env_remove("PROBE_MUTATE")
+            .env_remove("PROBE_FAIL_SECOND")
+            .env_remove("PROBE_BACKEND_LOG")
+            .env_remove("PROBE_AGE_TRANSPORT")
+            .env_remove("PROBE_DECRYPT_LOG")
             .env_remove("PROBE_RECIPIENTS")
             .env_remove("PROBE_READY")
             .env_remove("PROBE_WAIT_ENCRYPT")
+            .env_remove("PROBE_PAUSE_SOURCE")
+            .env_remove("PROBE_EMPTY_ENCRYPT")
             .env_remove("PROBE_GIT_STAGING")
             .env(
                 "PATH",
@@ -1964,6 +1982,481 @@ impl Fixture {
     }
 }
 
+const CACHE_GPG: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+fn cache_fixture(hybrid: bool) -> Fixture {
+    let policy = if hybrid {
+        format!(
+            "backend='hybrid'\ngpg_recipients=['{CACHE_GPG}']\nage_recipients=['age1workspace']"
+        )
+    } else {
+        String::new()
+    };
+    let f = policy_fixture("gpg_recipients=['owner']", &policy);
+    if hybrid {
+        fs::write(
+            f.root.join("shine.config.local.toml"),
+            "hybrid_decrypt_backend='gpg'",
+        )
+        .unwrap();
+    }
+    f
+}
+
+impl Fixture {
+    fn cache_command(&self) -> Command {
+        self.policy_command(&[
+            "run",
+            "--workspace",
+            "../custom.toml",
+            "--",
+            "probe",
+            "read-alias",
+        ])
+    }
+    fn cache_file(&self, suffix: &str) -> PathBuf {
+        let base = if cfg!(windows) {
+            r"home\AppData\Local"
+        } else if cfg!(target_os = "macos") {
+            "home/Library/Caches"
+        } else {
+            "home/cache"
+        };
+        let id = shine_core::digest::sha256_hex(
+            self.root
+                .canonicalize()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        self.root
+            .join(base)
+            .join("shine")
+            .join("projects")
+            .join(id)
+            .join(format!("env-test{suffix}.toml"))
+    }
+    fn cache_run(&self) {
+        let out = self.cache_command().output().unwrap();
+        assert!(
+            out.status.success() && out.stdout == b"workspace\n" && out.stderr.is_empty(),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn f09_cache_tracks_only_effective_ordered_recipients_and_backend() {
+    let f = cache_fixture(false);
+    let owner = f.root.join("shine.config.toml");
+    let recipients = f.root.join("recipients");
+    f.cache_run();
+    fs::write(
+        f.root.join("caller/shine.config.toml"),
+        "gpg_recipients=['other']",
+    )
+    .unwrap();
+    f.cache_run();
+    assert_eq!(fs::read_to_string(&recipients).unwrap(), "gpg owner\n");
+    assert_eq!(
+        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
+        "decrypt\n"
+    );
+    for policy in [
+        "gpg_recipients=['one','two']",
+        "gpg_recipients=['two','one']",
+        "secret_backend='age'\nage_recipients=['age1owner']",
+    ] {
+        fs::write(&owner, policy).unwrap();
+        f.cache_run();
+        f.cache_run();
+    }
+    assert_eq!(
+        fs::read_to_string(&recipients).unwrap(),
+        "gpg owner\ngpg one,two\ngpg two,one\nage age1owner\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("age-calls")).unwrap(),
+        "decrypt\ndecrypt\ndecrypt\ndecrypt\nencrypt\nreadback\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(f.cache_file("")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn f09_cache_failed_decrypt_does_not_retry_sources_or_launch() {
+    for hybrid in [false, true] {
+        let f = cache_fixture(hybrid);
+        f.cache_run();
+        let cache = f.cache_file(if hybrid { "-hybrid-local-gpg" } else { "" });
+        let before = fs::read(&cache).unwrap();
+        let child = f.root.join("caller/child-started");
+        fs::remove_file(&child).unwrap();
+        let out = f
+            .cache_command()
+            .env("PROBE_FAIL_DECRYPT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
+            "decrypt\n"
+        );
+        assert!(
+            !out.status.success() && !child.exists() && out.stdout.is_empty(),
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("age-calls")).unwrap(),
+            "decrypt\n"
+        );
+        let diagnostic = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            diagnostic.contains("decrypting environment cache")
+                && diagnostic.contains(&cache.canonicalize().unwrap().display().to_string())
+                && diagnostic.contains("move only this cache file aside")
+                && diagnostic.contains("gpg decrypt failed"),
+            "{diagnostic:?}"
+        );
+        assert_eq!(fs::read(&cache).unwrap(), before);
+        let saved = cache.with_extension("saved");
+        fs::rename(&cache, &saved).unwrap();
+        f.cache_run();
+        assert_eq!(fs::read(saved).unwrap(), before);
+        assert!(cache.is_file());
+        assert_eq!(
+            fs::read_to_string(f.root.join("age-calls")).unwrap(),
+            "decrypt\ndecrypt\n"
+        );
+    }
+}
+
+#[test]
+fn f09_cache_recovery_names_the_file_read_before_directory_retarget() {
+    for hybrid in [false, true] {
+        let f = cache_fixture(hybrid);
+        f.cache_run();
+        let cache = f.cache_file(if hybrid { "-hybrid-local-gpg" } else { "" });
+        let alias = cache.parent().unwrap();
+        let original = f
+            .root
+            .join(if cfg!(unix) { "first\ncache" } else { "first" });
+        let replacement = f.root.join("second");
+        fs::rename(alias, &original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let link = |target: &std::path::Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, alias).unwrap();
+            #[cfg(windows)]
+            {
+                let out = Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(alias)
+                    .arg(target)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+        };
+        link(&original);
+        let first = cache.canonicalize().unwrap();
+        let before = fs::read(&first).unwrap();
+        fs::copy(&first, replacement.join(cache.file_name().unwrap())).unwrap();
+        let child = f.root.join("caller/child-started");
+        fs::remove_file(&child).unwrap();
+        let mut cmd = f.cache_command();
+        cmd.env("PROBE_FAIL_DECRYPT", "1");
+        let out = f.during_seal(cmd, false, || {
+            fs::rename(alias, f.root.join("old-link")).unwrap();
+            link(&replacement);
+        });
+        let second = cache.canonicalize().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), before);
+        assert_eq!(fs::read(&second).unwrap(), before);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && !child.exists(),
+            "{out:?}"
+        );
+        let diagnostic = String::from_utf8(out.stderr).unwrap();
+        let expected = first.display().to_string().replace('\n', "\\n");
+        assert!(
+            diagnostic.contains(&format!(
+                "decrypting environment cache {expected} failed: gpg decrypt failed"
+            )) && !diagnostic.contains(&cache.display().to_string())
+                && !diagnostic.contains(&second.display().to_string()),
+            "{diagnostic:?}"
+        );
+    }
+}
+
+#[test]
+fn f09_cache_phone_failure_escapes_captured_error_and_path() {
+    let f = policy_fixture("", "backend='age'\nage_recipients=['age1workspace']");
+    let cache = f.cache_file("");
+    #[cfg(unix)]
+    let home = f.root.join("cache\nhome");
+    #[cfg(unix)]
+    let cache = home.join(cache.strip_prefix(f.root.join("home")).unwrap());
+    let run = |fail| {
+        let mut cmd = f.cache_command();
+        #[cfg(unix)]
+        cmd.env("HOME", &home)
+            .env("XDG_CACHE_HOME", home.join("cache"));
+        cmd.env("AGE_PLUGIN_PHONE_TRANSPORT", "wifi")
+            .env_remove("AGE_PLUGIN_PHONE_MESSAGES")
+            .env("NO_COLOR", "1");
+        if fail {
+            cmd.env("PROBE_FAIL_DECRYPT", "1");
+        }
+        cmd.output().unwrap()
+    };
+    good(run(false));
+    let before = fs::read(&cache).unwrap();
+    let child = f.root.join("caller/child-started");
+    fs::remove_file(&child).unwrap();
+    let out = run(true);
+    assert!(
+        !out.status.success() && out.stdout.is_empty() && !child.exists(),
+        "{out:?}"
+    );
+    assert_eq!(fs::read(&cache).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(f.root.join("age-calls")).unwrap(),
+        "decrypt\nencrypt\nreadback\n"
+    );
+    let diagnostic = String::from_utf8(out.stderr).unwrap();
+    let path = cache
+        .canonicalize()
+        .unwrap()
+        .display()
+        .to_string()
+        .replace('\n', "\\n");
+    assert!(
+        diagnostic
+            .lines()
+            .any(|line| line.contains("decrypting environment cache")
+                && line.contains(&path)
+                && line.contains(r"phone denied\r\nfake-row\t\u{1b}[31m"))
+            && !diagnostic.contains(['\r', '\t', '\x1b'])
+            && !diagnostic.contains("\nfake-row"),
+        "{diagnostic:?}"
+    );
+}
+
+#[test]
+fn f09_cache_publication_rechecks_sources_policy_preference_and_target() {
+    let mut stale = Vec::new();
+    for hybrid in [false, true] {
+        for change in [
+            "source-before",
+            "new-source",
+            "user",
+            "policy",
+            "source",
+            "workspace",
+            "target",
+            "new-target",
+            "preference",
+        ] {
+            if !hybrid && change == "preference" {
+                continue;
+            }
+            let f = cache_fixture(hybrid);
+            if change == "new-source" {
+                let ws = f.root.join("custom.toml");
+                fs::write(
+                    &ws,
+                    fs::read_to_string(&ws)
+                        .unwrap()
+                        .replace("['values.toml']", "['values.toml','optional.toml']"),
+                )
+                .unwrap();
+            }
+            let cache = f.cache_file(if hybrid { "-hybrid-local-gpg" } else { "" });
+            f.cache_run();
+            let before = fs::read(&cache).unwrap();
+            let source = f.root.join("values.toml");
+            fs::write(&source, fs::read_to_string(&source).unwrap() + "\n# miss\n").unwrap();
+            fs::remove_file(f.root.join("recipients")).unwrap();
+            if change == "new-target" {
+                fs::remove_file(&cache).unwrap();
+            }
+            let edited = match change {
+                "new-source" => f.root.join("optional.toml"),
+                "user" => f.root.join("state/config.toml"),
+                "policy" => f.root.join("shine.config.toml"),
+                "workspace" => f.root.join("custom.toml"),
+                "preference" => f.root.join("shine.config.local.toml"),
+                "target" | "new-target" => cache.clone(),
+                _ => source,
+            };
+            let mut cmd = f.cache_command();
+            let early = change == "source-before";
+            if early {
+                cmd.env("PROBE_PAUSE_SOURCE", "1");
+            }
+            let replacement = b"# PRIVATE_EDIT_CANARY\n";
+            let out = f.during_seal(cmd, !early, || fs::write(&edited, replacement).unwrap());
+            assert!(
+                out.status.success() && out.stdout == b"workspace\n",
+                "{out:?}"
+            );
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(!stderr.contains("PRIVATE_EDIT_CANARY"));
+            if fs::read(&cache).unwrap()
+                != if edited == cache {
+                    replacement.as_slice()
+                } else {
+                    &before
+                }
+                || !stderr.contains("could not update environment cache")
+                || f.root.join("recipients").exists() == early
+            {
+                stale.push((hybrid, change, stderr));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "{stale:?}");
+}
+
+#[test]
+fn f09_cache_hybrid_empty_gpg_output_preserves_old_cache() {
+    let f = cache_fixture(true);
+    f.cache_run();
+    let cache = f.cache_file("-hybrid-local-gpg");
+    let before = fs::read(&cache).unwrap();
+    f.cache_run();
+    assert_eq!(
+        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
+        "decrypt\n"
+    );
+    let ws = f.root.join("custom.toml");
+    fs::write(&ws, fs::read_to_string(&ws).unwrap() + "\n# miss\n").unwrap();
+    let out = f
+        .cache_command()
+        .env("PROBE_EMPTY_ENCRYPT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout == b"workspace\n",
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("recipients")).unwrap(),
+        format!("gpg {CACHE_GPG}!\n").repeat(2)
+    );
+    assert!(
+        fs::read(cache).unwrap() == before
+            && String::from_utf8_lossy(&out.stderr).contains("could not update environment cache"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn f09_cache_rejects_relabelled_ciphertext_and_skips_removed_policy() {
+    let f = cache_fixture(false);
+    let cache = f.cache_file("");
+    let owner = f.root.join("shine.config.toml");
+    let read = || toml::from_str::<toml::Value>(&fs::read_to_string(&cache).unwrap()).unwrap();
+    f.cache_run();
+    let old = read();
+    fs::write(&owner, "gpg_recipients=['new']").unwrap();
+    f.cache_run();
+    let mut current = read();
+    current["modes"]["test"]["data"] = old["modes"]["test"]["data"].clone();
+    let before = toml::to_string(&current).unwrap();
+    fs::write(&cache, &before).unwrap();
+    let out = f.cache_command().output().unwrap();
+    assert!(out.stdout.is_empty());
+    error(out, "integrity validation");
+    assert_eq!(
+        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
+        "decrypt\n"
+    );
+    fs::write(&owner, "").unwrap();
+    fs::write(f.root.join("state/config.toml"), "schema_version=2\n").unwrap();
+    f.cache_run();
+    assert_eq!(fs::read_to_string(f.root.join("gpg-calls")).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(f.root.join("age-calls")).unwrap(),
+        "decrypt\ndecrypt\ndecrypt\n"
+    );
+    assert_eq!(fs::read_to_string(cache).unwrap(), before);
+}
+
+#[test]
+fn f09_cache_hybrid_age_requires_workspace_recipients() {
+    for present in [false, true] {
+        let f = policy_fixture(
+            "age_recipients=['age1owner']",
+            if present {
+                "age_recipients=['age1workspace']"
+            } else {
+                ""
+            },
+        );
+        let encrypted = hybrid_file_fixture(b"version=1\n[values]\nTEST_ALIAS='workspace'\n");
+        fs::write(
+            f.root.join("values.toml"),
+            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{encrypted}'\n"),
+        )
+        .unwrap();
+        f.cache_run();
+        f.cache_run();
+        let recipients = f.root.join("recipients");
+        assert_eq!(f.cache_file("-hybrid-local-age").exists(), present);
+        assert!(!f.cache_file("").exists());
+        if present {
+            assert_eq!(
+                fs::read_to_string(recipients).unwrap(),
+                "age age1workspace\n"
+            );
+        } else {
+            assert!(!recipients.exists());
+        }
+        assert_eq!(
+            fs::read_to_string(f.root.join("age-calls")).unwrap(),
+            if present {
+                "unwrap\nencrypt\nreadback\n"
+            } else {
+                "unwrap\nunwrap\n"
+            }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f09_cache_mirror_skips_encryption_for_both_formats() {
+    for hybrid in [false, true] {
+        let f = cache_fixture(hybrid);
+        let mirror = f.root.join("state/overlay");
+        fs::create_dir_all(&mirror).unwrap();
+        let path = f.cache_file("");
+        let base = path.ancestors().nth(4).unwrap();
+        fs::create_dir_all(base).unwrap();
+        std::os::unix::fs::symlink(&mirror, base.join("shine")).unwrap();
+        let out = f.cache_command().output().unwrap();
+        assert!(
+            out.status.success()
+                && out.stdout == b"workspace\n"
+                && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("age-calls")).unwrap(),
+            "decrypt\n"
+        );
+        assert!(!f.root.join("recipients").exists());
+        assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+    }
+}
+
 const WORKSPACE_WRITES: &[&[&str]] = &[
     &["secret", "seal"],
     &["secret", "seal", "--file-group", "signing"],
@@ -1971,24 +2464,35 @@ const WORKSPACE_WRITES: &[&[&str]] = &[
 ];
 
 #[test]
-fn f09_recipient_log_is_opt_in_for_each_fixture() {
+fn f09_probe_write_paths_are_opt_in_for_each_fixture() {
     // Inject a parent environment without changing any parallel test's process.
     let f = Fixture::new();
     if std::env::var_os("SHINE_TEST_RECIPIENT_CHILD").is_some() {
         good(f.seal(&[]));
+        let cache = cache_fixture(false);
+        cache.cache_run();
+        cache.cache_run();
         println!("sealed fixture");
         return;
     }
     let sink = f.root.join("unrelated-log");
+    let existing = f.root.join("unrelated-file");
+    let absent = f.root.join("unrelated-counter");
+    fs::write(&existing, "untouched\n").unwrap();
     fs::write(&sink, "untouched\n").unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "f09_recipient_log_is_opt_in_for_each_fixture",
+            "f09_probe_write_paths_are_opt_in_for_each_fixture",
             "--nocapture",
         ])
         .env("SHINE_TEST_RECIPIENT_CHILD", "1")
         .env("PROBE_RECIPIENTS", &sink)
+        .env("PROBE_BACKEND_LOG", &sink)
+        .env("PROBE_AGE_TRANSPORT", &sink)
+        .env("PROBE_DECRYPT_LOG", &sink)
+        .env("PROBE_MUTATE", &existing)
+        .env("PROBE_FAIL_SECOND", &absent)
         .output()
         .unwrap();
     assert!(
@@ -1997,6 +2501,10 @@ fn f09_recipient_log_is_opt_in_for_each_fixture() {
     );
     good(out);
     assert_eq!(fs::read_to_string(sink).unwrap(), "untouched\n");
+    assert_eq!(
+        (fs::read_to_string(existing).unwrap(), absent.exists()),
+        ("untouched\n".into(), false)
+    );
 }
 
 fn seal_policy_races(group: bool) {

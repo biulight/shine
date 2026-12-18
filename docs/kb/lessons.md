@@ -1,5 +1,16 @@
 # Lessons Learned
 
+## 2026-12-18 — Change inherited recipients without touching sources
+
+An ordinary cache hit survived a change of project recipients because its key covered
+only Workspace and source inputs. A failed hit could also unlock the sources again.
+The [cache regressions](../../tests/workspace_secret_files.rs) hold those inputs fixed,
+inspect backend calls and relabel an old ciphertext under a new outer context. Also
+pause both source decryption and cache encryption to check the old destination survives
+a stale update. Successful child output alone cannot establish which cache was used.
+On a failed hit, a directory link can point elsewhere by the time the backend returns.
+Keep the resolved lookup path for the recovery message.
+
 ## 2026-12-18 — Recheck seal inputs after the last external command
 
 A recipient change during encryption left both the Workspace and source bytes intact.

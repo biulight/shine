@@ -109,29 +109,18 @@ fn malformed_decrypted_cache_diagnostics_do_not_expose_plaintext() {
         .unwrap();
     executor.block_on(async {
         let config = Config::new_for_test(&root);
-        let path = root.join("cache.toml");
         for plaintext in [
             "version = 1\n[values]\nTOKEN = \"CACHE_PLAINTEXT_SENTINEL\" unexpected\n",
             "version = 1\n[values]\nTOKEN = [\"CACHE_PLAINTEXT_SENTINEL\"]\n",
         ] {
-            let cache = CacheFile {
-                version: CACHE_FORMAT_VERSION,
-                project_root: root.to_string_lossy().into_owned(),
-                modes: BTreeMap::from([(
-                    "test".into(),
-                    CachedMode {
-                        input_hash: "matching".into(),
-                        keys: vec!["TOKEN".into()],
-                        data: STANDARD.encode(plaintext),
-                    },
-                )]),
-            };
-            tokio::fs::write(&path, toml::to_string(&cache).unwrap())
-                .await
-                .unwrap();
-            let error = read_valid_cache(&path, "test", "matching", &config)
-                .await
-                .unwrap_err();
+            let error = cache::Hit::Ordinary(CachedMode {
+                input_hash: "matching".into(),
+                keys: vec!["TOKEN".into()],
+                data: STANDARD.encode(plaintext),
+            })
+            .decrypt("matching", &config)
+            .await
+            .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "invalid encrypted environment cache payload"

@@ -1,10 +1,9 @@
 //! Run for workspace environments.
 use super::{
-    BTreeMap, Config, Context, OsString, Path, Result, SensitiveValues, Zeroize, bail, cache_path,
+    BTreeMap, Config, Context, OsString, Path, Result, SensitiveValues, Zeroize, bail, cache,
     capture_sources, command_builder, compile_captured_sources, find_workspace_optional,
     finish_command_status, local_cache, merge_broker_values, parse_workspace, preflight_sources,
-    read_valid_cache, resolve_seal_encryption, resolve_sources, secret, snapshot_for_broker,
-    snapshot_input_hash, validate_mode, write_cache,
+    resolve_seal_encryption, resolve_sources, secret, snapshot_for_broker, validate_mode,
 };
 use crate::env::{StoredValue, parse_env_specs, stored_value_from_map};
 
@@ -80,9 +79,17 @@ pub async fn handle_run(
         find_workspace_optional(workspace_arg)?
     };
     let (values, override_process_env) = if let Some(workspace_path) = workspace_path {
-        let local = local_cache::load_config(config, &workspace_path).await?;
+        let (local, preference) = local_cache::load_inputs(config, &workspace_path).await?;
         review_explicit_identities(&local, &selected)?;
-        load_run_values_effective(&local, &workspace_path, mode_arg, false).await?
+        load_run_values_effective(
+            &local,
+            &workspace_path,
+            mode_arg,
+            false,
+            workspace_arg,
+            preference,
+        )
+        .await?
     } else {
         review_explicit_identities(config, &selected)?;
         if !no_workspace && selected.is_empty() {
@@ -108,6 +115,8 @@ pub(super) async fn load_run_values_effective(
     workspace_path: &Path,
     mode_arg: Option<&str>,
     allow_file_only: bool,
+    workspace_arg: Option<&Path>,
+    preference: local_cache::Preference,
 ) -> Result<(SensitiveValues, bool)> {
     let workspace_bytes = tokio::fs::read_to_string(workspace_path).await?;
     let workspace = parse_workspace(workspace_path, &workspace_bytes)?;
@@ -126,54 +135,27 @@ pub(super) async fn load_run_values_effective(
     }
     let sources = resolve_sources(workspace_path, &workspace.env.files, mode)?;
     let captured = capture_sources(&sources).await?;
-    let input_hash = snapshot_input_hash(workspace_path, &workspace_bytes, mode, &captured);
     let hybrid = preflight_sources(config, &workspace.env.encryption, &captured)?;
-    let values = if hybrid {
-        local_cache::compile(
-            config,
-            workspace_path,
-            mode,
-            &input_hash,
-            &workspace.env.encryption,
-            &captured,
-        )
-        .await?
+    let mut effective = config.clone();
+    let encryption = if hybrid {
+        local_cache::select(&mut effective, &workspace.env.encryption, &captured).await?
     } else {
-        let encryption =
-            resolve_seal_encryption(None, &[], Some(&workspace.env.encryption), config)?;
-        let cache_path = cache_path(workspace_path, mode)?;
-        match read_valid_cache(&cache_path, mode, &input_hash, config).await {
-            Ok(Some(values)) => values,
-            Ok(None) => {
-                let values = compile_captured_sources(&captured, config).await?;
-                if let Some(encryption) = &encryption
-                    && let Err(error) = write_cache(
-                        config.shine_dir(),
-                        &cache_path,
-                        workspace_path,
-                        mode,
-                        &input_hash,
-                        &values,
-                        encryption,
-                    )
-                    .await
-                {
-                    eprintln!(
-                        "Warning: could not update environment cache: {}",
-                        crate::output::escape_controls(&format!("{error:#}"))
-                    );
-                }
-                values
-            }
-            Err(error) if Config::is_identity_selection_error(&error) => return Err(error),
-            Err(error) => {
-                eprintln!(
-                    "Warning: ignoring unreadable environment cache: {}",
-                    crate::output::escape_controls(&format!("{error:#}"))
-                );
-                compile_captured_sources(&captured, config).await?
-            }
+        resolve_seal_encryption(None, &[], Some(&workspace.env.encryption), config)?
+    };
+    let values = if hybrid && encryption.is_none() {
+        compile_captured_sources(&captured, &effective).await?
+    } else {
+        cache::Inputs {
+            workspace: workspace_path.to_owned(),
+            workspace_arg: workspace_arg.map(Path::to_owned),
+            mode: mode.to_owned(),
+            workspace_bytes,
+            sources: captured,
+            preference: hybrid.then_some(preference),
+            config: effective,
         }
+        .compile(encryption.as_ref())
+        .await?
     };
     Ok((values, workspace.env.override_process_env))
 }

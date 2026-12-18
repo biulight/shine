@@ -1687,7 +1687,7 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   preference (personal workspace override over global default for local handlers); failure or cancellation never switches backends. Parse and bound the
   envelope before any tool invocation, and authenticate both wrappers before release.
 - **Workspace encryption defaults belong to the selected definition.** For ordinary
-  seal, file groups and new ordinary cache writes, look up each missing setting in the
+  seal, file groups and ordinary caches, look up each missing setting in the
   nearest project from the resolved Workspace directory, then user settings. Keep
   caller Env values and their hybrid decryption preference separate even when a file
   group is selected ([ADR 0208](../decisions/0208-workspace-encryption-owner.md)).
@@ -1710,6 +1710,10 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **Hybrid local caches follow the locally selected backend.** Validate captured source
   structure before cache decryption, and bind source/policy snapshots, backend and workspace
   recipients inside the encrypted cache. Never reuse legacy caches or global recipient fallbacks.
+- **Ordinary cache hits require the effective backend and ordered recipients.** Check
+  the context inside and outside the ciphertext. Both cache types recheck captured inputs
+  and destination before encryption and after private staging. A failed update warns and
+  retains compiled values ([ADR 0209](../decisions/0209-workspace-cache-validity.md)).
 - **Environment cache hashes bind field boundaries.** Both ordinary and hybrid-local caches use
   versioned, length-prefixed snapshot fields with source counts, explicit file-presence tags and
   native path bytes. Moving content across path/source boundaries must invalidate the cache,

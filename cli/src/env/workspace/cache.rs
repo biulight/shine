@@ -1,9 +1,7 @@
 //! Cache for workspace environments.
-use super::{
-    BTreeMap, BaseDirs, CACHE_FORMAT_VERSION, CacheFile, CachedMode, Config, Context,
-    EncryptRecipients, Path, PathBuf, Result, SECRET_PAYLOAD_VERSION, SecretPayload,
-    SensitiveValues, Zeroizing, bail, secret,
-};
+use super::*;
+use crate::{config::ConfigInput, persist::OutputPath};
+use anyhow::ensure;
 
 pub(super) fn cache_path(workspace_path: &Path, mode: &str) -> Result<PathBuf> {
     let root = workspace_path
@@ -20,73 +18,274 @@ pub(super) fn cache_path(workspace_path: &Path, mode: &str) -> Result<PathBuf> {
         .join(format!("env-{mode}.toml")))
 }
 
-pub(super) async fn read_valid_cache(
-    path: &Path,
-    mode: &str,
-    input_hash: &str,
-    config: &Config,
-) -> Result<Option<SensitiveValues>> {
-    let contents = match tokio::fs::read_to_string(path).await {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+pub(super) struct Inputs {
+    pub workspace: PathBuf,
+    pub workspace_arg: Option<PathBuf>,
+    pub mode: String,
+    pub workspace_bytes: String,
+    pub sources: CapturedSources,
+    // Only hybrid-derived caches depend on the personal preference file.
+    pub preference: Option<local_cache::Preference>,
+    pub config: Config,
+}
+
+fn context(input: &str, encryption: &EncryptRecipients, hybrid: bool) -> String {
+    let backend = encryption.backend();
+    let recipients = match encryption {
+        EncryptRecipients::Gpg(list) | EncryptRecipients::Age(list) => list,
+        EncryptRecipients::Hybrid(_) => unreachable!("cache uses one backend"),
     };
-    let cache: CacheFile = toml::from_str(&contents)
+    if hybrid {
+        return local_cache::cache_context(input, backend, recipients);
+    }
+    let bytes = serde_json::to_vec(&(
+        "shine-env-cache-policy-v1",
+        input,
+        secret::hybrid::backend_name(backend),
+        recipients,
+    ))
+    .expect("cache context is serializable");
+    format!("sha256:{}", shine_core::digest::sha256_hex(&bytes))
+}
+
+// Rechecks run in the publication callback. A replacement FIFO must not
+// block that worker, and missing sources must stay missing.
+pub(super) fn read_text(path: &Path) -> Result<Option<Zeroizing<String>>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    let mut text = Zeroizing::new(String::new());
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+fn parse_cache(
+    path: &Path,
+    contents: &str,
+    mode: &str,
+    context: &str,
+) -> Result<Option<CachedMode>> {
+    let mut cache: CacheFile = toml::from_str(contents)
         .map_err(crate::config::config_parse_error)
         .with_context(|| format!("parsing {}", path.display()))?;
-    let Some(cached) = cache.modes.get(mode) else {
-        return Ok(None);
-    };
-    if cache.version != CACHE_FORMAT_VERSION || cached.input_hash != input_hash {
-        return Ok(None);
-    }
-    let plaintext = Zeroizing::new(secret::decrypt_with_config(&cached.data, config).await?);
-    let mut payload: SecretPayload = toml::from_str(&plaintext)
-        .map_err(|_| anyhow::anyhow!("invalid encrypted environment cache payload"))?;
-    let keys: Vec<_> = payload.values.keys().cloned().collect();
-    if payload.version != SECRET_PAYLOAD_VERSION || keys != cached.keys {
-        bail!("compiled environment cache failed integrity validation");
-    }
-    Ok(Some(std::mem::take(&mut payload.values)))
+    Ok(cache.modes.remove(mode).filter(|entry| {
+        !context.is_empty() && cache.version == CACHE_FORMAT_VERSION && entry.input_hash == context
+    }))
 }
 
-pub(super) async fn write_cache(
-    state: &Path,
-    path: &Path,
-    workspace_path: &Path,
-    mode: &str,
-    input_hash: &str,
-    values: &BTreeMap<String, String>,
-    recipients: &EncryptRecipients,
-) -> Result<()> {
-    let output = crate::persist::OutputPath::new(state, path)?;
-    let plaintext = Zeroizing::new(toml::to_string(&SecretPayload {
-        version: SECRET_PAYLOAD_VERSION,
-        values: values.clone().into(),
-    })?);
-    let data = secret::encrypt_secret(plaintext.as_bytes(), recipients).await?;
-    let mut modes = BTreeMap::new();
-    modes.insert(
-        mode.to_string(),
-        CachedMode {
-            input_hash: input_hash.to_string(),
-            keys: values.keys().cloned().collect(),
-            data,
-        },
+pub(super) enum Hit {
+    Ordinary(CachedMode),
+    Hybrid(String),
+}
+
+impl Hit {
+    pub(super) async fn decrypt(self, context: &str, config: &Config) -> Result<SensitiveValues> {
+        let plaintext = Zeroizing::new(match &self {
+            Self::Ordinary(entry) => secret::decrypt_with_config(&entry.data, config).await?,
+            Self::Hybrid(data) => secret::decrypt_local_cache(data, config).await?,
+        });
+        let values = local_cache::decode_payload(&plaintext, context)?;
+        if let Self::Ordinary(entry) = self {
+            ensure!(
+                values.keys().eq(&entry.keys),
+                "compiled environment cache failed integrity validation"
+            );
+        }
+        Ok(values)
+    }
+}
+
+fn warn(action: &str, error: anyhow::Error) {
+    eprintln!(
+        "Warning: {action} environment cache: {}",
+        crate::output::escape_controls(&format!("{error:#}"))
     );
-    let cache = CacheFile {
-        version: CACHE_FORMAT_VERSION,
-        project_root: workspace_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_string_lossy()
-            .into_owned(),
-        modes,
-    };
-    let contents = toml::to_string(&cache)?;
-    output.write(contents, true, false).await
 }
 
+impl Inputs {
+    fn path(&self, backend: BackendKind) -> Result<PathBuf> {
+        let path = cache_path(&self.workspace, &self.mode)?;
+        Ok(if self.preference.is_some() {
+            path.with_file_name(format!(
+                "env-{}-hybrid-local-{}.toml",
+                self.mode,
+                secret::hybrid::backend_name(backend)
+            ))
+        } else {
+            path
+        })
+    }
+
+    fn verify(&self, output: &OutputPath, old: &ConfigInput, backend: BackendKind) -> Result<()> {
+        let selected = find_workspace_optional(self.workspace_arg.as_deref())?
+            .context("workspace disappeared")?;
+        ensure!(
+            selected.file_name() == self.workspace.file_name()
+                && std::fs::canonicalize(selected.parent().context("workspace parent")?)?
+                    == std::fs::canonicalize(self.workspace.parent().context("workspace parent")?)?
+                && self.path(backend)? == output.declared()
+                && read_text(&self.workspace)?.as_deref() == Some(&self.workspace_bytes),
+            "workspace changed during cache update"
+        );
+        self.config.verify_loaded_inputs("cache update")?;
+        if let Some(preference) = &self.preference {
+            preference.verify()?;
+        }
+        for (path, contents) in &self.sources {
+            ensure!(
+                &read_text(path)? == contents,
+                "environment source changed during cache update"
+            );
+        }
+        output.verify()?;
+        ensure!(
+            &ConfigInput::capture_sync(&output.resolved)? == old,
+            "cache changed during update"
+        );
+        Ok(())
+    }
+
+    async fn lookup(
+        &self,
+        path: &Path,
+        context: &str,
+        backend: BackendKind,
+    ) -> Result<(ConfigInput, Option<Hit>)> {
+        let old = ConfigInput::capture(path).await?;
+        let Some(text) = old.contents.as_deref() else {
+            return Ok((old, None));
+        };
+        let hit = if self.preference.is_some() {
+            local_cache::matching_entry(text, context, backend).map(Hit::Hybrid)
+        } else if let Some(entry) = parse_cache(path, text, &self.mode, context)? {
+            let tag = secret::parse_tagged_ciphertext(&entry.data).0;
+            // A matching ordinary record requesting age must still pass identity
+            // review before a mismatched tag can fall through to source compilation.
+            if tag == BackendKind::Age && tag != backend {
+                self.config.decryption_identities()?;
+            }
+            (tag == backend).then_some(Hit::Ordinary(entry))
+        } else {
+            None
+        };
+        Ok((old, hit))
+    }
+
+    pub(super) async fn compile(
+        self,
+        encryption: Option<&EncryptRecipients>,
+    ) -> Result<SensitiveValues> {
+        let compile = || compile_captured_sources(&self.sources, &self.config);
+        // Even with no recipients, retain ordinary outer-document warnings.
+        // No policy means no context match, no decryption and no publication.
+        let backend = encryption
+            .map(EncryptRecipients::backend)
+            .unwrap_or_default();
+        let output = match self
+            .path(backend)
+            .and_then(|path| OutputPath::new(self.config.shine_dir(), &path))
+        {
+            Ok(output) => output,
+            Err(error) => {
+                if encryption.is_some() {
+                    warn("could not update", error);
+                }
+                return compile().await;
+            }
+        };
+        let input = snapshot_input_hash(
+            &self.workspace,
+            &self.workspace_bytes,
+            &self.mode,
+            &self.sources,
+        );
+        let context = encryption
+            .map(|policy| context(&input, policy, self.preference.is_some()))
+            .unwrap_or_default();
+        let (old, hit) = match self.lookup(&output.resolved, &context, backend).await {
+            Ok(pair) => pair,
+            Err(error) if Config::is_identity_selection_error(&error) => return Err(error),
+            Err(error) => {
+                warn("ignoring unreadable", error);
+                return compile().await;
+            }
+        };
+        let Some(encryption) = encryption else {
+            return compile().await;
+        };
+        if let Some(hit) = hit {
+            // Cache decryption or integrity failure is terminal. No second authorization.
+            return hit.decrypt(&context, &self.config).await.map_err(|error| {
+                if Config::is_identity_selection_error(&error) {
+                    return error;
+                }
+                // The captured backend diagnostic may itself contain terminal controls.
+                anyhow::anyhow!(
+                    "decrypting environment cache {} failed: {}\nIf this persists, move only this cache file aside and rerun the command.",
+                    crate::output::escape_controls(&output.resolved.display().to_string()),
+                    crate::output::escape_controls(&format!("{error:#}"))
+                )
+            });
+        }
+        let values = compile().await?;
+        if let Err(error) = self
+            .publish(output, old, context, &values, encryption)
+            .await
+        {
+            warn("could not update", error);
+        }
+        Ok(values)
+    }
+
+    async fn publish(
+        self,
+        output: OutputPath,
+        old: ConfigInput,
+        context: String,
+        values: &BTreeMap<String, String>,
+        encryption: &EncryptRecipients,
+    ) -> Result<()> {
+        let backend = encryption.backend();
+        let plaintext = local_cache::encode_payload(&context, values)?;
+        self.verify(&output, &old, backend)?;
+        let contents = if self.preference.is_some() {
+            let data = secret::encrypt_local_cache(plaintext.as_bytes(), encryption).await?;
+            local_cache::encode_entry(context, data)?
+        } else {
+            let data = secret::encrypt_secret(plaintext.as_bytes(), encryption).await?;
+            let entry = CachedMode {
+                input_hash: context,
+                keys: values.keys().cloned().collect(),
+                data,
+            };
+            toml::to_string(&CacheFile {
+                version: CACHE_FORMAT_VERSION,
+                project_root: self
+                    .workspace
+                    .parent()
+                    .context("workspace parent")?
+                    .to_string_lossy()
+                    .into_owned(),
+                modes: BTreeMap::from([(self.mode.clone(), entry)]),
+            })?
+        };
+        output.verify()?;
+        let path = output.resolved.clone();
+        tokio::fs::create_dir_all(path.parent().context("cache parent")?).await?;
+        crate::persist::write_checked(&path, contents, old.contents.is_some(), true, move || {
+            self.verify(&output, &old, backend)
+        })
+        .await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,15 +293,21 @@ mod tests {
     #[tokio::test]
     async fn malformed_cache_document_diagnostics_omit_contents_without_mutation() {
         let root = crate::test_support::make_temp_dir("shine-cache-document").await;
-        let config = Config::new_for_test(&root);
         let path = root.join("cache.toml");
-        let read = || read_valid_cache(&path, "test", "snapshot", &config);
+        let read = || {
+            parse_cache(
+                &path,
+                &std::fs::read_to_string(&path).unwrap(),
+                "test",
+                "snapshot",
+            )
+        };
         for contents in [
             "version = 'CACHE_DOCUMENT_CANARY'\nproject_root='unused'\n[modes]\n",
             "version = 1\nproject_root = 'CACHE_DOCUMENT_CANARY' unexpected\n[modes]\n",
         ] {
             tokio::fs::write(&path, contents).await.unwrap();
-            let error = read().await.unwrap_err();
+            let error = read().unwrap_err();
             let diagnostic = format!("{error:#}\n{error:?}");
             assert!(
                 !diagnostic.contains("CACHE_DOCUMENT_CANARY"),
@@ -115,7 +320,7 @@ mod tests {
         tokio::fs::write(&path, "version=1\nproject_root='unchanged'\n[modes]\n")
             .await
             .unwrap();
-        assert!(read().await.unwrap().is_none());
+        assert!(read().unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

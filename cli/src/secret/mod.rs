@@ -262,6 +262,10 @@ pub(crate) async fn encrypt_local_cache(
             }
             let resolved = gpg::resolve_hybrid_recipients(recipients).await?;
             let encrypted = gpg::encrypt_hybrid_key(plaintext, &resolved).await?;
+            anyhow::ensure!(
+                !encrypted.is_empty(),
+                "hybrid cache GPG encryption returned no ciphertext"
+            );
             Ok(exec::encode_base64_single_line(&encrypted))
         }
         EncryptRecipients::Age(_) => encrypt_secret(plaintext, recipients).await,

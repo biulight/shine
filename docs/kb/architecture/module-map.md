@@ -291,7 +291,7 @@ Config discovery priority is documented as a behavioral contract in
 | `cli/src/env/live_bun.rs` | Receipt-prepared Bun execution, declared env injection, and direct-child Unix signal relay |
 | `cli/src/env/workspace.rs` | Stable workspace handler facade, discovery and shared path/source resolution |
 | `cli/src/env/workspace/{model,dotenv}.rs` | Workspace/source/cache DTOs and validation; dotenv import/export, portable quoting and private/no-clobber publication |
-| `cli/src/env/workspace/{sealing,compilation,cache}.rs` | Snapshot-bound sealing, ordered source compilation and encrypted default-backend cache IO |
+| `cli/src/env/workspace/{sealing,compilation,cache}.rs` | Snapshot-bound sealing, ordered source compilation, policy-bound cache lookup and checked publication for both formats |
 | `cli/src/env/workspace/{broker_snapshot,run}.rs` | Immutable broker capture/release and local child environment/execution orchestration |
 | `cli/src/env/workspace/{tests,hybrid_snapshot_tests}.rs` | Existing workspace/source, dotenv, plaintext-lifetime and hybrid snapshot regressions |
 | `cli/src/env/workspace/source_payload.rs` | Shared sealed-declaration and decrypted-key validation with zeroizing plaintext ownership; sealing retains its separate pending-source decoder |
@@ -306,7 +306,7 @@ Config discovery priority is documented as a behavioral contract in
 | `cli/src/env/proxy.rs`, `cli/src/env/proxy/rules.rs` | Transparent proxy installation and execution, with targeted TOML edits for proxy rules |
 | `cli/src/env/broker.rs`, `env/broker/{model,policy,store,commands}.rs` | Stable broker facade/DTOs, pure exact policy matching, private locked persistence and CLI commands; `env/mod.rs` owns reserved SSH keys |
 | `cli/src/secret/mod.rs` | Backend-independent tagged ciphertext router |
-| `cli/src/env/workspace/local_cache.rs` | Personal workspace hybrid preference and encrypted per-backend compilation cache; excluded from broker snapshots |
+| `cli/src/env/workspace/local_cache.rs` | Personal hybrid preference, single-backend selection, hybrid cache records and shared encrypted cache payloads, excluded from broker snapshots |
 | `cli/src/secret/hybrid.rs` | Versioned authenticated GPG/age envelope and local selection |
 | `cli/src/secret/gpg.rs` | GPG backend and exact hybrid public-recipient resolution |
 | `cli/src/secret/age.rs` | age and Secure Enclave backend |

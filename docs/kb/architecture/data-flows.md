@@ -2109,7 +2109,14 @@ for the envelope and [ADR 0185](../decisions/0185-env-seal-lock.md) for the seal
 
 Cache snapshot hashing now length-prefixes mode, workspace bytes and native paths, records source
 count and presence, and hashes present source contents with their lengths under the v2 domain.
-Both cache formats reject v1 entries before decryption. Hybrid unwrap pipes both tools' diagnostics;
+Both cache formats reject v1 entries before decryption. Ordinary caches additionally bind
+the effective backend and ordered recipients to the snapshot. Both paths validate the
+encrypted context and stop on a decryption failure. A miss compiles the captured sources.
+Recheck inputs and destination before encryption and during private atomic publication.
+Update failure warns and leaves those compiled values available to the command
+([ADR 0209](../decisions/0209-workspace-cache-validity.md)).
+
+Hybrid unwrap pipes both tools' diagnostics;
 the reader discards them by default or forwards phone QR/opted-in messages live, always enforcing
 64 KiB and terminating/reaping on overflow. This does not change the hybrid wire format.
 

@@ -558,9 +558,17 @@ pub async fn handle_run(config: &Config, command: &EnvRunCommand) -> Result<()> 
     }
     // The synchronous terminal review must remain interruptible. Do it before
     // prepare intercepts SIGINT or acquires locks, using both projects' inputs.
-    let local = local_cache::load_config(config, &selected.workspace_path).await?;
+    let (local, preference) = local_cache::load_inputs(config, &selected.workspace_path).await?;
     run::review_explicit_identities(&local, &explicit)?;
-    let mut ready = platform::prepare(prepare_run(config, local, &selected, explicit)).await?;
+    let mut ready = platform::prepare(prepare_run(
+        config,
+        local,
+        &selected,
+        explicit,
+        command.workspace.as_deref(),
+        preference,
+    ))
+    .await?;
     let result = platform::command_status(
         &command.command,
         &ready.values,
@@ -622,6 +630,8 @@ async fn prepare_run(
     mut config: Config,
     selected: &Selection,
     explicit: Vec<(String, crate::env::StoredValue<'_>)>,
+    workspace_arg: Option<&Path>,
+    preference: local_cache::Preference,
 ) -> Result<Ready> {
     let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Run, false)?;
     selected.preflight(FileGroupOperation::Run)?;
@@ -631,6 +641,8 @@ async fn prepare_run(
         &selected.workspace_path,
         Some(&selected.mode),
         true,
+        workspace_arg,
+        preference,
     )
     .await?;
     let plain = decrypt_files(&config, &captured).await?;

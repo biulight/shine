@@ -18423,6 +18423,7 @@ fn stage3_workspace_cache_cannot_skip_or_retry_cancelled_identity_review() {
                     r#"#!/bin/sh
 echo {name} >> "$LOG"
 if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+if [ "$1" = --encrypt ]; then /bin/cat >/dev/null || exit 1; fi
 printf "version=1\n[values]\nTOKEN='synthetic'\n"
 "#
                 ),

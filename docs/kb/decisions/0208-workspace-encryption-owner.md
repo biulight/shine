@@ -10,7 +10,7 @@ rules of each operation. A standalone `seal FILE` uses the source directory only
 no Workspace was selected or discovered. Missing projects leave user defaults in effect.
 An invalid project entry stops discovery.
 
-For ordinary sealing, file groups and new ordinary cache writes, resolve the backend and
+For ordinary sealing, file groups and ordinary caches, resolve the backend and
 the corresponding recipient list independently. Explicit seal options take precedence,
 followed by Workspace settings, the owning project and user settings. Keep the independent
 hybrid lists and personal preference rules of
@@ -38,5 +38,5 @@ bytes. Recheck the verified files, policy and plaintext before each deletion. Ke
 completed operations and report partial progress. An editor ignoring locks can still
 race the last comparison and filesystem operation.
 
-This refines [ADR 0192](0192-user-command-inputs.md). Existing ordinary cache validity
-is a separate decision.
+This refines [ADR 0192](0192-user-command-inputs.md). See
+[ADR 0209](0209-workspace-cache-validity.md) for cache reuse and publication.

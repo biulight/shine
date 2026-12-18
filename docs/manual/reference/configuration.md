@@ -306,6 +306,15 @@ API_TOKEN = false
 Sealing encrypts pending values and changes their entries to `true`. `shine env run` combines
 plain and decrypted values in source order.
 
+Changing the effective backend or recipient list invalidates the ordinary workspace cache.
+It does not re-encrypt your source files. If you cancel cache decryption or it fails,
+`shine env run` stops without retrying from the sources.
+
+Check access to the selected key. If cache decryption keeps failing, move only the
+cache file named in the error aside and rerun the command. Shine reads the sources
+again, so you still need the keys for any encrypted sources. If only the cache
+update fails, Shine warns you and runs the command with the values it read.
+
 `shine env run --with KEY[=ALIAS]` looks up `KEY_SECRET` and then `KEY` in the environment
 of the directory where you run the command. Even with `--workspace` or `--file-group`,
 these explicit values use your user preference for hybrid decryption and override
