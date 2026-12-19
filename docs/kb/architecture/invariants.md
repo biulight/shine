@@ -524,7 +524,8 @@ bugs. Check this list before changing the modules named in each entry.
   manifest bytes that are captured for rollback, and check every launcher for ownership. Recheck
   each preimage before writing. A reported write failure restores touched files only while their
   content and mode match installation-owned states; preserve concurrent edits and report incomplete
-  rollback. This does not provide crash recovery or expand lifecycle approval authority.
+  rollback. After process interruption [verify the persisted grant and whole launcher set](../decisions/0218-proxy-publication.md).
+  Ordinary execution cannot complete an interrupted publication.
 
 - **Root links and tree links have different policies.** A selected external/overlay root symlink
   resolves before capture and records its resolved source identity; broken root links fail closed.
@@ -1215,6 +1216,8 @@ bugs. Check this list before changing the modules named in each entry.
   List/explain path headings, directed-write receipts and proxy-toggle paths also encode controls
   only at display. Proxy installation targets and post-save warnings, plus self-install sync results
   and warnings, also encode controls before styling without changing original errors or status.
+  The [proxy authorization preview](../decisions/0218-proxy-publication.md) must distinguish
+  literal backslashes from control escapes. Compare and record the original executable path.
   Missing-key/decrypt diagnostics encode only the displayed key; successful raw get/decrypt bytes
   and original key lookup remain unchanged.
   Explain's control-bearing encrypted-key hint requests the original key instead
@@ -1245,17 +1248,42 @@ bugs. Check this list before changing the modules named in each entry.
 - **Windows proxy installs use names without executable suffixes.** Reject `.exe`, `.com`, `.bat`,
   `.cmd`, and `.ps1` case-insensitively before discovery or writes; never publish a POSIX script
   as a native executable. Legacy suffixed installations remain removable through uninstall.
-- **Env proxy installation checks every launcher before writing any.** Windows extensionless,
-  `.cmd`, and `.ps1` destinations all require absence or a regular Shine-owned proxy file.
-  Foreign files, directories, and symlinks (including dangling links) remain untouched.
-  Uninstall checks the complete launcher set before changing any launcher, rule, or receipt;
-  ownership conflicts preserve all three. Install/uninstall share `proxy-lifecycle.lock`, acquired
-  before the target configuration lock and all state reads, including project-scoped installs.
-  Uninstall compares captured launcher bytes/modes again before mutation and each removal, preserving
-  changed or newly appeared files. Installation rejects `shine` and `shine.exe`, ignoring
+- **Proxy management checks the complete set before mutation.** Reinstall, ordinary uninstall
+  and self removal require [receipt-based ownership](../decisions/0211-proxy-launcher-ownership.md)
+  for every existing member, including Windows extensionless, `.cmd` and `.ps1` launchers.
+  The selected runtime root may be an alias. Its `bin` directory must never redirect
+  management or pass-through to another directory, even for identical launchers.
+  Reject invalid manifest command names without printing their contents.
+  Links, special files and edited files block changes to launchers, rule and receipt.
+  Only an explicit template migration record permits mixed generations during repair
+  or removal. Verify each surviving old member against the prior presence list.
+  Installation, removal, toggles and [execution](../decisions/0214-proxy-execution-locks.md)
+  take `proxy-lifecycle.lock` before the selected configuration lock. Execution holds
+  both during capture and again through spawn. Release them for project and value
+  preparation, confirmation, decryption and the child wait.
+  Self removal shares one runtime directory observation across all proxy commands,
+  releases both locks for confirmation and rechecks the reviewed installation
+  and complete inputs after reacquiring them. [Rollback](../decisions/0212-proxy-mutation-and-recovery.md)
+  requires valid held locks and the expected published bytes and Unix mode. Restore a deleted
+  file only by exclusive creation. On macOS and Linux the first visible name must
+  already be the only link, so a restart can verify ownership and retry.
+  A failed Windows replacement must leave the original
+  at its path or retain the recovery files and report the conflict.
+  Installation rejects `shine` and `shine.exe`, ignoring
   case, because proxy launchers invoke Shine through PATH and would otherwise recurse.
-- **Proxy launchers bind their installation's runtime directory.** All platform launchers pass
-  an absolute `--config-dir`; a caller's environment cannot silently select another trust/env store.
+- **A proxy must route directly to a real target.** Exclude both sides of links crossing the
+  installation's bin directory, aliases of the running Shine executable and recognizable Shine
+  proxy launchers from any runtime. Recheck before pass-through. Compare the inspected
+  file handles and avoid blocking Unix opens during identity checks. Keep the selected executable
+  name for dispatch. On Unix require execute access for the calling user during
+  discovery and reinspection. On Windows, record the preferred `.exe` path and reject an existing
+  binding if appending `.exe` would redirect the launch. A launcher header cannot authorize
+  mutation or removal.
+- **Proxy launchers bind their installation's runtime directory.** Pass an absolute
+  `--config-dir` or its Windows proxy encoding, never both. A caller's environment
+  cannot silently select another trust/env store.
+  The [bound launcher](../decisions/0217-proxy-launch-protocol.md) uses only the verified
+  receipt's target. Never parse options from arguments following its internal separator.
   Text launchers require UTF-8 runtime and target paths; reject unrepresentable paths during
   preflight, never render a replacement-character alias into a runnable launcher.
   Project discovery still follows the caller cwd. Reinstallation upgrades legacy launchers.
@@ -1263,10 +1291,25 @@ bugs. Check this list before changing the modules named in each entry.
   macOS Directory Services and Unix NSS, rather than parsing `/etc/passwd`. Copy account strings
   before dropping the lookup buffer; non-UTF-8 home paths must retain their bytes.
 - **A target-only proxy manifest cannot authorize injection.** Preserve project restrictions.
-  Reject duplicates and enabled project entries even for disabled user rules. Windows command
-  identities fold ASCII case. Enabled mappings stop before decryption or launch. Only verified
-  wrappers and targets may pass through without injection. Preserve child streams, numeric exits
-  and Unix signal status (`128 + signal`). See [ADR 0200](../decisions/0200-automatic-injection-during-migration.md).
+  Require [joint authorization](../decisions/0213-proxy-grant-binding.md) for a bound
+  entry even when disabled. Legacy `--target` calls cannot consume a bound grant.
+  Do not generate or repair authorization evidence during listing, toggles or execution.
+  Reject duplicates and enabled project entries even for disabled user rules. Count
+  [both project formats](../decisions/0215-project-proxy-restrictions.md) together.
+  A management operation cannot resolve duplicate rules by overwriting or deleting them.
+  Reinstalling a disabled rule preserves its switch. Windows command
+  identities fold ASCII case. Legacy execution never resolves Env layers, including
+  for diagnostics. Enabled legacy mappings stop before decryption or launch.
+  Only a [verified bound launcher](../decisions/0219-bound-proxy-activation.md) can inject.
+  Verify routing for disabled pass-through. Preserve child streams, numeric exits and Unix
+  signal status (`128 + signal`). Project enable can remove a bound command's list entry only.
+- **A bound proxy rule selects one complete scope.** [Check coverage](../decisions/0216-proxy-value-selection.md)
+  before applying ciphertext priority. Partial project coverage blocks the whole rule.
+  An old project overlay declaration prevents user fallback. Automatic preparation
+  cannot prompt for identity review or for a hybrid backend. Stop recursive Git,
+  GPG and age dependencies without changing PATH for the target. Recheck the selected inputs,
+  managed Git HEAD and branch evidence, identity selection and executable identity under
+  both locks before delivering the prepared aliases.
 - **Declared Bun inputs must retain their project source when an old overlay is retired.**
   Check the winning encrypted or plaintext layer before any decryption, for both ordinary and
   transformed Live Bun. Commands without declarations require no value lookup.

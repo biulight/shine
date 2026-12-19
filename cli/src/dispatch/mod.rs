@@ -118,8 +118,19 @@ async fn run_command(cli: Cli) -> Result<()> {
             Commands::Env {
                 command: EnvCommands::Proxy(proxy),
             } => match &proxy.command {
-                EnvProxySubcommand::Exec(cmd) => {
-                    Box::pin(Config::load_for_proxy_exec(cmd.invocation()?.0)).await?
+                // Proxy execution reads user settings under the lifecycle and configuration locks.
+                EnvProxySubcommand::Exec(_) => Config::for_user_registry(),
+                EnvProxySubcommand::Launch { .. } => {
+                    let runtime = Config::for_user_registry();
+                    anyhow::ensure!(
+                        cli.startup_config_dir()?.is_some_and(|path| {
+                            let path = std::path::Path::new(path);
+                            path.is_absolute()
+                                && path.as_os_str() == runtime.shine_dir().as_os_str()
+                        }),
+                        "proxy __launch requires the explicit absolute installation --config-dir"
+                    );
+                    runtime
                 }
                 EnvProxySubcommand::Install { .. }
                 | EnvProxySubcommand::Uninstall { .. }
@@ -177,11 +188,7 @@ async fn run_command(cli: Cli) -> Result<()> {
         }
     };
 
-    if config.legacy_allow_app_hooks || config.legacy_allow_sys_code {
-        eprintln!(
-            "Warning: allow_app_hooks/allow_sys_code are retired and ignored; review current external code with `shine trust inspect <TARGET>` and enroll it with `shine trust grant <TARGET>`."
-        );
-    }
+    warn_legacy_hooks(&config);
 
     if let Commands::ShellLaunch { target, args } = &cli.command {
         return shells::handle_launch_live(&config, target, args).await;
@@ -192,10 +199,8 @@ async fn run_command(cli: Cli) -> Result<()> {
     }
 
     // Registry-only commands have no configuration input to inspect.
-    if should_warn_runtime_schema(&cli.command)
-        && let Some(warning) = state::pending_schema_warning(config.schema_version)
-    {
-        eprintln!("{}", colors::yellow_stderr(&warning));
+    if should_warn_runtime_schema(&cli.command) {
+        warn_runtime_schema(&config);
     }
 
     update_check::maybe_notify(&config, &cli.command).await?;
@@ -401,6 +406,20 @@ fn system_info_item(target: &str, diff: bool, verbose: bool) -> Result<Option<&s
         bail!("`--diff` and `--verbose` apply only to installed app and shell targets");
     }
     Ok(Some(item))
+}
+
+fn warn_legacy_hooks(config: &Config) {
+    if config.legacy_allow_app_hooks || config.legacy_allow_sys_code {
+        eprintln!(
+            "Warning: allow_app_hooks/allow_sys_code are retired and ignored; review current external code with `shine trust inspect <TARGET>` and enroll it with `shine trust grant <TARGET>`."
+        );
+    }
+}
+
+fn warn_runtime_schema(config: &Config) {
+    if let Some(warning) = state::pending_schema_warning(config.schema_version) {
+        eprintln!("{}", colors::yellow_stderr(&warning));
+    }
 }
 
 fn should_warn_runtime_schema(command: &Commands) -> bool {

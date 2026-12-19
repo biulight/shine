@@ -76,12 +76,43 @@ fn is_true(value: &bool) -> bool {
 
 pub use shine_core::runtime::ExternalShellMode;
 
-/// A command whose protected environment values are injected by a shine proxy.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxySource {
+    Inherit,
+    Project,
+}
+
+impl ProxySource {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Project => "project",
+        }
+    }
+}
+
+// A rule has exactly one wire format. In particular, a partial new grant must
+// never fall back to a legacy mapping just because it also contains "with".
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum ProxyMapping {
+    Legacy {
+        with: Vec<String>,
+    },
+    Bound {
+        grant_id: String,
+        mappings: Vec<String>,
+        source: ProxySource,
+    },
+}
+
+/// A stored proxy rule. Only the user scope may supply an authorization.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnvProxyRule {
     pub command: String,
-    #[serde(rename = "with")]
-    pub with: Vec<String>,
+    #[serde(flatten)]
+    pub(crate) mapping: ProxyMapping,
     /// Whether the proxy injects its configured values. Disabled proxies still
     /// forward to their recorded target without resolving any secret.
     #[serde(default = "default_env_proxy_enabled", skip_serializing_if = "is_true")]
@@ -89,6 +120,25 @@ pub struct EnvProxyRule {
 }
 
 impl EnvProxyRule {
+    pub(crate) fn legacy(command: &str, with: Vec<String>, enabled: bool) -> Self {
+        Self {
+            command: command.into(),
+            mapping: ProxyMapping::Legacy { with },
+            enabled,
+        }
+    }
+
+    pub(crate) fn mappings(&self) -> &[String] {
+        match &self.mapping {
+            ProxyMapping::Legacy { with } => with,
+            ProxyMapping::Bound { mappings, .. } => mappings,
+        }
+    }
+
+    pub(crate) fn is_bound(&self) -> bool {
+        matches!(self.mapping, ProxyMapping::Bound { .. })
+    }
+
     pub(crate) fn matches_command(&self, command: &str, windows: bool) -> bool {
         self.command == command || (windows && self.command.eq_ignore_ascii_case(command))
     }
@@ -97,7 +147,7 @@ impl EnvProxyRule {
         Self::unique_for_platform(rules, command, cfg!(windows))
     }
 
-    fn unique_for_platform<'a>(
+    pub(crate) fn unique_for_platform<'a>(
         rules: &'a [Self],
         command: &str,
         windows: bool,
@@ -291,6 +341,9 @@ pub struct Config {
     /// Legacy project rules are restrictions only. Keep duplicates for conflict detection.
     #[serde(skip)]
     pub(crate) project_env_proxy: Vec<EnvProxyRule>,
+    /// Only proxy operations interpret project restrictions. Never serialize them as user settings.
+    #[serde(skip)]
+    pub(crate) project_proxy: Option<toml::Value>,
     /// Per-variable descriptions read from detailed `[env]` entries.
     #[serde(skip)]
     pub env_descriptions: BTreeMap<String, String>,
@@ -430,6 +483,7 @@ impl Config {
             env: default_env_map(),
             env_proxy: Vec::new(),
             project_env_proxy: Vec::new(),
+            project_proxy: None,
             env_descriptions: BTreeMap::new(),
             env_override_sources: BTreeMap::new(),
             env_description_sources: BTreeMap::new(),
@@ -695,6 +749,7 @@ impl Default for Config {
             env: BTreeMap::new(),
             env_proxy: Vec::new(),
             project_env_proxy: Vec::new(),
+            project_proxy: None,
             env_descriptions: BTreeMap::new(),
             env_override_sources: BTreeMap::new(),
             env_description_sources: BTreeMap::new(),
@@ -732,11 +787,8 @@ mod tests {
 
     #[test]
     fn proxy_command_case_collisions_are_platform_specific() {
-        let rule = |command: &str, enabled| EnvProxyRule {
-            command: command.into(),
-            with: vec!["TOKEN".into()],
-            enabled,
-        };
+        let rule =
+            |command: &str, enabled| EnvProxyRule::legacy(command, vec!["TOKEN".into()], enabled);
         let rules = [rule("Demo", true), rule("demo", false)];
         for name in ["demo", "Demo", "DEMO"] {
             assert!(EnvProxyRule::unique_for_platform(&rules, name, true).is_err());

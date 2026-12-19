@@ -8,6 +8,8 @@
 mod output;
 pub use output::*;
 
+#[cfg(any(windows, test))]
+mod proxy_replace;
 #[cfg(windows)]
 mod windows_profile;
 #[cfg(windows)]
@@ -85,7 +87,7 @@ pub(crate) async fn publish_rendered(
         let _ = unix_mode;
         PublicationMode::Regular
     };
-    checked_publication(&path, bytes.to_vec(), replace, mode, move || {
+    checked_publication(&path, bytes.to_vec(), replace, mode, move |_| {
         output.verify()
     })
     .await
@@ -112,7 +114,7 @@ pub async fn publish_profile(
             bytes.to_vec(),
             true,
             PublicationMode::Exact(permissions),
-            move || {
+            move |_| {
                 previous.verify()?;
                 output.verify()
             },
@@ -201,12 +203,53 @@ pub async fn write_checked(
     } else {
         PublicationMode::Regular
     };
-    checked_publication(path, contents, replace_existing, mode, verify).await
+    checked_publication(path, contents, replace_existing, mode, move |_| verify()).await
+}
+
+/// An error after publication (e.g. directory sync) must still undo this write.
+#[derive(Debug)]
+pub struct WritePublished;
+
+impl std::fmt::Display for WritePublished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file published before failure")
+    }
+}
+
+/// Stage privately and publish with the requested final mode. Recheck the
+/// preimage after staging, and on Windows at its backup path before recovery
+/// or cleanup. The caller must verify the original destination and locks too.
+pub async fn write_private_checked(
+    path: &Path,
+    contents: Vec<u8>,
+    replace: bool,
+    unix_mode: Option<u32>,
+    verify: impl Fn(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    #[cfg(unix)]
+    let mode = PublicationMode::PrivateExact(
+        unix_mode.context("missing private output mode")?,
+        std::fs::File::sync_all,
+    );
+    #[cfg(windows)]
+    let mode = {
+        let _ = unix_mode;
+        if replace {
+            PublicationMode::PreserveSecurity(windows_profile::replace_with_backup)
+        } else {
+            PublicationMode::Private
+        }
+    };
+    checked_publication(path, contents, replace, mode, verify).await
 }
 
 enum PublicationMode {
     Regular,
     Private,
+    #[cfg(unix)]
+    PrivateExact(u32, fn(&std::fs::File) -> std::io::Result<()>),
+    #[cfg(any(windows, test))]
+    PreserveSecurity(proxy_replace::Replace),
     #[cfg(unix)]
     Exact(std::fs::Permissions),
     Asset {
@@ -228,7 +271,7 @@ pub async fn publish_asset(
         bytes,
         overwrite,
         PublicationMode::Asset { executable },
-        move || {
+        move |_| {
             output.verify()?;
             match std::fs::symlink_metadata(&output.resolved) {
                 Ok(meta) => {
@@ -248,12 +291,48 @@ pub async fn publish_asset(
     .await
 }
 
+/// Rename one entry within a held directory without replacing a racing
+/// creation. Used by managed checkouts and single-link proxy files.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn rename_exclusive(
+    root: &cap_std::fs::Dir,
+    source: &str,
+    dest: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    // A raw *at call must not let either name escape the directory capability.
+    for name in [std::ffi::OsStr::new(source), dest] {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+    }
+    let from = std::ffi::CString::new(source)?;
+    let to = std::ffi::CString::new(dest.as_bytes())?;
+    let fd = root.as_raw_fd();
+    // SAFETY: both names are single NUL-terminated components relative to the held directory.
+    let rc = unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE)
+        }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 async fn checked_publication(
     path: &Path,
     contents: impl AsRef<[u8]> + Send + 'static,
     replace_existing: bool,
     mode: PublicationMode,
-    verify: impl Fn() -> Result<()> + Send + 'static,
+    verify: impl Fn(&Path) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -267,8 +346,8 @@ async fn checked_publication(
         #[cfg(windows)]
         let dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
         let held = dir.dir_metadata()?;
-        let recheck = || -> Result<()> {
-            verify()?;
+        let recheck = |original: &Path| -> Result<()> {
+            verify(original)?;
             let fresh =
                 Dir::open_ambient_dir(parent, cap_std::ambient_authority())?.dir_metadata()?;
             anyhow::ensure!(
@@ -277,17 +356,34 @@ async fn checked_publication(
             );
             Ok(())
         };
-        recheck()?;
+        recheck(&path)?;
         let temp = format!(".shine-write-{}", uuid::Uuid::new_v4());
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         let private = matches!(mode, PublicationMode::Private);
+        #[cfg(unix)]
+        let private_exact = matches!(mode, PublicationMode::PrivateExact(..));
+        #[cfg(unix)]
+        let sync_parent = match mode {
+            PublicationMode::PrivateExact(_, sync) => sync,
+            _ => std::fs::File::sync_all,
+        };
+        #[cfg(unix)]
+        let private = private || private_exact;
+        #[cfg(windows)]
+        let preserve_security = matches!(mode, PublicationMode::PreserveSecurity(_));
+        #[cfg(windows)]
+        let private = private || preserve_security;
         let executable = matches!(mode, PublicationMode::Asset { executable: true });
         #[cfg(not(unix))]
         let _ = executable;
         #[cfg(unix)]
         let exact_permissions = match mode {
-            PublicationMode::Exact(permissions) => Some(permissions),
+            PublicationMode::Exact(ref permissions) => Some(permissions.clone()),
+            PublicationMode::PrivateExact(bits, _) => {
+                use std::os::unix::fs::PermissionsExt;
+                Some(std::fs::Permissions::from_mode(bits & 0o7777))
+            }
             _ => None,
         };
         #[cfg(not(unix))]
@@ -309,11 +405,18 @@ async fn checked_publication(
             None
         };
         #[cfg(unix)]
-        if let Some(mode) = &permissions {
+        if !private && let Some(mode) = &permissions {
             use cap_std::fs::PermissionsExt;
             cap_std::fs::OpenOptionsExt::mode(&mut options, mode.mode());
         }
+        #[cfg(unix)]
         let mut file = dir.open_with(&temp, &options)?;
+        #[cfg(windows)]
+        let mut file = if preserve_security {
+            cap_std::fs::File::from_std(windows_profile::stage_like(&path, &parent.join(&temp))?)
+        } else {
+            dir.open_with(&temp, &options)?
+        };
         let staged = file.metadata()?;
         #[cfg(unix)]
         let permissions = if executable {
@@ -340,19 +443,56 @@ async fn checked_publication(
             };
             Ok((current.dev(), current.ino()) == (staged.dev(), staged.ino()))
         };
+        #[cfg(unix)]
+        let after_publish = |error: std::io::Error| {
+            let error = anyhow::Error::from(error);
+            if private_exact {
+                error.context(WritePublished)
+            } else {
+                error
+            }
+        };
         let result = (|| -> Result<()> {
             file.write_all(contents.as_ref())?;
             if let Some(mode) = permissions {
                 file.set_permissions(mode)?;
             }
             file.sync_all()?;
-            recheck()?;
+            #[cfg(windows)]
+            if preserve_security {
+                // The protected staging handle does not share deletion with ReplaceFileW.
+                drop(file);
+            }
+            recheck(&path)?;
             anyhow::ensure!(owns_temp()?, "staging file changed; retry");
+            #[cfg(any(windows, test))]
+            if let PublicationMode::PreserveSecurity(replace) = &mode {
+                return proxy_replace::publish(&path, &parent.join(&temp), *replace, recheck);
+            }
             #[cfg(unix)]
             {
                 let name = path.file_name().context("missing output name")?;
+                if private_exact {
+                    anyhow::ensure!(
+                        file.metadata()?.nlink() == 1,
+                        "proxy staging file has multiple links"
+                    );
+                }
                 if replace_existing {
                     dir.rename(&temp, &dir, name)?;
+                } else if private_exact {
+                    // A link followed by unlink can strand both names on process
+                    // exit. The next proxy reader must reject such an alias.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    rename_exclusive(&dir, &temp, name)?;
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    anyhow::bail!("exclusive proxy publication is unsupported on this platform");
+                    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+                    if std::env::var_os("SHINE_TEST_PROXY_FIRST_ENTRY").as_deref()
+                        == Some(path.as_os_str())
+                    {
+                        std::process::exit(73);
+                    }
                 } else {
                     dir.hard_link(&temp, &dir, name)?;
                     dir.remove_file(&temp)?;
@@ -362,10 +502,25 @@ async fn checked_publication(
             replace_synced_blocking(&parent.join(&temp), &path, replace_existing)?;
             Ok(())
         })();
-        if result.is_err() && owns_temp().unwrap_or(false) {
-            let _ = dir.remove_file(&temp);
+        #[cfg(any(windows, test))]
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<proxy_replace::RecoveryNeeded>())
+        {
+            return result;
         }
-        result?;
+        if let Err(error) = result {
+            if owns_temp().unwrap_or(false)
+                && let Err(cleanup) = dir.remove_file(&temp)
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.context(format!(
+                    "could not remove staging file {:?}. Keep it private. {cleanup}",
+                    parent.join(&temp)
+                )));
+            }
+            return Err(error);
+        }
         #[cfg(all(test, unix))]
         if let Some(root) = std::env::var_os("SHINE_TEST_RENDER_ROOT")
             && path == Path::new(&root).join("state/rendered/shell/demo/demo.sh")
@@ -377,7 +532,7 @@ async fn checked_publication(
             );
         }
         #[cfg(unix)]
-        dir.into_std_file().sync_all()?;
+        sync_parent(&dir.into_std_file()).map_err(after_publish)?;
         Ok(())
     })
     .await?
@@ -600,6 +755,240 @@ pub async fn save_toml_atomic<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn exclusive_rename_accepts_only_sibling_names() {
+        let root = make_temp_dir("shine-exclusive").await;
+        let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        for invalid in ["", ".", "..", "../other", "sub/item", "/root", "name/"] {
+            for (from, to) in [(invalid, "dest"), ("stage", invalid)] {
+                let error = rename_exclusive(&dir, from, to.as_ref()).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            }
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn f17_proxy_first_visible_entry_has_no_staging_alias() {
+        use std::{fs, os::unix::fs::MetadataExt};
+        const CHILD: &str = "SHINE_TEST_PROXY_FIRST_ENTRY";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = Path::new(&path);
+            assert_eq!(path, std::env::current_dir().unwrap().join("launcher"));
+            write_private_checked(path, b"complete".to_vec(), false, Some(0o755), |_| Ok(()))
+                .await
+                .unwrap();
+            panic!("missed first publication");
+        }
+        let dir = make_temp_dir("shine-first-entry")
+            .await
+            .canonicalize()
+            .unwrap();
+        let path = dir.join("launcher");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "persist::tests::f17_proxy_first_visible_entry_has_no_staging_alias",
+            ])
+            .current_dir(&dir)
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(73), "{out:?}");
+        let metadata = fs::metadata(&path).unwrap();
+        let count = fs::read_dir(&dir).unwrap().count();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(bytes, b"complete");
+        assert_eq!(metadata.mode() & 0o777, 0o755);
+        assert_eq!((metadata.nlink(), count), (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f17_proxy_refuses_a_concurrent_hard_link_to_the_stage() {
+        use std::fs;
+        let dir = make_temp_dir("shine-stage-alias").await;
+        let path = dir.join("launcher");
+        let alias = dir.join("independent");
+        let sibling = alias.clone();
+        let result = write_private_checked(
+            &path,
+            b"complete".to_vec(),
+            false,
+            Some(0o755),
+            move |dest| {
+                if let Some(stage) = fs::read_dir(dest.parent().unwrap())?.next() {
+                    fs::hard_link(stage?.path(), &sibling)?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+        let published = path.exists();
+        let contents = fs::read(&alias).unwrap();
+        let count = fs::read_dir(&dir).unwrap().count();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && !published, "{result:?}");
+        assert_eq!(contents, b"complete");
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_parent_sync_error_marks_real_publication() {
+        let dir = std::env::temp_dir().join(format!("shine-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for (replace, bytes) in [(false, b"first"), (true, b"other")] {
+            let mode = PublicationMode::PrivateExact(0o600, |_| {
+                Err(std::io::Error::other("injected directory sync failure"))
+            });
+            let error = checked_publication(&path, bytes.to_vec(), replace, mode, |_| Ok(()))
+                .await
+                .unwrap_err();
+            assert!(error.is::<WritePublished>(), "{error:#}");
+            assert!(format!("{error:#}").contains("injected directory sync failure"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_failed_stage_cleanup_reports_escaped_path_and_original_error() {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+
+        #[cfg(unix)]
+        // SAFETY: geteuid takes no arguments. Root can unlink despite directory permissions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut dir = std::env::temp_dir().join(format!("shine-stage-{}", uuid::Uuid::new_v4()));
+        dir.push(if cfg!(unix) {
+            "path\nFORGED\t\u{1b}"
+        } else {
+            "locked"
+        });
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, b"original").unwrap();
+        #[cfg(windows)]
+        let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+        #[cfg(windows)]
+        let lock = held.clone();
+        let error = write_private_checked(
+            &path,
+            b"PRIVATE_CANARY".to_vec(),
+            true,
+            Some(0o600),
+            move |original| {
+                let parent = original.parent().unwrap();
+                for entry in fs::read_dir(parent)? {
+                    let entry = entry?;
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".shine-write-")
+                    {
+                        #[cfg(unix)]
+                        fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+                        #[cfg(windows)]
+                        {
+                            use windows_sys::Win32::Storage::FileSystem::{
+                                FILE_SHARE_READ, FILE_SHARE_WRITE,
+                            };
+                            let file = fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                                .open(entry.path())?;
+                            *lock.lock().unwrap() = Some(file);
+                        }
+                        anyhow::bail!("injected precondition failure");
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        assert_eq!(fs::read(&stage).unwrap(), b"PRIVATE_CANARY");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        let report = format!("{error:#}");
+        assert!(!error.is::<WritePublished>());
+        assert!(
+            report.contains("injected precondition failure"),
+            "{report:?}"
+        );
+        assert!(
+            !report.contains("PRIVATE_CANARY") && !report.contains(['\n', '\r', '\t', '\u{1b}']),
+            "{report:?}"
+        );
+        assert!(report.contains(&format!("{stage:?}")), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_private_replacement_cleans_only_its_stage_on_conflict() {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("shine-proxy-replace-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, b"reviewed").unwrap();
+        let destination = path.clone();
+        let error = write_private_checked(&path, b"ours".to_vec(), true, Some(0o600), move |_| {
+            if fs::read_dir(destination.parent().unwrap())?.count() > 1 {
+                fs::write(&destination, b"concurrent")?;
+                anyhow::bail!("changed during staging");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(!error.is::<WritePublished>());
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_private_publication_rechecks_after_staging_and_preserves_new_entries() {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("shine-proxy-publish-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("launcher");
+        let destination = path.clone();
+        let error = write_private_checked(&path, b"ours".to_vec(), false, Some(0o755), move |_| {
+            if fs::read_dir(destination.parent().unwrap())?.count() != 0 {
+                fs::write(&destination, b"independent")?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(!error.is::<WritePublished>());
+        assert_eq!(fs::read(&path).unwrap(), b"independent");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]

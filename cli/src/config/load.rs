@@ -27,6 +27,7 @@ struct ProjectSettings {
     #[serde(rename = "env", deserialize_with = "deserialize_env_values")]
     _env: BTreeMap<String, String>,
     env_proxy: Vec<EnvProxyRule>,
+    proxy: Option<toml::Value>,
 }
 
 impl LegacyProject {
@@ -51,13 +52,12 @@ impl LegacyProject {
 }
 
 #[derive(Clone, Copy)]
-enum LoadMode<'a> {
+enum LoadMode {
     Initialize,
     InitializeWithoutEnv,
     ReadOnlyWithoutEnv,
     ReadOnly,
     UserReadOnly,
-    ProxyExec(&'a str),
 }
 
 enum Initialization {
@@ -153,54 +153,18 @@ impl Config {
         Self::load_runtime(LoadMode::UserReadOnly).await
     }
 
-    pub(crate) async fn load_for_proxy_exec(command: &str) -> Result<Self> {
-        Self::load_runtime(LoadMode::ProxyExec(command)).await
-    }
-
-    /// Keep the legacy project entry separate from user authorization. Resolve
-    /// conflicts before opening any Env sidecar or calling a secret backend.
-    pub(crate) fn proxy_rule(&self, command: &str) -> Result<Option<&EnvProxyRule>> {
-        let user = EnvProxyRule::unique(&self.env_proxy, command)?;
-        let project = EnvProxyRule::unique(&self.project_env_proxy, command)?;
-        if let Some(rule) = user {
-            anyhow::ensure!(
-                rule.command == command,
-                "proxy command case differs from the user rule; use the recorded spelling"
-            );
-        }
-        if let Some(rule) = project {
-            if rule.enabled {
-                bail!(
-                    "legacy project proxy mapping cannot authorize injection; review the target and user mapping before migration"
-                );
-            }
-            return Ok(Some(rule));
-        }
-        if user.is_some_and(|rule| rule.enabled) && self.legacy_project.overlay {
-            bail!(
-                "legacy project overlay may change the credential source; review the project values and target before migration"
-            );
-        }
-        Ok(user)
-    }
-
-    pub(crate) fn enabled_proxy_rule(&self, command: &str) -> Result<Option<&EnvProxyRule>> {
-        Ok(self.proxy_rule(command)?.filter(|rule| rule.enabled))
-    }
-
-    async fn load_runtime(mode: LoadMode<'_>) -> Result<Self> {
+    async fn load_runtime(mode: LoadMode) -> Result<Self> {
         Self::load_global_runtime_base()
             .await?
             .finish_loading(mode)
             .await
     }
 
-    async fn finish_loading(self, mode: LoadMode<'_>) -> Result<Self> {
+    async fn finish_loading(self, mode: LoadMode) -> Result<Self> {
         let mut config = self;
         let needs_project = match mode {
             LoadMode::Initialize | LoadMode::InitializeWithoutEnv | LoadMode::UserReadOnly => false,
             LoadMode::ReadOnly | LoadMode::ReadOnlyWithoutEnv => true,
-            LoadMode::ProxyExec(_) => true,
         };
         if needs_project {
             config.apply_project(None).await?;
@@ -225,7 +189,6 @@ impl Config {
         let resolve_env = match mode {
             LoadMode::Initialize | LoadMode::ReadOnly | LoadMode::UserReadOnly => true,
             LoadMode::InitializeWithoutEnv | LoadMode::ReadOnlyWithoutEnv => false,
-            LoadMode::ProxyExec(command) => config.enabled_proxy_rule(command)?.is_some(),
         };
         if resolve_env {
             config.resolve_env_layers().await?;
@@ -298,7 +261,7 @@ impl Config {
         Ok(())
     }
 
-    async fn apply_project(&mut self, directory: Option<&Path>) -> Result<()> {
+    pub(crate) async fn apply_project(&mut self, directory: Option<&Path>) -> Result<()> {
         let project = ProjectCheck::discover(directory)?;
         self.project_checks.push(ProjectCheck {
             directory: directory.map(Path::to_owned),
@@ -336,6 +299,7 @@ impl Config {
         }
         self.legacy_project = legacy;
         self.project_env_proxy = settings.env_proxy;
+        self.project_proxy = settings.proxy;
         self.config_inputs.push(project_input);
         self.config_path = project_config.path;
         self.is_project_config = true;

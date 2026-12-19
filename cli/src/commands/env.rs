@@ -39,7 +39,7 @@ pub enum EnvCommands {
     Run(EnvRunCommand),
     /// Create and manage workspace environment definitions
     Workspace(EnvWorkspaceCommand),
-    /// Manage command wrappers (automatic injection is paused)
+    /// Manage command wrappers and automatic variable injection
     Proxy(EnvProxyCommand),
     /// Manage SSH secret-broker policies and describe workspace requests
     Broker(EnvBrokerCommand),
@@ -274,12 +274,18 @@ pub enum EnvBrokerPolicySubcommand {
 
 #[derive(Subcommand, Debug)]
 pub enum EnvProxySubcommand {
-    /// Install a PATH shim and record a mapping (enabled wrappers stop before launch)
+    /// Bind a PATH shim and mapping for automatic injection (incompatible with 2.14.2)
     Install {
         #[arg(value_name = "COMMAND")]
         command: String,
         #[arg(long = "with", value_name = "KEY[=ALIAS]", required = true)]
         with: Vec<String>,
+        /// Source for the whole mapping. Defaults to inherit, retaining an existing bound policy
+        #[arg(long, value_enum)]
+        source: Option<crate::config::ProxySource>,
+        /// Require this exact absolute PATH result. Required for noninteractive rebinds
+        #[arg(long, value_name = "PATH")]
+        expect_target: Option<PathBuf>,
     },
     /// List installed transparent command proxies
     List,
@@ -288,11 +294,11 @@ pub enum EnvProxySubcommand {
         #[arg(value_name = "COMMAND")]
         command: String,
     },
-    /// Enable the user rule (automatic injection remains paused)
+    /// Enable a user rule. Legacy wrappers need an explicit rebind
     Enable {
         #[arg(value_name = "COMMAND")]
         command: String,
-        /// Check for a project restriction. Legacy disabled entries require migration
+        /// Remove this project's proxy.disable entry for a bound rule. Legacy entries require migration
         #[arg(long)]
         project: bool,
     },
@@ -306,6 +312,27 @@ pub enum EnvProxySubcommand {
     },
     #[command(hide = true)]
     Exec(EnvProxyExecCommand),
+    #[command(name = "__launch", hide = true)]
+    Launch {
+        // Windows launchers carry the absolute UTF-8 path in an ASCII argument.
+        #[arg(long = "config-dir-base64", hide = true, value_parser = decode_launcher_root)]
+        decoded_root: Option<String>,
+        // The internal separator precedes the command. Every later token is data.
+        #[arg(last = true, required = true, value_name = "COMMAND_AND_ARGS")]
+        invocation: Vec<OsString>,
+    },
+}
+
+fn decode_launcher_root(value: &str) -> Result<String, &'static str> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = STANDARD
+        .decode(value)
+        .map_err(|_| "invalid encoded proxy runtime")?;
+    let root = String::from_utf8(bytes).map_err(|_| "proxy runtime is not UTF-8")?;
+    if root.contains('\0') || !std::path::Path::new(&root).is_absolute() {
+        return Err("proxy runtime must be an absolute path");
+    }
+    Ok(root)
 }
 
 #[derive(Args, Debug)]
@@ -320,21 +347,7 @@ pub struct EnvProxyExecCommand {
         trailing_var_arg = true,
         allow_hyphen_values = true
     )]
-    invocation: Vec<OsString>,
-}
-
-impl EnvProxyExecCommand {
-    pub(crate) fn invocation(&self) -> anyhow::Result<(&str, &[OsString])> {
-        use anyhow::Context;
-        let (name, args) = self
-            .invocation
-            .split_first()
-            .context("missing proxy command")?;
-        Ok((
-            name.to_str().context("proxy command name must be UTF-8")?,
-            args,
-        ))
-    }
+    pub(crate) invocation: Vec<OsString>,
 }
 
 #[derive(Args, Debug)]

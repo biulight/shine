@@ -37,7 +37,7 @@ fn run_main() -> Result<()> {
 
     // SAFETY: no other threads exist before we start the Tokio runtime.
     unsafe {
-        cli::config::anchor_path_overrides(cli.config_dir.as_deref().map(std::ffi::OsStr::new))?
+        cli::config::anchor_path_overrides(cli.startup_config_dir()?.map(std::ffi::OsStr::new))?
     }
 
     tokio::runtime::Builder::new_multi_thread()

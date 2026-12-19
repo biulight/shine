@@ -120,7 +120,7 @@ fn validate_recipients(recipients: &[String]) -> Result<Vec<&str>> {
 }
 
 async fn decrypt_gpg_file(path: &Path, key: bool, strict: bool) -> Result<String> {
-    let mut command = Command::new("gpg");
+    let mut command = crate::proc::tool_command("gpg");
     if strict {
         command.arg("--no-options");
     }

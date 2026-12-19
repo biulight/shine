@@ -120,24 +120,22 @@ pub(super) async fn decrypt_bytes(
         .map_err(|error| identity_plugins.describe_failure(error))
 }
 
-pub(super) async fn is_decrypt_candidate(identities: &[PathBuf]) -> bool {
-    let Ok(inspection) = inspect_decryption_identities(identities).await else {
-        return false;
+pub(super) async fn is_decrypt_candidate(identities: &[PathBuf]) -> Result<bool> {
+    let inspection = match inspect_decryption_identities(identities).await {
+        Ok(inspection) => inspection,
+        // A cycle must not silently select GPG.
+        Err(error) if error.is::<crate::proc::RecursiveProxy>() => return Err(error),
+        Err(_) => return Ok(false),
     };
-    inspection.has_other_identity
+    Ok(inspection.has_other_identity
         || inspection.plugins.is_empty()
         || inspection
             .plugins
             .iter()
-            .any(|plugin| ensure_command(plugin).is_ok())
+            .any(|plugin| ensure_command(plugin).is_ok()))
 }
 
 async fn inspect_decryption_identities(identities: &[PathBuf]) -> Result<IdentityPluginInspection> {
-    if identities.is_empty() {
-        bail!(
-            "no age identity configured; run `shine env secret identity init` or set age_identity in config.toml"
-        );
-    }
     let inspection = inspect_identity_plugins(identities).await?;
     preflight_age().await?;
     Ok(inspection)
@@ -151,12 +149,13 @@ pub(super) async fn preflight_recipients(recipients: &[String]) -> Result<()> {
 
 pub(super) async fn preflight_age() -> Result<()> {
     ensure_command("age")?;
-    let output = Command::new("age")
+    let output = crate::proc::tool_command("age")
         .arg("--version")
         .output()
         .await
         .context("checking age version")?;
     if !output.status.success() {
+        crate::proc::check_proxy_failure(&output.stderr)?;
         bail!("age 1.3 or newer is required; `age --version` failed");
     }
     let stdout = String::from_utf8(output.stdout).context("age --version output is not UTF-8")?;
@@ -294,7 +293,16 @@ impl IdentityPluginInspection {
     }
 }
 
+pub(crate) async fn check_identity_files(identities: &[PathBuf]) -> Result<()> {
+    inspect_identity_plugins(identities).await.map(|_| ())
+}
+
 async fn inspect_identity_plugins(identities: &[PathBuf]) -> Result<IdentityPluginInspection> {
+    if identities.is_empty() {
+        bail!(
+            "no age identity configured; run `shine env secret identity init` or set age_identity in config.toml"
+        );
+    }
     let mut inspection = IdentityPluginInspection::default();
     for identity in identities {
         if !identity.is_file() {
@@ -342,7 +350,7 @@ async fn decrypt_age_file(
 ) -> Result<String> {
     let terminal_output = phone_terminal_output_enabled(identity_plugins);
     let quiet_phone_progress = identity_plugins.phone_identity_count > 0 && !terminal_output;
-    let mut command = Command::new("age");
+    let mut command = crate::proc::tool_command("age");
     command.kill_on_drop(true).arg("-d");
     for identity in identities {
         command.arg("-i").arg(identity);

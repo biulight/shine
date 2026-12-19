@@ -74,8 +74,9 @@ This primarily reduces three risks:
 An agent permitted to run a command that reads environment variables can still see secrets visible
 to that command. The boundary is on-demand injection, not protection from an untrusted child.
 
-Run sensitive commands yourself in a trusted terminal. Automatic wrapper injection is paused.
-[Check the source and use a verified executable for one run](./environment.md#install-a-transparent-wrapper-for-fixed-credential-variables).
+Run sensitive commands yourself in a trusted terminal. An agent that can run
+an enabled wrapper can use its credentials. [Disable the wrapper or use a
+verified executable for one run](./environment.md#install-a-transparent-wrapper-for-fixed-credential-variables).
 An agent allowed to run the same `env run --with` command can still use the credential.
 
 ## An age identity is decryption authority

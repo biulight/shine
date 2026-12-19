@@ -1,6 +1,6 @@
 mod binding;
 pub(crate) mod recovery;
-pub(crate) use binding::{selected_source, verified_source};
+pub(crate) use binding::{local_source_evidence, selected_source, verified_source};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,7 +17,7 @@ use crate::output::escape_controls;
 // Keep authentication/transport settings, but never let inherited repository
 // selectors redirect commands away from the explicitly selected checkout.
 fn git_command() -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::proc::tool_command("git");
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -528,7 +528,7 @@ pub(crate) async fn sync_overlay_selection(
     clone_managed_overlay(url, branch, dir, verbose, previous, selection).await
 }
 
-async fn ensure_managed_checkout(dir: &Path) -> Result<()> {
+fn ensure_managed_metadata(dir: &Path) -> Result<()> {
     // A worktree's .git file can reference another repository. Only a standalone,
     // non-linked checkout is disposable; an ordinary directory can discover its
     // parent's repository, and a symlink can point at unrelated user files.
@@ -546,6 +546,11 @@ async fn ensure_managed_checkout(dir: &Path) -> Result<()> {
             && std::fs::symlink_metadata(dir.join(".git/config"))?.is_file(),
         "managed overlay requires standalone Git metadata"
     );
+    Ok(())
+}
+
+async fn ensure_managed_checkout(dir: &Path) -> Result<()> {
+    ensure_managed_metadata(dir)?;
     let expected = tokio::fs::canonicalize(dir).await?;
     let root = repository_root(dir)
         .await?
@@ -758,30 +763,8 @@ fn verify_clone_identity(path: &Path, held: &cap_std::fs::Metadata) -> Result<()
     Ok(())
 }
 
-// A plain Unix rename could replace an empty directory created during clone.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn publish_clone(root: &Dir, source: &str, dest: &std::ffi::OsStr) -> std::io::Result<()> {
-    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
-    let from = std::ffi::CString::new(source)?;
-    let to = std::ffi::CString::new(dest.as_bytes())?;
-    let fd = root.as_raw_fd();
-    // SAFETY: both names are single NUL-terminated components relative to the held directory.
-    let rc = unsafe {
-        #[cfg(target_os = "macos")]
-        {
-            libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE)
-        }
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
+use crate::persist::rename_exclusive as publish_clone;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn publish_clone(root: &Dir, source: &str, dest: &std::ffi::OsStr) -> std::io::Result<()> {
@@ -833,6 +816,9 @@ async fn run_git(cwd: &Path, args: &[&str], verbose: bool, action: &str) -> Resu
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_overlay;
 
 #[cfg(test)]
 mod tests {
@@ -997,14 +983,18 @@ mod tests {
         git(dir, &["commit", "-m", "initial"]);
     }
 
+    pub(crate) async fn test_overlay(mirror: &Path) {
+        init_repo(mirror);
+        git(mirror, &["remote", "add", "origin", "fixture"]);
+        binding::record(mirror, "fixture", None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn prepared_source_rechecks_managed_head_with_unchanged_tree_and_git_config() {
         let state = temp_dir("approval-head");
         let mirror = state.join("overlay");
-        init_repo(&mirror);
+        test_overlay(&mirror).await;
         let url = "fixture";
-        git(&mirror, &["remote", "add", "origin", url]);
-        binding::record(&mirror, url, None).await.unwrap();
         let config =
             external_base_config(&state).with_presets_overlay_git(Some(url.to_owned()), None);
         std::fs::create_dir(config.presets_dir()).unwrap();

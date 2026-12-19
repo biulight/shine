@@ -1,6 +1,7 @@
 # 0101 — Preflight and roll back reported proxy installation failures
 
-- **Status**: Accepted
+- **Status**: Accepted. [ADR 0211](0211-proxy-launcher-ownership.md) replaces the marker check.
+  [ADR 0212](0212-proxy-mutation-and-recovery.md) extends rollback to both removal paths.
 - **Date**: 2026-10-09
 - **Evidence**: `cli/src/env/proxy.rs`
 

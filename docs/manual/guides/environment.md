@@ -172,7 +172,7 @@ silently use a parent workspace.
 `--no-workspace` skips `shine.workspace.toml` discovery completely and merges only the current
 process and explicit `--with` values. It cannot be combined with `--workspace` or `--mode`.
 
-## Use credentials for one command {#choose-one-time-injection-or-a-transparent-wrapper}
+## Use credentials for one command or a wrapper {#choose-one-time-injection-or-a-transparent-wrapper}
 
 Use one-time injection for an occasional sensitive operation. For example, Cargo accepts
 `CARGO_REGISTRY_TOKEN` for crates.io when its `cargo:token` credential provider is active, so a yank
@@ -191,15 +191,12 @@ credential provider; use Shine injection when you intentionally keep the token e
 See [Cargo registry authentication](https://doc.rust-lang.org/stable/cargo/reference/registry-authentication.html)
 and [`cargo yank`](https://doc.rust-lang.org/stable/cargo/commands/cargo-yank.html).
 
-### Check an existing command wrapper {#install-a-transparent-wrapper-for-fixed-credential-variables}
+### Install or rebind a command wrapper {#install-a-transparent-wrapper-for-fixed-credential-variables}
 
-Automatic injection is paused. The wrapper can record the executable path, but it cannot
-prove that you approved that executable and the variable mapping together. An enabled
-wrapper stops before decrypting values or starting the program. Neither `install` nor
-`enable` restores injection. Installing a wrapper can therefore interrupt normal calls.
-
-For a single run, verify both sources in the intended directory. Replace the example path
-with the absolute path of the real executable, avoiding the wrapper.
+Use a wrapper when a trusted program should receive the same named variables
+on every invocation. Anyone who can run the wrapper can use that access.
+For an occasional operation, check the sources and use the real executable
+directly. Replace the sample path with its absolute path.
 
 ```bash
 shine env explain GH_TOKEN
@@ -207,15 +204,98 @@ shine env explain GH_TOKEN_SECRET
 shine env run --no-workspace --with GH_TOKEN -- /verified/path/to/gh pr list
 ```
 
-Inspect rules with `shine env proxy list`. To keep the wrapper without adding variables,
-run `shine env proxy disable gh`. Shine checks the recorded target and installed wrappers
-before passing arguments through. The child still inherits your process environment.
-If the command stays blocked, check for missing or changed wrappers, duplicate names
-(including case variants on Windows), and old enabled project rules.
+**Check compatibility first.** Postpone installation or rebinding if you still
+use Shine 2.14.2 with the same user configuration. It cannot read the new
+rules, so other commands may also fail. Before a planned migration, disable
+affected wrappers and back up the entire Shine runtime and relevant project
+settings. To downgrade, stop writers, resolve interrupted operations and
+restore the matching program, runtime and project settings together.
 
-`shine env proxy disable gh --project` keeps injection off in this project. Neither
-`enable --project` nor enabling the user rule clears that restriction. To remove the
-wrapper and user rule, run `shine env proxy uninstall gh`. Project rules remain in place.
+Run `shine env proxy list` in the intended directory. An enabled legacy wrapper
+marked `rebind required` stops before launching the program. To install or
+rebind, verify the executable found on PATH and specify **all** mappings again.
+This example requires the project to supply both values.
+
+```bash
+shine env proxy install gh --with GH_TOKEN --with GH_HOST --source project --expect-target /verified/path/to/gh
+shine env proxy list
+```
+
+`--expect-target` checks the exact absolute PATH result, including the original
+executable name. Pass the actual path without the extra escaping shown in the
+confirmation prompt. Noninteractive rebinding requires this option. Omit it
+to confirm a rebind in the terminal. Use one `--with KEY` or `--with KEY=ALIAS`
+per variable. Place the runtime's `bin` directory before the real program on PATH.
+
+New wrappers start enabled. Rebinding keeps a disabled user rule disabled.
+Omitting `--source` retains an existing bound policy. Listing shows rules and
+recorded installations without decrypting values or checking that every
+variable is available. Outside a project, a wrapper installed by an older
+version for that project can appear as `pass-through, no user rule`. It
+forwards the command without injecting values.
+
+| Source policy | How the wrapper chooses values |
+| --- | --- |
+| `project` | Requires every mapped key in the nearest project. Outside a project the program will not start. |
+| `inherit` | Uses the complete project set when available. Only when the project supplies none of the keys can it use the complete user set. This is the default for first installation and legacy rebinding. |
+
+If a project supplies only `GH_HOST`, neither policy adds a personal token.
+Both stop before launch. Within the chosen scope, `GH_TOKEN_SECRET` takes
+precedence over `GH_TOKEN`. A complete project set can therefore use a project
+plaintext value even if the user has an encrypted one. One-time `env run --with`
+still prefers ciphertext across scopes. A failed decryption stops the command.
+Resolve any age identity review or ambiguous hybrid backend
+in your user settings first. A retired project overlay prevents user fallback.
+
+Use `shine env proxy disable gh` for user-wide pass-through and
+`shine env proxy enable gh` to restore a verified rule. The child can still
+inherit variables from your shell. If `list` reports `blocked` after you
+disable an early wrapper that lacks a runtime path, rebind it before using
+pass-through or uninstall it.
+
+If you see `recursive proxy dependency`, check whether preparing values
+calls a Git, GPG or age wrapper that's already waiting for values. For example,
+if the Git wrapper needs Git to verify a managed overlay, run
+`shine env proxy disable git`. Leave it disabled until you break the cycle.
+You can also put the original Git executable first on PATH to bypass its wrapper.
+
+For a bound rule, `shine env proxy disable gh --project` adds the command
+to `[proxy].disable` in this project. `shine env proxy enable gh --project`
+only removes that entry. It cannot enable a disabled user rule or clear
+a legacy project restriction. Keep older wrappers disabled separately.
+`shine env proxy uninstall gh` removes the wrapper and user rule, leaving project
+restrictions in place.
+
+If an interrupted installation or a mismatched authorization already blocks
+the wrapper, `disable` can also fail. Stop using that wrapper, make the same
+backup and proceed directly to rebinding or uninstalling it.
+
+If `list` reports ambiguous rules, back up the files before editing. Check the user
+`config.toml` and the nearest project `shine.config.toml` separately. Keep at most
+one user rule and one project restriction per command. On Windows, names differing
+only in case count as duplicates. Reinstalling or uninstalling cannot resolve
+duplicate user rules.
+
+If the command should stay disabled, keep the disabled entry. If both project
+formats disable it and you still use Shine 2.14.2, keep the `[[env_proxy]]` entry
+with `enabled = false` and match the wrapper's command name exactly, including case.
+Remove only that command from `[proxy].disable`. Shine 2.14.2 ignores this list
+and could otherwise inject user credentials. Run `shine env proxy list` again in
+the project to check the result.
+
+If removal or reinstallation reports a wrapper conflict, check your Shine runtime's
+`bin` directory. If it's a symbolic link or Windows junction, restore the original
+directory without moving files in the linked directory. On Windows, check `gh`,
+`gh.cmd` and `gh.ps1` together. Shine checks all existing wrappers before making
+changes. Back up local edits and check which program owns the file before
+moving it aside. Retry removal to clear the remaining managed files and record.
+
+If Shine reports `proxy rollback incomplete`, some changes may remain. Back up
+the listed files and check `shine env proxy list` and the wrappers together
+before retrying. Leave any files that now belong to another program in place.
+On Windows, keep any listed backup and staging files private. The backup may
+contain your original configuration, and the staging file may contain other
+data from that file.
 
 ## Provide variables and secrets to remote commands
 

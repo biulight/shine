@@ -52,12 +52,6 @@ IMAGE_QUALITY = "80"
 IMAGE_MAX_WIDTH = "1920"
 IMAGE_MAX_HEIGHT = "1080"
 API_URL = { value = "https://api.example.com", description = "API 地址" }
-
-[[env_proxy]]
-command = "gh"
-with = ["GH_TOKEN"]
-# 省略时为 true；设为 false 时照常运行命令，不解密也不注入值
-enabled = false
 ```
 
 | 字段 | 作用 |
@@ -76,7 +70,7 @@ enabled = false
 | `age_identity` | 解密 `age:` 密文时使用的身份文件路径，省略时可使用 `~/.shine/age/identity.txt` |
 | `age_identities` | 附加身份文件路径列表，排在 `age_identity` 之后并自动去重 |
 | `[env]` | 模板变量及 shell helper 使用的值 |
-| `[[env_proxy]]` | 命令包装规则，`command` 为裸命令名，`with` 为 `KEY` 或 `KEY=ALIAS` 列表，`enabled` 默认为 `true`。启用中的包装器当前会在启动目标前停止 |
+| `[[env_proxy]]` | 用 `shine env proxy install` 一起记录 `command`、`mappings`、`source` 和 `grant_id`。旧规则使用 `with`。用 `enable` 或 `disable` 修改 `enabled`（默认为 `true`）。只有与安装记录匹配的规则才能注入变量。 |
 
 旧的 `gpg_key_id`、`[env.encryption].recipient` 或 `age1se...` 接收者可用
 `shine state migrate --dry-run` 预览转换，审阅后运行 `shine state migrate`。普通读取不会改写这些配置。
@@ -144,8 +138,10 @@ DETAILED_VALUE = { value = "example", description = "供构建任务使用的示
 如果项目曾单独指定 overlay，请用 `shine env explain KEY` 逐一检查凭据及对应的 `KEY_SECRET`
 来自哪里。先明确设置项目所需的值，再移除旧 overlay 设置，以免回退到个人凭据。
 
-仅凭用户 `config.toml` 中的映射无法授权自动注入。项目中唯一且已停用的 `[[env_proxy]]` 条目
-会继续阻止注入。旧项目启用项或重复规则可能阻止对应命令运行。请在项目内运行
+仅凭用户 `config.toml` 中的映射无法授权自动注入。在 `shine.config.toml` 中，唯一且已停用的
+`[[env_proxy]]` 条目或在 `[proxy].disable` 中仅列出一次的命令都会保持停用。
+Shine 2.14.2 会忽略 `[proxy].disable`，仍使用旧版本时请保留原有的停用条目。
+旧项目启用项或重复规则会阻止对应命令运行。同一命令同时使用两种项目限制也算重复。请在项目内运行
 `shine env proxy list`，先[核对包装器和规则](../guides/environment.md#为固定凭据变量安装透明代理)，再修改配置。
 
 如果仍在使用旧的 `config.toml`、`.env.toml` 或全局 `env.toml`，请按

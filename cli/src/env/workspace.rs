@@ -48,7 +48,7 @@ use run::load_run_values_effective;
 use run::merge_explicit;
 #[cfg(test)]
 use run::run_command;
-pub(super) use run::{check_declared_bun, resolve_explicit_values};
+pub(super) use run::{check_declared_bun, materialize_explicit_values, resolve_explicit_values};
 pub use sealing::handle_seal;
 #[cfg(test)]
 use sealing::replace_sealed_file;

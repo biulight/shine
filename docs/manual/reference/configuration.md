@@ -53,12 +53,6 @@ IMAGE_QUALITY = "80"
 IMAGE_MAX_WIDTH = "1920"
 IMAGE_MAX_HEIGHT = "1080"
 API_URL = { value = "https://api.example.com", description = "API endpoint" }
-
-[[env_proxy]]
-command = "gh"
-with = ["GH_TOKEN"]
-# Defaults to true; false forwards without decrypting or injecting values.
-enabled = false
 ```
 
 | Field | Purpose |
@@ -77,7 +71,7 @@ enabled = false
 | `age_identity` | Identity file for `age:` ciphertext; may default to `~/.shine/age/identity.txt` |
 | `age_identities` | Additional identity-file paths, merged after `age_identity` and deduplicated |
 | `[env]` | Values used by templates and shell helpers |
-| `[[env_proxy]]` | Wrapper rule with bare `command`, `KEY` or `KEY=ALIAS` entries in `with`, and optional `enabled` (defaults to `true`). Enabled wrappers currently stop before launch |
+| `[[env_proxy]]` | Use `shine env proxy install` to record `command`, `mappings`, `source` and `grant_id` together. Legacy rules use `with`. Change `enabled` (default `true`) with `enable` or `disable`. Only a matching installation can inject values. |
 
 For legacy `gpg_key_id`, `[env.encryption].recipient`, or `age1se...` recipients, preview changes
 with `shine state migrate --dry-run`, then run `shine state migrate` after review. Ordinary reads
@@ -155,9 +149,12 @@ If the project used its own overlay, check `shine env explain KEY` for each cred
 and its `KEY_SECRET` counterpart. Set the intended project values before removing the
 obsolete overlay setting to avoid falling back to personal credentials.
 
-A mapping in the user `config.toml` alone cannot authorize automatic injection. A single disabled project
-`[[env_proxy]]` entry keeps injection off. An enabled legacy project entry or duplicate
-rules can block that command. Run `shine env proxy list` from the project and
+A mapping in the user `config.toml` alone cannot authorize automatic injection.
+In `shine.config.toml`, a single disabled `[[env_proxy]]` entry or a command listed
+once in `[proxy].disable` keeps injection off. Shine 2.14.2 ignores `[proxy].disable`.
+Keep existing disabled entries when working with older installations.
+An enabled legacy project rule or duplicate entries, including a command in both
+forms, block that command. Run `shine env proxy list` from the project and
 [review the wrapper and rules](../guides/environment.md#install-a-transparent-wrapper-for-fixed-credential-variables)
 before making changes.
 

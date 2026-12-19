@@ -207,28 +207,52 @@ pub(crate) fn backend_name(backend: BackendKind) -> &'static str {
     }
 }
 
+pub(crate) enum Selection {
+    Interactive,
+    // Use the batch's execution check only when no backend was requested.
+    Unattended { gpg_available: fn() -> bool },
+}
+
 /// Freeze one backend for a batch. Automatic selection can run `age --version`
 /// before any individual decrypt has planned its private ciphertext file.
 pub(crate) async fn select_for_batch(config: &mut crate::config::Config) -> Result<BackendKind> {
+    select_batch(config, Selection::Interactive).await
+}
+
+pub(crate) async fn select_batch(
+    config: &mut crate::config::Config,
+    selection: Selection,
+) -> Result<BackendKind> {
     let identities = config.decryption_identities()?;
     let preference = config.hybrid_decrypt_backend.as_deref();
     if preference.is_none() {
         super::exec::TempFile::plan(config.shine_dir(), "shine-hybrid-key")?;
     }
-    let selected = select(&identities, preference).await?;
+    let selected = select_backend(&identities, preference, selection).await?;
     config.hybrid_decrypt_backend = Some(backend_name(selected).into());
     Ok(selected)
 }
 
 async fn select(identities: &[PathBuf], preference: Option<&str>) -> Result<BackendKind> {
+    select_backend(identities, preference, Selection::Interactive).await
+}
+
+async fn select_backend(
+    identities: &[PathBuf],
+    preference: Option<&str>,
+    selection: Selection,
+) -> Result<BackendKind> {
     if let Some(preference) = preference {
         return match preference.parse::<BackendKind>()? {
             BackendKind::Hybrid => bail!("hybrid_decrypt_backend must be gpg or age"),
             selected => Ok(selected),
         };
     }
-    let gpg = crate::proc::ensure_command("gpg").is_ok();
-    let age = age::is_decrypt_candidate(identities).await;
+    let gpg = match selection {
+        Selection::Interactive => crate::proc::ensure_command("gpg").is_ok(),
+        Selection::Unattended { gpg_available } => gpg_available(),
+    };
+    let age = age::is_decrypt_candidate(identities).await?;
     match (gpg, age) {
         (true, false) => Ok(BackendKind::Gpg),
         (false, true) => Ok(BackendKind::Age),
@@ -236,23 +260,37 @@ async fn select(identities: &[PathBuf], preference: Option<&str>) -> Result<Back
             "no hybrid decrypt candidate; install gpg or configure an age identity and its plugins"
         ),
         (true, true) => {
-            ensure!(
-                std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            let prompt = terminal_prompt().filter(|_| matches!(selection, Selection::Interactive)).context(
                 "both hybrid backends are available; set hybrid_decrypt_backend = \"gpg\" or \"age\" in local global config.toml"
-            );
-            let choice = dialoguer::Select::new()
-                .with_prompt("Decrypt hybrid secret using")
-                .items(["GPG", "age"])
-                .interact_opt()
-                .context("selecting local hybrid backend")?
-                .context("hybrid decryption cancelled")?;
-            Ok(if choice == 0 {
-                BackendKind::Gpg
-            } else {
-                BackendKind::Age
-            })
+            )?;
+            prompt()
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_TERMINAL_PROMPT: fn() -> Result<BackendKind>;
+}
+
+fn terminal_prompt() -> Option<fn() -> Result<BackendKind>> {
+    #[cfg(test)]
+    if let Ok(prompt) = TEST_TERMINAL_PROMPT.try_with(|prompt| *prompt) {
+        return Some(prompt);
+    }
+    (std::io::stdin().is_terminal() && std::io::stderr().is_terminal()).then_some(|| {
+        let choice = dialoguer::Select::new()
+            .with_prompt("Decrypt hybrid secret using")
+            .items(["GPG", "age"])
+            .interact_opt()
+            .context("selecting local hybrid backend")?
+            .context("hybrid decryption cancelled")?;
+        Ok(if choice == 0 {
+            BackendKind::Gpg
+        } else {
+            BackendKind::Age
+        })
+    })
 }
 
 /// Validate the wire format without selecting a backend or releasing a key.

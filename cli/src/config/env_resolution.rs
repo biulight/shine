@@ -142,7 +142,37 @@ fn project_paths(config: &Path) -> [(EnvLayerKind, PathBuf); 2] {
 }
 
 impl Config {
-    pub(super) async fn resolve_env_layers(&mut self) -> Result<()> {
+    pub(crate) async fn resolve_env_layers(&mut self) -> Result<()> {
+        let project = self.is_project_config().then(|| self.config_path());
+        let (layers, inputs) = self.capture_env_layers(project).await?;
+        self.env_layers = layers;
+        self.config_inputs = inputs;
+        self.merge_env_layers();
+        Ok(())
+    }
+
+    pub(crate) async fn capture_user_env(&self) -> Result<(Vec<EnvLayer>, Vec<ConfigInput>)> {
+        self.capture_env_layers(None).await
+    }
+
+    /// Compare local origin and selector/commit evidence without spawning Git
+    /// under launch locks. Only a present managed Env file needs a binding.
+    pub(crate) fn managed_env_binding(&self) -> Result<Option<shine_core::plan::SnapshotDigestV1>> {
+        let Some((_, _, dir)) = self.active_overlay_git_source() else {
+            return Ok(None);
+        };
+        if self.checked_presets_overlay_dir()?.is_none()
+            || !ConfigInput::is_present(&dir.join(super::PROJECT_ENV_FILE))?
+        {
+            return Ok(None);
+        }
+        crate::git_pull::local_source_evidence(dir).map(Some)
+    }
+
+    async fn capture_env_layers(
+        &self,
+        project: Option<&Path>,
+    ) -> Result<(Vec<EnvLayer>, Vec<ConfigInput>)> {
         self.reject_removed_global_env_file().await?;
         let mut layers = vec![EnvLayer {
             kind: EnvLayerKind::Builtin,
@@ -161,35 +191,41 @@ impl Config {
             EnvLayerKind::GlobalEnv,
             self.shine_dir().join(super::PROJECT_ENV_FILE),
         ));
-        if self.is_project_config() {
-            paths.extend(project_paths(self.config_path()));
+        if let Some(project) = project {
+            paths.extend(project_paths(project));
         }
         for (kind, path) in paths {
             let (layer, input) = self.capture_env_layer(kind, path).await?;
             layers.push(layer);
             inputs.push(input);
         }
-        self.env_layers = layers;
-        self.config_inputs = inputs;
-        self.merge_env_layers();
-        Ok(())
+        Ok((layers, inputs))
     }
 
     /// Inspect project values separately after a user write. Never follow project
     /// preset links or import its policies into the user's saved configuration.
     pub(crate) async fn project_env_layers(&self) -> Result<Vec<EnvLayer>> {
-        let mut layers = Vec::new();
         let Some(project) = super::find_project_config(&std::env::current_dir()?)? else {
-            return Ok(layers);
+            return Ok(Vec::new());
         };
-        for (kind, path) in project_paths(&project.path) {
+        Ok(self.capture_project_env(&project.path).await?.0)
+    }
+
+    pub(crate) async fn capture_project_env(
+        &self,
+        project: &Path,
+    ) -> Result<(Vec<EnvLayer>, Vec<ConfigInput>)> {
+        let mut layers = Vec::new();
+        let mut inputs = Vec::new();
+        for (kind, path) in project_paths(project) {
             let (layer, input) = self.capture_env_layer(kind, path).await?;
             if kind == EnvLayerKind::ProjectConfig && input.contents.is_none() {
                 bail!("project config disappeared; retry");
             }
             layers.push(layer);
+            inputs.push(input);
         }
-        Ok(layers)
+        Ok((layers, inputs))
     }
 
     async fn capture_env_layer(

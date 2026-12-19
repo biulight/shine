@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::path::Path;
 
-fn decode_base64(encoded_secret: &str) -> Result<Vec<u8>> {
+pub(super) fn decode_base64(encoded_secret: &str) -> Result<Vec<u8>> {
     // Accept wrapped/copy-pasted ciphertext, but never ignore non-whitespace garbage.
     // Decode completely before writing so malformed input cannot leave partial ciphertext.
     let normalized: Vec<u8> = encoded_secret
@@ -175,6 +175,9 @@ pub(crate) async fn read_key_output(
     let stderr = child.stderr.take();
     let result = tokio::try_join!(bounded(stdout, 96), async {
         if let Some(mut stderr) = stderr {
+            if !terminal_diagnostics && crate::proc::preparing_proxy() {
+                return bounded(stderr, 65536).await.map(Some);
+            }
             let mut buffer = Zeroizing::new([0u8; 4096]);
             let mut remaining = 65536;
             loop {
@@ -191,20 +194,22 @@ pub(crate) async fn read_key_output(
                 }
             }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(None)
     });
-    let bytes = match result {
-        Ok((bytes, ())) => bytes,
+    let (bytes, diagnostics) = match result {
+        Ok(output) => output,
         Err(error) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(error);
         }
     };
-    anyhow::ensure!(
-        child.wait().await?.success(),
-        "hybrid unwrap failed or was cancelled; no other backend was attempted"
-    );
+    if !child.wait().await?.success() {
+        if let Some(stderr) = diagnostics {
+            crate::proc::check_proxy_failure(&stderr)?;
+        }
+        anyhow::bail!("hybrid unwrap failed or was cancelled; no other backend was attempted");
+    }
     Ok(std::str::from_utf8(&bytes)
         .context("invalid hybrid key text")?
         .to_owned())

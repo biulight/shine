@@ -1,5 +1,187 @@
 # Lessons Learned
 
+## 2026-12-19 — Preserve both sides of a renamed TOML field
+
+When [rebinding](decisions/0218-proxy-publication.md) a legacy proxy, moving
+the value from `with` to `mappings` retained its trailing comment but lost
+standalone comments on the key. Carry the key's formatting too. Inside an
+array, `toml_edit` stores a note after a comma on the next value or the array
+ending. Keep the note with its original [source and destination](decisions/0213-proxy-grant-binding.md)
+when the spelling or order changes. Test appending after a commented final
+item with and without a trailing comma.
+
+## 2026-12-19 — Check access as the user running the proxy
+
+An owner can read but cannot execute their own `0645` file even though
+other users have execute permission. Put it before an executable of the
+same name on PATH and check [discovery](decisions/0210-proxy-target-discovery.md)
+as a non-root user. Also remove execute access after installation and check
+that the backend stays idle.
+
+## 2026-12-19 — Interrupt the first visible proxy write
+
+A restart after a complete write misses the gap between creating a hard
+link and removing the staging name. Both names then survive, blocking
+rebind and uninstall. Stop the writer immediately after the first directory
+change that publishes the file. Check [single-link ownership](decisions/0212-proxy-mutation-and-recovery.md)
+before any cleanup can run.
+
+## 2026-12-19 — Put wrappers first when testing proxy dependencies
+
+An inspected target can be safe while Git verification or decryption calls
+the same wrapper again through PATH. Exercise [preparation](decisions/0219-bound-proxy-activation.md)
+with a depth limit and a deadline. Include an age version probe in a cycle
+and check that breaking the cycle restores nested target calls.
+Also put an enabled Git wrapper on PATH for a rejected legacy invocation.
+Checking the overlay just to improve an error once triggered that wrapper's
+own decryption without any recursive dependency.
+
+## 2026-12-19 — Advance a managed branch while the proxy waits to launch
+
+An empty commit moves a branch without changing the symbolic HEAD file,
+local configuration or Env bytes. Hold the configuration lock after discovery,
+wait for the launcher to reacquire the lifecycle lock and advance the branch.
+The old configuration-only comparison let prepared values reach the spawn callback.
+Check the [local reference evidence](decisions/0219-bound-proxy-activation.md)
+without starting Git under either lock. Keep an unchanged control and a second
+branch that differs only by a trailing non-breaking or ideographic space.
+
+## 2026-12-19 — Distinguish literal escapes in a proxy authorization
+
+Escaping controls alone displayed a newline and a literal `\n` identically in
+the [rebind prompt](decisions/0218-proxy-publication.md). Quote the native path
+and escape backslashes there. Compare both names in the same terminal fixture
+and check the recorded paths after confirmation and unchanged files after cancellation.
+
+## 2026-12-19 — Stop the writer between proxy publications
+
+An error return exercises rollback. Killing a writer leaves the last published
+images and releases its locks. Use a fresh reader after each [publication](decisions/0218-proxy-publication.md)
+and include a rebind with unchanged mappings. Check the mixed Windows group
+after each replacement and after the last replacement before the receipt commits.
+A missing old companion cannot authorize claiming a newly appeared historical file.
+
+## 2026-12-19 — Vary the caller of a Windows proxy
+
+For [bound launchers](decisions/0217-proxy-launch-protocol.md), put a different
+`shine.exe` in the project and keep the intended program on PATH. Check a
+Unicode runtime under code pages 437, 936 and 65001, including the caller's
+code page after return. In PowerShell pass a trailing backslash, a trailing
+LF and a backslash immediately before LF as separate arguments.
+
+## 2026-12-19 — Test the old launcher with only the manifest replaced
+
+2.14.2 still used the target embedded in the old launcher and decrypted
+the old user mapping. Check both orders of a partial publication with a
+fresh process. Include a literal `--target` in the caller's arguments and
+count both tool calls and target starts. See the [launcher decision](decisions/0217-proxy-launch-protocol.md).
+
+## 2026-12-18 — Check mixed proxy batches in decryption order
+
+An installed age executable can still be too old. Put GPG first and an age
+value or age-selected hybrid value last. With a valid identity and an old
+age version, expect only the version probe. With an unresolved identity,
+expect an empty tool log. Reverse the order and remove execute permission
+from the only GPG file on PATH. Checking file existence alone let age
+decrypt before the GPG failure. Repeat with a hybrid value and no preference.
+Counting the same file as a candidate hid the sole usable age backend.
+For ambiguous hybrid choices, provide a working
+interactive chooser as a control so test-runner pipes cannot hide a prompt.
+
+## 2026-12-18 — Select the proxy scope before preferring ciphertext
+
+The merged Env can choose a user's encrypted token over the project's plaintext
+token while taking the project's URL. Exercise [proxy selection](decisions/0216-proxy-value-selection.md)
+with a matching grant so the legacy pause cannot mask the result. Keep the
+same inputs as a control for explicit `--with`, which still prefers ciphertext
+across layers.
+
+## 2026-12-18 — Check project-only proxy names on Windows
+
+With no user rule, listing took the spelling from the project restriction.
+A single `DEMO` disable then appeared to collide with the installed `demo` launcher,
+even though the wrapper could pass through. Test both project formats against the
+unique receipt spelling, plus real case duplicates and companion collisions.
+Keep the exact command spelling when repairing a 2.14.2 project disable.
+
+## 2026-12-18 — Observe both proxy locks at the point of use
+
+Loading rules in dispatch could reject a temporary file state before the installer
+released its locks. Hold the configuration lock, wait for an independently observed
+lifecycle lock and finish publishing the fixture before releasing the writer.
+For toggles, change the user rule during the same wait and require a retry.
+Probe both locks during preparation, at spawn and while the child waits on stdin.
+The child can signal before the parent returns from spawn. Retry lock acquisition
+with a deadline and confirm the proxy is still running before closing stdin.
+
+Replacing the target with a FIFO during preparation exposed a blocking path open
+in the final identity comparison. Both locks were already held. Compare the
+handles used to inspect the target and launchers. Run the FIFO test in a separate
+process so the timeout still works if the synchronous open stalls the executor.
+
+## 2026-12-18 — Reject hybrid proxy rules before legacy pass-through
+
+A reader requiring only `with` could ignore a second set of mappings and its grant ID.
+The disabled legacy path then launched the target. Test a single mixed rule separately
+from two valid commands using different formats. Keep a project disable in the
+mismatch tests so a restriction cannot stand in for the user grant.
+Pair an enabled legacy rule with a bound receipt and a broken Env sidecar.
+Checking only the rule format let the sidecar error hide the recovery advice.
+For receipts without a rule, validate the command before listing it. Escaping
+control characters alone still prints arbitrary text from an invalid key.
+Use the Windows launcher check here too. A trailing dot passes the bare name
+check but makes the launcher name ambiguous on Windows.
+
+## 2026-12-18 — Check the state left by a failed proxy write
+
+An error from Windows replacement can leave the original at a different path.
+Exercise both partial failure and a new owner at the destination before recovery.
+After successful publication, a changed backup must survive and the published file
+must still enter rollback. If removing a verified staging file fails, report its
+escaped path alongside the original error so the user can protect the remaining data.
+For directory sync failures, inject the error before recording the member as
+published. A fault after bookkeeping cannot exercise the published-error branch.
+Also switch directories between two self-removal commands. A per-command directory
+capture alone can accept the replacement runtime.
+
+## 2026-12-18 — Test proxy approval waits and errors after publication
+
+Holding the proxy locks through confirmation blocked other commands. Releasing them
+requires rechecking the rule and receipt as well as the launchers. Try taking both
+locks during confirmation and changing one input at a time. Fail each removal step
+before and after it becomes visible. A restored launcher must never replace a file
+that appeared after deletion. A concurrent mode change alone also blocks restoration.
+
+## 2026-12-18 — Check the directory that owns a proxy launcher
+
+Two old installations for the same target produced identical launchers. Redirecting
+one runtime's `bin` to the other before review passed both byte checks and subsequent
+path rechecks. Test redirection both before planning and after capture of the paths.
+Keep a positive control where only the selected runtime root is an alias.
+
+Resolving a launcher can restore the spelling `Bin` while resolving its parent as
+an output leaves the final component `bin` unchanged. Test on the volume's own
+case rules. When both names exist separately, preserve the unrelated directory.
+
+## 2026-12-18 — Preserve proxy edits even when the marker survives
+
+Appending a local setting kept the marker intact, so ordinary uninstall could delete
+a file that self removal preserved. Exercise the same edited member through reinstall,
+both removal paths and preview. Include an exact copy without a receipt and a Windows
+set whose members match different template generations.
+
+## 2026-12-18 — Test proxy discovery and pass-through separately
+
+A second installation could record the first installation's wrapper as its target.
+Even a disabled rule then forwarded into the other runtime. Put a real generated wrapper
+before the executable on PATH, then separately redirect an already installed target to
+that wrapper. Check the recorded path and child output. An executable link to a normal
+dispatcher must still receive the original command name.
+
+On Windows, populate both `probe` and `probe.exe` in one PATH directory. A successful
+check of the former can still launch the latter. Add the sibling during the configuration
+reload as well as before the invocation so both target checks are exercised.
+
 ## 2026-12-18 — Check environment sources before selecting a file backend
 
 A valid hybrid file in `env run` triggered `age --version` before a truncated environment
@@ -437,6 +619,9 @@ Project merging retained the last mapping while a toggle edited the first. A suc
 disable could therefore leave injection enabled. Check both orders and repeated equal
 entries before merging. During backend waits, a project can introduce a new disable even
 if no project input existed at review. Rediscover the project before launching the child.
+Installation and removal could still replace or delete every match. Test the locked
+editor with a complete launcher set, both TOML representations and Windows case variants.
+After manual repair, replace the mapping and verify the disabled switch survives.
 
 ## 2026-12-15 — Recheck configuration after acquiring the domain lock
 

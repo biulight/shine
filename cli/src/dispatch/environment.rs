@@ -3,6 +3,20 @@ use super::*;
 use crate::commands::EnvWorkspaceExportFormat;
 use anyhow::Context;
 
+async fn execute_proxy(
+    config: &Config,
+    legacy_target: Option<&std::path::Path>,
+    invocation: &[std::ffi::OsString],
+) -> Result<()> {
+    let (name, args) = invocation.split_first().context("missing proxy command")?;
+    let command = name.to_str().context("proxy command name must be UTF-8")?;
+    env::proxy::exec(config, legacy_target, command, args, |loaded| {
+        warn_legacy_hooks(loaded);
+        warn_runtime_schema(loaded);
+    })
+    .await
+}
+
 pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()> {
     match command {
         EnvCommands::List { .. }
@@ -163,8 +177,13 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
             },
         },
         EnvCommands::Proxy(cmd) => match cmd.command {
-            EnvProxySubcommand::Install { command, with } => {
-                env::proxy::install(config, &command, &with).await
+            EnvProxySubcommand::Install {
+                command,
+                with,
+                source,
+                expect_target,
+            } => {
+                env::proxy::install(config, &command, &with, source, expect_target.as_deref()).await
             }
             EnvProxySubcommand::List => env::proxy::list(config).await,
             EnvProxySubcommand::Uninstall { command } => {
@@ -177,8 +196,10 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
                 env::proxy::set_enabled(config, &command, false, project).await
             }
             EnvProxySubcommand::Exec(cmd) => {
-                let (command, args) = cmd.invocation()?;
-                env::proxy::exec(config, &cmd.target, command, args).await
+                execute_proxy(config, Some(&cmd.target), &cmd.invocation).await
+            }
+            EnvProxySubcommand::Launch { invocation, .. } => {
+                execute_proxy(config, None, &invocation).await
             }
         },
         EnvCommands::Secret(cmd) => match cmd.command {

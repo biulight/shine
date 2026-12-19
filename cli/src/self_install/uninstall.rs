@@ -136,6 +136,7 @@ async fn inventory(
 
 async fn run_domains(
     config: &Config,
+    installation: &crate::lifecycle_plan::RuntimeDirectory,
     runtime: &CoreRuntime<RealHost>,
     work: &Work,
     dry_run: bool,
@@ -163,7 +164,7 @@ async fn run_domains(
         sys::handle_uninstall_approved(config, item, dry_run, yes).await?;
     }
     for proxy in &work.proxies {
-        env::proxy::review_self_removal(config, proxy, dry_run, yes).await?;
+        env::proxy::review_self_removal(config, installation, proxy, dry_run, yes).await?;
     }
     Ok(skipped)
 }
@@ -613,7 +614,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             bail!("protected program requires manual removal before cleanup");
         }
     }
-    run_domains(&config, &runtime, &work, true, false).await?;
+    run_domains(&config, &installation, &runtime, &work, true, false).await?;
     #[cfg(windows)]
     if current_tracked {
         println!(
@@ -642,7 +643,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         legacy_serve::check_registration_output(config.shine_dir(), &config.home_dir)?;
     }
     installation.verify()?;
-    let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
+    let skipped = run_domains(&config, &installation, &runtime, &work, false, yes).await?;
     if !work.proxies.is_empty() {
         config = env::proxy::reload_after_removal(config, &work.proxies).await?;
         config.defer_shell_loaders = true;

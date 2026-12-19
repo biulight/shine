@@ -718,12 +718,15 @@ fn proxy_uses_install_state_and_still_honors_project_rules() {
     let fixture = Fixture::new();
     fixture.run_ok(&["env", "proxy", "install", "probe", "--with", "REVIEW_TOKEN"]);
     let launcher = fixture.state().join("bin/probe");
-    let output = fixture.command(&launcher).output().unwrap();
-    assert!(
-        !output.status.success()
-            && output.stdout.is_empty()
-            && String::from_utf8_lossy(&output.stderr).contains("authorization")
-    );
+    let output = Fixture::assert_ok(fixture.command(&launcher).output().unwrap());
+    assert_eq!(output.stdout, b"installed-value");
+    fs::write(
+        fixture.0.join("project/shine.config.toml"),
+        "[env]\nREVIEW_TOKEN='project-value'\n",
+    )
+    .unwrap();
+    let output = Fixture::assert_ok(fixture.command(&launcher).output().unwrap());
+    assert_eq!(output.stdout, b"project-value");
     fs::write(
         fixture.0.join("project/shine.config.toml"),
         "[[env_proxy]]\ncommand = 'probe'\nwith = ['REVIEW_TOKEN']\nenabled = false\n",

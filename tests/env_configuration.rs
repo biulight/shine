@@ -30,7 +30,10 @@ impl Fixture {
         fs::read_to_string(self.0.join(path)).unwrap()
     }
     fn command(&self, project: bool) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shine"));
+        self.command_from(Path::new(env!("CARGO_BIN_EXE_shine")), project)
+    }
+    fn command_from(&self, binary: &Path, project: bool) -> Command {
+        let mut cmd = Command::new(binary);
         cmd.current_dir(
             self.0
                 .join(if project { "project/child" } else { "outside" }),
@@ -142,6 +145,7 @@ fn proxy_uninstall_omits_invalid_manifest_contents_without_mutating_rules_or_lau
     for contents in [
         "entries='PROXY_DOCUMENT_CANARY'\n",
         "unknown='PROXY_DOCUMENT_CANARY' invalid\n",
+        "format='PROXY_DOCUMENT_CANARY'\n[entries]\n",
     ] {
         f.write("state/proxy-manifest.toml", contents);
         let out = f.run(false, &["proxy", "uninstall", "demo"]);
@@ -857,7 +861,7 @@ fn proxy_install_encodes_receipt_without_changing_target_or_rule() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("automatic injection is paused"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("automatically pass the mapped values"));
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.lines().count(), 1, "{text:?}");
     assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
@@ -870,12 +874,66 @@ fn proxy_install_encodes_receipt_without_changing_target_or_rule() {
     let config: toml::Value = toml::from_str(&config).unwrap();
     assert_eq!(config["env"]["OTHER"].as_str(), Some("preserved"));
     assert_eq!(config["env_proxy"][0]["command"].as_str(), Some("probe"));
-    assert_eq!(config["env_proxy"][0]["with"][0].as_str(), Some("TOKEN"));
+    assert_eq!(
+        config["env_proxy"][0]["mappings"][0].as_str(),
+        Some("TOKEN")
+    );
     let manifest: toml::Value = toml::from_str(&f.read("state/proxy-manifest.toml")).unwrap();
     assert_eq!(
-        Path::new(manifest["entries"]["probe"].as_str().unwrap()),
+        Path::new(manifest["entries"]["probe"]["target"].as_str().unwrap()),
         target
     );
+}
+
+#[test]
+fn f17_proxy_rebind_retains_the_source_until_explicitly_changed() {
+    let f = Fixture::new();
+    let tools = f.0.join("tools");
+    let target = tools.join(format!("demo{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+    let install = |source: Option<&str>| {
+        let mut cmd = f.command(false);
+        cmd.env("PATH", &tools)
+            .args([
+                "env",
+                "proxy",
+                "install",
+                "demo",
+                "--with",
+                "TOKEN",
+                "--expect-target",
+            ])
+            .arg(&target);
+        if let Some(source) = source {
+            cmd.args(["--source", source]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let config: toml::Table = toml::from_str(&f.read("state/config.toml")).unwrap();
+        config["env_proxy"][0].clone()
+    };
+    let first = install(None);
+    assert_eq!(first["source"].as_str(), Some("inherit"));
+    f.ok(false, &["proxy", "disable", "demo"]);
+    let wrapper = f.0.join("state/bin/demo");
+    let original = same_file::Handle::from_path(&wrapper).unwrap();
+    let mut grants =
+        std::collections::BTreeSet::from([first["grant_id"].as_str().unwrap().to_owned()]);
+    for (option, expected) in [
+        (Some("project"), "project"),
+        (None, "project"),
+        (Some("inherit"), "inherit"),
+    ] {
+        let rule = install(option);
+        assert_eq!(rule["source"].as_str(), Some(expected));
+        assert_eq!(rule["enabled"].as_bool(), Some(false));
+        assert!(grants.insert(rule["grant_id"].as_str().unwrap().to_owned()));
+        assert_eq!(same_file::Handle::from_path(&wrapper).unwrap(), original);
+        assert!(
+            f.ok(false, &["proxy", "list"])
+                .contains("demo: TOKEN (disabled)")
+        );
+    }
 }
 
 #[test]
@@ -986,7 +1044,7 @@ fn configuration_parse_failures_omit_values_without_writing_any_layer() {
     }
 }
 
-fn install_pass_through(f: &Fixture, name: &str) -> PathBuf {
+fn legacy_installation(f: &Fixture, name: &str) -> PathBuf {
     let target =
         f.0.join("tools")
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -994,21 +1052,1030 @@ fn install_pass_through(f: &Fixture, name: &str) -> PathBuf {
     std::os::unix::fs::symlink("/bin/sh", &target).unwrap();
     #[cfg(windows)]
     fs::copy(std::env::var_os("COMSPEC").unwrap(), &target).unwrap();
-    let out = f
-        .command(false)
-        .env("PATH", f.0.join("tools"))
-        .args(["env", "proxy", "install", name, "--with", "VALUE"])
+    write_legacy_proxy(f, name, &target);
+    target
+}
+
+fn write_legacy_proxy(f: &Fixture, name: &str, target: &Path) {
+    // Reconstruct 2.x independently. The current installer never emits --target.
+    let state = f.0.join("state");
+    let root = state.to_str().unwrap();
+    let path = target.to_str().unwrap();
+    let bin = state.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let quote = shine_core::shell_quote::posix_single_quote;
+    fs::write(bin.join(name), format!("#!/bin/sh\n# shine-env-proxy\nexec shine --config-dir {} env proxy exec --target {} '{}' \"$@\"\n", quote(root), quote(path), name)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        fs::write(bin.join(format!("{name}.cmd")), format!("@echo off\r\nREM shine-env-proxy\r\nshine --config-dir \"{}\" env proxy exec --target \"{}\" {name} %*\r\n",root.replace('%',"%%"),path.replace('%',"%%"))).unwrap();
+        fs::write(bin.join(format!("{name}.ps1")),format!("# shine-env-proxy\n& shine --config-dir '{}' env proxy exec --target '{}' {name} @args\nexit $LASTEXITCODE\n",root.replace('\'',"''"),path.replace('\'',"''"))).unwrap();
+    }
+    let config = fs::read_to_string(state.join("config.toml"))
+        .unwrap_or_else(|_| "schema_version=2\n".into());
+    f.write(
+        "state/config.toml",
+        &format!("{config}[[env_proxy]]\ncommand='{name}'\nwith=['VALUE']\n"),
+    );
+    let receipt = fs::read_to_string(state.join("proxy-manifest.toml"))
+        .unwrap_or_else(|_| "[entries]\n".into());
+    f.write(
+        "state/proxy-manifest.toml",
+        &format!(
+            "{receipt}{name}={}\n",
+            toml::Value::try_from(target).unwrap()
+        ),
+    );
+}
+
+fn rebind_demo(f: &Fixture, target: &Path, mappings: &[&str]) -> String {
+    let mut cmd = f.command(false);
+    cmd.env("PATH", f.0.join("tools"))
+        .args(["env", "proxy", "install", "demo", "--expect-target"])
+        .arg(target);
+    for mapping in mappings {
+        cmd.args(["--with", mapping]);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = f.read("state/config.toml");
+    let config: toml::Table = toml::from_str(&text).unwrap();
+    let rule = &config["env_proxy"][0];
+    assert_eq!(rule["mappings"], toml::Value::try_from(mappings).unwrap());
+    assert_eq!(rule["enabled"].as_bool(), Some(false));
+    assert!(rule.get("with").is_none());
+    text
+}
+
+#[test]
+fn f17_proxy_rebind_keeps_legacy_mapping_comments() {
+    for mapping in ["TOKEN=CHILD", "OTHER=CHILD"] {
+        let f = Fixture::new();
+        let target = legacy_installation(&f, "demo");
+        let neighbor = "[[env_proxy]]\ncommand='other'\nwith=['KEEP'] # neighbor\n";
+        f.write("state/config.toml", &format!("schema_version=2\n[[env_proxy]]\ncommand='demo'\n# account for export\nwith=['TOKEN=CHILD'] # mapping\nenabled=false # remain off\n{neighbor}"));
+        let text = rebind_demo(&f, &target, &[mapping]);
+        assert!(text.contains("# account for export\nmappings="), "{text}");
+        assert!(
+            text.contains("] # mapping\n") && text.contains("enabled=false # remain off\n"),
+            "{text}"
+        );
+        assert!(text.ends_with(neighbor), "{text}");
+    }
+}
+
+#[test]
+fn f17_proxy_rebind_keeps_notes_with_multiline_mapping_items() {
+    for trailing in [",", ""] {
+        let f = Fixture::new();
+        let target = legacy_installation(&f, "demo");
+        let neighbor = "[[env_proxy]]\ncommand='other'\nwith=['KEEP'] # neighbor\n";
+        f.write(
+            "state/config.toml",
+            &format!(
+                r#"schema_version=2
+[[env_proxy]]
+command='demo'
+# account
+with = [
+  "TOKEN=TOKEN", # token note
+  # endpoint
+  'URL'{trailing}         # URL note
+] # paired
+enabled=false # remain off
+{neighbor}"#
+            ),
+        );
+        // Migrate unchanged, then edit the already-bound array through the CLI.
+        for mappings in [
+            &["TOKEN=TOKEN", "URL"][..],
+            &["TOKEN", "URL"],
+            &["TOKEN", "URL", "REGION"],
+            &["URL", "REGION", "TOKEN=TOKEN"],
+            &["URL", "OTHER", "TOKEN"],
+            &["ALT=TOKEN", "URL"],
+        ] {
+            let text = rebind_demo(&f, &target, mappings);
+            assert!(
+                text.contains("# account\nmappings = [") && text.contains("] # paired\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("enabled=false # remain off\n") && text.ends_with(neighbor),
+                "{text}"
+            );
+            let comma = |s: &str| {
+                if mappings.last() == Some(&s) {
+                    trailing
+                } else {
+                    ","
+                }
+            };
+            assert!(
+                text.contains(&format!(
+                    "# endpoint\n  'URL'{}         # URL note\n",
+                    comma("URL")
+                )),
+                "{text}"
+            );
+            assert_eq!(text.matches("# URL note").count(), 1, "{text}");
+            if let Some(token) = mappings
+                .iter()
+                .find(|s| matches!(**s, "TOKEN" | "TOKEN=TOKEN"))
+            {
+                assert!(
+                    text.contains(&format!("\"{token}\"{} # token note\n", comma(token))),
+                    "{text}"
+                );
+            } else {
+                assert!(!text.contains("# token note"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn f04_proxy_list_includes_project_only_legacy_installations_outside_the_project() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    f.write("state/config.toml", "schema_version=2\n");
+    f.write("state/shine.env.toml", "invalid=[");
+    f.write("project/shine.env.toml", "invalid=[");
+    f.write(
+        "project/shine.config.toml",
+        "[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\n",
+    );
+    assert!(f.ok(true, &["proxy", "list"]).contains("demo: blocked"));
+    assert!(!proxy_probe_in(&f, &target, "demo", true).status.success());
+    assert!(proxy_probe(&f, &target, "demo").status.success());
+    let list = f.ok(false, &["proxy", "list"]);
+    assert_eq!(list.trim(), "demo: pass-through, no user rule");
+    let moved = target.with_extension("moved");
+    fs::rename(&target, &moved).unwrap();
+    let call = proxy_probe(&f, &target, "demo");
+    assert!(!call.status.success() && call.stdout.is_empty(), "{call:?}");
+    assert!(
+        String::from_utf8_lossy(&call.stderr).contains("no longer exists"),
+        "{call:?}"
+    );
+    let missing = f.ok(false, &["proxy", "list"]);
+    assert!(
+        missing.contains("demo: blocked") && missing.contains("target"),
+        "{missing}"
+    );
+    fs::rename(&moved, &target).unwrap();
+    assert_eq!(f.ok(false, &["proxy", "list"]), list);
+    f.write("project/shine.config.toml", "[proxy]\ndisable=['demo']\n");
+    assert_eq!(f.ok(true, &["proxy", "list"]).trim(), "demo: disabled");
+    fs::remove_file(f.0.join("state/bin/demo")).unwrap();
+    assert!(f.ok(false, &["proxy", "list"]).contains("demo: blocked"));
+    f.ok(false, &["proxy", "uninstall", "demo"]);
+    assert!(f.ok(false, &["proxy", "list"]).contains("No transparent"));
+}
+
+#[test]
+fn f03_proxy_never_uses_a_hybrid_rule_as_disabled_legacy_pass_through() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let rule = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nenabled=false\nwith=['VALUE']\nmappings=['PRIVATE_CANARY']\ngrant_id='7cd318e3-5b25-411b-a534-8184e580a5ce'\nsource='project'\n";
+    f.write("state/config.toml", rule);
+    let result = proxy_probe(&f, &target, "demo");
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE_CANARY"));
+    assert_eq!(f.read("state/config.toml"), rule);
+}
+
+fn proxy_probe(f: &Fixture, target: &Path, name: &str) -> Output {
+    proxy_probe_in(f, target, name, false)
+}
+
+fn proxy_probe_in(f: &Fixture, target: &Path, name: &str, project: bool) -> Output {
+    let mut cmd = f.command(project);
+    cmd.args(["env", "proxy", "exec", "--target"])
+        .arg(target)
+        .arg(name);
+    #[cfg(unix)]
+    cmd.args(["-c", "echo child"]);
+    #[cfg(windows)]
+    cmd.args(["/d", "/c", "echo child"]);
+    cmd.output().unwrap()
+}
+
+fn proxy_lock(f: &Fixture, path: &str) -> fs::File {
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(f.0.join(path))
+        .unwrap()
+}
+
+// Hold the second lock until the child has demonstrably taken the first one.
+fn during_proxy_lock_wait(
+    f: &Fixture,
+    cmd: &mut Command,
+    project: bool,
+    edit: impl FnOnce(),
+) -> Output {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let config = proxy_lock(
+        f,
+        if project {
+            "project/.shine.config.toml.shine.lock"
+        } else {
+            "state/.config.toml.shine.lock"
+        },
+    );
+    config.try_lock().unwrap();
+    let lifecycle = proxy_lock(f, "state/proxy-lifecycle.lock");
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match lifecycle.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(e) => panic!("{e}"),
+            Ok(()) => lifecycle.unlock().unwrap(),
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "exited before taking lifecycle lock"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "lifecycle lock not held while waiting for config"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    edit();
+    drop(config);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn f17_proxy_rechecks_the_reviewed_file_after_waiting_for_the_config_lock() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let files = [
+        "state/config.toml",
+        "state/proxy-manifest.toml",
+        "state/bin/demo",
+    ];
+    let before = files.map(|p| f.read(p));
+    let mut cmd = f.command(false);
+    cmd.env("PATH", f.0.join("tools"))
+        .args([
+            "env",
+            "proxy",
+            "install",
+            "demo",
+            "--with",
+            "OTHER",
+            "--expect-target",
+        ])
+        .arg(&target);
+    let result = during_proxy_lock_wait(&f, &mut cmd, false, || {
+        fs::rename(&target, f.0.join("original")).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+    });
+    assert!(
+        !result.status.success()
+            && String::from_utf8_lossy(&result.stderr).contains("target changed"),
+        "{result:?}"
+    );
+    assert_eq!(files.map(|p| f.read(p)), before);
+}
+
+#[test]
+fn f03_proxy_exec_does_not_initialize_a_missing_runtime_for_locks() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::remove_dir(&state).unwrap();
+    let out = proxy_probe(&f, Path::new(env!("CARGO_BIN_EXE_shine")), "demo");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!state.exists(), "execution created an uninstalled runtime");
+}
+
+#[test]
+fn f03_proxy_exec_captures_user_and_receipt_only_after_both_locks() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    f.ok(false, &["proxy", "disable", "demo"]);
+    let user = f.read("state/config.toml");
+    let manifest = f.read("state/proxy-manifest.toml");
+    for path in ["state/config.toml", "state/proxy-manifest.toml"] {
+        f.write(path, "incomplete=[");
+        let mut cmd = f.command(false);
+        cmd.args(["env", "proxy", "exec", "--target"])
+            .arg(&target)
+            .arg("demo");
+        #[cfg(unix)]
+        cmd.args(["-c", "echo ready"]);
+        #[cfg(windows)]
+        cmd.args(["/d", "/c", "echo ready"]);
+        let out = during_proxy_lock_wait(&f, &mut cmd, false, || {
+            f.write("state/config.toml", &user);
+            f.write("state/proxy-manifest.toml", &manifest);
+        });
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ready",
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn f03_proxy_toggles_recheck_user_after_waiting_for_the_selected_lock() {
+    for project in [false, true] {
+        let f = Fixture::new();
+        legacy_installation(&f, "demo");
+        f.write("project/shine.config.toml", "# untouched\n");
+        let mut cmd = f.command(project);
+        cmd.args(["env", "proxy", "disable", "demo"]);
+        if project {
+            cmd.arg("--project");
+        }
+        let replacement = f.read("state/config.toml").replace("VALUE", "OTHER");
+        let out = during_proxy_lock_wait(&f, &mut cmd, project, || {
+            f.write("state/config.toml", &replacement)
+        });
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("changed"),
+            "{out:?}"
+        );
+        assert_eq!(f.read("state/config.toml"), replacement);
+        assert_eq!(f.read("project/shine.config.toml"), "# untouched\n");
+    }
+}
+
+#[test]
+fn f03_proxy_rejects_replaced_lifecycle_lock_while_waiting_for_config() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    f.ok(false, &["proxy", "disable", "demo"]);
+    let before = f.read("state/config.toml");
+    for action in ["exec", "enable"] {
+        let mut cmd = f.command(false);
+        cmd.args(["env", "proxy", action]);
+        if action == "exec" {
+            cmd.arg("--target").arg(&target);
+        }
+        cmd.arg("demo");
+        let out = during_proxy_lock_wait(&f, &mut cmd, false, || {
+            let path = f.0.join("state/proxy-lifecycle.lock");
+            fs::rename(&path, path.with_extension(action)).unwrap();
+            fs::write(path, "").unwrap();
+        });
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lock changed"),
+            "{out:?}"
+        );
+        assert_eq!(f.read("state/config.toml"), before);
+    }
+}
+
+#[test]
+fn f03_proxy_child_wait_does_not_hold_either_lock() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    f.ok(false, &["proxy", "disable", "demo"]);
+    let mut cmd = f.command(false);
+    cmd.args(["env", "proxy", "exec", "--target"])
+        .arg(&target)
+        .arg("demo");
+    #[cfg(unix)]
+    cmd.args(["-c", r#": > "$SIGNAL"; read -r gate; exit 0"#]);
+    #[cfg(windows)]
+    cmd.args([
+        "/d",
+        "/c",
+        r#"echo ready>"%SIGNAL%" & set /p gate= & exit /b 0"#,
+    ]);
+    let signal = f.0.join("ready");
+    let mut child = cmd
+        .env("SIGNAL", &signal)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&signal);
+    // The target can signal before the parent returns from spawn. Leave stdin
+    // open until both locks are available while the proxy is still running.
+    let locks = [
+        proxy_lock(&f, "state/proxy-lifecycle.lock"),
+        proxy_lock(&f, "state/.config.toml.shine.lock"),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for lock in &locks {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    assert!(Instant::now() < deadline, "lock held during child wait");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("checking proxy lock: {error}"),
+            }
+        }
+    }
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "proxy exited before stdin closed"
+    );
+    drop(locks);
+    drop(child.stdin.take().unwrap());
+    assert!(child.wait().unwrap().success());
+}
+
+fn interrupted_receipt(target: &Path) -> String {
+    format!(
+        "[entries.demo]\nformat='bound-v1'\ntarget={}\nbinding='sha256:{}'\n",
+        toml::Value::try_from(target).unwrap(),
+        "0".repeat(64)
+    )
+}
+
+#[test]
+fn f03_proxy_interrupted_grant_precedes_user_and_project_sidecars() {
+    let f = Fixture::new();
+    fake_encryption_tools(&f);
+    let tools = f.0.join("tools");
+    let target = tools.join(format!("demo{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(
+        tools.join(format!("gpg{}", std::env::consts::EXE_SUFFIX)),
+        &target,
+    )
+    .unwrap();
+    let rule = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=true\n[env]\nVALUE_SECRET='age:YQ=='\n";
+    let receipt = interrupted_receipt(&target);
+    f.write("state/config.toml", rule);
+    f.write("state/proxy-manifest.toml", &receipt);
+    f.write("project/shine.config.toml", "");
+    for path in ["state/shine.env.toml", "project/shine.env.toml"] {
+        f.write(path, "PRIVATE_CANARY=[");
+        let out = f
+            .command(true)
+            .env("PATH", &tools)
+            .env("SHINE_TEST_ENCRYPT_LOG", "1")
+            .args(["env", "proxy", "exec", "--target"])
+            .arg(&target)
+            .arg("demo")
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            diagnostic.contains("rebind")
+                && !diagnostic.contains("shine.env.toml")
+                && !diagnostic.contains("PRIVATE_CANARY"),
+            "{out:?}"
+        );
+        assert!(
+            !f.0.join("calls").exists(),
+            "unexpected decryption or launch"
+        );
+        assert_eq!(f.read(path), "PRIVATE_CANARY=[");
+        assert_eq!(f.read("state/config.toml"), rule);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+        assert_eq!(f.read("project/shine.config.toml"), "");
+        fs::remove_file(f.0.join(path)).unwrap();
+    }
+}
+
+#[test]
+fn f03_proxy_list_omits_invalid_orphan_names_and_keeps_valid_commands() {
+    let f = Fixture::new();
+    let rule = "schema_version=2\n[[env_proxy]]\ncommand='old'\nwith=['VALUE']\nenabled=false\n";
+    let receipt = r#"[entries."demo\nPRIVATE_CANARY\u001b"]
+format="bound-v1"
+target="/tools/demo"
+binding="sha256:invalid"
+[entries.orphan]
+format="bound-v1"
+target="/tools/orphan"
+binding="sha256:invalid"
+[entries."trailing."]
+format="bound-v1"
+target="/tools/trailing"
+binding="sha256:invalid"
+"#;
+    f.write("state/config.toml", rule);
+    f.write("state/proxy-manifest.toml", receipt);
+    let out = f.run(false, &["proxy", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(
+            !String::from_utf8_lossy(stream).contains("PRIVATE_CANARY"),
+            "{out:?}"
+        );
+        if cfg!(windows) {
+            assert!(
+                !String::from_utf8_lossy(stream).contains("trailing."),
+                "{out:?}"
+            );
+        }
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    #[cfg(unix)]
+    assert!(text.contains("trailing.: blocked"), "{out:?}");
+    assert!(
+        text.contains("old: VALUE (disabled)")
+            && text.contains("orphan: blocked")
+            && text.contains("invalid proxy command"),
+        "{out:?}"
+    );
+    assert_eq!(f.read("state/config.toml"), rule);
+    assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+}
+
+#[test]
+fn f03_proxy_project_disable_reports_binding_conflict_or_inspection_warning_after_save() {
+    for broken in [false, true] {
+        let f = Fixture::new();
+        let target = legacy_installation(&f, "demo");
+        let user = f.read("state/config.toml");
+        let receipt = if broken {
+            "PRIVATE_CANARY=[".to_string()
+        } else {
+            interrupted_receipt(&target)
+        };
+        f.write("state/proxy-manifest.toml", &receipt);
+        f.write("project/shine.config.toml", "");
+        let out = f.run(true, &["proxy", "disable", "demo", "--project"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && !text.contains("Current effective state: disabled"),
+            "{out:?}"
+        );
+        assert!(
+            f.read("project/shine.config.toml")
+                .contains("enabled = false")
+        );
+        assert_eq!(f.read("state/config.toml"), user);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+        if broken {
+            let warning = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                warning.contains("proxy rule was saved") && !warning.contains("PRIVATE_CANARY"),
+                "{out:?}"
+            );
+        } else {
+            let list = f.ok(true, &["proxy", "list"]);
+            assert!(
+                list.contains("demo: blocked") && list.contains("rebind"),
+                "{list}"
+            );
+            assert!(
+                text.contains(&list.replace("demo: ", "Current effective state: ")),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn f03_proxy_toggles_do_not_edit_the_legacy_half_of_an_interrupted_grant() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let receipt = interrupted_receipt(&target);
+    f.write("state/proxy-manifest.toml", &receipt);
+    for (action, enabled) in [("enable", false), ("disable", true)] {
+        let rule = format!(
+            "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled={enabled}\n"
+        );
+        f.write("state/config.toml", &rule);
+        f.fail(false, &["proxy", action, "demo"], "bound proxy");
+        assert_eq!(f.read("state/config.toml"), rule);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+    }
+}
+
+#[test]
+fn f03_proxy_mixed_receipts_verify_binding_without_enabling_a_new_launcher() {
+    let f = Fixture::new();
+    let old = legacy_installation(&f, "old");
+    let target = legacy_installation(&f, "demo");
+    let root = f.0.join("state");
+    let id = "7cd318e3-5b25-411b-a534-8184e580a5ce";
+    let preimage = serde_json::to_vec(&(
+        "shine.env-proxy.binding.v1",
+        id,
+        &root,
+        "demo",
+        &target,
+        "bound-v1",
+        [("VALUE", "CHILD")],
+        "project",
+    ))
+    .unwrap();
+    let digest = shine_core::digest::sha256_hex(&preimage);
+    let receipt = format!(
+        "[entries]\nold = {}\n[entries.demo]\nformat='bound-v1'\ntarget={}\nbinding='sha256:{digest}'\n",
+        toml::Value::try_from(&old).unwrap(),
+        toml::Value::try_from(&target).unwrap()
+    );
+    let rules = format!(
+        "schema_version=2\n[[env_proxy]]\ncommand='old'\nwith=['OLD']\nenabled=false\n[[env_proxy]]\ncommand='demo'\ngrant_id='{id}'\nmappings=['VALUE=CHILD']\nsource='project'\nenabled=false\n"
+    );
+    f.write("state/config.toml", &rules);
+    f.write("state/proxy-manifest.toml", &receipt);
+    let list = f.ok(false, &["proxy", "list"]);
+    assert!(
+        list.contains("demo: blocked (bound proxy launchers")
+            && list.contains("old: OLD (disabled)"),
+        "{list}"
+    );
+    let out = proxy_probe(&f, &old, "old");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "child",
+        "{out:?}"
+    );
+    let alias = old
+        .parent()
+        .unwrap()
+        .join(".")
+        .join(old.file_name().unwrap());
+    assert_ne!(old.as_os_str(), alias.as_os_str());
+    let out = proxy_probe(&f, &alias, "old");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    f.write("state/shine.env.toml", "PRIVATE_CANARY=[");
+    for (input, reason) in [
+        (rules.clone(), "legacy --target"),
+        (
+            rules.replace("enabled=false", "enabled=true"),
+            "legacy --target",
+        ),
+        (rules.replace("project", "inherit"), "rebind"),
+        (rules.replace("VALUE=CHILD", "VALUE=OTHER"), "rebind"),
+        (
+            "[[env_proxy]]\ncommand='demo'\nwith=['VALUE=CHILD']\nenabled=false\n".into(),
+            "rebind",
+        ),
+        (
+            rules.replace(id, "66ff2f6d-8796-452f-a480-7fbbb4c51cb0"),
+            "rebind",
+        ),
+        (
+            rules.split("[[env_proxy]]").next().unwrap().to_owned(),
+            "rebind",
+        ),
+    ] {
+        f.write("state/config.toml", &input);
+        let out = proxy_probe(&f, &target, "demo");
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        if reason == "rebind" {
+            assert!(f.ok(false, &["proxy", "list"]).contains("demo: blocked"));
+        }
+        assert_eq!(f.read("state/config.toml"), input);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+    }
+    fs::remove_file(root.join("shine.env.toml")).unwrap();
+    f.write(
+        "project/shine.config.toml",
+        "[[env_proxy]]\ncommand='demo'\nwith=[]\nenabled=false\n",
+    );
+    f.write(
+        "state/config.toml",
+        &rules.replace("VALUE=CHILD", "VALUE=OTHER"),
+    );
+    f.fail(
+        true,
+        &[
+            "proxy",
+            "exec",
+            "--target",
+            target.to_str().unwrap(),
+            "demo",
+        ],
+        "rebind",
+    );
+    f.write("state/config.toml", &rules);
+    f.write("project/shine.config.toml", &rules);
+    assert!(
+        f.ok(true, &["proxy", "list"])
+            .contains("demo: blocked (project proxy rules")
+    );
+    let wrapper = f.read("state/bin/demo");
+    for action in ["enable", "disable", "uninstall", "install"] {
+        let mut command = f.command(false);
+        command
+            .env("PATH", f.0.join("tools"))
+            .args(["env", "proxy", action, "demo"]);
+        if action == "install" {
+            command.args(["--with", "OTHER"]);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("bound proxy"),
+            "{out:?}"
+        );
+        assert_eq!(f.read("state/config.toml"), rules);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+        assert_eq!(f.read("state/bin/demo"), wrapper);
+    }
+    f.ok(false, &["proxy", "uninstall", "old"]);
+    assert_eq!(f.read("state/bin/demo"), wrapper);
+    let surviving: toml::Table = toml::from_str(&f.read("state/proxy-manifest.toml")).unwrap();
+    let original: toml::Table = toml::from_str(&receipt).unwrap();
+    assert_eq!(surviving["entries"]["demo"], original["entries"]["demo"]);
+    assert!(
+        f.ok(false, &["proxy", "list"])
+            .contains("demo: blocked (bound proxy launchers")
+    );
+}
+
+#[test]
+fn f02_proxy_invalid_receipt_name_is_not_printed_by_self_uninstall() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    // Self removal inspects the retired service before checking proxy receipts.
+    // Keep the host's service manager out of both preview and application.
+    let manager = match std::env::consts::OS {
+        "macos" => "launchctl",
+        "windows" => "powershell.exe",
+        _ => "systemctl",
+    };
+    f.write(
+        "tools/manager.rs",
+        r#"fn main() {
+        if cfg!(windows) { println!("absent"); }
+        if cfg!(target_os = "linux") { println!("LoadState=not-found\nActiveState=inactive"); }
+    }"#,
+    );
+    let tools = f.0.join("tools");
+    let build = Command::new("rustc")
+        .current_dir(&tools)
+        .args(["manager.rs", "-o", manager])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    target
+    assert!(build.status.success(), "{build:?}");
+    let receipt = format!(
+        "[entries]\n\"demo\\nFORGED=CANARY\\r\\t\\u001b\" = {}\n",
+        toml::Value::try_from(&target).unwrap()
+    );
+    f.write("state/proxy-manifest.toml", &receipt);
+    let config = f.read("state/config.toml");
+    let launchers = || {
+        ["demo", "demo.cmd", "demo.ps1"].map(|name| {
+            (cfg!(windows) || name == "demo").then(|| f.read(&format!("state/bin/{name}")))
+        })
+    };
+    let before = launchers();
+    for flag in ["--dry-run", "--yes"] {
+        let out = f
+            .command(false)
+            .env("PATH", &tools)
+            .env("XDG_CONFIG_HOME", f.0.join("home/.config"))
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env("NO_COLOR", "1")
+            .args(["self", "uninstall", flag])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("proxy command must be a bare command name"),
+            "{out:?}"
+        );
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream).replace("\r\n", "\n");
+            assert!(
+                !text.contains("FORGED") && !text.contains(['\r', '\t', '\u{1b}']),
+                "{text:?}"
+            );
+        }
+        assert_eq!(f.read("state/config.toml"), config);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+        assert_eq!(launchers(), before);
+    }
+}
+
+#[test]
+fn f02_proxy_missing_launchers_require_explicit_repair_or_removal() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "probe");
+    f.ok(false, &["proxy", "disable", "probe"]);
+    for legacy in [true, false] {
+        let receipt = f.read("state/proxy-manifest.toml");
+        fs::remove_dir_all(f.0.join("state/bin")).unwrap();
+        let mut cmd = f.command(false);
+        if legacy {
+            cmd.args(["env", "proxy", "exec", "--target"])
+                .arg(&target)
+                .arg("probe");
+        } else {
+            cmd.args(["env", "proxy", "__launch", "--", "probe"]);
+        }
+        let out = cmd.output().unwrap();
+        let msg = if legacy {
+            "launcher is missing"
+        } else {
+            "launcher set is incomplete"
+        };
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(msg),
+            "{out:?}"
+        );
+        assert!(!f.0.join("state/bin").exists());
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+        if legacy {
+            let out = f
+                .command(false)
+                .env("PATH", f.0.join("tools"))
+                .args([
+                    "env",
+                    "proxy",
+                    "install",
+                    "probe",
+                    "--with",
+                    "VALUE",
+                    "--expect-target",
+                ])
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(f.read("state/bin/probe").contains("__launch -- 'probe'"));
+            assert!(f.ok(false, &["proxy", "list"]).contains("(disabled)"));
+        }
+    }
+    f.ok(false, &["proxy", "uninstall", "probe"]);
+    assert!(!f.read("state/config.toml").contains("env_proxy"));
+    assert!(!f.read("state/proxy-manifest.toml").contains("probe"));
+}
+
+#[test]
+fn f01_proxy_discovery_skips_another_installation_and_shine_aliases() {
+    let other = Fixture::new();
+    legacy_installation(&other, "probe");
+    let f = Fixture::new();
+    let alias = f.0.join("tools");
+    let program = format!("probe{}", std::env::consts::EXE_SUFFIX);
+    // Keep both links on the fixture volume and leave the build artifact alone.
+    let binary = f.0.join(format!("shine{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_shine"), &binary).unwrap();
+    fs::hard_link(&binary, alias.join(&program)).unwrap();
+    #[cfg(windows)]
+    f.write("tools/probe", "plain file shadowed by Shine");
+    let install = |paths: &[PathBuf]| {
+        f.command_from(&binary, false)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .args(["env", "proxy", "install", "probe", "--with", "TOKEN"])
+            .output()
+            .unwrap()
+    };
+    let mut paths = vec![other.0.join("state/bin"), alias];
+    let rejected = install(&paths);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    for path in [
+        "state/config.toml",
+        "state/proxy-manifest.toml",
+        "state/bin/probe",
+    ] {
+        assert!(!f.0.join(path).exists());
+    }
+    paths.push(other.0.join("tools"));
+    let installed = install(&paths);
+    assert!(installed.status.success(), "{installed:?}");
+    let receipt: toml::Value = toml::from_str(&f.read("state/proxy-manifest.toml")).unwrap();
+    assert_eq!(
+        Path::new(receipt["entries"]["probe"]["target"].as_str().unwrap()),
+        other.0.join("tools").join(program)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn f01_windows_proxy_binds_the_exe_and_rejects_a_shadowed_target() {
+    let f = Fixture::new();
+    let tools = f.0.join("tools");
+    let plain = tools.join("probe");
+    let exe = tools.join("probe.exe");
+    let interpreter = std::env::var_os("COMSPEC").unwrap();
+    fs::copy(&interpreter, &plain).unwrap();
+    let install = |expected: &Path| {
+        let output = f
+            .command(false)
+            .env("PATH", &tools)
+            .args([
+                "env",
+                "proxy",
+                "install",
+                "probe",
+                "--with",
+                "VALUE",
+                "--expect-target",
+            ])
+            .arg(expected)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        f.ok(false, &["proxy", "disable", "probe"]);
+        let receipt: toml::Value = toml::from_str(&f.read("state/proxy-manifest.toml")).unwrap();
+        PathBuf::from(receipt["entries"]["probe"]["target"].as_str().unwrap())
+    };
+    let run = || {
+        f.command(false)
+            .args(["env", "proxy", "__launch", "--"])
+            .args(["probe", "/d", "/c", "echo reached>ran"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(install(&plain), plain);
+    fs::copy(&interpreter, &exe).unwrap();
+    let rejected = run();
+    assert!(
+        !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr).contains("reinstall"),
+        "{rejected:?}"
+    );
+    assert!(!f.0.join("outside/ran").exists());
+    assert_eq!(install(&exe), exe);
+    let launched = run();
+    assert!(launched.status.success(), "{launched:?}");
+    assert_eq!(f.read("outside/ran").trim(), "reached");
+}
+
+#[cfg(unix)]
+#[test]
+fn f01_proxy_pass_through_preserves_dispatch_name_and_rejects_a_new_chain() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let tools = f.0.join("tools");
+    symlink(env!("CARGO_BIN_EXE_shine"), tools.join("shine")).unwrap();
+    let target = legacy_installation(&f, "probe");
+    f.ok(false, &["proxy", "disable", "probe"]);
+    let call = || {
+        f.command(false)
+            .env("PATH", &tools)
+            .args(["env", "proxy", "exec", "--target"])
+            .arg(&target)
+            .args(["probe", "-c", "echo chained"])
+            .output()
+            .unwrap()
+    };
+    let other = Fixture::new();
+    legacy_installation(&other, "probe");
+    other.ok(false, &["proxy", "disable", "probe"]);
+    for replacement in [other.0.join("state/bin/probe"), tools.join("shine")] {
+        fs::remove_file(&target).unwrap();
+        symlink(replacement, &target).unwrap();
+        let result = call();
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("proxy target"),
+            "{result:?}"
+        );
+    }
+    fs::remove_file(&target).unwrap();
+    symlink("dispatcher", &target).unwrap();
+    for version in ["one", "two"] {
+        f.write(
+            "tools/update",
+            &format!("#!/bin/sh\nprintf '{version}:%s' \"$0\"\n"),
+        );
+        fs::set_permissions(tools.join("update"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(tools.join("update"), tools.join("dispatcher")).unwrap();
+        let result = call();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            result.stdout,
+            format!("{version}:{}", target.display()).as_bytes()
+        );
+    }
 }
 
 #[test]
 fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
     for mode in ["enabled", "disabled", "missing"] {
         let f = Fixture::new();
-        let target = install_pass_through(&f, "probe");
+        let target = legacy_installation(&f, "probe");
         let enabled = mode == "enabled";
         let rule = if mode == "missing" { "other" } else { "probe" };
         f.write("state/config.toml",&format!("schema_version=2\n[[env_proxy]]\ncommand='{rule}'\nenabled={enabled}\nwith=['VALUE=CHILD_VALUE']\n[env]\nVALUE='injected'\n"));
@@ -1133,8 +2200,8 @@ fn installed_proxy_forwards_every_argument_after_the_command() {
 #[test]
 fn proxy_pass_through_ignores_unrelated_value_layers() {
     let f = Fixture::new();
-    install_pass_through(&f, "demo");
-    install_pass_through(&f, "unmatched");
+    legacy_installation(&f, "demo");
+    legacy_installation(&f, "unmatched");
     f.write(
         "state/config.toml",
         "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\n",
@@ -1168,10 +2235,290 @@ fn proxy_pass_through_ignores_unrelated_value_layers() {
     let enabled = run("demo");
     assert!(
         !enabled.status.success()
-            && String::from_utf8_lossy(&enabled.stderr).contains("shine.env.toml")
+            && String::from_utf8_lossy(&enabled.stderr).contains("no joint authorization")
+            && !String::from_utf8_lossy(&enabled.stderr).contains("shine.env.toml"),
+        "{enabled:?}"
     );
     f.write("project/shine.config.toml", "env_proxy='invalid'\n");
     assert!(!run("unmatched").status.success());
+}
+
+#[test]
+fn f10_proxy_install_rejects_runtime_targets_before_target_discovery() {
+    let f = Fixture::new();
+    f.write("state/config.toml", "schema_version=2\n");
+    for spec in ["SHINE_PRESETS", "TOKEN=SHINE_CONFIG_DIR"] {
+        f.fail(
+            false,
+            &["proxy", "install", "demo", "--with", spec],
+            "proxy mappings cannot override",
+        );
+    }
+    assert_eq!(f.read("state/config.toml"), "schema_version=2\n");
+    assert!(!f.0.join("state/bin/demo").exists());
+}
+
+#[test]
+fn f04_proxy_bound_project_toggle_only_edits_the_selected_restriction() {
+    let f = Fixture::new();
+    f.ok(false, &["proxy", "install", "rustc", "--with", "RUST_LOG"]);
+    f.ok(false, &["proxy", "disable", "rustc"]);
+    let global = f.read("state/config.toml");
+    let receipt = f.read("state/proxy-manifest.toml");
+    let path = "project/shine.config.toml";
+    f.write("state/shine.env.toml", "broken=[");
+    f.write("project/shine.env.toml", "broken=[");
+    for original in [
+        "proxy = { disable=['other'] } # keep\n",
+        "proxy.disable=['other'] # keep\n",
+        "[proxy]\ndisable=[\n 'other', # keep\n]\n",
+    ] {
+        f.write(path, original);
+        f.ok(true, &["proxy", "disable", "rustc", "--project"]);
+        let saved = f.read(path);
+        let parsed: toml::Table = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            parsed["proxy"]["disable"],
+            toml::Value::try_from(["other", "rustc"]).unwrap()
+        );
+        assert!(
+            !parsed.contains_key("env_proxy") && saved.contains("# keep"),
+            "{saved}"
+        );
+        f.ok(true, &["proxy", "disable", "rustc", "--project"]);
+        assert_eq!(f.read(path), saved);
+        f.write("state/proxy-manifest.toml", "[entries]\n");
+        f.fail(true, &["proxy", "enable", "rustc", "--project"], "rebind");
+        assert_eq!(f.read(path), saved);
+        f.write("state/proxy-manifest.toml", &receipt);
+        let output = f.ok(true, &["proxy", "enable", "rustc", "--project"]);
+        assert!(
+            output.contains("Current effective state: disabled"),
+            "{output}"
+        );
+        let current = f.read(path);
+        assert!(
+            current.contains("# keep") && !current.contains("rustc"),
+            "{current}"
+        );
+        let parsed: toml::Table = toml::from_str(&current).unwrap();
+        assert_eq!(
+            parsed["proxy"]["disable"],
+            toml::Value::try_from(["other"]).unwrap()
+        );
+        assert_eq!(f.read("state/config.toml"), global);
+        assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+    }
+    let old = "[[env_proxy]]\ncommand='rustc'\nwith=[]\nenabled=false\n";
+    f.write(path, old);
+    f.fail(
+        true,
+        &["proxy", "enable", "rustc", "--project"],
+        "legacy project",
+    );
+    f.ok(true, &["proxy", "disable", "rustc", "--project"]);
+    assert_eq!(f.read(path), old);
+}
+
+#[test]
+fn f04_proxy_project_disable_only_restricts_and_skips_unrelated_layers() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let global = f.read("state/config.toml");
+    let local = "presets_overlay_dir='retired'\n[proxy]\ndisable=['demo','other'] # keep\n";
+    f.write("project/shine.config.toml", local);
+    f.write("project/shine.env.toml", "PRIVATE_CANARY=[");
+    f.write("state/shine.env.toml", "PRIVATE_CANARY=[");
+    let list = f.ok(true, &["proxy", "list"]);
+    assert!(
+        list.contains("demo: VALUE (disabled)") && list.contains("other: disabled"),
+        "{list}"
+    );
+    let out = proxy_probe_in(&f, &target, "demo", true);
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "child",
+        "{out:?}"
+    );
+    assert!(!proxy_probe(&f, &target, "demo").status.success());
+    f.fail(
+        true,
+        &["proxy", "enable", "demo", "--project"],
+        "proxy.disable",
+    );
+    let existing = f.ok(true, &["proxy", "disable", "demo", "--project"]);
+    assert!(existing.contains("2.14.2 ignores"), "{existing}");
+    assert_eq!(f.read("project/shine.config.toml"), local);
+    assert_eq!(f.read("state/config.toml"), global);
+    for action in ["disable", "enable"] {
+        let out = f.ok(true, &["proxy", action, "demo"]);
+        assert!(out.contains("Current effective state: disabled"), "{out}");
+    }
+    f.write("state/proxy-manifest.toml", &interrupted_receipt(&target));
+    let out = proxy_probe_in(&f, &target, "demo", true);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && String::from_utf8_lossy(&out.stderr).contains("rebind"),
+        "{out:?}"
+    );
+    assert!(f.ok(true, &["proxy", "list"]).contains("demo: blocked"));
+    assert_eq!(f.read("project/shine.config.toml"), local);
+}
+
+#[test]
+fn f04_proxy_new_project_entries_cannot_hide_conflicts_or_grant_access() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let global = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=false\n[[env_proxy]]\ncommand='safe'\nwith=['SAFE']\nenabled=false\n";
+    f.write("state/config.toml", global);
+    for project in [
+        "[proxy]\ndisable=['demo','demo']\n",
+        "[proxy]\ndisable=['demo']\n[[env_proxy]]\ncommand='demo'\nwith=['OTHER=ALIAS']\n",
+        "[proxy]\ndisable=['demo']\n[[env_proxy]]\ncommand='demo'\nwith=[]\nenabled=false\n",
+    ] {
+        f.write("project/shine.config.toml", project);
+        let list = f.ok(true, &["proxy", "list"]);
+        assert!(
+            list.contains("demo: blocked")
+                && list.contains("safe: SAFE (disabled)")
+                && !list.contains("OTHER=ALIAS"),
+            "{list}"
+        );
+        let out = proxy_probe_in(&f, &target, "demo", true);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        for action in ["enable", "disable"] {
+            f.fail(true, &["proxy", action, "demo", "--project"], "ambiguous");
+        }
+        assert_eq!(f.read("project/shine.config.toml"), project);
+    }
+    for bad in [
+        "disable='PRIVATE_CANARY'",
+        "disable=['demo', 1]",
+        "disable=['../PRIVATE_CANARY']",
+        "enable=['demo']",
+        "mappings=['PRIVATE_CANARY']",
+    ] {
+        let project = format!("[env]\nLOCAL='ok'\n[proxy]\n{bad}\n");
+        f.write("project/shine.config.toml", &project);
+        let out = proxy_probe_in(&f, &target, "demo", true);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && msg.contains("proxy")
+                && !msg.contains("PRIVATE_CANARY"),
+            "{out:?}"
+        );
+        f.fail(true, &["proxy", "list"], "proxy");
+        f.fail(true, &["proxy", "disable", "demo", "--project"], "proxy");
+        assert_eq!(f.read("project/shine.config.toml"), project);
+        assert_eq!(f.ok(true, &["get", "LOCAL"]).trim(), "ok");
+    }
+    assert_eq!(f.read("state/config.toml"), global);
+}
+
+#[test]
+fn f05_proxy_repaired_project_only_edits_the_selected_legacy_entry() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let global = f.read("state/config.toml");
+    let local = "env_proxy = [{command='demo',with=['OTHER=ALIAS'],enabled=true}] # keep\n[proxy]\ndisable=['another'] # unrelated\n";
+    f.write(
+        "project/shine.config.toml",
+        &local.replace("'another'", "'another','demo'"),
+    );
+    f.fail(
+        true,
+        &["proxy", "disable", "demo", "--project"],
+        "ambiguous",
+    );
+    f.write("project/shine.config.toml", local);
+    let out = proxy_probe_in(&f, &target, "demo", true);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && String::from_utf8_lossy(&out.stderr).contains("legacy project"),
+        "{out:?}"
+    );
+    f.ok(true, &["proxy", "disable", "demo", "--project"]);
+    let disabled = local.replace("enabled=true", "enabled=false");
+    assert_eq!(f.read("project/shine.config.toml"), disabled);
+    assert!(proxy_probe_in(&f, &target, "demo", true).status.success());
+    assert_eq!(f.read("state/config.toml"), global);
+    f.ok(true, &["proxy", "uninstall", "demo"]);
+    assert_eq!(f.read("project/shine.config.toml"), disabled);
+    let list = f.ok(true, &["proxy", "list"]);
+    assert!(
+        list.contains("demo: disabled")
+            && list.contains("another: disabled")
+            && !list.contains("OTHER=ALIAS"),
+        "{list}"
+    );
+}
+
+#[test]
+fn f05_proxy_duplicate_management_requires_explicit_repair_and_preserves_disable() {
+    let f = Fixture::new();
+    let target = legacy_installation(&f, "demo");
+    let receipt = f.read("state/proxy-manifest.toml");
+    let launcher = f.read("state/bin/demo");
+    let install = || {
+        f.command(false)
+            .env("PATH", f.0.join("tools"))
+            .args([
+                "env",
+                "proxy",
+                "install",
+                "demo",
+                "--with",
+                "NEW",
+                "--expect-target",
+            ])
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+    let keep = "[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=false # retain\n";
+    let other = "[[env_proxy]]\ncommand='demo'\nwith=['OTHER']\n";
+    for input in [
+        format!("{keep}{other}"),
+        format!("{other}{keep}"),
+        format!("{keep}{keep}"),
+        "env_proxy=[{command='demo',with=['A']},{command='demo',with=['B']}]\n".into(),
+    ] {
+        f.write("state/config.toml", &input);
+        for action in ["install", "uninstall"] {
+            let out = if action == "install" {
+                install()
+            } else {
+                f.run(false, &["proxy", "uninstall", "demo"])
+            };
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ambiguous"),
+                "{action}: {out:?}"
+            );
+            assert_eq!(f.read("state/config.toml"), input);
+            assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
+            assert_eq!(f.read("state/bin/demo"), launcher);
+        }
+    }
+    f.write("state/config.toml", keep);
+    assert!(install().status.success());
+    assert!(
+        f.read("state/config.toml")
+            .contains("enabled=false # retain")
+    );
+    assert!(
+        f.ok(false, &["proxy", "list"])
+            .contains("demo: NEW (disabled)")
+    );
+    f.ok(false, &["proxy", "enable", "demo"]);
+    assert!(
+        f.ok(false, &["proxy", "list"])
+            .contains("demo: NEW (enabled, source inherit)")
+    );
+    f.ok(false, &["proxy", "uninstall", "demo"]);
+    assert!(!f.0.join("state/bin/demo").exists());
 }
 
 #[test]
@@ -1290,9 +2637,32 @@ fn disabled_user_proxy_refuses_unverifiable_project_conflicts() {
 #[test]
 fn broken_managed_overlay_blocks_automatic_fallback_but_absence_is_allowed() {
     let f = Fixture::new();
-    f.write("state/config.toml", "presets_overlay_git='fixture'\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n[env]\nTOKEN='PRIVATE_USER_CANARY'\n");
-    let args = ["proxy", "exec", "--target", "missing", "demo"];
-    f.fail(false, &args, "no longer exists");
+    f.write(
+        "state/config.toml",
+        "schema_version=2\npresets_overlay_git='fixture'\n[env]\nTOKEN='PRIVATE_USER_CANARY'\n",
+    );
+    let target = legacy_installation(&f, "demo");
+    let install = f
+        .command(false)
+        .env("PATH", f.0.join("tools"))
+        .args([
+            "env",
+            "proxy",
+            "install",
+            "demo",
+            "--with",
+            "TOKEN",
+            "--expect-target",
+        ])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    #[cfg(unix)]
+    let args = ["proxy", "__launch", "--", "demo", "-c", "echo ok"];
+    #[cfg(windows)]
+    let args = ["proxy", "__launch", "--", "demo", "/d", "/c", "echo ok"];
+    assert_eq!(f.ok(false, &args).trim(), "ok");
     #[cfg(not(unix))]
     f.write("state/overlay", "not a checkout");
     #[cfg(unix)]
@@ -1311,7 +2681,7 @@ fn broken_managed_overlay_blocks_automatic_fallback_but_absence_is_allowed() {
         );
     }
     f.ok(false, &["proxy", "disable", "demo"]);
-    f.fail(false, &args, "no longer exists");
+    assert_eq!(f.ok(false, &args).trim(), "ok");
 }
 
 #[test]
@@ -1432,7 +2802,12 @@ fn proxy_first_global_rule_uses_current_runtime_schema() {
         Some(i64::from(cli::config::CURRENT_RUNTIME_SCHEMA_VERSION))
     );
     f.write("state/config.toml", "schema_version=1\n");
-    f.ok(false, &install);
+    let receipt: toml::Table = toml::from_str(&f.read("state/proxy-manifest.toml")).unwrap();
+    let target = receipt["entries"]["rustc"]["target"].as_str().unwrap();
+    f.ok(
+        false,
+        &[&install[..], &["--expect-target", target]].concat(),
+    );
     assert!(f.read("state/config.toml").contains("schema_version=1"));
 }
 
@@ -1514,9 +2889,12 @@ fn installed_proxy_preserves_signal_status_binary_output_and_runtime_state() {
             "--with",
             "CHILD_SOURCE=CHILD_VALUE",
         ]);
-        let result = install.output().unwrap();
-        assert!(result.status.success(), "{result:?}");
+        if mode != "missing" {
+            let result = install.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
         if mode == "missing" {
+            write_legacy_proxy(&f, "probe", &f.0.join("tools/probe"));
             // Recreate a 2.x project-only installation without granting new project authority.
             f.write(
                 "state/config.toml",
@@ -1558,21 +2936,16 @@ fn installed_proxy_preserves_signal_status_binary_output_and_runtime_state() {
                 .args([operation, argument])
                 .output()
                 .unwrap();
-            if mode == "enabled" {
-                assert!(
-                    !result.status.success()
-                        && result.stdout.is_empty()
-                        && String::from_utf8_lossy(&result.stderr).contains("authorization"),
-                    "{result:?}"
-                );
-                continue;
-            }
             assert_eq!(
                 result.status.code(),
                 Some(code),
                 "{mode}/{operation}: {result:?}"
             );
-            let value = "parent";
+            let value = if mode == "enabled" {
+                "injected"
+            } else {
+                "parent"
+            };
             assert_eq!(
                 result.stdout,
                 format!("\0OUT:{value}:{argument}\n").as_bytes()
@@ -2989,22 +4362,16 @@ fn user_proxy_management_skips_broken_projects_and_rule_queries_skip_env_files()
     f.ok(true, &["proxy", "disable", "rustc", "--project"]);
     let disabled = f.read("project/shine.config.toml");
     let config: toml::Table = toml::from_str(&disabled).unwrap();
-    assert_eq!(config["env_proxy"][0]["enabled"].as_bool(), Some(false));
-    assert!(
-        config["env_proxy"][0]["with"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    f.fail(
-        true,
-        &["proxy", "enable", "rustc", "--project"],
-        "legacy project",
-    );
-    assert_eq!(f.read("project/shine.config.toml"), disabled);
+    assert_eq!(config["proxy"]["disable"][0].as_str(), Some("rustc"));
+    assert!(!config.contains_key("env_proxy"));
     assert!(
         f.ok(true, &["proxy", "list"])
             .contains("rustc: RUST_LOG (disabled)")
+    );
+    f.ok(true, &["proxy", "enable", "rustc", "--project"]);
+    assert!(
+        f.ok(true, &["proxy", "list"])
+            .contains("rustc: RUST_LOG (enabled, source inherit)")
     );
     f.write("project/shine.config.toml", broken);
     f.ok(true, &["proxy", "uninstall", "rustc"]);
@@ -3387,6 +4754,7 @@ fn stage3_unbound_user_rule_cannot_release_to_a_matching_replacement_launcher() 
         .output()
         .unwrap();
     assert!(install.status.success(), "{install:?}");
+    let granted = f.read("state/config.toml");
     let wrapper = f.0.join("state/bin/demo");
     let call = || {
         Command::new(&wrapper)
@@ -3409,6 +4777,9 @@ fn stage3_unbound_user_rule_cannot_release_to_a_matching_replacement_launcher() 
             "{out:?}"
         );
     }
+    f.fail(false, &["proxy", "disable", "demo"], "rebind");
+    assert!(!call().status.success() && !log.exists());
+    f.write("state/config.toml", &granted);
     f.ok(false, &["proxy", "disable", "demo"]);
     assert!(call().status.success());
     assert_eq!(f.read("called"), "called\n");

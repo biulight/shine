@@ -122,7 +122,8 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/inspection.rs` | Typed App/Shell inspection status and structural change vocabulary |
 | `core/src/install/` | Core-owned transforms, EOL handling, host-required App manifest persistence and shared in-memory schema normalization, and host-neutral managed-file operations |
 | `core/src/persist/output.rs` | Shared native output resolution, mirror reservations, lock checks and destination revalidation |
-| `core/src/persist.rs` | Core-owned synced atomic replacement and no-clobber publication, mode preservation, Windows write-through moves, and versioned TOML helpers |
+| `core/src/persist.rs` | Synced atomic replacement and no-clobber publication, shared exclusive rename for proxy files and managed Git checkouts on macOS and Linux, mode preservation, Windows write-through moves, and versioned TOML helpers |
+| `core/src/persist/proxy_replace.rs` | Windows proxy replacement backup, exclusive recovery and retention of conflicting files |
 | `presets/` | Embedded shell, app, and OS bootstrap assets |
 | `skills/shine-preset-author/` | Portable AI workflow and kind-specific preset author references |
 | `docs/manual/` | Default English public manual |
@@ -159,7 +160,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `cli/src/privilege.rs` | Cross-platform administrator/elevation orchestration |
 | `cli/src/proc.rs` | Small domain-neutral subprocess helpers |
 | `cli/src/persist.rs` | Core persistence exports and guarded Task, Trust and Broker registry locks |
-| `core/src/shell_quote.rs` | Internal POSIX and PowerShell literal encoding shared by CLI and runtime; no validation, path expansion or execution policy |
+| `core/src/shell_quote.rs` | POSIX and PowerShell literals and the shared Windows PowerShell process template for Shell and proxy launchers |
 | `cli/src/shell_quote.rs` | Copy-paste-safe program and argument display policy over Core literal encoding |
 | `cli/src/version.rs` | Version string formatting |
 
@@ -273,7 +274,7 @@ execution primitives and transforms live in `core/src/install/`.
 | `core/src/runtime/fixture.rs` | Versioned `shine.test.toml` parsing and structured authoring-report assertions |
 | `core/src/runtime/pack.rs` | Bundle manifest, reproducible tar.gz bytes, and source-tree pack policy |
 | `core/src/runtime/schema.rs` | Generated JSON Schemas for authoring reports, fixtures, and bundle manifests |
-| `cli/src/git_pull.rs`, `cli/src/git_pull/{binding,recovery}.rs` | FF-only pulls, managed checkout verification, same-source mirroring, staged Git rebinding and local recovery |
+| `cli/src/git_pull.rs`, `cli/src/git_pull/{binding,recovery}.rs` | FF-only pulls, managed checkout verification, local reference evidence for proxy launch, same-source mirroring, staged Git rebinding and local recovery |
 | `cli/src/state.rs` | Versioned runtime-state cleanup |
 | `cli/src/status.rs` | App inspection-to-terminal row adapter and stable row re-exports; no independent test-only App status engine |
 | `cli/src/status/shell.rs` | Pure Shell inspection-to-row projection, stable command selectors/targets and typed CLI status priority |
@@ -303,7 +304,11 @@ Config discovery priority is documented as a behavioral contract in
 | `cli/src/env/catalog.rs` | Known variable metadata |
 | `cli/src/env/identity.rs` | age identity generation and recipient inspection |
 | `cli/src/env/upgrade.rs` | Compatibility entry point returning an empty report; Shell and App upgrades own template updates |
-| `cli/src/env/proxy.rs`, `cli/src/env/proxy/rules.rs` | Transparent proxy installation and execution, with targeted TOML edits for proxy rules |
+| `cli/src/env/proxy.rs`, `cli/src/env/proxy/{launcher,rules,transaction}.rs` | Transparent proxy execution, launcher ownership, user and project rule resolution, targeted TOML edits, locked management and rollback |
+| `cli/src/env/proxy/authorization.rs` | Per-command receipt formats, mapping normalization and target/grant consistency checks |
+| `cli/src/env/proxy/values.rs` | Bound proxy scope selection, unattended identity checks and prepared values for launch-time verification |
+| `cli/src/env/proxy/publication.rs` | Test-only proxy write failures, killed writers and restart probes |
+| `tests/proxy_protocol.rs` | POSIX launch protocol, argument fidelity and isolated downgrade matrix with an explicitly supplied trusted historical CLI |
 | `cli/src/env/broker.rs`, `env/broker/{model,policy,store,commands}.rs` | Stable broker facade/DTOs, pure exact policy matching, private locked persistence and CLI commands; `env/mod.rs` owns reserved SSH keys |
 | `cli/src/secret/mod.rs` | Backend-independent tagged ciphertext router |
 | `cli/src/env/workspace/local_cache.rs` | Personal hybrid preference, single-backend selection, hybrid cache records and shared encrypted cache payloads, excluded from broker snapshots |

@@ -1845,44 +1845,89 @@ spawned child process, whose exit status is propagated by Shine.
 
 ## Transparent environment proxies
 
-Install/uninstall acquire the config-scope `proxy-lifecycle.lock`, then the target configuration
-lock before reading shared launcher/manifest state. The CLI rejects project installation during
-argument parsing. Uninstall captures the complete launcher set, rechecks it before
-rule mutation and each removal, and preserves changed or newly appeared paths with an error.
+Launcher planning resolves the selected runtime root and rejects redirection of its
+`bin` directory. The CLI rejects project installation during argument parsing. Install
+and removal take `proxy-lifecycle.lock`, then the target configuration lock. They read
+the rule file, manifest and all launchers once to prepare the changes, including missing
+entries and Unix modes. Check the whole group against the
+[previous installation](../decisions/0211-proxy-launcher-ownership.md). Explicit management
+tolerates missing members. Only a complete runtime-bound set can run.
 
-Installation prepares all launcher bytes, captures regular-file preimages (including Unix modes),
-and parses the exact captured configuration/manifest before writing. Each write rechecks its
-preimage; reported failures roll back touched files in reverse order. Rollback accepts only this
-installation's expected bytes and mode states, preserves concurrent edits, and reports incomplete
-restoration. Configuration and restoration temporary files start private. This is an in-process
-failure rollback, not durable crash recovery ([ADR 0101](../decisions/0101-proxy-install-failure-rollback.md)).
-Proxy regression fixtures now use the same `install_proxy_files` owner, rather than separately
-writing rules, receipts and launchers. Conflict assertions include configuration and receipt bytes.
-Global uninstall preserves project entries. Historical fixtures still exercise both file locations
-and the old launcher layout for permission and rollback coverage (ADR 0140).
+Self removal passes the initial runtime directory observation to every proxy command
+in both preview and application. Preview takes no write locks. For application, release both locks
+before displaying the command and asking for confirmation. Reacquire in the same order
+and compare every planned input before changing anything. Both removal paths delete
+the launchers first, then the user rule, then the receipt. Project entries remain.
+On reported failure, [restore in reverse order](../decisions/0212-proxy-mutation-and-recovery.md)
+under the same locks.
 
-`shine env proxy install <command> --with KEY` places a Shine-owned PATH shim
-ahead of the real CLI. The shim records the resolved real executable and absolute installation
-runtime directory, passes that directory through `--config-dir`, and invokes
-`env proxy exec`. The proxy name starts its trailing argument list so every subsequent
-argument, including a literal `--`, reaches the target unchanged. Dispatch keeps user rules and
+`shine env proxy install <command> --with KEY` reviews the discovered target, mappings,
+source and retained user switch outside the locks. For a rebind, require an exact
+`--expect-target` or terminal confirmation. Recheck the target and captured inputs.
+[Publish](../decisions/0218-proxy-publication.md) the new user rule before the receipt
+and launchers. Only a template migration adds a temporary receipt with evidence of the
+old set. Replace it with the final receipt after checking the complete set.
+New launchers identify the installation and command. The original absolute executable
+path lives in the receipt. Existing target arguments including a literal `--` pass through.
+Dispatch keeps user rules and
 [legacy project restrictions](../decisions/0191-legacy-proxy-restrictions.md) separate.
 Listing and execution check both scopes, including when the user rule is disabled.
-Duplicate rules or an enabled project mapping block that command. An effective enabled
+Listing also includes recorded installations without rules. A legacy receipt
+without a user rule can represent pass-through outside the original project.
+Check the runtime-bound launcher set and that the recorded target still exists
+as a file before reporting that mode. Execution repeats the full target checks.
+Read the receipt for the selected command and verify any
+[bound authorization](../decisions/0213-proxy-grant-binding.md) against the unique
+user rule. Check an enabled rule against the receipt before opening Env sidecars.
+A project disable cannot hide a missing or inconsistent grant.
+The historical `--target` route rejects even matching bound grants. Legacy pass-through
+requires an exact match to the original absolute path spelling. The separate
+[`__launch` entry](../decisions/0217-proxy-launch-protocol.md) instead requires a bound
+grant, its complete launcher set and an explicit absolute runtime. Decode the
+Windows launcher's Base64 path before startup selects the runtime. The entry obtains
+the target from the verified manifest. Both routes preserve disabled pass-through.
+Duplicate rules or an enabled project mapping block that command. An enabled legacy
 mapping stops before decryption and child launch under [ADR 0200](../decisions/0200-automatic-injection-during-migration.md).
-Absent and disabled mappings skip Env sidecars. Check the executable against the unique
-manifest entry, reload project and rule inputs, verify the manifest and compare the
-installed regular launcher files with regenerated bytes before forwarding arguments.
-Target discovery excludes aliases of Shine bin and preserves executable filenames for
-rustup-style dispatch.
+Only an enabled bound invocation resolves Env layers. Legacy refusals still
+check project restrictions without starting Git for an overlay.
+[Execution](../decisions/0214-proxy-execution-locks.md)
+captures user settings, receipt, launchers and target under the lifecycle and user
+configuration locks. Discover the project and resolve any Env layers outside both.
+During [preparation](../decisions/0219-bound-proxy-activation.md), pass the active
+command names to internal Git, GPG and age calls. If PATH redirects a call to an
+already active wrapper, stop before preparing its values again. Disabled rules
+still skip preparation.
+Reacquire the locks, rediscover the nearest project and compare all captured inputs
+before spawning. Release both locks before waiting for exit.
+[Target inspection](../decisions/0210-proxy-target-discovery.md) filters PATH candidates and
+checks the recorded target again before launch. Compare the resolved location and directory
+identity across configuration and launcher reads, then execute the original absolute path.
+
+[Bound value preparation](../decisions/0216-proxy-value-selection.md) runs only for
+the verified bound entry. Evaluate the project layers first. Capture user layers only for
+permitted inheritance. Check all selected ciphertexts and identity requirements before
+decrypting into the same sensitive buffer used by explicit mappings. Verify managed
+overlay HEAD outside the locks. Under both locks recheck local Git evidence including
+the branch reference, the selected inputs and the target's file identity. Add only
+the requested aliases to the child at [verified launch](../decisions/0219-bound-proxy-activation.md).
 
 User installation, removal and toggles skip project discovery. Listing, project edits and
-advisory post-toggle inspection retain project lookup. None load Env sidecars. A failed
-inspection warns after a successful toggle. A new project disable uses the existing
-disabled rule shape with an empty mapping. No ordinary toggle can lift a legacy restriction.
+advisory post-toggle inspection retain project lookup. None load Env sidecars.
+Listing and post-toggle inspection report the same binding conflicts as blocked.
+If either configuration or manifest cannot be read after saving, warn without
+failing the toggle. Read [project restrictions](../decisions/0215-project-proxy-restrictions.md)
+from both legacy entries and `[proxy].disable`. Only the user rule supplies mappings.
+For a bound command without a legacy entry, add or remove only its name in the
+disable list after verifying the grant and launchers. For legacy authorizations,
+use the compatible disabled shape. Ordinary enable cannot lift a legacy restriction.
 
+Toggles take the lifecycle lock before the selected file lock. Recheck the original
+inputs, including the user rule for a project edit, before publication. Perform
+post-save inspection outside both locks.
 Rule writes patch the selected TOML entry in place in either array-of-tables or inline-array
-form. A toggle with no effective edit to the selected layer preserves its original bytes.
+form. Reject duplicate entries for the selected command before changing its rule or
+installation. Reinstallation keeps the previous switch. A toggle with no effective
+edit to the selected layer preserves its original bytes.
 Only first creation of the global config stamps the current runtime schema.
 
 After waiting for the child, proxy execution reuses `workspace::finish_command_status`, also used

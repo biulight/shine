@@ -27,6 +27,7 @@ impl bech32::Checksum for AgeBech32 {
 
 mod age;
 mod exec;
+pub(crate) use age::check_identity_files;
 pub(crate) use exec::write_stdin_and_wait;
 mod gpg;
 pub(crate) mod hybrid;
@@ -87,6 +88,21 @@ pub fn parse_tagged_ciphertext(ciphertext: &str) -> (BackendKind, &str) {
         Some(rest) => (BackendKind::Age, rest),
         None => (BackendKind::Gpg, ciphertext),
     }
+}
+
+/// Check the encoding accepted by Env decryption, including wrapped base64.
+/// File groups separately require a recognized file header.
+pub(crate) fn validate_value_ciphertext(ciphertext: &str) -> Result<BackendKind> {
+    let (backend, payload) = parse_tagged_ciphertext(ciphertext);
+    if backend == BackendKind::Hybrid {
+        hybrid::validate(payload)?;
+    } else {
+        anyhow::ensure!(
+            !exec::decode_base64(payload)?.is_empty(),
+            "empty Env ciphertext"
+        );
+    }
+    Ok(backend)
 }
 
 /// Check every selected ciphertext before starting the first tool in a batch.
@@ -229,6 +245,12 @@ fn validate_gpg_file(bytes: &[u8]) -> Result<()> {
 /// Check the age client before starting tagged phone pairing.
 pub(crate) async fn preflight_age() -> Result<()> {
     age::preflight_age().await
+}
+
+/// A batch probe runs before any individual decrypt plans its temporary file.
+pub(crate) async fn preflight_age_decryption(state: &std::path::Path) -> Result<()> {
+    exec::TempFile::plan(state, "shine-age-secret")?;
+    preflight_age().await
 }
 
 /// Convert a legacy Secure Enclave recipient without changing its public key.

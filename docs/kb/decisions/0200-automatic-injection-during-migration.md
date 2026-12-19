@@ -2,6 +2,9 @@
 
 **Status** Accepted for Shine 3.0 stage 3. Extends [ADR 0191](0191-legacy-proxy-restrictions.md).
 
+[ADR 0219](0219-bound-proxy-activation.md) ends the blanket pause for verified
+bound launchers. Legacy proxies and declared Bun restrictions remain covered here.
+
 ## Decision
 
 A project installation could replace a shared launcher and manifest while leaving the

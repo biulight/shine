@@ -129,10 +129,14 @@ impl ConfigTarget {
         Ok(guard)
     }
 
-    #[cfg(windows)]
-    pub(crate) async fn replace_existing(&self, contents: &[u8]) -> Result<()> {
+    pub(crate) async fn lock_tracked(
+        &self,
+        held: &shine_core::runtime::HeldLocks,
+    ) -> Result<shine_core::runtime::PrivilegedOperationGuard> {
+        self.0.verify()?;
+        let guard = held.acquire(&RealHost, &self.check_lock()?).await?;
         self.verify()?;
-        crate::persist::publish_profile(self.0.clone(), contents, self.0.clone(), true).await
+        Ok(guard)
     }
 
     pub(crate) async fn write(&self, contents: Vec<u8>, replace: bool) -> Result<()> {

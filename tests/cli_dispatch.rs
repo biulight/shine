@@ -12035,6 +12035,73 @@ fn top_level_uninstall_uses_receipts_after_app_source_removal() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn f17_proxy_terminal_rebind_distinguishes_newline_from_literal_escape() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    let state = f.0.join("state");
+    let receipt = state.join("proxy-manifest.toml");
+    fs::write(
+        state.join("config.toml"),
+        "[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled=false\n",
+    )
+    .unwrap();
+    let paths = ["a\nb", r"a\nb"].map(|name| {
+        let dir = f.0.join(name);
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("demo");
+        fs::write(&target, b"fixture, never executed").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        target
+    });
+    let review = |index: usize, accept: bool| {
+        let mut cmd = f.command();
+        cmd.env("PATH", paths[index].parent().unwrap())
+            .env_remove("SUDO_USER")
+            .args(["env", "proxy", "install", "demo", "--with", "TOKEN"]);
+        let mut shown = None;
+        let (status, text, _) = run_terminal_review(cmd, false, |output| {
+            if shown.is_none() && output.contains("Rebind this proxy?") {
+                shown = Some(
+                    output
+                        .lines()
+                        .find(|s| s.starts_with("Proxy demo -> "))
+                        .unwrap()
+                        .to_owned(),
+                );
+                return Some(if accept { b"y" } else { b"n" });
+            }
+            None
+        });
+        assert_eq!(status.success(), accept, "{text:?}");
+        if accept {
+            let manifest: toml::Table =
+                toml::from_str(&fs::read_to_string(&receipt).unwrap()).unwrap();
+            assert_eq!(
+                manifest["entries"]["demo"]["target"].as_str(),
+                paths[index].to_str()
+            );
+        } else {
+            assert!(text.contains("rebind cancelled"), "{text:?}");
+        }
+        shown.unwrap()
+    };
+    let newline = review(0, true);
+    let read = || {
+        ["config.toml", "proxy-manifest.toml", "bin/demo"]
+            .map(|file| fs::read(state.join(file)).unwrap())
+    };
+    let before = read();
+    let literal = review(1, false);
+    assert_eq!(read(), before);
+    assert_eq!(review(1, true), literal);
+    assert_ne!(newline, literal);
+    assert!(newline.contains(r"/a\nb/demo") && literal.contains(r"/a\\nb/demo"));
+    assert!(!newline.chars().chain(literal.chars()).any(char::is_control));
+}
+
 #[cfg(windows)]
 #[test]
 fn proxy_executable_suffixes_reject_before_target_lookup_or_state_writes() {
@@ -15881,7 +15948,7 @@ fn proxy_list_encodes_stored_fields_without_revalidating_or_mutating_rules() {
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "probe\\nFORGED=command\\r\\t\\u{1b}\\literal中文: TOKEN\\nFORGED=with\\u{1b}, ALIAS=OTHER (disabled)\nnormal: TOKEN (enabled, injection paused)\n"
+        "probe\\nFORGED=command\\r\\t\\u{1b}\\literal中文: TOKEN\\nFORGED=with\\u{1b}, ALIAS=OTHER (disabled)\nnormal: TOKEN (enabled, rebind required)\n"
     );
     assert_eq!(
         fs::read_to_string(state.join("config.toml")).unwrap(),
@@ -18410,6 +18477,51 @@ printf synthetic"#,
         let out = command(&run).output().unwrap();
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     }
+
+    // A complete bound launcher must reject a pending review even on a PTY.
+    // The mixed batch would otherwise release the GPG value first.
+    fs::remove_file(&calls).unwrap();
+    fs::write(&file, &relative).unwrap();
+    fs::write(&project, "").unwrap();
+    let install = command(&[
+        "env", "proxy", "install", "target", "--with", "ONE", "--with", "TWO",
+    ])
+    .output()
+    .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let bound = [
+        "--config-dir",
+        state.to_str().unwrap(),
+        "env",
+        "proxy",
+        "__launch",
+        "--",
+        "target",
+    ];
+    let installed = fs::read_to_string(&file).unwrap();
+    let reviewed = installed.replace(
+        "age_identity='first'\nage_identities=['second','first']\n",
+        &absolute,
+    );
+    for (user, local) in [(&installed, ""), (&reviewed, "age_identities=[]")] {
+        fs::write(&file, user).unwrap();
+        fs::write(&project, local).unwrap();
+        let (status, text, _) = run_terminal_review(command(&bound), false, |_| None);
+        assert!(
+            !status.success()
+                && text.contains("cannot confirm age identities")
+                && !text.contains(prompt)
+                && !calls.exists(),
+            "{text}"
+        );
+    }
+    fs::write(&project, "").unwrap();
+    let out = command(&bound).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "age\ngpg\nage\nage\ntarget\n"
+    );
 }
 
 #[cfg(unix)]

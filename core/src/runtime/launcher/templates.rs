@@ -174,41 +174,16 @@ fn powershell_bun_process(
     child_env: &str,
     current_location: bool,
 ) -> String {
-    let (bom, working_dir) = if current_location {
-        (
-            "\u{feff}",
-            "$start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath\n",
-        )
-    } else {
-        ("", "")
-    };
-    format!(
-        // PowerShell 5.1's native binder drops empty args and consumes `--`.
-        // Encode the Windows argv explicitly and inherit the caller's stdio.
-        r#"{bom}{SHIM_MANAGED_MARKER}
-{SHIM_TARGET_PREFIX}{source}
-{check}$shine = Get-Command {program} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $shine) {{ exit 127 }}
-function ConvertTo-ShineArgument([string]$value) {{
-  $escaped = [regex]::Replace($value, '(\\*)"', '$1$1\"')
-  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
-  return '"' + $escaped + '"'
-}}
-$argv = @({argv}) + @($args)
-$start = New-Object System.Diagnostics.ProcessStartInfo
-$start.FileName = $shine.Source
-$start.UseShellExecute = $false
-{working_dir}{child_env}$start.Arguments = ($argv | ForEach-Object {{ ConvertTo-ShineArgument $_ }}) -join ' '
-$process = New-Object System.Diagnostics.Process
-$process.StartInfo = $start
-try {{
-  [void]$process.Start()
-  $process.WaitForExit()
-  $code = $process.ExitCode
-}} finally {{ $process.Dispose() }}
-exit $code
-"#,
-    )
+    let bom = if current_location { "\u{feff}" } else { "" };
+    // Preserve the historical regex anchor for exact Shell receipt reconstruction.
+    let body = crate::shell_quote::powershell_process_body(
+        program,
+        argv,
+        child_env,
+        current_location,
+        "$",
+    );
+    format!("{bom}{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{source}\n{check}{body}")
 }
 
 #[cfg(any(not(unix), test))]

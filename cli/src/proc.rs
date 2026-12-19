@@ -1,6 +1,77 @@
-//! Small subprocess-related helpers with no domain-specific logic.
+//! Subprocess helpers shared by Git and the secret backends.
 
 use anyhow::{Result, bail};
+
+const PROXY_CHAIN: &str = "_SHINE_PROXY_CHAIN";
+const RECURSION: &str = "recursive proxy dependency while preparing values. Disable the tool's proxy or put the original tool first on PATH";
+
+#[derive(Debug)]
+pub(crate) struct RecursiveProxy;
+
+impl std::fmt::Display for RecursiveProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RECURSION)
+    }
+}
+
+impl std::error::Error for RecursiveProxy {}
+
+// Version probes and key unwraps suppress stderr. Recognize only our fixed
+// refusal during preparation, without forwarding arbitrary tool output.
+pub(crate) fn check_proxy_failure(stderr: &[u8]) -> Result<()> {
+    if preparing_proxy()
+        && stderr
+            .windows(RECURSION.len())
+            .any(|part| part == RECURSION.as_bytes())
+    {
+        bail!(RecursiveProxy);
+    }
+    Ok(())
+}
+
+tokio::task_local! {
+    static PREPARING: String;
+}
+
+pub(crate) fn preparing_proxy() -> bool {
+    PREPARING.try_with(|_| ()).is_ok()
+}
+
+// Only enabled wrappers extend the chain. It holds validated command names,
+// never values, and inherited input can only cause refusal, not authorize a call.
+pub(crate) async fn with_proxy_tools<T>(
+    name: &str,
+    prepare: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut chain = std::env::var_os(PROXY_CHAIN)
+        .unwrap_or_default()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("invalid proxy dependency chain"))?;
+    if chain.split(':').any(|entry| {
+        if cfg!(windows) {
+            entry.eq_ignore_ascii_case(name)
+        } else {
+            entry == name
+        }
+    }) {
+        bail!(RecursiveProxy);
+    }
+    if !chain.is_empty() {
+        chain.push(':');
+    }
+    chain.push_str(name);
+    PREPARING.scope(chain, prepare).await
+}
+
+// Tag only preparation subprocesses. Never mutate the host environment or
+// change PATH for the final target and its own nested commands.
+pub(crate) fn tool_command(name: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(name);
+    let _ = PREPARING.try_with(|chain| {
+        command.env(PROXY_CHAIN, chain);
+    });
+    command
+}
 
 /// Checks whether `name` resolves to a file on `PATH` (including the `.exe`
 /// suffix on Windows), without spawning it or checking executable permissions.

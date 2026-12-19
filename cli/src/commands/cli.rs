@@ -24,6 +24,27 @@ pub struct Cli {
     pub command: Commands,
 }
 
+impl Cli {
+    /// Resolve the launcher's alternate spelling before anchoring path overrides.
+    pub fn startup_config_dir(&self) -> anyhow::Result<Option<&str>> {
+        if let Commands::Env {
+            command: EnvCommands::Proxy(proxy),
+        } = &self.command
+            && let super::EnvProxySubcommand::Launch {
+                decoded_root: Some(root),
+                ..
+            } = &proxy.command
+        {
+            anyhow::ensure!(
+                self.config_dir.is_none(),
+                "proxy launch requires exactly one runtime path"
+            );
+            return Ok(Some(root));
+        }
+        Ok(self.config_dir.as_deref())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     #[command(name = "__maintenance-worker", hide = true)]

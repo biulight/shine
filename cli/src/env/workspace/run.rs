@@ -248,7 +248,7 @@ pub(super) fn select_explicit_values<'a>(
         .collect()
 }
 
-pub(super) async fn materialize_explicit_values(
+pub(in crate::env) async fn materialize_explicit_values(
     config: &Config,
     selected: Vec<(String, StoredValue<'_>)>,
 ) -> Result<SensitiveValues> {

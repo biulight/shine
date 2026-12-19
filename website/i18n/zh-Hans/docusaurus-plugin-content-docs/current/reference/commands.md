@@ -304,7 +304,7 @@ shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> \
   --output <FILE> [--include-secrets] [--force] [--dry-run]
 shine env workspace export --format files [--workspace <FILE>] --mode <MODE> \
   --file-group <NAME>... [--secret-broker] [--dry-run]
-shine env proxy install <COMMAND> --with <KEY[=ALIAS]>...
+shine env proxy install <COMMAND> --with <KEY[=ALIAS]>... [--source inherit|project] [--expect-target <PATH>]
 shine env proxy list
 shine env proxy uninstall <COMMAND>
 shine env proxy enable <COMMAND> [--project]
@@ -326,7 +326,7 @@ shine env secret identity list
 | --- | --- |
 | `env list` / `get` / `explain` / `set` / `delete` | 查看、追踪覆盖来源（`explain`）、写入或删除 `[env]` / `shine.env.toml` 变量 |
 | `env run` | 仅向单次命令注入指定变量、工作区密钥或临时密钥文件 |
-| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | 管理命令包装器。自动注入已暂停 |
+| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | 管理自动注入变量的命令包装器。旧规则需要重绑 |
 | `env workspace init` / `export` | 从 `.env` 导入创建工作区，或将工作区导出为 `.env` / 解密文件 |
 | `env secret encrypt` / `decrypt` / `export` | 加密单个变量、输出解密值或生成 Shell 导出语句 |
 | `env secret seal` | 封存工作区中待加密的变量或加密文件组 |

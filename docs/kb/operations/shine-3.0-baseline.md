@@ -101,8 +101,8 @@ Git 使用本地仓库，age、GPG、代理目标和 teardown 均为合成探针
 [CLI](../../../tests/cli_dispatch.rs) 在两个调用目录放置同名文件，并在确认时增删默认身份。
 [Workspace 与 App](../../../tests/workspace_secret_files.rs)、[Bun 启动器](../../../tests/live_bun_launch.rs)
 和 [SSH 与 Broker](../../../cli/src/ssh/broker/tests.rs) 的合成后端核对实际身份参数和文件内容。
-将临时目录指向镜像时，hybrid 自动选择也不能启动版本探测。代理继续按
-[过渡规则](../decisions/0200-automatic-injection-during-migration.md) 停止自动注入。
+将临时目录指向镜像时，hybrid 自动选择也不能启动版本探测。[已绑定代理](../decisions/0219-bound-proxy-activation.md)
+遇到待审核身份时，即使在终端中也不询问、不探测后端、不启动目标。
 
 ## 阶段 5 的定向加密回归对照
 
@@ -120,11 +120,43 @@ Git 使用本地仓库，age、GPG、代理目标和 teardown 均为合成探针
 命中只解密一次、失败不再解密源文件。对普通和混合缓存分别在源解密和缓存加密期间改动输入，
 检查并发写入与旧缓存是否保留。
 
+## 阶段 6 的代理降级对照
+
+在仓库根目录运行 [POSIX 启动器矩阵](../../../tests/proxy_protocol.rs)。按上文从可信的
+`v2.14.2` 标签独立构建历史程序。下列第二条命令需要用其绝对路径替换示例路径。
+当前开发版仍可能与旧版显示相同版本号，不能只靠 `--version` 选择程序。
+
+```sh
+cargo test --locked --target-dir target --test proxy_protocol -- --nocapture
+SHINE_TEST_V2142=/path/to/old/target/debug/shine cargo test --locked --target-dir target --test proxy_protocol f12_proxy_downgrade_matrix -- --ignored --nocapture
+```
+
+每个 CLI 分别交叉执行历史和[新协议](../decisions/0217-proxy-launch-protocol.md)启动器、
+历史和新授权。用临时 HOME、合成 GPG 和目标记录调用顺序、注入变量及参数，逐次对比文件内容。
+`mixed` 只交换 manifest 代际，`mismatch` 和 `disabled-mismatch` 只改变记录目标。
+另将 Windows 启动器使用的 `--config-dir-base64` 直接交给 CLI，核对旧版拒绝和当前版路径还原。
+这一步不执行 Windows 脚本。
+
+| CLI 与启动器 | 观察结果 |
+|---|---|
+| 2.14.2 与旧启动器 | 旧用户规则下忽略新增 `source`、项目 `[proxy].disable` 及 manifest 变化，仍可能解密。旧项目规则能改变映射。新用户规则在配置解析阶段失败 |
+| 2.14.2 与新启动器 | 参数解析拒绝 `__launch`，不调用后端和目标 |
+| 当前 CLI 与旧启动器 | 只允许通过归属及授权检查的历史透传。拒绝新授权及失配记录 |
+| 当前 CLI 与新启动器 | 完整授权按来源策略注入。项目明文优先于用户密文，项目外可继承整组用户值。停用时验证后透传。严格来源缺值、混合或失配均不解密、不启动 |
+
+降级测试还用当前安装命令重绑历史样本，再依次恢复旧启动器、旧记录和旧规则。
+只要新用户规则仍在，旧程序就无法通过历史启动器注入。成套恢复后用合成目标验证旧行为。
+[进程终止测试](../../../cli/src/env/proxy/publication.rs) 另行覆盖首次安装、模板迁移和重绑，
+在写入边界终止持锁进程，再由新进程验证执行判定和显式恢复。
+
+该对照使用 macOS 的真实本地程序、合成安装副本和合成后端。
+原生 Windows、Linux 和真实密钥仍需另行验收。禁止仅替换 manifest 或二进制来实施迁移或降级。
+
 ## 证据范围
 
 - 本地重放验证安装、配置、进程和磁盘结果。部分 Rust 测试使用内存主机或模拟 Windows 文件集合。
   不据此推断 Windows 原生替换、真实设备授权或远端服务行为。
-- 旧 CLI 忽略提案字段的结果只适用于旧启动器和旧记录。新格式尚未发布，按
-  [降级矩阵](../../shine-3.0-prd.md#降级验证)另行验证。多文件中断只重组两次安装的文件字节，没有强杀进程，未模拟权限变化或断电。
+- 新格式尚未发布。[降级矩阵](../../shine-3.0-prd.md#降级验证)中的错代样本由文件组合构造，
+  没有强杀进程，未模拟权限变化或断电。
 - Shell 等锁、普通 seal 和同名 App 的结果各自限于该入口。App 批量升级、
   重新绑定后的开发信任和其他写入口仍须在相应阶段验证，不能由单例推断。

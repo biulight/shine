@@ -332,7 +332,7 @@ shine env workspace export --format dotenv [--workspace <FILE>] --mode <MODE> \
   --output <FILE> [--include-secrets] [--force] [--dry-run]
 shine env workspace export --format files [--workspace <FILE>] --mode <MODE> \
   --file-group <NAME>... [--secret-broker] [--dry-run]
-shine env proxy install <COMMAND> --with <KEY[=ALIAS]>...
+shine env proxy install <COMMAND> --with <KEY[=ALIAS]>... [--source inherit|project] [--expect-target <PATH>]
 shine env proxy list
 shine env proxy uninstall <COMMAND>
 shine env proxy enable <COMMAND> [--project]
@@ -354,7 +354,7 @@ shine env secret identity list
 | --- | --- |
 | `env list` / `get` / `explain` / `set` / `delete` | Inspect, trace precedence (`explain`), save, or delete stored `[env]` / `shine.env.toml` values |
 | `env run` | Inject selected variables, workspace secrets, or temporary secret files into one command |
-| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | Manage command wrappers. Automatic injection is paused |
+| `env proxy install` / `enable` / `disable` / `list` / `uninstall` | Manage wrappers for automatic injection. Legacy rules require rebinding |
 | `env workspace init` / `export` | Import `.env` files into a workspace, or export a workspace back to `.env` or decrypted files |
 | `env secret encrypt` / `decrypt` / `export` | Encrypt a single key, print a decrypted value, or emit a shell export snippet |
 | `env secret seal` | Seal pending workspace secret values or encrypted file groups |

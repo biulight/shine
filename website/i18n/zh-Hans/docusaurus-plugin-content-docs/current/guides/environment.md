@@ -158,7 +158,7 @@ Shine 向上查找到最近的 `shine.workspace.toml` 就会停止。如果它�
 `--no-workspace` 会完全跳过 `shine.workspace.toml` 查找，只合并当前进程环境和显式
 `--with`；它不能与 `--workspace` 或 `--mode` 同时使用。
 
-## 为单次命令提供凭据 {#选择单次注入还是透明代理}
+## 为单次命令或包装器提供凭据 {#选择单次注入还是透明代理}
 
 偶尔执行一次敏感操作时，优先使用单次注入。例如，Cargo 的 `cargo:token` credential
 provider 启用时，可以通过 `CARGO_REGISTRY_TOKEN` 读取 crates.io token，因此执行 yank 时
@@ -176,14 +176,11 @@ shine env run --no-workspace \
 Shine 注入。详见 [Cargo registry authentication](https://doc.rust-lang.org/stable/cargo/reference/registry-authentication.html)
 和 [`cargo yank`](https://doc.rust-lang.org/stable/cargo/commands/cargo-yank.html)。
 
-### 检查已有的命令包装器 {#为固定凭据变量安装透明代理}
+### 安装或重绑命令包装器 {#为固定凭据变量安装透明代理}
 
-自动注入已暂停。包装器记录了可执行文件的路径，但无法证明你曾一起授权该程序和变量映射。
-启用中的包装器会在解密或启动目标程序前停止。`install` 和 `enable` 都无法恢复自动注入，
-因此安装包装器可能会中断原有命令。
-
-如果只需运行一次，请在准备执行命令的目录中核对两个变量的来源。把示例路径换成真实程序的
-绝对路径，避开包装器。
+如果每次运行某个可信程序都要提供相同的一组变量，可以安装包装器。任何能运行该包装器的人
+都能使用这项授权。偶尔执行一次时，请先核对变量来源，再直接调用真实程序。把示例路径换成
+真实程序的绝对路径。
 
 ```bash
 shine env explain GH_TOKEN
@@ -191,13 +188,78 @@ shine env explain GH_TOKEN_SECRET
 shine env run --no-workspace --with GH_TOKEN -- /verified/path/to/gh pr list
 ```
 
-用 `shine env proxy list` 查看规则。要保留包装器并停止添加变量，运行 `shine env proxy disable gh`。
-Shine 会核对记录的目标和已安装的包装器，再转发参数。子进程仍会继承当前进程环境。
-如果命令仍被阻止，请检查包装器是否缺失或已变更、规则是否重名（Windows 上还需检查大小写），
-以及旧项目是否有启用的规则。
+**先检查版本兼容性。** 如果还要用 Shine 2.14.2 读取同一份用户配置，请暂缓安装或重绑。
+旧版无法读取新规则，其他命令也可能失败。计划迁移时，先停用受影响的包装器，备份整个
+Shine 运行时和相关项目配置。降级时先停止写入、处理未完成的操作，再成套恢复匹配的程序、
+运行时和项目配置。
 
-`shine env proxy disable gh --project` 会在当前项目保持停用。`enable --project` 和启用用户规则
-都无法清除这项限制。用 `shine env proxy uninstall gh` 移除包装器和用户规则，项目规则会保留。
+在准备运行命令的目录中执行 `shine env proxy list`。标为 `rebind required` 的旧包装器即使
+已经启用，也会在启动程序前停止。安装或重绑时，请核对 PATH 找到的真实程序，并重新指定
+**全部映射**。以下示例要求项目同时提供两个变量。
+
+```bash
+shine env proxy install gh --with GH_TOKEN --with GH_HOST --source project --expect-target /verified/path/to/gh
+shine env proxy list
+```
+
+`--expect-target` 仅核对 PATH 实际找到的绝对路径，包括原始程序名。请传入实际路径，不要照抄
+确认提示中的转义形式。非交互重绑必须提供该选项。省略时，重绑需要在终端确认。
+每个变量各用一次 `--with KEY` 或 `--with KEY=ALIAS`。在 PATH 中把运行时的 `bin` 目录排在
+真实程序所在目录之前。
+
+新包装器默认启用。重绑会保留用户停用状态，未指定新策略时沿用已绑定的来源策略。
+查询显示规则和安装记录，不解密，也不检查所有变量是否齐全。如果旧版只为某个项目安装了
+包装器，离开该项目后可能会看到 `pass-through, no user rule`，表示包装器只转发命令，
+不注入变量。
+
+| 来源策略 | 包装器如何选择变量 |
+| --- | --- |
+| `project` | 要求最近的项目提供所有映射键。在项目外不会启动程序。 |
+| `inherit` | 项目提供完整的一组值时使用项目值。只有项目未提供任何所需键时，才可使用完整的一组用户值。首次安装或迁移旧规则时默认采用此策略。 |
+
+如果项目只提供 `GH_HOST`，两种策略都会在启动前停止，避免搭配个人令牌。在选定的作用域内，
+`GH_TOKEN_SECRET` 优先于 `GH_TOKEN`。因此项目提供全部变量时，即使用户有同名密文，也可以
+使用项目明文。单次运行的 `env run --with` 仍会跨作用域优先使用密文。
+解密失败会停止执行。如需确认 age 身份或选择 hybrid 解密后端，请先在用户设置中
+处理。项目仍有已废弃的 overlay 声明时，不能回退到用户值。
+
+用 `shine env proxy disable gh` 在用户范围内停用注入，用 `shine env proxy enable gh`
+重新启用已经验证的规则。子进程仍可能继承 Shell 中的变量。早期包装器可能没有记录
+运行时路径。如果停用后 `list` 仍显示 `blocked`，请先重绑这类包装器再使用透传，
+或将其卸载。
+
+如果看到 `recursive proxy dependency`，请检查准备映射值时是否再次调用了正在等待
+取值的 Git、GPG 或 age 包装器。例如，Git 包装器需要调用 Git 验证托管 overlay 时，
+可运行 `shine env proxy disable git`，等解除循环依赖后再启用。也可以调整 PATH，
+让原始 Git 程序排在包装器之前，直接绕过该包装器。
+
+对于已绑定的规则，`shine env proxy disable gh --project` 会把命令加入当前项目的
+`[proxy].disable`。`shine env proxy enable gh --project` 只移除这一项，不能重新启用
+用户已停用的规则，也不能清除旧项目停用项。旧版包装器需要单独保持停用。
+`shine env proxy uninstall gh` 移除包装器和用户规则，保留项目限制。
+
+如果安装中断或授权失配已导致包装器无法运行，`disable` 也可能失败。请停止使用该包装器，
+按上述范围备份现状，然后直接重绑或卸载。
+
+如果 `list` 提示规则重名，请先备份文件，再分别检查用户的 `config.toml` 和最近项目的
+`shine.config.toml`。同一命令的用户规则和项目限制各自最多保留一条。
+Windows 上仅大小写不同的名称也算重名。重装或卸载都无法消除重复的用户规则。
+
+如果命令应保持停用，请保留停用项。如果项目用两种格式停用了同一命令，且你仍在使用
+Shine 2.14.2，请保留 `enabled = false` 的 `[[env_proxy]]` 条目，确保命令名与包装器中的
+拼写完全一致，包括大小写。只从 `[proxy].disable` 中移除该命令。Shine 2.14.2 会忽略这个
+列表，仅保留列表可能让旧版重新注入用户凭据。改完后在项目中再次运行 `shine env proxy list` 核对。
+
+如果卸载或重装时提示包装器冲突，请检查当前 Shine 运行时的 `bin` 目录。如果它是符号链接或
+Windows 目录联接，请恢复原来的目录，不要移动链接目标中的文件。Windows 上要一起检查
+`gh`、`gh.cmd` 和 `gh.ps1`。Shine 会在改动前核对所有现存包装器的归属。
+先备份本地修改，查明冲突文件属于哪个程序，再决定是否将它移到别处。解决冲突后，重新卸载即可清理
+剩余的受管文件和安装记录。
+
+如果 Shine 提示 `proxy rollback incomplete`，可能仍有部分改动未恢复。请先备份提示中列出的文件，
+用 `shine env proxy list` 核对规则和实际包装器，再决定是否重试。已归其他程序所有的文件请保留在原处。
+在 Windows 上，请妥善保管提示中列出的备份和暂存文件，避免他人读取。备份可能包含原配置，
+暂存文件也可能保留原文件中的其他数据。
 
 ## 向远端命令提供变量与密钥
 

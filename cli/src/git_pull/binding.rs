@@ -52,6 +52,64 @@ async fn head(dir: &Path) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?.trim_end().to_string())
 }
 
+/// Compare the inputs to Git's earlier validation without starting a process
+/// while holding the launch locks. A branch can advance without changing HEAD.
+pub(crate) fn local_source_evidence(dir: &Path) -> Result<SnapshotDigestV1> {
+    use crate::config::ConfigInput;
+    ensure_managed_metadata(dir)?;
+    let git = dir.join(".git");
+    let required = |name: &str| {
+        ConfigInput::capture_sync(&git.join(name))?
+            .contents
+            .context(MISMATCH)
+    };
+    let mut digest = SnapshotDigestV1::builder("shine.proxy.managed-source.v1");
+    digest.add_observation("config", required("config")?)?;
+    let head = required("HEAD")?;
+    digest.add_observation("HEAD", &head)?;
+    // Ref names may end in Unicode whitespace. Strip only the line ending
+    // or the lock-time check could observe a different loose branch.
+    fn line(value: &str) -> &str {
+        value
+            .strip_suffix("\r\n")
+            .or_else(|| value.strip_suffix('\n'))
+            .unwrap_or(value)
+    }
+    let direct = |value: &str| {
+        let oid = line(value);
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if !direct(&head) {
+        // Standalone managed clones use a direct commit or a branch in the
+        // files backend. Never use an unchecked symbolic ref as a local path.
+        let reference = line(&head).strip_prefix("ref: ").context(MISMATCH)?;
+        anyhow::ensure!(
+            reference.starts_with("refs/heads/")
+                && !reference.bytes().any(|b| b <= b' ' || b == 0x7f),
+            MISMATCH
+        );
+        let mut path = git.clone();
+        let mut parts = reference.split('/').peekable();
+        while let Some(part) = parts.next() {
+            anyhow::ensure!(
+                !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']),
+                MISMATCH
+            );
+            path.push(part);
+            if parts.peek().is_some() {
+                Config::managed_overlay_present(&path)?;
+            }
+        }
+        if let Some(value) = ConfigInput::capture_sync(&path)?.contents {
+            anyhow::ensure!(direct(&value), MISMATCH);
+            digest.add_observation("loose", value)?;
+        } else {
+            digest.add_observation("packed", required("packed-refs")?)?;
+        }
+    }
+    Ok(digest.finish())
+}
+
 async fn origin_matches(dir: &Path, url: &str) -> Result<bool> {
     let Some(actual) = value(dir, "remote.origin.url").await? else {
         return Ok(false);

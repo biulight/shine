@@ -1,13 +1,21 @@
 //! Managed PATH shims. Legacy rules cannot authorize automatic injection.
 
+mod authorization;
+mod launcher;
+#[cfg(test)]
+mod publication;
 mod rules;
+mod transaction;
+mod values;
 
-use super::parse_env_specs;
 use crate::config::{Config, EnvProxyRule};
 use crate::output::escape_controls;
-use crate::{persist::OutputPath, shell_quote};
+use crate::{lifecycle_plan::RuntimeDirectory, persist::OutputPath, shell_quote};
 use anyhow::{Context, Result, bail};
-use rules::RuleEdit;
+use authorization::{Association, Receipt};
+#[cfg(test)]
+use launcher::prepare_shims;
+use rules::{Effective, RuleEdit, View};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -15,34 +23,109 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
+use transaction::{Operation, Scope};
 
 const MARKER: &str = "shine-env-proxy";
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProxyManifest {
-    entries: BTreeMap<String, PathBuf>,
+    entries: BTreeMap<String, Receipt>,
 }
 
-pub async fn install(config: &Config, command: &str, with: &[String]) -> Result<()> {
+impl ProxyManifest {
+    fn parse(snapshot: Option<&FileSnapshot>) -> Result<Self> {
+        let Some(snapshot) = snapshot else {
+            return Ok(Self::default());
+        };
+        toml::from_str(std::str::from_utf8(&snapshot.bytes)?)
+            .map_err(crate::config::config_parse_error)
+            .context("parsing env proxy manifest")
+    }
+}
+
+pub async fn install(
+    config: &Config,
+    command: &str,
+    with: &[String],
+    source: Option<crate::config::ProxySource>,
+    expected: Option<&Path>,
+) -> Result<()> {
+    use crate::config::{ProxyMapping, ProxySource};
+    use std::io::IsTerminal;
     validate_command(command)?;
     if command.eq_ignore_ascii_case("shine") || command.eq_ignore_ascii_case("shine.exe") {
         bail!("cannot proxy Shine itself: the launcher would recursively invoke itself");
     }
     validate_install_command(command, cfg!(windows))?;
-    parse_env_specs(with)?;
+    let previous = EnvProxyRule::unique(&config.env_proxy, command)?;
+    authorization::parse_mappings(with, cfg!(windows))?;
+    let source = source.unwrap_or_else(|| match previous.map(|r| &r.mapping) {
+        Some(ProxyMapping::Bound { source, .. }) => *source,
+        _ => ProxySource::Inherit,
+    });
+    let rule = EnvProxyRule {
+        command: command.into(),
+        mapping: ProxyMapping::Bound {
+            grant_id: uuid::Uuid::new_v4().to_string(),
+            mappings: with.to_vec(),
+            source,
+        },
+        enabled: previous.is_none_or(|r| r.enabled),
+    };
     let target = find_target(command, config.bin_dir())?;
-    install_proxy_files(
+    anyhow::ensure!(
+        expected.is_none_or(|p| p.is_absolute() && p.as_os_str() == target.as_os_str()),
+        "--expect-target must match the exact absolute executable found on PATH"
+    );
+    let reviewed = inspect_target(&target, config.bin_dir())?.context("proxy target changed")?;
+    let confirm = |recorded: bool| {
+        // Quote the native path so a literal escape cannot look like a control character.
+        eprintln!(
+            "Proxy {command} -> {target:?} | mappings {} | source {} | {}",
+            escape_controls(&with.join(", ")),
+            source.name(),
+            if rule.enabled { "enabled" } else { "disabled" }
+        );
+        eprintln!(
+            "Warning: enabled wrappers automatically pass the mapped values to this program. \
+             Shine 2.14.2 cannot load this user configuration. Back up the runtime and project settings before migration."
+        );
+        if expected.is_none() && (recorded || previous.is_some()) {
+            anyhow::ensure!(
+                std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+                "noninteractive proxy rebind requires --expect-target with the reviewed absolute path"
+            );
+            anyhow::ensure!(
+                dialoguer::Confirm::new()
+                    .with_prompt("Rebind this proxy?")
+                    .default(false)
+                    .interact()?,
+                "proxy rebind cancelled"
+            );
+        }
+        Ok(())
+    };
+    transaction::run(
         config,
         command,
-        with,
-        &target,
-        &config.global_config_path(),
         cfg!(windows),
+        Operation::Grant {
+            rule: &rule,
+            target: &target,
+        },
+        None,
+        confirm,
+        |_, _| {
+            anyhow::ensure!(
+                find_target(command, config.bin_dir())?.as_os_str() == target.as_os_str()
+                    && inspect_target(&target, config.bin_dir())?.as_ref() == Some(&reviewed),
+                "proxy target changed during installation. Review and retry"
+            );
+            Ok(())
+        },
     )
     .await?;
-    eprintln!(
-        "Warning: automatic injection is paused until target and mapping authorization can be verified. Disable the rule for verified pass-through."
-    );
     println!(
         "installed transparent proxy {command} -> {}",
         escape_controls(&target.display().to_string())
@@ -50,33 +133,58 @@ pub async fn install(config: &Config, command: &str, with: &[String]) -> Result<
     Ok(())
 }
 
+async fn checked_launchers(
+    state: &Path,
+    command: &str,
+    windows: bool,
+    legacy_target: Option<&Path>,
+) -> Result<(Vec<OutputPath>, Vec<Option<FileSnapshot>>)> {
+    validate_install_command(command, windows)?;
+    let paths = launcher::paths(command, state, windows)?;
+    let snapshots = capture_files(&paths).await?;
+    if legacy_target.is_some() {
+        anyhow::ensure!(
+            snapshots.iter().all(Option::is_some)
+                && launcher::verify(state, command, legacy_target, windows, &snapshots)?
+                    == Some(launcher::Format::Bound),
+            "proxy launcher is missing or unbound; reinstall the proxy"
+        );
+    } else {
+        launcher::verify_grant(state, command, windows, &snapshots)?;
+    }
+    Ok((paths, snapshots))
+}
+
 pub async fn list(config: &Config) -> Result<()> {
+    let manifest = load_manifest(config.shine_dir()).await?;
+    let view = View::read(config, cfg!(windows))?;
     let mut seen = std::collections::BTreeSet::new();
-    for rule in config.env_proxy.iter().chain(&config.project_env_proxy) {
+    let rules = view
+        .entries()
+        .map(|(name, mappings)| (name, Some(mappings)));
+    let installed = manifest.entries.keys().map(|name| (name.as_str(), None));
+    for (raw, mappings) in rules.chain(installed) {
         let name = if cfg!(windows) {
-            rule.command.to_ascii_lowercase()
+            raw.to_ascii_lowercase()
         } else {
-            rule.command.clone()
+            raw.to_owned()
         };
         if !seen.insert(name) {
             continue;
         }
-        let command = escape_controls(&rule.command);
-        match config.proxy_rule(&rule.command) {
-            Ok(Some(_)) if rule.with.is_empty() && !rule.enabled => {
-                println!("{command}: disabled")
-            }
-            Ok(Some(effective)) => println!(
-                "{command}: {} ({})",
-                escape_controls(&rule.with.join(", ")),
-                if effective.enabled {
-                    "enabled, injection paused"
-                } else {
-                    "disabled"
-                }
+        if mappings.is_none() && validate_install_command(raw, cfg!(windows)).is_err() {
+            println!("Blocked: invalid proxy command in manifest");
+            continue;
+        }
+        let command = escape_controls(raw);
+        let mappings = mappings.unwrap_or_default();
+        match view.describe(&manifest, raw).await {
+            Ok(status) if mappings.is_empty() => println!("{command}: {status}"),
+            Ok(status) => println!(
+                "{command}: {} ({status})",
+                escape_controls(&mappings.join(", "))
             ),
             Err(reason) => println!("{command}: blocked ({reason})"),
-            Ok(None) => unreachable!("command came from a configured rule"),
         }
     }
     if seen.is_empty() {
@@ -101,27 +209,28 @@ pub async fn set_enabled(
     } else {
         &global_path
     };
-    {
-        let target = crate::config::env_write::ConfigTarget::new(config.shine_dir(), path)?;
-        let _guard = target.lock().await?;
+    let (existing_disable, list_edit) = {
+        let scope = Scope::new(config.shine_dir(), path, None)?;
+        let _guards = scope.lock().await?;
+        config.verify_loaded_inputs("proxy toggle")?;
         let edit = if project {
-            let user = EnvProxyRule::unique(&config.env_proxy, command)?;
-            anyhow::ensure!(
-                user.is_none_or(|rule| rule.command == command),
-                "proxy command case differs from the user rule; use the recorded spelling"
-            );
-            RuleEdit::ProjectToggle {
-                enabled,
-                has_user: user.is_some(),
-            }
+            View::read(config, cfg!(windows))?.project_toggle(command, enabled)?
         } else {
-            RuleEdit::Toggle { enabled }
+            Some(RuleEdit::Toggle { enabled })
         };
-        rules::save_locked(&target, path, command, edit).await?;
-    }
+        if let Some(edit) = edit {
+            let list = matches!(edit, RuleEdit::ProjectList { .. });
+            rules::save_locked(&scope, config, path, command, edit).await?;
+            (false, list)
+        } else {
+            (true, false)
+        }
+    };
     println!(
         "{} transparent proxy {command} in {} ({})",
-        if project && enabled {
+        if list_edit && enabled {
+            "removed project restriction for"
+        } else if project && enabled {
             "no project restriction to remove for"
         } else if enabled {
             "enabled"
@@ -135,20 +244,28 @@ pub async fn set_enabled(
         },
         escape_controls(&path.display().to_string()),
     );
-    if project && !enabled {
+    if existing_disable {
+        println!("Already listed in proxy.disable. Shine 2.14.2 ignores this restriction.");
+    } else if list_edit && !enabled {
+        println!("Shine 2.14.2 ignores proxy.disable. Keep older wrappers disabled separately.");
+    } else if project && !enabled {
         println!(
             "This project restriction requires review before migration. The ordinary enable command cannot clear it."
         );
     }
     // Observational only: a successful save must not become a failed command
     // because a subsequent read races another editor or encounters invalid config.
-    match Config::load_read_only_without_env().await {
-        Ok(current) => match current.proxy_rule(command) {
-            Ok(Some(rule)) if rule.enabled => {
-                println!("Current effective state: enabled (automatic injection paused)")
-            }
-            Ok(Some(_)) => println!("Current effective state: disabled"),
-            Ok(None) => println!("Current effective state: not configured"),
+    let inspection: Result<_> = async {
+        let current = Config::load_read_only_without_env().await?;
+        let manifest = load_manifest(current.shine_dir()).await?;
+        Ok(View::read(&current, cfg!(windows))?
+            .describe(&manifest, command)
+            .await)
+    }
+    .await;
+    match inspection {
+        Ok(status) => match status {
+            Ok(label) => println!("Current effective state: {label}"),
             Err(reason) => println!("Current effective state: blocked ({reason})"),
         },
         Err(error) => eprintln!(
@@ -178,7 +295,7 @@ pub(crate) async fn reload_after_removal(
         .context("missing user config snapshot")?;
     if let Some(text) = &mut input.contents {
         for command in commands {
-            *text = rules::render(text, command, RuleEdit::Remove, false)?;
+            *text = rules::render(text, command, RuleEdit::Remove, false, cfg!(windows))?;
         }
     }
     let current = Config::load_user_read_only().await?;
@@ -203,12 +320,22 @@ pub(crate) async fn installed_commands(config: &Config) -> Result<Vec<String>> {
 
 pub(crate) async fn review_self_removal(
     config: &Config,
+    installation: &RuntimeDirectory,
     command: &str,
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
     validate_command(command)?;
-    uninstall_reviewed(config, command, cfg!(windows), Some((dry_run, yes))).await
+    transaction::run(
+        config,
+        command,
+        cfg!(windows),
+        Operation::Remove(Some((dry_run, yes))),
+        Some(installation),
+        |yes| crate::self_install::confirm_removal("Remove this proxy?", yes),
+        |_, _| Ok(()),
+    )
+    .await
 }
 
 async fn uninstall_reviewed(
@@ -217,205 +344,190 @@ async fn uninstall_reviewed(
     windows: bool,
     review: Option<(bool, bool)>,
 ) -> Result<()> {
-    let preview = review.is_some_and(|(dry, _)| dry);
-    let state = config.shine_dir();
-    let path = state.join("config.toml");
-    let mut launchers = vec![config.bin_dir().join(command)];
-    if windows {
-        for ext in ["cmd", "ps1"] {
-            launchers.push(config.bin_dir().join(format!("{command}.{ext}")));
-        }
-    }
-    let launchers = launchers
-        .into_iter()
-        .map(|p| OutputPath::new(state, &p))
-        .collect::<Result<Vec<_>>>()?;
-    let receipt = OutputPath::new(state, &manifest_path(state))?;
-    let target = crate::config::env_write::ConfigTarget::new(state, &path)?;
-    let _lifecycle_guard = if preview {
-        None
-    } else {
-        Some(lock_proxy_lifecycle(config).await?)
-    };
-    let _config_guard = if preview {
-        None
-    } else {
-        Some(target.lock().await?)
-    };
-    receipt.verify()?;
-    let mut manifest = load_manifest(state).await?;
-    let mut owned = Vec::new();
-    // Inspect every member before changing rules, receipts, or another launcher.
-    for launcher in launchers {
-        launcher.verify()?;
-        let snapshot = capture_file(launcher.declared()).await?;
-        if snapshot
-            .as_ref()
-            .is_some_and(|snapshot| !String::from_utf8_lossy(&snapshot.bytes).contains(MARKER))
-        {
-            bail!(
-                "refusing to remove {}: it is not a shine env proxy",
-                launcher.declared().display()
-            );
-        }
-        owned.push((launcher, snapshot));
-    }
-    if let Some((dry_run, yes)) = review {
-        let target = manifest
-            .entries
-            .get(command)
-            .context("proxy receipt changed; retry")?;
-        let expected = prepare_shims(
-            config.bin_dir(),
-            command,
-            target,
-            config.shine_dir(),
-            windows,
-        )?;
-        for ((path, snapshot), shim) in owned.iter().zip(expected) {
-            anyhow::ensure!(
-                snapshot.as_ref().is_none_or(|s| s.bytes == shim.bytes),
-                "proxy launcher was edited; preserving {}",
-                escape_controls(&path.declared().display().to_string())
-            );
-        }
-        println!(
-            "Remove proxy {} and its global rule in {}",
-            escape_controls(command),
-            escape_controls(&path.display().to_string())
-        );
-        for (launcher, snapshot) in &owned {
-            if snapshot.is_some() {
-                println!(
-                    "  {}",
-                    escape_controls(&launcher.declared().display().to_string())
-                );
-            }
-        }
-        if dry_run {
-            return Ok(());
-        }
-        crate::self_install::confirm_removal("Remove this proxy?", yes)?;
-    }
-    for (launcher, snapshot) in &owned {
-        launcher.verify()?;
-        verify_uninstall_launcher(launcher.declared(), snapshot.as_ref()).await?;
-    }
-    rules::save_locked(&target, &path, command, RuleEdit::Remove).await?;
-    for (launcher, snapshot) in owned {
-        remove_uninstall_launcher(&launcher, snapshot.as_ref()).await?;
-    }
-    manifest.entries.remove(command);
-    receipt
-        .write(toml::to_string_pretty(&manifest)?.into_bytes(), true, false)
-        .await?;
-    println!("removed transparent proxy {command}");
-    Ok(())
+    uninstall_with(
+        config,
+        command,
+        windows,
+        review,
+        |yes| crate::self_install::confirm_removal("Remove this proxy?", yes),
+        |_, _| Ok(()),
+    )
+    .await
 }
 
-async fn lock_proxy_lifecycle(
+async fn uninstall_with(
     config: &Config,
-) -> Result<shine_core::runtime::PrivilegedOperationGuard> {
-    use shine_core::runtime::{FileSystemHost, RealHost};
-    let lock = OutputPath::new(
-        config.shine_dir(),
-        &config.shine_dir().join("proxy-lifecycle.lock"),
-    )?;
-    let guard = RealHost.acquire_operation_lock(&lock.resolved).await?;
-    lock.verify()?;
-    Ok(guard)
-}
-
-async fn verify_uninstall_launcher(path: &Path, snapshot: Option<&FileSnapshot>) -> Result<()> {
-    if capture_file(path).await?.as_ref() != snapshot {
-        bail!(
-            "proxy launcher changed during uninstall; preserving {}",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-async fn remove_uninstall_launcher(
-    path: &OutputPath,
-    snapshot: Option<&FileSnapshot>,
+    command: &str,
+    windows: bool,
+    review: Option<(bool, bool)>,
+    confirm: impl FnOnce(bool) -> Result<()>,
+    hook: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {
-    verify_uninstall_launcher(path.declared(), snapshot).await?;
-    if snapshot.is_some() {
-        path.verify()?;
-        tokio::fs::remove_file(&path.resolved).await?;
-    }
-    Ok(())
+    transaction::run(
+        config,
+        command,
+        windows,
+        Operation::Remove(review),
+        None,
+        confirm,
+        hook,
+    )
+    .await
 }
 
-pub async fn exec(config: &Config, target: &Path, command: &str, args: &[OsString]) -> Result<()> {
-    if !target.is_file() {
+pub async fn exec(
+    config: &Config,
+    legacy_target: Option<&Path>,
+    command: &str,
+    args: &[OsString],
+    warn: fn(&Config),
+) -> Result<()> {
+    let mut child = verified_launch(
+        config,
+        legacy_target,
+        command,
+        cfg!(windows),
+        Config::load_global_runtime_for_dry_run(),
+        async |config| {
+            config.apply_project(None).await?;
+            warn(config);
+            Ok(())
+        },
+        |mut program| {
+            program
+                .args(args)
+                .spawn()
+                .with_context(|| format!("running proxy target for {command}"))
+        },
+    )
+    .await?;
+    super::workspace::finish_command_status(child.wait().await?)
+}
+
+// Only final verification and synchronous spawn run under the second pair of
+// guards. Neither credential preparation nor the child wait can hold them.
+async fn verified_launch<T>(
+    runtime: &Config,
+    legacy_target: Option<&Path>,
+    command: &str,
+    windows: bool,
+    load: impl Future<Output = Result<Config>>,
+    discover: impl AsyncFnOnce(&mut Config) -> Result<()>,
+    launch: impl FnOnce(Command) -> Result<T>,
+) -> Result<T> {
+    validate_install_command(command, windows)?;
+    let state = runtime.shine_dir();
+    const MISSING: &str =
+        "missing proxy manifest. Restore a matching authorization or explicitly rebind the proxy";
+    anyhow::ensure!(state.try_exists()?, "{MISSING}");
+    let scope = Scope::new(state, &runtime.global_config_path(), None)?;
+    let receipt = manifest_path(state);
+    let guards = scope.lock().await?;
+    let mut config = load.await?;
+    anyhow::ensure!(
+        config.shine_dir().as_os_str() == state.as_os_str(),
+        "proxy runtime changed; retry the command"
+    );
+    let manifest = capture_file(&receipt).await?;
+    let recorded = ProxyManifest::parse(manifest.as_ref())?;
+    let (target, installed) = match (
+        legacy_target,
+        recorded.association(&config, command, windows)?,
+    ) {
+        (Some(target), Association::Legacy(installed)) => (target, installed),
+        (None, Association::Bound(target)) => (target, Some(target)),
+        (Some(_), Association::Bound(_)) => {
+            bail!("a bound proxy authorization cannot use the legacy --target entry point")
+        }
+        (None, Association::Legacy(_)) => bail!("proxy __launch requires a bound authorization"),
+    };
+    // Keep project conflict diagnostics. Never resolve Env just to report a
+    // legacy refusal: even verifying a managed overlay can invoke a Git wrapper.
+    let target_exists = target.is_file();
+    if !target_exists || manifest.is_none() {
+        anyhow::ensure!(
+            legacy_target.is_some(),
+            "bound proxy target is missing; review the installation"
+        );
+        scope.verify()?;
+        drop(guards);
+        discover(&mut config).await?;
+        View::read(&config, windows)?.effective(command)?;
+        anyhow::ensure!(!target_exists, "{MISSING}");
         bail!(
             "proxy target {} no longer exists; rerun `shine env proxy install {command} --with ...`",
             target.display()
         );
     }
-    validate_install_command(command, cfg!(windows))?;
-    // The legacy manifest binds a name to a path, never a mapping to that target.
-    // Even reinstalling with this format cannot establish joint authorization.
-    if config.enabled_proxy_rule(command)?.is_some() {
-        bail!(
-            "automatic proxy injection paused: no joint authorization for this target and mapping; review both before migration or disable the proxy for verified pass-through"
-        );
-    }
-    let state = config.shine_dir();
-    let manifest = crate::config::ConfigInput::capture(&manifest_path(state)).await?;
-    let recorded: ProxyManifest = toml::from_str(
-        manifest
-            .contents
-            .as_deref()
-            .context("missing proxy manifest")?,
-    )
-    .map_err(crate::config::config_parse_error)?;
     anyhow::ensure!(
         target.is_absolute()
-            && is_executable_target(target)
-            && recorded
-                .entries
-                .get(command)
-                .is_some_and(|path| path.as_os_str() == target.as_os_str())
-            && recorded
-                .entries
-                .keys()
-                .filter(|name| if cfg!(windows) {
-                    name.eq_ignore_ascii_case(command)
-                } else {
-                    name.as_str() == command
-                })
-                .count()
-                == 1,
+            && installed.is_some_and(|path| path.as_os_str() == target.as_os_str()),
         "proxy target does not match a unique installed target"
     );
-    let shims = prepare_shims(config.bin_dir(), command, target, state, cfg!(windows))?;
-    // Recheck the rule after any filesystem wait, including a newly discovered project.
-    let current = Config::load_for_proxy_exec(command).await?;
-    anyhow::ensure!(
-        current.config_inputs == config.config_inputs
-            && current.proxy_rule(command)? == config.proxy_rule(command)?,
-        "proxy configuration changed before launch; retry the command"
-    );
-    manifest.verify().await?;
-    for shim in shims {
-        shim.path.verify()?;
+    let check_target = || {
         anyhow::ensure!(
-            capture_file(shim.path.declared())
-                .await?
-                .is_some_and(|s| s.bytes == shim.bytes)
-                && !same_file::is_same_file(target, shim.path.declared())?,
-            "proxy launcher is missing, changed or recursive; refusing pass-through"
+            preferred_exe(target, windows)?.is_none(),
+            "Windows would launch a different .exe file. Verify the program on PATH before you reinstall the proxy"
         );
+        inspect_target(target, runtime.bin_dir())
+    };
+    let (resolved, original) =
+        check_target()?.context("unsafe or recursive proxy target; review the installed target")?;
+    let directory = RuntimeDirectory::capture(
+        resolved.parent().context("proxy target has no parent")?,
+        Default::default(),
+    )?;
+    let (shims, snapshots) = checked_launchers(state, command, windows, legacy_target).await?;
+    scope.verify()?;
+    drop(guards);
+
+    discover(&mut config).await?;
+    let prepared = if legacy_target.is_none() {
+        values::prepare(config, &recorded, command, windows).await?
+    } else {
+        if View::read(&config, windows)?.effective(command)? == Effective::Enabled {
+            bail!(
+                "no joint authorization for this legacy proxy. Rebind with `shine env proxy install {command} --with ...` or disable the proxy for verified pass-through"
+            );
+        }
+        values::Prepared::without_injection(config)
+    };
+
+    let _guards = scope.lock().await?;
+    // Exact input equality preserves the checked association, including absence
+    // of a rule, and rediscovers the nearest project before dispatch.
+    anyhow::ensure!(
+        capture_file(&receipt).await? == manifest,
+        "proxy manifest changed before launch; retry the command"
+    );
+    const LAUNCHER_CHANGED: &str = "proxy launcher changed before launch; retry the command";
+    let mut launchers = Vec::with_capacity(shims.len());
+    for (shim, expected) in shims.iter().zip(&snapshots) {
+        shim.verify()?;
+        let (current, file) = open_snapshot(shim.declared())
+            .await?
+            .context(LAUNCHER_CHANGED)?;
+        anyhow::ensure!(Some(&current) == expected.as_ref(), "{LAUNCHER_CHANGED}");
+        launchers.push(same_file::Handle::from_file(file)?);
     }
-    let status = Command::new(target)
-        .args(args)
-        .status()
-        .await
-        .with_context(|| format!("running proxy target {}", target.display()))?;
-    super::workspace::finish_command_status(status)
+    for shim in shims {
+        shim.verify()?;
+    }
+    let values = prepared.verified_values()?;
+    directory.verify()?;
+    // Never reopen a target by name for comparison. It may have become a
+    // FIFO while the locks were released, or changed since inspection.
+    const CHANGED: &str = "proxy target changed before launch; retry the command";
+    let (current, executable) = check_target()?.context(CHANGED)?;
+    anyhow::ensure!(current == resolved, "{CHANGED}");
+    anyhow::ensure!(!launchers.contains(&executable), "recursive proxy launcher");
+    // Upgrades between invocations are fine. A replacement during credential
+    // preparation must be inspected by a fresh invocation before it gets values.
+    anyhow::ensure!(values.is_empty() || executable == original, "{CHANGED}");
+    scope.verify()?;
+    let mut program = Command::new(target);
+    program.envs(values);
+    launch(program)
 }
 
 fn validate_command(command: &str) -> Result<()> {
@@ -426,15 +538,18 @@ fn validate_command(command: &str) -> Result<()> {
         || command == "."
         || command == ".."
     {
-        bail!("proxy command must be a bare command name: {command}");
+        bail!("proxy command must be a bare command name");
     }
     Ok(())
 }
 
 fn validate_install_command(command: &str, windows: bool) -> Result<()> {
     validate_command(command)?;
-    if windows
-        && let Some((name, extension)) = command.rsplit_once('.')
+    if !windows {
+        return Ok(());
+    }
+    launcher::check_windows_name(command)?;
+    if let Some((name, extension)) = command.rsplit_once('.')
         && ["exe", "com", "bat", "cmd", "ps1"]
             .iter()
             .any(|ext| extension.eq_ignore_ascii_case(ext))
@@ -448,38 +563,26 @@ fn validate_install_command(command: &str, windows: bool) -> Result<()> {
 
 fn find_target(command: &str, shine_bin: &Path) -> Result<PathBuf> {
     let paths = std::env::var_os("PATH").context("PATH is not set")?;
-    find_target_in_paths(command, shine_bin, std::env::split_paths(&paths))
+    find_target_in_paths(
+        command,
+        shine_bin,
+        std::env::split_paths(&paths),
+        cfg!(windows),
+    )
 }
 
 fn find_target_in_paths(
     command: &str,
     shine_bin: &Path,
     paths: impl IntoIterator<Item = PathBuf>,
+    windows: bool,
 ) -> Result<PathBuf> {
-    let canonical_bin = std::fs::canonicalize(shine_bin).ok();
     for dir in paths {
-        if dir == shine_bin
-            || canonical_bin
-                .as_ref()
-                .is_some_and(|bin| std::fs::canonicalize(&dir).is_ok_and(|path| &path == bin))
-        {
-            continue;
-        }
-        let candidate = dir.join(command);
-        if is_executable_target(&candidate) {
-            // Do not canonicalize here. Cargo (and other rustup proxies) are
-            // symlinks whose filename is their dispatch identity: resolving
-            // `.../cargo` to `.../rustup` makes rustup see `argv[0] == rustup`
-            // and reject Cargo's arguments. Keep the executable path exactly
-            // as PATH selected it, merely making relative PATH segments absolute.
-            return absolute_path(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let candidate = dir.join(format!("{command}.exe"));
-            if candidate.is_file() {
-                return absolute_path(candidate);
-            }
+        let path = absolute_path(dir.join(command))?;
+        let candidate = preferred_exe(&path, windows)?.unwrap_or(path);
+        if inspect_target(&candidate, shine_bin)?.is_some() {
+            // rustup dispatches by argv[0]. Never store or launch the resolved name.
+            return Ok(candidate);
         }
     }
     bail!(
@@ -488,19 +591,122 @@ fn find_target_in_paths(
     )
 }
 
-fn is_executable_target(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
+// Windows Command tries the appended .exe first, even for absolute paths
+// with another extension. Its existence probe also sees dangling links.
+fn preferred_exe(path: &Path, windows: bool) -> Result<Option<PathBuf>> {
+    if !windows
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
+    {
+        return Ok(None);
+    }
+    let mut exe = path.to_owned();
+    exe.as_mut_os_string().push(".exe");
+    match std::fs::symlink_metadata(&exe) {
+        Ok(_) => Ok(Some(exe)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("checking Windows proxy target"),
+    }
+}
+
+fn executable(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_file() {
         return false;
-    };
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the NUL-terminated path remains live for the access check.
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
-        metadata.is_file()
+        let _ = path;
+        true
     }
+}
+
+// Resolve links for observation only. Check both the PATH entry and the final
+// directory: a link outside bin can point in, and a link in bin can point out.
+fn inspect_target(path: &Path, shine_bin: &Path) -> Result<Option<(PathBuf, same_file::Handle)>> {
+    use super::workspace::file_groups::platform;
+    use std::io::Read;
+
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !executable(path, &metadata) {
+        return Ok(None);
+    }
+    let resolved = path.canonicalize()?;
+    if shine_bin.try_exists()? {
+        anyhow::ensure!(shine_bin.is_dir(), "invalid Shine bin directory");
+        let bin = comparison_handle(shine_bin)?;
+        for parent in [path.parent(), resolved.parent()].into_iter().flatten() {
+            if comparison_handle(parent)? == bin {
+                return Ok(None);
+            }
+        }
+    }
+    let file = platform::open_read(&resolved).context("inspecting proxy target")?;
+    let metadata = file.metadata()?;
+    if !executable(&resolved, &metadata) || platform::is_link(&metadata) {
+        return Ok(None);
+    }
+    let target = same_file::Handle::from_file(file)?;
+    if target == comparison_handle(&std::env::current_exe()?)? {
+        return Ok(None);
+    }
+    // A generated header can exclude a routing candidate. It never establishes
+    // ownership for overwrite or removal. Both historical templates share it.
+    let mut prefix = Vec::new();
+    target.as_file().take(160).read_to_end(&mut prefix)?;
+    let prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
+    let mut lines = prefix
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let launcher = match (lines.next(), lines.next(), lines.next()) {
+        (Some(b"#!/bin/sh"), Some(b"# shine-env-proxy"), Some(call)) => {
+            call.starts_with(b"exec shine ")
+        }
+        (Some(b"@echo off"), Some(b"REM shine-env-proxy"), Some(call)) => {
+            call.starts_with(b"shine ")
+                || (call == b"setlocal EnableExtensions DisableDelayedExpansion"
+                    && lines.next() == Some(b"setlocal")
+                    && lines.next()
+                        == Some(b"for %%I in (shine.exe) do set \"_shine_proxy_exe=%%~$PATH:I\""))
+        }
+        (Some(b"# shine-env-proxy"), Some(call), _) => {
+            call.starts_with(b"& shine ") || call.starts_with(b"$shine = Get-Command shine.exe ")
+        }
+        _ => false,
+    };
+    if launcher {
+        return Ok(None);
+    }
+    Ok(Some((resolved, target)))
+}
+
+// Follow directory and executable aliases as same-file does, but never wait
+// for a FIFO writer if an entry changes between metadata and open.
+fn comparison_handle(path: &Path) -> std::io::Result<same_file::Handle> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        same_file::Handle::from_file(file)
+    }
+    #[cfg(windows)]
+    same_file::Handle::from_path(path)
 }
 
 fn absolute_path(path: PathBuf) -> Result<PathBuf> {
@@ -513,12 +719,6 @@ fn absolute_path(path: PathBuf) -> Result<PathBuf> {
     }
 }
 
-struct InstallFile {
-    path: OutputPath,
-    bytes: Vec<u8>,
-    mode: Option<u32>,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 struct FileSnapshot {
     bytes: Vec<u8>,
@@ -526,92 +726,63 @@ struct FileSnapshot {
 }
 
 async fn capture_file(path: &Path) -> Result<Option<FileSnapshot>> {
-    let metadata = match tokio::fs::symlink_metadata(path).await {
+    Ok(open_snapshot(path).await?.map(|(snapshot, _)| snapshot))
+}
+
+async fn open_snapshot(path: &Path) -> Result<Option<(FileSnapshot, std::fs::File)>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || open_snapshot_sync(&path)).await?
+}
+
+fn capture_sync(path: &Path) -> Result<Option<FileSnapshot>> {
+    Ok(open_snapshot_sync(path)?.map(|(snapshot, _)| snapshot))
+}
+
+fn open_snapshot_sync(path: &Path) -> Result<Option<(FileSnapshot, std::fs::File)>> {
+    use super::workspace::file_groups::platform;
+    use std::io::Read;
+    let display = || escape_controls(&path.display().to_string());
+    let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", display())),
     };
-    if !metadata.is_file() {
-        bail!("refusing to replace non-regular file {}", path.display());
-    }
+    anyhow::ensure!(
+        metadata.is_file() && !platform::is_link(&metadata),
+        "refusing to replace non-regular file {}",
+        display()
+    );
+    let mut file = platform::open_read(path).with_context(|| format!("opening {}", display()))?;
+    let identity = platform::identity(&file)?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        Some(metadata.permissions().mode() & 0o7777)
+        Some(file.metadata()?.permissions().mode() & 0o7777)
     };
     #[cfg(not(unix))]
     let mode = None;
-    Ok(Some(FileSnapshot {
-        bytes: tokio::fs::read(path).await?,
-        mode,
-    }))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        platform::path_identity(path)? == identity,
+        "proxy file changed while reading {}",
+        display()
+    );
+    Ok(Some((FileSnapshot { bytes, mode }, file)))
 }
 
-fn prepare_shims(
-    bin_dir: &Path,
-    command: &str,
-    target: &Path,
-    shine_dir: &Path,
-    windows: bool,
-) -> Result<Vec<InstallFile>> {
-    let config_path = absolute_path(shine_dir.to_path_buf())?;
-    let config_string = config_path
-        .to_str()
-        .context("proxy configuration path is not valid UTF-8")?;
-    let config_q = shell_quote::single_quote(config_string);
-    let target_string = target
-        .to_str()
-        .context("proxy target path is not valid UTF-8")?;
-    let target_q = shell_quote::single_quote(target_string);
-    let command_q = shell_quote::single_quote(command);
-    let mut files = vec![InstallFile {
-        path: OutputPath::new(shine_dir,&bin_dir.join(command))?,
-        bytes: format!("#!/bin/sh\n# {MARKER}\nexec shine --config-dir {config_q} env proxy exec --target {target_q} {command_q} \"$@\"\n").into_bytes(),
-        mode: Some(0o755),
-    }];
-    if windows {
-        let config_cmd = config_string.replace('%', "%%");
-        let target_cmd = target_string.replace('%', "%%");
-        let config_ps = config_string.replace('\'', "''");
-        let target_ps = target_string.replace('\'', "''");
-        files.extend([
-            InstallFile {
-                path: OutputPath::new(shine_dir,&bin_dir.join(format!("{command}.cmd")))?,
-                bytes: format!("@echo off\r\nREM {MARKER}\r\nshine --config-dir \"{config_cmd}\" env proxy exec --target \"{target_cmd}\" {command} %*\r\n").into_bytes(),
-                mode: None,
-            },
-            InstallFile {
-                path: OutputPath::new(shine_dir,&bin_dir.join(format!("{command}.ps1")))?,
-                bytes: format!("# {MARKER}\n& shine --config-dir '{config_ps}' env proxy exec --target '{target_ps}' {command} @args\nexit $LASTEXITCODE\n").into_bytes(),
-                mode: None,
-            },
-        ]);
-    }
-    Ok(files)
-}
-
-async fn capture_install_files(
-    files: &[InstallFile],
-    launcher_count: usize,
+async fn capture_files<'a>(
+    paths: impl IntoIterator<Item = &'a OutputPath>,
 ) -> Result<Vec<Option<FileSnapshot>>> {
     let mut snapshots = Vec::new();
-    for (index, file) in files.iter().enumerate() {
-        let snapshot = capture_file(file.path.declared()).await?;
-        if index < launcher_count
-            && snapshot
-                .as_ref()
-                .is_some_and(|previous| !String::from_utf8_lossy(&previous.bytes).contains(MARKER))
-        {
-            bail!(
-                "{} already exists and is not a shine env proxy",
-                file.path.declared().display()
-            );
-        }
-        snapshots.push(snapshot);
+    for path in paths {
+        path.verify()?;
+        snapshots.push(capture_file(path.declared()).await?);
     }
     Ok(snapshots)
 }
 
+#[cfg(test)]
 async fn install_proxy_files(
     config: &Config,
     command: &str,
@@ -620,176 +791,20 @@ async fn install_proxy_files(
     rule_path: &Path,
     windows: bool,
 ) -> Result<()> {
-    validate_install_command(command, windows)?;
-    let mut files = prepare_shims(
-        config.bin_dir(),
+    transaction::run(
+        config,
         command,
-        target,
-        config.shine_dir(),
         windows,
-    )?;
-    let launcher_count = files.len();
-    files.push(InstallFile {
-        path: OutputPath::new(config.shine_dir(), rule_path)?,
-        bytes: Vec::new(),
-        mode: Some(0o600),
-    });
-    files.push(InstallFile {
-        path: OutputPath::new(config.shine_dir(), &manifest_path(config.shine_dir()))?,
-        bytes: Vec::new(),
-        mode: None,
-    });
-    let rule_target = crate::config::env_write::ConfigTarget::new(config.shine_dir(), rule_path)?;
-    let _lifecycle_guard = lock_proxy_lifecycle(config).await?;
-    let _config_guard = rule_target.lock().await?;
-    for file in &files {
-        file.path.verify()?;
-    }
-    // Capture and parse the same bytes before changing any launcher or rule.
-    let snapshots = capture_install_files(&files, launcher_count).await?;
-    let text = snapshots[launcher_count]
-        .as_ref()
-        .map(|snapshot| std::str::from_utf8(&snapshot.bytes))
-        .transpose()?
-        .unwrap_or_default();
-    let manifest_text = snapshots[launcher_count + 1]
-        .as_ref()
-        .map(|snapshot| std::str::from_utf8(&snapshot.bytes))
-        .transpose()?
-        .unwrap_or_default();
-    let mut manifest: ProxyManifest = if snapshots[launcher_count + 1].is_some() {
-        toml::from_str(manifest_text)
-            .map_err(crate::config::config_parse_error)
-            .context("parsing env proxy manifest")?
-    } else {
-        ProxyManifest::default()
-    };
-    manifest
-        .entries
-        .insert(command.into(), target.to_path_buf());
-    let rule = EnvProxyRule {
-        command: command.into(),
-        with: with.to_vec(),
-        enabled: true,
-    };
-    let new_global =
-        snapshots[launcher_count].is_none() && rule_path == config.global_config_path();
-    files[launcher_count].bytes =
-        rules::render(text, command, RuleEdit::Install(rule), new_global)?.into_bytes();
-    files[launcher_count + 1].bytes = toml::to_string_pretty(&manifest)?.into_bytes();
-    for (file, snapshot) in files.iter_mut().zip(&snapshots) {
-        if file.mode.is_none() {
-            file.mode = snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.mode)
-                .or(Some(0o644));
-        }
-    }
-    apply_install_files(&files, &snapshots, |file| {
-        Box::pin(write_install_file(file))
-    })
+        Operation::Install {
+            with,
+            target,
+            rule_path,
+        },
+        None,
+        |_| unreachable!("only self removal requests confirmation"),
+        |_, _| Ok(()),
+    )
     .await
-}
-
-async fn write_install_file(file: &InstallFile) -> Result<()> {
-    // Keep configuration and rollback plaintext private during replacement.
-    file.path
-        .clone()
-        .write(file.bytes.clone(), true, true)
-        .await?;
-    #[cfg(unix)]
-    if let Some(mode) = file.mode {
-        use std::os::unix::fs::PermissionsExt;
-        file.path.verify()?;
-        let published =
-            crate::env::workspace::file_groups::platform::open_read(&file.path.resolved)?;
-        crate::env::workspace::file_groups::platform::identity(&published)?;
-        published.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
-}
-
-async fn apply_install_files<F>(
-    files: &[InstallFile],
-    snapshots: &[Option<FileSnapshot>],
-    mut write: F,
-) -> Result<()>
-where
-    F: for<'a> FnMut(
-        &'a InstallFile,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>,
-    >,
-{
-    for (index, file) in files.iter().enumerate() {
-        let mut attempted = false;
-        let result = async {
-            if capture_file(file.path.declared()).await? != snapshots[index] {
-                bail!(
-                    "proxy installation input changed: {}",
-                    file.path.declared().display()
-                );
-            }
-            attempted = true;
-            write(file).await
-        }
-        .await;
-        if let Err(error) = result {
-            let mut rollback_errors = Vec::new();
-            let touched = index + usize::from(attempted);
-            for previous in (0..touched).rev() {
-                if let Err(rollback) =
-                    restore_install_file(&files[previous], snapshots[previous].as_ref()).await
-                {
-                    rollback_errors.push(format!(
-                        "{}: {rollback:#}",
-                        files[previous].path.declared().display()
-                    ));
-                }
-            }
-            if rollback_errors.is_empty() {
-                return Err(error);
-            }
-            return Err(error.context(format!(
-                "proxy installation rollback incomplete: {}",
-                rollback_errors.join("; ")
-            )));
-        }
-    }
-    Ok(())
-}
-
-async fn restore_install_file(file: &InstallFile, snapshot: Option<&FileSnapshot>) -> Result<()> {
-    let current = capture_file(file.path.declared()).await?;
-    if current.as_ref() == snapshot {
-        return Ok(());
-    }
-    if current
-        .as_ref()
-        .is_none_or(|current| current.bytes != file.bytes)
-    {
-        bail!("file changed during installation; preserving it");
-    }
-    #[cfg(unix)]
-    if current
-        .as_ref()
-        .is_some_and(|current| current.mode != Some(0o600) && current.mode != file.mode)
-    {
-        bail!("file permissions changed during installation; preserving it");
-    }
-    if let Some(snapshot) = snapshot {
-        write_install_file(&InstallFile {
-            path: file.path.clone(),
-            bytes: snapshot.bytes.clone(),
-            mode: snapshot.mode,
-        })
-        .await
-    } else {
-        file.path.verify()?;
-        tokio::fs::remove_file(&file.path.resolved)
-            .await
-            .context("removing newly installed proxy file")
-    }
 }
 
 fn manifest_path(shine_dir: &Path) -> PathBuf {
@@ -798,18 +813,368 @@ fn manifest_path(shine_dir: &Path) -> PathBuf {
 
 async fn load_manifest(shine_dir: &Path) -> Result<ProxyManifest> {
     let path = manifest_path(shine_dir);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(contents) => toml::from_str(&contents)
-            .map_err(crate::config::config_parse_error)
-            .with_context(|| format!("parsing {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ProxyManifest::default()),
-        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
-    }
+    ProxyManifest::parse(capture_file(&path).await?.as_ref())
+        .with_context(|| format!("parsing {}", escape_controls(&path.display().to_string())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn verified_command(
+        config: &Config,
+        target: &Path,
+        command: &str,
+        windows: bool,
+        during_prepare: impl Future<Output = Result<()>>,
+    ) -> Result<Command> {
+        verified_launch(
+            config,
+            Some(target),
+            command,
+            windows,
+            async { Ok(config.clone()) },
+            async |_| during_prepare.await,
+            Ok,
+        )
+        .await
+    }
+
+    const DISABLED_DEMO: &str = "[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled=false\n";
+
+    async fn load_proxy_fixture(config: &Config) -> Result<Config> {
+        let mut loaded = config.clone();
+        let input = crate::config::ConfigInput::capture(&config.global_config_path()).await?;
+        loaded.env_proxy = toml::from_str::<Config>(input.contents.as_ref().unwrap())?.env_proxy;
+        loaded.config_inputs.push(input);
+        Ok(loaded)
+    }
+
+    #[tokio::test]
+    async fn f03_proxy_rechecks_unlocked_preparation_and_holds_both_locks_at_spawn() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-prepare").await;
+        for change in [
+            "none", "user", "project", "disable", "nearer", "receipt", "launcher",
+        ] {
+            let dir = root.join(change);
+            let state = dir.join("state");
+            let work = dir.join("project/work");
+            fs::create_dir_all(&work).unwrap();
+            let config = Config::new_for_test(&state);
+            let target = dir.join("demo.exe");
+            write_program(&target, b"real");
+            install_windows_demo(&config, &target).await.unwrap();
+            let user = config.global_config_path();
+            let project = dir.join("project/shine.config.toml");
+            fs::write(&user, DISABLED_DEMO).unwrap();
+            fs::write(&project, "# original\n").unwrap();
+            let locks = [
+                state.join("proxy-lifecycle.lock"),
+                state.join(".config.toml.shine.lock"),
+            ];
+            let check_locks = |held: bool| {
+                for path in &locks {
+                    let lock = fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                        .unwrap();
+                    if held {
+                        assert!(
+                            matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+                            "{path:?}"
+                        );
+                    } else {
+                        lock.try_lock().expect("lock held during preparation");
+                    }
+                }
+            };
+            let result = verified_launch(
+                &config,
+                Some(&target),
+                "demo",
+                true,
+                async {
+                    check_locks(true);
+                    load_proxy_fixture(&config).await
+                },
+                async |loaded| {
+                    loaded.apply_project(Some(&work)).await?;
+                    check_locks(false);
+                    match change {
+                        "user" => fs::write(&user, "")?,
+                        "disable" => fs::write(&project, "[proxy]\ndisable=['demo']\n")?,
+                        "project" => fs::write(
+                            &project,
+                            "[[env_proxy]]\ncommand='demo'\nwith=[]\nenabled=false\n",
+                        )?,
+                        "nearer" => fs::write(work.join("shine.config.toml"), "# original\n")?,
+                        "receipt" => fs::write(manifest_path(&state), "[entries]\n")?,
+                        "launcher" => fs::remove_file(state.join("bin/demo.ps1"))?,
+                        "none" => (),
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                },
+                |program| {
+                    assert_eq!(change, "none", "stale snapshot reached spawn");
+                    check_locks(true);
+                    assert_eq!(program.as_std().get_program(), target.as_os_str());
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), change == "none", "{change}: {result:?}");
+            check_locks(false);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f03_proxy_fifo_replacement_rejects_without_blocking_or_launching() {
+        use std::{fs, time::Duration};
+        const CHILD: &str = "SHINE_TEST_PROXY_FIFO_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A blocking open also stalls the Tokio executor. Bound the entire
+            // worker process, including its synchronous pre-spawn checks.
+            let root = crate::test_support::make_temp_dir("shine-proxy-fifo").await;
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("env::proxy::tests::f03_proxy_fifo_replacement_rejects_without_blocking_or_launching")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .current_dir(&root)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), worker.wait()).await;
+            if result.is_err() {
+                worker.kill().await.unwrap();
+            }
+            let exercised = root.join("fixture/demo").exists();
+            fs::remove_dir_all(root).unwrap();
+            assert!(
+                result
+                    .expect("proxy blocked opening a FIFO")
+                    .unwrap()
+                    .success()
+            );
+            assert!(exercised, "FIFO worker did not run");
+            return;
+        }
+
+        let root = std::env::current_dir().unwrap().join("fixture");
+        fs::create_dir(&root).unwrap();
+        let config = Config::new_for_test(&root.join("state"));
+        let target = root.join("demo");
+        write_program(&target, b"real");
+        install_proxy_files(
+            &config,
+            "demo",
+            &["TOKEN".into()],
+            &target,
+            config.config_path(),
+            false,
+        )
+        .await
+        .unwrap();
+        fs::write(config.global_config_path(), DISABLED_DEMO).unwrap();
+        let result: Result<()> = verified_launch(
+            &config,
+            Some(&target),
+            "demo",
+            false,
+            load_proxy_fixture(&config),
+            async |_| {
+                fs::remove_file(&target)?;
+                let name = std::ffi::CString::new(target.as_os_str().as_encoded_bytes())?;
+                // SAFETY: the live NUL-terminated path belongs to this fixture.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o700) }, 0);
+                Ok(())
+            },
+            |_| panic!("FIFO reached spawn"),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("proxy target changed"),
+            "{error:#}"
+        );
+        for name in ["proxy-lifecycle.lock", ".config.toml.shine.lock"] {
+            let file = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(config.shine_dir().join(name))
+                .unwrap();
+            file.try_lock().expect("lock retained after FIFO rejection");
+        }
+    }
+
+    fn write_program(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn f01_windows_proxy_discovers_only_the_path_that_would_launch() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-exe").await;
+        let bin = root.join("bin");
+        let later = root.join("later");
+        std::fs::create_dir(&later).unwrap();
+        for name in ["probe", "probe.v2"] {
+            let plain = root.join(name);
+            let exe = root.join(format!("{name}.exe"));
+            let fallback = later.join(format!("{name}.exe"));
+            let find = || find_target_in_paths(name, &bin, [root.clone(), later.clone()], true);
+            write_program(&plain, b"plain");
+            write_program(&fallback, b"later");
+            assert_eq!(find().unwrap(), plain);
+            write_program(&exe, b"native");
+            assert_eq!(find().unwrap(), exe);
+            // An inspection error must propagate even with a valid later candidate.
+            std::fs::write(&bin, b"occupied").unwrap();
+            let paths = [root.clone(), later.clone()].into_iter().inspect(|path| {
+                assert_ne!(path, &later, "searched past an inspection error");
+            });
+            let error = find_target_in_paths(name, &bin, paths, true).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid Shine bin directory"),
+                "{error:#}"
+            );
+            std::fs::remove_file(&bin).unwrap();
+            // A rejected .exe still shadows the plain file in this directory.
+            write_program(
+                &exe,
+                b"#!/bin/sh\n# shine-env-proxy\nexec shine env proxy exec --target /old demo",
+            );
+            assert_eq!(find().unwrap(), fallback);
+            #[cfg(unix)]
+            for link in [std::env::current_exe().unwrap(), root.join("missing")] {
+                std::fs::remove_file(&exe).unwrap();
+                std::os::unix::fs::symlink(link, &exe).unwrap();
+                assert_eq!(find().unwrap(), fallback);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f01_windows_proxy_rejects_exe_shadow_before_and_during_reload() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-shadow").await;
+        let config = Config::new_for_test(&root.join("state"));
+        let plain = root.join("demo");
+        let exe = root.join("demo.exe");
+        write_program(&plain, b"original");
+        install_windows_demo(&config, &plain).await.unwrap();
+        for during in [true, false] {
+            let result = verified_command(&config, &plain, "demo", true, async {
+                assert!(during, "shadowed target reached configuration reload");
+                write_program(&exe, b"unexpected");
+                Ok(())
+            })
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("reinstall"), "{error:#}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f01_proxy_rechecks_both_directories_and_the_executable_after_reload() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-swap").await;
+        let state = root.join("state");
+        let tools = root.join("tools");
+        let target = tools.join("demo.exe");
+        fs::create_dir(&tools).unwrap();
+        write_program(&target, b"original");
+        let config = Config::new_for_test(&state);
+        install_windows_demo(&config, &target).await.unwrap();
+        for dir in [&tools, &state] {
+            let result = verified_command(&config, &target, "demo", true, async {
+                // Move the same files back under a different directory object.
+                let old = dir.with_extension("old");
+                fs::rename(dir, &old)?;
+                fs::create_dir(dir)?;
+                for entry in fs::read_dir(old)? {
+                    let entry = entry?;
+                    fs::rename(entry.path(), dir.join(entry.file_name()))?;
+                }
+                Ok(())
+            })
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("directory changed"), "{error:#}");
+        }
+
+        let other = root.join("other");
+        let shim = prepare_shims("demo", &other.join("real"), &other, false)
+            .unwrap()
+            .remove(0);
+        for (bytes, allowed) in [(b"updated".as_slice(), true), (&shim[..], false)] {
+            let result = verified_command(&config, &target, "demo", true, async {
+                let update = tools.join("update");
+                write_program(&update, bytes);
+                fs::rename(&update, &target)?;
+                Ok(())
+            })
+            .await;
+            if allowed {
+                assert_eq!(result.unwrap().as_std().get_program(), target.as_os_str());
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("proxy target changed"),
+                    "{error:#}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f01_proxy_rechecks_alias_destination_without_changing_dispatch_name() {
+        use std::os::unix::fs::symlink;
+        let root = crate::test_support::make_temp_dir("shine-proxy-alias").await;
+        let config = Config::new_for_test(&root.join("state"));
+        let alias = root.join("tools");
+        let target = alias.join("demo");
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        for dir in [&original, &replacement] {
+            std::fs::create_dir(dir).unwrap();
+            write_program(&dir.join("demo"), b"identical");
+        }
+        symlink(&original, &alias).unwrap();
+        install_proxy_files(&config, "demo", &[], &target, config.config_path(), false)
+            .await
+            .unwrap();
+        for dir in [&original, &replacement] {
+            let result = verified_command(&config, &target, "demo", false, async {
+                std::fs::remove_file(&alias)?;
+                symlink(dir, &alias)?;
+                Ok(())
+            })
+            .await;
+            if dir == &original {
+                assert_eq!(result.unwrap().as_std().get_program(), target.as_os_str());
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("proxy target changed"),
+                    "{error:#}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(any(unix, windows))]
     #[test]
@@ -829,12 +1194,9 @@ mod tests {
                 (raw.as_path(), Path::new("real-tool"), "configuration"),
                 (Path::new("state"), raw.as_path(), "target"),
             ] {
-                let result = prepare_shims(Path::new("bin"), "demo", target, state, windows);
+                let result = prepare_shims("demo", target, state, windows);
                 let error = match result {
-                    Ok(files) => panic!(
-                        "lossy launcher: {:?}",
-                        String::from_utf8_lossy(&files[0].bytes)
-                    ),
+                    Ok(files) => panic!("lossy launcher: {:?}", String::from_utf8_lossy(&files[0])),
                     Err(error) => error,
                 };
                 assert!(error.to_string().contains(field), "{error:#}");
@@ -895,6 +1257,7 @@ mod tests {
         for windows in [false, true] {
             let dir = crate::test_support::make_temp_dir("shine-proxy-install-success").await;
             let config = Config::new_for_test(&dir);
+            let target = dir.join("real/demo");
             let path = dir.join("project/shine.config.toml");
             tokio::fs::create_dir_all(path.parent().unwrap())
                 .await
@@ -904,7 +1267,7 @@ mod tests {
                 &config,
                 "demo",
                 &["KEY=ALIAS".into()],
-                Path::new("/real/demo"),
+                &target,
                 &path,
                 windows,
             )
@@ -921,12 +1284,17 @@ mod tests {
                     .iter()
                     .find(|rule| rule.command == "demo")
                     .unwrap()
-                    .with,
+                    .mappings(),
                 ["KEY=ALIAS"]
             );
             assert_eq!(
-                load_manifest(config.shine_dir()).await.unwrap().entries["demo"],
-                Path::new("/real/demo")
+                load_manifest(config.shine_dir())
+                    .await
+                    .unwrap()
+                    .legacy_target("demo", windows)
+                    .unwrap()
+                    .unwrap(),
+                target
             );
             assert!(config.bin_dir().join("demo").is_file());
             assert_eq!(config.bin_dir().join("demo.cmd").is_file(), windows);
@@ -1007,93 +1375,77 @@ mod tests {
     #[tokio::test]
     async fn proxy_install_rolls_back_every_failed_write_including_visible_replacements() {
         for existing in [false, true] {
+            let dir = crate::test_support::make_temp_dir("shine-proxy-rollback").await;
+            let config = if existing {
+                uninstall_fixture(&dir).await
+            } else {
+                Config::new_for_test(&dir)
+            };
+            let paths = proxy_files(&config);
+            let before = capture_files(&paths).await.unwrap();
             for after_write in [false, true] {
-                for failed_index in 0..5 {
-                    let dir = crate::test_support::make_temp_dir("shine-proxy-rollback").await;
-                    let mut files = prepare_shims(
-                        &dir.join("bin"),
-                        "demo",
-                        Path::new("/real/demo"),
-                        &dir,
-                        true,
-                    )
-                    .unwrap();
-                    files.extend([
-                        InstallFile {
-                            path: OutputPath::new(&dir, &dir.join("config.toml")).unwrap(),
-                            bytes: b"new rules".to_vec(),
-                            mode: Some(0o600),
-                        },
-                        InstallFile {
-                            path: OutputPath::new(&dir, &dir.join("proxy-manifest.toml")).unwrap(),
-                            bytes: b"new receipt".to_vec(),
-                            mode: Some(0o600),
-                        },
-                    ]);
-                    if existing {
-                        for file in &files {
-                            write_install_file(&InstallFile {
-                                path: file.path.clone(),
-                                bytes: format!("# {MARKER} original").into_bytes(),
-                                mode: Some(0o600),
-                            })
-                            .await
-                            .unwrap();
+                for failed in &paths {
+                    let error = install_fault(&config, |path, visible| {
+                        if path == failed.declared() && visible == after_write {
+                            bail!("injected installation failure");
                         }
-                    }
-                    let snapshots = capture_install_files(&files, 3).await.unwrap();
-                    let failed_path = files[failed_index].path.clone();
-                    let result = apply_install_files(&files, &snapshots, |file| {
-                        let fail = file.path.resolved == failed_path.resolved;
-                        Box::pin(async move {
-                            if fail && !after_write {
-                                bail!("injected write failure");
-                            }
-                            write_install_file(file).await?;
-                            if fail {
-                                bail!("injected synchronization failure");
-                            }
-                            Ok(())
-                        })
+                        Ok(())
                     })
-                    .await;
-                    assert!(result.is_err());
-                    for (file, previous) in files.iter().zip(&snapshots) {
-                        assert!(
-                            capture_file(file.path.declared()).await.unwrap() == *previous,
-                            "{}",
-                            file.path.declared().display()
-                        );
-                    }
-                    tokio::fs::remove_dir_all(dir).await.unwrap();
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("injected installation failure"),
+                        "{error:#}"
+                    );
+                    assert_eq!(error.is::<crate::persist::WritePublished>(), after_write);
+                    assert!(
+                        capture_files(&paths).await.unwrap() == before,
+                        "{}",
+                        failed.declared().display()
+                    );
                 }
             }
+            tokio::fs::remove_dir_all(dir).await.unwrap();
         }
+    }
+
+    async fn install_fault(
+        config: &Config,
+        hook: impl FnMut(&Path, bool) -> Result<()>,
+    ) -> Result<()> {
+        transaction::run(
+            config,
+            "demo",
+            true,
+            Operation::Install {
+                with: &["NEW".into()],
+                target: &config.shine_dir().join("new-target"),
+                rule_path: config.config_path(),
+            },
+            None,
+            |_| unreachable!(),
+            hook,
+        )
+        .await
     }
 
     #[tokio::test]
     async fn proxy_rollback_preserves_concurrent_edits_and_reports_incomplete_restore() {
         let dir = crate::test_support::make_temp_dir("shine-proxy-rollback-edit").await;
-        let files = prepare_shims(&dir, "demo", Path::new("/real/demo"), &dir, true).unwrap();
-        let snapshots = capture_install_files(&files, 3).await.unwrap();
-        let edited = files[0].path.resolved.clone();
-        let failed = files[2].path.clone();
-        let error = apply_install_files(&files, &snapshots, |file| {
-            let edited = edited.clone();
-            let fail = file.path.resolved == failed.resolved;
-            Box::pin(async move {
-                if fail {
-                    tokio::fs::write(edited, b"user edit").await?;
-                    bail!("injected failure");
-                }
-                write_install_file(file).await
-            })
+        let config = Config::new_for_test(&dir);
+        let edited = config.bin_dir().join("demo");
+        let error = install_fault(&config, |path, visible| {
+            if !visible && path.ends_with("demo.ps1") {
+                std::fs::write(&edited, b"user edit")?;
+                bail!("injected failure");
+            }
+            Ok(())
         })
         .await
         .unwrap_err();
         assert!(error.to_string().contains("rollback incomplete"));
         assert_eq!(tokio::fs::read(&edited).await.unwrap(), b"user edit");
-        assert!(!files[1].path.resolved.exists());
+        assert!(!config.bin_dir().join("demo.cmd").exists());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
@@ -1103,6 +1455,17 @@ mod tests {
         assert!(validate_command("tool-name").is_ok());
         assert!(validate_command("../gh").is_err());
         assert!(validate_command("a/b").is_err());
+    }
+
+    #[test]
+    fn proxy_orphan_names_follow_windows_launcher_trailing_dot_rules() {
+        for name in ["demo.", "demo.."] {
+            assert!(launcher::check_names(name, std::iter::empty()).is_err());
+            assert!(validate_install_command(name, true).is_err(), "{name}");
+            assert!(validate_install_command(name, false).is_ok(), "{name}");
+        }
+        assert!(launcher::check_names("tool.v2", std::iter::empty()).is_ok());
+        assert!(validate_install_command("tool.v2", true).is_ok());
     }
 
     #[tokio::test]
@@ -1131,7 +1494,6 @@ mod tests {
             assert!(validate_command(name).is_ok());
         }
         assert!(validate_install_command("gh", true).is_ok());
-        assert!(validate_install_command("tool.v2", true).is_ok());
         assert!(validate_install_command("gh.exe", false).is_ok());
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         tokio::fs::remove_dir_all(dir).await.unwrap();
@@ -1142,7 +1504,9 @@ mod tests {
         let dir = crate::test_support::make_temp_dir("shine-proxy-self").await;
         let config = Config::new_for_test(&dir);
         for name in ["shine", "ShInE", "shine.exe", "SHINE.EXE"] {
-            let error = install(&config, name, &["TOKEN".into()]).await.unwrap_err();
+            let error = install(&config, name, &["TOKEN".into()], None, None)
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("cannot proxy Shine itself"));
         }
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
@@ -1181,6 +1545,473 @@ mod tests {
                 .contains_key("demo")
         );
         config
+    }
+
+    #[tokio::test]
+    async fn f04_proxy_windows_project_only_status_uses_the_unique_installation_spelling() {
+        let root = crate::test_support::make_temp_dir("shine-project-only-case").await;
+        let mut config = Config::new_for_test(&root.join("state"));
+        let target = root.join("demo.exe");
+        write_program(&target, b"real");
+        install_windows_demo(&config, &target).await.unwrap();
+        std::fs::write(config.global_config_path(), "schema_version=2\n").unwrap();
+        let mut manifest = load_manifest(config.shine_dir()).await.unwrap();
+        for legacy in [false, true] {
+            let project = if legacy {
+                config.project_proxy = None;
+                config.project_env_proxy = vec![EnvProxyRule::legacy("DEMO", vec![], false)];
+                "[[env_proxy]]\ncommand='DEMO'\nwith=[]\nenabled=false\n"
+            } else {
+                config.project_proxy = Some(toml::from_str("disable=['DEMO']").unwrap());
+                "[proxy]\ndisable=['DEMO']\n"
+            };
+            let view = View::read(&config, true).unwrap();
+            let (listed, _) = view.entries().next().unwrap();
+            assert_eq!(listed, "DEMO");
+            assert_eq!(
+                view.installation_status(&manifest, listed).await.unwrap(),
+                Effective::Disabled
+            );
+            for name in ["demo", "DEMO"] {
+                if let Some(edit) = view.project_toggle(name, false).unwrap() {
+                    assert_eq!(
+                        rules::render(project, name, edit, false, true).unwrap(),
+                        project
+                    );
+                }
+                assert_eq!(
+                    view.installation_status(&manifest, name).await.unwrap(),
+                    Effective::Disabled
+                );
+            }
+            if legacy {
+                let enabled = project.replace("enabled=false", "enabled=true");
+                let edit = view.project_toggle("demo", false).unwrap().unwrap();
+                assert!(rules::render(&enabled, "demo", edit, false, true).is_err());
+                assert!(rules::render(project, "demo", RuleEdit::Remove, false, true).is_err());
+            }
+            verified_command(&config, &target, "demo", true, async { Ok(()) })
+                .await
+                .unwrap();
+            assert!(manifest.association(&config, "DEMO", true).is_err());
+            assert!(manifest.legacy_target("DEMO", true).is_err());
+            assert_eq!(
+                View::read(&config, false)
+                    .unwrap()
+                    .status(&manifest, "demo")
+                    .unwrap(),
+                (Effective::Absent, "demo")
+            );
+            for conflict in ["Demo", "demo.cmd", "DEMO.ps1"] {
+                manifest
+                    .entries
+                    .insert(conflict.into(), Receipt::Legacy(target.clone()));
+                assert!(view.status(&manifest, listed).is_err(), "{conflict}");
+                manifest.entries.remove(conflict);
+            }
+        }
+        config
+            .env_proxy
+            .push(EnvProxyRule::legacy("DEMO", vec![], false));
+        assert!(
+            View::read(&config, true)
+                .unwrap()
+                .status(&manifest, "DEMO")
+                .is_err()
+        );
+        config.env_proxy.clear();
+        manifest.entries.insert(
+            "demo".into(),
+            Receipt::Bound {
+                format: "bound-v1".into(),
+                migration: None,
+                target,
+                binding: String::new(),
+            },
+        );
+        let error = View::read(&config, true)
+            .unwrap()
+            .status(&manifest, "DEMO")
+            .unwrap_err();
+        assert!(error.to_string().contains("rebind"), "{error:#}");
+        assert_eq!(
+            View::read(&config, false)
+                .unwrap()
+                .status(&manifest, "DEMO")
+                .unwrap(),
+            (Effective::Disabled, "DEMO")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f05_proxy_duplicate_and_windows_case_conflicts_preserve_the_full_group() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-duplicate").await;
+        let config = uninstall_fixture(&root).await;
+        for duplicate in ["demo", "DEMO"] {
+            let input =
+                format!("{DISABLED_DEMO}[[env_proxy]]\ncommand='{duplicate}'\nwith=['OTHER']\n");
+            std::fs::write(config.config_path(), &input).unwrap();
+            assert_proxy_group_preserved(&config).await;
+            for edit in [
+                RuleEdit::Toggle { enabled: true },
+                RuleEdit::ProjectToggle {
+                    enabled: false,
+                    has_user: true,
+                },
+            ] {
+                let error = rules::render(&input, "demo", edit, false, true).unwrap_err();
+                assert!(error.to_string().contains("ambiguous"), "{error:#}");
+            }
+            if duplicate == "DEMO" {
+                let remaining =
+                    rules::render(&input, "demo", RuleEdit::Remove, false, false).unwrap();
+                assert!(
+                    remaining.contains("command='DEMO'") && !remaining.contains("command='demo'")
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn assert_proxy_group_preserved(config: &Config) {
+        let image = || {
+            [
+                "config.toml",
+                "proxy-manifest.toml",
+                "bin/demo",
+                "bin/demo.cmd",
+                "bin/demo.ps1",
+            ]
+            .map(|name| {
+                let path = config.shine_dir().join(name);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) => Some((
+                        meta.file_type(),
+                        meta.permissions(),
+                        meta.is_file().then(|| std::fs::read(&path).unwrap()),
+                    )),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+        };
+        let before = image();
+        for review in [Some((true, false)), Some((false, true)), None] {
+            assert!(
+                uninstall_reviewed(config, "demo", true, review)
+                    .await
+                    .is_err(),
+                "{review:?}"
+            );
+            assert_eq!(image(), before);
+        }
+        assert!(
+            install_windows_demo(config, &config.shine_dir().join("replacement"))
+                .await
+                .is_err()
+        );
+        assert_eq!(image(), before);
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_unrecorded_marker_and_exact_copies_remain_unowned() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-unrecorded").await;
+        let config = uninstall_fixture(&root).await;
+        std::fs::remove_file(manifest_path(&root)).unwrap();
+        assert_proxy_group_preserved(&config).await;
+        std::fs::write(config.bin_dir().join("demo"), "# shine-env-proxy\nlocal").unwrap();
+        assert_proxy_group_preserved(&config).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_edited_member_blocks_the_whole_group_even_with_marker() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-edits").await;
+        for name in ["demo", "demo.cmd", "demo.ps1"] {
+            let config = uninstall_fixture(&root.join(name)).await;
+            let path = config.bin_dir().join(name);
+            let mut edited = std::fs::read(&path).unwrap();
+            edited.extend_from_slice(b"# changed\n");
+            std::fs::write(path, edited).unwrap();
+            assert_proxy_group_preserved(&config).await;
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_wrong_target_and_windows_receipt_collisions_block_changes() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-receipt").await;
+        let config = uninstall_fixture(&root).await;
+        let mut receipt = load_manifest(&root).await.unwrap();
+        for name in ["DEMO", "demo.CMD", "demo.ps1", "demo"] {
+            receipt
+                .entries
+                .insert(name.into(), Receipt::Legacy(root.join("other")));
+            std::fs::write(manifest_path(&root), toml::to_string(&receipt).unwrap()).unwrap();
+            assert_proxy_group_preserved(&config).await;
+            receipt.entries.remove(name);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_shared_files_and_nonregular_members_block_the_set() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-links").await;
+        let config = uninstall_fixture(&root).await;
+        let member = config.bin_dir().join("demo.cmd");
+        let copy = root.join("other");
+        for path in [&member, &manifest_path(&root)] {
+            fs::hard_link(path, &copy).unwrap();
+            assert_proxy_group_preserved(&config).await;
+            assert!(same_file::is_same_file(path, &copy).unwrap());
+            fs::remove_file(&copy).unwrap();
+        }
+        fs::remove_file(&member).unwrap();
+        fs::create_dir(&member).unwrap();
+        assert_proxy_group_preserved(&config).await;
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&member).unwrap();
+            let name = std::ffi::CString::new(member.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: name is a live NUL-terminated path inside this fixture.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert_proxy_group_preserved(&config).await;
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_legacy_windows_suffix_is_removable_without_the_target() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-suffix").await;
+        let config = Config::new_for_test(&root);
+        let command = "demo.exe";
+        let target = root.join("gone.exe");
+        let files = launcher::paths(command, &root, true).unwrap();
+        std::fs::create_dir(config.bin_dir()).unwrap();
+        for (path, bytes) in files
+            .iter()
+            .zip(prepare_shims(command, &target, &root, true).unwrap())
+        {
+            write_program(path.declared(), &bytes);
+        }
+        let manifest = ProxyManifest {
+            entries: BTreeMap::from([(command.to_owned(), Receipt::Legacy(target))]),
+        };
+        std::fs::write(manifest_path(&root), toml::to_string(&manifest).unwrap()).unwrap();
+        uninstall_for_platform(&config, command, true)
+            .await
+            .unwrap();
+        assert!(files.iter().all(|file| !file.declared().exists()));
+        assert!(load_manifest(&root).await.unwrap().entries.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn legacy_demo(target: &Path) -> [String; 3] {
+        // Historical bytes from before 97186645. In particular CMD did not double %.
+        let raw = target.to_str().unwrap();
+        let sh = shell_quote::single_quote(raw);
+        let ps = raw.replace('\'', "''");
+        [
+            format!(
+                "#!/bin/sh\n# shine-env-proxy\nexec shine env proxy exec --target {sh} 'demo' \"$@\"\n"
+            ),
+            format!(
+                "@echo off\r\nREM shine-env-proxy\r\nshine env proxy exec --target \"{raw}\" demo %*\r\n"
+            ),
+            format!(
+                "# shine-env-proxy\n& shine env proxy exec --target '{ps}' demo @args\nexit $LASTEXITCODE\n"
+            ),
+        ]
+    }
+
+    fn link_directory(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_bin_respects_the_volumes_case_behavior() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-bin-case").await;
+        let config = Config::new_for_test(&root);
+        let other = root.join("Bin");
+        fs::create_dir(&other).unwrap();
+        let distinct = !config.bin_dir().try_exists().unwrap();
+        if distinct {
+            fs::create_dir(config.bin_dir()).unwrap();
+            fs::write(other.join("demo"), b"unrelated").unwrap();
+        }
+        let target = root.join("tool");
+        write_program(&target, b"real");
+        for review in [None, Some((false, true))] {
+            install_windows_demo(&config, &target).await.unwrap();
+            install_windows_demo(&config, &target).await.unwrap();
+            verified_command(&config, &target, "demo", true, async { Ok(()) })
+                .await
+                .unwrap();
+            uninstall_reviewed(&config, "demo", true, Some((true, false)))
+                .await
+                .unwrap();
+            assert_eq!(fs::read_dir(config.bin_dir()).unwrap().count(), 3);
+            uninstall_reviewed(&config, "demo", true, review)
+                .await
+                .unwrap();
+            assert_eq!(fs::read_dir(config.bin_dir()).unwrap().count(), 0);
+            if distinct {
+                assert_eq!(fs::read(other.join("demo")).unwrap(), b"unrelated");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_redirect_to_another_identical_legacy_set_preserves_both_runtimes() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-redirect").await;
+        let target = root.join("real");
+        let [a, b] = ["a", "b"].map(|name| Config::new_for_test(&root.join(name)));
+        for config in [&a, &b] {
+            install_windows_demo(config, &target).await.unwrap();
+            for (name, bytes) in ["demo", "demo.cmd", "demo.ps1"]
+                .into_iter()
+                .zip(legacy_demo(&target))
+            {
+                fs::write(config.bin_dir().join(name), bytes).unwrap();
+            }
+            uninstall_reviewed(config, "demo", true, Some((true, false)))
+                .await
+                .unwrap();
+        }
+        let before = proxy_state_bytes(&b).await;
+        let planned = launcher::paths("demo", a.shine_dir(), true).unwrap();
+        let saved = root.join("original-bin");
+        fs::rename(a.bin_dir(), &saved).unwrap();
+        link_directory(b.bin_dir(), a.bin_dir());
+        assert!(capture_files(&planned).await.is_err());
+        assert_proxy_group_preserved(&a).await;
+        let original = proxy_state_bytes(&a).await;
+        assert!(
+            install_proxy_files(&a, "new", &[], &target, a.config_path(), true)
+                .await
+                .is_err()
+        );
+        assert_eq!(proxy_state_bytes(&a).await, original);
+        assert_eq!(fs::read_dir(b.bin_dir()).unwrap().count(), 3);
+        assert_eq!(proxy_state_bytes(&b).await, before);
+        for name in ["demo", "demo.cmd", "demo.ps1"] {
+            assert_eq!(
+                fs::read(saved.join(name)).unwrap(),
+                fs::read(b.bin_dir().join(name)).unwrap()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_redirect_allows_runtime_alias_but_rejects_moved_bound_launchers() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-alias").await;
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = root.join("alias");
+        link_directory(&real, &alias);
+        let config = Config::new_for_test(&alias);
+        let target = root.join("tool");
+        write_program(&target, b"real");
+        let verify = || verified_command(&config, &target, "demo", true, async { Ok(()) });
+        install_windows_demo(&config, &target).await.unwrap();
+        install_windows_demo(&config, &target).await.unwrap();
+        verify().await.unwrap();
+        let moved = root.join("moved");
+        fs::rename(config.bin_dir(), &moved).unwrap();
+        link_directory(&moved, config.bin_dir());
+        assert!(verify().await.is_err());
+        assert_proxy_group_preserved(&config).await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_legacy_set_requires_one_format_and_explicit_rebuild_or_removal() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-legacy").await;
+        let target = root.join("real %NAME%'s tool");
+        write_program(&target, b"real");
+        let legacy = legacy_demo(&target);
+        for (i, review) in [None, Some((false, true))].into_iter().enumerate() {
+            let config = Config::new_for_test(&root.join(i.to_string()));
+            install_windows_demo(&config, &target).await.unwrap();
+            let paths = ["demo", "demo.cmd", "demo.ps1"].map(|name| config.bin_dir().join(name));
+            let bound = paths.each_ref().map(|path| fs::read(path).unwrap());
+            for (index, (path, bytes)) in paths.iter().zip(&legacy).enumerate() {
+                fs::write(path, bytes).unwrap();
+                if index == 0 {
+                    assert_proxy_group_preserved(&config).await;
+                }
+            }
+            uninstall_reviewed(&config, "demo", true, Some((true, false)))
+                .await
+                .unwrap();
+            let error = verified_command(&config, &target, "demo", true, async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("unbound"), "{error:#}");
+            assert_eq!(
+                paths.each_ref().map(|p| fs::read_to_string(p).unwrap()),
+                legacy
+            );
+            if i == 0 {
+                fs::remove_file(&paths[1]).unwrap();
+                install_windows_demo(&config, &target).await.unwrap();
+                assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), bound);
+            }
+            fs::remove_file(&paths[2]).unwrap();
+            uninstall_reviewed(&config, "demo", true, review)
+                .await
+                .unwrap();
+            assert!(paths.iter().all(|p| !p.exists()));
+            assert!(
+                load_manifest(config.shine_dir())
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f02_proxy_permission_edit_blocks_management_and_pass_through() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_support::make_temp_dir("shine-proxy-mode").await;
+        let config = uninstall_fixture(&root).await;
+        let target = root.join("real");
+        write_program(&target, b"real");
+        std::fs::set_permissions(
+            config.bin_dir().join("demo"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(
+            verified_command(&config, &target, "demo", true, async { Ok(()) })
+                .await
+                .is_err()
+        );
+        assert_proxy_group_preserved(&config).await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1303,7 +2134,7 @@ mod tests {
             }
             tokio::fs::symlink(&target, &launcher).await.unwrap();
             let before = proxy_state_bytes(&config).await;
-            assert!(uninstall_for_platform(&config, "demo", true).await.is_err());
+            assert_proxy_group_preserved(&config).await;
             assert_eq!(tokio::fs::read_link(launcher).await.unwrap(), target);
             assert!(config.bin_dir().join("demo").is_file());
             assert_eq!(proxy_state_bytes(&config).await, before);
@@ -1322,7 +2153,11 @@ mod tests {
         tokio::fs::write(&project, "schema_version = 2\n")
             .await
             .unwrap();
-        let guard = lock_proxy_lifecycle(&config).await.unwrap();
+        use shine_core::runtime::{FileSystemHost, RealHost};
+        let guard = RealHost
+            .acquire_operation_lock(&dir.join("proxy-lifecycle.lock"))
+            .await
+            .unwrap();
         let target = dir.join("real-other");
         let with = vec!["TOKEN".to_string()];
         let mut install = Box::pin(install_proxy_files(
@@ -1346,41 +2181,362 @@ mod tests {
         uninstall_for_platform(&config, "demo", true).await.unwrap();
         let manifest = load_manifest(&dir).await.unwrap();
         assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(manifest.entries["other"], target);
+        assert_eq!(
+            manifest.legacy_target("other", true).unwrap().unwrap(),
+            target
+        );
         assert!(config.bin_dir().join("other.cmd").exists());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]
-    async fn proxy_uninstall_rechecks_launchers_before_each_removal() {
-        let dir = crate::test_support::make_temp_dir("shine-proxy-uninstall-recheck").await;
+    #[allow(clippy::await_holding_lock)]
+    async fn f02_proxy_relative_runtime_keeps_first_global_schema() {
+        let dir = crate::test_support::make_temp_dir("shine-proxy-relative").await;
+        {
+            let _guard = crate::test_support::env_lock();
+            std::env::set_current_dir(&dir).unwrap();
+            let config = Config::new_for_test(Path::new("state"));
+            install_windows_demo(&config, &dir.join("real"))
+                .await
+                .unwrap();
+            let text = std::fs::read_to_string(config.config_path()).unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            assert_eq!(
+                table
+                    .get("schema_version")
+                    .and_then(toml::Value::as_integer),
+                Some(i64::from(crate::config::CURRENT_RUNTIME_SCHEMA_VERSION))
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_unlocked_confirmation_rechecks_every_input() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-confirm").await;
+        for name in ["config.toml", "proxy-manifest.toml", "bin/demo.cmd"] {
+            let dir = root.join(name);
+            let config = uninstall_fixture(&dir).await;
+            let paths = proxy_files(&config);
+            let mut expected = capture_files(&paths).await.unwrap();
+            let changed = dir.join(name);
+            let index = paths.iter().position(|p| p.declared() == changed).unwrap();
+            let edit = &mut expected[index].as_mut().unwrap().bytes;
+            edit.extend_from_slice(b"\n# concurrent change\n");
+            let result = uninstall_with(
+                &config,
+                "demo",
+                true,
+                Some((false, false)),
+                |_| {
+                    let open = |name| {
+                        fs::File::options()
+                            .read(true)
+                            .write(true)
+                            .open(dir.join(name))
+                            .unwrap()
+                    };
+                    let lifecycle = open("proxy-lifecycle.lock");
+                    lifecycle
+                        .try_lock()
+                        .expect("lifecycle held during confirmation");
+                    let rules = open(".config.toml.shine.lock");
+                    rules
+                        .try_lock()
+                        .expect("configuration held during confirmation");
+                    fs::write(&changed, &*edit)?;
+                    Ok(())
+                },
+                |_, _| panic!("changed approval reached mutation"),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(capture_files(&paths).await.unwrap() == expected, "{name}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn proxy_files(config: &Config) -> Vec<OutputPath> {
+        let state = config.shine_dir();
+        [
+            "config.toml",
+            "bin/demo",
+            "bin/demo.cmd",
+            "bin/demo.ps1",
+            "proxy-manifest.toml",
+        ]
+        .map(|name| OutputPath::new(state, &state.join(name)).unwrap())
+        .into()
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_uninstall_rolls_back_each_reported_failure() {
+        let root = crate::test_support::make_temp_dir("shine-proxy-remove-fail").await;
+        let config = uninstall_fixture(&root).await;
+        let paths = proxy_files(&config);
+        let before = capture_files(&paths).await.unwrap();
+        for (index, failed) in paths.iter().enumerate() {
+            for after in [false, true] {
+                let review = after.then_some((false, true));
+                let error = uninstall_with(
+                    &config,
+                    "demo",
+                    true,
+                    review,
+                    |_| Ok(()),
+                    |path, visible| {
+                        if path == failed.declared() && visible == after {
+                            bail!("injected removal failure");
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("injected removal failure"),
+                    "{error:#}"
+                );
+                assert_eq!(error.is::<crate::persist::WritePublished>(), after);
+                assert!(
+                    capture_files(&paths).await.unwrap() == before,
+                    "{index} after={after}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_uninstall_rollback_preserves_recreated_and_edited_members() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-recreate").await;
+        let config = uninstall_fixture(&root).await;
+        let paths = proxy_files(&config);
+        let mut expected = capture_files(&paths).await.unwrap();
+        let error = uninstall_with(
+            &config,
+            "demo",
+            true,
+            None,
+            |_| unreachable!(),
+            |path, visible| {
+                if visible && path.ends_with("proxy-manifest.toml") {
+                    let recreated = config.bin_dir().join("demo");
+                    fs::write(&recreated, b"new owner")?;
+                    expected[1] = capture_sync(&recreated)?;
+                    fs::write(path, b"# new receipt\n[entries]\n")?;
+                    expected[4] = capture_sync(path)?;
+                    bail!("injected late failure");
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        let report = error.to_string();
+        assert!(
+            report.contains("rollback incomplete")
+                && report.contains("demo")
+                && report.contains("proxy-manifest.toml"),
+            "{report}"
+        );
+        assert!(capture_files(&paths).await.unwrap() == expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f02_proxy_install_rollback_preserves_concurrent_mode_only_edit() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = crate::test_support::make_temp_dir("shine-proxy-mode-edit").await;
+        let config = Config::new_for_test(&root);
+        let edited = config.bin_dir().join("demo");
+        let error = install_fault(&config, |path, visible| {
+            if visible && path.ends_with("demo.cmd") {
+                fs::set_permissions(&edited, fs::Permissions::from_mode(0o600))?;
+                bail!("injected failure");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("rollback incomplete"),
+            "{error:#}"
+        );
+        assert_eq!(capture_sync(&edited).unwrap().unwrap().mode, Some(0o600));
+        assert!(!config.bin_dir().join("demo.cmd").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_rejects_replaced_locks_before_mutation() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-stale-lock").await;
+        for name in ["proxy-lifecycle.lock", ".config.toml.shine.lock"] {
+            let config = uninstall_fixture(&root.join(name)).await;
+            let paths = proxy_files(&config);
+            let before = capture_files(&paths).await.unwrap();
+            let lock = config.shine_dir().join(name);
+            let error = uninstall_with(
+                &config,
+                "demo",
+                true,
+                Some((false, true)),
+                |_| Ok(()),
+                |_, visible| {
+                    assert!(!visible);
+                    let held = fs::File::options().read(true).write(true).open(&lock)?;
+                    assert!(matches!(held.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                    drop(held);
+                    fs::rename(&lock, lock.with_extension("old"))?;
+                    fs::write(&lock, b"")?;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("lock changed"), "{error:#}");
+            assert!(capture_files(&paths).await.unwrap() == before);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_self_removal_keeps_one_runtime_across_commands() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-multi").await;
+        for replace in [false, true] {
+            let dir = root.join(replace.to_string());
+            let physical = dir.join("real");
+            fs::create_dir_all(&physical).unwrap();
+            let alias = dir.join("selected");
+            link_directory(&physical, &alias);
+            let config = Config::new_for_test(&alias);
+            for command in ["first", "demo"] {
+                install_proxy_files(
+                    &config,
+                    command,
+                    &["TOKEN".into()],
+                    &dir.join("real-tool"),
+                    config.config_path(),
+                    cfg!(windows),
+                )
+                .await
+                .unwrap();
+            }
+            let installation = RuntimeDirectory::capture(&alias, Default::default()).unwrap();
+            installation.verify().unwrap();
+            review_self_removal(&config, &installation, "first", false, true)
+                .await
+                .unwrap();
+            let paths = proxy_files(&config);
+            let expected = capture_files(&paths).await.unwrap();
+            assert!(!config.bin_dir().join("first").exists());
+            if replace {
+                let old = dir.join("old");
+                fs::rename(&physical, &old).unwrap();
+                fs::create_dir_all(physical.join("bin")).unwrap();
+                for (path, snapshot) in paths.iter().zip(&expected) {
+                    if snapshot.is_some() {
+                        let relative = path.declared().strip_prefix(&alias).unwrap();
+                        fs::copy(old.join(relative), path.declared()).unwrap();
+                    }
+                }
+                assert!(capture_files(&paths).await.unwrap() == expected);
+            } else {
+                #[cfg(unix)]
+                fs::remove_file(&alias).unwrap();
+                #[cfg(windows)]
+                fs::remove_dir(&alias).unwrap();
+                link_directory(&physical, &alias);
+            }
+            let result = review_self_removal(&config, &installation, "demo", false, true).await;
+            if replace {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("directory changed"), "{error:#}");
+                assert!(capture_files(&paths).await.unwrap() == expected);
+                assert!(!physical.join("proxy-lifecycle.lock").exists());
+            } else {
+                result.unwrap();
+                assert!(!config.bin_dir().join("demo").exists());
+                assert!(load_manifest(&alias).await.unwrap().entries.is_empty());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f02_proxy_confirmation_cannot_move_to_an_identical_runtime() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-proxy-review-dir").await;
+        let dir = root.join("state");
         let config = uninstall_fixture(&dir).await;
-        let path = config.bin_dir().join("demo.cmd");
-        let snapshot = capture_file(&path).await.unwrap();
-        tokio::fs::remove_file(&path).await.unwrap();
-        tokio::fs::write(&path, b"replacement after preflight")
-            .await
-            .unwrap();
-        assert!(
-            remove_uninstall_launcher(&OutputPath::new(&dir, &path).unwrap(), snapshot.as_ref())
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            tokio::fs::read(&path).await.unwrap(),
-            b"replacement after preflight"
-        );
-        let absent = config.bin_dir().join("new-launcher");
-        tokio::fs::write(&absent, b"new file after preflight")
-            .await
-            .unwrap();
-        assert!(
-            remove_uninstall_launcher(&OutputPath::new(&dir, &absent).unwrap(), None)
-                .await
-                .is_err()
-        );
-        assert!(absent.is_file());
-        tokio::fs::remove_dir_all(dir).await.unwrap();
+        let paths = proxy_files(&config);
+        let before = capture_files(&paths).await.unwrap();
+        let old = root.join("old");
+        let error = uninstall_with(
+            &config,
+            "demo",
+            true,
+            Some((false, false)),
+            |_| {
+                fs::rename(&dir, &old)?;
+                fs::create_dir_all(config.bin_dir())?;
+                for path in &paths {
+                    fs::copy(
+                        old.join(path.declared().strip_prefix(&dir)?),
+                        path.declared(),
+                    )?;
+                }
+                Ok(())
+            },
+            |_, _| panic!("runtime replacement reached mutation"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("directory changed"), "{error:#}");
+        assert!(capture_files(&paths).await.unwrap() == before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_uninstall_rechecks_launchers_before_each_removal() {
+        for missing in [false, true] {
+            let dir = crate::test_support::make_temp_dir("shine-proxy-uninstall-recheck").await;
+            let config = uninstall_fixture(&dir).await;
+            let path = config.bin_dir().join("demo.cmd");
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let paths = proxy_files(&config);
+            let mut before = capture_files(&paths).await.unwrap();
+            let result = uninstall_with(
+                &config,
+                "demo",
+                true,
+                None,
+                |_| unreachable!(),
+                |name, visible| {
+                    if visible && name.ends_with("demo") {
+                        std::fs::write(&path, b"replacement after preflight")?;
+                        before[2] = capture_sync(&path)?;
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"replacement after preflight"
+            );
+            assert!(capture_files(&paths).await.unwrap() == before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1456,7 +2612,6 @@ mod tests {
         let real = dir.join("real");
         tokio::fs::create_dir_all(&bin).await.unwrap();
         tokio::fs::create_dir_all(&real).await.unwrap();
-        tokio::fs::write(bin.join("cargo"), MARKER).await.unwrap();
         tokio::fs::write(real.join("rustup"), b"real executable")
             .await
             .unwrap();
@@ -1466,13 +2621,48 @@ mod tests {
         tokio::fs::symlink(real.join("rustup"), real.join("cargo"))
             .await
             .unwrap();
+        // Executable links crossing the bin boundary in either direction.
+        tokio::fs::symlink(real.join("rustup"), bin.join("cargo"))
+            .await
+            .unwrap();
+        tokio::fs::copy(real.join("rustup"), bin.join("tool"))
+            .await
+            .unwrap();
+        tokio::fs::symlink(bin.join("tool"), real.join("tool"))
+            .await
+            .unwrap();
+        assert!(find_target_in_paths("tool", &bin, [real.clone()], false).is_err());
         let alias = dir.join("bin-alias");
         tokio::fs::symlink(&bin, &alias).await.unwrap();
-        assert!(find_target_in_paths("cargo", &bin, [alias.clone()]).is_err());
+        assert!(find_target_in_paths("cargo", &bin, [alias.clone()], false).is_err());
         assert_eq!(
-            find_target_in_paths("cargo", &bin, [alias, real.clone()]).unwrap(),
+            find_target_in_paths("cargo", &bin, [alias, real.clone()], false).unwrap(),
             real.join("cargo")
         );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn f01_proxy_target_checks_every_launcher_header_without_claiming_marker_text() {
+        let dir = crate::test_support::make_temp_dir("shine-proxy-headers").await;
+        let bin = dir.join("bin");
+        let candidate = dir.join("candidate");
+        let check = |bytes: &[u8]| {
+            write_program(&candidate, bytes);
+            inspect_target(&candidate, &bin).unwrap().is_some()
+        };
+        for shim in prepare_shims("demo", &dir.join("real"), &dir, true).unwrap() {
+            assert!(!check(&shim));
+        }
+        for shim in launcher::grant_shims(&dir, "demo", true).unwrap() {
+            assert!(!check(&shim));
+        }
+        assert!(check(b"@echo off\r\nREM shine-env-proxy\r\nsetlocal DisableDelayedExpansion\r\necho ordinary"));
+        assert!(!check(
+            b"#!/bin/sh\n# shine-env-proxy\nexec shine env proxy exec --target /old demo \"$@\"\n"
+        ));
+        assert!(!check(b"\xef\xbb\xbf# shine-env-proxy\r\n& shine env proxy exec --target 'C:\\old' demo @args\r\n"));
+        assert!(check(b"#!/bin/sh\n# shine-env-proxy\necho ordinary\n"));
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
@@ -1498,27 +2688,32 @@ mod tests {
             .await
             .unwrap();
         let bin = dir.join("bin");
-        assert!(find_target_in_paths("tool", &bin, [shadow.clone()]).is_err());
+        assert!(find_target_in_paths("tool", &bin, [shadow.clone()], false).is_err());
         assert_eq!(
-            find_target_in_paths("tool", &bin, [shadow.clone(), real.clone()]).unwrap(),
+            find_target_in_paths("tool", &bin, [shadow.clone(), real.clone()], false).unwrap(),
             real.join("tool")
         );
         tokio::fs::symlink(shadow.join("tool"), shadow.join("linked"))
             .await
             .unwrap();
-        assert!(find_target_in_paths("linked", &bin, [shadow]).is_err());
+        assert!(find_target_in_paths("linked", &bin, [shadow], false).is_err());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn proxy_without_active_rule_needs_verified_installation() {
+        let _guard = crate::test_support::env_lock();
         let dir = crate::test_support::make_temp_dir("shine-proxy-no-rule").await;
+        std::env::set_current_dir(&dir).unwrap();
+        // SAFETY: env_lock restores the environment and working directory.
+        unsafe { std::env::set_var("SHINE_CONFIG_DIR", &dir) };
         let config = Config::new_for_test(&dir);
         let output = dir.join("executed");
         exec(
             &config,
-            Path::new("/bin/sh"),
+            Some(Path::new("/bin/sh")),
             "project-command",
             &[
                 "-c".into(),
@@ -1526,15 +2721,23 @@ mod tests {
                 "sh".into(),
                 output.clone().into_os_string(),
             ],
+            |_| {},
         )
         .await
         .unwrap_err();
         assert!(!output.exists());
         assert!(
-            exec(&config, &dir.join("missing"), "project-command", &[])
-                .await
-                .is_err()
+            exec(
+                &config,
+                Some(&dir.join("missing")),
+                "project-command",
+                &[],
+                |_| {}
+            )
+            .await
+            .is_err()
         );
+        drop(_guard);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
@@ -1605,6 +2808,7 @@ mod tests {
             .await
             .unwrap();
         assert!(Config::load_read_only_without_env().await.is_err());
+        let config = Config::load_global_runtime_for_dry_run().await.unwrap();
         set_enabled(&config, "demo", false, false).await.unwrap();
         let document: toml::Value = toml::from_str(
             &tokio::fs::read_to_string(config.config_path())
@@ -1634,10 +2838,15 @@ mod tests {
         let path = root.join("config.toml");
         std::fs::write(&path, "[[env_proxy]]\ncommand='demo'\nwith=['TEST']\n").unwrap();
         let config = Config::load_read_only().await.unwrap();
-        let target = crate::config::env_write::ConfigTarget::new(&root, &path).unwrap();
-        rules::save_locked(&target, &path, "demo", RuleEdit::Remove)
-            .await
-            .unwrap();
+        let removed = rules::render(
+            &std::fs::read_to_string(&path).unwrap(),
+            "demo",
+            RuleEdit::Remove,
+            false,
+            cfg!(windows),
+        )
+        .unwrap();
+        std::fs::write(&path, removed).unwrap();
         let concurrent = "self_install_dest='different'\n";
         std::fs::write(&path, concurrent).unwrap();
         let err = reload_after_removal(config, &["demo".into()])
@@ -1675,7 +2884,11 @@ mod tests {
         let rules: Vec<EnvProxyRule> = parsed["env_proxy"].clone().try_into().unwrap();
         assert_eq!(rules.len(), 2);
         assert_eq!(
-            rules.iter().find(|rule| rule.command == "gh").unwrap().with,
+            rules
+                .iter()
+                .find(|rule| rule.command == "gh")
+                .unwrap()
+                .mappings(),
             ["GH_TOKEN"]
         );
         assert!(rules.iter().any(|rule| rule.command == "docker"));
@@ -1686,30 +2899,45 @@ mod tests {
     async fn proxy_launchers_pin_absolute_config_with_platform_quoting() {
         let dir = crate::test_support::make_temp_dir("shine-proxy-config").await;
         let state = dir.join("state with 'quotes' and %NAME%");
-        let target = dir.join("real tool");
+        let target = dir.join("real tool's %PATH%");
         let config = Config::new_for_test(&state);
         install_windows_demo(&config, &target).await.unwrap();
+        // Freeze v2.14.2 bytes independently of the ownership renderer.
+        let root = state.to_str().unwrap();
+        let program = target.to_str().unwrap();
         let sh = tokio::fs::read_to_string(config.bin_dir().join("demo"))
             .await
             .unwrap();
-        assert!(sh.contains(&format!(
-            "--config-dir {} env proxy",
-            shell_quote::single_quote(&state.display().to_string())
-        )));
+        assert_eq!(
+            sh,
+            format!(
+                "#!/bin/sh\n# shine-env-proxy\nexec shine --config-dir '{}' env proxy exec --target '{}' 'demo' \"$@\"\n",
+                root.replace('\'', "'\\''"),
+                program.replace('\'', "'\\''")
+            )
+        );
         let cmd = tokio::fs::read_to_string(config.bin_dir().join("demo.cmd"))
             .await
             .unwrap();
-        assert!(cmd.contains(&format!(
-            "--config-dir \"{}\" env proxy",
-            state.display().to_string().replace('%', "%%")
-        )));
+        assert_eq!(
+            cmd,
+            format!(
+                "@echo off\r\nREM shine-env-proxy\r\nshine --config-dir \"{}\" env proxy exec --target \"{}\" demo %*\r\n",
+                root.replace('%', "%%"),
+                program.replace('%', "%%")
+            )
+        );
         let ps = tokio::fs::read_to_string(config.bin_dir().join("demo.ps1"))
             .await
             .unwrap();
-        assert!(ps.contains(&format!(
-            "--config-dir '{}' env proxy",
-            state.display().to_string().replace('\'', "''")
-        )));
+        assert_eq!(
+            ps,
+            format!(
+                "# shine-env-proxy\n& shine --config-dir '{}' env proxy exec --target '{}' demo @args\nexit $LASTEXITCODE\n",
+                root.replace('\'', "''"),
+                program.replace('\'', "''")
+            )
+        );
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
