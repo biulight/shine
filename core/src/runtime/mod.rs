@@ -42,6 +42,7 @@ mod preset_tree;
 mod privileged_files;
 mod process_scope;
 mod profile;
+mod recovery_check;
 mod review_path;
 mod schema;
 pub mod secret_files;
@@ -125,6 +126,7 @@ pub use profile::{
     ShellConfigUpdate, ShellProfileRemoval, detach_account_shell_loader,
     managed_shell_profile_path, shell_source_command, supports_completion_registration,
 };
+pub use recovery_check::{RecoveryCheck, RecoveryChecks, RecoveryIssue};
 pub use schema::{
     PRESET_SCHEMA_REFERENCE_VERSION, PresetSchemaReferenceV1, PresetSchemaReferenceV2,
     preset_schema_reference_v1, preset_schema_reference_v2,

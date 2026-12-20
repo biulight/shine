@@ -656,6 +656,13 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     install_with_failing_receipt(&runtime, request, &approval).await;
+    assert_eq!(
+        recovery_checks(&runtime).await.shell,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::PresetSource,
+        }
+    );
     let source = runtime.context().presets_dir.join("shell/demo/demo.sh");
     assert_eq!(
         runtime.host().read(&source).await.unwrap(),
@@ -1237,6 +1244,24 @@ async fn stage43_same_receipt_repair_needs_positive_commit_evidence() {
         assert_eq!(host.read_link(&launcher).await.unwrap(), current);
         assert_eq!(host.read_link(&rollback).await.unwrap(), old);
         assert_eq!(shell_manifest(&runtime).await, manifest);
+        // A launcher-only repair has no App claims to resolve. An unreadable
+        // App journal must still leave the independent Shell result visible.
+        let app = runtime
+            .context()
+            .shine_dir
+            .join(crate::runtime::APP_OPERATION_JOURNAL_FILE);
+        host.put_file(&app, b"[broken".to_vec());
+        let checks = recovery_checks(&runtime).await;
+        assert_eq!(
+            checks.app_files,
+            RecoveryCheck::Incomplete {
+                journal_seen: true,
+                reason: RecoveryIssue::Evidence,
+            }
+        );
+        assert_eq!(checks.shell, RecoveryCheck::Ready);
+        assert_eq!(host.read(&app).await.unwrap(), b"[broken");
+        host.remove_file(&app).await.unwrap();
         let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
         assert!(recovery.is_ready(), "{recovery:?}");
         assert_plan_diagnostic(
@@ -2245,6 +2270,23 @@ async fn shell_removal_rejects_outside_or_traversing_rendered_receipts() {
 #[tokio::test]
 async fn uninstall_reads_foreign_claims_once_per_plan_and_reloads_after_approval() {
     let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
+    // Absent journals only need metadata. Use real pending transactions so
+    // the read counts cover decoding both foreign journals on each review.
+    let app = super::frontend::interrupted_app_install().await;
+    let (sys, _) = super::sys::interrupted_split_dns_install().await;
+    for (source, name) in [
+        (app, crate::runtime::APP_OPERATION_JOURNAL_FILE),
+        (sys, crate::runtime::SYS_OPERATION_JOURNAL_FILE),
+    ] {
+        let bytes = source
+            .host()
+            .read(&source.context().shine_dir.join(name))
+            .await
+            .unwrap();
+        runtime
+            .host()
+            .put_file(runtime.context().shine_dir.join(name), bytes);
+    }
     let reads_since = |start: usize| {
         let operations = runtime.host().operations();
         [

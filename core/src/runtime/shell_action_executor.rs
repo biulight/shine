@@ -494,10 +494,33 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn plan_shell_operation_recovery(&self) -> Result<PlanV1> {
+        self.shell_recovery_plan(true).await
+    }
+
+    pub(super) async fn check_shell_without_sources(&self) -> Result<PlanV1> {
+        self.shell_recovery_plan(false).await
+    }
+
+    async fn shell_recovery_plan(&self, sources_known: bool) -> Result<PlanV1> {
         let (journal, journal_bytes) =
             load_shell_operation_journal(self.host(), &self.context().shine_dir)
                 .await?
                 .context("no interrupted Shell operation is available for recovery")?;
+        // Cache and snapshot safety requires overlaps_preset_source, which
+        // cannot be evaluated against an invented default source selection.
+        if !sources_known
+            && journal.action_ir.actions.iter().any(|action| {
+                matches!(
+                    action.kind,
+                    ActionKindV1::ReplaceShellCache { .. }
+                        | ActionKindV1::RemoveShellCache { .. }
+                        | ActionKindV1::ReplaceShellSnapshot { .. }
+                        | ActionKindV1::RemoveShellSnapshot { .. }
+                )
+            })
+        {
+            bail!(super::RecoveryIssue::PresetSource);
+        }
         self.plan_shell_operation_recovery_from_journal(journal, journal_bytes)
             .await
     }

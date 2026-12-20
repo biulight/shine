@@ -13,6 +13,7 @@ struct Fake {
     locked: AtomicBool,
     fail_decrypt: AtomicBool,
     fail_receipt: AtomicBool,
+    fail_cleanup: AtomicBool,
     fail_create: AtomicBool,
     fail_rollback_access: AtomicBool,
     fail_applied_journal: AtomicBool,
@@ -29,6 +30,9 @@ impl Fake {
 }
 
 impl SecretFileObservation for Fake {
+    fn verify_recovery_key(&self) -> Result<()> {
+        self.io.verify_recovery_key()
+    }
     fn exists(&self, p: &Path) -> Result<bool> {
         self.io.exists(p)
     }
@@ -89,6 +93,10 @@ impl SecretFileIo for Fake {
         self.io.rename(a, b)
     }
     fn remove(&self, p: &Path) -> Result<()> {
+        ensure!(
+            !self.fail_cleanup.swap(false, Ordering::SeqCst),
+            "injected rollback cleanup failure"
+        );
         self.io.remove(p)
     }
     fn check_target(&self, p: &Path, permissions: &SecretFilePermissions) -> Result<()> {
@@ -242,6 +250,7 @@ async fn setup() -> (PathBuf, Arc<Fake>) {
             locked: AtomicBool::new(false),
             fail_decrypt: AtomicBool::new(false),
             fail_receipt: AtomicBool::new(false),
+            fail_cleanup: AtomicBool::new(false),
             fail_create: AtomicBool::new(false),
             fail_rollback_access: AtomicBool::new(false),
             fail_applied_journal: AtomicBool::new(false),
@@ -722,6 +731,78 @@ async fn removal_preflight_failure_preserves_the_secret_and_its_receipt() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn f18_private_removal_distinguishes_missing_and_empty_receipts() {
+    for committed in [false, true] {
+        let (root, provider) = setup().await;
+        let runtime = runtime(&root, provider.clone(), "original", true);
+        install(&runtime, false).await.unwrap();
+        let request = request(LifecycleOperation::Uninstall);
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        provider.fail_receipt.store(!committed, Ordering::SeqCst);
+        provider.fail_cleanup.store(committed, Ordering::SeqCst);
+        let error = runtime
+            .uninstall_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("injected"), "{error:#}");
+        let target = root.join("service/secrets/password");
+        let rollback = target.with_file_name("password.shine.secret.rollback");
+        let journal = provider.journal().unwrap();
+        let receipt = provider.receipt().unwrap();
+        assert_eq!(
+            runtime.secret_store().unwrap().entries.is_empty(),
+            committed
+        );
+        let plan = runtime.plan_app_operation_recovery().await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        provider
+            .save_state("app-secret-manifest.json", None)
+            .unwrap();
+        assert_eq!(
+            inspect_recovery(&root, &provider).await.app_private,
+            RecoveryCheck::Incomplete {
+                journal_seen: true,
+                reason: RecoveryIssue::Evidence,
+            }
+        );
+        assert!(runtime.plan_app_operation_recovery().await.is_err());
+        assert!(
+            runtime
+                .recover_app_operation_approved(&approval)
+                .await
+                .is_err()
+        );
+        assert_eq!(provider.journal().unwrap(), journal);
+        assert!(!target.exists() && provider.receipt().is_none());
+        assert_eq!(fs::read(&rollback).unwrap(), b"original");
+
+        provider
+            .save_state("app-secret-manifest.json", Some(&receipt))
+            .unwrap();
+        assert_eq!(
+            inspect_recovery(&root, &provider).await.app_private,
+            RecoveryCheck::Ready
+        );
+        let plan = runtime.plan_app_operation_recovery().await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let report = runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .unwrap();
+        assert_eq!(report.rolled_back_actions.is_empty(), committed);
+        assert!(!rollback.exists() && provider.journal().is_none());
+        assert_eq!(provider.receipt().unwrap(), receipt);
+        if committed {
+            assert!(!target.exists());
+        } else {
+            assert_eq!(fs::read(target).unwrap(), b"original");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn secret_adoption_rejects_inherited_acl_even_when_content_matches() {
@@ -842,6 +923,25 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
     assert!(install(&new, false).await.is_err());
     let plan = new.plan_app_operation_recovery().await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let receipt = provider.receipt().unwrap();
+    let mut conflicting: SecretStore = serde_json::from_slice(&receipt).unwrap();
+    conflicting.entries[0].source_version.push_str("-changed");
+    provider
+        .save_state(
+            "app-secret-manifest.json",
+            Some(&serde_json::to_vec(&conflicting).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        inspect_recovery(&root, &provider).await.app_private,
+        RecoveryCheck::Blocked
+    );
+    assert!(new.recover_app_operation_approved(&approval).await.is_err());
+    provider
+        .save_state("app-secret-manifest.json", Some(&receipt))
+        .unwrap();
+    let plan = new.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     #[cfg(unix)]
     {
         // A detached mirror can start pointing at an existing destination
@@ -874,6 +974,259 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
 }
 
 #[tokio::test]
+async fn f18_private_recovery_requires_the_durable_key_before_the_first_receipt() {
+    for missing_target in [false, true] {
+        let (root, provider) = setup().await;
+        let runtime = runtime(&root, provider.clone(), "new", true);
+        provider.fail_receipt.store(true, Ordering::SeqCst);
+        assert!(install(&runtime, false).await.is_err());
+        let journal = provider.journal().unwrap();
+        assert!(provider.receipt().is_none());
+        let key = root.join(".shine/app-secret-fingerprint.key");
+        let target = root.join("service/secrets/password");
+        if missing_target {
+            fs::remove_file(&target).unwrap();
+        }
+        let saved = root.join("saved-key");
+        fs::rename(&key, &saved).unwrap();
+        if missing_target {
+            // Simulate a new process without the initial review key.
+            KEYS.get().unwrap().lock().unwrap().remove(&key);
+        }
+        let error = runtime.plan_app_operation_recovery().await.unwrap_err();
+        assert!(error.to_string().contains("fingerprint key"), "{error:#}");
+        assert_eq!(
+            inspect_recovery(&root, &provider).await.app_private,
+            RecoveryCheck::Incomplete {
+                journal_seen: true,
+                reason: RecoveryIssue::FingerprintKey,
+            }
+        );
+        assert!(!key.exists());
+        assert_eq!(
+            KEYS.get().unwrap().lock().unwrap().contains_key(&key),
+            !missing_target
+        );
+        assert_eq!(provider.journal().unwrap(), journal);
+        assert_eq!(target.exists(), !missing_target);
+        fs::rename(saved, &key).unwrap();
+        assert!(
+            runtime
+                .plan_app_operation_recovery()
+                .await
+                .unwrap()
+                .is_ready()
+        );
+        assert_eq!(
+            inspect_recovery(&root, &provider).await.app_private,
+            RecoveryCheck::Ready
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+async fn inspect_recovery(root: &Path, provider: &Arc<Fake>) -> RecoveryChecks {
+    let calls = provider.calls.load(Ordering::SeqCst);
+    let checks = RecoveryChecks::inspect(
+        &RealHost,
+        root,
+        &root.join(".shine"),
+        Some(provider.clone()),
+    )
+    .await;
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    checks
+}
+
+fn ordinary_creation_journal(destination: &Path) -> String {
+    use shine_core::action::{ActionIrV1, DeclarativeActionV1};
+    let ir = ActionIrV1::new(
+        "ordinary",
+        vec![DeclarativeActionV1::create_managed_file(
+            "copy",
+            "app/other",
+            "file",
+            destination.to_owned(),
+            shine_core::install::hash_content(b"owned"),
+            false,
+        )],
+    );
+    toml::to_string(&serde_json::json!({
+        "schema_version": 2, "action_ir": ir,
+        "actions": [{"action_id":"copy", "state":"applied"}],
+        "approval": { "schema_version": shine_core::plan::PLAN_APPROVAL_SCHEMA_VERSION,
+            "plan_fingerprint": "0".repeat(64), "approved_permissions": [] },
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn f18_ordinary_recovery_preserves_private_claims() {
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "owned", true);
+    install(&runtime, false).await.unwrap();
+    let receipt = provider.receipt().unwrap();
+    let ordinary = root.join(".shine").join(APP_OPERATION_JOURNAL_FILE);
+    let target = root.join("service/secrets/password");
+    let rollback = target.with_file_name("password.shine.secret.rollback");
+    for path in [&target, &rollback] {
+        let bytes = ordinary_creation_journal(path);
+        fs::write(&ordinary, &bytes).unwrap();
+        assert_eq!(
+            inspect_recovery(&root, &provider).await.app_files,
+            RecoveryCheck::Blocked
+        );
+        let plan = runtime.plan_app_operation_recovery().await.unwrap();
+        assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
+        assert_eq!(fs::read_to_string(&ordinary).unwrap(), bytes);
+    }
+    let parent = root.join("other");
+    let destination = parent.join("password");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&destination, b"owned").unwrap();
+    let bytes = ordinary_creation_journal(&destination);
+    fs::write(&ordinary, &bytes).unwrap();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    provider
+        .save_state("app-secret-manifest.json", Some(b"{"))
+        .unwrap();
+    assert_eq!(
+        inspect_recovery(&root, &provider).await.app_files,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::Evidence,
+        }
+    );
+    assert!(
+        runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    provider
+        .save_state("app-secret-manifest.json", Some(&receipt))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        let saved = root.join("saved");
+        fs::rename(&parent, &saved).unwrap();
+        std::os::unix::fs::symlink(target.parent().unwrap(), &parent).unwrap();
+        assert_eq!(
+            inspect_recovery(&root, &provider).await.app_files,
+            RecoveryCheck::Blocked
+        );
+        assert!(
+            runtime
+                .recover_app_operation_approved(&approval)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&parent).unwrap();
+        fs::rename(saved, &parent).unwrap();
+    }
+    assert_eq!(fs::read_to_string(&ordinary).unwrap(), bytes);
+    assert_eq!(fs::read(&destination).unwrap(), b"owned");
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap();
+    assert!(!ordinary.exists() && !destination.exists());
+    assert_eq!(provider.receipt().unwrap(), receipt);
+    assert_eq!(fs::read(target).unwrap(), b"owned");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn f18_private_and_ordinary_journals_require_separate_reviews() {
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "new", true);
+    assert_eq!(
+        inspect_recovery(&root, &provider).await.app_private,
+        RecoveryCheck::NoJournal
+    );
+    assert!(!root.join(".shine").exists());
+    provider.fail_receipt.store(true, Ordering::SeqCst);
+    assert!(install(&runtime, false).await.is_err());
+    let private = provider.journal().unwrap();
+    let ordinary = root.join(".shine").join(APP_OPERATION_JOURNAL_FILE);
+    let destination = root.join("other-file");
+    fs::write(&destination, b"owned").unwrap();
+    let bytes = ordinary_creation_journal(&destination);
+    fs::write(&ordinary, &bytes).unwrap();
+    let checks = inspect_recovery(&root, &provider).await;
+    assert_eq!(checks.app_private, RecoveryCheck::Ready);
+    assert_eq!(checks.app_files, RecoveryCheck::AfterPrivate);
+    assert_eq!(provider.journal().unwrap(), private);
+    let original: serde_json::Value = serde_json::from_slice(&private).unwrap();
+    let mut future = original.clone();
+    future["version"] = 999.into();
+    let mut wrong_target = original.clone();
+    wrong_target["desired"]["target"] = serde_json::json!(destination);
+    let mut wrong_applied = original.clone();
+    wrong_applied["applied"]["fingerprint"] = "changed".into();
+    let mut missing_protection = original.clone();
+    missing_protection["before"] = original["applied"].clone();
+    let mut no_transition = original;
+    no_transition["desired"] = serde_json::Value::Null;
+    no_transition["applied"] = serde_json::Value::Null;
+    for invalid in [
+        future,
+        wrong_target,
+        no_transition,
+        wrong_applied,
+        missing_protection,
+    ] {
+        let damaged = serde_json::to_vec(&invalid).unwrap();
+        provider
+            .save_state("app-secret-operation.json", Some(&damaged))
+            .unwrap();
+        let checks = inspect_recovery(&root, &provider).await;
+        assert_eq!(
+            checks.app_private,
+            RecoveryCheck::Incomplete {
+                journal_seen: true,
+                reason: RecoveryIssue::Evidence,
+            }
+        );
+        assert_eq!(checks.app_files, RecoveryCheck::AfterPrivate);
+        assert!(runtime.plan_app_operation_recovery().await.is_err());
+        assert_eq!(provider.journal().unwrap().as_slice(), damaged);
+    }
+    provider
+        .save_state("app-secret-operation.json", Some(&private))
+        .unwrap();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&ordinary).unwrap(), bytes);
+    let checks = inspect_recovery(&root, &provider).await;
+    assert_eq!(checks.app_private, RecoveryCheck::NoJournal);
+    assert_eq!(checks.app_files, RecoveryCheck::Ready);
+    assert!(
+        runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&ordinary).unwrap(), bytes);
+    assert_eq!(fs::read(&destination).unwrap(), b"owned");
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap();
+    assert!(!ordinary.exists() && !destination.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn private_recovery_preserves_a_damaged_ordinary_journal_for_reinspection() {
     let (root, provider) = setup().await;
     let runtime = runtime(&root, provider.clone(), "new", true);
@@ -891,6 +1244,15 @@ async fn private_recovery_preserves_a_damaged_ordinary_journal_for_reinspection(
     let damaged = b"schema_version = [";
     assert!(!ordinary.try_exists().unwrap());
     fs::write(&ordinary, damaged).unwrap();
+    let checks = inspect_recovery(&root, &provider).await;
+    assert_eq!(checks.app_private, RecoveryCheck::Ready);
+    assert_eq!(
+        checks.app_files,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::Evidence,
+        }
+    );
     let plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert_eq!(provider.journal(), Some(private));
     assert_eq!(fs::read(&ordinary).unwrap(), damaged);
@@ -1028,6 +1390,13 @@ async fn disabling_auto_keeps_ownership_and_missing_key_blocks_mutation() {
     assert_eq!(manual.secret_store().unwrap().entries.len(), 1);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     fs::remove_file(root.join(".shine/app-secret-fingerprint.key")).unwrap();
+    assert_eq!(
+        inspect_recovery(&root, &provider).await.app_private,
+        RecoveryCheck::Incomplete {
+            journal_seen: false,
+            reason: RecoveryIssue::FingerprintKey,
+        }
+    );
     assert!(install(&manual, false).await.is_err());
     assert_eq!(
         fs::read(root.join("service/secrets/password")).unwrap(),
@@ -1226,6 +1595,15 @@ async fn initial_secret_receipt_failure_recovers_only_the_created_file() {
         if replaced {
             replace_private_file(&target, b"new");
         }
+        let check = inspect_recovery(&root, &provider).await.app_private;
+        assert_eq!(
+            check,
+            if replaced {
+                RecoveryCheck::Blocked
+            } else {
+                RecoveryCheck::Ready
+            }
+        );
         let plan = runtime.plan_app_operation_recovery().await.unwrap();
         let approval = PlanApprovalV1::for_reviewed_plan(&plan);
         if replaced {

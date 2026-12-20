@@ -897,10 +897,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         for entry in manifest.entries {
             paths.extend(managed_paths(&entry.destination, entry.backup.as_deref()));
         }
-        for entry in self.observed_secret_store().await?.entries {
-            paths.push(super::secret_files::managed::rollback_path(&entry.target));
-            paths.push(entry.target);
-        }
+        paths.extend(self.observed_secret_store().await?.into_claim_paths());
         paths.extend(self.pending_secret_file_paths().await?);
         Ok(FileClaims::from_paths(paths))
     }

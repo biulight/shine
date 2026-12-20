@@ -131,3 +131,23 @@ pub(crate) struct JournalInspection {
     pub receipt_committed_actions: u64,
     pub recovery_plan: crate::plan::PlanV1,
 }
+
+/// Only a missing directory entry establishes absence. A dangling link or a
+/// journal that disappears between metadata and read needs another inspection.
+pub(super) async fn read_journal(
+    host: &impl super::FileSystemObservationHost,
+    path: &std::path::Path,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    match host.metadata(path).await {
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error.into_anyhow("inspecting operation journal")),
+        Ok(meta) => anyhow::ensure!(
+            meta.kind == super::FileKind::File,
+            "expected a regular operation journal"
+        ),
+    }
+    host.read(path)
+        .await
+        .map(Some)
+        .map_err(|error| error.into_anyhow("reading operation journal"))
+}

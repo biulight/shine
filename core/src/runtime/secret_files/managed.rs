@@ -27,6 +27,11 @@ impl std::error::Error for SecretObservationUnavailable {}
 
 /// Read access to private receipts, journals, and keyed target fingerprints.
 pub trait SecretFileObservation: Send + Sync {
+    /// Require the existing installation key even if neither live file exists.
+    fn verify_recovery_key(&self) -> Result<()> {
+        Err(SecretObservationUnavailable.into())
+    }
+
     fn observe(&self, path: &Path) -> Result<Option<SecretObservation>>;
     /// Observe a candidate or rollback path without requiring a fingerprint key.
     fn exists(&self, path: &Path) -> Result<bool> {
@@ -80,6 +85,12 @@ impl SecretStore {
         Self::read_with(|name| io.state(name))
     }
 
+    pub(in crate::runtime) fn into_claim_paths(self) -> impl Iterator<Item = PathBuf> {
+        self.entries
+            .into_iter()
+            .flat_map(|entry| [rollback_path(&entry.target), entry.target])
+    }
+
     /// Read the private receipt without requiring access to installed secret files.
     pub fn read_with(
         read_state: impl FnOnce(&str) -> Result<Option<Zeroizing<Vec<u8>>>>,
@@ -126,6 +137,15 @@ struct RecoveryFacts {
     current: Option<SecretObservation>,
     rollback: Option<SecretObservation>,
     committed: bool,
+}
+
+#[derive(Debug)]
+pub(in crate::runtime) struct ReceiptConflict;
+
+impl std::fmt::Display for ReceiptConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("secret receipt changed; recovery blocked")
+    }
 }
 
 struct Pending {
@@ -777,6 +797,28 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 && journal.rollback == rollback_path(&journal.target),
             "invalid secret recovery contract"
         );
+        // The writer records one target and a receipt transition. Restricting
+        // the preimage for rollback changes only its permissions.
+        fn identity(o: &SecretObservation) -> (&str, &str) {
+            (&o.identity, &o.fingerprint)
+        }
+        ensure!(
+            (journal.previous.is_some() || journal.desired.is_some())
+                && journal
+                    .previous
+                    .iter()
+                    .chain(&journal.desired)
+                    .all(|entry| entry.target == journal.target)
+                && journal.before.as_ref().map(identity)
+                    == journal.protected.as_ref().map(identity)
+                && journal.applied.as_ref().is_none_or(|applied| {
+                    journal
+                        .desired
+                        .as_ref()
+                        .is_some_and(|entry| matches(entry, applied))
+                }),
+            "inconsistent private App recovery evidence"
+        );
         Ok(Some(journal))
     }
 
@@ -788,17 +830,35 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             .unwrap_or_default())
     }
 
+    pub(in crate::runtime) fn verify_secret_recovery_key(&self) -> Result<()> {
+        self.secret_observer()
+            .ok_or(SecretObservationUnavailable)?
+            .verify_recovery_key()
+            .context(crate::runtime::RecoveryIssue::FingerprintKey)
+    }
+
     async fn secret_recovery_facts(&self) -> Result<Option<RecoveryFacts>> {
         let Some(journal) = self.pending_secret_journal().await? else {
             return Ok(None);
         };
-        let store = self.observed_secret_store().await?;
+        self.verify_secret_recovery_key()?;
+        let observer = self.secret_observer().ok_or(SecretObservationUnavailable)?;
+        let store = SecretStore::read_with(|name| {
+            let bytes = observer.state(name)?;
+            // Removing the final entry persists an empty store. Losing the
+            // entire store cannot prove that the removal committed.
+            ensure!(
+                journal.previous.is_none() || bytes.is_some(),
+                "missing private App manifest during recovery"
+            );
+            Ok(bytes)
+        })?;
         let receipt = store.entries.iter().find(|e| e.target == journal.target);
         let committed = receipt == journal.desired.as_ref()
             && (journal.previous != journal.desired || journal.applied.is_some());
         ensure!(
             committed || receipt == journal.previous.as_ref(),
-            "secret receipt changed; recovery blocked"
+            ReceiptConflict
         );
         let current = self.secret_observe(&journal.target).await?;
         let rollback = self.secret_observe(&journal.rollback).await?;

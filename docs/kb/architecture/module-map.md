@@ -120,6 +120,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/preset_migration.rs` | Immutable legacy compatibility assessment, safe metadata candidate generation, released-1.x fingerprints, and versioned content-free migration reports |
 | `core/src/runtime/preset_migration/env.rs` | Migration-only legacy input conversion using explicit effective sensitivity; preserves entry mappings and shared platform contracts |
 | `core/src/runtime/inspection.rs` | Typed App/Shell inspection status and structural change vocabulary |
+| `core/src/runtime/recovery_check.rs` | File-only recovery checks for one runtime, including both App journals |
 | `core/src/install/` | Core-owned transforms, EOL handling, host-required App manifest persistence and shared in-memory schema normalization, and host-neutral managed-file operations |
 | `core/src/persist/output.rs` | Shared native output resolution, mirror reservations, lock checks and destination revalidation |
 | `core/src/persist.rs` | Synced atomic replacement and no-clobber publication, shared exclusive rename for proxy files and managed Git checkouts on macOS and Linux, mode preservation, Windows write-through moves, and versioned TOML helpers |

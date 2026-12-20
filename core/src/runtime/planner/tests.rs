@@ -4,8 +4,27 @@ use crate::runtime::{
     FileMetadata, HostError, HostOperation, InMemoryHost, PresetSnapshot, PresetSourceKind,
     RuntimeContext, RuntimePlatform, SplitDnsState,
 };
+use crate::runtime::{RecoveryCheck, RecoveryChecks, RecoveryIssue};
 use std::future::Future;
 use std::pin::Pin;
+
+async fn recovery_checks(runtime: &CoreRuntime<InMemoryHost>) -> RecoveryChecks {
+    let host = runtime.host();
+    let since = host.operations().len();
+    let checks = RecoveryChecks::inspect(
+        host,
+        &runtime.context().home_dir,
+        &runtime.context().shine_dir,
+        None,
+    )
+    .await;
+    assert!(
+        host.operations()[since..]
+            .iter()
+            .all(|op| matches!(op, HostOperation::Read(_)))
+    );
+    checks
+}
 
 #[track_caller]
 fn assert_file_permissions(

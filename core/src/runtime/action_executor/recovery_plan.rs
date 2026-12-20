@@ -33,6 +33,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         };
 
         let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
+        let private = crate::runtime::file_claims::FileClaims::from_paths(
+            self.observed_secret_store().await?.into_claim_paths(),
+        );
         let foreign = self.foreign_claims_for_app().await?;
         for action in &journal.action_ir.actions {
             let action_state = journal.action_state(&action.action_id)?;
@@ -47,6 +50,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             };
             let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
             if receipt_conflict
+                || private.overlaps(self.host(), &paths).await?
                 || claims.conflict(self.host(), &paths).await?.is_some()
                 || foreign.conflict(self.host(), &paths).await?.is_some()
             {

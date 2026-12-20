@@ -7,10 +7,8 @@ pub(super) async fn load_app_operation_journal(
     shine_dir: &Path,
 ) -> Result<Option<(AppOperationJournalV1, Vec<u8>)>> {
     let path = shine_dir.join(APP_OPERATION_JOURNAL_FILE);
-    let bytes = match host.read(&path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(error.into_anyhow("failed to read App operation journal")),
+    let Some(bytes) = crate::runtime::inspection::read_journal(host, &path).await? else {
+        return Ok(None);
     };
     let journal: AppOperationJournalV1 =
         toml::from_slice(&bytes).context("failed to parse App operation journal")?;

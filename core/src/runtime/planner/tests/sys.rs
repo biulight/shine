@@ -1094,6 +1094,87 @@ pub(super) async fn interrupted_split_dns_install() -> (CoreRuntime<InMemoryHost
 }
 
 #[tokio::test]
+async fn f18_sys_recovery_rejects_future_nested_receipts() {
+    let (runtime, resource) = interrupted_split_dns_install().await;
+    let host = runtime.host();
+    let root = &runtime.context().shine_dir;
+    let journal = root.join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let original = host.read(&journal).await.unwrap();
+    let contents = host.read(&resource).await.unwrap();
+    let mut future: serde_json::Value = toml::from_slice(&original).unwrap();
+    let supported = serde_json::from_value(future["receipt"]["desired"].clone()).unwrap();
+    future["receipt"]["desired"]["receipt"]["version"] = 999.into();
+    let entry = future["receipt"]["desired"].clone();
+    let mut manifest = runtime.inspect_sys_run_manifest().await.unwrap();
+    let incomplete = RecoveryCheck::Incomplete {
+        journal_seen: true,
+        reason: RecoveryIssue::Evidence,
+    };
+    for side in ["desired", "previous"] {
+        future["receipt"] = serde_json::json!({ (side): entry });
+        let bytes = toml::to_string(&future).unwrap().into_bytes();
+        host.put_file(&journal, bytes.clone());
+        assert_eq!(recovery_checks(&runtime).await.sys, incomplete, "{side}");
+        let error = runtime.plan_sys_operation_recovery().await.unwrap_err();
+        assert!(
+            error.to_string().contains("receipt version 999"),
+            "{error:#}"
+        );
+        assert_eq!(host.read(&journal).await.unwrap(), bytes);
+    }
+    host.put_file(&journal, original.clone());
+    manifest
+        .entries
+        .push(serde_json::from_value(entry).unwrap());
+    manifest.save(host, root).await.unwrap();
+    assert_eq!(recovery_checks(&runtime).await.sys, incomplete);
+    assert!(runtime.plan_sys_operation_recovery().await.is_err());
+    // Rollback replaces every record for the item. A matching first row
+    // must not hide a second receipt that would be discarded.
+    manifest.entries.insert(0, supported);
+    manifest.save(host, root).await.unwrap();
+    assert_eq!(recovery_checks(&runtime).await.sys, incomplete);
+    assert!(runtime.plan_sys_operation_recovery().await.is_err());
+    assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
+    manifest.entries.remove(0);
+    assert_eq!(host.read(&journal).await.unwrap(), original);
+    assert_eq!(host.read(&resource).await.unwrap(), contents);
+
+    // The same version on an unrelated script receipt does not own this file.
+    let other = &mut manifest.entries[0];
+    other.item_id = "other".to_owned();
+    other.receipt = Some(SystemReceipt::Script { version: 999 });
+    manifest.save(host, root).await.unwrap();
+    assert_eq!(recovery_checks(&runtime).await.sys, RecoveryCheck::Ready);
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
+}
+
+#[tokio::test]
+async fn f18_file_only_dns_check_never_runs_a_native_provider() {
+    let runtime = split_dns_runtime("windows");
+    let request = managed_request(LifecycleOperation::Install, "windows", Some("split-dns"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
+    assert!(
+        runtime
+            .plan_sys_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    assert_eq!(
+        recovery_checks(&runtime).await.sys,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::NativeDns,
+        }
+    );
+    let (runtime, _) = interrupted_split_dns_install().await;
+    assert_eq!(recovery_checks(&runtime).await.sys, RecoveryCheck::Ready);
+}
+
+#[tokio::test]
 async fn split_dns_manifest_failure_removes_created_resource_on_explicit_recovery() {
     let (runtime, resource) = interrupted_split_dns_install().await;
     recover_pending_sys_operation(&runtime).await;

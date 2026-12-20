@@ -1,5 +1,20 @@
 # Lessons Learned
 
+## 2026-12-20 — Distinguish absent recovery evidence from failed reads
+
+A dangling journal link produced the same read error as a missing journal.
+Check the directory entry first. For private App files, interrupt the first
+installation before its receipt is saved, then move the key aside. Check with
+and without a cached key and with both resource paths absent. Fingerprinting
+the current file alone cannot detect key loss in all three cases.
+
+Interrupt private removal on each side of the receipt write. Moving the
+manifest aside must preserve the only rollback copy in both cases. Also
+redirect an ordinary App destination's parent to a private file with the
+same content after approval. Recheck ownership before using the hash.
+For Sys, change just the nested receipt version while keeping a valid
+journal and matching resource. Container validation alone missed it.
+
 ## 2026-12-20 — Check cleanup and approval at recovery boundaries
 
 An App JSON merge with a durable receipt skipped its approved cleanup and

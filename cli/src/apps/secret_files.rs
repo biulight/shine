@@ -32,44 +32,42 @@ impl Provider {
     fn key_path(&self) -> PathBuf {
         self.config.shine_dir().join("app-secret-fingerprint.key")
     }
-    fn key(&self) -> Result<Arc<Zeroizing<Vec<u8>>>> {
+    fn key(&self, require_durable: bool) -> Result<Arc<Zeroizing<Vec<u8>>>> {
         let path = self.key_path();
         let mut keys = KEYS
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| anyhow::anyhow!("fingerprint key lock poisoned"))?;
+        let durable = private_read(&path)?;
+        if durable.is_none() {
+            // The first journal can predate the first receipt. A cached
+            // preview key cannot replace the installation key in that gap.
+            let absent = |name: &str| {
+                matches!(fs::symlink_metadata(self.config.shine_dir().join(name)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            };
+            ensure!(
+                !require_durable
+                    && absent("app-secret-manifest.json")
+                    && absent("app-secret-operation.json"),
+                "App secret fingerprint key missing; preserve state and restore the key"
+            );
+        }
         if let Some(key) = keys.get(&path) {
-            if let Some(bytes) = private_read(&path)? {
+            if let Some(bytes) = durable {
                 ensure!(
                     bytes.as_slice() == key.as_slice(),
                     "App fingerprint key changed; retry with fresh state"
                 );
-            } else {
-                ensure!(
-                    !self
-                        .config
-                        .shine_dir()
-                        .join("app-secret-manifest.json")
-                        .try_exists()?,
-                    "App fingerprint key missing; restore the key before continuing"
-                );
             }
             return Ok(key.clone());
         }
-        let bytes = match private_read(&path)? {
+        let bytes = match durable {
             Some(bytes) => {
                 ensure!(bytes.len() == 32, "invalid App secret fingerprint key");
                 bytes
             }
             None => {
-                ensure!(
-                    !self
-                        .config
-                        .shine_dir()
-                        .join("app-secret-manifest.json")
-                        .try_exists()?,
-                    "App secret fingerprint key missing; preserve state and restore the key"
-                );
                 let mut key = Zeroizing::new(vec![0; 32]);
                 getrandom::fill(&mut key)
                     .map_err(|_| anyhow::anyhow!("cannot generate fingerprint key"))?;
@@ -206,6 +204,10 @@ fn write_private(
     result
 }
 impl SecretFileObservation for Provider {
+    fn verify_recovery_key(&self) -> Result<()> {
+        self.key(true).map(drop)
+    }
+
     fn exists(&self, path: &Path) -> Result<bool> {
         check(path)?;
         match fs::symlink_metadata(path) {
@@ -280,7 +282,7 @@ impl SecretFileIo for Provider {
         }
     }
     fn fingerprint(&self, bytes: &[u8]) -> Result<String> {
-        keyed_fingerprint(&self.key()?, bytes)
+        keyed_fingerprint(&self.key(false)?, bytes)
     }
     fn save_state(&self, name: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.state(name)?;
@@ -303,7 +305,7 @@ impl SecretFileIo for Provider {
         }
     }
     fn prepare_key(&self) -> Result<()> {
-        let key = self.key()?;
+        let key = self.key(false)?;
         let path = self.key_path();
         match private_read(&path)? {
             Some(bytes) => ensure!(

@@ -30,6 +30,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if let Some(plan) = self.plan_secret_recovery().await? {
             return Ok(plan);
         }
+        self.check_app_files().await
+    }
+
+    pub(in crate::runtime) async fn check_app_files(&self) -> Result<PlanV1> {
         let (journal, journal_bytes) =
             load_app_operation_journal(self.host(), &self.context().shine_dir)
                 .await?

@@ -17,10 +17,8 @@ pub(super) async fn load_sys_operation_journal(
     shine_dir: &Path,
 ) -> Result<Option<(SysOperationJournalV1, Vec<u8>)>> {
     let path = shine_dir.join(SYS_OPERATION_JOURNAL_FILE);
-    let bytes = match host.read(&path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(error.into_anyhow("reading Sys operation journal")),
+    let Some(bytes) = crate::runtime::inspection::read_journal(host, &path).await? else {
+        return Ok(None);
     };
     let journal: SysOperationJournalV1 =
         toml::from_slice(&bytes).context("failed to parse Sys operation journal")?;

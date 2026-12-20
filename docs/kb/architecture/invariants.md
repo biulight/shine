@@ -258,6 +258,14 @@ bugs. Check this list before changing the modules named in each entry.
   target fields must belong to the generated Plan's canonical allow-list. Neither serialized
   operation state nor progress events authorize mutation (ADR 0079).
 
+- **[Recovery checks](../decisions/0225-recovery-evidence.md) preserve uncertainty.** Only
+  a missing journal entry establishes absence. Report failed observations separately and
+  keep checking other domains. Never assume default preset roots for a Shell cache or
+  snapshot, or launch a native DNS provider to fill a gap. A private journal requires the
+  durable fingerprint key even before the first receipt and when both paths are absent.
+  A previous private receipt also requires a readable manifest. An empty manifest can
+  establish removal of the last entry. A missing manifest cannot.
+
 - **Sys profile approval binds preserved integrations.** Profile enable/disable observes the
   resulting enabled item set; nonempty bootstrap observes the existing enabled set it preserves,
   in addition to selected receipts. Pure PATH integrations can change composition without changing

@@ -1075,9 +1075,45 @@ package = "tool"
         host.put_file(&path, bytes.to_vec());
         let since = host.operations().len();
         let error = service.operation_state(kind).await.unwrap_err();
+        let checks = crate::runtime::RecoveryChecks::inspect(
+            host,
+            &home_dir(),
+            &home_dir().join(".shine"),
+            None,
+        )
+        .await;
+        let observed = match kind {
+            CapabilityKindV1::App => checks.app_files,
+            CapabilityKindV1::Shell => checks.shell,
+            CapabilityKindV1::Sys => checks.sys,
+        };
+        assert_eq!(
+            observed,
+            crate::runtime::RecoveryCheck::Incomplete {
+                journal_seen: true,
+                reason: crate::runtime::RecoveryIssue::Evidence,
+            }
+        );
         assert_eq!(host.read(&path).await.unwrap(), bytes);
         assert_observation_only(host, since);
         error
+    }
+
+    #[tokio::test]
+    async fn f18_dangling_journal_is_never_idle() {
+        use crate::runtime::FileSystemHost;
+        for (kind, name) in JOURNALS {
+            let service = FrontendService::new(runtime(InMemoryHost::new(), snapshot()));
+            let root = &service.runtime().context().shine_dir;
+            let host = service.runtime().host();
+            let path = root.join(name);
+            let missing = root.join("missing");
+            host.symlink(&missing, &path).await.unwrap();
+            let since = host.operations().len();
+            assert!(service.operation_state(kind).await.is_err(), "{kind:?}");
+            assert_eq!(host.read_link(&path).await.unwrap(), missing);
+            assert_observation_only(host, since);
+        }
     }
 
     #[tokio::test]

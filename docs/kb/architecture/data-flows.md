@@ -432,6 +432,12 @@ journal was observed; journal presence does not establish that a process is aliv
 durable bookkeeping, not a substitute for receipt/positive-marker and live-resource validation.
 Corrupt or future journals return a safe diagnostic without cleanup.
 
+[Runtime recovery checks](../decisions/0225-recovery-evidence.md) use the same domain readers
+and planners without loading configuration. Inspect private App evidence before ordinary App
+evidence, then Shell and Sys. Report each result independently. While a private journal may be
+pending, only decode the ordinary journal. Its recovery assessment needs a fresh read after
+private recovery. No Plan or approval leaves this check.
+
 `frontend/events.rs` explicitly projects each `RuntimeEvent` variant to a versioned event kind,
 execution-local sequence, optional reviewed canonical target and typed outcome. It never copies
 raw codes, details, output, labels, paths or environment values. `ProjectedObserver` forwards the
@@ -1037,7 +1043,9 @@ approved PlanV1
 If execution is interrupted, recovery is separate from ordinary lifecycle planning:
 
 ```text
-read versioned journal + App manifest + destination + optional persistent/transaction backup
+read versioned journal + App manifest + private receipt claims
+  → reject private target and rollback overlaps, including aliases through parent directories
+  → observe destination + optional persistent/transaction backup
   → build app-recovery Plan bound to exact journal, manifest, and current path bytes
   → matching durable creation receipt => preserve manifest-owned destination/backup; clean journal
   → matching durable update or JSON merge receipt => preserve the current destination and
@@ -1062,7 +1070,7 @@ read versioned journal + App manifest + destination + optional persistent/transa
     protected path; authorize after recovery Plan approval, then use privileged move/remove
   → privileged create/update recovery follows the same rule for protected destination,
     persistent-backup, and rollback mutations
-  → any changed destination, backup, rollback material, or receipt => blocked/preserved
+  → changes that conflict with the action's recovery conditions => blocked/preserved
   → `shine app recover` renders explicit destination + operation-journal steps
   → default-No approval, or `--yes` for non-interactive recovery
   → acquire operation lock
@@ -1402,7 +1410,9 @@ split DNS binds the complete previous and desired typed state rather than shelli
 recovery.
 
 A pending journal blocks later mutating Sys Plans. `shine sys recover` captures the journal,
-manifest, resource, and rollback observations in a fresh `sys-recovery` Plan. Under the lifecycle
+manifest, resource, and rollback observations in a fresh `sys-recovery` Plan. Validate the
+previous, desired and matching current receipt versions independently of the container.
+Reject duplicate records for the affected item before replacing its receipt. Under the lifecycle
 locks it validates approval before and after acquiring the privileged lock, using the freshly
 read journal for recovery. Before receipt commit it restores only fingerprint-matching previous
 state. After commit it keeps the desired resource and cleans exact rollback.

@@ -128,6 +128,11 @@ impl SysOperationJournalV1 {
         let [action] = self.action_ir.actions.as_slice() else {
             bail!("a Sys operation journal must contain exactly one action");
         };
+        for entry in self.receipt.previous.iter().chain(&self.receipt.desired) {
+            if let Some(receipt) = &entry.receipt {
+                receipt.ensure_supported()?;
+            }
+        }
         let profile = matches!(&action.kind, ActionKindV1::ReconcileSysProfileBlocks { os_id, .. }
             if action.target == "sys/profile" && self.receipt.previous.iter().chain(&self.receipt.desired)
                 .all(|entry| !entry.managed && &entry.os_id == os_id));
@@ -675,6 +680,22 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
     transition: &SysReceiptTransitionV1,
     kind: &ActionKindV1,
 ) -> Result<ReceiptBoundary> {
+    let identity = transition
+        .previous
+        .as_deref()
+        .or(transition.desired.as_deref())
+        .context("Sys receipt transition identity")?;
+    let mut matching = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.os_id == identity.os_id && entry.item_id == identity.item_id);
+    let current = matching.next();
+    if matching.next().is_some() {
+        bail!("duplicate Sys records for the receipt transition");
+    }
+    if let Some(receipt) = current.and_then(|entry| entry.receipt.as_ref()) {
+        receipt.ensure_supported()?;
+    }
     if let ActionKindV1::ReconcileSysProfileBlocks { files, .. } = kind {
         let paths = files
             .iter()
@@ -713,16 +734,6 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
             }
         }
     }
-    let identity = transition
-        .previous
-        .as_deref()
-        .or(transition.desired.as_deref());
-    let current = identity.and_then(|identity| {
-        manifest
-            .entries
-            .iter()
-            .find(|entry| entry.os_id == identity.os_id && entry.item_id == identity.item_id)
-    });
     Ok(
         if current.is_some()
             && current == transition.previous.as_deref()
