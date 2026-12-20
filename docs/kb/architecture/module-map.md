@@ -182,7 +182,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `sys list/bootstrap/profile/...` | `cli/src/sys/` |
 | `theme sync` | `cli/src/theme/` |
 | `clear serve` | `cli/src/legacy_serve.rs`; config-independent retired user-service cleanup |
-| `state check`, hidden `__maintenance-worker` | `cli/src/maintenance/`; best-effort advisory scheduling, scoped cache, detached read-only worker |
+| `state check`, hidden `__maintenance-worker` | `cli/src/maintenance/` handles advisory scheduling, scoped cache and detached probes. Only explicit checks call `RecoveryChecks::inspect` for the selected runtime. |
 | `env ...` | `cli/src/env/` plus `cli/src/secret/` |
 | `preset export/copy/link/unlink/overlay` | `cli/src/preset_commands.rs` |
 | `preset new/validate/lint/plan/test/pack` | Kind template handlers plus the `cli/src/preset_{validation,lint,authoring,test,pack}.rs` adapters |

@@ -50,7 +50,7 @@ shine upgrade app/starship
 | `shine task ...` / `shine run <NAME>` | 保存和运行个人命令 |
 | `shine self ...` | 安装或升级 Shine 程序 |
 | `shine state migrate` | 预览或应用受支持的旧状态迁移 |
-| `shine state check` | 立即检查需要手动处理的维护事项，不执行修改 |
+| `shine state check` | 检查维护事项和中断的操作，不执行修复 |
 | `shine clear serve` | 停止并移除已退役的 HTTP 用户服务注册 |
 | `shine trust ...` | 审阅外部预设代码的目标级信任 |
 | `shine completions ...` | 生成或安装 Shell 补全 |
@@ -408,7 +408,17 @@ shine state check
 ```
 
 非交互调用会跳过自动提醒，部分提醒可能在后续调用时出现。
-检查未完成时，请解决提示中的问题，再运行 `shine state check`。
+只有显式检查才会报告所选运行时的恢复记录。检查会更新维护缓存，保留安装和恢复文件原状。
+若检查时用 `--config-dir` 或 `SHINE_CONFIG_DIR` 指定了运行时，恢复和复查时请沿用同一目录。
+
+进程退出后仍可能留下事务日志。看到 `ready for review` 或 `recovery blocked` 时，
+请用 `shine app recover`、`shine shell recover` 或 `shine sys recover` 审阅相应计划。
+处理冲突时请保留相关文件。若同时存在两份 App 日志，先处理私有文件，再运行
+`shine state check` 复查。每次恢复都需要单独批准。
+
+在脚本中，退出码 0 仍可能表示恢复受阻，或某项旧服务探测失败。若有恢复检查未完成，
+命令会报告其他检查结果并以退出码 1 结束。请按对应提示处理后重试。
+不要删除事务日志，也不要用新密钥替代丢失的 App 指纹密钥。
 
 ### 移除旧 HTTP 服务
 

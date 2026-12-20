@@ -52,7 +52,7 @@ shine upgrade app/starship
 | `shine task ...` / `shine run <NAME>` | Save and run personal commands |
 | `shine self ...` | Install or upgrade the Shine binary |
 | `shine state migrate` | Preview or apply supported legacy-state migrations |
-| `shine state check` | Check for maintenance actions now without applying them |
+| `shine state check` | Check for maintenance actions and interrupted operations without applying repairs |
 | `shine clear serve` | Stop and remove the retired HTTP service registration |
 | `shine trust ...` | Review target-scoped trust for external Preset code |
 | `shine completions ...` | Generate or install shell completions |
@@ -442,7 +442,20 @@ shine state check
 ```
 
 Automatic reminders are skipped in noninteractive use and may appear on a later invocation.
-If a check cannot finish, resolve the reported issue and retry `shine state check`.
+Only the explicit check reports recovery records for the selected runtime. It updates the
+maintenance cache and leaves installation and recovery files untouched.
+If you selected a runtime with `--config-dir` or `SHINE_CONFIG_DIR`, use the same directory
+for recovery and follow-up checks.
+
+A journal can remain after a process exits. If you see `ready for review` or `recovery blocked`,
+review the plan with `shine app recover`, `shine shell recover`, or `shine sys recover`.
+Keep the files while resolving conflicts. If both App journals are present, handle private
+files first, then repeat `shine state check`. Each recovery needs separate approval.
+
+For scripts, exit code 0 can include blocked recovery or a failed legacy service probe.
+An incomplete recovery check exits with code 1 after reporting the other results. Follow the
+guidance for that entry and retry. Never delete a journal or replace a missing App fingerprint
+key with a new one.
 
 ### Remove the retired HTTP service
 

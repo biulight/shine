@@ -1615,6 +1615,11 @@ changes.
    worker cannot resurrect a reminder.
    If a newer check or cleanup supersedes an explicit check, it prints a retry warning and exits
    nonzero without a completion summary; it cannot commit its obsolete findings.
+7. Only the explicit command also runs [recovery checks](../decisions/0225-recovery-evidence.md)
+   outside the maintenance locks. It reports private App files, ordinary App files, Shell and Sys
+   even if the advisory cache failed. Recovery results never enter the cache or worker.
+   An incomplete recovery check fails the command after all four results. A blocked Plan or
+   an individual service probe failure alone leaves the exit status successful.
 
 No advisory worker applies changes, executes Presets, or decides trust/approval/release gates.
 

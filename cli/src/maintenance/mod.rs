@@ -5,7 +5,9 @@ mod worker;
 use crate::commands::{AppCommands, Commands, ShellCommands, SysCommands, TaskCommands};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use shine_core::runtime::{FileSystemHost, ProcessHost, RealHost};
+use shine_core::runtime::{
+    FileSystemHost, ProcessHost, RealHost, RecoveryCheck, RecoveryChecks, RecoveryIssue,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::IsTerminal,
@@ -328,21 +330,102 @@ pub async fn maybe_notify(command: &Commands) {
 
 /// Explicit synchronous inspection, available even with invalid/retired config.
 pub async fn handle_check() -> Result<()> {
-    let scope = Scope::from_env()?;
-    let report = inspect(&scope, &RealHost, RULES, true, now()).await?;
-    if report.superseded {
-        print_advisory_messages([
-            "Warning: maintenance check was superseded by another check or cleanup; retry `shine state check`.",
-        ]);
+    let maintenance = async {
+        let scope = Scope::from_env()?;
+        inspect(&scope, &RealHost, RULES, true, now()).await
+    }
+    .await;
+    if let Ok(report) = &maintenance {
+        if report.superseded {
+            print_advisory_messages([
+                "Warning: maintenance check was superseded by another check or cleanup; retry `shine state check`.",
+            ]);
+            return Err(crate::output::ReportedCommandFailure.into());
+        }
+        print_advisories(&report.notifications, report.failures);
+        println!(
+            "Maintenance checks complete: {} action(s) required, {} check(s) incomplete.",
+            report.actions.len(),
+            report.failures
+        );
+    }
+
+    // A failed advisory cache must not hide recovery evidence. Keep these
+    // observations out of the worker, its locks and its cached findings.
+    let config = crate::config::Config::for_user_registry();
+    let observer = crate::apps::secret_files::Provider::new(config.clone());
+    let checks = Box::pin(RecoveryChecks::inspect(
+        &RealHost,
+        &config.home_dir,
+        config.shine_dir(),
+        Some(std::sync::Arc::new(observer)),
+    ))
+    .await;
+    let incomplete = print_recovery_checks(checks);
+    maintenance?;
+    if incomplete {
         return Err(crate::output::ReportedCommandFailure.into());
     }
-    print_advisories(&report.notifications, report.failures);
-    println!(
-        "Maintenance checks complete: {} action(s) required, {} check(s) incomplete.",
-        report.actions.len(),
-        report.failures
-    );
     Ok(())
+}
+
+fn print_recovery_checks(checks: RecoveryChecks) -> bool {
+    use RecoveryCheck::*;
+    let journal_found = |check| match check {
+        NoJournal => false,
+        Incomplete { journal_seen, .. } => journal_seen,
+        Ready | Blocked | AfterPrivate => true,
+    };
+    let domains = [
+        ("App private files", "app", checks.app_private),
+        ("App files", "app", checks.app_files),
+        ("Shell", "shell", checks.shell),
+        ("Sys", "sys", checks.sys),
+    ];
+    println!("Recovery evidence");
+    if domains.iter().any(|(_, _, check)| *check != NoJournal)
+        && crate::config::config_dir_override().is_some()
+    {
+        println!(
+            "Use the same `--config-dir` or `SHINE_CONFIG_DIR` for recovery and follow-up checks."
+        );
+    }
+    let mut incomplete = false;
+    for (label, domain, check) in domains {
+        print!("  {label}: ");
+        if journal_found(check) {
+            print!("journal found, ");
+        }
+        match check {
+            NoJournal => println!("no journal"),
+            Ready => println!("ready for review with `shine {domain} recover`"),
+            Blocked => {
+                println!("recovery blocked. Review the conflict with `shine {domain} recover`.")
+            }
+            AfterPrivate => println!("recheck after private recovery"),
+            Incomplete { reason, .. } => {
+                incomplete = true;
+                print!("check incomplete, {reason}. ");
+                match reason {
+                    RecoveryIssue::Evidence => {
+                        println!("Preserve the files and check access and version compatibility.")
+                    }
+                    RecoveryIssue::FingerprintKey => {
+                        println!("Check access or restore the original key from backup.")
+                    }
+                    RecoveryIssue::PresetSource | RecoveryIssue::NativeDns => {
+                        println!("Review with `shine {domain} recover`.")
+                    }
+                }
+            }
+        }
+    }
+    if journal_found(checks.app_private) && journal_found(checks.app_files) {
+        println!(
+            "Resolve the private App transaction first, then repeat `shine state check`. Each `shine app recover` requires separate approval."
+        );
+    }
+    incomplete
 }
 
 fn print_advisories(actions: &BTreeSet<Action>, failures: usize) {
