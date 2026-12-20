@@ -379,5 +379,22 @@ use recovery_apply::restore_json_keys_from_rollback;
 use recovery_assessment::*;
 use recovery_plan::observe_recovery_pair;
 
+pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let journal = parse_app_journal(bytes)?;
+    let mut paths = Vec::new();
+    for action in &journal.action_ir.actions {
+        let claims = super::file_claims::app_action_paths(&action.kind);
+        if claims.is_empty() {
+            bail!("unknown App recovery dependencies");
+        }
+        paths.extend(
+            claims
+                .into_iter()
+                .map(super::file_claims::AppClaim::into_path),
+        );
+    }
+    Ok(paths)
+}
+
 #[cfg(test)]
 mod tests;

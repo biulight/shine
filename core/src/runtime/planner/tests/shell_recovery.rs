@@ -1734,6 +1734,32 @@ async fn launcher_state(
 }
 
 #[tokio::test]
+async fn f18_migration_observes_launcher_and_rollback_from_one_shell_journal() {
+    let (runtime, launcher) = launcher_update_fixture().await;
+    let install = shell_install_request();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    install_with_failing_receipt(
+        &runtime,
+        install,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await;
+    let journal = runtime
+        .host()
+        .read(&shell_journal_path(&runtime))
+        .await
+        .unwrap();
+    let mut paths = Vec::new();
+    crate::runtime::check_migration_journal(SHELL_OPERATION_JOURNAL_FILE, &journal, |path| {
+        paths.push(path.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(paths.contains(&launcher));
+    assert!(paths.contains(&managed_file_rollback_path(&launcher)));
+}
+
+#[tokio::test]
 async fn shell_launcher_update_receipt_failure_recovers_previous_resource() {
     let (runtime, launcher) = launcher_update_fixture().await;
     let install = shell_install_request();

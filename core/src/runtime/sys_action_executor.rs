@@ -172,31 +172,61 @@ impl SysOperationJournalV1 {
     }
 }
 
-impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    pub(in crate::runtime) async fn pending_sys_file_paths(&self) -> Result<Vec<PathBuf>> {
-        let mut paths = Vec::new();
-        if let Some((journal, _)) =
-            load_sys_operation_journal(self.host(), &self.context().shine_dir).await?
-        {
-            for action in &journal.action_ir.actions {
-                if let ActionKindV1::ReconcileSysProfileBlocks { files, .. } = &action.kind {
-                    for file in files {
-                        paths.extend([file.destination.clone(), file.rollback.clone()]);
-                    }
-                }
-            }
-            for entry in journal
-                .receipt
-                .previous
-                .iter()
-                .chain(&journal.receipt.desired)
-            {
-                if let Some(receipt) = &entry.receipt {
-                    paths.extend(receipt.file_claim_paths());
+pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let journal = journal_io::parse_sys_journal(bytes)?;
+    let mut paths = journal.claim_paths();
+    // A historical receipt alone need not describe all the action's resources.
+    match &journal.action_ir.actions[0].kind {
+        ActionKindV1::ReconcileSysProfileBlocks { .. } => {}
+        ActionKindV1::ReconcileSysSplitDns { previous, desired } => {
+            for state in previous.iter().chain(desired) {
+                if state.os_id != "windows" {
+                    paths.push(state.resource.clone());
                 }
             }
         }
-        Ok(paths)
+        kind => {
+            let claims = super::file_claims::app_action_paths(kind);
+            if claims.is_empty() {
+                bail!("unknown Sys recovery dependencies");
+            }
+            paths.extend(
+                claims
+                    .into_iter()
+                    .map(super::file_claims::AppClaim::into_path),
+            );
+        }
+    }
+    Ok(paths)
+}
+
+impl SysOperationJournalV1 {
+    fn claim_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for action in &self.action_ir.actions {
+            if let ActionKindV1::ReconcileSysProfileBlocks { files, .. } = &action.kind {
+                for file in files {
+                    paths.extend([file.destination.clone(), file.rollback.clone()]);
+                }
+            }
+        }
+        for entry in self.receipt.previous.iter().chain(&self.receipt.desired) {
+            if let Some(receipt) = &entry.receipt {
+                paths.extend(receipt.file_claim_paths());
+            }
+        }
+        paths
+    }
+}
+
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn pending_sys_file_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(
+            load_sys_operation_journal(self.host(), &self.context().shine_dir)
+                .await?
+                .map(|(journal, _)| journal.claim_paths())
+                .unwrap_or_default(),
+        )
     }
     pub(crate) async fn sys_operation_journal_bytes(&self) -> Result<Option<Vec<u8>>> {
         Ok(

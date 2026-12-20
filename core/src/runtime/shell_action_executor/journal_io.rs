@@ -8,11 +8,16 @@ pub(super) async fn load_shell_operation_journal(
     let Some(bytes) = crate::runtime::inspection::read_journal(host, &path).await? else {
         return Ok(None);
     };
-    let journal: ShellOperationJournalV1 = toml::from_slice(&bytes).map_err(|_| {
+    let journal = parse_shell_journal(&bytes)?;
+    Ok(Some((journal, bytes)))
+}
+
+pub(super) fn parse_shell_journal(bytes: &[u8]) -> Result<ShellOperationJournalV1> {
+    let journal: ShellOperationJournalV1 = toml::from_slice(bytes).map_err(|_| {
         anyhow::anyhow!("failed to parse Shell operation journal (contents omitted)")
     })?;
     journal.validate()?;
-    Ok(Some((journal, bytes)))
+    Ok(journal)
 }
 
 pub(super) async fn save_shell_operation_journal(

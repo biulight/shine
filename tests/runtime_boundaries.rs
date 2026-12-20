@@ -463,6 +463,87 @@ fn write_applied_app_journal(root: &Path, dest: &Path) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_migration_separates_runtime_edits_from_pending_project_work() {
+    let mut f = Fixture::new();
+    f.0 = f.0.canonicalize().unwrap();
+    let root = f.state();
+    let user = root.join("config.toml");
+    let project = f.0.join("project/shine.config.toml");
+    let cache = root.join("update-check.json");
+    let journal = root.join("app-operation-journal.toml");
+    let dest = f.0.join("fake-root-home/managed");
+    write_applied_app_journal(&root, &dest);
+    let evidence = fs::read(&journal).unwrap();
+    fs::write(&user, "schema_version=0\n").unwrap();
+    fs::write(&cache, "old").unwrap();
+    fs::write(&project, "gpg_key_id='project'\n").unwrap();
+    for preview in [true, false] {
+        let mut cmd = f.shine();
+        cmd.args(["state", "migrate"]);
+        if preview {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("shine app recover"),
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&project).unwrap(),
+            "gpg_key_id='project'\n"
+        );
+        assert_eq!(fs::read_to_string(&user).unwrap(), "schema_version=0\n");
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "old");
+        assert!(!root.join("config-write.lock").exists());
+        assert!(!root.join("app-lifecycle.lock").exists());
+    }
+    // Neither App transaction depends on the schema or stale update cache.
+    fs::write(&project, "").unwrap();
+    let (private, key, target) = write_pending_private_journal(&f);
+    let pending = fs::read(&private).unwrap();
+    f.run_ok(&["state", "migrate", "--dry-run"]);
+    assert!(!root.join("config-write.lock").exists());
+    f.run_ok(&["state", "migrate"]);
+    assert!(!root.join("app-lifecycle.lock").exists());
+    assert!(!cache.exists());
+    assert_eq!(fs::read(journal).unwrap(), evidence);
+    assert_eq!(fs::read(private).unwrap(), pending);
+    assert_eq!(fs::read(key).unwrap(), [42; 32]);
+    assert!(!target.exists());
+    assert_eq!(fs::read(dest).unwrap(), b"owned");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_migration_keeps_a_cache_named_in_an_old_receipt_transaction() {
+    let f = Fixture::new();
+    let root = f.state();
+    let user = root.join("config.toml");
+    let cache = root.join("update-check.json");
+    let journal = root.join("app-operation-journal.toml");
+    fs::write(&user, "schema_version=0\n").unwrap();
+    write_applied_app_journal(&root, &cache);
+    let evidence = fs::read(&journal).unwrap();
+    for args in [
+        vec!["state", "migrate", "--dry-run"],
+        vec!["state", "migrate"],
+    ] {
+        let out = f.shine().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("shine app recover") && !error.contains("PRIVATE_CANARY"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), evidence);
+        assert_eq!(fs::read(&cache).unwrap(), b"owned");
+        assert_eq!(fs::read_to_string(&user).unwrap(), "schema_version=0\n");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_pending_private_journal(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     let root = f.state();
     let private = root.join("app-secret-operation.json");

@@ -148,7 +148,12 @@ shine completions <bash|zsh|powershell>
 
 `info` 查看文件但不修复它们。`state migrate --dry-run` 预览受支持的旧状态迁移。
 默认检查全局配置、项目配置以及最近的 `shine.workspace.toml`。要选择其他工作区文件，
-请在预演和执行时传入相同的 `--workspace <FILE>`。如果校验失败，请修正提示的文件后重试。
+请在预演和执行时传入相同的 `--workspace <FILE>`。如果配置文件校验失败，请修正该文件后重试。
+
+如果有未完成的 App、Shell 或 Sys 操作，迁移会在修改项目或工作区文件前停止。
+仅更新运行时的迁移，在 Shine 能确认恢复所需文件不受影响时可以继续。
+如果提示需要先恢复，请在同一运行时执行 `shine state check`，按提示完成恢复后再预演迁移。
+请保留所有事务日志和备份。
 
 迁移中断时，已完成的修改会保留。请在原目录中选择同一工作区，重新运行
 `shine state migrate --dry-run`。核对剩余改动后，去掉 `--dry-run` 再次执行。

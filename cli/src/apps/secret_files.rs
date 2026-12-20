@@ -94,6 +94,10 @@ pub(crate) fn recorded_categories(shine_dir: &Path) -> Result<impl Iterator<Item
     Ok(store.entries.into_iter().map(|entry| entry.category))
 }
 
+pub(crate) fn recovery_journal(root: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    private_read(&root.join(APP_SECRET_OPERATION_JOURNAL_FILE))
+}
+
 fn private_read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,

@@ -319,6 +319,67 @@ impl ShellOperationJournalV1 {
     }
 }
 
+fn shell_action_paths(action: &ActionKindV1) -> Vec<&Path> {
+    use ActionKindV1::*;
+    match action {
+        CreateShellLauncher { resources, .. } => {
+            resources.iter().map(|r| r.destination()).collect()
+        }
+        UpdateShellLauncher { resources, .. } | MigrateLegacyShellLauncher { resources, .. } => {
+            resources
+                .iter()
+                .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
+                .collect()
+        }
+        RemoveShellLauncher { resources, .. } | RemoveLegacyShellLauncher { resources } => {
+            resources
+                .iter()
+                .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
+                .collect()
+        }
+        ReplaceShellSnapshot {
+            destination,
+            stage,
+            rollback,
+            ..
+        } => vec![destination, stage, rollback],
+        RemoveShellSnapshot {
+            destination,
+            rollback,
+            ..
+        }
+        | ReplaceShellRenderedFile {
+            destination,
+            rollback,
+            ..
+        }
+        | RemoveShellRenderedFile {
+            destination,
+            rollback,
+            ..
+        } => vec![destination, rollback],
+        ReconcileShellProfile { files, .. } => files
+            .iter()
+            .flat_map(|f| [f.destination.as_path(), f.rollback.as_path()])
+            .collect(),
+        _ => shell_cache_paths(action)
+            .into_iter()
+            .map(PathBuf::as_path)
+            .collect(),
+    }
+}
+
+pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let journal = parse_shell_journal(bytes)?;
+    Ok(journal
+        .action_ir
+        .actions
+        .iter()
+        .flat_map(|action| shell_action_paths(&action.kind))
+        .map(Path::to_path_buf)
+        .collect())
+}
+
 fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
     match action {
         ActionKindV1::ReplaceShellCache { files, .. } => files
@@ -356,51 +417,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        let paths: Vec<&Path> = match action {
-            CreateShellLauncher { resources, .. } => {
-                resources.iter().map(|r| r.destination()).collect()
-            }
-            UpdateShellLauncher { resources, .. }
-            | MigrateLegacyShellLauncher { resources, .. } => resources
-                .iter()
-                .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
-                .collect(),
-            RemoveShellLauncher { resources, .. } | RemoveLegacyShellLauncher { resources } => {
-                resources
-                    .iter()
-                    .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
-                    .collect()
-            }
-            ReplaceShellSnapshot {
-                destination,
-                stage,
-                rollback,
-                ..
-            } => vec![destination, stage, rollback],
-            RemoveShellSnapshot {
-                destination,
-                rollback,
-                ..
-            }
-            | ReplaceShellRenderedFile {
-                destination,
-                rollback,
-                ..
-            }
-            | RemoveShellRenderedFile {
-                destination,
-                rollback,
-                ..
-            } => vec![destination, rollback],
-            ReconcileShellProfile { files, .. } => files
-                .iter()
-                .flat_map(|f| [f.destination.as_path(), f.rollback.as_path()])
-                .collect(),
-            _ => shell_cache_paths(action)
-                .into_iter()
-                .map(PathBuf::as_path)
-                .collect(),
-        };
+        let paths = shell_action_paths(action);
         if matches!(action, ReplaceShellCache { .. } | RemoveShellCache { .. }) {
             let root = if self.context().is_external_presets {
                 self.context().shine_dir.join("presets")

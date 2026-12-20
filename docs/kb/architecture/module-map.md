@@ -277,7 +277,7 @@ execution primitives and transforms live in `core/src/install/`.
 | `core/src/runtime/pack.rs` | Bundle manifest, reproducible tar.gz bytes, and source-tree pack policy |
 | `core/src/runtime/schema.rs` | Generated JSON Schemas for authoring reports, fixtures, and bundle manifests |
 | `cli/src/git_pull.rs`, `cli/src/git_pull/{binding,recovery}.rs` | FF-only pulls, managed checkout verification, local reference evidence for proxy launch, same-source mirroring, staged Git rebinding and local recovery |
-| `cli/src/state.rs` | Shared migration preview and apply plan, cache cleanup, project and Workspace edits, final user schema update |
+| `cli/src/state.rs` | Shared migration preview and apply plan, recovery dependency checks, cache cleanup, project and Workspace edits, final user schema update |
 | `cli/src/status.rs` | App inspection-to-terminal row adapter and stable row re-exports; no independent test-only App status engine |
 | `cli/src/status/shell.rs` | Pure Shell inspection-to-row projection, stable command selectors/targets and typed CLI status priority |
 

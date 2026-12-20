@@ -132,6 +132,47 @@ struct Journal {
     desired: Option<SecretEntry>,
 }
 
+impl Journal {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let journal: Journal = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid secret recovery journal (contents omitted)"))?;
+        ensure!(
+            journal.version == 2
+                && journal.target.is_absolute()
+                && journal.rollback == rollback_path(&journal.target),
+            "invalid secret recovery contract"
+        );
+        // The writer records one target and a receipt transition. Restricting
+        // the preimage for rollback changes only its permissions.
+        fn identity(o: &SecretObservation) -> (&str, &str) {
+            (&o.identity, &o.fingerprint)
+        }
+        ensure!(
+            (journal.previous.is_some() || journal.desired.is_some())
+                && journal
+                    .previous
+                    .iter()
+                    .chain(&journal.desired)
+                    .all(|entry| entry.target == journal.target)
+                && journal.before.as_ref().map(identity)
+                    == journal.protected.as_ref().map(identity)
+                && journal.applied.as_ref().is_none_or(|applied| {
+                    journal
+                        .desired
+                        .as_ref()
+                        .is_some_and(|entry| matches(entry, applied))
+                }),
+            "inconsistent private App recovery evidence"
+        );
+        Ok(journal)
+    }
+}
+
+pub(in crate::runtime) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let journal = Journal::parse(bytes)?;
+    Ok(vec![journal.target, journal.rollback])
+}
+
 #[derive(PartialEq, Eq)]
 struct RecoveryFacts {
     journal: Journal,
@@ -791,37 +832,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let Some(bytes) = self.secret_journal().await? else {
             return Ok(None);
         };
-        let journal: Journal = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("invalid secret recovery journal (contents omitted)"))?;
-        ensure!(
-            journal.version == 2
-                && journal.target.is_absolute()
-                && journal.rollback == rollback_path(&journal.target),
-            "invalid secret recovery contract"
-        );
-        // The writer records one target and a receipt transition. Restricting
-        // the preimage for rollback changes only its permissions.
-        fn identity(o: &SecretObservation) -> (&str, &str) {
-            (&o.identity, &o.fingerprint)
-        }
-        ensure!(
-            (journal.previous.is_some() || journal.desired.is_some())
-                && journal
-                    .previous
-                    .iter()
-                    .chain(&journal.desired)
-                    .all(|entry| entry.target == journal.target)
-                && journal.before.as_ref().map(identity)
-                    == journal.protected.as_ref().map(identity)
-                && journal.applied.as_ref().is_none_or(|applied| {
-                    journal
-                        .desired
-                        .as_ref()
-                        .is_some_and(|entry| matches(entry, applied))
-                }),
-            "inconsistent private App recovery evidence"
-        );
-        Ok(Some(journal))
+        Journal::parse(&bytes).map(Some)
     }
 
     pub(in crate::runtime) async fn pending_secret_file_paths(&self) -> Result<Vec<PathBuf>> {

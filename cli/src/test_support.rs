@@ -49,6 +49,29 @@ pub async fn make_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+#[cfg(test)]
+pub(crate) fn ordinary_creation_journal(destination: &Path) -> String {
+    use shine_core::action::{ActionIrV1, DeclarativeActionV1};
+    let ir = ActionIrV1::new(
+        "ordinary",
+        vec![DeclarativeActionV1::create_managed_file(
+            "copy",
+            "app/other",
+            "file",
+            destination.to_owned(),
+            shine_core::install::hash_content(b"owned"),
+            false,
+        )],
+    );
+    toml::to_string(&serde_json::json!({
+        "schema_version": 2, "action_ir": ir,
+        "actions": [{"action_id":"copy", "state":"applied"}],
+        "approval": { "schema_version": shine_core::plan::PLAN_APPROVAL_SCHEMA_VERSION,
+            "plan_fingerprint": "0".repeat(64), "approved_permissions": [] },
+    }))
+    .unwrap()
+}
+
 /// A real approved Core installation over a virtual filesystem, shared by CLI consumer regressions.
 pub async fn installed_shell_runtime()
 -> shine_core::runtime::CoreRuntime<shine_core::runtime::InMemoryHost> {

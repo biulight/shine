@@ -1757,10 +1757,12 @@ entries, so capture cannot open a FIFO, socket, or device as a regular preset pa
 `state migrate` selects the nearest project and the explicit or nearest Workspace.
 It builds the [same plan](../decisions/0222-migration-and-external-observations.md)
 for preview and apply, including the stale cache and the final user configuration.
-For a nonempty plan, apply takes the runtime configuration lock once before rechecking
-the selection, missing inputs and original bytes. Keep the lock through cleanup
-and the last changed file. Each publication updates the expected contents for the
-next check. A retry starts from disk.
+For a nonempty plan, [check recovery dependencies](../decisions/0226-migration-recovery-dependencies.md)
+before cleanup. A project or Workspace edit requires the App lifecycle lock first.
+Acquire the runtime configuration lock last and only once. Recheck the selection,
+missing inputs, original bytes and recovery journals after each wait and before
+publication. Retain the locks through cleanup and the last changed file. Each
+publication updates the expected contents for the next check. A retry starts from disk.
 
 A managed mirror switch takes the App lock, then the runtime configuration lock.
 Keep the latter from the selection recheck through digest capture and journal

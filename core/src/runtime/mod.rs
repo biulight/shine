@@ -126,7 +126,7 @@ pub use profile::{
     ShellConfigUpdate, ShellProfileRemoval, detach_account_shell_loader,
     managed_shell_profile_path, shell_source_command, supports_completion_registration,
 };
-pub use recovery_check::{RecoveryCheck, RecoveryChecks, RecoveryIssue};
+pub use recovery_check::{RecoveryCheck, RecoveryChecks, RecoveryIssue, check_migration_journal};
 pub use schema::{
     PRESET_SCHEMA_REFERENCE_VERSION, PresetSchemaReferenceV1, PresetSchemaReferenceV2,
     preset_schema_reference_v1, preset_schema_reference_v2,

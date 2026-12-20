@@ -3,9 +3,20 @@ use crate::config::{CURRENT_RUNTIME_SCHEMA_VERSION, Config};
 use crate::config::{ConfigInput, ConfigTarget, RuntimeWriteGuard};
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail, ensure};
+use shine_core::runtime::{
+    APP_OPERATION_JOURNAL_FILE, HeldLocks, RealHost, SHELL_OPERATION_JOURNAL_FILE,
+    SYS_OPERATION_JOURNAL_FILE, check_migration_journal,
+    secret_files::APP_SECRET_OPERATION_JOURNAL_FILE,
+};
 use std::path::{Path, PathBuf};
 
 const UPDATE_CACHE_FILE: &str = "update-check.json";
+const JOURNALS: [(&str, &str); 4] = [
+    (APP_SECRET_OPERATION_JOURNAL_FILE, "app"),
+    (APP_OPERATION_JOURNAL_FILE, "app"),
+    (SHELL_OPERATION_JOURNAL_FILE, "shell"),
+    (SYS_OPERATION_JOURNAL_FILE, "sys"),
+];
 
 pub async fn handle_migrate(config: &Config, dry_run: bool) -> Result<()> {
     migrate_with_workspace(config, None, dry_run).await
@@ -129,11 +140,83 @@ fn cache_digest(path: &Path) -> Result<Option<String>> {
     )))
 }
 
+// Only external edits need the lifecycle lock. The runtime's configuration
+// and disposable cache are already reserved against new managed resources.
+#[derive(Clone)]
+struct MigrationProtection {
+    app_lock: Option<crate::persist::OutputPath>,
+    home: PathBuf,
+    journals: Vec<Option<String>>,
+}
+
+impl MigrationProtection {
+    fn capture(config: &Config, external: bool) -> Result<Self> {
+        let root = config.shine_dir();
+        let app_lock = external
+            .then(|| crate::persist::OutputPath::new(root, &root.join("app-lifecycle.lock")))
+            .transpose()?;
+        let mut protection = Self {
+            app_lock,
+            home: config.home_dir.clone(),
+            journals: Vec::new(),
+        };
+        for (name, domain) in JOURNALS {
+            let digest = protection.observe(root, name, domain)?;
+            protection.journals.push(digest);
+        }
+        Ok(protection)
+    }
+
+    fn observe(&self, root: &Path, name: &str, domain: &str) -> Result<Option<String>> {
+        let path = root.join(name);
+        let inspect = || -> Result<Option<String>> {
+            if !ConfigInput::is_present(&path)? {
+                return Ok(None);
+            }
+            ensure!(self.app_lock.is_none(), "pending transaction");
+            let bytes = if name == APP_SECRET_OPERATION_JOURNAL_FILE {
+                crate::apps::secret_files::recovery_journal(root)?
+                    .context("private journal disappeared")?
+            } else {
+                zeroize::Zeroizing::new(
+                    ConfigInput::capture_sync(&path)?
+                        .contents
+                        .context("journal disappeared")?
+                        .into_bytes(),
+                )
+            };
+            check_migration_journal(name, &bytes, |resource| {
+                crate::persist::OutputPath::for_user(root, &self.home, resource)?;
+                Ok(())
+            })?;
+            Ok(Some(shine_core::digest::sha256_hex(&bytes)))
+        };
+        inspect().map_err(|_| anyhow::anyhow!(
+            "Migration stopped to preserve recovery files. Run `shine state check` and review `shine {domain} recover` in the same runtime before retrying."
+        ))
+    }
+
+    fn verify(&self, root: &Path) -> Result<()> {
+        if let Some(lock) = &self.app_lock {
+            lock.verify()?;
+            crate::persist::check_lock_file(&lock.resolved, "App lifecycle")?;
+        }
+        for ((name, domain), expected) in JOURNALS.into_iter().zip(&self.journals) {
+            ensure!(
+                self.observe(root, name, domain)? == *expected,
+                "Recovery evidence changed. Run `shine state check` and preview migration again."
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct MigrationPlan {
     selection: Selection,
     explicit: Option<PathBuf>,
     runtime: crate::lifecycle_plan::RuntimeDirectory,
+    protection: Option<MigrationProtection>,
     user_edit_root: Option<PathBuf>,
     cache: Option<(crate::persist::OutputPath, Option<String>)>,
     files: Vec<PlannedFile>,
@@ -199,10 +282,18 @@ impl MigrationPlan {
                 );
             }
         }
+        let external = files
+            .iter()
+            .any(|file| file.edit.is_some() && file.input.path != global);
+        let protection =
+            (external || user_edit_root.is_some() || matches!(cache, Some((_, Some(_)))))
+                .then(|| MigrationProtection::capture(config, external))
+                .transpose()?;
         let plan = Self {
             selection,
             explicit: explicit.map(Path::to_owned),
             runtime,
+            protection,
             user_edit_root,
             cache,
             files,
@@ -213,6 +304,9 @@ impl MigrationPlan {
 
     fn verify(&self) -> Result<()> {
         self.runtime.verify()?;
+        if let Some(protection) = &self.protection {
+            protection.verify(self.runtime.resolved())?;
+        }
         // Restoring an interrupted switch requires the exact original user bytes.
         if let Some(root) = &self.user_edit_root {
             crate::git_pull::recovery::check_pending(root)?;
@@ -239,12 +333,18 @@ impl MigrationPlan {
 
     async fn apply(&mut self, mut checkpoint: impl FnMut(&Path) -> Result<()>) -> Result<()> {
         self.verify()?;
-        if !self.files.iter().any(|file| file.edit.is_some())
-            && !matches!(self.cache, Some((_, Some(_))))
-        {
+        let Some(protection) = &self.protection else {
             return Ok(());
-        }
-        let guard = self.runtime.lock_config(&Default::default()).await?;
+        };
+        let held = HeldLocks::default();
+        let _app = if let Some(lock) = &protection.app_lock {
+            let guard = held.acquire(&RealHost, &lock.resolved).await?;
+            self.verify()?;
+            Some(guard)
+        } else {
+            None
+        };
+        let guard = self.runtime.lock_config(&held).await?;
         self.verify()?;
         guard.verify()?;
         if let Some((cache, Some(_))) = self.cache.take() {
@@ -828,6 +928,148 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn f18_migration_preserves_uncertain_journals_before_cleanup() {
+        let root = make_temp_dir().await;
+        let env = crate::test_support::env_lock();
+        std::env::set_current_dir(&root).unwrap();
+        let mut config = Config::new_for_test(&root);
+        config.schema_version = 0;
+        let cache = root.join(UPDATE_CACHE_FILE);
+        std::fs::write(&cache, "keep").unwrap();
+        for (name, domain) in [
+            ("app-secret-operation.json", "app"),
+            ("app-operation-journal.toml", "app"),
+            ("shell-operation-journal.toml", "shell"),
+            ("sys-operation-journal.toml", "sys"),
+        ] {
+            let path = root.join(name);
+            let damaged = "PRIVATE_CANARY = [bad]";
+            std::fs::write(&path, damaged).unwrap();
+            for preview in [true, false] {
+                let err = handle_migrate(&config, preview).await.unwrap_err();
+                let text = format!("{err:#}");
+                assert!(text.contains(&format!("shine {domain} recover")), "{text}");
+                assert!(!text.contains("PRIVATE_CANARY"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+                assert_eq!(std::fs::read_to_string(&cache).unwrap(), "keep");
+                assert!(!config.config_path().exists());
+                assert!(!root.join("config-write.lock").exists());
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        drop(env);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f18_migration_rechecks_existing_journal_bytes_after_cache_cleanup() {
+        use std::io::Write;
+
+        let root = make_temp_dir().await.canonicalize().unwrap();
+        let env = crate::test_support::env_lock();
+        std::env::set_current_dir(&root).unwrap();
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let mut config = Config::new_for_test(&state);
+        config.schema_version = 0;
+        let original = "schema_version=0\ngpg_key_id='alice'\n";
+        let user = config.config_path();
+        let cache = state.join(UPDATE_CACHE_FILE);
+        let journal = state.join(APP_OPERATION_JOURNAL_FILE);
+        let destination = root.join("managed");
+        let evidence = crate::test_support::ordinary_creation_journal(&destination);
+        std::fs::write(user, original).unwrap();
+        std::fs::write(&cache, "old").unwrap();
+        std::fs::write(&destination, "owned").unwrap();
+        std::fs::write(&journal, &evidence).unwrap();
+
+        // The journal stays valid and independent. Only its original bytes change.
+        let comment = "\n# refreshed after cleanup\n";
+        let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
+        let error = plan
+            .apply(|path| {
+                assert_eq!(path, cache);
+                assert!(!cache.exists());
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&journal)?
+                    .write_all(comment.as_bytes())?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Recovery evidence changed"),
+            "{error:#}"
+        );
+        let refreshed = evidence + comment;
+        assert_eq!(std::fs::read_to_string(user).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), refreshed);
+        handle_migrate(&config, true).await.unwrap();
+        assert_eq!(std::fs::read_to_string(user).unwrap(), original);
+        handle_migrate(&config, false).await.unwrap();
+        assert_schema_recorded(user).await;
+        assert!(
+            std::fs::read_to_string(user)
+                .unwrap()
+                .contains("gpg_recipients")
+        );
+        assert_eq!(std::fs::read_to_string(journal).unwrap(), refreshed);
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), "owned");
+        assert!(!cache.exists());
+        drop(env);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f18_migration_rechecks_journals_after_each_lock_wait() {
+        let root = make_temp_dir().await;
+        let env = crate::test_support::env_lock();
+        std::env::set_current_dir(&root).unwrap();
+        let mut config = Config::new_for_test(&root);
+        config.schema_version = 0;
+        let workspace = root.join("custom.toml");
+        let original = "version=1\n[env]\nfiles=['base.toml']\n";
+        std::fs::write(&workspace, original).unwrap();
+        let cache = root.join(UPDATE_CACHE_FILE);
+        std::fs::write(&cache, "keep").unwrap();
+        for lock in ["app-lifecycle.lock", "config-write.lock"] {
+            let blocker = crate::persist::RegistryWrite::acquire(&root, lock)
+                .await
+                .unwrap();
+            let mut plan = MigrationPlan::prepare(&config, Some(&workspace))
+                .await
+                .unwrap();
+            let pending = plan.apply(|_| Ok(()));
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
+            if lock == "app-lifecycle.lock" {
+                assert!(!root.join("config-write.lock").exists());
+            }
+            let journal = root.join("shell-operation-journal.toml");
+            std::fs::write(&journal, "pending").unwrap();
+            drop(blocker);
+            let error = pending.await.unwrap_err();
+            assert!(format!("{error:#}").contains("shine shell recover"));
+            assert_eq!(std::fs::read_to_string(&workspace).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), "keep");
+            assert!(!config.config_path().exists());
+            std::fs::remove_file(journal).unwrap();
+        }
+        migrate_with_workspace(&config, Some(&workspace), false)
+            .await
+            .unwrap();
+        assert_ne!(std::fs::read_to_string(workspace).unwrap(), original);
+        assert_schema_recorded(config.config_path()).await;
+        drop(env);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn f16_workspace_only_migration_serializes_but_preview_and_noop_do_not() {
         let root = make_temp_dir().await;
@@ -845,6 +1087,14 @@ mod tests {
         std::fs::write(&workspace, original).unwrap();
         let run = |preview| migrate_with_workspace(&config, Some(&workspace), preview);
         run(true).await.unwrap();
+        let app_lock = state.join("app-lifecycle.lock");
+        assert!(!app_lock.exists());
+        std::fs::create_dir(&app_lock).unwrap();
+        for preview in [true, false] {
+            assert!(run(preview).await.is_err());
+            assert_eq!(std::fs::read_to_string(&workspace).unwrap(), original);
+        }
+        std::fs::remove_dir(&app_lock).unwrap();
         assert!(!state.join("config-write.lock").exists());
         let blocker = crate::config::lock_runtime(&state).await.unwrap();
         let error = run(false).await.unwrap_err();
@@ -853,8 +1103,11 @@ mod tests {
         drop(blocker);
         run(false).await.unwrap();
         assert_ne!(std::fs::read_to_string(&workspace).unwrap(), original);
+        let journal = state.join("sys-operation-journal.toml");
+        std::fs::write(&journal, "pending").unwrap();
         let blocker = crate::config::lock_runtime(&state).await.unwrap();
         run(false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(journal).unwrap(), "pending");
         assert_eq!(std::fs::read_to_string(config.config_path()).unwrap(), user);
         drop((blocker, env));
         std::fs::remove_dir_all(root).unwrap();

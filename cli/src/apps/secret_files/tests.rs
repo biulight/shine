@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::ordinary_creation_journal;
 use base64::Engine as _;
 use shine_core::lifecycle::LifecycleOperation;
 use shine_core::plan::PlanApprovalV1;
@@ -1051,28 +1052,6 @@ async fn inspect_recovery(root: &Path, provider: &Arc<Fake>) -> RecoveryChecks {
     .await;
     assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
     checks
-}
-
-fn ordinary_creation_journal(destination: &Path) -> String {
-    use shine_core::action::{ActionIrV1, DeclarativeActionV1};
-    let ir = ActionIrV1::new(
-        "ordinary",
-        vec![DeclarativeActionV1::create_managed_file(
-            "copy",
-            "app/other",
-            "file",
-            destination.to_owned(),
-            shine_core::install::hash_content(b"owned"),
-            false,
-        )],
-    );
-    toml::to_string(&serde_json::json!({
-        "schema_version": 2, "action_ir": ir,
-        "actions": [{"action_id":"copy", "state":"applied"}],
-        "approval": { "schema_version": shine_core::plan::PLAN_APPROVAL_SCHEMA_VERSION,
-            "plan_fingerprint": "0".repeat(64), "approved_permissions": [] },
-    }))
-    .unwrap()
 }
 
 #[tokio::test]

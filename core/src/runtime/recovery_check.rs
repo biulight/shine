@@ -4,6 +4,27 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 
+/// Check native resource paths without planning recovery, opening managed files
+/// or requiring preset sources, decryption keys or a DNS provider.
+pub fn check_migration_journal(
+    name: &str,
+    bytes: &[u8],
+    mut check: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let paths = match name {
+        managed::JOURNAL => managed::migration_paths(bytes)?,
+        APP_OPERATION_JOURNAL_FILE => action_executor::migration_paths(bytes)?,
+        SHELL_OPERATION_JOURNAL_FILE => shell_action_executor::migration_paths(bytes)?,
+        SYS_OPERATION_JOURNAL_FILE => sys_action_executor::migration_paths(bytes)?,
+        _ => anyhow::bail!("unknown recovery journal"),
+    };
+    for path in paths {
+        ensure!(path.is_absolute(), "unknown recovery path");
+        check(&path)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryCheck {
     NoJournal,

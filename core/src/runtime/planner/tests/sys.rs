@@ -1137,6 +1137,14 @@ async fn f18_sys_recovery_rejects_future_nested_receipts() {
         future["receipt"] = serde_json::json!({ (side): entry });
         let bytes = toml::to_string(&future).unwrap().into_bytes();
         host.put_file(&journal, bytes.clone());
+        assert!(
+            crate::runtime::check_migration_journal(
+                crate::runtime::SYS_OPERATION_JOURNAL_FILE,
+                &bytes,
+                |_| Ok(())
+            )
+            .is_err()
+        );
         assert_eq!(recovery_checks(&runtime).await.sys, incomplete, "{side}");
         let error = runtime.plan_sys_operation_recovery().await.unwrap_err();
         assert!(

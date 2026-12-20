@@ -116,6 +116,12 @@ but before journal publication. A journal existence check alone misses this
 interval. Also introduce a switch journal while self-removal waits on the
 final locks. The original selection may still point at a manual overlay.
 
+An external Workspace edit could finish while an App operation held its lock.
+Introduce a recovery journal during each lock wait. The entire batch must stop
+before stale cache removal. With the same runtime and no external edits, check
+that an unrelated journal permits schema migration and one naming the cache
+preserves it.
+
 Validate existing lock files before earlier cleanup actions. On Windows the
 directory entry exposes reparse attributes, but checking the number of hard
 links requires a file handle. Keep the identity check after acquisition too.

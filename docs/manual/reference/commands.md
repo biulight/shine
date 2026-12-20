@@ -159,7 +159,13 @@ Tab completion does not execute Preset code or grant trust.
 `info` inspects files without repairing them. `state migrate --dry-run` previews supported legacy
 state migrations. By default it checks the nearest `shine.workspace.toml` along with global and
 project configuration. To select another workspace, pass the same `--workspace <FILE>` for
-preview and apply. If validation fails, correct the reported file before retrying.
+preview and apply. If a configuration file fails validation, correct it before retrying.
+
+If an App, Shell, or Sys operation is unfinished, migration stops before changing a project
+or workspace file. A runtime-only migration can proceed if Shine can verify that it leaves
+recovery files intact. If recovery is required, run `shine state check` in the same runtime
+and follow the recovery instructions before previewing migration again. Keep all journals
+and backups.
 
 If migration stops partway through, completed edits remain on disk. Run
 `shine state migrate --dry-run` again from the same directory with the same workspace

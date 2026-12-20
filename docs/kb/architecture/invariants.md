@@ -1170,6 +1170,9 @@ bugs. Check this list before changing the modules named in each entry.
   For a custom filename, validate the migrated definition in memory with Env's workspace reader
   before any cleanup or write, so an environment source cannot acquire a workspace version.
   Only targets with pending edits need recipient writes. Version updates retain TOML field comments.
+  [Pending recovery](../decisions/0226-migration-recovery-dependencies.md) blocks a batch
+  that edits any project or Workspace file. For runtime-only edits, verify that all recorded
+  resources respect reserved locations. Migration never consumes a recovery journal.
   Migration action descriptions and current-schema recipient notices encode controls only at
   print sites, keeping the original paths in the plan. Commit user recipient changes and
   schema fields together after the project and Workspace edits.
