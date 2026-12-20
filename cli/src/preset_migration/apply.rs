@@ -81,12 +81,12 @@ pub(super) async fn create_backup_set(
         "Preset runtime changed after review"
     );
     for edit in edits {
-        persist::OutputPath::new(shine_dir, &edit.physical_path)?;
+        persist::external_output(shine_dir, &edit.physical_path)?;
     }
     let root = shine_dir
         .join("preset-migration-backups")
         .join(uuid::Uuid::new_v4().to_string());
-    let destination = persist::OutputPath::new(shine_dir, &root)?;
+    let destination = persist::external_output(shine_dir, &root)?;
     tokio::fs::create_dir_all(
         destination
             .resolved
@@ -103,7 +103,7 @@ pub(super) async fn create_backup_set(
     for edit in edits {
         let backup = root.join(&edit.logical_path);
         destination.verify()?;
-        persist::OutputPath::new(shine_dir, &backup)?
+        persist::external_output(shine_dir, &backup)?
             .write(edit.original.clone(), false, true)
             .await?;
         entries.push(BackupEntry {
@@ -118,7 +118,7 @@ pub(super) async fn create_backup_set(
         files: entries,
     })?;
     destination.verify()?;
-    persist::OutputPath::new(shine_dir, &root.join("manifest.toml"))?
+    persist::external_output(shine_dir, &root.join("manifest.toml"))?
         .write(manifest.into_bytes(), false, true)
         .await?;
     Ok(root)
@@ -134,7 +134,7 @@ pub(super) async fn apply_edits(
 
 async fn write_reviewed_edits(state: &Path, edits: &[PresetMigrationEdit]) -> Result<()> {
     for edit in edits {
-        let target = persist::OutputPath::new(state, &edit.physical_path)?;
+        let target = persist::external_output(state, &edit.physical_path)?;
         let current = tokio::fs::read(&edit.physical_path)
             .await
             .with_context(|| {

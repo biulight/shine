@@ -299,7 +299,7 @@ impl RecipientFile {
             Self::Config => crate::config::env_write::ConfigTarget::new(state, path)
                 .map(RecipientOutput::Config),
             Self::Workspace => {
-                crate::persist::OutputPath::new(state, path).map(RecipientOutput::Workspace)
+                crate::persist::external_output(state, path).map(RecipientOutput::Workspace)
             }
         }
     }
@@ -538,8 +538,9 @@ mod tests {
                 RecipientFile::Config.inspect(path).await.unwrap_err(),
                 RecipientFile::Workspace.inspect(path).await.unwrap_err(),
                 RecipientFile::Config.apply(&dir, path).await.unwrap_err(),
+                // Exercise the parser without selecting the active runtime config as output.
                 RecipientFile::Workspace
-                    .apply(&dir, path)
+                    .apply(&dir.join("other-runtime"), path)
                     .await
                     .unwrap_err(),
                 save_runtime_schema_state(&config).await.unwrap_err(),

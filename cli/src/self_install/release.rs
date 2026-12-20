@@ -8,7 +8,7 @@ use crate::{colors, update_check, version};
 use anyhow::Result;
 
 pub(crate) fn upgrade_paths(config: &Config) -> Result<(OutputPath, Option<OutputPath>)> {
-    let program = OutputPath::new(config.shine_dir(), &std::env::current_exe()?)?;
+    let program = crate::persist::external_output(config.shine_dir(), &std::env::current_exe()?)?;
     let sync = config
         .self_install_dest
         .as_ref()

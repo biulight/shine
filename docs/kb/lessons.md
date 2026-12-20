@@ -1,5 +1,26 @@
 # Lessons Learned
 
+## 2026-12-19 — Probe the lock after a rejected replacement
+
+A forced export could replace a locked file while the original handle still held
+its OS lock. Open the destination again and verify that a second acquisition
+fails until the first handle releases it. Also test an absent
+[reserved lock](decisions/0220-reserved-configuration-lock.md) deep in an export
+inventory and verify that no earlier file or directory appeared. Exercise directory
+aliases in both directions. A maintenance writer can reach a lock through a link
+while the competing writer names the physical path directly.
+Also target the directory link itself. Replacing the account's `profile` link
+can hide intact Sys owner records. Resolve the parent and preserve the final
+entry when checking a file replacement.
+Check the same destination through App and managed Sys plans. Their file claims
+matched exact names, so protecting a Sys owner file still allowed a preset to
+occupy its missing parent. Keep a normal Sys initialization as a positive control.
+
+Editing a manual Overlay leaves a persistent configuration lock beside the Env
+file. Exporting it as an asset made the destination guard reject an otherwise
+valid export. Test the edit and export together and retain ordinary assets
+such as `bun.lock`.
+
 ## 2026-12-19 — Preserve both sides of a renamed TOML field
 
 When [rebinding](decisions/0218-proxy-publication.md) a legacy proxy, moving

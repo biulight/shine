@@ -4066,21 +4066,102 @@ async fn missing_catalog_cannot_silently_disable_another_enabled_integration() {
     assert!(active.contains("# shine sys/other") && !active.contains("# shine sys/tool"));
 }
 
-#[tokio::test]
-async fn sys_owner_records_are_reserved_for_profile_writers() {
+fn account_file_runtime(target: &str) -> CoreRuntime<InMemoryHost> {
     let sys = managed_file_snapshot("managed.txt");
     let metadata = std::str::from_utf8(sys.get("sys/test/shine.toml").unwrap())
         .unwrap()
-        .replace(
-            "$HOME/.config/managed.txt",
-            "$HOME/.shine/profile/ubuntu-sys.owner.json",
-        );
-    let snapshot=PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file("sys/test/shine.toml",metadata.into_bytes())
-        .file("sys/test/managed.txt",b"data".to_vec())
-        .file("app/demo/shine.toml",b"dest='~/.shine/profile'\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='ubuntu-sys.owner.json'\n".to_vec())
-        .file("app/demo/data",b"data".to_vec()).build();
-    let runtime = runtime(snapshot);
+        .replace("$HOME/.config/managed.txt", &format!("$HOME/{target}"));
+    let app = format!(
+        "dest='~/'\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='{target}'\n"
+    );
+    runtime(
+        PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("sys/test/shine.toml", metadata.into_bytes())
+            .file("sys/test/managed.txt", b"data".to_vec())
+            .file("app/demo/shine.toml", app.into_bytes())
+            .file("app/demo/data", b"data".to_vec())
+            .build(),
+    )
+}
+
+async fn account_file_plans(runtime: &CoreRuntime<InMemoryHost>) -> (PlanV1, PlanV1) {
+    let app = runtime
+        .plan_apps(app_request(LifecycleOperation::Install, Some("demo")))
+        .await
+        .unwrap();
+    let sys = runtime
+        .plan_managed_sys(managed_request(
+            LifecycleOperation::Install,
+            "test",
+            Some("managed"),
+        ))
+        .await
+        .unwrap();
+    (app, sys)
+}
+
+#[tokio::test]
+async fn f16_missing_profile_directory_blocks_app_and_managed_sys_files() {
+    let runtime = account_file_runtime(".shine/profile");
+    let (app, sys) = account_file_plans(&runtime).await;
+    assert_eq!((app.is_ready(), sys.is_ready()), (false, false));
+    let sibling = account_file_runtime(".shine/profile/custom.json");
+    let (app, sys) = account_file_plans(&sibling).await;
+    assert!(app.is_ready() && sys.is_ready());
+}
+
+#[tokio::test]
+async fn f16_account_directories_and_control_descendants_follow_the_home_alias() {
+    for target in [
+        "account/profile",
+        ".shine",
+        "account/sys-profile.lock/child",
+        "account/profile/ubuntu-sys.owner.json/child",
+    ] {
+        let mut runtime = account_file_runtime(target);
+        let home = runtime.context().home_dir.clone();
+        runtime.context_mut_for_test().shine_dir = home.join("custom");
+        runtime
+            .host()
+            .create_dir_all(&home.join("account"))
+            .await
+            .unwrap();
+        runtime
+            .host()
+            .symlink(&home.join("account"), &home.join(".shine"))
+            .await
+            .unwrap();
+        let (app, sys) = account_file_plans(&runtime).await;
+        assert_eq!((app.is_ready(), sys.is_ready()), (false, false), "{target}");
+    }
+}
+
+#[tokio::test]
+async fn f16_account_directory_rechecked_before_file_publication() {
+    let mut runtime = account_file_runtime("account/profile");
+    let home = runtime.context().home_dir.clone();
+    runtime.context_mut_for_test().shine_dir = home.join("custom");
+    let account = home.join("account");
+    runtime.host().create_dir_all(&account).await.unwrap();
+    let (app, sys) = account_file_plans(&runtime).await;
+    assert!(app.is_ready() && sys.is_ready());
+    runtime
+        .host()
+        .symlink(&account, &home.join(".shine"))
+        .await
+        .unwrap();
+    let io = runtime.io();
+    let profile = account.join("profile");
+    assert!(io.write_atomic(&profile, b"bad").await.is_err());
+    io.create_dir_all(&profile).await.unwrap();
+    io.write_atomic(&profile.join("custom.json"), b"ok")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sys_owner_records_are_reserved_for_profile_writers() {
+    let runtime = account_file_runtime(".shine/profile/ubuntu-sys.owner.json");
     let path = runtime.sys_profile_owner_path("ubuntu");
     for exists in [false, true] {
         if exists {
@@ -4089,18 +4170,7 @@ async fn sys_owner_records_are_reserved_for_profile_writers() {
                 serde_json::to_vec(&runtime.context().shine_dir).unwrap(),
             );
         }
-        let app = runtime
-            .plan_apps(app_request(LifecycleOperation::Install, Some("demo")))
-            .await
-            .unwrap();
-        let sys = runtime
-            .plan_managed_sys(managed_request(
-                LifecycleOperation::Install,
-                "test",
-                Some("managed"),
-            ))
-            .await
-            .unwrap();
+        let (app, sys) = account_file_plans(&runtime).await;
         assert!(!app.is_ready() && !sys.is_ready());
         assert_plan_diagnostic(&app, "app_sys_file_ownership_conflict");
         assert_plan_diagnostic(&sys, "sys_file_ownership_conflict");
@@ -4182,6 +4252,7 @@ async fn managed_sys_cannot_install_or_relocate_into_reserved_alias() {
             "shine_state_reserved",
         ),
         ("", "alias/app-lifecycle.lock", "shine_state_reserved"),
+        ("", "alias/config-write.lock", "shine_state_reserved"),
     ] {
         let initial = runtime(managed_file_snapshot("original"));
         let runtime = CoreRuntime::new(

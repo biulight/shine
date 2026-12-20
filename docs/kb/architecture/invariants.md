@@ -710,7 +710,15 @@ bugs. Check this list before changing the modules named in each entry.
   including directory aliases. Shell validates rendered destinations and rollback siblings below
   the selected state root without consulting other domains ([ADR 0182](../decisions/0182-shell-output-directory.md)).
   Reserve Shine control files before creation and protect required directory ancestors
-  ([ADR 0183](../decisions/0183-reserved-control-files.md)). App previews reject blocked
+  ([ADR 0183](../decisions/0183-reserved-control-files.md)). This includes
+  [the future configuration lock](../decisions/0220-reserved-configuration-lock.md)
+  at the runtime root. CLI output selection also protects control entries and persistent
+  sidecar locks through publication, including forced writes. The Sys profile lock and
+  owner records follow the effective home across runtimes. CLI outputs, App and managed
+  Sys files cannot occupy their required directories or replace links to those directories.
+  Check the declared and resolved parents during planning and again before mutation.
+  Maintenance locks remain reserved
+  through both the declared and physical maintenance directories. App previews reject blocked
   file steps and use the reviewed-plan diagnostics. They can still report preserved steps and
   preview generator fallbacks without trusting or executing external code.
   Install and upgrade preflight reject file/ancestor collisions across App destinations,

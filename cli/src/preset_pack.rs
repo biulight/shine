@@ -1,7 +1,6 @@
 //! Terminal adapter and explicit output write for deterministic Preset bundles.
 
 use crate::commands::PresetReportFormat;
-use crate::persist::OutputPath;
 use anyhow::Result;
 use shine_core::runtime::PresetPackReportV3;
 use std::path::Path;
@@ -21,7 +20,7 @@ pub async fn handle_pack(
     {
         let output = cwd.join(output);
         let state = crate::config::early_runtime_dir()?;
-        match OutputPath::new(&state, &output) {
+        match crate::persist::external_output(&state, &output) {
             Ok(target) if target.resolved.starts_with(&category) => {
                 invalidate(&mut artifact.report, "output_inside_category");
             }

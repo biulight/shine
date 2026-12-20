@@ -5,9 +5,21 @@ use std::{
     path::Path,
 };
 
+fn maintenance_output(state: &Path, path: &Path) -> Result<crate::persist::OutputPath> {
+    let output = crate::persist::OutputPath::new(state, path)?;
+    // The maintenance root can be an alias. Its hash directory must stay
+    // directly below that root so other writers can recognize the scope.
+    let scope = path.parent().context("missing maintenance scope")?;
+    ensure!(
+        output.resolved.parent() == Some(crate::persist::resolved_output_path(scope)?.as_path()),
+        "maintenance scope directory cannot be redirected"
+    );
+    Ok(output)
+}
+
 /// Nonblocking OS locks. Never unlink a lock file: that would split concurrent users.
 pub(super) fn lock(state: &Path, path: &Path) -> Result<File> {
-    let output = crate::persist::OutputPath::new(state, path)?;
+    let output = maintenance_output(state, path)?;
     let path = &output.resolved;
     crate::persist::check_lock_file(path, "maintenance")?;
     std::fs::create_dir_all(path.parent().context("missing maintenance directory")?)?;
@@ -65,7 +77,7 @@ pub(super) async fn load(scope: &Scope) -> Cache {
 }
 
 pub(super) async fn save(scope: &Scope, cache: &Cache) -> Result<()> {
-    crate::persist::OutputPath::new(&scope.config_dir, &scope.root.join("checks.json"))?
+    maintenance_output(&scope.config_dir, &scope.root.join("checks.json"))?
         .write(serde_json::to_vec(cache)?, true, true)
         .await
 }
@@ -75,6 +87,30 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{Instant, timeout};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f16_maintenance_scope_stays_below_the_selected_maintenance_root() {
+        let root = crate::test_support::make_temp_dir("shine-maintenance-directory").await;
+        let scope = Scope::new(root.clone(), root.join("home"), None, "linux").unwrap();
+        let shared = root.join("shared");
+        let other = root.join("other");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("maintenance")).unwrap();
+        let path = scope.root.join("state.lock");
+        let held = lock(&root, &path).unwrap();
+        let physical = std::fs::canonicalize(&path).unwrap();
+        assert!(crate::persist::external_output(&root, &physical).is_err());
+        save(&scope, &Cache::new(&scope)).await.unwrap();
+        drop(held);
+        std::fs::rename(&scope.root, root.join("saved")).unwrap();
+        std::os::unix::fs::symlink(&other, &scope.root).unwrap();
+        assert!(lock(&root, &path).is_err());
+        assert!(save(&scope, &Cache::new(&scope)).await.is_err());
+        assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]

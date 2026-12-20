@@ -66,12 +66,12 @@ pub(super) fn transfer_outputs(state: &Path, dest: &Path, source: &str) -> Resul
         if path.is_dir() || path.file_name().is_none() {
             return check_output_tree(state, path);
         }
-        let output = OutputPath::new(state, path)?;
+        let output = crate::persist::external_output(state, path)?;
         match std::fs::symlink_metadata(&output.resolved) {
             Ok(_) => {
                 let target = std::fs::canonicalize(path)?;
                 crate::env::workspace::file_groups::platform::path_identity(&target)?;
-                Ok(OutputPath::new(state, &target)?.resolved)
+                Ok(crate::persist::external_output(state, &target)?.resolved)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(output.resolved),
             Err(error) => Err(error.into()),
@@ -103,6 +103,8 @@ mod tests {
         let state = root.join("state");
         std::fs::create_dir_all(state.join("overlay")).unwrap();
         assert!(transfer_outputs(&state, &state, "/data/overlay").is_err());
+        assert!(transfer_outputs(&state, &state, "/data/config-write.lock").is_err());
+        assert!(transfer_outputs(&state, &state.join("self-install.lock"), "/data/x").is_err());
         assert!(transfer_outputs(&state, &state, "/data/").is_err());
         assert!(transfer_outputs(&state, &root, "/data/*").is_err());
         assert!(transfer_outputs(&state, &root, "/data/safe").is_ok());

@@ -422,7 +422,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 super::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
                     .await?;
             for path in &paths {
-                reserved.check_tree(self.host(), path).await?;
+                reserved
+                    .check_tree(self.host(), &self.context().home_dir, path)
+                    .await?;
                 let root = self.context().shine_dir.join("installed");
                 if !super::file_claims::cache_parents_safe(
                     self.host(),

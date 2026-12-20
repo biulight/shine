@@ -34,7 +34,7 @@ impl ProfileWrite {
 }
 
 mod owner;
-pub(in crate::runtime) use owner::PROFILE_OSES;
+pub(in crate::runtime) use owner::{OWNER_SUFFIX, PROFILE_OSES};
 mod reconcile;
 mod three_way;
 use files::{

@@ -148,7 +148,7 @@ pub async fn handle_identity_init(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_identity_path(config));
     let target =
-        crate::persist::OutputPath::new(config.shine_dir(), &output_path).with_context(|| {
+        crate::persist::external_output(config.shine_dir(), &output_path).with_context(|| {
             format!(
                 "creating identity at {}",
                 escape_controls(&output_path.display().to_string())

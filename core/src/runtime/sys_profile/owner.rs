@@ -5,12 +5,14 @@ use crate::runtime::{FileSystemObservationHost, PrivilegedOperationGuard};
 
 pub(in crate::runtime) const PROFILE_OSES: [&str; 4] = ["macos", "ubuntu", "arch", "windows"];
 
+pub(in crate::runtime) const OWNER_SUFFIX: &str = "-sys.owner.json";
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(in crate::runtime) fn sys_profile_owner_path(&self, os: &str) -> PathBuf {
         self.context()
             .home_dir
             .join(".shine/profile")
-            .join(format!("{os}-sys.owner.json"))
+            .join(format!("{os}{OWNER_SUFFIX}"))
     }
 
     pub(in crate::runtime) async fn account_config_identity(&self) -> Result<PathBuf> {
@@ -164,13 +166,11 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         if self.recorded_profile_owner_matches(os).await? == Some(true) {
             return Ok(false);
         }
-        self.io()
-            .write_atomic(
-                &self.sys_profile_owner_path(os),
-                &serde_json::to_vec(&self.account_config_identity().await?)?,
-            )
-            .await
-            .map_err(|error| error.into_anyhow("recording Sys profile owner"))?;
+        self.publish_profile_owner(
+            os,
+            &serde_json::to_vec(&self.account_config_identity().await?)?,
+        )
+        .await?;
         Ok(true)
     }
 }

@@ -925,7 +925,7 @@ async fn plain_only_source_can_be_sealed_without_recipient() {
     tokio::fs::write(&workspace, "version = 2\n[env]\nfiles = ['env.toml']\n")
         .await
         .unwrap();
-    let config = Config::new_for_test(&directory);
+    let config = Config::new_for_test(&directory.join("state"));
     handle_seal(&config, Some(&workspace), Some(&path), None, &[])
         .await
         .unwrap();

@@ -1583,7 +1583,9 @@ changes.
    `XDG_CONFIG_HOME` also scopes the systemd registration probe and cache. No Presets or
    secrets are loaded. `state check` and the hidden worker route before config loading as well.
 2. Under a nonblocking state lock, load the private atomic cache in
-   `<shine_dir>/maintenance/<scope-hash>/checks.json`. Missing/corrupt/foreign-build state is a miss.
+   `<shine_dir>/maintenance/<scope-hash>/checks.json`. The maintenance directory can be
+   an alias. The scope must stay directly below its resolved root for writes and locking.
+   Missing/corrupt/foreign-build state is a miss.
    Rules choose every invocation/minute/hour/day independently from inline/background execution.
 3. Snapshot existing background findings and reserve due heavy rules with a ticket and 120-second
    lease. Release the lock before observing registration files (100 ms limit) or native processes.
@@ -1780,11 +1782,14 @@ The env catalog's full-external mode reads the external base when the overlay la
 General initialization creates only managed preset directories. An explicitly selected external root must open. A missing catalog within that root, or a state-default
 presets directory awaiting first use, yields an empty catalog. Full-external mode permits a catalog
 link to a regular file and resolves relative links from the opened directory.
-Export still selects embedded assets plus overlay, even with a full external source; it does not export that external tree. `preset copy` and Core bootstrap use the
+Export selects embedded assets plus overlay, even with a full external source. It leaves
+the external tree and configuration lock files out of the inventory. `preset copy` and Core bootstrap use the
 pristine embedded APIs. Template creation and built-in copy run before config loading.
-Copy and export check selected output entries and parent types before writing the first file,
-then recheck the runtime mirror and directory binding at publication through Core's
-checked writer. Export checks native name-probe directories before creating markers.
+Copy and export check the full inventory against the runtime mirror and
+[reserved controls](../decisions/0220-reserved-configuration-lock.md) before creating
+output directories. They check parent types before writing the first file and recheck
+the destination and directory binding at publication through Core's checked writer.
+Export checks native name-probe directories before creating markers.
 New overlay output files take executable intent from the same open
 file as their bytes. Template creation stages the complete file before exclusive publication or
 forced replacement. These CLI readers are live views; Core lifecycle execution continues to use

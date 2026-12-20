@@ -83,7 +83,7 @@ fn has_io_error_kind(err: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
 }
 
 fn checked_destination(state: &Path, dest: &Path) -> Result<OutputPath> {
-    OutputPath::new(state, dest).with_context(|| {
+    crate::persist::external_output(state, dest).with_context(|| {
         format!(
             "failed to create destination dir: {}",
             escape_controls(&dest.parent().unwrap_or(dest).display().to_string())
@@ -233,7 +233,8 @@ async fn install_binary_with_elevation(src: &std::path::Path, target: &OutputPat
         {
             use shine_core::runtime::{PrivilegedFileSystemHost, RealHost};
             target.verify()?;
-            let lock = target.related(
+            let lock = OutputPath::new(
+                target.state(),
                 &RealHost
                     .privileged_lock_path()
                     .context("missing administrator lock")?,

@@ -45,6 +45,44 @@ static BACKEND_DIR: LazyLock<Backend> = LazyLock::new(|| {
 struct Fixture(PathBuf);
 
 #[test]
+fn f16_forced_export_preserves_the_held_lock_and_its_identity() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    for name in [
+        "config-write.lock",
+        ".config.toml.shine.lock",
+        "tasks.lock",
+        "proxy-lifecycle.lock",
+    ] {
+        let path = state.join(name);
+        let held = fs::File::create_new(&path).unwrap();
+        held.try_lock().unwrap();
+        let out = f.export_to(&path).arg("--force").output().unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("reserved"),
+            "{out:?}"
+        );
+        let probe = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        probe.try_lock().unwrap();
+        drop(probe);
+        assert_eq!(fs::read(path).unwrap(), b"");
+    }
+    for path in [state.join("custom.lock"), f.0.join("config-write.lock")] {
+        assert_export_ok(&f.export_to(&path).arg("--force").output().unwrap());
+        assert_eq!(fs::read(path).unwrap(), b"PUBLIC=\"visible\"\n");
+    }
+}
+
+#[test]
 fn workspace_mirror_blocks_dotenv_publication_but_allows_preview() {
     let f = Fixture::new();
     let mirror = f.0.join("state/overlay/sub");
@@ -408,19 +446,23 @@ fn dotenv_import_rejects_bare_variable_references_without_publishing_files() {
     }
 }
 
-#[test]
 #[cfg(unix)]
-fn workspace_mirror_retargeted_during_decryption_never_gets_plaintext() {
-    let f = Fixture::new();
+fn redirect_during_decryption(
+    f: &Fixture,
+    name: &str,
+    dest: &std::path::Path,
+    force: bool,
+) -> Output {
     let outdir = f.0.join("out");
-    let mirror = f.0.join("state/overlay");
     fs::create_dir(&outdir).unwrap();
-    fs::create_dir(&mirror).unwrap();
-    let mut child = f
-        .export_to(&outdir.join("private.env"))
+    let mut command = f.export_to(&outdir.join(name));
+    if force {
+        command.arg("--force");
+    }
+    let mut child = command
         .arg("--include-secrets")
         .env("PATH", &BACKEND_DIR.0)
-        .env("EXPORT_VALUE", "swap")
+        .env("EXPORT_VALUE", "private-test-value")
         .env("EXPORT_READY", f.0.join("ready-swap"))
         .env("EXPORT_RELEASE", f.0.join("release"))
         .stdout(Stdio::piped())
@@ -429,15 +471,42 @@ fn workspace_mirror_retargeted_during_decryption_never_gets_plaintext() {
         .unwrap();
     f.ready("swap", &mut child);
     fs::rename(&outdir, f.0.join("original")).unwrap();
-    std::os::unix::fs::symlink(&mirror, &outdir).unwrap();
+    std::os::unix::fs::symlink(dest, &outdir).unwrap();
     f.release();
     let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!format!("{out:?}").contains("private-test-value"));
+    assert_eq!(fs::read_dir(f.0.join("original")).unwrap().count(), 0);
+    out
+}
+
+#[test]
+#[cfg(unix)]
+fn f16_forced_export_rechecks_lock_destination_after_decryption() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let lock = state.join("config-write.lock");
+    fs::write(&lock, b"keep").unwrap();
+    let out = redirect_during_decryption(&f, "config-write.lock", &state, true);
     assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        String::from_utf8_lossy(&out.stderr).contains("reserved"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read(lock).unwrap(), b"keep");
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_mirror_retargeted_during_decryption_never_gets_plaintext() {
+    let f = Fixture::new();
+    let mirror = f.0.join("state/overlay");
+    fs::create_dir(&mirror).unwrap();
+    let out = redirect_during_decryption(&f, "private.env", &mirror, false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("read-only"),
         "{out:?}"
     );
     assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(f.0.join("original")).unwrap().count(), 0);
 }
 
 #[test]

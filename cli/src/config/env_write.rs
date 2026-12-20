@@ -104,7 +104,23 @@ pub(crate) struct ConfigTarget(crate::persist::OutputPath);
 
 impl ConfigTarget {
     pub(crate) fn new(state: &Path, path: &Path) -> Result<Self> {
-        let target = Self(crate::persist::OutputPath::new(state, path)?);
+        if path != state.join(super::GLOBAL_CONFIG_FILE) {
+            return Self::env_target(state, path);
+        }
+        Self::checked(crate::persist::OutputPath::new(state, path)?)
+    }
+
+    pub(super) fn env_target(state: &Path, path: &Path) -> Result<Self> {
+        let output = if path == state.join(super::PROJECT_ENV_FILE) {
+            crate::persist::OutputPath::new(state, path)?
+        } else {
+            crate::persist::external_output(state, path)?
+        };
+        Self::checked(output)
+    }
+
+    fn checked(output: crate::persist::OutputPath) -> Result<Self> {
+        let target = Self(output);
         target.check_lock()?;
         Ok(target)
     }

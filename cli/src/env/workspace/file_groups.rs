@@ -83,10 +83,10 @@ impl Selection {
         let mut outputs = Vec::new();
         for (source, target) in &self.mappings {
             if matches!(operation, FileGroupOperation::Seal) {
-                outputs.push(crate::persist::OutputPath::new(state, source)?);
+                outputs.push(crate::persist::external_output(state, source)?);
             }
             if !matches!(operation, FileGroupOperation::Seal) || remove_plaintext {
-                outputs.push(crate::persist::OutputPath::new(state, target)?);
+                outputs.push(crate::persist::external_output(state, target)?);
             }
         }
         let locks = PathLocks::acquire(state, &self.root, &self.workspace_path, &self.mappings)?;
@@ -399,7 +399,7 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
                 for written in &written {
                     written.verify(&selected.root)?;
                 }
-                crate::persist::OutputPath::new(config.shine_dir(), &file.path)?;
+                crate::persist::external_output(config.shine_dir(), &file.path)?;
                 verify_policy(&config)?;
                 file.verify(&selected.root)?;
                 fs::remove_file(&file.path)?;

@@ -191,7 +191,7 @@ impl Inputs {
             .unwrap_or_default();
         let output = match self
             .path(backend)
-            .and_then(|path| OutputPath::new(self.config.shine_dir(), &path))
+            .and_then(|path| crate::persist::external_output(self.config.shine_dir(), &path))
         {
             Ok(output) => output,
             Err(error) => {

@@ -209,6 +209,8 @@ impl<'a> PresetAssetReader<'a> {
                 Err(e) => return Err(e).context("opening preset export destination"),
             };
             overlay.collect_paths("", &mut overrides, output_dir.as_ref())?;
+            overrides
+                .retain(|path| !shine_core::runtime::is_configuration_sidecar(Path::new(path)));
             if overwrite && let Some(output) = &output_dir {
                 overlay.check_export_overwrites(output, &directory, &overrides)?;
             }
@@ -232,9 +234,11 @@ impl<'a> PresetAssetReader<'a> {
 
 impl PresetExport<'_> {
     pub(crate) fn output_paths(&self) -> impl Iterator<Item = &str> {
-        self.embedded
+        // Report collisions introduced by the overlay before common embedded
+        // assets (e.g. env.toml when exporting into the runtime itself).
+        self.overrides
             .iter()
-            .chain(&self.overrides)
+            .chain(&self.embedded)
             .map(String::as_str)
     }
 
@@ -354,7 +358,7 @@ async fn extract_files_at_root<'a>(
         let dest = root.join(relative);
         let reported_dest = reported_dir.join(relative);
 
-        let output = crate::persist::OutputPath::new(state, &reported_dest)?;
+        let output = crate::persist::external_output(state, &reported_dest)?;
         anyhow::ensure!(
             output.resolved == dest,
             "preset output directory changed during extraction"

@@ -321,6 +321,89 @@ fn registry_only_run_and_targeted_inspection_leave_missing_user_state_absent() {
 }
 
 #[test]
+fn f16_reserved_outputs_stop_before_initialization_or_keygen() {
+    let f = Fixture::new();
+    for name in [
+        "config-write.lock",
+        "proxy-lifecycle.lock",
+        "config.toml",
+        "trust.lock/child",
+    ] {
+        let target = format!("state/{name}");
+        for args in [
+            &[
+                "env", "secret", "identity", "init", "--output", &target, "--force",
+            ][..],
+            &["preset", "link", &target, "--create"],
+            &["self", "install", "--dest", &target],
+        ] {
+            let out = f
+                .command()
+                .env("PATH", f.0.join("tmp"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("reserved"),
+                "{args:?}: {out:?}"
+            );
+            assert!(!f.0.join("state").exists());
+        }
+    }
+}
+
+#[test]
+fn f16_review_overlay_export_omits_configuration_locks_after_env_edit() {
+    let f = Fixture::new();
+    f.run_expect_code(&["preset", "overlay", "link", "./manual", "--create"], 0);
+    f.run_expect_code(&["env", "set", "PROFILE", "updated", "--overlay"], 0);
+    let manual = f.0.join("manual");
+    let lock = ".shine.env.toml.shine.lock";
+    // Keep exercising upgrades after configuration writers stop creating this lock.
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(manual.join(lock))
+        .unwrap();
+    fs::write(manual.join("bun.lock"), b"keep").unwrap();
+    let export = f.0.join("exported");
+    for args in [
+        &["preset", "export", "exported"][..],
+        &["preset", "export", "exported", "--force"],
+    ] {
+        f.run_expect_code(args, 0);
+        assert!(manual.join(lock).is_file());
+        assert!(!export.join(lock).exists());
+        assert!(
+            fs::read_to_string(export.join("shine.env.toml"))
+                .unwrap()
+                .contains("updated")
+        );
+        assert_eq!(fs::read(export.join("bun.lock")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn f16_export_checks_the_entire_inventory_before_initialization() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("state")).unwrap();
+    fs::create_dir_all(f.0.join("manual/state")).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        "presets_overlay_dir='../manual'",
+    )
+    .unwrap();
+    fs::write(f.0.join("manual/state/config-write.lock"), "collision").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    let out = f.run_expect_code(&["preset", "export", ".", "--force"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reserved"),
+        "{out:?}"
+    );
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[test]
 fn exporting_to_a_parent_cannot_publish_into_the_reserved_overlay() {
     let f = Fixture::new();
     let state = f.0.join("state");
@@ -2717,6 +2800,30 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
     assert_eq!(copied.stdout, direct.stdout, "{display}");
     assert!(copied.stderr.is_empty(), "{copied:?}");
     assert_eq!(fs::read(state.join("tasks.toml")).unwrap(), before);
+}
+
+#[test]
+fn f16_migration_rejects_a_control_file_before_cache_cleanup() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    fs::write(state.join("update-check.json"), "keep").unwrap();
+    fs::write(
+        state.join("config-write.lock"),
+        "version=1\n[env]\nfiles=['base.toml']\n",
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&state);
+    let out = f.run_expect_code(
+        &["state", "migrate", "--workspace", "state/config-write.lock"],
+        1,
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reserved"),
+        "{out:?}"
+    );
+    assert_eq!(upgrade_tree_state(&state), before);
 }
 
 #[test]
@@ -5764,6 +5871,216 @@ fn inactive_mirror_rejects_early_scaffolds_without_loading_configuration() {
         assert!(!f.0.join("state").exists());
     }
     assert!(escaped.is_empty(), "{escaped:?}");
+}
+
+fn assert_pack_preserves_lock(f: &Fixture, declared: &str, physical: &str, relative: &str) {
+    let path = f.0.join(physical).join(relative);
+    let held = fs::File::create_new(&path).unwrap();
+    held.try_lock().unwrap();
+    for parent in [declared, physical] {
+        let target = format!("{parent}/{relative}");
+        let out = f
+            .run_without_sudo_user(&["preset", "pack", "app/demo", "--output", &target, "--force"]);
+        let probe = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "{target} replaced the held lock"
+        );
+        assert!(!out.status.success(), "{out:?}");
+    }
+    drop(held);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}
+
+#[test]
+fn f16_review_maintenance_alias_keeps_the_held_lock_identity() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let state = f.0.join("state");
+    let physical = f.0.join("outside");
+    let scope = "a".repeat(64);
+    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(physical.join(&scope)).unwrap();
+    mirror_directory_link(&physical, &state.join("maintenance"));
+    for name in ["state.lock", "worker.lock"] {
+        assert_pack_preserves_lock(
+            &f,
+            "state/maintenance",
+            "outside",
+            &format!("{scope}/{name}"),
+        );
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "outside/custom.lock",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn f16_account_lock_survives_force_pack_through_its_physical_parent() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let account = f.0.join("account-state");
+    fs::create_dir(&account).unwrap();
+    mirror_directory_link(&account, &f.0.join("home/.shine"));
+    assert_pack_preserves_lock(&f, "home/.shine", "account-state", "sys-profile.lock");
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "other/sys-profile.lock",
+        ],
+        0,
+    );
+    assert!(f.0.join("other/sys-profile.lock").is_file());
+}
+
+#[test]
+fn f16_account_missing_directories_cannot_be_claimed_as_files() {
+    let f = pack_fixture_with_app_source("config.toml");
+    for path in ["home/.shine/profile", "home/.shine"] {
+        let out = f.run_without_sudo_user(&["preset", "pack", "app/demo", "--output", path]);
+        assert!(!out.status.success(), "{path} claimed as a file");
+        assert!(!f.0.join("home/.shine").exists());
+    }
+}
+
+#[test]
+fn f16_account_directory_links_cannot_be_replaced_by_force_pack() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let account = f.0.join("account-state");
+    let profile = f.0.join("profile-store");
+    fs::create_dir(&account).unwrap();
+    fs::create_dir(&profile).unwrap();
+    mirror_directory_link(&account, &f.0.join("home/.shine"));
+    mirror_directory_link(&profile, &account.join("profile"));
+    let owner = "ubuntu-sys.owner.json";
+    fs::write(profile.join(owner), b"keep").unwrap();
+    for path in [
+        "home/.shine/profile",
+        "account-state/profile",
+        "home/.shine",
+    ] {
+        let out =
+            f.run_without_sudo_user(&["preset", "pack", "app/demo", "--output", path, "--force"]);
+        assert!(!out.status.success(), "{path} link replaced");
+        assert_eq!(
+            fs::read(f.0.join("home/.shine/profile").join(owner)).unwrap(),
+            b"keep"
+        );
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "home/.shine/profile/custom.json",
+        ],
+        0,
+    );
+    assert!(profile.join("custom.json").is_file());
+}
+
+#[test]
+fn f16_review_account_profile_owners_are_reserved_across_runtimes() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let home = f.0.join("home/.shine");
+    let profile = f.0.join("profile-store");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&profile).unwrap();
+    mirror_directory_link(&profile, &home.join("profile"));
+    for os in ["macos", "ubuntu", "arch", "windows"] {
+        let name = format!("{os}-sys.owner.json");
+        let path = profile.join(&name);
+        for existing in [false, true] {
+            if existing {
+                fs::write(&path, b"owner").unwrap();
+            }
+            for (mut command, parent) in [
+                (f.command(), "home/.shine/profile"),
+                (f.implicit_home(), "profile-store"),
+                (f.command(), "profile-store"),
+            ] {
+                let target = format!("{parent}/{name}");
+                let out = command
+                    .env_remove("SUDO_USER")
+                    .args(["preset", "pack", "app/demo", "--output", &target, "--force"])
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success(), "{target} was writable");
+                assert_eq!(fs::read(&path).ok(), existing.then(|| b"owner".to_vec()));
+            }
+        }
+        f.run_expect_code(&["preset", "pack", "app/demo", "--output", &name], 0);
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "profile-store/custom.json",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn f16_pack_checks_resolved_control_paths_without_loading_settings() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "bad=[").unwrap();
+    mirror_directory_link(&state, &f.0.join("alias"));
+    let before = upgrade_tree_state(&state);
+    for target in [
+        "alias/missing/../config-write.lock",
+        "state/config-write.lock/../other",
+        "alias/trust.lock",
+        "alias/maintenance/test/state.lock",
+        ".shine.config.toml.shine.lock",
+        "project/.shine.env.toml.shine.lock",
+        ".shine-seal.lock",
+        "shine-admin.lockfile",
+        ".shine/sys-profile.lock",
+        &format!("shine-file-group-locks-123/{}", "a".repeat(64)),
+        #[cfg(any(windows, target_os = "macos"))]
+        "alias/CONFIG-WRITE.LOCK",
+        #[cfg(windows)]
+        "alias/config-write.lock.",
+        #[cfg(windows)]
+        "alias/config-write.lock:stream",
+    ] {
+        let out = f.run_expect_code(
+            &[
+                "preset", "pack", "app/demo", "--output", target, "--force", "--format", "json",
+            ],
+            1,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["diagnostics"][0], "output_write_failed");
+        assert_eq!(upgrade_tree_state(&state), before);
+    }
+    for target in ["alias/custom.lock", "config-write.lock"] {
+        f.run_expect_code(&["preset", "pack", "app/demo", "--output", target], 0);
+        assert!(f.0.join(target).is_file());
+    }
 }
 
 #[test]
@@ -12310,6 +12627,7 @@ fn app_install_preview_and_apply_reject_the_same_blocked_files() {
         ("shell-manifest.toml", "reserved for Shine state"),
         ("app-operation-journal.toml", "reserved for Shine state"),
         ("app-lifecycle.lock", "reserved for Shine state"),
+        ("config-write.lock", "reserved for Shine state"),
         ("trust.toml/child", "reserved for Shine state"),
         ("rendered", "reserved for Shell"),
         ("personal/directory", "regular file"),

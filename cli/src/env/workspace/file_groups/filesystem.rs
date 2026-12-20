@@ -242,7 +242,8 @@ impl PathLocks {
     ) -> Result<Self> {
         // Keep the same declared temp path as readback, including aliases and '..'.
         let temp = std::env::temp_dir();
-        let directory = OutputPath::new(state, &temp.join(platform::lock_directory()?))?;
+        let directory =
+            crate::persist::external_output(state, &temp.join(platform::lock_directory()?))?;
         let base = &directory.resolved;
         ensure!(
             base.parent() == Some(fs::canonicalize(&temp)?.as_path()),
@@ -311,7 +312,7 @@ impl Materialized {
         }
     }
     fn parents(&mut self, path: &Path) -> Result<()> {
-        let output = OutputPath::new(&self.state, path)?;
+        let output = crate::persist::external_output(&self.state, path)?;
         let mut current = self.root.clone();
         for component in path
             .parent()
@@ -338,7 +339,7 @@ impl Materialized {
         check_path(&self.root, path)?;
         self.parents(path)?;
         check_path(&self.root, path)?;
-        OutputPath::new(&self.state, path)?;
+        crate::persist::external_output(&self.state, path)?;
         let file = platform::create_private(path)?;
         let identity = platform::identity(&file)?;
         self.files.push(OwnedFile {
@@ -354,7 +355,7 @@ impl Materialized {
     /// Transfer the completed files and directories to the caller; Drop no longer removes them.
     pub fn persist(&mut self) -> Result<()> {
         for owned in &self.files {
-            OutputPath::new(&self.state, &owned.path)?;
+            crate::persist::external_output(&self.state, &owned.path)?;
             check_path(&self.root, &owned.path)?;
             ensure!(
                 platform::path_identity(&owned.path)? == owned.identity
@@ -373,7 +374,7 @@ impl Materialized {
         for owned in self.files.drain(..).rev() {
             let remove = (|| {
                 check_path(&self.root, &owned.path)?;
-                OutputPath::new(&self.state, &owned.path)?;
+                crate::persist::external_output(&self.state, &owned.path)?;
                 let current = match platform::path_identity(&owned.path) {
                     Ok(identity) => identity,
                     // A child may consume its credential file (and its parent).
@@ -404,7 +405,7 @@ impl Materialized {
         }
         for (path, file, identity) in self.directories.drain(..).rev() {
             // Recheck ancestors before touching a directory; never follow a substituted link.
-            let same = OutputPath::new(&self.state, &path).is_ok()
+            let same = crate::persist::external_output(&self.state, &path).is_ok()
                 && path.parent().is_some_and(|parent| {
                     let probe = parent.join(".shine-directory-probe");
                     check_path(&self.root, &probe).is_ok()
@@ -446,7 +447,7 @@ pub(crate) fn write_cipher(
     previous: Option<CapturedFile>,
     verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let output = OutputPath::new(state, path)?;
+    let output = crate::persist::external_output(state, path)?;
     let mut parents = Materialized::new(state, root);
     parents.parents(path)?;
     let temp = path

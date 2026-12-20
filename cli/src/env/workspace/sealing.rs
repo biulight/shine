@@ -43,7 +43,7 @@ pub async fn handle_seal(
     for path in &preliminary {
         let exists = path.try_exists()?;
         if file.is_some() || exists {
-            OutputPath::new(state, path)?;
+            OutputPath::seal_source(state, &config.home_dir, path)?;
         }
         if temp.is_err() && exists {
             validate_seal_source(path)?;
@@ -122,7 +122,7 @@ pub async fn handle_seal(
             );
         }
         if seen.insert(std::fs::canonicalize(&path)?) {
-            targets.push(OutputPath::new(state, &path)?);
+            targets.push(OutputPath::seal_source(state, &config.home_dir, &path)?);
             files.push(path);
         }
     }

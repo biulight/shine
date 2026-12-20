@@ -998,9 +998,19 @@ async fn backup_recovery_blocks_on_a_mismatched_ownership_receipt() {
 
 #[tokio::test]
 async fn old_app_journal_cannot_authorize_removing_a_shine_lock() {
+    for name in [
+        "app-lifecycle.lock",
+        "config-write.lock",
+        ".config.toml.shine.lock",
+    ] {
+        assert_reserved_lock_survives_recovery(name).await;
+    }
+}
+
+async fn assert_reserved_lock_survives_recovery(name: &str) {
     let runtime = runtime();
     let state = &runtime.context().shine_dir;
-    let lock = state.join("app-lifecycle.lock");
+    let lock = state.join(name);
     let ir = ActionIrV1::new(
         "old-install",
         vec![DeclarativeActionV1::create_managed_file(

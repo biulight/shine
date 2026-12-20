@@ -13,7 +13,7 @@ pub(super) const SHELL_RESERVED_MESSAGE: &str =
     "Shine's rendered/shell directory is reserved for Shell. Choose a different target path.";
 
 pub(super) const STATE_RESERVED: &str = "shine_state_reserved";
-pub(super) const STATE_RESERVED_MESSAGE: &str =
+pub(crate) const STATE_RESERVED_MESSAGE: &str =
     "This path is reserved for Shine state. Choose a different target path.";
 
 pub const OVERLAY_STAGE_PREFIX: &str = ".shine-overlay-clone-";
@@ -31,7 +31,7 @@ pub fn is_overlay_entry(relative: &Path) -> bool {
 }
 
 // Reserve these entries even before the first transaction creates them.
-const STATE_ENTRIES: &[&str] = &[
+const LIFECYCLE_FILES: &[&str] = &[
     crate::install::manifest::MANIFEST_FILE,
     super::shell::SHELL_MANIFEST_FILE,
     super::sys::SYS_MANIFEST_FILE,
@@ -40,17 +40,21 @@ const STATE_ENTRIES: &[&str] = &[
     super::sys_action_executor::SYS_OPERATION_JOURNAL_FILE,
     super::secret_files::managed::STORE,
     super::secret_files::managed::JOURNAL,
+    "app-secret-fingerprint.key",
+];
+
+const OTHER_CONTROL_ENTRIES: &[&str] = &[
     super::operation_lock::APP_LOCK,
     super::operation_lock::SHELL_LOCK,
     super::operation_lock::SYS_LOCK,
     "config.toml",
+    "config-write.lock",
     "env.toml",
     ".config.toml.shine.lock",
     "shine.env.toml",
     ".shine.env.toml.shine.lock",
     "maintenance",
     "update-check.json",
-    "app-secret-fingerprint.key",
     "proxy-manifest.toml",
     "proxy-lifecycle.lock",
     "self-installed.json",
@@ -64,37 +68,177 @@ const STATE_ENTRIES: &[&str] = &[
     "sys-profile.lock",
 ];
 
+/// Both lifecycle claims and native CLI outputs use platform-normalized keys.
+fn entry_component(name: &std::ffi::OsStr) -> Option<&str> {
+    let name = name.to_str()?;
+    // Win32 may address the same entry with trailing dots/spaces or a stream suffix.
+    #[cfg(windows)]
+    let name = name.split(':').next()?.trim_end_matches(['.', ' ']);
+    Some(name)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ControlEntry {
+    Lifecycle,
+    Reserved,
+}
+
+pub(crate) fn control_entry(relative: &Path) -> Option<ControlEntry> {
+    let mut parts = relative.iter();
+    let name = entry_component(parts.next()?)?;
+    if LIFECYCLE_FILES.contains(&name) {
+        return Some(if parts.next().is_none() {
+            ControlEntry::Lifecycle
+        } else {
+            ControlEntry::Reserved
+        });
+    }
+    OTHER_CONTROL_ENTRIES
+        .contains(&name)
+        .then_some(ControlEntry::Reserved)
+}
+
+fn configuration_sidecar(name: &str) -> bool {
+    matches!(
+        name,
+        ".shine.config.toml.shine.lock" | ".shine.env.toml.shine.lock" | ".config.toml.shine.lock"
+    )
+}
+
+/// Historical configuration locks are runtime artifacts, including in manual overlays.
+pub fn is_configuration_sidecar(path: &Path) -> bool {
+    crate::install::manifest::claim_key(path)
+        .file_name()
+        .and_then(entry_component)
+        .is_some_and(configuration_sidecar)
+}
+
+/// These names also live outside the runtime, beside the files they coordinate.
+pub(crate) fn contains_sidecar_lock(path: &Path) -> bool {
+    let mut parent = None;
+    for name in path.iter().map(entry_component) {
+        if name.is_some_and(configuration_sidecar)
+            || matches!(name, Some(".shine-seal.lock" | "shine-admin.lockfile"))
+            || (parent == Some(".shine") && name == Some("sys-profile.lock"))
+            || (parent.is_some_and(|p: &str| p.starts_with("shine-file-group-locks-"))
+                && name.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+        {
+            return true;
+        }
+        parent = name;
+    }
+    false
+}
+
+/// Parent relative to the effective home. A directory is reserved only when
+/// the writer would replace its entry with a file.
+fn account_control_parent(name: &std::ffi::OsStr, replace_entry: bool) -> Option<&'static str> {
+    match entry_component(name)? {
+        ".shine" if replace_entry => Some(""),
+        "profile" if replace_entry => Some(".shine"),
+        "sys-profile.lock" => Some(".shine"),
+        name => name
+            .strip_suffix(super::sys_profile::OWNER_SUFFIX)
+            .filter(|os| super::sys_profile::PROFILE_OSES.contains(os))
+            .map(|_| ".shine/profile"),
+    }
+}
+
+pub(crate) fn account_control_parents(
+    candidate: &Path,
+    file: bool,
+) -> impl Iterator<Item = (&Path, &'static str)> {
+    candidate.ancestors().filter_map(move |entry| {
+        let directory = account_control_parent(entry.file_name()?, file && entry == candidate)?;
+        Some((entry.parent()?, directory))
+    })
+}
+
+async fn account_conflict(
+    host: &impl FileSystemObservationHost,
+    home: &Path,
+    path: &Path,
+    physical: &Path,
+    file: bool,
+) -> Result<bool> {
+    use crate::install::manifest::claim_key as normalize;
+    let spelling = normalize(path);
+    for candidate in [spelling.as_path(), physical] {
+        for (parent, relative) in account_control_parents(candidate, file) {
+            let directory = home.join(relative);
+            if parent == normalize(&directory)
+                || parent == normalize(&directory_identity(host, &directory).await?)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// A redirected maintenance root can share its destination with unrelated files.
+// Only the scope directories belong to Shine there.
+pub(crate) fn maintenance_scope(root: &Path, candidate: &Path) -> bool {
+    candidate
+        .strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.iter().next())
+        .and_then(entry_component)
+        .is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Mutation<'a> {
+    File(&'a Path),
+    Directory(&'a Path),
+    OpenLock,
+    // Shared preflight also sees legitimate Sys owner writes. The concrete
+    // managed destinations are checked by their planners and again at mutation.
+    Runtime,
+}
+
 pub(super) struct ReservedPaths {
     spelling: PathBuf,
     physical: PathBuf,
     mirror: PathBuf,
+    maintenance: PathBuf,
 }
 
 impl ReservedPaths {
     pub(super) async fn new(host: &impl FileSystemObservationHost, state: &Path) -> Result<Self> {
         use crate::install::manifest::claim_key as normalize;
         let physical = directory_identity(host, state).await?;
-        let mirror = physical.join("overlay");
-        let mirror = match host.canonicalize(&mirror).await {
-            Ok(resolved) => resolved,
-            Err(error) if error.is_not_found() => {
-                if matches!(host.metadata(&mirror).await, Ok(m) if m.kind == super::FileKind::Symlink)
-                {
-                    let alias = host
-                        .read_link(&mirror)
-                        .await
-                        .map_err(|e| e.into_anyhow("reading mirror alias"))?;
-                    directory_identity(host, &physical.join(alias)).await?
-                } else {
-                    mirror
-                }
-            }
-            Err(error) => return Err(error.into_anyhow("resolving managed mirror")),
-        };
+        let mirror = Self::control_directory(host, &physical, "overlay").await?;
+        let maintenance = Self::control_directory(host, &physical, "maintenance").await?;
         Ok(Self {
             spelling: normalize(state),
             physical: normalize(&physical),
             mirror: normalize(&mirror),
+            maintenance: normalize(&maintenance),
+        })
+    }
+
+    async fn control_directory(
+        host: &impl FileSystemObservationHost,
+        physical: &Path,
+        name: &str,
+    ) -> Result<PathBuf> {
+        let path = physical.join(name);
+        Ok(match host.canonicalize(&path).await {
+            Ok(resolved) => resolved,
+            Err(error) if error.is_not_found() => {
+                if matches!(host.metadata(&path).await, Ok(m) if m.kind == super::FileKind::Symlink)
+                {
+                    let alias = host
+                        .read_link(&path)
+                        .await
+                        .map_err(|e| e.into_anyhow("reading control directory alias"))?;
+                    directory_identity(host, &physical.join(alias)).await?
+                } else {
+                    path
+                }
+            }
+            Err(error) => return Err(error.into_anyhow("resolving control directory")),
         })
     }
 
@@ -105,17 +249,46 @@ impl ReservedPaths {
                 .any(|root| candidate.strip_prefix(root).is_ok_and(is_overlay_entry))
     }
 
-    pub(super) async fn check_mirror(
+    fn protected_entry(&self, candidate: &Path) -> bool {
+        contains_sidecar_lock(candidate)
+            || maintenance_scope(&self.maintenance, candidate)
+            || [&self.spelling, &self.physical].iter().any(|root| {
+                candidate.strip_prefix(root).ok().and_then(control_entry)
+                    == Some(ControlEntry::Reserved)
+            })
+    }
+
+    pub(super) async fn check_mutation(
         &self,
         host: &impl FileSystemObservationHost,
         path: &Path,
+        mutation: Mutation<'_>,
     ) -> Result<()> {
         use crate::install::manifest::claim_key as normalize;
+        // Domain owners may open a lock in place. No mutation, including a
+        // rollback through a redirected parent, may replace its directory entry.
+        let reserved = |key: &Path| {
+            self.mirror_entry(key)
+                || (!matches!(mutation, Mutation::OpenLock) && self.protected_entry(key))
+        };
+        let physical = claim_key(host, path).await?;
         anyhow::ensure!(
-            !self.mirror_entry(&normalize(path))
-                && !self.mirror_entry(&claim_key(host, path).await?),
+            !reserved(&normalize(path)) && !reserved(&physical),
             STATE_RESERVED_MESSAGE
         );
+        if let Mutation::File(home) | Mutation::Directory(home) = mutation {
+            anyhow::ensure!(
+                !account_conflict(
+                    host,
+                    home,
+                    path,
+                    &physical,
+                    matches!(mutation, Mutation::File(_))
+                )
+                .await?,
+                STATE_RESERVED_MESSAGE
+            );
+        }
         if path
             .components()
             .any(|c| c == std::path::Component::ParentDir)
@@ -123,7 +296,7 @@ impl ReservedPaths {
             // create_dir_all can touch a prefix even if a later '..' exits it.
             for ancestor in path.ancestors().skip(1) {
                 anyhow::ensure!(
-                    !self.mirror_entry(&normalize(&directory_identity(host, ancestor).await?)),
+                    !reserved(&normalize(&directory_identity(host, ancestor).await?)),
                     STATE_RESERVED_MESSAGE
                 );
             }
@@ -135,15 +308,18 @@ impl ReservedPaths {
     pub(super) async fn check_tree(
         &self,
         host: &impl FileSystemObservationHost,
+        home: &Path,
         path: &Path,
     ) -> Result<()> {
-        self.check_mirror(host, path).await?;
+        self.check_mutation(host, path, Mutation::File(home))
+            .await?;
         for root in [
             crate::install::manifest::claim_key(path),
             claim_key(host, path).await?,
         ] {
             anyhow::ensure!(
                 !self.mirror.starts_with(&root)
+                    && !self.maintenance.starts_with(&root)
                     && !self.physical.starts_with(&root)
                     && !self.spelling.starts_with(&root),
                 STATE_RESERVED_MESSAGE
@@ -156,6 +332,10 @@ impl ReservedPaths {
         let spelling = crate::install::manifest::claim_key(path);
         if self.mirror_entry(&spelling)
             || self.mirror_entry(key)
+            || self.protected_entry(&spelling)
+            || self.protected_entry(key)
+            || self.maintenance.starts_with(&spelling)
+            || self.maintenance.starts_with(key)
             || self.mirror.starts_with(&spelling)
             || self.mirror.starts_with(key)
         {
@@ -174,12 +354,7 @@ impl ReservedPaths {
                 {
                     return Some(SHELL_RESERVED);
                 }
-                if relative
-                    .iter()
-                    .next()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| STATE_ENTRIES.contains(&name))
-                {
+                if control_entry(relative).is_some() {
                     return Some(STATE_RESERVED);
                 }
             }
@@ -621,12 +796,23 @@ pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn check_mirror_paths(&self, paths: &[impl AsRef<Path>]) -> Result<()> {
+        self.check_output_paths(paths, Mutation::File(&self.context().home_dir))
+            .await
+    }
+
+    async fn check_output_paths(
+        &self,
+        paths: &[impl AsRef<Path>],
+        mutation: Mutation<'_>,
+    ) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
         let reserved = ReservedPaths::new(self.host(), &self.context().shine_dir).await?;
         for path in paths {
-            reserved.check_mirror(self.host(), path.as_ref()).await?;
+            reserved
+                .check_mutation(self.host(), path.as_ref(), mutation)
+                .await?;
         }
         Ok(())
     }
@@ -659,12 +845,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 })
             })
             .collect();
-        self.check_mirror_paths(&paths.into_iter().collect::<Vec<_>>())
+        self.check_output_paths(&paths.into_iter().collect::<Vec<_>>(), Mutation::Runtime)
             .await
     }
 
     pub(super) async fn foreign_claims_for_app(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
+            home: self.context().home_dir.clone(),
             reserved: Some(ReservedPaths::new(self.host(), &self.context().shine_dir).await?),
             other: self.sys_managed_file_claims().await?,
             shell: self.pending_shell_file_claims().await?,
@@ -673,6 +860,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
     pub(super) async fn foreign_claims_for_sys(&self) -> Result<ForeignFileClaims> {
         Ok(ForeignFileClaims {
+            home: self.context().home_dir.clone(),
             reserved: None,
             other: self.app_file_claims().await?,
             shell: self.pending_shell_file_claims().await?,
@@ -729,6 +917,7 @@ fn sys_receipt_paths(manifest: &super::SysRunManifest) -> impl Iterator<Item = P
 
 #[derive(Default)]
 pub(super) struct ForeignFileClaims {
+    home: PathBuf,
     reserved: Option<ReservedPaths>,
     other: FileClaims,
     shell: FileClaims,
@@ -767,8 +956,13 @@ impl ForeignFileClaims {
         key: &Path,
         other_code: &'static str,
     ) -> Result<Option<&'static str>> {
-        if let Some(code) = self.reserved.as_ref().and_then(|r| r.conflict(path, key)) {
-            return Ok(Some(code));
+        if let Some(reserved) = &self.reserved {
+            if let Some(code) = reserved.conflict(path, key) {
+                return Ok(Some(code));
+            }
+            if account_conflict(host, &self.home, path, key, true).await? {
+                return Ok(Some(other_code));
+            }
         }
         if self.shell.contains_key(host, key).await? {
             Ok(Some("shell_profile_recovery_required"))

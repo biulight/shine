@@ -1,7 +1,10 @@
-//! Keep the runtime's mirror reservation in force at each host mutation. A
+//! Keep the runtime's mirror and lock reservations in force at each host mutation. A
 //! preflight alone cannot cover an alias replaced while a transaction waits.
 use super::host::*;
-use super::{CoreRuntime, file_claims::ReservedPaths};
+use super::{
+    CoreRuntime,
+    file_claims::{Mutation, ReservedPaths},
+};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -15,6 +18,7 @@ pub(super) struct GuardedIo<'a, H> {
     locks: &'a super::operation_lock::HeldLocks,
     host: &'a H,
     state: &'a Path,
+    home: &'a Path,
     start: Option<&'a dyn super::ConfigurationCheck>,
 }
 
@@ -34,16 +38,32 @@ impl<H> CoreRuntime<H> {
             locks: &self.held_locks,
             host: self.host(),
             state: &self.context().shine_dir,
+            home: &self.context().home_dir,
         }
     }
 }
 
 impl<H: FileSystemObservationHost> GuardedIo<'_, H> {
-    async fn check(&self, paths: &[&Path]) -> anyhow::Result<()> {
+    async fn check_lock_open(&self, path: &Path) -> anyhow::Result<()> {
+        self.locks.verify()?;
+        ReservedPaths::new(self.host, self.state)
+            .await?
+            .check_mutation(self.host, path, Mutation::OpenLock)
+            .await?;
+        match self.host.metadata(path).await {
+            Ok(meta) if meta.kind == FileKind::File => self.host.check_file_links(path),
+            Ok(_) => anyhow::bail!("operation lock must be a regular file"),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(error),
+        }
+        .map_err(|e| e.into_anyhow("checking operation lock"))
+    }
+
+    async fn check(&self, paths: &[&Path], mutation: Mutation<'_>) -> anyhow::Result<()> {
         self.locks.verify()?;
         let reserved = ReservedPaths::new(self.host, self.state).await?;
         for path in paths {
-            reserved.check_mirror(self.host, path).await?;
+            reserved.check_mutation(self.host, path, mutation).await?;
         }
         Ok(())
     }
@@ -52,19 +72,23 @@ impl<H: FileSystemObservationHost> GuardedIo<'_, H> {
         self.locks.verify()?;
         let reserved = ReservedPaths::new(self.host, self.state).await?;
         for path in paths {
-            reserved.check_tree(self.host, path).await?;
+            reserved.check_tree(self.host, self.home, path).await?;
         }
         Ok(())
     }
 
     // In-place writes and chmod follow the final component. Reject dangling
     // links too: opening one with create would materialize its referent.
-    async fn check_in_place(&self, path: &Path) -> FileResult<()> {
-        self.check_files(&[path]).await?;
+    async fn check_in_place(&self, path: &Path, mutation: Mutation<'_>) -> FileResult<()> {
+        self.check(&[path], mutation)
+            .await
+            .map_err(|e| HostError::new(std::io::ErrorKind::PermissionDenied, e))?;
         match self.host.metadata(path).await {
             Ok(meta) if matches!(meta.kind, FileKind::Symlink | FileKind::Directory) => {
                 let target = self.host.canonicalize(path).await?;
-                self.check_files(&[&target]).await?;
+                self.check(&[&target], mutation)
+                    .await
+                    .map_err(|e| HostError::new(std::io::ErrorKind::PermissionDenied, e))?;
                 if meta.kind == FileKind::Symlink
                     && self.host.metadata(&target).await?.kind == FileKind::File
                 {
@@ -79,7 +103,7 @@ impl<H: FileSystemObservationHost> GuardedIo<'_, H> {
     }
 
     async fn check_files(&self, paths: &[&Path]) -> FileResult<()> {
-        self.check(paths)
+        self.check(paths, Mutation::File(self.home))
             .await
             .map_err(|e| HostError::new(std::io::ErrorKind::PermissionDenied, e))
     }
@@ -118,6 +142,16 @@ macro_rules! file_mutation {
 }
 
 impl<H: FileSystemHost> CoreRuntime<H> {
+    pub(super) async fn publish_profile_owner(&self, os: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let path = self.sys_profile_owner_path(os);
+        let io = self.io();
+        io.check(&[&path], Mutation::Runtime).await?;
+        self.host()
+            .publish_in_state(io.state, &path, bytes, None)
+            .await
+            .map_err(|e| e.into_anyhow("recording Sys profile owner"))
+    }
+
     pub(super) async fn publish_cache_file(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         self.check_mirror_paths(&[path]).await?;
         anyhow::ensure!(
@@ -142,13 +176,9 @@ impl<H: FileSystemHost> FileSystemHost for GuardedIo<'_, H> {
         path: &'a Path,
     ) -> Call<'a, anyhow::Result<PrivilegedOperationGuard>> {
         Box::pin(async move {
-            self.check_in_place(path)
-                .await
-                .map_err(|e| e.into_anyhow("checking in-place operation"))?;
+            self.check_lock_open(path).await?;
             let guard = self.locks.acquire(self.host, path).await?;
-            self.check_in_place(path)
-                .await
-                .map_err(|e| e.into_anyhow("checking in-place operation"))?;
+            self.check_lock_open(path).await?;
             Ok(guard)
         })
     }
@@ -188,13 +218,14 @@ impl<H: FileSystemHost> FileSystemHost for GuardedIo<'_, H> {
     }
     fn write<'a>(&'a self, path: &'a Path, bytes: &'a [u8]) -> Call<'a, FileResult<()>> {
         Box::pin(async move {
-            self.check_in_place(path).await?;
+            self.check_in_place(path, Mutation::File(self.home)).await?;
             self.host.write(path, bytes).await
         })
     }
     fn create_dir_all<'a>(&'a self, path: &'a Path) -> Call<'a, FileResult<()>> {
         Box::pin(async move {
-            self.check_in_place(path).await?;
+            self.check_in_place(path, Mutation::Directory(self.home))
+                .await?;
             self.host.create_dir_all(path).await
         })
     }
@@ -210,13 +241,13 @@ impl<H: FileSystemHost> FileSystemHost for GuardedIo<'_, H> {
     }
     fn set_executable<'a>(&'a self, path: &'a Path) -> Call<'a, FileResult<()>> {
         Box::pin(async move {
-            self.check_in_place(path).await?;
+            self.check_in_place(path, Mutation::File(self.home)).await?;
             self.host.set_executable(path).await
         })
     }
     fn set_mode<'a>(&'a self, path: &'a Path, mode: u32) -> Call<'a, FileResult<()>> {
         Box::pin(async move {
-            self.check_in_place(path).await?;
+            self.check_in_place(path, Mutation::File(self.home)).await?;
             self.host.set_mode(path, mode).await
         })
     }
@@ -239,11 +270,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for 
         Box::pin(async move {
             let lock = self.host.privileged_lock_path();
             if let Some(path) = &lock {
-                self.check(&[path]).await?;
+                self.check_lock_open(path).await?;
             }
             let (guard, waited) = self.host.acquire_privileged_operation_observed().await?;
             if let Some(path) = &lock {
-                self.check(&[path]).await?;
+                self.check_lock_open(path).await?;
             }
             if let Some(check) = self.start {
                 if waited {
@@ -261,7 +292,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for 
         bytes: &'a [u8],
     ) -> Call<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.check_in_place(path)
+            self.check_in_place(path, Mutation::File(self.home))
                 .await
                 .map_err(|e| e.into_anyhow("checking in-place operation"))?;
             self.host
@@ -275,7 +306,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for 
         mode: u32,
     ) -> Call<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.check_in_place(path)
+            self.check_in_place(path, Mutation::File(self.home))
                 .await
                 .map_err(|e| e.into_anyhow("checking in-place operation"))?;
             self.host.set_mode_privileged(path, mode).await
@@ -289,7 +320,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for 
     }
     fn remove_privileged<'a>(&'a self, path: &'a Path) -> Call<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.check(&[path]).await?;
+            self.check(&[path], Mutation::File(self.home)).await?;
             self.host.remove_privileged(path).await
         })
     }
@@ -307,7 +338,7 @@ impl<H: FileSystemHost + SplitDnsHost> SplitDnsHost for GuardedIo<'_, H> {
     fn apply_split_dns<'a>(&'a self, request: &'a SplitDnsRequest) -> Call<'a, anyhow::Result<()>> {
         Box::pin(async move {
             if super::sys::split_dns_uses_file(&request.os_id) {
-                self.check_in_place(&request.resource)
+                self.check_in_place(&request.resource, Mutation::File(self.home))
                     .await
                     .map_err(|e| e.into_anyhow("checking resolver file"))?;
             }
@@ -322,7 +353,8 @@ impl<H: FileSystemHost + SplitDnsHost> SplitDnsHost for GuardedIo<'_, H> {
     ) -> Call<'a, anyhow::Result<()>> {
         Box::pin(async move {
             if super::sys::split_dns_uses_file(&request.os_id) {
-                self.check(&[&request.resource]).await?;
+                self.check(&[&request.resource], Mutation::File(self.home))
+                    .await?;
             }
             self.host
                 .change_split_dns_in_state(self.state, request, true)
@@ -337,6 +369,72 @@ mod tests {
     use crate::runtime::InMemoryHost;
 
     #[tokio::test]
+    async fn f16_native_publication_rechecks_locks_but_allows_owned_receipts() {
+        let root = std::env::temp_dir().join(format!("shine-core-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let receipt = root.join(crate::install::manifest::MANIFEST_FILE);
+        RealHost
+            .publish_in_state(&root, &receipt, b"owned", None)
+            .await
+            .unwrap();
+        for name in ["config-write.lock", "trust.lock", "config.toml"] {
+            let path = root.join(name);
+            let result = RealHost.publish_in_state(&root, &path, b"bad", None).await;
+            assert!(result.is_err() && !path.exists(), "{name}");
+        }
+        assert_eq!(std::fs::read(&receipt).unwrap(), b"owned");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f16_lifecycle_mutations_cannot_replace_locks_through_an_alias() {
+        let host = InMemoryHost::default();
+        let state = Path::new("/state");
+        let alias = Path::new("/other");
+        host.create_dir_all(state).await.unwrap();
+        host.symlink(state, alias).await.unwrap();
+        let io = GuardedIo {
+            start: None,
+            locks: &Default::default(),
+            host: &host,
+            home: Path::new("/home"),
+            state,
+        };
+        let backup = state.join("backup");
+        host.put_file(&backup, b"keep".to_vec());
+        for name in [
+            "config-write.lock",
+            "app-lifecycle.lock",
+            ".config.toml.shine.lock",
+        ] {
+            let path = alias.join(name);
+            let _held = io.acquire_operation_lock(&state.join(name)).await.unwrap();
+            let count = host.operations().len();
+            assert!(io.write_atomic(&path, b"bad").await.is_err());
+            assert!(io.rename(&backup, &path).await.is_err());
+            assert!(io.remove_file(&path).await.is_err());
+            assert!(io.write_privileged(&path, b"bad").await.is_err());
+            assert_eq!(host.operations().len(), count);
+        }
+        assert_eq!(host.read(&backup).await.unwrap(), b"keep");
+        let shared = Path::new("/shared");
+        let scope = shared.join("a".repeat(64));
+        host.create_dir_all(&scope).await.unwrap();
+        host.symlink(shared, &state.join("maintenance"))
+            .await
+            .unwrap();
+        let lock = scope.join("worker.lock");
+        host.put_file(&lock, Vec::new());
+        let reserved = ReservedPaths::new(&host, state).await.unwrap();
+        assert!(reserved.exclude(&host, &[&lock]).await.is_err());
+        assert!(io.remove_file(&lock).await.is_err());
+        assert!(io.rename(&backup, &lock).await.is_err());
+        io.write_atomic(&shared.join("custom.lock"), b"ok")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn mirror_hard_link_cannot_be_overwritten_in_place() {
         let root = std::env::temp_dir().join(format!("shine-links-{}", uuid::Uuid::new_v4()));
         let mirror = root.join("overlay");
@@ -349,6 +447,7 @@ mod tests {
             start: None,
             locks: &Default::default(),
             host: &RealHost,
+            home: &root,
             state: &root,
         };
         let mode = io.set_mode(&path, 0o600).await;
@@ -379,6 +478,7 @@ mod tests {
             start: None,
             locks: &Default::default(),
             host: &RealHost,
+            home: &root,
             state: &state,
         };
         let destination = alias.join("file");
@@ -444,6 +544,7 @@ mod tests {
             start: None,
             locks: &Default::default(),
             host: &host,
+            home: Path::new("/home"),
             state,
         };
         assert!(io.remove_dir_all(&snapshot).await.is_err());
@@ -468,6 +569,7 @@ mod tests {
             start: None,
             locks: &Default::default(),
             host: &host,
+            home: Path::new("/home"),
             state,
         };
         io.symlink(&source, &outside).await.unwrap();

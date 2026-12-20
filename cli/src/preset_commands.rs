@@ -10,7 +10,7 @@ use crate::{colors, presets};
 pub(crate) fn write_template(force: bool, template: &str) -> Result<(PathBuf, bool)> {
     let dir = std::env::current_dir()?;
     let output =
-        crate::persist::OutputPath::new(&config::early_runtime_dir()?, &dir.join("shine.toml"))?;
+        crate::persist::external_output(&config::early_runtime_dir()?, &dir.join("shine.toml"))?;
     shine_core::init_template::write_checked_template(&dir, force, template, || output.verify())
 }
 

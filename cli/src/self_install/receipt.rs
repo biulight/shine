@@ -250,7 +250,7 @@ pub(super) fn owned_upgrade_path(config: &Config, running: &Path) -> Result<Opti
 }
 
 pub(super) async fn record(config: &Config, src: &Path, dest: &Path) -> Result<()> {
-    let destination = OutputPath::new(config.shine_dir(), dest)?;
+    let destination = crate::persist::external_output(config.shine_dir(), dest)?;
     let mut copies = load(config)?;
     let copy = observe(dest)?.context("installed program disappeared")?;
     ensure!(
@@ -337,7 +337,7 @@ pub(super) fn verify(copies: &[CopyReceipt]) -> Result<Vec<PathBuf>> {
 // A copy removed manually leaves a receipt to retire, but no program to unlink.
 pub(super) fn removal_target(config: &Config, copy: &CopyReceipt) -> Result<Option<OutputPath>> {
     match std::fs::symlink_metadata(&copy.path) {
-        Ok(_) => OutputPath::new(config.shine_dir(), &copy.path)
+        Ok(_) => crate::persist::external_output(config.shine_dir(), &copy.path)
             .with_context(|| {
                 format!(
                     "cannot remove recorded program {}",

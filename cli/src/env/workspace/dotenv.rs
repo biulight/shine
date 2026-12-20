@@ -82,7 +82,7 @@ pub async fn handle_export(
     }
 
     let target = (!dry_run)
-        .then(|| OutputPath::new(config.shine_dir(), &output))
+        .then(|| crate::persist::external_output(config.shine_dir(), &output))
         .transpose()?;
     if let Some(target) = &target {
         anyhow::ensure!(
@@ -289,7 +289,7 @@ pub(super) async fn init_from_dotenv_at(
     if !dry_run {
         let state = crate::config::early_runtime_dir()?;
         for (path, _) in &planned {
-            targets.push(OutputPath::new(&state, path)?);
+            targets.push(crate::persist::external_output(&state, path)?);
         }
     }
     let mut targets = targets.into_iter();

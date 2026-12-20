@@ -3,6 +3,20 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::write_checked;
+use crate::runtime::{
+    ControlEntry, STATE_RESERVED_MESSAGE, contains_sidecar_lock, control_entry, maintenance_scope,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutputKind {
+    Runtime,
+    // The lifecycle publishes its own receipts and journals, never a lock.
+    Lifecycle,
+    External,
+    User(PathBuf),
+    // Ordinary seal checks its own lock by handle, including across aliases.
+    SealSource(PathBuf),
+}
 
 /// Unlike replaceable outputs, persistent locks are opened in place.
 pub fn check_lock_file(path: &Path, kind: &str) -> anyhow::Result<()> {
@@ -48,42 +62,60 @@ fn anchored(path: &Path) -> std::io::Result<PathBuf> {
 /// recheck the original spelling against this result before publishing.
 pub fn check_output_directory<'a>(
     state: &Path,
+    home: &Path,
     directory: &Path,
     outputs: impl Iterator<Item = &'a Path>,
 ) -> anyhow::Result<PathBuf> {
-    check_directory(state, directory, outputs, false)
+    check_directory(
+        state,
+        directory,
+        outputs,
+        &OutputKind::User(anchored(home)?),
+        false,
+    )
 }
 
 /// A recursive writer has no closed inventory. It cannot claim an ancestor
 /// of the runtime mirror or a detached checkout either.
-pub fn check_output_tree(state: &Path, directory: &Path) -> anyhow::Result<PathBuf> {
-    check_directory(state, directory, std::iter::empty(), true)
+pub fn check_output_tree(state: &Path, home: &Path, directory: &Path) -> anyhow::Result<PathBuf> {
+    check_directory(
+        state,
+        directory,
+        std::iter::empty(),
+        &OutputKind::User(anchored(home)?),
+        true,
+    )
 }
 
 fn check_directory<'a>(
     state: &Path,
     directory: &Path,
     outputs: impl Iterator<Item = &'a Path>,
+    kind: &OutputKind,
     tree: bool,
 ) -> anyhow::Result<PathBuf> {
     let key = |path: &Path| crate::install::manifest::claim_key(path);
     let state = anchored(state)?;
     let physical = resolve_output_directory(&state)?;
     let roots = [key(&state), key(&physical)];
-    // Also protect the referent of a detached mirror that has become a link.
-    let mirror = physical.join("overlay");
-    let mirror = match std::fs::symlink_metadata(&mirror) {
-        Ok(metadata) if metadata.is_symlink() => {
-            // Keep a dangling destination reserved without blocking unrelated recovery
-            // writes such as disabling a proxy in the user configuration.
-            let target = physical.join(std::fs::read_link(&mirror)?);
-            key(&resolve_output_directory(&target)?)
-        }
-        Ok(_) => key(&std::fs::canonicalize(mirror)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => key(&mirror),
-        Err(e) => return Err(e.into()),
+    // Reserve physical roots too, including a dangling directory alias.
+    let control_directory = |name: &str| -> std::io::Result<PathBuf> {
+        let path = physical.join(name);
+        Ok(match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_symlink() => {
+                let target = physical.join(std::fs::read_link(&path)?);
+                key(&resolve_output_directory(&target)?)
+            }
+            Ok(_) => key(&std::fs::canonicalize(path)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => key(&path),
+            Err(e) => return Err(e),
+        })
     };
-    let check = |path: &Path| -> std::io::Result<()> {
+    let mirror = control_directory("overlay")?;
+    let maintenance = (*kind != OutputKind::Runtime)
+        .then(|| control_directory("maintenance"))
+        .transpose()?;
+    let check = |path: &Path, file: bool| -> std::io::Result<()> {
         let candidate = key(path);
         if candidate.starts_with(&mirror)
             || roots.iter().any(|root| {
@@ -97,41 +129,123 @@ fn check_directory<'a>(
                 "managed mirrors are read-only; choose a different directory",
             ));
         }
+        if *kind != OutputKind::Runtime {
+            let sidecar = if file
+                && matches!(kind, OutputKind::SealSource(_))
+                && candidate.ends_with(".shine-seal.lock")
+            {
+                candidate.parent().is_some_and(contains_sidecar_lock)
+            } else {
+                contains_sidecar_lock(&candidate)
+            };
+            if sidecar
+                || account_control(kind, &candidate, file)?
+                || maintenance.as_ref().is_some_and(|root| {
+                    maintenance_scope(root, &candidate) || (file && root.starts_with(&candidate))
+                })
+                || roots.iter().any(|root| {
+                    (file && root.starts_with(&candidate))
+                        || match candidate.strip_prefix(root).ok().and_then(control_entry) {
+                            Some(ControlEntry::Reserved) => true,
+                            Some(ControlEntry::Lifecycle) => {
+                                !file || *kind != OutputKind::Lifecycle
+                            }
+                            None => false,
+                        }
+                })
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    STATE_RESERVED_MESSAGE,
+                ));
+            }
+        }
         Ok(())
     };
     let declared = anchored(directory)?;
-    check(&declared)?;
+    check(&declared, false)?;
     // create_dir_all can create a missing component even when a later '..' leaves it.
-    let target = resolve_with_check(&declared, check)?;
-    check(&target)?;
+    let target = resolve_with_check(&declared, |path| check(path, false))?;
+    check(&target, false)?;
     if tree {
         let root = key(&target);
         anyhow::ensure!(
             !mirror.starts_with(&root) && !roots.iter().any(|state| state.starts_with(&root)),
             "managed mirrors are read-only; choose a different directory"
         );
+        anyhow::ensure!(
+            !maintenance
+                .as_ref()
+                .is_some_and(|path| path.starts_with(&root)),
+            STATE_RESERVED_MESSAGE
+        );
     }
     // Export rejects interior links independently and supplies its complete inventory.
     for relative in outputs {
-        check(&target.join(relative))?;
+        check(&declared.join(relative), true)?;
+        if declared != target {
+            check(&target.join(relative), true)?;
+        }
     }
     Ok(target)
+}
+
+// A replacement acts on the final entry, which may itself be a directory link.
+// Resolve only its parent, including when the account uses a custom runtime.
+fn account_control(kind: &OutputKind, candidate: &Path, file: bool) -> std::io::Result<bool> {
+    use crate::install::manifest::claim_key;
+    let (OutputKind::User(home) | OutputKind::SealSource(home)) = kind else {
+        return Ok(false);
+    };
+    for (parent, relative) in crate::runtime::account_control_parents(candidate, file) {
+        let directory = home.join(relative);
+        if parent == claim_key(&directory)
+            || parent == claim_key(&resolve_output_directory(&directory)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A path selected before a lock wait, external tool, or staging operation.
 #[derive(Debug, Clone)]
 pub struct OutputPath {
+    kind: OutputKind,
     state: PathBuf,
     declared: PathBuf,
     pub resolved: PathBuf,
 }
 
 impl OutputPath {
+    /// Fixed paths owned by the runtime, including receipts and lock files.
     pub fn new(state: &Path, declared: &Path) -> anyhow::Result<Self> {
+        Self::select(state, declared, OutputKind::Runtime)
+    }
+
+    pub(crate) fn external(state: &Path, declared: &Path) -> anyhow::Result<Self> {
+        Self::select(state, declared, OutputKind::External)
+    }
+
+    /// A destination chosen by an operand, configuration or asset inventory.
+    pub fn for_user(state: &Path, home: &Path, declared: &Path) -> anyhow::Result<Self> {
+        Self::select(state, declared, OutputKind::User(anchored(home)?))
+    }
+
+    pub(crate) fn lifecycle(state: &Path, declared: &Path) -> anyhow::Result<Self> {
+        Self::select(state, declared, OutputKind::Lifecycle)
+    }
+
+    pub fn seal_source(state: &Path, home: &Path, declared: &Path) -> anyhow::Result<Self> {
+        Self::select(state, declared, OutputKind::SealSource(anchored(home)?))
+    }
+
+    fn select(state: &Path, declared: &Path, kind: OutputKind) -> anyhow::Result<Self> {
         let state = anchored(state)?;
         let declared = anchored(declared)?;
-        let resolved = Self::resolve(&state, &declared)?;
+        let resolved = Self::resolve(&state, &declared, &kind)?;
         Ok(Self {
+            kind,
             state,
             declared,
             resolved,
@@ -142,25 +256,32 @@ impl OutputPath {
         &self.declared
     }
 
+    pub fn state(&self) -> &Path {
+        &self.state
+    }
+
     pub fn related(&self, path: &Path) -> anyhow::Result<Self> {
         self.verify()?;
-        Self::new(&self.state, path)
+        Self::select(&self.state, path, self.kind.clone())
     }
 
     pub fn sibling(&self, name: &std::ffi::OsStr) -> anyhow::Result<Self> {
         self.related(&self.declared.with_file_name(name))
     }
 
-    fn resolve(state: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+    fn resolve(state: &Path, path: &Path, kind: &OutputKind) -> anyhow::Result<PathBuf> {
         use anyhow::Context;
         let parent = path.parent().context("output has no parent")?;
         let name = path.file_name().context("output has no filename")?;
-        Ok(check_output_directory(state, parent, std::iter::once(Path::new(name)))?.join(name))
+        Ok(
+            check_directory(state, parent, std::iter::once(Path::new(name)), kind, false)?
+                .join(name),
+        )
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            Self::resolve(&self.state, &self.declared)? == self.resolved,
+            Self::resolve(&self.state, &self.declared, &self.kind)? == self.resolved,
             "output destination changed; retry the command"
         );
         Ok(())

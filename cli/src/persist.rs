@@ -2,9 +2,26 @@
 
 pub use shine_core::persist::*;
 
+use crate::home::effective_home_dir;
 use anyhow::Result;
 use shine_core::runtime::{FileSystemHost, PrivilegedOperationGuard, RealHost};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn external_output(state: &Path, path: &Path) -> Result<OutputPath> {
+    OutputPath::for_user(state, &effective_home_dir(), path)
+}
+
+pub fn check_output_directory<'a>(
+    state: &Path,
+    directory: &Path,
+    outputs: impl Iterator<Item = &'a Path>,
+) -> Result<PathBuf> {
+    shine_core::persist::check_output_directory(state, &effective_home_dir(), directory, outputs)
+}
+
+pub fn check_output_tree(state: &Path, directory: &Path) -> Result<PathBuf> {
+    shine_core::persist::check_output_tree(state, &effective_home_dir(), directory)
+}
 
 /// Keep the selected output and persistent lock together across the fresh read
 /// and publication. All three registries use a sibling with the .lock extension.

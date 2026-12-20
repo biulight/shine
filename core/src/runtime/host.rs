@@ -765,7 +765,7 @@ impl FileSystemHost for RealHost {
         unix_mode: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let output = crate::persist::OutputPath::new(state, path)?;
+            let output = crate::persist::OutputPath::external(state, path)?;
             crate::persist::publish_rendered(output, bytes, unix_mode, false).await
         })
     }
@@ -778,7 +778,7 @@ impl FileSystemHost for RealHost {
         unix_mode: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let output = crate::persist::OutputPath::new(state, path)?;
+            let output = crate::persist::OutputPath::external(state, path)?;
             crate::persist::publish_rendered(output, bytes, unix_mode, true).await
         })
     }
@@ -791,7 +791,7 @@ impl FileSystemHost for RealHost {
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let output = crate::persist::OutputPath::new(state, path)?;
+            let output = crate::persist::OutputPath::external(state, path)?;
             anyhow::ensure!(
                 super::file_claims::cache_parents_safe(self, root, path).await?,
                 "unverified preset cache directory"
@@ -808,11 +808,11 @@ impl FileSystemHost for RealHost {
         profile: Option<(&'a Path, bool)>,
     ) -> Pin<Box<dyn Future<Output = Result<(), HostError>> + Send + 'a>> {
         Box::pin(async move {
-            let output = crate::persist::OutputPath::new(state, path)
+            let output = crate::persist::OutputPath::lifecycle(state, path)
                 .map_err(|err| HostError::new(std::io::ErrorKind::PermissionDenied, err))?;
             match profile {
                 Some((previous, replace)) => {
-                    let template = crate::persist::OutputPath::new(state, previous)
+                    let template = crate::persist::OutputPath::external(state, previous)
                         .map_err(|err| HostError::new(std::io::ErrorKind::PermissionDenied, err))?;
                     crate::persist::publish_profile(output, bytes, template, replace).await
                 }
@@ -1547,7 +1547,7 @@ async fn elevated_powershell(state: Option<&Path>, script: &str) -> anyhow::Resu
 
 async fn privileged_write(state: Option<&Path>, path: &Path, content: &[u8]) -> anyhow::Result<()> {
     let output = state
-        .map(|root| crate::persist::OutputPath::new(root, path))
+        .map(|root| crate::persist::OutputPath::external(root, path))
         .transpose()?;
     let verify = || -> anyhow::Result<()> {
         if let Some(output) = &output {
