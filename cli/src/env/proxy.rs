@@ -210,8 +210,7 @@ pub async fn set_enabled(
         &global_path
     };
     let (existing_disable, list_edit) = {
-        let scope = Scope::new(config.shine_dir(), path, None)?;
-        let _guards = scope.lock().await?;
+        let scope = Scope::new(config, path, None)?.lock().await?;
         config.verify_loaded_inputs("proxy toggle")?;
         let edit = if project {
             View::read(config, cfg!(windows))?.project_toggle(command, enabled)?
@@ -420,7 +419,7 @@ async fn verified_launch<T>(
     const MISSING: &str =
         "missing proxy manifest. Restore a matching authorization or explicitly rebind the proxy";
     anyhow::ensure!(state.try_exists()?, "{MISSING}");
-    let scope = Scope::new(state, &runtime.global_config_path(), None)?;
+    let scope = Scope::new(runtime, &runtime.global_config_path(), None)?;
     let receipt = manifest_path(state);
     let guards = scope.lock().await?;
     let mut config = load.await?;

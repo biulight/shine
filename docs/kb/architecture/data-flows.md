@@ -1749,9 +1749,11 @@ For [directed encryption](../decisions/0207-directed-encryption-scope.md), resol
 `--from` key in the captured view and compare its value layer with the planned destination.
 Reject a missing or out-of-scope value before probing tools. Stdin bypasses this lookup.
 Printing ciphertext without a destination uses user settings.
-Encryption runs outside locks. Commit rechecks the destination across the canonical target-parent
-`.<filename>.shine.lock` wait, verifies inputs and context, then rechecks the destination after
-private staging. Config saves, proxy config mutations and recipient migrations coordinate on that same lock.
+Encryption runs outside locks. Commit prepares the target parent, acquires its
+`.<filename>.shine.lock` and rechecks the runtime, destination, inputs and context.
+The blocking writer retains the [guard](../decisions/0221-config-publication-guards.md)
+and repeats these checks after private staging. Config saves, proxy config mutations
+and recipient migrations coordinate on that same lock.
 Deletion requires a target-local definition and reveals inheritance; it never seeks another layer.
 Post-save reload verifies the selected file and reports effective provenance and value change.
 [Explicit global edits](../decisions/0189-global-env-write-inputs.md) and manual overlay edits use the user view throughout.
@@ -2211,7 +2213,10 @@ cleanup use only the user setting. If proxy removal changes that file, reload an
 against just the expected rule deletions before reviewing Shell removal.
 Preview builds domain uninstall plans and inventories program receipts, service state
 and final cleanup candidates. Check the existing program copies and planned writes
-against the reserved mirror before applying any domain cleanup. A stale record for
+against the reserved mirror before applying any domain cleanup. On Windows, when
+clearing `self_install_dest`, check that the configuration has exactly one hard link
+both here and under the final locks. Backup recovery requires that same condition
+during replacement. A stale record for
 an absent copy can be removed after reinspection. For a detected legacy HTTP service, the default account configuration
 previews removal. A custom configuration directs the user to `shine clear serve` before applying
 domain cleanup.

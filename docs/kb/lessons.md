@@ -1,5 +1,25 @@
 # Lessons Learned
 
+## 2026-12-20 — Test lock lifetime with a queued publisher
+
+Cancelling an async save can drop its guard while the blocking writer still
+owns a pending replacement. Occupy the only blocking worker, poll the save
+through submission, then drop the future and its caller's guards. Probe both
+the domain and configuration locks with independent handles before releasing
+the worker. Verify that both become available after the job finishes.
+Also replace the runtime directory under its original name with identical
+configuration bytes. A content comparison alone misses that change.
+See [configuration publication guards](decisions/0221-config-publication-guards.md).
+
+For the same replacement test, load from a search-only directory as a
+non-root user, then restore permissions before swapping directories. This
+catches both an unnecessary directory read requirement and a fallback that
+silently skips identity checks.
+
+On Windows, test the original file's link count before self-uninstall starts
+removing state. The shared replacement code checks it again during backup
+recovery. A test of the replacement alone misses a late failure after cleanup.
+
 ## 2026-12-19 — Probe the lock after a rejected replacement
 
 A forced export could replace a locked file while the original handle still held

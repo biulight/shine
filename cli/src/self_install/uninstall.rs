@@ -1,9 +1,9 @@
 //! Coordinate existing lifecycle owners; never treat the configuration directory as disposable.
 use super::receipt;
+use crate::persist::OutputPath;
 use crate::{
     apps, config::Config, core_runtime, env, legacy_serve, output::escape_controls, shells, sys,
 };
-use crate::{config::env_write::ConfigTarget, persist::OutputPath};
 use anyhow::{Context, Result, bail, ensure};
 use shine_core::{
     lifecycle::{LifecycleOperation, LifecycleStatus},
@@ -239,6 +239,18 @@ fn has_linked_component(path: &Path, root: &Path) -> bool {
     })
 }
 
+fn check_config_edit(config: &Config, path: &Path, windows: bool) -> Result<()> {
+    config.config_target(path)?;
+    // ReplaceFileW recovery must identify the original at its backup name.
+    // Check this before domain cleanup and again under the final locks.
+    if windows {
+        crate::env::workspace::file_groups::platform::path_identity(path).with_context(|| {
+            format!("checking configuration before replacement: {}", show(path))
+        })?;
+    }
+    Ok(())
+}
+
 impl Cleanup {
     async fn capture(config: &Config, runtime: &CoreRuntime<RealHost>, os: &str) -> Result<Self> {
         let mut files = Vec::new();
@@ -421,7 +433,7 @@ impl Cleanup {
             }
         }
         if let Some((path, _, _)) = &self.config_edit {
-            ConfigTarget::new(state, path)?;
+            check_config_edit(config, path, cfg!(windows))?;
         }
         if self.any() {
             for path in LOCKS
@@ -713,12 +725,15 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             path.verify()?;
         }
         let _account_guard = runtime.lock_account_sys_profile().await?;
-        let _config_guard = match &cleanup.config_edit {
-            Some((path, _, _)) => Some(ConfigTarget::new(config.shine_dir(), path)?.lock().await?),
+        let config_guard = match &cleanup.config_edit {
+            Some((path, _, _)) => Some(config.config_target(path)?.lock_tracked(locks).await?),
             None => None,
         };
         let verify_installation = || -> Result<()> {
             installation.verify()?;
+            if let Some(guard) = &config_guard {
+                guard.verify()?;
+            }
             locks.verify()
         };
         verify_installation()?;
@@ -750,7 +765,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             verify_installation()?;
             let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
-            rewrite_existing(output, text.as_bytes(), false).await?;
+            rewrite_existing(output, text.as_bytes()).await?;
         }
         for (path, hash) in &cleanup.files {
             verify_installation()?;
@@ -762,9 +777,16 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         }
         if let Some((path, hash, text)) = &cleanup.config_edit {
             verify_installation()?;
-            let output = OutputPath::new(state, path)?;
-            verify_file(path, hash)?;
-            rewrite_existing(output, text.as_bytes(), true).await?;
+            let guard = config_guard
+                .as_ref()
+                .context("missing configuration lock")?;
+            guard.verify_for(&current_config, path)?;
+            let hash = hash.clone();
+            guard
+                .rewrite_existing(text.as_bytes().to_vec(), move |original| {
+                    verify_file(original, &hash)
+                })
+                .await?;
         }
         verify_installation()?;
         receipt::remove(&config, &cleanup.copies)?;
@@ -786,12 +808,12 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn rewrite_existing(output: OutputPath, bytes: &[u8], private: bool) -> Result<()> {
-    output.write(bytes.to_vec(), true, private).await
+async fn rewrite_existing(output: OutputPath, bytes: &[u8]) -> Result<()> {
+    output.write(bytes.to_vec(), true, false).await
 }
 
 #[cfg(windows)]
-async fn rewrite_existing(output: OutputPath, bytes: &[u8], _private: bool) -> Result<()> {
+async fn rewrite_existing(output: OutputPath, bytes: &[u8]) -> Result<()> {
     crate::persist::publish_profile(output.clone(), bytes, output, true).await
 }
 
@@ -806,6 +828,24 @@ fn verify_file(path: &Path, hash: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn f16_windows_config_cleanup_rejects_extra_links_during_preflight() {
+        let dir = crate::test_support::make_temp_dir("shine-config-links").await;
+        let config = super::Config::new_for_test(&dir);
+        let path = config.global_config_path();
+        let alias = dir.join("alias");
+        let original = "self_install_dest='program/shine.exe'\n";
+        std::fs::write(&path, original).unwrap();
+        super::check_config_edit(&config, &path, true).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        super::check_config_edit(&config, &path, false).unwrap();
+        let error = super::check_config_edit(&config, &path, true).unwrap_err();
+        assert!(format!("{error:#}").contains("hard link"));
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), original);
+        assert!(!dir.join(".config.toml.shine.lock").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn rewriting_profile_preserves_owner_group_and_dacl() {
@@ -829,13 +869,9 @@ mod tests {
         let before = security(query);
         let stream = dir.join("profile.ps1:personal");
         std::fs::write(&stream, b"stream").unwrap();
-        super::rewrite_existing(
-            super::OutputPath::new(&dir, &path).unwrap(),
-            b"# retained",
-            false,
-        )
-        .await
-        .unwrap();
+        super::rewrite_existing(super::OutputPath::new(&dir, &path).unwrap(), b"# retained")
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"# retained");
         assert_eq!(security(query), before);
         assert_eq!(std::fs::read(&stream).unwrap(), b"stream");

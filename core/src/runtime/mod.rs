@@ -94,7 +94,7 @@ pub use lint::{
     PresetLintSummaryV1, lint_preset_path,
 };
 pub use memory::InMemoryHost;
-pub use operation_lock::HeldLocks;
+pub use operation_lock::{HeldLocks, PublicationLocks};
 pub use pack::{
     PRESET_BUNDLE_SCHEMA_VERSION, PresetPackArtifactV1, PresetPackArtifactV2, PresetPackArtifactV3,
     PresetPackReportV1, PresetPackReportV2, PresetPackReportV3, pack_preset_path,

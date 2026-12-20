@@ -59,9 +59,22 @@ impl<H: super::FileSystemHost> super::CoreRuntime<H> {
 }
 
 /// Check native locks across successive waits. The caller retains the
-/// returned guards. Observations expire as soon as a guard is dropped.
-#[derive(Default)]
-pub struct HeldLocks(Mutex<Vec<HeldLock>>);
+/// returned guards. Observations expire with the last owning handle.
+#[derive(Default, Clone)]
+pub struct HeldLocks(Arc<Mutex<Vec<HeldLock>>>);
+
+/// A blocking publisher can outlive the future that submitted it. Pin the
+/// native handles, including earlier domain locks, until publication finishes.
+pub struct PublicationLocks {
+    held: HeldLocks,
+    _files: Vec<Arc<File>>,
+}
+
+impl PublicationLocks {
+    pub fn verify(&self) -> Result<()> {
+        self.held.verify()
+    }
+}
 
 struct HeldLock {
     path: PathBuf,
@@ -70,6 +83,22 @@ struct HeldLock {
 }
 
 impl HeldLocks {
+    pub async fn acquire_for_publication(&self, path: &Path) -> Result<PublicationLocks> {
+        let _guard = self.acquire(&super::RealHost, path).await?;
+        let files = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter_map(|lock| lock.file.upgrade())
+            .collect();
+        Ok(PublicationLocks {
+            held: self.clone(),
+            _files: files,
+        })
+    }
+
     pub async fn acquire(
         &self,
         host: &impl FileSystemHost,

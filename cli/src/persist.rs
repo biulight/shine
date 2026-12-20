@@ -4,7 +4,7 @@ pub use shine_core::persist::*;
 
 use crate::home::effective_home_dir;
 use anyhow::Result;
-use shine_core::runtime::{FileSystemHost, PrivilegedOperationGuard, RealHost};
+use shine_core::runtime::{HeldLocks, PrivilegedOperationGuard, RealHost};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn external_output(state: &Path, path: &Path) -> Result<OutputPath> {
@@ -28,6 +28,7 @@ pub fn check_output_tree(state: &Path, directory: &Path) -> Result<PathBuf> {
 pub(crate) struct RegistryWrite {
     output: OutputPath,
     _guard: PrivilegedOperationGuard,
+    pub(crate) held: HeldLocks,
 }
 
 impl RegistryWrite {
@@ -35,12 +36,14 @@ impl RegistryWrite {
         let output = OutputPath::new(state, &state.join(name))?;
         let lock = output.related(&output.declared().with_extension("lock"))?;
         check_lock_file(&lock.resolved, "registry")?;
-        let guard = RealHost.acquire_operation_lock(&lock.resolved).await?;
+        let held = HeldLocks::default();
+        let guard = held.acquire(&RealHost, &lock.resolved).await?;
         lock.verify()?;
         output.verify()?;
         Ok(Self {
             output,
             _guard: guard,
+            held,
         })
     }
 
@@ -52,6 +55,7 @@ impl RegistryWrite {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use shine_core::runtime::FileSystemHost;
 
     #[tokio::test]
     async fn mirror_registry_rechecks_after_lock_wait_and_before_publication() {

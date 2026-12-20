@@ -220,6 +220,41 @@ fn project_discovery_never_skips_a_broken_nearest_config() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn f16_read_only_env_accepts_search_only_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let config = state.join("config.toml");
+    let original = "[env]\nSEARCH_ONLY='visible'\n";
+    fs::write(&config, original).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o100)).unwrap();
+    let listing = fs::read_dir(&state);
+    let contents = fs::read_to_string(&config);
+    let results = [
+        &["env", "get", "SEARCH_ONLY"][..],
+        &["env", "list"],
+        &["env", "explain", "SEARCH_ONLY"],
+    ]
+    .map(|args| f.run_no_color(args));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        listing.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(contents.unwrap(), original);
+    for result in &results {
+        assert!(result.status.success(), "{results:?}");
+    }
+    assert_eq!(results[0].stdout, b"visible\n");
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+}
+
 #[test]
 fn user_lifecycle_ignores_project_sources_and_values_but_execution_still_requires_them() {
     let f = Fixture::new();
@@ -17681,6 +17716,59 @@ mod self_uninstall_profiles {
             assert!(!state.join("shell-operation-journal.toml").exists());
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_security() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let copy = f.0.join("program/shine.exe");
+    f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
+    let config = state.join("config.toml");
+    let alias = state.join("alias");
+    let marker = state.join("app-secret-fingerprint.key");
+    fs::write(&marker, [7; 32]).unwrap();
+    let original = fs::read_to_string(&config).unwrap() + "\n# personal\n";
+    assert!(original.contains("self_install_dest"));
+    fs::write(&config, &original).unwrap();
+    fs::hard_link(&config, &alias).unwrap();
+    let preview = f.run_expect_code(&["self", "uninstall", "--dry-run"], 0);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Cleanup blocked"));
+    let failed = f.run_expect_code(&["self", "uninstall", "--yes"], 1);
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("hard link"),
+        "{failed:?}"
+    );
+    assert_eq!(fs::read_to_string(&alias).unwrap(), original);
+    assert_eq!(fs::read(&marker).unwrap(), [7; 32]);
+    assert!(copy.exists() && state.join("self-installed.json").exists());
+
+    fs::remove_file(alias).unwrap();
+    let security = |script: &str| {
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env_remove("PSModulePath")
+            .env("SHINE_TEST_CONFIG", &config)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    security(
+        "$ErrorActionPreference='Stop'; $a=Get-Acl -LiteralPath $env:SHINE_TEST_CONFIG; $a.SetAccessRuleProtection($true,$true); Set-Acl -LiteralPath $env:SHINE_TEST_CONFIG -AclObject $a",
+    );
+    let query = "(Get-Acl -LiteralPath $env:SHINE_TEST_CONFIG).Sddl";
+    let before = security(query);
+    assert!(!before.is_empty());
+    let stream = state.join("config.toml:personal");
+    fs::write(&stream, b"stream").unwrap();
+    f.run_expect_code(&["self", "uninstall", "--yes"], 0);
+    let edited = fs::read_to_string(&config).unwrap();
+    assert!(!edited.contains("self_install_dest") && edited.contains("# personal"));
+    assert_eq!(security(query), before);
+    assert_eq!(fs::read(stream).unwrap(), b"stream");
+    assert!(!copy.exists() && !marker.exists() && !state.join("self-installed.json").exists());
 }
 
 #[cfg(unix)]

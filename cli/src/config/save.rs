@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use tokio::fs;
 
-use super::{Config, ExternalShellMode};
+use super::{Config, ConfigWriteGuard, ExternalShellMode};
 
 impl Config {
     pub async fn save(&self) -> Result<()> {
         self.write_table(self.serialize_table_for_save()?).await
+    }
+
+    pub(crate) async fn save_locked(&self, guard: &ConfigWriteGuard) -> Result<()> {
+        self.write_table_locked(guard, self.serialize_table_for_save()?)
+            .await
     }
 
     pub(crate) async fn save_preset_link(
@@ -83,9 +88,18 @@ impl Config {
     }
 
     async fn write_table(&self, new_table: toml::Table) -> Result<()> {
-        let config_path = self.resolve_config_path_for_save().await?;
-        let target = super::env_write::ConfigTarget::new(self.shine_dir(), &config_path)?;
-        let _guard = target.lock().await?;
+        let config_path = self.resolve_config_path_for_save()?;
+        let guard = self.config_target(&config_path)?.lock().await?;
+        self.write_table_locked(&guard, new_table).await
+    }
+
+    async fn write_table_locked(
+        &self,
+        guard: &ConfigWriteGuard,
+        new_table: toml::Table,
+    ) -> Result<()> {
+        let config_path = self.resolve_config_path_for_save()?;
+        guard.verify_for(self, &config_path)?;
         // Validate and parse the same regular-file preimage under the shared lock.
         let current = super::ConfigInput::capture(&config_path).await?;
         if let Some(input) = self
@@ -99,19 +113,20 @@ impl Config {
                 escape_controls(&config_path.display().to_string())
             );
         }
-        let toml_str = if let Some(existing) = current.contents.filter(|text| !text.is_empty()) {
-            let mut doc: toml_edit::DocumentMut = existing
-                .parse()
-                .map_err(super::config_parse_error)
-                .context("Failed to parse existing config for comment preservation")?;
-            shine_core::migration::sync_table(doc.as_table_mut(), &new_table);
-            doc.to_string()
-        } else {
-            toml::to_string_pretty(&new_table).context("Failed to serialize config")?
-        };
+        let toml_str =
+            if let Some(existing) = current.contents.as_deref().filter(|text| !text.is_empty()) {
+                let mut doc: toml_edit::DocumentMut = existing
+                    .parse()
+                    .map_err(super::config_parse_error)
+                    .context("Failed to parse existing config for comment preservation")?;
+                shine_core::migration::sync_table(doc.as_table_mut(), &new_table);
+                doc.to_string()
+            } else {
+                toml::to_string_pretty(&new_table).context("Failed to serialize config")?
+            };
 
-        target
-            .write(toml_str.into_bytes(), true)
+        guard
+            .replace(current, toml_str.into_bytes())
             .await
             .with_context(|| format!("Failed to write config to {config_path:?}"))?;
 
@@ -155,7 +170,7 @@ impl Config {
             .context("Failed to round-trip serialize config")
     }
 
-    async fn resolve_config_path_for_save(&self) -> Result<PathBuf> {
+    fn resolve_config_path_for_save(&self) -> Result<PathBuf> {
         if self
             .config_path
             .parent()
@@ -229,6 +244,7 @@ mod tests {
     #[tokio::test]
     async fn config_writers_discard_source_bearing_parse_error_chains() {
         let dir = make_temp_dir().await;
+        let _environment = super::super::test_util::isolated_runtime(&dir);
         let config = config_in(&dir);
         let path = config.config_path();
         for contents in [

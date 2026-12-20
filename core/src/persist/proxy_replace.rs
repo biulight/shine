@@ -1,4 +1,4 @@
-//! Recover partial ReplaceFileW failures for proxy state without replacing a new owner.
+//! Recover partial ReplaceFileW failures without replacing a new owner.
 use super::WritePublished;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ impl std::fmt::Display for RecoveryNeeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "proxy rollback incomplete for {:?}. Preserve remaining recovery files {:?} and {:?}",
+            "file replacement recovery incomplete for {:?}. Preserve remaining recovery files {:?} and {:?}",
             self.original, self.backup, self.staged
         )
     }
@@ -45,7 +45,7 @@ pub(super) fn publish(
         let meta = file.metadata()?;
         ensure!(
             meta.is_file() && meta.nlink() == 1,
-            "proxy original is no longer a single regular file"
+            "replacement requires a regular file with exactly one hard link"
         );
         Ok((meta.dev(), meta.ino()))
     };
@@ -53,7 +53,7 @@ pub(super) fn publish(
     let check_original = |candidate: &Path| -> Result<()> {
         ensure!(
             identify(candidate)? == original,
-            "proxy original changed during replacement"
+            "original file changed during replacement"
         );
         Ok(())
     };
@@ -111,6 +111,25 @@ mod tests {
             _ => unreachable!(),
         };
         Err(std::io::Error::from_raw_os_error(code).into())
+    }
+
+    #[test]
+    fn f16_replacement_rejects_a_new_hard_link_without_assuming_a_proxy() {
+        let dir = std::env::temp_dir().join(format!("shine-links-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let temp = dir.join("staged");
+        fs::write(&path, ORIGINAL).unwrap();
+        fs::write(&temp, b"updated").unwrap();
+        fs::hard_link(&path, dir.join("alias")).unwrap();
+        let error = publish(&path, &temp, simulate, |_| Ok(())).unwrap_err();
+        assert_eq!(fs::read(path).unwrap(), ORIGINAL);
+        let message = error.to_string();
+        assert!(
+            message.contains("hard link") && !message.contains("proxy"),
+            "{error:#}"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

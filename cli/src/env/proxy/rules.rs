@@ -1,5 +1,7 @@
 //! Resolve user rules and project restrictions separately. Edit only a unique rule.
-use super::{Config, ProxyManifest, Scope, capture_file, capture_sync, manifest_path};
+use super::{
+    Config, ProxyManifest, capture_file, capture_sync, manifest_path, transaction::LockedScope,
+};
 use crate::config::{
     CURRENT_RUNTIME_SCHEMA_VERSION, ConfigInput, EnvProxyRule, ProxyMapping, config_parse_error,
 };
@@ -236,12 +238,13 @@ pub(super) enum RuleEdit {
 }
 
 pub(super) async fn save_locked(
-    scope: &Scope,
+    scope: &LockedScope,
     config: &Config,
     path: &Path,
     command: &str,
     edit: RuleEdit,
 ) -> Result<()> {
+    scope.guard.verify_for(config, path)?;
     let receipt = manifest_path(config.shine_dir());
     // A partially published grant can still have a legacy user rule.
     let manifest = if matches!(edit, RuleEdit::Toggle { .. } | RuleEdit::ProjectList { .. }) {

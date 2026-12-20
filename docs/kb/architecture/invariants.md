@@ -1208,7 +1208,10 @@ bugs. Check this list before changing the modules named in each entry.
   ordinary config saves, proxy config updates and recipient config migrations share the persistent
   `.<filename>.shine.lock` OS lock in the canonical target parent. Capture encryption inputs before
   invoking tools and reject changed inputs at commit. Never hold that lock over encryption or
-  human input. This is not a multi-file transaction against external editors/Git. A failed post-save
+  human input. A [publication guard](../decisions/0221-config-publication-guards.md) binds
+  the runtime and target and retains the native configuration and domain locks through blocking
+  publication, even after cancellation. Recheck their identities and the expected inputs after
+  staging. This is not a multi-file transaction against external editors/Git. A failed post-save
   reload reports that saving already occurred. Reject symlink/special targets before opening.
 - **Read-only env commands do not initialize runtime state.** List/get/explain share the runtime
   resolver but route before advisory work, overlay synchronization and mutable initialization.

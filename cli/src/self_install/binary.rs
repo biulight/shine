@@ -108,10 +108,7 @@ pub async fn handle_self_install(
     let src = std::env::current_exe().context("failed to resolve current executable path")?;
     let target = destination(&config, dest)?;
     let dest = target.declared().to_owned();
-    let settings = crate::config::env_write::ConfigTarget::new(
-        config.shine_dir(),
-        &config.global_config_path(),
-    )?;
+    let settings = config.config_target(&config.global_config_path())?;
 
     if dest.exists() {
         let canonical_src = src.canonicalize().unwrap_or_else(|_| src.clone());
@@ -129,7 +126,8 @@ pub async fn handle_self_install(
         }
     }
 
-    let _lock = super::receipt::lock(&config).await?;
+    let held = shine_core::runtime::HeldLocks::default();
+    let _lock = super::receipt::lock_tracked(&config, &held).await?;
     super::receipt::load(&config)?;
     settings.verify()?;
     target.verify()?;
@@ -145,7 +143,7 @@ pub async fn handle_self_install(
     // Remember where we installed so `shine self upgrade` can sync this copy automatically.
     config.self_install_dest = Some(dest.clone());
     config
-        .save()
+        .save_locked(&settings.lock_tracked(&held).await?)
         .await
         .context("failed to save self_install_dest to config")?;
 

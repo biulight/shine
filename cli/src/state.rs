@@ -36,12 +36,11 @@ pub(crate) async fn migrate_with_workspace(
     let steps = pending_steps(schema_version);
     // A rejected local destination must not come after cache cleanup or a global edit.
     if !dry_run {
-        let state = config.shine_dir();
         if !steps.is_empty() {
-            crate::config::env_write::ConfigTarget::new(state, &config.global_config_path())?;
+            config.config_target(&config.global_config_path())?;
         }
         for target in targets.iter().filter(|target| target.changes.changed) {
-            target.kind.check_output(state, &target.path)?;
+            target.kind.check_output(config, &target.path)?;
         }
     }
     if steps.is_empty() {
@@ -54,7 +53,7 @@ pub(crate) async fn migrate_with_workspace(
             let (verb, age_count) = if dry_run {
                 ("[dry-run] migrate", target.changes.age_count)
             } else {
-                let applied = target.kind.apply(config.shine_dir(), &target.path).await?;
+                let applied = target.kind.apply(config, &target.path).await?;
                 if !applied.changed {
                     continue;
                 }
@@ -186,11 +185,7 @@ fn actions_for_step<'a>(
                         target.changes.age_count,
                     ),
                     apply: Box::pin(async move {
-                        target
-                            .kind
-                            .apply(config.shine_dir(), &target.path)
-                            .await
-                            .map(|_| ())
+                        target.kind.apply(config, &target.path).await.map(|_| ())
                     }),
                 }
             })
@@ -262,7 +257,7 @@ enum RecipientFile {
 }
 
 enum RecipientOutput {
-    Config(crate::config::env_write::ConfigTarget),
+    Config(crate::config::ConfigTarget),
     Workspace(crate::persist::OutputPath),
 }
 
@@ -273,12 +268,20 @@ struct RecipientChanges {
 }
 
 impl RecipientFile {
-    async fn prepare(self, path: &Path) -> Result<(toml_edit::DocumentMut, RecipientChanges)> {
-        let contents = crate::config::ConfigInput::capture(path)
-            .await?
+    async fn prepare(
+        self,
+        path: &Path,
+    ) -> Result<(
+        toml_edit::DocumentMut,
+        RecipientChanges,
+        crate::config::ConfigInput,
+    )> {
+        let input = crate::config::ConfigInput::capture(path).await?;
+        let contents = input
             .contents
+            .as_deref()
             .context("recipient migration target disappeared; retry")?;
-        let mut document = parse_migration_document(&contents, path)?;
+        let mut document = parse_migration_document(contents, path)?;
         let changes = match self {
             Self::Config => migrate_recipients(document.as_table_mut(), "gpg_key_id")?,
             Self::Workspace => {
@@ -287,34 +290,37 @@ impl RecipientFile {
                 changes
             }
         };
-        Ok((document, changes))
+        Ok((document, changes, input))
     }
 
     async fn inspect(self, path: &Path) -> Result<RecipientChanges> {
-        self.prepare(path).await.map(|(_, changes)| changes)
+        self.prepare(path).await.map(|(_, changes, _)| changes)
     }
 
-    fn check_output(self, state: &Path, path: &Path) -> Result<RecipientOutput> {
+    fn check_output(self, config: &Config, path: &Path) -> Result<RecipientOutput> {
         match self {
-            Self::Config => crate::config::env_write::ConfigTarget::new(state, path)
-                .map(RecipientOutput::Config),
-            Self::Workspace => {
-                crate::persist::external_output(state, path).map(RecipientOutput::Workspace)
-            }
+            Self::Config => config.config_target(path).map(RecipientOutput::Config),
+            Self::Workspace => crate::persist::external_output(config.shine_dir(), path)
+                .map(RecipientOutput::Workspace),
         }
     }
 
-    async fn apply(self, state: &Path, path: &Path) -> Result<RecipientChanges> {
-        let target = self.check_output(state, path)?;
-        let _guard = match &target {
+    async fn apply(self, config: &Config, path: &Path) -> Result<RecipientChanges> {
+        let target = self.check_output(config, path)?;
+        let guard = match &target {
             RecipientOutput::Config(config) => Some(config.lock().await?),
             RecipientOutput::Workspace(_) => None,
         };
-        let (document, changes) = self.prepare(path).await?;
+        let (document, changes, input) = self.prepare(path).await?;
         if changes.changed {
             let contents = document.to_string().into_bytes();
             match target {
-                RecipientOutput::Config(config) => config.write(contents, true).await,
+                RecipientOutput::Config(_) => {
+                    guard
+                        .context("missing configuration lock")?
+                        .replace(input, contents)
+                        .await
+                }
                 RecipientOutput::Workspace(output) => output.write(contents, true, true).await,
             }
             .with_context(|| format!("writing {}", escape_controls(&path.display().to_string())))?;
@@ -445,8 +451,7 @@ fn migrate_table_key(table: &mut dyn toml_edit::TableLike, old: &str, new: &str)
 /// runtime schema fields from a fresh raw file, never re-save a stale Config map.
 async fn save_runtime_schema_state(config: &Config) -> Result<()> {
     let path = config.global_config_path();
-    let target = crate::config::env_write::ConfigTarget::new(config.shine_dir(), &path)?;
-    let _guard = target.lock().await?;
+    let guard = config.config_target(&path)?.lock().await?;
     let input = crate::config::ConfigInput::capture(&path).await?;
     let mut document =
         parse_migration_document(input.contents.as_deref().unwrap_or_default(), &path)?;
@@ -462,7 +467,9 @@ async fn save_runtime_schema_state(config: &Config) -> Result<()> {
     let version = i64::from(CURRENT_RUNTIME_SCHEMA_VERSION);
     set_version(&mut document, "schema_version", version);
     set_version(&mut document, "last_cleared_schema_version", version);
-    target.write(document.to_string().into_bytes(), true).await
+    guard
+        .replace(input, document.to_string().into_bytes())
+        .await
 }
 
 fn set_version(document: &mut toml_edit::DocumentMut, key: &str, version: i64) {
@@ -516,7 +523,7 @@ mod tests {
         assert!(!changes.changed);
         assert!(
             !RecipientFile::Workspace
-                .apply(path.parent().unwrap(), path)
+                .apply(&Config::new_for_test(path.parent().unwrap()), path)
                 .await
                 .unwrap()
                 .changed
@@ -537,10 +544,13 @@ mod tests {
             let errors = [
                 RecipientFile::Config.inspect(path).await.unwrap_err(),
                 RecipientFile::Workspace.inspect(path).await.unwrap_err(),
-                RecipientFile::Config.apply(&dir, path).await.unwrap_err(),
+                RecipientFile::Config
+                    .apply(&config, path)
+                    .await
+                    .unwrap_err(),
                 // Exercise the parser without selecting the active runtime config as output.
                 RecipientFile::Workspace
-                    .apply(&dir.join("other-runtime"), path)
+                    .apply(&Config::new_for_test(&dir.join("other-runtime")), path)
                     .await
                     .unwrap_err(),
                 save_runtime_schema_state(&config).await.unwrap_err(),
@@ -579,7 +589,7 @@ mod tests {
             for error in [
                 RecipientFile::Workspace.inspect(&path).await.unwrap_err(),
                 RecipientFile::Workspace
-                    .apply(&dir, &path)
+                    .apply(&Config::new_for_test(&dir), &path)
                     .await
                     .unwrap_err(),
             ] {
@@ -594,7 +604,12 @@ mod tests {
         for contents in ["version=-1\n", "version='current'\n", "version=4\n"] {
             fs::write(&path, contents).await.unwrap();
             assert!(RecipientFile::Workspace.inspect(&path).await.is_err());
-            assert!(RecipientFile::Workspace.apply(&dir, &path).await.is_err());
+            assert!(
+                RecipientFile::Workspace
+                    .apply(&Config::new_for_test(&dir), &path)
+                    .await
+                    .is_err()
+            );
             assert_eq!(fs::read_to_string(&path).await.unwrap(), contents);
         }
         for contents in [
@@ -703,7 +718,7 @@ mod tests {
         .unwrap();
 
         RecipientFile::Workspace
-            .apply(&dir, &workspace)
+            .apply(&Config::new_for_test(&dir), &workspace)
             .await
             .unwrap();
 
@@ -742,7 +757,7 @@ mod tests {
             assert!(changes.changed);
             assert!(
                 RecipientFile::Workspace
-                    .apply(&dir, &workspace)
+                    .apply(&Config::new_for_test(&dir), &workspace)
                     .await
                     .unwrap()
                     .changed
@@ -765,7 +780,7 @@ mod tests {
         let conflict = "version=2\n[env]\nencryption={recipient='old',gpg_recipients=['new']}\n";
         fs::write(&workspace, conflict).await.unwrap();
         let error = RecipientFile::Workspace
-            .apply(&dir, &workspace)
+            .apply(&Config::new_for_test(&dir), &workspace)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("resolve the conflict"));
@@ -785,7 +800,7 @@ mod tests {
         .unwrap();
 
         RecipientFile::Config
-            .apply(&dir, &config_path)
+            .apply(&Config::new_for_test(&dir), &config_path)
             .await
             .unwrap();
 
@@ -808,7 +823,14 @@ mod tests {
         let target = RecipientFile::Config;
         assert_eq!(target.inspect(&path).await.unwrap().age_count, 2);
         assert_eq!(fs::read_to_string(&path).await.unwrap(), original);
-        assert_eq!(target.apply(&dir, &path).await.unwrap().age_count, 2);
+        assert_eq!(
+            target
+                .apply(&Config::new_for_test(&dir), &path)
+                .await
+                .unwrap()
+                .age_count,
+            2
+        );
         let text = fs::read_to_string(&path).await.unwrap();
         assert_eq!(text.matches(TAGGED_RECIPIENT).count(), 2);
         assert!(text.contains("# leading") && text.contains("# trailing"));
@@ -826,7 +848,7 @@ mod tests {
 
         assert!(
             RecipientFile::Config
-                .apply(&dir, &config_path)
+                .apply(&Config::new_for_test(&dir), &config_path)
                 .await
                 .is_err()
         );

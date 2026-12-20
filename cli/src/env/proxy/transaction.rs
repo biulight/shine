@@ -4,10 +4,10 @@ use super::{
     capture_file, capture_files, capture_sync, escape_controls, launcher, manifest_path, rules,
     validate_install_command,
 };
-use crate::config::env_write::ConfigTarget;
+use crate::config::{ConfigTarget, ConfigWriteGuard};
 use anyhow::{Context, Result, ensure};
-use shine_core::runtime::{HeldLocks, PrivilegedOperationGuard, RealHost};
-use std::{path::Path, sync::Arc};
+use shine_core::runtime::{HeldLocks, RealHost};
+use std::path::Path;
 
 #[derive(Clone, Copy)]
 pub(super) enum Operation<'a> {
@@ -24,20 +24,35 @@ pub(super) enum Operation<'a> {
     Remove(Option<(bool, bool)>),
 }
 
-#[derive(Clone)]
 pub(super) struct Scope {
     runtime: RuntimeDirectory,
     lifecycle: OutputPath,
     target: ConfigTarget,
-    held: Arc<HeldLocks>,
+    held: HeldLocks,
+}
+
+#[derive(Clone)]
+pub(super) struct LockedScope {
+    runtime: RuntimeDirectory,
+    lifecycle: OutputPath,
+    pub(super) guard: ConfigWriteGuard,
+}
+
+impl LockedScope {
+    pub(super) fn verify(&self) -> Result<()> {
+        self.runtime.verify()?;
+        self.lifecycle.verify()?;
+        self.guard.verify()
+    }
 }
 
 impl Scope {
     pub(super) fn new(
-        state: &Path,
+        config: &Config,
         rule_path: &Path,
         installation: Option<&RuntimeDirectory>,
     ) -> Result<Self> {
+        let state = config.shine_dir();
         let runtime = match installation {
             Some(reviewed) => {
                 reviewed.verify()?;
@@ -48,7 +63,7 @@ impl Scope {
         Ok(Self {
             runtime,
             lifecycle: OutputPath::new(state, &state.join("proxy-lifecycle.lock"))?,
-            target: ConfigTarget::new(state, rule_path)?,
+            target: config.config_target(rule_path)?,
             held: Default::default(),
         })
     }
@@ -60,18 +75,21 @@ impl Scope {
         self.held.verify()
     }
 
-    pub(super) async fn lock(
-        &self,
-    ) -> Result<(PrivilegedOperationGuard, PrivilegedOperationGuard)> {
+    pub(super) async fn lock(&self) -> Result<LockedScope> {
         self.verify()?;
-        let lifecycle = self
+        let _lifecycle = self
             .held
             .acquire(&RealHost, &self.lifecycle.resolved)
             .await?;
         self.verify()?;
-        let config = self.target.lock_tracked(&self.held).await?;
+        // The publication guard pins both native handles, including on rollback.
+        let guard = self.target.lock_tracked(&self.held).await?;
         self.verify()?;
-        Ok((config, lifecycle))
+        Ok(LockedScope {
+            runtime: self.runtime.clone(),
+            lifecycle: self.lifecycle.clone(),
+            guard,
+        })
     }
 }
 
@@ -107,7 +125,7 @@ impl Change {
         Ok(())
     }
 
-    async fn publish(&self, scope: &Scope, undo: bool) -> Result<()> {
+    async fn publish(&self, scope: &LockedScope, undo: bool) -> Result<()> {
         let (from, to) = if undo {
             (&self.after, &self.before)
         } else {
@@ -119,7 +137,7 @@ impl Change {
             self.check(from).await?;
             scope.verify()?;
             self.path.verify()?;
-            tokio::fs::remove_file(&self.path.resolved).await?;
+            std::fs::remove_file(&self.path.resolved)?;
             return Ok(());
         };
         let path = self.path.clone();
@@ -149,7 +167,7 @@ impl Change {
         .await
     }
 
-    async fn restore(&self, scope: &Scope) -> Result<()> {
+    async fn restore(&self, scope: &LockedScope) -> Result<()> {
         self.path.verify()?;
         if capture_file(self.path.declared()).await? == self.before {
             return Ok(());
@@ -181,7 +199,7 @@ pub(super) async fn run(
         }
         Operation::Remove(review) => (global.as_path(), review),
     };
-    let scope = Scope::new(state, rule_path, installation)?;
+    let scope = Scope::new(config, rule_path, installation)?;
     let mut paths = launcher::paths(command, state, windows)?;
     paths.push(OutputPath::new(state, rule_path)?);
     paths.push(OutputPath::new(state, &manifest_path(state))?);
@@ -216,7 +234,12 @@ pub(super) async fn run(
         confirm(yes)?;
         guards = Some(scope.lock().await?);
     }
-    apply(&scope, &changes, hook).await?;
+    apply(
+        guards.as_ref().context("missing proxy locks")?,
+        &changes,
+        hook,
+    )
+    .await?;
     drop(guards);
     if matches!(operation, Operation::Remove(_)) {
         println!("removed transparent proxy {command}");
@@ -374,7 +397,7 @@ async fn check_images(changes: &[Change], done: usize) -> Result<()> {
 }
 
 async fn apply(
-    scope: &Scope,
+    scope: &LockedScope,
     changes: &[Change],
     mut hook: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {

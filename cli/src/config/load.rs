@@ -103,10 +103,17 @@ impl Config {
 
         let config_path = current_dir.join(PROJECT_CONFIG_FILE);
 
-        let target = super::env_write::ConfigTarget::new(&shine_dir, &config_path)?;
-        let _guard = target.lock().await?;
-        target
-            .write(b"[env]\n".to_vec(), false)
+        let target = super::ConfigTarget::env_target(&shine_dir, &config_path)?;
+        let guard = target.lock().await?;
+        guard
+            .publish(b"[env]\n".to_vec(), false, move || {
+                anyhow::ensure!(
+                    std::env::current_dir()? == current_dir
+                        && find_project_config(&current_dir)?.is_none(),
+                    "project configuration already exists or the current directory changed; retry"
+                );
+                Ok(())
+            })
             .await
             .with_context(|| {
                 format!(
@@ -327,8 +334,8 @@ impl Config {
         }
 
         self.missing_runtime_dirs()?;
-        let target = super::env_write::ConfigTarget::new(self.shine_dir(), &path)?;
-        let _guard = target.lock().await?;
+        let target = self.config_target(&path)?;
+        let guard = target.lock().await?;
         if super::ConfigInput::capture(&path).await?.contents.is_some() {
             if observed.is_some() {
                 return Ok(Initialization::Reload);
@@ -339,7 +346,10 @@ impl Config {
         // A blocked bin or preset directory must fail before publishing defaults.
         self.initialize_runtime_dirs().await?;
         let initial = toml::to_string_pretty(&Self::default().serialize_table_for_save()?)?;
-        match target.write(initial.as_bytes().to_vec(), false).await {
+        match guard
+            .publish(initial.as_bytes().to_vec(), false, || Ok(()))
+            .await
+        {
             Ok(()) => Ok(Initialization::Created(super::ConfigInput {
                 path,
                 contents: Some(initial),
@@ -421,7 +431,10 @@ impl Config {
         let (default_shine_dir, _) = default_config_and_presets_dir()?;
         let shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
         let config_path = shine_dir.join(GLOBAL_CONFIG_FILE);
+        let runtime =
+            crate::lifecycle_plan::RuntimeDirectory::capture(&shine_dir, Default::default())?;
         let global_input = super::ConfigInput::capture(&config_path).await?;
+        runtime.verify()?;
         let config_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?
@@ -474,6 +487,7 @@ impl Config {
             config.config_path = config_path.clone();
             config.is_project_config = false;
             config.shine_dir = shine_dir;
+            config.write_runtime = Some(runtime);
             config.presets_dir = presets_dir;
             config.bin_dir = bin_dir;
             config.home_dir = home_dir;
@@ -497,6 +511,7 @@ impl Config {
         } else {
             let config = Config {
                 config_path: config_path.clone(),
+                write_runtime: Some(runtime),
                 is_project_config: false,
                 save_state: None,
                 shine_dir,
@@ -1043,8 +1058,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn project_init_preserves_a_config_created_while_waiting_for_its_lock() {
-        let _environment = env_lock();
         let dir = make_temp_dir().await;
+        let _environment = super::super::test_util::isolated_runtime(&dir);
         std::env::set_current_dir(&dir).unwrap();
         let path = dir.join(PROJECT_CONFIG_FILE);
         let lock = super::super::env_write::lock_target(&path).await.unwrap();
@@ -1065,9 +1080,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn f16_project_init_rechecks_ancestor_after_lock_wait() {
+        let root = make_temp_dir().await;
+        let project = root.join("nested");
+        fs::create_dir(&project).await.unwrap();
+        let environment = super::super::test_util::isolated_runtime(&root);
+        std::env::set_current_dir(&project).unwrap();
+        let path = project.join(PROJECT_CONFIG_FILE);
+        let lock = super::super::write::lock_target(&path).await.unwrap();
+        let mut init = Box::pin(Config::init_current_dir_config());
+        // The first poll has performed discovery and is waiting for the held lock.
+        std::future::poll_fn(|cx| {
+            assert!(init.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        fs::write(root.join(PROJECT_CONFIG_FILE), "[env]\n")
+            .await
+            .unwrap();
+        drop(lock);
+        assert!(format!("{:#}", init.await.unwrap_err()).contains("already exists"));
+        assert!(!path.exists());
+        assert!(!root.join("state").exists());
+        drop(environment);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn init_current_dir_config_ignores_generic_config_and_refuses_existing_shine_config() {
-        let guard = env_lock();
         let project_dir = make_temp_dir().await;
+        let guard = super::super::test_util::isolated_runtime(&project_dir);
         fs::write(
             project_dir.join("config.toml"),
             "presets_dir = \"other-tool\"\n",

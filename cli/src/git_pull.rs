@@ -508,14 +508,17 @@ pub(crate) async fn sync_overlay_selection(
     // Share the lifecycle lock with source delivery, including direct Shell launchers.
     let previous = match tokio::fs::symlink_metadata(dir).await {
         Ok(_) => {
-            let _guard =
+            let operation =
                 crate::persist::RegistryWrite::acquire(state, "app-lifecycle.lock").await?;
             selection.verify().await?;
             ensure_managed_checkout(dir).await?;
             if binding::matches(dir, url, branch).await? {
                 mirror_managed_overlay(url, branch, dir, verbose, selection).await?;
                 if let Selection::Link(config) = selection {
-                    config.save().await?;
+                    let target = config.config_target(config.config_path())?;
+                    config
+                        .save_locked(&target.lock_tracked(&operation.held).await?)
+                        .await?;
                 }
                 return Ok(());
             }
@@ -615,7 +618,7 @@ async fn clone_managed_overlay(
     verify_clone_stage(&temp, &stage)?;
     binding::record(&temp, url, branch).await?;
     let after = head_short(&temp).await?;
-    let _guard = crate::persist::RegistryWrite::acquire(parent, "app-lifecycle.lock").await?;
+    let operation = crate::persist::RegistryWrite::acquire(parent, "app-lifecycle.lock").await?;
     binding::check_consumers(dir).await?;
     verify_clone_stage(&temp, &stage)?;
     let destination = dir.file_name().context("missing managed overlay name")?;
@@ -660,7 +663,10 @@ async fn clone_managed_overlay(
         tests::pause_switch(parent, "published");
         verified_source(url, branch, dir).await?;
         if let Selection::Link(config) = selection {
-            config.save().await?;
+            let target = config.config_target(config.config_path())?;
+            config
+                .save_locked(&target.lock_tracked(&operation.held).await?)
+                .await?;
             #[cfg(test)]
             tests::pause_switch(parent, "saved");
         }

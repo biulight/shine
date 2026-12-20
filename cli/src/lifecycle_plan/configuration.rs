@@ -27,7 +27,7 @@ pub(super) struct Inputs {
     pub(super) state: RuntimeDirectory,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuntimeDirectory {
     path: PathBuf,
     resolved: PathBuf,
@@ -66,11 +66,26 @@ impl RuntimeDirectory {
         #[cfg(unix)]
         let opened = {
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY)
-                .open(&self.path)
-                .and_then(same_file::Handle::from_file)
+            // Identifying a directory must not require listing its entries.
+            let open = |flags| {
+                std::fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | flags)
+                    .open(&self.path)
+            };
+            let file = open(0);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let file = match file {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    #[cfg(target_os = "linux")]
+                    let flags = libc::O_PATH;
+                    #[cfg(target_os = "macos")]
+                    let flags = libc::O_SEARCH;
+                    open(flags)
+                }
+                result => result,
+            };
+            file.and_then(same_file::Handle::from_file)
         };
         let current = match opened {
             Ok(handle) => handle,

@@ -121,7 +121,15 @@ impl ConfigInput {
     }
 
     pub async fn verify(&self) -> Result<()> {
-        if Self::capture(&self.path).await? != *self {
+        self.compare(Self::capture(&self.path).await?)
+    }
+
+    pub(crate) fn verify_sync(&self) -> Result<()> {
+        self.compare(Self::capture_sync(&self.path)?)
+    }
+
+    fn compare(&self, current: Self) -> Result<()> {
+        if current != *self {
             bail!(
                 "configuration changed at {}; retry the command",
                 escape_controls(&self.path.display().to_string())

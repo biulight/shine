@@ -12,6 +12,8 @@ pub use env_write::{EnvWriteOptions, EnvWritePlan};
 mod identity;
 mod load;
 mod save;
+mod write;
+pub(crate) use write::{ConfigTarget, ConfigWriteGuard};
 
 pub use discovery::anchor_path_overrides;
 pub(crate) use discovery::{
@@ -214,6 +216,8 @@ pub struct Config {
     /// Directory used for shine runtime state.
     #[serde(skip)]
     shine_dir: PathBuf,
+    #[serde(skip)]
+    write_runtime: Option<crate::lifecycle_plan::RuntimeDirectory>,
     #[serde(skip)]
     pub home_dir: PathBuf,
     #[serde(default)]
@@ -454,6 +458,7 @@ impl Config {
             identity_review: Default::default(),
             defer_shell_loaders: false,
             shine_dir: dir.to_path_buf(),
+            write_runtime: None,
             presets_dir: dir.join("presets"),
             bin_dir: dir.join("bin"),
             home_dir: dir.to_path_buf(),
@@ -722,6 +727,7 @@ impl Default for Config {
             identity_review: Default::default(),
             defer_shell_loaders: false,
             shine_dir,
+            write_runtime: None,
             home_dir,
             schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,
             last_cleared_schema_version: None,
@@ -764,6 +770,16 @@ impl Default for Config {
 pub(super) mod test_util {
     use super::Config;
     use std::path::{Path, PathBuf};
+
+    pub(crate) fn isolated_runtime(root: &Path) -> crate::test_support::TestEnvironmentGuard {
+        let guard = crate::test_support::env_lock();
+        // SAFETY: the guard serializes and restores these process variables.
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", root.join("state"));
+            std::env::remove_var("SHINE_PRESETS");
+        }
+        guard
+    }
 
     /// Config rooted in `dir` with a separate `home` subdirectory, mirroring
     /// the layout most config tests expect. Distinct from

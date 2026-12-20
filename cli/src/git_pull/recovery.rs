@@ -1,7 +1,7 @@
 //! Local recovery of a managed checkout switch. Only the fixed mirror and
 //! the two UUID-derived siblings may move. Keep displaced copies for review.
 use super::*;
-use crate::config::{ConfigInput, env_write::ConfigTarget};
+use crate::config::ConfigInput;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use shine_core::{digest::sha256_hex, plan::SnapshotDigestV1, runtime::OVERLAY_STAGE_PREFIX};
@@ -156,9 +156,10 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
     if !ConfigInput::is_present(&journal)? {
         return Ok(false);
     }
-    let _operation = crate::persist::RegistryWrite::acquire(state, "app-lifecycle.lock").await?;
-    let _config = ConfigTarget::new(state, &config.global_config_path())?
-        .lock()
+    let operation = crate::persist::RegistryWrite::acquire(state, "app-lifecycle.lock").await?;
+    let guard = config
+        .config_target(&config.global_config_path())?
+        .lock_tracked(&operation.held)
         .await?;
     let Some(text) = ConfigInput::capture(&journal).await?.contents else {
         bail!("overlay switch already completed; retry the command");
@@ -177,6 +178,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
         && observe(&root, "overlay")? == Some(switch.incoming)
     {
         verified_source(url, branch, dir).await?;
+        guard.verify()?;
         switch.finish_published(state, &root)?;
         println!(
             "Verified the published managed overlay. Review development trust for affected targets."
@@ -189,6 +191,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
         }
     } else {
         binding::check_consumers(&state.join("overlay")).await?;
+        guard.verify()?;
         switch.restore(state, &root).await?;
         println!(
             "Restored the previous overlay selection. Unused clone preserved at {}",

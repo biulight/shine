@@ -122,14 +122,14 @@ pub async fn validate_env_override_file(path: &Path) -> Result<()> {
 /// `description` of a `{ value, description }` entry being updated. Creates the
 /// file (and its parent directory) if it doesn't exist yet.
 pub async fn write_env_override_entry(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
-    let output = super::env_write::ConfigTarget::env_target(&super::early_runtime_dir()?, path)?;
-    let _guard = output.lock().await?;
+    let output = super::ConfigTarget::env_target(&super::early_runtime_dir()?, path)?;
+    let guard = output.lock().await?;
     let input = super::ConfigInput::capture(path).await?;
-    let existing = input.contents.unwrap_or_default();
+    let existing = input.contents.as_deref().unwrap_or_default();
     let mut target: toml::Table = if existing.is_empty() {
         toml::Table::new()
     } else {
-        toml::from_str(&existing)
+        toml::from_str(existing)
             .map_err(super::config_parse_error)
             .with_context(|| format!("parsing {}", escape_controls(&path.display().to_string())))?
     };
@@ -160,8 +160,8 @@ pub async fn write_env_override_entry(path: &Path, key: &str, value: Option<&str
         doc.to_string()
     };
 
-    output
-        .write(new_content.into_bytes(), true)
+    guard
+        .replace(input, new_content.into_bytes())
         .await
         .with_context(|| format!("writing {}", escape_controls(&path.display().to_string())))
 }
@@ -576,6 +576,7 @@ mod tests {
     #[tokio::test]
     async fn write_env_override_entry_creates_missing_parents_and_private_plain_file() {
         let dir = make_temp_dir().await;
+        let _environment = super::super::test_util::isolated_runtime(&dir);
         for path in [
             dir.join(PROJECT_ENV_FILE),
             dir.join("nested").join(PROJECT_ENV_FILE),
@@ -618,6 +619,7 @@ mod tests {
 
     async fn edit_token(initial: &str, value: Option<&str>) -> String {
         let dir = make_temp_dir().await;
+        let _environment = super::super::test_util::isolated_runtime(&dir);
         let path = dir.join(PROJECT_ENV_FILE);
         fs::write(&path, initial).await.unwrap();
         write_env_override_entry(&path, "TOKEN", value)

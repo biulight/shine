@@ -3,7 +3,7 @@ use crate::{config::Config, output::escape_controls, persist::OutputPath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use shine_core::runtime::{FileSystemHost, PrivilegedOperationGuard, RealHost};
+use shine_core::runtime::{HeldLocks, PrivilegedOperationGuard, RealHost};
 use std::{
     fs::File,
     io::{self, Read},
@@ -37,8 +37,15 @@ pub(super) fn check_paths(config: &Config) -> Result<OutputPath> {
 }
 
 pub(super) async fn lock(config: &Config) -> Result<PrivilegedOperationGuard> {
+    lock_tracked(config, &HeldLocks::default()).await
+}
+
+pub(super) async fn lock_tracked(
+    config: &Config,
+    held: &HeldLocks,
+) -> Result<PrivilegedOperationGuard> {
     let path = check_paths(config)?;
-    let guard = RealHost.acquire_operation_lock(&path.resolved).await?;
+    let guard = held.acquire(&RealHost, &path.resolved).await?;
     path.verify()?;
     Ok(guard)
 }

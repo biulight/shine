@@ -27,10 +27,7 @@ pub(crate) async fn load_settings(
     match command {
         SelfCommands::Install { dest } => {
             binary::destination(&config, dest.clone())?;
-            crate::config::env_write::ConfigTarget::new(
-                config.shine_dir(),
-                &config.global_config_path(),
-            )?;
+            config.config_target(&config.global_config_path())?;
         }
         SelfCommands::Upgrade { .. } => {
             release::upgrade_paths(&config)?;
