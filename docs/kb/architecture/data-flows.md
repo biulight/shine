@@ -1714,6 +1714,19 @@ lexically absolute before snapshot capture and planning; it does not resolve ord
 symlinks or require missing destinations to exist. RealHost metadata rejects special filesystem
 entries, so capture cannot open a FIFO, socket, or device as a regular preset payload.
 
+`state migrate` selects the nearest project and the explicit or nearest Workspace.
+It builds the [same plan](../decisions/0222-migration-and-external-observations.md)
+for preview and apply, including the stale cache and the final user configuration.
+Apply rechecks the selection, missing inputs and original bytes. It advances the
+expected contents after each successful publication. A retry starts from disk.
+
+A managed mirror switch takes the App lock, then the user configuration lock.
+Keep the latter from the selection recheck through digest capture and journal
+publication. Release it before the directory moves and Git verification.
+Managed mirror recovery verifies the published source with Git under the App lock
+before acquiring the configuration lock. It rechecks the journal, configuration,
+checkout layout and local reference evidence before retiring the journal.
+
 Local Preset/overlay link commands require representable native operands before optional creation,
 expand through the captured config home, and reject unrepresentable canonical results before the
 existing config save. Full expansion reports an invalid home only when the input actually uses it;
@@ -2226,7 +2239,9 @@ Shell removal waits for final confirmation. Its plan excludes account startup fi
 generated scripts for all Shell types in the selected configuration. Core takes the App, Shell
 and self-install locks in that order and rebuilds the plan. After acquiring the transaction lock,
 the CLI rechecks the approved program inventory, startup edits and script hashes before Core writes
-the journal. The self-install lock stays held through Shell commit. Final cleanup rechecks the
+the journal. The self-install lock stays held through Shell commit. Before final acquisition,
+prepare Git-backed inputs and query the service manager. After contention, release the
+locks and repeat the service check and acquisition once. Final cleanup rechecks the
 remaining inventory, programs and startup edits under the domain and config locks, then removes
 verified copies last.
 Both final inventories carry forward the exact cache scopes skipped by App removal.

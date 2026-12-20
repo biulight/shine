@@ -130,6 +130,17 @@ pub trait FileSystemHost: FileSystemObservationHost + Sync {
         Box::pin(async move { Ok((self.acquire_operation_lock(path).await?, None)) })
     }
 
+    /// Also report contention for operations that depend on an external observation.
+    fn acquire_tracked_lock_with_wait<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> TrackedLock<'a, (std::sync::Weak<std::fs::File>, bool)> {
+        Box::pin(async move {
+            let (guard, file) = self.acquire_tracked_operation_lock(path).await?;
+            Ok((guard, file.map(|file| (file, false))))
+        })
+    }
+
     fn write_atomic<'a>(
         &'a self,
         path: &'a Path,
@@ -274,16 +285,8 @@ pub trait FileSystemHost: FileSystemObservationHost + Sync {
 /// backup/conflict and receipt decisions before invoking these operations.
 pub type PrivilegedOperationGuard = Box<dyn Send>;
 
-type TrackedLock<'a> = Pin<
-    Box<
-        dyn Future<
-                Output = anyhow::Result<(
-                    PrivilegedOperationGuard,
-                    Option<std::sync::Weak<std::fs::File>>,
-                )>,
-            > + Send
-            + 'a,
-    >,
+type TrackedLock<'a, T = std::sync::Weak<std::fs::File>> = Pin<
+    Box<dyn Future<Output = anyhow::Result<(PrivilegedOperationGuard, Option<T>)>> + Send + 'a>,
 >;
 
 type ObservedLock<'a> =
@@ -718,6 +721,16 @@ impl FileSystemHost for RealHost {
     }
 
     fn acquire_tracked_operation_lock<'a>(&'a self, path: &'a Path) -> TrackedLock<'a> {
+        Box::pin(async move {
+            let (guard, file) = self.acquire_tracked_lock_with_wait(path).await?;
+            Ok((guard, file.map(|(file, _)| file)))
+        })
+    }
+
+    fn acquire_tracked_lock_with_wait<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> TrackedLock<'a, (std::sync::Weak<std::fs::File>, bool)> {
         Box::pin(super::operation_lock::acquire_tracked(path))
     }
 

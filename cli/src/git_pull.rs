@@ -629,14 +629,25 @@ async fn clone_managed_overlay(
             destination == "overlay",
             "unexpected managed overlay destination"
         );
+        #[cfg(test)]
+        tests::pause_switch(parent, "before-journal");
+        // Serialize the configuration digest and journal publication with
+        // migration. Release the sidecar before moving either checkout or running Git.
+        let (Selection::Pull(config) | Selection::Link(config)) = selection;
+        let guard = config
+            .config_target(&config.global_config_path())?
+            .lock_tracked(&operation.held)
+            .await?;
+        selection.verify().await?;
         Some(
             recovery::Switch::begin(
-                parent,
+                config,
                 &root,
                 id,
                 previous.as_ref(),
                 &stage,
                 binding::selector(url, branch)?,
+                guard,
             )
             .await?,
         )
@@ -832,7 +843,38 @@ mod tests {
     use std::process::Command as StdCommand;
 
     pub(super) fn pause_switch(state: &Path, phase: &str) {
-        if std::env::var("SHINE_TEST_SWITCH_PHASE").as_deref() == Ok(phase) {
+        // Run the second process at an exact boundary in the same isolated runtime.
+        let role = std::env::var("SHINE_TEST_SWITCH_PHASE");
+        let competitor = match (role.as_deref(), phase) {
+            (Ok("migration-first"), "before-journal") => Some("migrate"),
+            (Ok("migration-first"), "digest") => panic!("recorded a stale selection"),
+            (Ok("journal-first"), "digest") => Some("compete"),
+            (Ok("journal-first"), "published") => {
+                // The short lock must be gone before Git verification starts.
+                let probe = std::fs::File::options()
+                    .write(true)
+                    .open(state.join(".config.toml.shine.lock"))
+                    .unwrap();
+                probe
+                    .try_lock()
+                    .expect("configuration lock retained across Git");
+                // Exercise the journal check once the short lock is gone.
+                state
+                    .join("contended")
+                    .exists()
+                    .then_some("blocked-migration")
+            }
+            _ => None,
+        };
+        if let Some(competitor) = competitor {
+            let result = StdCommand::new(std::env::current_exe().unwrap())
+                .arg("killed_overlay_switch_at_directory_and_config_boundaries")
+                .env("SHINE_TEST_SWITCH_PHASE", competitor)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+        if role.as_deref() == Ok(phase) {
             std::fs::write(state.join("checkpoint"), phase).unwrap();
             std::thread::sleep(std::time::Duration::from_secs(60));
             panic!("parent did not terminate the test process");
@@ -847,25 +889,79 @@ mod tests {
         };
         if let Some(role) = std::env::var_os("SHINE_TEST_SWITCH_PHASE") {
             let config = Config::load_global_runtime_for_dry_run().await.unwrap();
-            if role == "recover" || role == "parked" || role == "restored" {
+            if role == "compete" {
+                // If the old protocol leaves the digest unprotected, force a
+                // real migration to finish before journal publication resumes.
+                recovery::check_pending(config.shine_dir()).unwrap();
+                crate::state::handle_migrate(&config, true).await.unwrap();
+                let probe = fs::File::options()
+                    .create(true)
+                    .read(true)
+                    .append(true)
+                    .open(config.shine_dir().join(".config.toml.shine.lock"))
+                    .unwrap();
+                match probe.try_lock() {
+                    Ok(()) => {
+                        drop(probe);
+                        crate::state::handle_migrate(&config, false).await.unwrap();
+                    }
+                    Err(fs::TryLockError::WouldBlock) => {
+                        fs::write(config.shine_dir().join("contended"), "").unwrap();
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            } else if role == "blocked-migration" {
+                let preview = crate::state::handle_migrate(&config, true).await;
+                let apply = crate::state::handle_migrate(&config, false).await;
+                for outcome in [apply, preview] {
+                    let error = outcome.unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("shine preset pull"),
+                        "{error:#}"
+                    );
+                }
+            } else if role == "migrate" {
+                crate::state::handle_migrate(&config, false).await.unwrap();
+            } else if role == "changed-head" {
+                let error = recovery::recover(&config).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("switch evidence changed"),
+                    "{error:#}"
+                );
+                assert!(recovery::check_pending(config.shine_dir()).is_err());
+            } else if role == "recover" || role == "parked" || role == "restored" {
                 assert!(recovery::recover(&config).await.unwrap());
                 assert!(!recovery::recover(&config).await.unwrap());
             } else {
                 let url = std::env::var("SHINE_TEST_SWITCH_URL").unwrap();
                 let updated = config.with_presets_overlay_git(Some(url.clone()), None);
-                sync_overlay_selection(
+                let result = sync_overlay_selection(
                     &url,
                     None,
                     &updated.shine_dir().join("overlay"),
                     false,
                     Selection::Link(&updated),
                 )
-                .await
-                .unwrap();
+                .await;
+                if role == "migration-first" {
+                    let error = result.unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("configuration changed"),
+                        "{error:#}"
+                    );
+                } else {
+                    result.unwrap();
+                }
             }
             return;
         }
-        for phase in ["retired", "published", "saved"] {
+        for phase in [
+            "journal-first",
+            "migration-first",
+            "retired",
+            "published",
+            "saved",
+        ] {
             let root = temp_dir("killed-switch");
             let state = root.join("state");
             let first = root.join("first");
@@ -923,7 +1019,41 @@ mod tests {
                 assert!(!switching.wait().unwrap().success());
                 fs::remove_file(state.join("checkpoint")).unwrap();
             };
+            if matches!(phase, "journal-first" | "migration-first") {
+                let result = child(phase).output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                recovery::check_pending(&state).unwrap();
+                let migrated =
+                    read_text(state.join("config.toml")).contains("last_cleared_schema_version");
+                if phase == "migration-first" {
+                    assert!(migrated);
+                    assert_origin(&dir, &first).await;
+                    assert_eq!(read_text(dir.join("local")), "kept");
+                } else {
+                    assert!(!migrated);
+                    assert!(state.join("contended").is_file());
+                    assert_origin(&dir, &second).await;
+                    let retry = child("migrate").output().unwrap();
+                    assert!(retry.status.success(), "{retry:?}");
+                    assert!(
+                        read_text(state.join("config.toml"))
+                            .contains("last_cleared_schema_version")
+                    );
+                }
+                fs::remove_dir_all(root).unwrap();
+                continue;
+            }
             interrupt(phase);
+            let project = root.join("shine.config.toml");
+            if phase != "saved" {
+                let user = fs::read(state.join("config.toml")).unwrap();
+                fs::write(&project, "gpg_key_id='project'\n").unwrap();
+                let result = child("blocked-migration").output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert_eq!(fs::read(state.join("config.toml")).unwrap(), user);
+                assert_eq!(read_text(&project), "gpg_key_id='project'\n");
+                assert!(!root.join(".shine.config.toml.shine.lock").exists());
+            }
             fs::rename(&first, root.join("offline-a")).unwrap();
             fs::rename(&second, root.join("offline-b")).unwrap();
             if phase == "published" {
@@ -933,11 +1063,25 @@ mod tests {
                 interrupt("restored");
                 assert_eq!(read_text(dir.join("local")), "kept");
             }
+            if phase == "saved" {
+                let head = dir.join(".git/HEAD");
+                let original = fs::read(&head).unwrap();
+                let result = child("changed-head").output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert_ne!(fs::read(&head).unwrap(), original);
+                fs::write(head, original).unwrap();
+            }
             let result = child("recover").output().unwrap();
             assert!(result.status.success(), "{result:?}");
             if phase != "saved" {
                 assert_origin(&dir, &first).await;
                 assert_eq!(read_text(dir.join("local")), "kept");
+                let result = child("migrate").output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert!(read_text(&project).contains("gpg_recipients"));
+                assert!(
+                    read_text(state.join("config.toml")).contains("last_cleared_schema_version")
+                );
             } else {
                 assert_origin(&dir, &second).await;
                 assert_eq!(read_text(dir.join("preset.txt")), "two\n");

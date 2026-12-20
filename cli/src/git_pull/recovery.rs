@@ -32,11 +32,8 @@ fn observe(root: &Dir, name: &str) -> Result<Option<Identity>> {
     }
 }
 
-async fn config_digest(state: &Path) -> Result<Option<String>> {
-    Ok(ConfigInput::capture(&state.join("config.toml"))
-        .await?
-        .contents
-        .map(|s| sha256_hex(s.as_bytes())))
+fn config_digest(input: &ConfigInput) -> Option<String> {
+    input.contents.as_ref().map(|s| sha256_hex(s.as_bytes()))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -59,30 +56,45 @@ impl Switch {
     }
 
     pub(super) async fn begin(
-        state: &Path,
+        config: &Config,
         root: &Dir,
         id: uuid::Uuid,
         previous: Option<&Dir>,
         stage: &Dir,
         desired: SnapshotDigestV1,
+        guard: crate::config::ConfigWriteGuard,
     ) -> Result<Self> {
+        let state = config.shine_dir();
+        let path = config.global_config_path();
+        let input = match config.config_inputs.iter().find(|input| input.path == path) {
+            Some(reviewed) => reviewed.clone(),
+            None => ConfigInput::capture(&path).await?,
+        };
         let switch = Self {
             id,
             parent: identity(root)?,
             previous: previous.map(identity).transpose()?,
             incoming: identity(stage)?,
-            before: config_digest(state).await?,
+            before: config_digest(&input),
             desired,
         };
+        #[cfg(test)]
+        super::tests::pause_switch(state, "digest");
         ensure!(
             observe(root, &switch.backup())?.is_none()
                 && observe(root, "overlay")? == switch.previous
                 && observe(root, &switch.stage())? == Some(switch.incoming),
             CONFLICT
         );
-        crate::persist::atomic_write_private_new(
+        crate::persist::write_checked(
             &state.join(JOURNAL),
-            &serde_json::to_vec(&switch)?,
+            serde_json::to_vec(&switch)?,
+            false,
+            true,
+            move || {
+                guard.verify()?;
+                input.verify_sync()
+            },
         )
         .await?;
         Ok(switch)
@@ -120,7 +132,8 @@ impl Switch {
     // between parking the new checkout and restoring the previous one.
     pub(super) async fn restore(&self, state: &Path, root: &Dir) -> Result<()> {
         self.verify(state)?;
-        ensure!(self.before == config_digest(state).await?, CONFLICT);
+        let input = ConfigInput::capture(&state.join("config.toml")).await?;
+        ensure!(self.before == config_digest(&input), CONFLICT);
         let live = observe(root, "overlay")?;
         let staged = observe(root, &self.stage())?;
         let retired = observe(root, &self.backup())?;
@@ -157,10 +170,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
         return Ok(false);
     }
     let operation = crate::persist::RegistryWrite::acquire(state, "app-lifecycle.lock").await?;
-    let guard = config
-        .config_target(&config.global_config_path())?
-        .lock_tracked(&operation.held)
-        .await?;
+    let target = config.config_target(&config.global_config_path())?;
     let Some(text) = ConfigInput::capture(&journal).await?.contents else {
         bail!("overlay switch already completed; retry the command");
     };
@@ -173,11 +183,35 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
         .context(CONFLICT)?;
     input.verify().await?;
     let root = Dir::open_ambient_dir(state, cap_std::ambient_authority())?;
-    if let Some((url, branch, dir)) = config.active_overlay_git_source()
+    let published = if let Some((url, branch, dir)) = config.active_overlay_git_source()
         && binding::selector(url, branch)? == switch.desired
         && observe(&root, "overlay")? == Some(switch.incoming)
     {
+        // The App lock protects this checkout. Git can wait on other processes,
+        // so bind its decision to local evidence before taking the config lock.
+        let evidence = local_source_evidence(dir)?;
         verified_source(url, branch, dir).await?;
+        ensure!(local_source_evidence(dir)? == evidence, CONFLICT);
+        #[cfg(test)]
+        if std::env::var("SHINE_TEST_SWITCH_PHASE").as_deref() == Ok("changed-head") {
+            let probe = std::fs::File::options()
+                .write(true)
+                .open(state.join(".config.toml.shine.lock"))
+                .unwrap();
+            probe
+                .try_lock()
+                .expect("configuration lock held during Git verification");
+            std::fs::write(dir.join(".git/HEAD"), format!("{}\n", "0".repeat(40)))?;
+        }
+        Some((dir, evidence))
+    } else {
+        None
+    };
+    let guard = target.lock_tracked(&operation.held).await?;
+    switch.verify(state)?;
+    input.verify_sync()?;
+    if let Some((dir, evidence)) = published {
+        ensure!(local_source_evidence(dir)? == evidence, CONFLICT);
         guard.verify()?;
         switch.finish_published(state, &root)?;
         println!(
@@ -192,6 +226,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
     } else {
         binding::check_consumers(&state.join("overlay")).await?;
         guard.verify()?;
+        input.verify_sync()?;
         switch.restore(state, &root).await?;
         println!(
             "Restored the previous overlay selection. Unused clone preserved at {}",

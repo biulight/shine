@@ -1,5 +1,26 @@
 # Lessons Learned
 
+## 2026-12-20 — Interrupt migration at each publication
+
+An unchanged schema does not tell which project or Workspace edits reached
+disk. Stop a child process after cache removal and after each file publication.
+Edit a completed file, then retry from a fresh process. Verify that the edit
+survives and the user schema advances only with the final user write.
+For external observations, probe the configuration lock from the service
+fixture and invalidate a Git reference between verification and recovery.
+The [recovery checks](decisions/0222-migration-and-external-observations.md)
+must detect a changed checkout even when its directory identity is unchanged.
+
+Even adding a missing cleanup version can invalidate the configuration digest
+needed to restore a checkout. Run a competing migration after digest capture
+but before journal publication. A journal existence check alone misses this
+interval. Also introduce a switch journal while self-removal waits on the
+final locks. The original selection may still point at a manual overlay.
+
+Validate existing lock files before earlier cleanup actions. On Windows the
+directory entry exposes reparse attributes, but checking the number of hard
+links requires a file handle. Keep the identity check after acquisition too.
+
 ## 2026-12-20 — Test lock lifetime with a queued publisher
 
 Cancelling an async save can drop its guard while the blocking writer still

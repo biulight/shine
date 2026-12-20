@@ -253,24 +253,33 @@ async fn capture_source(
         })
     };
     let before = sources().await?;
+    let snapshot = capture_files(presets_dir, external, overlay, missing).await?;
+    anyhow::ensure!(
+        before == sources().await?,
+        "preset source changed while capturing presets"
+    );
+    Ok((snapshot, before))
+}
+
+async fn capture_files(
+    presets_dir: &std::path::Path,
+    external: bool,
+    overlay: Option<&std::path::Path>,
+    missing: MissingPresetRoots,
+) -> Result<PresetSnapshot> {
     let source = if external {
         PresetSnapshotSource::External(presets_dir.to_owned())
     } else {
         PresetSnapshotSource::Embedded(embedded_preset_files())
     };
-    let snapshot = capture_lifecycle_preset_snapshot(
+    capture_lifecycle_preset_snapshot(
         PresetSnapshotRequest {
             source,
             overlay_root: overlay.map(ToOwned::to_owned),
         },
         missing,
     )
-    .await?;
-    anyhow::ensure!(
-        before == sources().await?,
-        "preset source changed while capturing presets"
-    );
-    Ok((snapshot, before))
+    .await
 }
 
 /// Re-observe precisely the inputs used by capture_context and the effective
@@ -315,6 +324,24 @@ impl LifecycleSources {
             },
             digest: runtime.presets().lifecycle_digest_v1()?,
         })
+    }
+
+    // Self-uninstall checks the selected roots and local Git evidence separately.
+    pub(crate) async fn verify_files(&self) -> Result<()> {
+        if self.external || self.overlay.is_some() {
+            let snapshot = capture_files(
+                &self.base,
+                self.external,
+                self.overlay.as_deref(),
+                self.missing,
+            )
+            .await?;
+            anyhow::ensure!(
+                snapshot.lifecycle_digest_v1()? == self.digest,
+                "preset files changed after review; retry self uninstall"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn verify(&self) -> Result<()> {

@@ -523,10 +523,20 @@ impl shine_core::runtime::SelfUninstallCheck<RealHost> for Cleanup {
     }
 }
 
+async fn registration_present(config: &Config) -> Result<bool> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    legacy_serve::has_registration(
+        &RealHost,
+        std::env::consts::OS,
+        &config.home_dir,
+        xdg.as_deref(),
+    )
+    .await
+}
+
 async fn legacy_present(config: &Config) -> Result<bool> {
     let os = std::env::consts::OS;
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    if legacy_serve::has_registration(&RealHost, os, &config.home_dir, xdg.as_deref()).await? {
+    if registration_present(config).await? {
         return Ok(true);
     }
     legacy_serve::has_native_service(&RealHost, os).await.context(
@@ -579,6 +589,46 @@ fn program_handoff(current: &Path) {
             show(current)
         );
     }
+}
+
+// A service-manager result cannot be reconstructed from files. If an OS lock
+// was contended, release the entire set before querying it again.
+async fn final_locks(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+    cleanup: &Cleanup,
+    installation: &crate::lifecycle_plan::RuntimeDirectory,
+) -> Result<(
+    Vec<shine_core::runtime::PrivilegedOperationGuard>,
+    Option<crate::config::ConfigWriteGuard>,
+)> {
+    let locks = runtime.held_locks();
+    for _ in 0..2 {
+        installation.verify()?;
+        ensure!(
+            !legacy_present(config).await?,
+            "legacy HTTP service changed; retry"
+        );
+        installation.verify()?;
+        let mut guards = Vec::new();
+        for name in LOCKS {
+            let path = OutputPath::new(config.shine_dir(), &config.shine_dir().join(name))?;
+            guards.push(locks.acquire(&RealHost, &path.resolved).await?);
+            installation.verify()?;
+            path.verify()?;
+        }
+        guards.push(runtime.lock_account_sys_profile().await?);
+        let config_guard = match &cleanup.config_edit {
+            Some((path, _, _)) => Some(config.config_target(path)?.lock_tracked(locks).await?),
+            None => None,
+        };
+        installation.verify()?;
+        locks.verify()?;
+        if !locks.waited() {
+            return Ok((guards, config_guard));
+        }
+    }
+    bail!("installation busy during final cleanup; retry self uninstall")
 }
 
 pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
@@ -717,33 +767,48 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
                 .files
                 .push((path, shine_core::digest::sha256_hex(empty.as_bytes())));
         }
-        let locks = runtime.held_locks();
-        let mut guards = Vec::new();
-        for name in LOCKS {
-            let path = OutputPath::new(config.shine_dir(), &config.shine_dir().join(name))?;
-            guards.push(locks.acquire(&RealHost, &path.resolved).await?);
-            path.verify()?;
-        }
-        let _account_guard = runtime.lock_account_sys_profile().await?;
-        let config_guard = match &cleanup.config_edit {
-            Some((path, _, _)) => Some(config.config_target(path)?.lock_tracked(locks).await?),
-            None => None,
+        // Prepare Env and the preset snapshot while Git can run. Retain the
+        // exact inputs so the final locked inventory only performs local reads.
+        installation.verify()?;
+        let managed = match runtime.context().overlay_source {
+            shine_core::runtime::OverlaySource::Managed(_) => {
+                config.checked_presets_overlay_dir()?
+            }
+            _ => None,
         };
+        let evidence = managed
+            .map(crate::git_pull::local_source_evidence)
+            .transpose()?;
+        let (inputs, _) = crate::lifecycle_plan::local_config_check(&config).await?;
+        let mut current_config = Config::load_user_read_only().await?;
+        current_config.defer_shell_loaders = true;
+        ensure!(
+            current_config.shine_dir() == config.shine_dir()
+                && current_config.config_inputs == config.config_inputs,
+            "configuration changed during cleanup; retry"
+        );
+        let prepared = core_runtime::from_config_for_cleanup(&current_config).await?;
+        ensure!(
+            prepared.context().overlay_source == runtime.context().overlay_source,
+            "overlay selection changed during cleanup; retry"
+        );
+        let runtime = prepared;
+        let sources = core_runtime::LifecycleSources::prepared(&current_config, &runtime, true)?;
+        let (_guards, config_guard) =
+            final_locks(&current_config, &runtime, &cleanup, &installation).await?;
+        let locks = runtime.held_locks();
         let verify_installation = || -> Result<()> {
             installation.verify()?;
+            // A switch from a manual overlay can create a journal while we wait.
+            crate::git_pull::recovery::check_pending(current_config.shine_dir())?;
             if let Some(guard) = &config_guard {
                 guard.verify()?;
             }
             locks.verify()
         };
         verify_installation()?;
-        let mut current_config = Config::load_user_read_only().await?;
-        current_config.defer_shell_loaders = true;
-        ensure!(
-            current_config.shine_dir() == config.shine_dir(),
-            "configuration root changed; retry"
-        );
-        let runtime = core_runtime::from_config_for_cleanup(&current_config).await?;
+        inputs.verify().await?;
+        sources.verify_files().await?;
         ensure!(
             !inventory(&current_config, &runtime, &os, &skipped, cleanup.keep_shell)
                 .await?
@@ -752,12 +817,20 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             "installation changed during review; retry"
         );
         ensure!(
-            !legacy_present(&current_config).await?,
+            !registration_present(&current_config).await?,
             "legacy HTTP service changed; retry"
         );
         ensure!(
             runtime.secret_store()?.entries.is_empty(),
             "secret receipts remain; keep the fingerprint key"
+        );
+        inputs.verify().await?;
+        ensure!(
+            managed
+                .map(crate::git_pull::local_source_evidence)
+                .transpose()?
+                == evidence,
+            "managed checkout changed during cleanup; retry"
         );
         cleanup.check_outputs(&current_config)?;
         let state = current_config.shine_dir();

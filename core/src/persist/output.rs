@@ -38,11 +38,42 @@ pub fn check_lock_file(path: &Path, kind: &str) -> anyhow::Result<()> {
         "{kind} lock has multiple links"
     );
     #[cfg(windows)]
+    check_windows_lock_file(
+        path,
+        kind,
+        std::os::windows::fs::MetadataExt::file_attributes(&meta),
+    )?;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn check_windows_lock_file(path: &Path, kind: &str, attributes: u32) -> anyhow::Result<()> {
+    use crate::runtime::{FileSystemObservationHost, RealHost};
     anyhow::ensure!(
-        std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 == 0,
+        attributes & 0x400 == 0,
         "{kind} lock cannot be a reparse point"
     );
-    Ok(())
+    // Windows directory-entry metadata lacks the link count. RealHost checks
+    // it with a metadata-only handle, without acquiring or creating the lock.
+    RealHost
+        .check_file_links(path)
+        .map_err(|error| error.into_anyhow("checking persistent lock links"))
+}
+
+#[test]
+fn f16_windows_lock_preflight_checks_links_before_acquisition() {
+    let root = std::env::temp_dir().join(format!("shine-lock-links-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join(".config.toml.shine.lock");
+    std::fs::write(&path, "keep").unwrap();
+    check_windows_lock_file(&path, "configuration", 0).unwrap();
+    assert!(check_windows_lock_file(&path, "configuration", 0x400).is_err());
+    let alias = root.join("other");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let result = check_windows_lock_file(&path, "configuration", 0);
+    assert_eq!(std::fs::read(&alias).unwrap(), b"keep");
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(format!("{:#}", result.unwrap_err()).contains("multiple links"));
 }
 
 // std::path::absolute on Windows collapses '..' even after a regular file

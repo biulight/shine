@@ -1151,8 +1151,9 @@ bugs. Check this list before changing the modules named in each entry.
   Diagnostic paths and key labels encode terminal controls only at formatting; captured native paths,
   snapshot verification and original I/O causes remain intact.
 
-- **Runtime migration syntax errors do not retain source values.** The recipient inspection,
-  rewrite and final schema-state patch in `state migrate` share a file-only TOML parse diagnostic.
+- **Runtime migration syntax errors do not retain source values.** The
+  [migration plan](../decisions/0222-migration-and-external-observations.md)
+  uses a file-only TOML parse diagnostic for every input.
   Drop the original parser error, including its source excerpt, duplicate-key text and Debug chain.
   Preview and apply run the same in-memory recipient conversion for every target before cleanup or
   writes. A GPG key conflict, invalid recipient, or unsupported workspace version stops both modes.
@@ -1161,7 +1162,8 @@ bugs. Check this list before changing the modules named in each entry.
   before any cleanup or write, so an environment source cannot acquire a workspace version.
   Only targets with pending edits need recipient writes. Version updates retain TOML field comments.
   Migration action descriptions and current-schema recipient notices encode controls only at
-  print sites, keeping the original paths in their apply closures.
+  print sites, keeping the original paths in the plan. Commit user recipient changes and
+  schema fields together after the project and Workspace edits.
   Workspace `env` and `env.encryption` must be table-like when present: scalar, array and
   array-of-tables inputs return ordinary redacted errors, never panics. Use optional lookups for
   absent settings. Migrate recipients in regular and inline tables alike, preserving the table form.

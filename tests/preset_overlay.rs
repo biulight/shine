@@ -1242,21 +1242,60 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
         "-qam",
         "change",
     ]);
-    // Block configuration publication after the replacement has reached its final name.
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(f.0.join("state/.config.toml.shine.lock"))
+    // The configuration lock now also protects journal creation. Pause the first
+    // Git check of the published replacement instead, before the final save.
+    let tools = f.0.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    let path = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| file.is_file())
         .unwrap();
-    lock.lock().unwrap();
+    let source = tools.join("probe.rs");
+    fs::write(
+        &source,
+        r#"
+        use std::{env, fs, path::PathBuf, process};
+        fn main() {
+            let state = PathBuf::from(env::var_os("SHINE_CONFIG_DIR").unwrap());
+            if fs::read(state.join("overlay/marker")).is_ok_and(|b| b == b"replacement") {
+                let gate = fs::File::open(state.join("gate")).unwrap();
+                fs::write(state.join("published"), "").unwrap();
+                gate.lock().unwrap();
+                return;
+            }
+            let status = process::Command::new(env::var_os("SHINE_TEST_GIT").unwrap())
+                .args(env::args_os().skip(1)).status().unwrap();
+            process::exit(status.code().unwrap_or(1));
+        }
+    "#,
+    )
+    .unwrap();
+    let build = Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(tools.join(name))
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let gate = fs::File::create(f.0.join("state/gate")).unwrap();
+    gate.lock().unwrap();
     let mut child = f
         .command(false)
+        .env("SHINE_TEST_GIT", git)
+        .env(
+            "PATH",
+            std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path)))
+                .unwrap(),
+        )
         .args(["preset", "overlay", "link", "--git"])
         .arg(f.0.join("manual"))
         .spawn()
         .unwrap();
     let until = Instant::now() + Duration::from_secs(20);
-    while !fs::read(f.0.join("state/overlay/marker")).is_ok_and(|b| b == b"replacement") {
+    while !f.0.join("state/published").exists() {
         assert!(
             child.try_wait().unwrap().is_none(),
             "switch exited before publication"
@@ -1268,9 +1307,16 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let probe = fs::File::options()
+        .write(true)
+        .open(f.0.join("state/.config.toml.shine.lock"))
+        .unwrap();
+    let available = probe.try_lock();
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
-    drop(lock);
+    drop(gate);
+    available.expect("Git verification must run outside the configuration lock");
+    drop(probe);
     fs::rename(f.0.join("remote"), f.0.join("offline")).unwrap();
     assert_eq!(f.read("state/config.toml"), before);
     let blocked = f.run(false, &["app", "list"]);

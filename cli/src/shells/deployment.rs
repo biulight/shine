@@ -12,7 +12,7 @@ async fn live_runtime(
     shine_core::runtime::CoreRuntime<shine_core::runtime::RealHost>,
     RuntimeDirectory,
 )> {
-    let (check, state) = crate::lifecycle_plan::live_render_check(config).await?;
+    let (check, state) = crate::lifecycle_plan::local_config_check(config).await?;
     Ok((
         crate::core_runtime::from_config(config)
             .await?

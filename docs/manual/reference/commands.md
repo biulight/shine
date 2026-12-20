@@ -161,6 +161,10 @@ state migrations. By default it checks the nearest `shine.workspace.toml` along 
 project configuration. To select another workspace, pass the same `--workspace <FILE>` for
 preview and apply. If validation fails, correct the reported file before retrying.
 
+If migration stops partway through, completed edits remain on disk. Run
+`shine state migrate --dry-run` again from the same directory with the same workspace
+selection. Review the remaining changes, then repeat without `--dry-run`.
+
 If a release check fails, `update` still reports configuration updates. Retry the release check
 with `shine update --refresh-release` after restoring connectivity; this option cannot be combined
 with a target.

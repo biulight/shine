@@ -7,7 +7,7 @@ pub(crate) use prepared::{
 mod classification;
 mod configuration;
 use configuration::verified_config;
-pub(crate) use configuration::{RuntimeDirectory, live_render_check};
+pub(crate) use configuration::{RuntimeDirectory, local_config_check};
 mod render;
 use render::*;
 pub(crate) use render::{permission_group, permission_name, styled_action_name};

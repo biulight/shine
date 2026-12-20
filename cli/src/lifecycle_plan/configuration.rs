@@ -144,9 +144,9 @@ impl ConfigurationCheck for Inputs {
     }
 }
 
-// Live uses the same user inputs, without computing a plan revision or
-// rereading the preset tree. Core verifies them under both render locks.
-pub(crate) async fn live_render_check(
+// Live and final self-removal can recheck the user's files and source roots
+// locally, without starting Git while holding locks.
+pub(crate) async fn local_config_check(
     config: &Config,
 ) -> Result<(Box<dyn ConfigurationCheck>, RuntimeDirectory)> {
     let inputs = capture_inputs(config, Default::default()).await?;

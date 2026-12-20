@@ -2885,13 +2885,73 @@ fn state_migration_rejects_mirror_edits_before_any_cleanup() {
         "--workspace",
         "state/overlay/sub/deploy.toml",
     ];
-    f.run_expect_code(&[&args[..], &["--dry-run"]].concat(), 0);
-    let out = f.run_expect_code(&args, 1);
+    for args in [args.to_vec(), [&args[..], &["--dry-run"]].concat()] {
+        let out = f.run_expect_code(&args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert_eq!(upgrade_tree_state(&state), before);
+    }
+}
+
+#[test]
+fn f16_migration_rejects_shared_config_lock_before_cleanup() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let cache = state.join("update-check.json");
+    let project = f.0.join("shine.config.toml");
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    fs::write(&cache, "keep").unwrap();
+    fs::write(&project, "gpg_key_id='alice'\n").unwrap();
+    let lock = state.join(".config.toml.shine.lock");
+    let alias = f.0.join("alias");
+    fs::write(&lock, "").unwrap();
+    fs::hard_link(&lock, &alias).unwrap();
+    let before = upgrade_tree_state(&f.0);
+    for args in [
+        &["state", "migrate", "--dry-run"][..],
+        &["state", "migrate"],
+    ] {
+        let output = f.run_expect_code(args, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("multiple links"),
+            "{output:?}"
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
+    fs::remove_file(alias).unwrap();
+    f.run_expect_code(&["state", "migrate"], 0);
+    assert!(!cache.exists() && lock.is_file());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("read-only"),
-        "{out:?}"
+        fs::read_to_string(project)
+            .unwrap()
+            .contains("gpg_recipients")
     );
-    assert_eq!(upgrade_tree_state(&state), before);
+}
+
+#[test]
+fn state_migration_previews_all_cleanup_and_final_schema_blockers() {
+    for (schema, blocked) in [(0, "update-check.json"), (2, ".config.toml.shine.lock")] {
+        let f = Fixture::new();
+        let state = f.0.join("state");
+        fs::create_dir_all(state.join(blocked)).unwrap();
+        fs::write(
+            state.join("config.toml"),
+            format!("schema_version={schema}\n"),
+        )
+        .unwrap();
+        fs::write(f.0.join("shine.config.toml"), "gpg_key_id='alice'\n").unwrap();
+        let before = upgrade_tree_state(&f.0);
+        for args in [
+            &["state", "migrate", "--dry-run"][..],
+            &["state", "migrate"],
+        ] {
+            f.run_expect_code(args, 1);
+            assert_eq!(upgrade_tree_state(&f.0), before);
+        }
+    }
 }
 
 #[test]
@@ -17326,6 +17386,111 @@ fn uninstall_manager_path(fixture: &Fixture) -> std::ffi::OsString {
         std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let path = uninstall_manager_path(&f);
+    let state = f.0.join("state");
+    let copy = f.0.join("program/shine");
+    let user = state.join("config.toml");
+    let receipt = state.join("self-installed.json");
+    let marker = state.join("app-secret-fingerprint.key");
+    let journal = state.join(".shine-overlay-clone-switch.json");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(f.0.join("manual")).unwrap();
+    fs::write(&user, "schema_version=2\npresets_overlay_dir='../manual'\n").unwrap();
+    f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
+    fs::write(&marker, [9; 32]).unwrap();
+    let original = fs::read(&user).unwrap();
+    let recorded = fs::read(&receipt).unwrap();
+    let uninstall = || {
+        f.command()
+            .env("PATH", &path)
+            .args(["self", "uninstall", "--yes"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let blocker = fs::File::create(state.join("trust.lock")).unwrap();
+    blocker.try_lock().unwrap();
+    let probe = fs::File::create(state.join("sys-lifecycle.lock")).unwrap();
+    let mut child = uninstall();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(error) => panic!("{error}"),
+            Ok(()) => probe.unlock().unwrap(),
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&journal, "interrupted").unwrap();
+    drop(blocker);
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        !result.status.success()
+            && String::from_utf8_lossy(&result.stderr).contains("shine preset pull"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&user).unwrap(), original);
+    assert_eq!(fs::read(&receipt).unwrap(), recorded);
+    assert_eq!(fs::read(&marker).unwrap(), [9; 32]);
+    assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+    assert!(copy.is_file());
+    fs::remove_file(journal).unwrap();
+    let retry = uninstall().wait_with_output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!copy.exists() && !receipt.exists() && !marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn f16_self_uninstall_queries_the_service_outside_final_locks() {
+    if let Some(state) = std::env::var_os("SHINE_TEST_SERVICE_LOCKS") {
+        let state = PathBuf::from(state);
+        for name in [".config.toml.shine.lock", "app-lifecycle.lock"] {
+            let probe = fs::File::options()
+                .create(true)
+                .append(true)
+                .open(state.join(name))
+                .unwrap();
+            probe
+                .try_lock()
+                .expect("service queried under a final cleanup lock");
+        }
+        fs::write(state.join("observed"), "ok").unwrap();
+        return;
+    }
+    let f = Fixture::new();
+    let path = uninstall_manager_path(&f);
+    let state = f.0.join("state");
+    let copy = f.0.join("program/shine");
+    f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
+    let manager = fs::read_dir(f.0.join("tools"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let script = fs::read_to_string(&manager).unwrap().replacen(
+        "#!/bin/sh\n", "#!/bin/sh\n\"$SHINE_TEST_PROBE\" --exact f16_self_uninstall_queries_the_service_outside_final_locks >&2 || exit 1\n", 1);
+    fs::write(manager, script).unwrap();
+    let result = f
+        .command()
+        .env("PATH", path)
+        .env("SHINE_TEST_PROBE", std::env::current_exe().unwrap())
+        .env("SHINE_TEST_SERVICE_LOCKS", &state)
+        .args(["self", "uninstall", "--yes"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(state.join("observed").exists() && !copy.exists());
 }
 
 #[cfg(unix)]

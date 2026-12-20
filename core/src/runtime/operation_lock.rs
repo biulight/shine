@@ -79,6 +79,7 @@ impl PublicationLocks {
 struct HeldLock {
     path: PathBuf,
     file: Weak<File>,
+    waited: bool,
     stale: bool,
 }
 
@@ -105,20 +106,31 @@ impl HeldLocks {
         path: &Path,
     ) -> Result<super::PrivilegedOperationGuard> {
         self.verify()?;
-        let (guard, file) = host.acquire_tracked_operation_lock(path).await?;
-        if let Some(file) = file {
-            self.track(path, file);
+        let (guard, file) = host.acquire_tracked_lock_with_wait(path).await?;
+        if let Some((file, waited)) = file {
+            self.track(path, file, waited);
         }
         self.verify()?;
         Ok(guard)
     }
 
-    fn track(&self, path: &Path, file: Weak<File>) {
+    /// A non-file observation made before acquisition needs refreshing after
+    /// contention. Released guards must not affect a subsequent attempt.
+    pub fn waited(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|lock| lock.waited && lock.file.strong_count() != 0)
+    }
+
+    fn track(&self, path: &Path, file: Weak<File>, waited: bool) {
         let mut locks = self.0.lock().unwrap();
         locks.retain(|lock| lock.file.strong_count() != 0);
         locks.push(HeldLock {
             path: path.to_owned(),
             file,
+            waited,
             stale: false,
         });
     }
@@ -139,11 +151,11 @@ impl HeldLocks {
 
 pub(super) async fn acquire_tracked(
     path: &Path,
-) -> Result<(super::PrivilegedOperationGuard, Option<Weak<File>>)> {
-    let (file, _) = acquire_with_timeout(path, Duration::from_secs(30)).await?;
+) -> Result<(super::PrivilegedOperationGuard, Option<(Weak<File>, bool)>)> {
+    let (file, waited) = acquire_with_timeout(path, Duration::from_secs(30)).await?;
     let file = Arc::new(file);
     let weak = Arc::downgrade(&file);
-    Ok((Box::new(file), Some(weak)))
+    Ok((Box::new(file), Some((weak, waited))))
 }
 
 pub(super) async fn acquire(path: &Path) -> Result<super::PrivilegedOperationGuard> {
@@ -186,6 +198,10 @@ async fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<(File, b
         Ok(file)
     })
     .await??;
+    wait_for_lock(path, file, timeout).await
+}
+
+async fn wait_for_lock(path: &Path, file: File, timeout: Duration) -> Result<(File, bool)> {
     let mut waited = false;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -272,6 +288,40 @@ mod tests {
             .unwrap();
         locks.verify().unwrap();
         drop(next);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f16_contention_expires_with_the_last_publication_handle() {
+        let root = std::env::temp_dir().join(format!("shine-wait-{}", uuid::Uuid::new_v4()));
+        let path = root.join(APP_LOCK);
+        let holder = acquire(&path).await.unwrap();
+        let next = File::options().write(true).open(&path).unwrap();
+        let mut request = Box::pin(wait_for_lock(&path, next, Duration::from_secs(5)));
+        // The first poll has reached WouldBlock, regardless of scheduler speed.
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(holder);
+        let (file, waited) = request.await.unwrap();
+        let guard = Arc::new(file);
+        let held = HeldLocks::default();
+        held.track(&path, Arc::downgrade(&guard), waited);
+        let publication = held
+            .acquire_for_publication(&root.join("config.lock"))
+            .await
+            .unwrap();
+        drop(guard);
+        assert!(held.waited());
+        drop(publication);
+        let retry = held
+            .acquire(&crate::runtime::RealHost, &path)
+            .await
+            .unwrap();
+        assert!(!held.waited());
+        drop(retry);
         std::fs::remove_dir_all(root).unwrap();
     }
 

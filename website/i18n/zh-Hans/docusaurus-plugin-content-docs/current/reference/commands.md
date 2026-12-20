@@ -150,6 +150,9 @@ shine completions <bash|zsh|powershell>
 默认检查全局配置、项目配置以及最近的 `shine.workspace.toml`。要选择其他工作区文件，
 请在预演和执行时传入相同的 `--workspace <FILE>`。如果校验失败，请修正提示的文件后重试。
 
+迁移中断时，已完成的修改会保留。请在原目录中选择同一工作区，重新运行
+`shine state migrate --dry-run`。核对剩余改动后，去掉 `--dry-run` 再次执行。
+
 版本检查失败时，`update` 仍会报告配置更新。恢复连接后，可用 `shine update --refresh-release`
 重试版本检查；该选项不能与目标名称同时使用。
 

@@ -21,6 +21,15 @@ pub(crate) struct ConfigWriteGuard {
 }
 
 impl Config {
+    pub(crate) fn write_runtime(&self) -> Result<RuntimeDirectory> {
+        if let Some(runtime) = &self.write_runtime {
+            runtime.verify()?;
+            Ok(runtime.clone())
+        } else {
+            RuntimeDirectory::capture(self.shine_dir(), Default::default())
+        }
+    }
+
     pub(crate) fn config_target(&self, path: &Path) -> Result<ConfigTarget> {
         let state = self.shine_dir();
         let output = if path == state.join(super::GLOBAL_CONFIG_FILE) {
@@ -28,13 +37,16 @@ impl Config {
         } else {
             ConfigTarget::env_output(state, path)?
         };
-        ConfigTarget::checked(output, self.write_runtime.as_ref())
+        ConfigTarget::checked(output, self.write_runtime()?)
     }
 }
 
 impl ConfigTarget {
     pub(super) fn env_target(state: &Path, path: &Path) -> Result<Self> {
-        Self::checked(Self::env_output(state, path)?, None)
+        Self::checked(
+            Self::env_output(state, path)?,
+            RuntimeDirectory::capture(state, Default::default())?,
+        )
     }
 
     fn env_output(state: &Path, path: &Path) -> Result<OutputPath> {
@@ -45,14 +57,7 @@ impl ConfigTarget {
         }
     }
 
-    fn checked(output: OutputPath, loaded: Option<&RuntimeDirectory>) -> Result<Self> {
-        let runtime = match loaded {
-            Some(runtime) => {
-                runtime.verify()?;
-                runtime.clone()
-            }
-            None => RuntimeDirectory::capture(output.state(), Default::default())?,
-        };
+    fn checked(output: OutputPath, runtime: RuntimeDirectory) -> Result<Self> {
         sidecar(&output.resolved)?;
         Ok(Self { output, runtime })
     }
@@ -116,6 +121,15 @@ impl ConfigWriteGuard {
         input: ConfigInput,
         contents: impl AsRef<[u8]> + Send + 'static,
     ) -> Result<()> {
+        self.replace_checked(input, contents, || Ok(())).await
+    }
+
+    pub(crate) async fn replace_checked(
+        &self,
+        input: ConfigInput,
+        contents: impl AsRef<[u8]> + Send + 'static,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         // Match OutputPath's anchoring without normalizing directory aliases.
         let declared = if input.path.is_absolute() {
             input.path.clone()
@@ -127,7 +141,8 @@ impl ConfigWriteGuard {
             "configuration input does not match the locked target"
         );
         self.publish(contents, input.contents.is_some(), move || {
-            input.verify_sync()
+            input.verify_sync()?;
+            verify()
         })
         .await
     }
