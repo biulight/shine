@@ -128,10 +128,16 @@ pub(super) async fn matches(dir: &Path, url: &str, branch: Option<&str>) -> Resu
     Ok(record == format!("{}:{}", selector(url, branch)?.as_hex(), head(dir).await?))
 }
 
-pub(super) async fn record(dir: &Path, url: &str, branch: Option<&str>) -> Result<()> {
+pub(super) async fn record(
+    dir: &Path,
+    url: &str,
+    branch: Option<&str>,
+    verify: impl Fn() -> Result<()>,
+) -> Result<()> {
     ensure_managed_checkout(dir).await?;
     anyhow::ensure!(origin_matches(dir, url).await?, MISMATCH);
     let record = format!("{}:{}", selector(url, branch)?.as_hex(), head(dir).await?);
+    verify()?;
     run_git(
         dir,
         &["config", "--local", KEY, &record],

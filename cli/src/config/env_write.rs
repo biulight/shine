@@ -1,6 +1,4 @@
 //! Explicit, snapshot-checked single-key writes. Encryption happens outside locks.
-#[cfg(test)]
-pub(crate) use super::write::lock_target;
 use super::{Config, ConfigInput, ConfigTarget, EnvLayerKind};
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};

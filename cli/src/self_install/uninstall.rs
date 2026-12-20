@@ -411,6 +411,9 @@ impl Cleanup {
         })
     }
     fn check_outputs(&self, config: &Config) -> Result<()> {
+        if self.any() {
+            config.write_runtime()?.config_lock_path()?;
+        }
         let state = config.shine_dir();
         for path in self
             .files
@@ -596,11 +599,10 @@ fn program_handoff(current: &Path) {
 async fn final_locks(
     config: &Config,
     runtime: &CoreRuntime<RealHost>,
-    cleanup: &Cleanup,
     installation: &crate::lifecycle_plan::RuntimeDirectory,
 ) -> Result<(
     Vec<shine_core::runtime::PrivilegedOperationGuard>,
-    Option<crate::config::ConfigWriteGuard>,
+    crate::config::RuntimeWriteGuard,
 )> {
     let locks = runtime.held_locks();
     for _ in 0..2 {
@@ -618,10 +620,7 @@ async fn final_locks(
             path.verify()?;
         }
         guards.push(runtime.lock_account_sys_profile().await?);
-        let config_guard = match &cleanup.config_edit {
-            Some((path, _, _)) => Some(config.config_target(path)?.lock_tracked(locks).await?),
-            None => None,
-        };
+        let config_guard = installation.lock_config(locks).await?;
         installation.verify()?;
         locks.verify()?;
         if !locks.waited() {
@@ -794,17 +793,12 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         );
         let runtime = prepared;
         let sources = core_runtime::LifecycleSources::prepared(&current_config, &runtime, true)?;
-        let (_guards, config_guard) =
-            final_locks(&current_config, &runtime, &cleanup, &installation).await?;
-        let locks = runtime.held_locks();
+        let (_guards, config_guard) = final_locks(&current_config, &runtime, &installation).await?;
         let verify_installation = || -> Result<()> {
             installation.verify()?;
             // A switch from a manual overlay can create a journal while we wait.
             crate::git_pull::recovery::check_pending(current_config.shine_dir())?;
-            if let Some(guard) = &config_guard {
-                guard.verify()?;
-            }
-            locks.verify()
+            config_guard.verify()
         };
         verify_installation()?;
         inputs.verify().await?;
@@ -850,10 +844,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         }
         if let Some((path, hash, text)) = &cleanup.config_edit {
             verify_installation()?;
-            let guard = config_guard
-                .as_ref()
-                .context("missing configuration lock")?;
-            guard.verify_for(&current_config, path)?;
+            let guard = config_guard.bind(&current_config.config_target(path)?)?;
             let hash = hash.clone();
             guard
                 .rewrite_existing(text.as_bytes().to_vec(), move |original| {
@@ -915,7 +906,7 @@ mod tests {
         let error = super::check_config_edit(&config, &path, true).unwrap_err();
         assert!(format!("{error:#}").contains("hard link"));
         assert_eq!(std::fs::read_to_string(alias).unwrap(), original);
-        assert!(!dir.join(".config.toml.shine.lock").exists());
+        assert!(!dir.join("config-write.lock").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

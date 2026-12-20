@@ -13,6 +13,7 @@ mod update;
 pub use binary::handle_self_install;
 pub(crate) use config_upgrade::finish_converged_upgrade;
 pub use config_upgrade::handle_config_upgrade;
+pub(crate) use receipt::{InstallLock, lock as lock_installation};
 pub use release::handle_self_upgrade;
 pub(crate) use release::upgrade_paths;
 pub use update::handle_update;
@@ -27,7 +28,7 @@ pub(crate) async fn load_settings(
     match command {
         SelfCommands::Install { dest } => {
             binary::destination(&config, dest.clone())?;
-            config.config_target(&config.global_config_path())?;
+            config.user_write_target()?;
         }
         SelfCommands::Upgrade { .. } => {
             release::upgrade_paths(&config)?;

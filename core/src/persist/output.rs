@@ -64,7 +64,7 @@ fn check_windows_lock_file(path: &Path, kind: &str, attributes: u32) -> anyhow::
 fn f16_windows_lock_preflight_checks_links_before_acquisition() {
     let root = std::env::temp_dir().join(format!("shine-lock-links-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
-    let path = root.join(".config.toml.shine.lock");
+    let path = root.join("config-write.lock");
     std::fs::write(&path, "keep").unwrap();
     check_windows_lock_file(&path, "configuration", 0).unwrap();
     assert!(check_windows_lock_file(&path, "configuration", 0x400).is_err());

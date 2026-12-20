@@ -1,6 +1,6 @@
 use crate::colors;
-use crate::config::ConfigInput;
 use crate::config::{CURRENT_RUNTIME_SCHEMA_VERSION, Config};
+use crate::config::{ConfigInput, ConfigTarget, RuntimeWriteGuard};
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
@@ -230,10 +230,8 @@ impl MigrationPlan {
         }
         for file in &self.files {
             file.input.verify_sync()?;
-            match &file.edit {
-                Some((RecipientOutput::Config(target), _)) => target.verify()?,
-                Some((RecipientOutput::Workspace(output), _)) => output.verify()?,
-                None => (),
+            if let Some((target, _)) = &file.edit {
+                target.verify()?;
             }
         }
         Ok(())
@@ -241,6 +239,14 @@ impl MigrationPlan {
 
     async fn apply(&mut self, mut checkpoint: impl FnMut(&Path) -> Result<()>) -> Result<()> {
         self.verify()?;
+        if !self.files.iter().any(|file| file.edit.is_some())
+            && !matches!(self.cache, Some((_, Some(_))))
+        {
+            return Ok(());
+        }
+        let guard = self.runtime.lock_config(&Default::default()).await?;
+        self.verify()?;
+        guard.verify()?;
         if let Some((cache, Some(_))) = self.cache.take() {
             std::fs::remove_file(&cache.resolved).with_context(|| {
                 format!(
@@ -250,7 +256,6 @@ impl MigrationPlan {
             })?;
             checkpoint(cache.declared())?;
         }
-        // Keep the existing per-target protocol until all writers switch together.
         // The last file merges the user's recipient edits and both schema fields.
         for index in 0..self.files.len() {
             if self.files[index].edit.is_none() {
@@ -258,7 +263,7 @@ impl MigrationPlan {
             }
             let expected = self.clone();
             let file = &mut self.files[index];
-            file.publish(move || expected.verify()).await?;
+            file.publish(&guard, move || expected.verify()).await?;
             checkpoint(&file.input.path)?;
             file.report(false);
         }
@@ -270,17 +275,18 @@ impl MigrationPlan {
 struct PlannedFile {
     input: ConfigInput,
     changes: RecipientChanges,
-    edit: Option<(RecipientOutput, String)>,
+    kind: RecipientFile,
+    edit: Option<(ConfigTarget, String)>,
 }
 
 impl PlannedFile {
     fn report(&self, preview: bool) {
-        let Some((output, _)) = &self.edit else {
+        if self.edit.is_none() {
             return;
-        };
-        let kind = match output {
-            RecipientOutput::Config(_) => "recipient configuration",
-            RecipientOutput::Workspace(_) => "workspace format and recipients",
+        }
+        let kind = match self.kind {
+            RecipientFile::Config => "recipient configuration",
+            RecipientFile::Workspace => "workspace format and recipients",
         };
         let verb = if preview {
             "[dry-run] migrate"
@@ -301,33 +307,26 @@ impl PlannedFile {
         }
     }
 
-    async fn publish(&mut self, verify: impl Fn() -> Result<()> + Send + 'static) -> Result<()> {
+    async fn publish(
+        &mut self,
+        guard: &RuntimeWriteGuard,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let Some((output, text)) = &self.edit else {
             return Ok(());
         };
         let bytes = text.as_bytes().to_vec();
         let input = self.input.clone();
-        match output {
-            RecipientOutput::Config(target) => {
-                let guard = target.lock().await?;
-                guard.replace_checked(input, bytes, verify).await
-            }
-            RecipientOutput::Workspace(output) => {
-                let target = output.clone();
-                crate::persist::write_checked(&output.resolved, bytes, true, true, move || {
-                    target.verify()?;
-                    input.verify_sync()?;
-                    verify()
-                })
-                .await
-            }
-        }
-        .with_context(|| {
-            format!(
-                "writing {}",
-                escape_controls(&self.input.path.display().to_string())
-            )
-        })?;
+        guard
+            .bind(output)?
+            .replace_checked(input, bytes, verify)
+            .await
+            .with_context(|| {
+                format!(
+                    "writing {}",
+                    escape_controls(&self.input.path.display().to_string())
+                )
+            })?;
         self.input.contents = Some(text.clone());
         Ok(())
     }
@@ -337,12 +336,6 @@ impl PlannedFile {
 enum RecipientFile {
     Config,
     Workspace,
-}
-
-#[derive(Clone)]
-enum RecipientOutput {
-    Config(crate::config::ConfigTarget),
-    Workspace(crate::persist::OutputPath),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -385,17 +378,15 @@ impl RecipientFile {
         }
         let edit = if changes.changed || record_schema {
             let target = match self {
-                Self::Config => RecipientOutput::Config(config.config_target(path)?),
-                Self::Workspace => RecipientOutput::Workspace(crate::persist::external_output(
-                    config.shine_dir(),
-                    path,
-                )?),
+                Self::Config => config.config_target(path)?,
+                Self::Workspace => config.external_config_target(path)?,
             };
             Some((target, document.to_string()))
         } else {
             None
         };
         Ok(PlannedFile {
+            kind: self,
             input,
             changes,
             edit,
@@ -411,7 +402,13 @@ impl RecipientFile {
     #[cfg(test)]
     async fn apply(self, config: &Config, path: &Path) -> Result<RecipientChanges> {
         let mut file = self.prepare(config, path, false).await?;
-        file.publish(|| Ok(())).await?;
+        if file.edit.is_some() {
+            let guard = config
+                .write_runtime()?
+                .lock_config(&Default::default())
+                .await?;
+            file.publish(&guard, || Ok(())).await?;
+        }
         Ok(file.changes)
     }
 }
@@ -720,6 +717,14 @@ mod tests {
             let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
             let result = plan
                 .apply(|path| {
+                    let probe = std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(config.shine_dir().join("config-write.lock"))?;
+                    assert!(
+                        matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                        "{path:?}"
+                    );
                     if path.ends_with(&stop) {
                         if std::env::var_os("SHINE_TEST_MIGRATION_ERROR").is_some() {
                             bail!("injected migration failure");
@@ -823,6 +828,38 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn f16_workspace_only_migration_serializes_but_preview_and_noop_do_not() {
+        let root = make_temp_dir().await;
+        let env = crate::test_support::env_lock();
+        std::env::set_current_dir(&root).unwrap();
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let user = "schema_version=2\nlast_cleared_schema_version=2\n";
+        std::fs::write(state.join("config.toml"), user).unwrap();
+        let mut config = Config::new_for_test(&state);
+        config.schema_version = CURRENT_RUNTIME_SCHEMA_VERSION;
+        config.last_cleared_schema_version = Some(CURRENT_RUNTIME_SCHEMA_VERSION);
+        let workspace = root.join("custom.toml");
+        let original = "version=1\n[env]\nfiles=['base.toml']\n";
+        std::fs::write(&workspace, original).unwrap();
+        let run = |preview| migrate_with_workspace(&config, Some(&workspace), preview);
+        run(true).await.unwrap();
+        assert!(!state.join("config-write.lock").exists());
+        let blocker = crate::config::lock_runtime(&state).await.unwrap();
+        let error = run(false).await.unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"));
+        assert_eq!(std::fs::read_to_string(&workspace).unwrap(), original);
+        drop(blocker);
+        run(false).await.unwrap();
+        assert_ne!(std::fs::read_to_string(&workspace).unwrap(), original);
+        let blocker = crate::config::lock_runtime(&state).await.unwrap();
+        run(false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(config.config_path()).unwrap(), user);
+        drop((blocker, env));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn f16_migration_rechecks_completed_and_pending_files_and_selection() {
         let dir = make_temp_dir().await;
@@ -910,6 +947,8 @@ mod tests {
             current
         );
         assert_eq!(std::fs::read_to_string(journal).unwrap(), "pending");
+        assert!(dir.join("config-write.lock").is_file());
+        assert!(!dir.join(".shine.config.toml.shine.lock").exists());
         assert!(!dir.join(".config.toml.shine.lock").exists());
         drop(env);
         std::fs::remove_dir_all(dir).unwrap();

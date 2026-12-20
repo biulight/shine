@@ -24,6 +24,20 @@ For setup instructions, see [environment variables and secrets](../guides/enviro
 | `shine.config.local.toml` | Project root (machine-local) | Personal `hybrid_decrypt_backend` override next to a workspace | Never (gitignore) |
 | `<category>/shine.toml` | Preset author | Metadata for a custom App, Shell, or Sys preset ([schema](./preset-configuration.md)) | Yes |
 
+### Writing configuration safely
+
+Even for `shine init` and project Env edits, Shine needs write access to
+`config-write.lock` in the selected runtime directory (default `~/.shine/`).
+On first use, `shine init` can create that directory and lock without creating a global
+`config.toml`. The lock file stays in place after the command exits. If the wait times
+out after 30 seconds, let the other operation finish and retry. Do not delete the lock.
+
+Finish all Shine writes before upgrading or downgrading. Use one version and one runtime
+for concurrent edits to a project. Finish manual edits or Git operations first. If Git reports an
+unexpected file such as `.shine.env.toml.shine.lock`, check its origin before removing it.
+Shine leaves these older locks in place. A runtime inside a Git working tree can still
+make the tree appear dirty.
+
 ## Common global fields
 
 Add only the settings you need to `~/.shine/config.toml`, replacing example paths and recipients.

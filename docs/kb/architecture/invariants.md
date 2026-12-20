@@ -711,7 +711,7 @@ bugs. Check this list before changing the modules named in each entry.
   the selected state root without consulting other domains ([ADR 0182](../decisions/0182-shell-output-directory.md)).
   Reserve Shine control files before creation and protect required directory ancestors
   ([ADR 0183](../decisions/0183-reserved-control-files.md)). This includes
-  [the future configuration lock](../decisions/0220-reserved-configuration-lock.md)
+  [the configuration lock](../decisions/0220-reserved-configuration-lock.md)
   at the runtime root. CLI output selection also protects control entries and persistent
   sidecar locks through publication, including forced writes. The Sys profile lock and
   owner records follow the effective home across runtimes. CLI outputs, App and managed
@@ -1128,7 +1128,7 @@ bugs. Check this list before changing the modules named in each entry.
   `shine.config.toml` permits walking higher. Reject links, non-regular entries and
   inspection errors. A failed read or parse cannot select an ancestor or a fallback
   source. Project-dependent Env writes recheck the project selected at load before preflight
-  completes and again under the target lock.
+  completes and again under the runtime configuration lock.
 - **Workspace discovery stops at the nearest entry too.** An invalid entry cannot
   select a parent workspace for completion, migration or execution. Explicit paths
   still take priority. File groups retain their own stricter link checks.
@@ -1173,7 +1173,9 @@ bugs. Check this list before changing the modules named in each entry.
   cwd before installation and save the absolute path. Config-relative interpretation on reload must
   not redirect later upgrade synchronization to another binary.
   Reject a reserved executable or synchronization path before release discovery.
-  Recheck the directory after lock waits and version probes. Only clean up a staged
+  Recheck the directory after lock waits and version probes. Program copies and
+  ownership receipts require the original runtime and self-install lock through
+  publication, including after privilege prompts. Only clean up a staged
   program or backup while its file identity still matches.
 
 - **Self uninstall removes program copies last.** Keep pending recovery evidence and persistent
@@ -1206,9 +1208,11 @@ bugs. Check this list before changing the modules named in each entry.
   settings can fall back from project to user during this lookup.
   Delete requires a local entry, restores inheritance and never removes another key/layer. Old
   env `--force` rejects without writing; managed Git mirrors always reject env mutation.
-- **Config writes serialize final snapshot validation and replacement per target.** Env writes,
-  ordinary config saves, proxy config updates and recipient config migrations share the persistent
-  `.<filename>.shine.lock` OS lock in the canonical target parent. Capture encryption inputs before
+- **Serialize final validation and publication per runtime.** Acquire
+  [`R/config-write.lock`](../decisions/0223-runtime-configuration-lock.md) last, including
+  for project initialization, proxy authorization and final self removal. Keep one guard for
+  the entire migration, including cache cleanup. Preserve legacy sidecars without acquiring
+  them. Separate runtimes do not coordinate project edits. Capture encryption inputs before
   invoking tools and reject changed inputs at commit. Never hold that lock over encryption or
   human input. A [publication guard](../decisions/0221-config-publication-guards.md) binds
   the runtime and target and retains the native configuration and domain locks through blocking
@@ -1271,7 +1275,7 @@ bugs. Check this list before changing the modules named in each entry.
   Only an explicit template migration record permits mixed generations during repair
   or removal. Verify each surviving old member against the prior presence list.
   Installation, removal, toggles and [execution](../decisions/0214-proxy-execution-locks.md)
-  take `proxy-lifecycle.lock` before the selected configuration lock. Execution holds
+  take `proxy-lifecycle.lock` before the runtime configuration lock. Execution holds
   both during capture and again through spawn. Release them for project and value
   preparation, confirmation, decryption and the child wait.
   Self removal shares one runtime directory observation across all proxy commands,
@@ -1336,7 +1340,8 @@ bugs. Check this list before changing the modules named in each entry.
   directory identities, preserve both copies and never sync in the recovery invocation.
   Before fetch and destructive synchronization, require a
   non-linked standalone checkout whose canonical worktree and Git metadata roots are exactly the
-  managed directory and its `.git` directory. Repository-selecting environment variables cannot
+  managed directory and its `.git` directory. Recheck both directory identities, the runtime
+  and the App lock across Git waits. Repository-selecting environment variables cannot
   redirect Git operations. Git path output loses only its record terminator, never whitespace
   belonging to directory names. After a successful fetch/reset, clean untracked and ignored files and
   nested repositories only inside that verified disposable mirror, including when HEAD is unchanged.
@@ -1728,7 +1733,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   but it must not allocate, discover, copy, remove, or repair plugin TPM/Secure Enclave keys, replay, locator, pairing,
   or recovery state. A failed Shine config write never authorizes cleanup. Phone setup does not
   change the default secret backend or add a phone-only recipient set. Receipt paths are display-escaped;
-  stored identity paths and TOML recovery strings preserve the original values. After pairing,
+  stored identity paths and TOML recovery strings preserve the original values.
+  Pairing can merge fresh identity entries only in the originally reviewed runtime. After pairing,
   a reload or save failure must offer only the validated path to append to the current list.
   Never suggest replacing the list or repeating setup (see
   [ADR 0075](../decisions/0075-phone-identity-setup-handoff.md)).

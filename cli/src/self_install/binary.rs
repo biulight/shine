@@ -1,5 +1,6 @@
 //! Local binary publication, persisted destination and existing elevation policy.
 
+use super::receipt::InstallLock;
 use crate::config::Config;
 use crate::persist::OutputPath;
 #[cfg(unix)]
@@ -10,16 +11,20 @@ use std::path::{Path, PathBuf};
 
 /// After a successful self-upgrade, try to sync the new binary to the self-install destination.
 /// If the copy fails due to permissions, print a targeted hint instead of failing.
-pub(super) async fn sync_self_install_dest(config: &Config, src: &std::path::Path) {
+pub(super) async fn sync_self_install_dest(
+    config: &Config,
+    src: &std::path::Path,
+    installation: &InstallLock,
+) {
     let Some(dest) = &config.self_install_dest else {
         return;
     };
     let sync = async {
         let target = checked_destination(config.shine_dir(), dest)?;
-        let outcome = sync_self_install_dest_from(src, &target).await?;
+        let outcome = sync_self_install_dest_from(src, &target, installation).await?;
         target.verify()?;
         if matches!(outcome, SelfInstallSync::Synced) {
-            super::receipt::record(config, src, dest).await?;
+            super::receipt::record(config, src, dest, installation).await?;
         }
         Ok(outcome)
     };
@@ -59,6 +64,7 @@ enum SelfInstallSync {
 async fn sync_self_install_dest_from(
     src: &std::path::Path,
     target: &OutputPath,
+    installation: &InstallLock,
 ) -> Result<SelfInstallSync> {
     let dest = target.declared();
     if dest.exists() {
@@ -69,7 +75,7 @@ async fn sync_self_install_dest_from(
         }
     }
 
-    install_binary_with_elevation(src, target)
+    install_binary_with_elevation(src, target, installation)
         .await
         .map(|()| SelfInstallSync::Synced)
 }
@@ -108,7 +114,7 @@ pub async fn handle_self_install(
     let src = std::env::current_exe().context("failed to resolve current executable path")?;
     let target = destination(&config, dest)?;
     let dest = target.declared().to_owned();
-    let settings = config.config_target(&config.global_config_path())?;
+    let settings = config.user_write_target()?;
 
     if dest.exists() {
         let canonical_src = src.canonicalize().unwrap_or_else(|_| src.clone());
@@ -126,24 +132,26 @@ pub async fn handle_self_install(
         }
     }
 
-    let held = shine_core::runtime::HeldLocks::default();
-    let _lock = super::receipt::lock_tracked(&config, &held).await?;
+    let installation = super::receipt::lock(&config).await?;
     super::receipt::load(&config)?;
+    crate::git_pull::recovery::check_pending(config.shine_dir())?;
     settings.verify()?;
     target.verify()?;
-    install_binary_with_elevation(&src, &target)
+    install_binary_with_elevation(&src, &target, &installation)
         .await
         .with_context(|| self_install_failure_hint(&dest))?;
 
+    #[cfg(test)]
+    let _ = tests::AFTER_COPY.try_with(|swap| swap());
     target.verify()?;
-    super::receipt::record(&config, &src, &dest).await?;
+    super::receipt::record(&config, &src, &dest, &installation).await?;
     settings.verify()?;
     target.verify()?;
 
     // Remember where we installed so `shine self upgrade` can sync this copy automatically.
     config.self_install_dest = Some(dest.clone());
     config
-        .save_locked(&settings.lock_tracked(&held).await?)
+        .save_locked(&settings.lock_tracked(&installation.held).await?)
         .await
         .context("failed to save self_install_dest to config")?;
 
@@ -187,7 +195,12 @@ fn print_self_install_activation_hint(dest: &std::path::Path) {
     }
 }
 
-fn install_binary_atomically(src: &Path, target: &OutputPath) -> Result<()> {
+fn install_binary_atomically(
+    src: &Path,
+    target: &OutputPath,
+    installation: &InstallLock,
+) -> Result<()> {
+    installation.verify()?;
     target.verify()?;
     let dest = &target.resolved;
     let parent = dest.parent().context("destination has no parent")?;
@@ -210,6 +223,7 @@ fn install_binary_atomically(src: &Path, target: &OutputPath) -> Result<()> {
     let stage = super::program::StagedProgram::stage(target, ".shine-self-install-", source, mode)?;
     target.verify()?;
     stage.verify()?;
+    installation.verify()?;
     std::fs::rename(stage.path(), dest).with_context(|| {
         format!(
             "failed to replace {} with staged binary",
@@ -222,8 +236,12 @@ fn install_binary_atomically(src: &Path, target: &OutputPath) -> Result<()> {
 /// fails because the destination isn't user-writable (e.g. `/usr/local/bin`
 /// owned by root). The CLI-owned administrator adapter serializes this with
 /// other privileged Shine writes so parallel installs cannot race.
-async fn install_binary_with_elevation(src: &std::path::Path, target: &OutputPath) -> Result<()> {
-    match install_binary_atomically(src, target) {
+async fn install_binary_with_elevation(
+    src: &std::path::Path,
+    target: &OutputPath,
+    installation: &InstallLock,
+) -> Result<()> {
+    match install_binary_atomically(src, target, installation) {
         Ok(()) => Ok(()),
         Err(e)
             if has_io_error_kind(&e, std::io::ErrorKind::PermissionDenied)
@@ -238,10 +256,11 @@ async fn install_binary_with_elevation(src: &std::path::Path, target: &OutputPat
                     .context("missing administrator lock")?,
             )?;
             crate::persist::check_lock_file(&lock.resolved, "administrator")?;
-            let _lock = crate::admin_fs::admin_lock().await?;
+            let _lock = installation.held.acquire(&RealHost, &lock.resolved).await?;
+            installation.verify()?;
             lock.verify()?;
             target.verify()?;
-            install_binary_privileged(src, target).await
+            install_binary_privileged(src, target, installation).await
         }
         Err(e) => Err(e),
     }
@@ -266,13 +285,18 @@ fn privileged_install_command(
 }
 
 #[cfg(unix)]
-async fn install_binary_privileged(src: &std::path::Path, target: &OutputPath) -> Result<()> {
+async fn install_binary_privileged(
+    src: &std::path::Path,
+    target: &OutputPath,
+    installation: &InstallLock,
+) -> Result<()> {
     use anyhow::Context as _;
 
     if !privilege::ensure_admin(1).await? {
         anyhow::bail!("administrator permission was not granted");
     }
 
+    installation.verify()?;
     target.verify()?;
     let dest = &target.resolved;
     let parent = dest.parent().with_context(|| {
@@ -292,6 +316,7 @@ async fn install_binary_privileged(src: &std::path::Path, target: &OutputPath) -
         anyhow::bail!("administrator permission was not granted");
     }
 
+    installation.verify()?;
     target.verify()?;
     // install(1) interprets an existing directory as a request to copy into it.
     match std::fs::symlink_metadata(dest) {
@@ -314,11 +339,15 @@ async fn install_binary_privileged(src: &std::path::Path, target: &OutputPath) -
 }
 
 #[cfg(not(unix))]
-async fn install_binary_privileged(src: &std::path::Path, target: &OutputPath) -> Result<()> {
+async fn install_binary_privileged(
+    src: &std::path::Path,
+    target: &OutputPath,
+    installation: &InstallLock,
+) -> Result<()> {
     // No auto-elevation path on Windows: privileged binary copies go through
     // an elevated terminal instead. Fall back to the plain unprivileged copy
     // so the caller's original error surfaces if it still fails.
-    install_binary_atomically(src, target)
+    install_binary_atomically(src, target, installation)
 }
 
 #[cfg(test)]

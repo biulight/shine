@@ -511,9 +511,7 @@ mod tests {
         let plan = EnvWritePlan::prepare(&config, "KEY", &options, false)
             .await
             .unwrap();
-        let lock = crate::config::env_write::lock_target(&plan.target.path)
-            .await
-            .unwrap();
+        let lock = crate::config::lock_runtime(&state).await.unwrap();
         let commit = plan.commit(&config, "KEY", Some("new"));
         tokio::pin!(commit);
         assert!(
@@ -526,7 +524,8 @@ mod tests {
         drop(lock);
         assert!(commit.await.unwrap_err().to_string().contains("read-only"));
         assert_eq!(std::fs::read_dir(mirror).unwrap().count(), 0);
-        assert_eq!(std::fs::read_dir(manual).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(manual).unwrap().count(), 0);
+        assert!(state.join("config-write.lock").is_file());
         fs::remove_dir_all(root).await.unwrap();
     }
 

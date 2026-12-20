@@ -22,11 +22,13 @@ mod managed_json;
 pub use managed_json::AppJsonRelocationContent;
 mod file_claims;
 mod guarded_io;
+pub use file_claims::{
+    CONFIG_WRITE_LOCK, OVERLAY_STAGE_PREFIX, is_configuration_sidecar, is_overlay_entry,
+};
 pub(crate) use file_claims::{
     ControlEntry, STATE_RESERVED_MESSAGE, account_control_parents, contains_sidecar_lock,
     control_entry, maintenance_scope,
 };
-pub use file_claims::{OVERLAY_STAGE_PREFIX, is_configuration_sidecar, is_overlay_entry};
 mod memory;
 mod metadata_diagnostic;
 mod operation_lock;

@@ -504,6 +504,8 @@ pub(crate) async fn sync_overlay_selection(
     selection: Selection<'_>,
 ) -> Result<()> {
     let state = dir.parent().context("missing managed overlay parent")?;
+    let (Selection::Link(config) | Selection::Pull(config)) = selection;
+    let runtime = config.write_runtime()?;
     selection.verify().await?;
     // Share the lifecycle lock with source delivery, including direct Shell launchers.
     let previous = match tokio::fs::symlink_metadata(dir).await {
@@ -511,14 +513,31 @@ pub(crate) async fn sync_overlay_selection(
             let operation =
                 crate::persist::RegistryWrite::acquire(state, "app-lifecycle.lock").await?;
             selection.verify().await?;
+            runtime.verify()?;
+            ensure_managed_metadata(dir)?;
+            let checkout = crate::lifecycle_plan::directory_handle(dir)?;
+            let metadata = crate::lifecycle_plan::directory_handle(&dir.join(".git"))?;
+            // Each Git command reopens its working directory. The original lock
+            // must still protect this installation and this standalone checkout.
+            let verify = || {
+                runtime.verify()?;
+                operation.held.verify()?;
+                ensure_managed_metadata(dir)?;
+                anyhow::ensure!(
+                    crate::lifecycle_plan::directory_handle(dir)? == checkout
+                        && crate::lifecycle_plan::directory_handle(&dir.join(".git"))? == metadata,
+                    "managed overlay directory changed; retry"
+                );
+                Ok(())
+            };
             ensure_managed_checkout(dir).await?;
-            if binding::matches(dir, url, branch).await? {
-                mirror_managed_overlay(url, branch, dir, verbose, selection).await?;
+            let matches = binding::matches(dir, url, branch).await?;
+            verify()?;
+            if matches {
+                mirror_managed_overlay(url, branch, dir, verbose, selection, &verify).await?;
+                verify()?;
                 if let Selection::Link(config) = selection {
-                    let target = config.config_target(config.config_path())?;
-                    config
-                        .save_locked(&target.lock_tracked(&operation.held).await?)
-                        .await?;
+                    save_managed_link(config, &operation.held, None).await?;
                 }
                 return Ok(());
             }
@@ -528,7 +547,7 @@ pub(crate) async fn sync_overlay_selection(
         Err(error) => return Err(error).context("inspecting managed overlay directory"),
     };
     binding::check_consumers(dir).await?;
-    clone_managed_overlay(url, branch, dir, verbose, previous, selection).await
+    clone_managed_overlay(url, branch, dir, verbose, previous, selection, &runtime).await
 }
 
 fn ensure_managed_metadata(dir: &Path) -> Result<()> {
@@ -579,15 +598,18 @@ async fn clone_managed_overlay(
     verbose: bool,
     previous: Option<Dir>,
     selection: Selection<'_>,
+    runtime: &crate::lifecycle_plan::RuntimeDirectory,
 ) -> Result<()> {
     let parent = dir
         .parent()
         .context("managed overlay path has no parent directory")?;
     dir.to_str()
         .context("managed overlay clone path is not valid UTF-8")?;
+    runtime.verify()?;
     tokio::fs::create_dir_all(parent)
         .await
         .with_context(|| format!("failed to create {}", parent.display()))?;
+    runtime.verify()?;
 
     let root = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
     let id = uuid::Uuid::new_v4();
@@ -616,10 +638,20 @@ async fn clone_managed_overlay(
     }
 
     verify_clone_stage(&temp, &stage)?;
-    binding::record(&temp, url, branch).await?;
+    binding::record(&temp, url, branch, || {
+        runtime.verify()?;
+        verify_clone_stage(&temp, &stage)
+    })
+    .await?;
     let after = head_short(&temp).await?;
+    runtime.verify()?;
     let operation = crate::persist::RegistryWrite::acquire(parent, "app-lifecycle.lock").await?;
+    let verify_owner = || {
+        runtime.verify()?;
+        operation.held.verify()
+    };
     binding::check_consumers(dir).await?;
+    verify_owner()?;
     verify_clone_stage(&temp, &stage)?;
     let destination = dir.file_name().context("missing managed overlay name")?;
     selection.verify().await?;
@@ -632,7 +664,7 @@ async fn clone_managed_overlay(
         #[cfg(test)]
         tests::pause_switch(parent, "before-journal");
         // Serialize the configuration digest and journal publication with
-        // migration. Release the sidecar before moving either checkout or running Git.
+        // migration. Release the configuration lock before moving either checkout or running Git.
         let (Selection::Pull(config) | Selection::Link(config)) = selection;
         let guard = config
             .config_target(&config.global_config_path())?
@@ -662,24 +694,24 @@ async fn clone_managed_overlay(
             verify_clone_stage(dir, &previous)?;
             drop(previous);
             let backup = switch.as_ref().context("missing switch evidence")?.backup();
+            verify_owner()?;
             publish_clone(&root, "overlay", backup.as_ref())?;
             #[cfg(test)]
             tests::pause_switch(parent, "retired");
         }
         verify_clone_identity(&temp, &staged_identity)?;
+        verify_owner()?;
         publish_clone(&root, &name, destination)
             .context("failed to move cloned overlay into place")?;
         verify_clone_identity(dir, &staged_identity)?;
         #[cfg(test)]
         tests::pause_switch(parent, "published");
-        verified_source(url, branch, dir).await?;
         if let Selection::Link(config) = selection {
-            let target = config.config_target(config.config_path())?;
-            config
-                .save_locked(&target.lock_tracked(&operation.held).await?)
-                .await?;
+            save_managed_link(config, &operation.held, switch.as_ref()).await?;
             #[cfg(test)]
             tests::pause_switch(parent, "saved");
+        } else {
+            verified_source(url, branch, dir).await?;
         }
         Ok(())
     }
@@ -687,12 +719,14 @@ async fn clone_managed_overlay(
     if let Some(switch) = switch {
         if let Err(error) = result {
             switch
-                .restore(parent, &root)
+                .restore(parent, &root, verify_owner)
                 .await
                 .with_context(|| format!("{error:#}; run 'shine preset pull' to recover"))?;
             return Err(error);
         }
-        switch.finish_published(parent, &root)?;
+        switch
+            .finish_published(parent, &root, verify_owner)
+            .context("cannot retire overlay switch; run 'shine preset pull' to recover")?;
         if replacing {
             println!(
                 "  Previous overlay preserved at {}",
@@ -707,17 +741,51 @@ async fn clone_managed_overlay(
     Ok(())
 }
 
+// Git runs under the App lock. Only local checks may run under the final
+// configuration lock, including the verification after private staging.
+async fn save_managed_link(
+    config: &Config,
+    held: &shine_core::runtime::HeldLocks,
+    switch: Option<&recovery::Switch>,
+) -> Result<()> {
+    let (url, branch, dir) = config
+        .overlay_git_source()
+        .context("missing overlay selection")?;
+    let identity = Dir::open_ambient_dir(dir, cap_std::ambient_authority())?.dir_metadata()?;
+    let evidence = local_source_evidence(dir)?;
+    verified_source(url, branch, dir).await?;
+    let target = config.config_target(config.config_path())?;
+    let guard = target.lock_tracked(held).await?;
+    let guard = match switch {
+        Some(switch) => guard.for_switch(switch),
+        None => guard,
+    };
+    let dir = dir.to_owned();
+    config
+        .save_locked_checked(&guard, move || {
+            verify_clone_identity(&dir, &identity)?;
+            anyhow::ensure!(
+                local_source_evidence(&dir)? == evidence,
+                "overlay source changed; retry the command"
+            );
+            Ok(())
+        })
+        .await
+}
+
 async fn mirror_managed_overlay(
     url: &str,
     branch: Option<&str>,
     dir: &Path,
     verbose: bool,
     selection: Selection<'_>,
+    verify: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     ensure_managed_checkout(dir).await?;
     let selected = branch.unwrap_or("HEAD");
     let before = head_short(dir).await?;
 
+    verify()?;
     // Fetch first, reset only on success: an unreachable remote leaves the
     // existing checkout intact and usable.
     run_git(
@@ -734,12 +802,17 @@ async fn mirror_managed_overlay(
         "managed overlay changed during fetch"
     );
     selection.verify().await?;
+    verify()?;
     run_git(dir, &["reset", "--hard", "FETCH_HEAD"], verbose, "reset").await?;
+    #[cfg(test)]
+    let _ = tests::AFTER_RESET.try_with(|swap| swap());
     // This verified standalone checkout is a disposable mirror. Include ignored
     // files and nested repositories so stale local overrides cannot remain active.
     selection.verify().await?;
+    verify()?;
     run_git(dir, &["clean", "-ffdx"], verbose, "clean").await?;
-    binding::record(dir, url, branch).await?;
+    verify()?;
+    binding::record(dir, url, branch, verify).await?;
 
     let after = head_short(dir).await?;
     let shortstat = if before == after {
@@ -849,11 +922,31 @@ mod tests {
             (Ok("migration-first"), "before-journal") => Some("migrate"),
             (Ok("migration-first"), "digest") => panic!("recorded a stale selection"),
             (Ok("journal-first"), "digest") => Some("compete"),
+            (Ok("lost-app-lock"), "published") | (Ok("lost-before-retire"), "saved") => {
+                // Keep a different owner on the new lock until this child exits.
+                static OWNER: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+                let lock = state.join("app-lifecycle.lock");
+                std::fs::rename(&lock, state.join("old-app.lock")).unwrap();
+                let owner = std::fs::File::create_new(&lock).unwrap();
+                owner.try_lock().unwrap();
+                OWNER.set(owner).unwrap();
+                None
+            }
+            (Ok("late-save-failure"), "published") => {
+                let lock = state.join("config-write.lock");
+                std::fs::rename(&lock, state.join("original-lock")).unwrap();
+                std::fs::create_dir(lock).unwrap();
+                None
+            }
+            (Ok("replaced-journal"), "published") => {
+                std::fs::write(state.join(".shine-overlay-clone-switch.json"), "changed").unwrap();
+                None
+            }
             (Ok("journal-first"), "published") => {
                 // The short lock must be gone before Git verification starts.
                 let probe = std::fs::File::options()
                     .write(true)
-                    .open(state.join(".config.toml.shine.lock"))
+                    .open(state.join("config-write.lock"))
                     .unwrap();
                 probe
                     .try_lock()
@@ -898,7 +991,7 @@ mod tests {
                     .create(true)
                     .read(true)
                     .append(true)
-                    .open(config.shine_dir().join(".config.toml.shine.lock"))
+                    .open(config.shine_dir().join("config-write.lock"))
                     .unwrap();
                 match probe.try_lock() {
                     Ok(()) => {
@@ -943,7 +1036,18 @@ mod tests {
                     Selection::Link(&updated),
                 )
                 .await;
-                if role == "migration-first" {
+                if role == "lost-app-lock" || role == "lost-before-retire" {
+                    assert!(result.is_err(), "{result:?}");
+                    assert!(
+                        recovery::check_pending(updated.shine_dir()).is_err(),
+                        "removed journal without App lock"
+                    );
+                } else if role == "late-save-failure" {
+                    let error = result.unwrap_err();
+                    assert!(format!("{error:#}").contains("lock"), "{error:#}");
+                } else if role == "replaced-journal" {
+                    assert!(result.is_err());
+                } else if role == "migration-first" {
                     let error = result.unwrap_err();
                     assert!(
                         format!("{error:#}").contains("configuration changed"),
@@ -956,6 +1060,10 @@ mod tests {
             return;
         }
         for phase in [
+            "lost-app-lock",
+            "lost-before-retire",
+            "late-save-failure",
+            "replaced-journal",
             "journal-first",
             "migration-first",
             "retired",
@@ -1019,6 +1127,48 @@ mod tests {
                 assert!(!switching.wait().unwrap().success());
                 fs::remove_file(state.join("checkpoint")).unwrap();
             };
+            if matches!(phase, "lost-app-lock" | "lost-before-retire") {
+                let before = fs::read(state.join("config.toml")).unwrap();
+                let result = child(phase).output().unwrap();
+                assert!(state.join("old-app.lock").is_file(), "{result:?}");
+                assert!(result.status.success(), "{result:?}");
+                assert_origin(&dir, &second).await;
+                let saved = phase == "lost-before-retire";
+                assert_eq!(
+                    fs::read(state.join("config.toml")).unwrap() != before,
+                    saved
+                );
+                let recovered = child("recover").output().unwrap();
+                assert!(recovered.status.success(), "{recovered:?}");
+                recovery::check_pending(&state).unwrap();
+                assert_origin(&dir, if saved { &second } else { &first }).await;
+                if !saved {
+                    assert_eq!(read_text(dir.join("local")), "kept");
+                }
+                fs::remove_dir_all(root).unwrap();
+                continue;
+            }
+            if phase == "late-save-failure" {
+                let before = fs::read(state.join("config.toml")).unwrap();
+                let result = child(phase).output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert!(state.join("original-lock").is_file());
+                recovery::check_pending(&state).unwrap();
+                assert_eq!(fs::read(state.join("config.toml")).unwrap(), before);
+                assert_origin(&dir, &first).await;
+                assert_eq!(read_text(dir.join("local")), "kept");
+                fs::remove_dir_all(root).unwrap();
+                continue;
+            }
+            if phase == "replaced-journal" {
+                let before = fs::read(state.join("config.toml")).unwrap();
+                let result = child(phase).output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert_eq!(fs::read(state.join("config.toml")).unwrap(), before);
+                assert!(recovery::check_pending(&state).is_err());
+                fs::remove_dir_all(root).unwrap();
+                continue;
+            }
             if matches!(phase, "journal-first" | "migration-first") {
                 let result = child(phase).output().unwrap();
                 assert!(result.status.success(), "{result:?}");
@@ -1136,7 +1286,9 @@ mod tests {
     pub(crate) async fn test_overlay(mirror: &Path) {
         init_repo(mirror);
         git(mirror, &["remote", "add", "origin", "fixture"]);
-        binding::record(mirror, "fixture", None).await.unwrap();
+        binding::record(mirror, "fixture", None, || Ok(()))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1650,6 +1802,128 @@ mod tests {
         assert_eq!(read_text(user.join("preset.txt")), "one\n");
         assert!(!user.join(".git/FETCH_HEAD").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    tokio::task_local! {
+        pub(super) static AFTER_RESET: Box<dyn Fn() + Send + Sync>;
+    }
+
+    async fn interrupted_refresh(change: &str) {
+        use std::fs;
+        let root = temp_dir("refresh-swap");
+        let remote = root.join("remote");
+        init_repo(&remote);
+        let url = remote.to_str().unwrap();
+        let state = root.join("state");
+        let dir = state.join("overlay");
+        sync_managed_overlay(url, None, &dir, false).await.unwrap();
+        let alias = root.join("view");
+        let redirect = change.ends_with("-alias");
+        let dir = if redirect {
+            crate::test_support::link_directory(&state, &alias);
+            alias.join("overlay")
+        } else {
+            dir
+        };
+        // Check the checkout separately by keeping the runtime at its physical path.
+        let selected = if change == "runtime-alias" {
+            &alias
+        } else {
+            &state
+        };
+        let config =
+            Config::new_for_test(selected).with_presets_overlay_git(Some(url.into()), None);
+        let settings = "schema_version=2\n";
+        fs::write(state.join("config.toml"), settings).unwrap();
+        let lock = state.join("app-lifecycle.lock");
+        let other = root.join("replacement");
+        let previous = root.join("previous");
+        let swap = match change {
+            "runtime-alias" | "checkout-alias" => {
+                sync_managed_overlay(url, None, &other.join("overlay"), false)
+                    .await
+                    .unwrap();
+                fs::write(other.join("config.toml"), settings).unwrap();
+                alias.clone()
+            }
+            "runtime" => {
+                sync_managed_overlay(url, None, &other.join("overlay"), false)
+                    .await
+                    .unwrap();
+                fs::write(other.join("config.toml"), settings).unwrap();
+                fs::remove_file(other.join("app-lifecycle.lock")).unwrap();
+                state.clone()
+            }
+            "checkout" => {
+                init_repo(&other);
+                dir.clone()
+            }
+            "lock" => {
+                fs::write(&other, "").unwrap();
+                lock.clone()
+            }
+            _ => unreachable!(),
+        };
+        let marker = dir.join("keep");
+        let checkpoint = {
+            let marker = marker.clone();
+            let runtime = swap == state;
+            move || {
+                if redirect {
+                    crate::test_support::redirect_directory(&swap, &other);
+                } else {
+                    fs::rename(&swap, &previous).unwrap();
+                    fs::rename(&other, &swap).unwrap();
+                }
+                if runtime {
+                    // Keep the original lock valid to isolate directory identity.
+                    fs::rename(previous.join("app-lifecycle.lock"), &lock).unwrap();
+                }
+                fs::write(&marker, "must survive clean").unwrap();
+            }
+        };
+        let result = AFTER_RESET
+            .scope(
+                Box::new(checkpoint),
+                sync_overlay_selection(url, None, &dir, false, Selection::Link(&config)),
+            )
+            .await;
+        assert!(
+            marker.is_file(),
+            "{change}: cleaned replacement, {result:?}"
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        let reason = match change {
+            "runtime" | "runtime-alias" => "runtime directory changed",
+            "checkout" | "checkout-alias" => "managed overlay directory changed",
+            _ => "lock changed",
+        };
+        assert!(error.contains(reason), "{change}: {error}");
+        assert_eq!(read_text(state.join("config.toml")), settings);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn f16_mirror_refresh_rechecks_redirected_paths_after_reset() {
+        interrupted_refresh("runtime-alias").await;
+        interrupted_refresh("checkout-alias").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f16_mirror_refresh_rechecks_runtime_after_reset() {
+        interrupted_refresh("runtime").await;
+    }
+
+    #[tokio::test]
+    async fn f16_mirror_refresh_rechecks_app_lock_after_reset() {
+        interrupted_refresh("lock").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f16_mirror_refresh_rechecks_checkout_after_reset() {
+        interrupted_refresh("checkout").await;
     }
 
     #[tokio::test]

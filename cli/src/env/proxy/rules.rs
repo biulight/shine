@@ -276,6 +276,7 @@ pub(super) async fn save_locked(
     if contents == text {
         return Ok(());
     }
+    scope.guard.verify_edit()?;
     let input = input.clone();
     let config = config.clone();
     let scope = scope.clone();
@@ -302,6 +303,7 @@ pub(super) async fn save_locked(
                     "proxy manifest changed; retry the command"
                 );
             }
+            scope.guard.verify_edit()?;
             scope.verify()
         },
     )

@@ -10,11 +10,20 @@ use super::{Config, ConfigWriteGuard, ExternalShellMode};
 
 impl Config {
     pub async fn save(&self) -> Result<()> {
-        self.write_table(self.serialize_table_for_save()?).await
+        self.write_table(self.serialize_table_for_save()?, || Ok(()))
+            .await
     }
 
     pub(crate) async fn save_locked(&self, guard: &ConfigWriteGuard) -> Result<()> {
-        self.write_table_locked(guard, self.serialize_table_for_save()?)
+        self.save_locked_checked(guard, || Ok(())).await
+    }
+
+    pub(crate) async fn save_locked_checked(
+        &self,
+        guard: &ConfigWriteGuard,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.write_table_locked(guard, self.serialize_table_for_save()?, verify)
             .await
     }
 
@@ -48,7 +57,8 @@ impl Config {
                 return Ok(false);
             }
         }
-        self.write_table(table).await?;
+        self.write_link(table, link.map(|(path, _)| path), None)
+            .await?;
         Ok(true)
     }
 
@@ -59,6 +69,12 @@ impl Config {
             "preset links require user settings"
         );
         let mut table = self.serialize_table_for_save()?;
+        let env = match directory {
+            Some(path) => Some(
+                super::env_layer::validated_override(&path.join(super::PROJECT_ENV_FILE)).await?,
+            ),
+            None => None,
+        };
         let mut changed = table.remove("presets_overlay_git").is_some();
         changed |= table.remove("presets_overlay_git_branch").is_some();
         if let Some(directory) = directory {
@@ -82,21 +98,54 @@ impl Config {
             changed |= table.remove("presets_overlay_dir").is_some();
         }
         if changed {
-            self.write_table(table).await?;
+            self.write_link(table, directory, env).await?;
         }
         Ok(changed)
     }
 
-    async fn write_table(&self, new_table: toml::Table) -> Result<()> {
+    async fn write_link(
+        &self,
+        table: toml::Table,
+        source: Option<&Path>,
+        env: Option<super::ConfigInput>,
+    ) -> Result<()> {
+        use crate::lifecycle_plan::directory_handle;
+        let state = self.shine_dir().to_owned();
+        let source = source
+            .map(|path| directory_handle(path).map(|handle| (path.to_owned(), handle)))
+            .transpose()?;
+        self.write_table(table, move || {
+            if let Some((path, handle)) = &source {
+                anyhow::ensure!(
+                    crate::persist::check_output_directory(&state, path, std::iter::empty())?
+                        == *path
+                        && directory_handle(path)? == *handle,
+                    "preset source changed; retry the command"
+                );
+            }
+            if let Some(input) = &env {
+                input.verify_sync()?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn write_table(
+        &self,
+        new_table: toml::Table,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let config_path = self.resolve_config_path_for_save()?;
         let guard = self.config_target(&config_path)?.lock().await?;
-        self.write_table_locked(&guard, new_table).await
+        self.write_table_locked(&guard, new_table, verify).await
     }
 
     async fn write_table_locked(
         &self,
         guard: &ConfigWriteGuard,
         new_table: toml::Table,
+        verify: impl Fn() -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let config_path = self.resolve_config_path_for_save()?;
         guard.verify_for(self, &config_path)?;
@@ -126,7 +175,7 @@ impl Config {
             };
 
         guard
-            .replace(current, toml_str.into_bytes())
+            .replace_checked(current, toml_str.into_bytes(), verify)
             .await
             .with_context(|| format!("Failed to write config to {config_path:?}"))?;
 

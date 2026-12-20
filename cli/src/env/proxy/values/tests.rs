@@ -230,7 +230,7 @@ printf value
                         .get_envs()
                         .any(|(k, v)| k == "TOKEN" && v == Some("value".as_ref()))
                 );
-                for name in ["proxy-lifecycle.lock", ".config.toml.shine.lock"] {
+                for name in ["proxy-lifecycle.lock", "config-write.lock"] {
                     let file = fs::File::options()
                         .read(true)
                         .write(true)
@@ -487,7 +487,7 @@ async fn f17_proxy_checks_managed_commit_after_waiting_for_final_locks() {
 #[cfg(unix)]
 async fn check_branch_during_lock_wait(branch: &str) {
     use super::super::{install, verified_launch};
-    use crate::config::env_write::lock_target;
+    use crate::config::lock_runtime;
     use std::os::unix::fs::PermissionsExt;
     use tokio::time::{Duration, sleep, timeout};
 
@@ -552,7 +552,7 @@ async fn check_branch_during_lock_wait(branch: &str) {
                 config.apply_project(None).await?;
                 // A competing writer holds only the second lock. Wait until
                 // preparation is finished and the launcher has taken the first.
-                let writer = lock_target(&config.global_config_path()).await?;
+                let writer = lock_runtime(config.shine_dir()).await?;
                 send.send(writer).unwrap_or_else(|_| panic!("writer lost"));
                 Ok(())
             },

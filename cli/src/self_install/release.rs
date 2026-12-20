@@ -20,7 +20,7 @@ pub(crate) fn upgrade_paths(config: &Config) -> Result<(OutputPath, Option<Outpu
 pub async fn handle_self_upgrade(config: &Config, channel: Option<ReleaseChannel>) -> Result<()> {
     let (program, sync) = upgrade_paths(config)?;
     let original = crate::env::workspace::file_groups::platform::path_identity(&program.resolved)?;
-    let _lock = super::receipt::lock(config).await?;
+    let installation = super::receipt::lock(config).await?;
     anyhow::ensure!(
         crate::env::workspace::file_groups::platform::path_identity(&program.resolved)? == original,
         "current program changed while waiting for the installation lock; retry"
@@ -40,7 +40,14 @@ pub async fn handle_self_upgrade(config: &Config, channel: Option<ReleaseChannel
         selected_channel.as_str()
     );
 
-    match update_check::upgrade_to_release(config, selected_channel, force_install).await {
+    match update_check::upgrade_to_release_locked(
+        config,
+        selected_channel,
+        force_install,
+        &installation,
+    )
+    .await
+    {
         Ok(update_check::UpgradeResult::AlreadyUpToDate { channel, latest }) => {
             println!(
                 "{}",
@@ -70,15 +77,18 @@ pub async fn handle_self_upgrade(config: &Config, channel: Option<ReleaseChannel
             program.verify()?;
             if let Some(path) = owned_path {
                 path.verify()?;
-                super::receipt::record(config, &installed_path, path.declared()).await?;
+                super::receipt::record(config, &installed_path, path.declared(), &installation)
+                    .await?;
             }
             if let Some(copy) = &sync {
                 copy.verify()?;
             }
-            sync_self_install_dest(config, &installed_path).await;
+            sync_self_install_dest(config, &installed_path, &installation).await;
         }
         Err(e) => {
-            update_check::invalidate_update_cache(config).await;
+            if installation.verify().is_ok() {
+                update_check::invalidate_update_cache(config).await;
+            }
             return Err(e.context("Upgrade failed"));
         }
     }

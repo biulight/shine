@@ -23,6 +23,18 @@ Unix 上，若 `SUDO_USER` 指明发起 sudo 的用户，主目录相对路径�
 | `shine.config.local.toml` | 项目根目录（仅限本机） | 覆盖工作区旁的个人 `hybrid_decrypt_backend` 偏好 | 绝不提交（加入 `.gitignore`） |
 | `<category>/shine.toml` | 预设作者 | 自定义 App、Shell 或 Sys 预设元数据（见[编写规范](./preset-configuration.md)） | 是 |
 
+### 安全写入配置
+
+即使只运行 `shine init` 或修改项目 Env，Shine 也需要能写入所选运行时目录（默认为
+`~/.shine/`）中的 `config-write.lock`。首次运行 `shine init` 时，Shine 可以创建该目录和锁文件，
+无需创建全局 `config.toml`。命令退出后锁文件仍会保留。如果等待 30 秒后超时，
+请等其他操作结束再重试，不要删除锁文件。
+
+升级或降级前，请先等所有 Shine 写入结束。并发修改同一项目时请使用同一版本和同一个运行时，
+并先完成手动编辑或 Git 操作。Shine 会保留旧版锁文件。如果 Git 报告了
+`.shine.env.toml.shine.lock` 等陌生文件，请先核实来源再决定是否删除。
+将运行时目录放在 Git 工作树内仍可能导致工作树不干净。
+
 ## 常用全局字段
 
 在 `~/.shine/config.toml` 中只添加所需配置，并替换示例路径与接收者。

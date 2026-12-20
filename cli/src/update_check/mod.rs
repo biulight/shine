@@ -15,6 +15,7 @@ mod upgrade;
 pub(crate) use github::rate_limit_http_status;
 use github::{current_auth_mode, fetch_latest_release_for_version_check};
 pub use upgrade::upgrade_to_release;
+pub(crate) use upgrade::upgrade_to_release_locked;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/biulight/shine/releases/latest";

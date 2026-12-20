@@ -1279,24 +1279,12 @@ fn proxy_lock(f: &Fixture, path: &str) -> fs::File {
 }
 
 // Hold the second lock until the child has demonstrably taken the first one.
-fn during_proxy_lock_wait(
-    f: &Fixture,
-    cmd: &mut Command,
-    project: bool,
-    edit: impl FnOnce(),
-) -> Output {
+fn during_proxy_lock_wait(f: &Fixture, cmd: &mut Command, edit: impl FnOnce()) -> Output {
     use std::{
         process::Stdio,
         time::{Duration, Instant},
     };
-    let config = proxy_lock(
-        f,
-        if project {
-            "project/.shine.config.toml.shine.lock"
-        } else {
-            "state/.config.toml.shine.lock"
-        },
-    );
+    let config = proxy_lock(f, "state/config-write.lock");
     config.try_lock().unwrap();
     let lifecycle = proxy_lock(f, "state/proxy-lifecycle.lock");
     let mut child = cmd
@@ -1348,7 +1336,7 @@ fn f17_proxy_rechecks_the_reviewed_file_after_waiting_for_the_config_lock() {
             "--expect-target",
         ])
         .arg(&target);
-    let result = during_proxy_lock_wait(&f, &mut cmd, false, || {
+    let result = during_proxy_lock_wait(&f, &mut cmd, || {
         fs::rename(&target, f.0.join("original")).unwrap();
         fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
     });
@@ -1387,7 +1375,7 @@ fn f03_proxy_exec_captures_user_and_receipt_only_after_both_locks() {
         cmd.args(["-c", "echo ready"]);
         #[cfg(windows)]
         cmd.args(["/d", "/c", "echo ready"]);
-        let out = during_proxy_lock_wait(&f, &mut cmd, false, || {
+        let out = during_proxy_lock_wait(&f, &mut cmd, || {
             f.write("state/config.toml", &user);
             f.write("state/proxy-manifest.toml", &manifest);
         });
@@ -1410,9 +1398,8 @@ fn f03_proxy_toggles_recheck_user_after_waiting_for_the_selected_lock() {
             cmd.arg("--project");
         }
         let replacement = f.read("state/config.toml").replace("VALUE", "OTHER");
-        let out = during_proxy_lock_wait(&f, &mut cmd, project, || {
-            f.write("state/config.toml", &replacement)
-        });
+        let out =
+            during_proxy_lock_wait(&f, &mut cmd, || f.write("state/config.toml", &replacement));
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("changed"),
             "{out:?}"
@@ -1435,7 +1422,7 @@ fn f03_proxy_rejects_replaced_lifecycle_lock_while_waiting_for_config() {
             cmd.arg("--target").arg(&target);
         }
         cmd.arg("demo");
-        let out = during_proxy_lock_wait(&f, &mut cmd, false, || {
+        let out = during_proxy_lock_wait(&f, &mut cmd, || {
             let path = f.0.join("state/proxy-lifecycle.lock");
             fs::rename(&path, path.with_extension(action)).unwrap();
             fs::write(path, "").unwrap();
@@ -1480,7 +1467,7 @@ fn f03_proxy_child_wait_does_not_hold_either_lock() {
     // open until both locks are available while the proxy is still running.
     let locks = [
         proxy_lock(&f, "state/proxy-lifecycle.lock"),
-        proxy_lock(&f, "state/.config.toml.shine.lock"),
+        proxy_lock(&f, "state/config-write.lock"),
     ];
     let deadline = Instant::now() + Duration::from_secs(5);
     for lock in &locks {
@@ -4231,6 +4218,11 @@ fn two_processes_cannot_commit_the_same_stale_snapshot() {
     let two = encrypt_child(&f, &f.0.join("two"), &release, "TWO_SECRET");
     wait_for(&f.0.join("one"));
     wait_for(&f.0.join("two"));
+    // Neither external encryption process may keep unrelated writers out.
+    f.write("project/shine.config.toml", "[env]\n");
+    f.ok(true, &["set", "LOCAL", "ready", "--project", "--env-file"]);
+    assert!(f.0.join("state/config-write.lock").is_file());
+    assert!(!f.0.join("project/.shine.env.toml.shine.lock").exists());
     f.write("release", "");
     let one = one.wait_with_output().unwrap();
     let two = two.wait_with_output().unwrap();
@@ -4268,7 +4260,7 @@ fn windows_sharing_violation_keeps_original_and_retry_replaces_it() {
     assert_eq!(f.read("state/config.toml"), original);
     assert!(fs::read_dir(f.0.join("state")).unwrap().all(|entry| {
         let name = entry.unwrap().file_name();
-        name == "config.toml" || name == ".config.toml.shine.lock"
+        name == "config.toml" || name == "config-write.lock"
     }));
     drop(held);
     f.ok(false, &["set", "KEY", "replacement", "--global"]);
@@ -4306,7 +4298,7 @@ fn linked_and_special_targets_are_rejected_and_saved_files_are_private() {
         "regular file",
     );
     fs::remove_file(f.0.join("state/shine.env.toml")).unwrap();
-    let lock = f.0.join("state/.shine.env.toml.shine.lock");
+    let lock = f.0.join("state/config-write.lock");
     let mirror = f.0.join("state/overlay/personal");
     fs::create_dir(f.0.join("state/overlay")).unwrap();
     f.write("state/overlay/personal", "untouched");

@@ -99,10 +99,15 @@ impl Config {
 
 #[doc(hidden)]
 pub async fn validate_env_override_file(path: &Path) -> Result<()> {
-    let Some(content) = super::ConfigInput::capture(path).await?.contents else {
-        return Ok(());
+    validated_override(path).await.map(drop)
+}
+
+pub(super) async fn validated_override(path: &Path) -> Result<super::ConfigInput> {
+    let input = super::ConfigInput::capture(path).await?;
+    let Some(content) = &input.contents else {
+        return Ok(input);
     };
-    let table: toml::Table = toml::from_str(&content)
+    let table: toml::Table = toml::from_str(content)
         .map_err(super::config_parse_error)
         .with_context(|| format!("parsing {}", escape_controls(&path.display().to_string())))?;
     for (key, value) in table {
@@ -114,7 +119,7 @@ pub async fn validate_env_override_file(path: &Path) -> Result<()> {
             )
         })?;
     }
-    Ok(())
+    Ok(input)
 }
 
 /// Set (`Some`) or remove (`None`) one key in a `shine.env.toml`-shaped override

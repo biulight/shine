@@ -224,7 +224,7 @@ fn phone_pairing_reports_manual_recovery_when_config_reload_fails() {
         assert_eq!(fs::read(fixture.root.join("calls")).unwrap(), b"x");
         assert_eq!(fs::read_to_string(&config).unwrap(), edit);
         assert_eq!(fs::read(&stub).unwrap(), before);
-        assert!(!fixture.root.join("state/.config.toml.shine.lock").exists());
+        assert!(!fixture.root.join("state/config-write.lock").exists());
 
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("pairing remains active; do not start another setup"));
@@ -236,6 +236,52 @@ fn phone_pairing_reports_manual_recovery_when_config_reload_fails() {
         let snippet: toml::Table = format!("path = {value}").parse().unwrap();
         assert_eq!(snippet["path"].as_str(), stub.to_str());
     }
+}
+
+#[test]
+fn f16_phone_preflights_config_before_pairing() {
+    for blocker in ["config-write.lock", ".shine-overlay-clone-switch.json"] {
+        let f = Fixture::new();
+        let path = f.root.join("state").join(blocker);
+        if blocker.ends_with(".lock") {
+            fs::create_dir(path).unwrap();
+        } else {
+            fs::write(path, "pending").unwrap();
+        }
+        let output = f.run(&["--label", "Work Mac"], false, TAG);
+        assert!(
+            !output.status.success() && !f.root.join("calls").exists(),
+            "{output:?}"
+        );
+        f.assert_config_unchanged();
+    }
+}
+
+#[test]
+fn f16_phone_pairing_rejects_a_replaced_runtime_before_reloading() {
+    let f = Fixture::new();
+    f.script(
+        "age-plugin-phone",
+        r#"printf x >> "$PHONE_TEST_CALLS"
+/bin/mv "$SHINE_CONFIG_DIR" "$SHINE_CONFIG_DIR.previous" || exit 12
+/bin/mkdir "$SHINE_CONFIG_DIR" || exit 13
+/bin/cp "$SHINE_CONFIG_DIR.previous/config.toml" "$SHINE_CONFIG_DIR/config.toml" || exit 14
+printf '%s\n' "$PHONE_TEST_JSON""#,
+    );
+    let output = f.run(&["--label", "Work Mac"], false, TAG);
+    assert_eq!(fs::read(f.root.join("calls")).unwrap(), b"x");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("pairing remains active; do not start another setup"),
+        "{output:?}"
+    );
+    f.assert_config_unchanged();
+    assert_eq!(
+        fs::read_to_string(f.root.join("state.previous/config.toml")).unwrap(),
+        f.original_config
+    );
+    assert!(!f.root.join("state/config-write.lock").exists());
 }
 
 #[test]
@@ -252,7 +298,7 @@ fn phone_pairing_preserves_identity_added_while_waiting_for_the_save_lock() {
         "schema_version=2\nage_identities = ['old-identity']\n",
     )
     .unwrap();
-    let lock_path = state.join(".config.toml.shine.lock");
+    let lock_path = state.join("config-write.lock");
     let lock = fs::File::create_new(&lock_path).unwrap();
     lock.try_lock().unwrap();
     let mut child = fixture

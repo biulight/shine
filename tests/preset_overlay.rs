@@ -863,11 +863,18 @@ fn failed_git_overlay_rebind_preserves_existing_checkout_and_config() {
         assert_eq!(fixture.read("project/shine.config.toml"), project);
         assert_eq!(fixture.read("state/overlay/local-edit"), b"retain\n");
     }
-    // Fail saving the selection after a successful clone and checkout swap.
+    // A statically invalid lock must stop the rebind before staging a clone.
     fixture.git(&["clone", "-q", ".", "../manual"]);
-    let lock = fixture.0.join("state/.config.toml.shine.lock");
+    let lock = fixture.0.join("state/config-write.lock");
     fs::rename(&lock, fixture.0.join("old-lock")).unwrap();
     fs::create_dir(&lock).unwrap();
+    let entries = || {
+        fs::read_dir(fixture.0.join("state"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
     let output = fixture
         .command(false)
         .args(["preset", "overlay", "link", "--git"])
@@ -878,12 +885,49 @@ fn failed_git_overlay_rebind_preserves_existing_checkout_and_config() {
         !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("lock"),
         "{output:?}"
     );
+    assert_eq!(entries(), before, "left a staged clone");
     assert_eq!(fixture.read("state/config.toml"), global);
     assert_eq!(fixture.read("state/overlay/local-edit"), b"retain\n");
     assert_eq!(
         fixture.git(&["-C", "../state/overlay", "rev-parse", "HEAD"]),
         fixture.git(&["rev-parse", "HEAD"])
     );
+}
+
+#[test]
+fn f16_bad_link_lock_stops_before_directory_creation() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("state/config-write.lock")).unwrap();
+    let before = f.read("state/config.toml");
+    for args in [
+        &["preset", "link", "new", "--create"][..],
+        &["preset", "overlay", "link", "new", "--create"],
+    ] {
+        let out = f.run(false, args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lock"),
+            "{out:?}"
+        );
+        assert!(!f.0.join("outside/new").exists(), "{args:?}");
+        assert_eq!(f.read("state/config.toml"), before);
+    }
+}
+
+#[test]
+fn f16_bad_link_lock_stops_before_refreshing_a_matching_mirror() {
+    let f = Fixture::new();
+    assert!(f.link_git(false).status.success());
+    let lock = f.0.join("state/config-write.lock");
+    fs::rename(&lock, f.0.join("original-lock")).unwrap();
+    fs::create_dir(&lock).unwrap();
+    fs::write(f.0.join("remote/marker"), "different").unwrap();
+    f.git(&["commit", "-qam", "changed"]);
+    let out = f.link_git(false);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lock"),
+        "{out:?}"
+    );
+    assert_eq!(f.read("state/overlay/marker"), b"original\n");
 }
 
 #[test]
@@ -1227,6 +1271,29 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
     use std::time::{Duration, Instant};
     let f = Fixture::new();
     assert!(f.link_git(false).status.success());
+    let bin = f.0.join("programs");
+    fs::create_dir(&bin).unwrap();
+    let demo = bin.join(format!("demo{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    fs::copy("/bin/echo", &demo).unwrap();
+    #[cfg(windows)]
+    fs::copy(std::env::var_os("COMSPEC").unwrap(), &demo).unwrap();
+    let installed = f
+        .command(false)
+        .env("PATH", &bin)
+        .args([
+            "env",
+            "proxy",
+            "install",
+            "demo",
+            "--with",
+            "VALUE",
+            "--expect-target",
+        ])
+        .arg(&demo)
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
     let before = f.read("state/config.toml");
     fs::write(f.0.join("state/overlay/local-edit"), b"retain").unwrap();
     f.git(&["clone", "-q", ".", "../manual"]);
@@ -1309,7 +1376,7 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
     }
     let probe = fs::File::options()
         .write(true)
-        .open(f.0.join("state/.config.toml.shine.lock"))
+        .open(f.0.join("state/config-write.lock"))
         .unwrap();
     let available = probe.try_lock();
     child.kill().unwrap();
@@ -1325,6 +1392,32 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
             && String::from_utf8_lossy(&blocked.stderr).contains("shine preset pull"),
         "{blocked:?}"
     );
+    // Even independent CLI writers must preserve the original digest until recovery.
+    let copy = bin.join(format!("shine{}", std::env::consts::EXE_SUFFIX));
+    let install = || {
+        f.command(false)
+            .args(["self", "install", "--dest"])
+            .arg(&copy)
+            .output()
+            .unwrap()
+    };
+    let disable = || f.run(false, &["env", "proxy", "disable", "demo"]);
+    let launcher = f.read("state/bin/demo");
+    let manifest = f.read("state/proxy-manifest.toml");
+    let outcomes = [
+        disable(),
+        install(),
+        f.run(false, &["env", "proxy", "uninstall", "demo"]),
+    ];
+    assert!(
+        outcomes.iter().all(|out| !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("shine preset pull")),
+        "{outcomes:?}"
+    );
+    assert_eq!(f.read("state/config.toml"), before);
+    assert_eq!(f.read("state/bin/demo"), launcher);
+    assert_eq!(f.read("state/proxy-manifest.toml"), manifest);
+    assert!(!copy.exists() && !f.0.join("state/self-installed.json").exists());
     // A concurrent settings edit must not be silently overwritten or used for rollback.
     let changed = [before.as_slice(), b"\n# edited after interruption\n"].concat();
     fs::write(f.0.join("state/config.toml"), &changed).unwrap();
@@ -1354,6 +1447,10 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
     assert_eq!(f.read("state/overlay/marker"), b"original\n");
     assert_eq!(f.read("state/overlay/local-edit"), b"retain");
     assert_eq!(f.read("state/config.toml"), before);
+    for out in [disable(), install()] {
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(copy.is_file());
     // A second call is a real network update, so the offline upstream must now fail.
     assert!(!f.run(false, &["preset", "pull"]).status.success());
     assert_eq!(f.read("state/overlay/local-edit"), b"retain");

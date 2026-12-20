@@ -57,36 +57,12 @@ impl RuntimeDirectory {
         self.observe_directory()
     }
 
+    pub(crate) fn resolved(&self) -> &std::path::Path {
+        &self.resolved
+    }
+
     fn observe_directory(&self) -> Result<()> {
-        // A long-lived Windows directory capability can prevent renames.
-        // Observe with ordinary sharing instead. On Unix require a directory
-        // even if a special file appeared since path resolution.
-        #[cfg(windows)]
-        let opened = same_file::Handle::from_path(&self.path);
-        #[cfg(unix)]
-        let opened = {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Identifying a directory must not require listing its entries.
-            let open = |flags| {
-                std::fs::File::options()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | flags)
-                    .open(&self.path)
-            };
-            let file = open(0);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let file = match file {
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    #[cfg(target_os = "linux")]
-                    let flags = libc::O_PATH;
-                    #[cfg(target_os = "macos")]
-                    let flags = libc::O_SEARCH;
-                    open(flags)
-                }
-                result => result,
-            };
-            file.and_then(same_file::Handle::from_file)
-        };
+        let opened = directory_handle(&self.path);
         let current = match opened {
             Ok(handle) => handle,
             Err(error)
@@ -102,6 +78,39 @@ impl RuntimeDirectory {
         }
         Ok(())
     }
+}
+
+pub(crate) fn directory_handle(path: &std::path::Path) -> std::io::Result<same_file::Handle> {
+    // A long-lived Windows directory capability can prevent renames.
+    // Observe with ordinary sharing instead. On Unix require a directory
+    // even if a special file appeared since path resolution.
+    #[cfg(windows)]
+    let opened = same_file::Handle::from_path(path);
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Identifying a directory must not require listing its entries.
+        let open = |flags| {
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | flags)
+                .open(path)
+        };
+        let file = open(0);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let file = match file {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                #[cfg(target_os = "linux")]
+                let flags = libc::O_PATH;
+                #[cfg(target_os = "macos")]
+                let flags = libc::O_SEARCH;
+                open(flags)
+            }
+            result => result,
+        };
+        file.and_then(same_file::Handle::from_file)
+    };
+    opened
 }
 
 fn file_version(input: &ConfigInput) -> String {

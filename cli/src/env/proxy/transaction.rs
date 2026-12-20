@@ -156,6 +156,9 @@ impl Change {
             image.mode,
             move |original| {
                 scope.verify()?;
+                if !undo && scope.guard.is_target(&path) {
+                    scope.guard.verify_edit()?;
+                }
                 path.verify()?;
                 ensure!(
                     capture_sync(original)? == expected,
@@ -234,12 +237,15 @@ pub(super) async fn run(
         confirm(yes)?;
         guards = Some(scope.lock().await?);
     }
-    apply(
-        guards.as_ref().context("missing proxy locks")?,
-        &changes,
-        hook,
-    )
-    .await?;
+    let locked = guards.as_ref().context("missing proxy locks")?;
+    // Check the user rule before changing any member of its publication group.
+    if changes
+        .iter()
+        .any(|c| locked.guard.is_target(&c.path) && c.before != c.after)
+    {
+        locked.guard.verify_edit()?;
+    }
+    apply(locked, &changes, hook).await?;
     drop(guards);
     if matches!(operation, Operation::Remove(_)) {
         println!("removed transparent proxy {command}");

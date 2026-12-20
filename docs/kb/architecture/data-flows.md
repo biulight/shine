@@ -1627,12 +1627,17 @@ See [ADR 0175](../decisions/0175-stable-self-upgrade-discovery.md).
 `self install` records its explicit or platform-default destination in the user configuration.
 `self upgrade` reads that destination for copy synchronization. Both commands skip project
 discovery and environment sidecars. Check binary destinations and the self-install
-lock before initializing the selected user settings. Recheck after waiting for the lock.
+lock before initializing the selected user settings. Recheck the original runtime
+and held locks after administrator waits and before publishing the copy. The
+receipt writer checks them before reading ownership and again in its blocking
+publication callback. It retains the self-install lock through publication.
+Only the final settings save acquires the configuration lock.
 Stable and preview upgrades run the staged
 program with `--version` before moving the current executable. A successful probe supplies
-the version for the upgrade report. Recheck paths and identities before moving the
-original to a unique backup. Publish and roll back without replacing an intervening
-file. Only successful publication proceeds to receipt updates
+the version for the upgrade report. Recheck the original runtime and self-install
+lock after download and probing, before moving the executable to its unique
+backup and before publishing, restoring or retiring that backup. If ownership
+is lost, preserve the backup for inspection. Never replace an intervening file. Only successful publication proceeds to receipt updates
 and synchronization of the configured copy.
 
 ## Git-managed preset pull
@@ -1654,12 +1659,14 @@ Failed pulls always include captured Git diagnostics; non-Git and duplicate sour
 verbosely.
 
 A **shine-managed Git overlay** (`presets_overlay_git`) is handled separately, *before* the
-fast-forward loop, by `git_pull::sync_managed_overlay` against `<shine_dir>/overlay`. On first use
+fast-forward loop, by `git_pull::sync_overlay_selection` against `<shine_dir>/overlay`. On first use
 it validates the UTF-8 path and clones `--depth 1` into a fresh private sibling. Verify the
 directory identity and standalone checkout before publishing into an absent destination.
 Failure cleanup can remove only the original empty staging directory. A verified same-source
 checkout **force-mirrors** the configured URL and branch (remote `HEAD` when omitted).
-Check the selected settings after waiting for the lifecycle lock. Fetch depth 1,
+Check the selected settings after waiting for the lifecycle lock. Retain the
+runtime, checkout and `.git` directory identities. Recheck them and the held App
+lock before fetch, reset, clean and recording the binding. Fetch depth 1,
 recheck the binding and verify the settings again before each destructive step. Run
 `git reset --hard FETCH_HEAD` and `git clean -ffdx`, so the checkout equals the remote tip even
 across rebases/force-pushes, discarding tracked edits, untracked/ignored files and nested repositories
@@ -1717,12 +1724,22 @@ entries, so capture cannot open a FIFO, socket, or device as a regular preset pa
 `state migrate` selects the nearest project and the explicit or nearest Workspace.
 It builds the [same plan](../decisions/0222-migration-and-external-observations.md)
 for preview and apply, including the stale cache and the final user configuration.
-Apply rechecks the selection, missing inputs and original bytes. It advances the
-expected contents after each successful publication. A retry starts from disk.
+For a nonempty plan, apply takes the runtime configuration lock once before rechecking
+the selection, missing inputs and original bytes. Keep the lock through cleanup
+and the last changed file. Each publication updates the expected contents for the
+next check. A retry starts from disk.
 
-A managed mirror switch takes the App lock, then the user configuration lock.
+A managed mirror switch takes the App lock, then the runtime configuration lock.
 Keep the latter from the selection recheck through digest capture and journal
 publication. Release it before the directory moves and Git verification.
+Recheck the runtime and App lock before each directory move, including automatic
+rollback, and before removing the journal. A failed configuration save can still
+roll back under a valid App lock. Loss of that lock leaves the current layout
+and journal for a fresh `shine preset pull`.
+Until recovery or commit, other writers must preserve the original user file.
+Check for a pending journal under the configuration lock before a proxy group
+changes any file and before publishing new settings. Only the matching switch
+can save its selection after verifying the journal and checkout layout.
 Managed mirror recovery verifies the published source with Git under the App lock
 before acquiring the configuration lock. It rechecks the journal, configuration,
 checkout layout and local reference evidence before retiring the journal.
@@ -1732,7 +1749,14 @@ expand through the captured config home, and reject unrepresentable canonical re
 existing config save. Full expansion reports an invalid home only when the input actually uses it;
 neither operand nor home conversion can select a replacement-character sibling.
 
-On first use, initializing loaders recheck a missing global config under the target lock.
+Preflight the user destination and lock before creating a local link directory
+or starting a managed link's Git operations. Recheck the source under the configuration lock and again
+after staging. For local links, verify the canonical directory and its identity, plus
+the validated Env input for a manual overlay. For the first Git link, verify that the
+mirror is still absent. For a managed checkout, compare its identity, local Git
+evidence and switch record with the selection verified under the App lock.
+
+On first use, initializing loaders recheck a missing global config under the runtime configuration lock.
 If still absent, they prepare the selected runtime directories before publishing defaults
 with a private create-only write. When another writer wins, loaders reload the global config
 within the originally selected scope. Export also repeats its overlay and destination preflight.
@@ -1746,7 +1770,8 @@ values; explicit empty descriptions clear them. Config retains raw layers, effec
 and description provenance, and input preimages. Builtins never persist during initialization or
 unrelated saves. User saves apply deltas against raw definitions, including equal-value pending
 edits. Project writes edit the captured TOML directly. `shine init` creates only `[env]` and
-reports an existing Env sidecar without reading or changing it.
+reports an existing Env sidecar without reading or changing it. It may create the runtime
+directory and configuration lock, without initializing user settings or presets.
 
 Env list/get/explain and directed writes load without runtime initialization or advisory workers.
 Runtime assembly copies the already resolved `Config.env` exactly once. Read adapters use
@@ -1762,8 +1787,9 @@ For [directed encryption](../decisions/0207-directed-encryption-scope.md), resol
 `--from` key in the captured view and compare its value layer with the planned destination.
 Reject a missing or out-of-scope value before probing tools. Stdin bypasses this lookup.
 Printing ciphertext without a destination uses user settings.
-Encryption runs outside locks. Commit prepares the target parent, acquires its
-`.<filename>.shine.lock` and rechecks the runtime, destination, inputs and context.
+Encryption runs outside locks. Commit takes the
+[runtime configuration lock](../decisions/0223-runtime-configuration-lock.md),
+rechecks the destination before creating missing parents and validates inputs and context.
 The blocking writer retains the [guard](../decisions/0221-config-publication-guards.md)
 and repeats these checks after private staging. Config saves, proxy config mutations
 and recipient migrations coordinate on that same lock.
@@ -1867,7 +1893,7 @@ spawned child process, whose exit status is propagated by Shine.
 
 Launcher planning resolves the selected runtime root and rejects redirection of its
 `bin` directory. The CLI rejects project installation during argument parsing. Install
-and removal take `proxy-lifecycle.lock`, then the target configuration lock. They read
+and removal take `proxy-lifecycle.lock`, then the runtime configuration lock. They read
 the rule file, manifest and all launchers once to prepare the changes, including missing
 entries and Unix modes. Check the whole group against the
 [previous installation](../decisions/0211-proxy-launcher-ownership.md). Explicit management
@@ -1911,7 +1937,7 @@ mapping stops before decryption and child launch under [ADR 0200](../decisions/0
 Only an enabled bound invocation resolves Env layers. Legacy refusals still
 check project restrictions without starting Git for an overlay.
 [Execution](../decisions/0214-proxy-execution-locks.md)
-captures user settings, receipt, launchers and target under the lifecycle and user
+captures user settings, receipt, launchers and target under the lifecycle and runtime
 configuration locks. Discover the project and resolve any Env layers outside both.
 During [preparation](../decisions/0219-bound-proxy-activation.md), pass the active
 command names to internal Git, GPG and age calls. If PATH redirects a call to an
@@ -1941,7 +1967,7 @@ For a bound command without a legacy entry, add or remove only its name in the
 disable list after verifying the grant and launchers. For legacy authorizations,
 use the compatible disabled shape. Ordinary enable cannot lift a legacy restriction.
 
-Toggles take the lifecycle lock before the selected file lock. Recheck the original
+Toggles take the lifecycle lock before the runtime configuration lock. Recheck the original
 inputs, including the user rule for a project edit, before publication. Perform
 post-save inspection outside both locks.
 Rule writes patch the selected TOML entry in place in either array-of-tables or inline-array
@@ -2127,7 +2153,10 @@ require age 1.3 or newer. `state migrate` rewrites configured `age1se` recipient
 recipients while preserving their decoded public key and leaving ciphertext untouched. The
 `--phone` form on Windows and experimental macOS instead invokes the standalone plugin's
 transactional setup with explicit `--recipient-type tag` by default (`phone` is opt-in),
-preflighting age 1.3 before tag pairing. It validates the requested recipient type, Bech32
+preflighting age 1.3 before tag pairing. Preflight the user configuration target
+before setup and keep the original runtime observation across the unlocked handoff.
+Reload the latest list in that runtime and save under the original target's guard.
+Shine validates the requested recipient type, Bech32
 encoding and tag public-key structure, and consumes only the versioned public identity-path/recipient result before
 atomically appending the stub path to global `age_identities`. `Config::resolved_age_identities()`
 merges the user primary path and list, expands the captured home and resolves relative entries
@@ -2241,7 +2270,8 @@ and self-install locks in that order and rebuilds the plan. After acquiring the 
 the CLI rechecks the approved program inventory, startup edits and script hashes before Core writes
 the journal. The self-install lock stays held through Shell commit. Before final acquisition,
 prepare Git-backed inputs and query the service manager. After contention, release the
-locks and repeat the service check and acquisition once. Final cleanup rechecks the
+locks and repeat the service check and acquisition once. Take the runtime configuration
+lock after the account lock even if user settings will stay unchanged. Final cleanup rechecks the
 remaining inventory, programs and startup edits under the domain and config locks, then removes
 verified copies last.
 Both final inventories carry forward the exact cache scopes skipped by App removal.

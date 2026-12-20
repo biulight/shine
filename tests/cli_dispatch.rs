@@ -394,12 +394,16 @@ fn f16_review_overlay_export_omits_configuration_locks_after_env_edit() {
     f.run_expect_code(&["env", "set", "PROFILE", "updated", "--overlay"], 0);
     let manual = f.0.join("manual");
     let lock = ".shine.env.toml.shine.lock";
-    // Keep exercising upgrades after configuration writers stop creating this lock.
-    fs::OpenOptions::new()
+    assert!(!manual.join(lock).exists());
+    // An old writer's persistent file is left alone even while held.
+    let legacy = fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(manual.join(lock))
         .unwrap();
+    legacy.try_lock().unwrap();
+    f.run_expect_code(&["env", "set", "PROFILE", "updated-again", "--overlay"], 0);
     fs::write(manual.join("bun.lock"), b"keep").unwrap();
     let export = f.0.join("exported");
     for args in [
@@ -2905,7 +2909,7 @@ fn f16_migration_rejects_shared_config_lock_before_cleanup() {
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
     fs::write(&cache, "keep").unwrap();
     fs::write(&project, "gpg_key_id='alice'\n").unwrap();
-    let lock = state.join(".config.toml.shine.lock");
+    let lock = state.join("config-write.lock");
     let alias = f.0.join("alias");
     fs::write(&lock, "").unwrap();
     fs::hard_link(&lock, &alias).unwrap();
@@ -2933,7 +2937,7 @@ fn f16_migration_rejects_shared_config_lock_before_cleanup() {
 
 #[test]
 fn state_migration_previews_all_cleanup_and_final_schema_blockers() {
-    for (schema, blocked) in [(0, "update-check.json"), (2, ".config.toml.shine.lock")] {
+    for (schema, blocked) in [(0, "update-check.json"), (2, "config-write.lock")] {
         let f = Fixture::new();
         let state = f.0.join("state");
         fs::create_dir_all(state.join(blocked)).unwrap();
@@ -14199,6 +14203,9 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
                 "printf '%s' {} > \"$SHINE_CONFIG_DIR/config.toml\" || exit 12",
                 shine_core::shell_quote::posix_single_quote(invalid)
             )
+        } else if failure == Some("save") {
+            // The lock becomes unusable after preflight, during pairing.
+            "/bin/mkdir \"$SHINE_CONFIG_DIR/config-write.lock\" || exit 13".to_owned()
         } else {
             String::new()
         };
@@ -14211,10 +14218,6 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        if failure == Some("save") {
-            // Fail the config lock without touching plugin-owned state or depending on UID.
-            fs::create_dir(state.join(".config.toml.shine.lock")).unwrap();
-        }
         let calls = fixture.0.join("calls");
         let output = fixture
             .command()
@@ -17454,7 +17457,7 @@ fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
 fn f16_self_uninstall_queries_the_service_outside_final_locks() {
     if let Some(state) = std::env::var_os("SHINE_TEST_SERVICE_LOCKS") {
         let state = PathBuf::from(state);
-        for name in [".config.toml.shine.lock", "app-lifecycle.lock"] {
+        for name in ["config-write.lock", "app-lifecycle.lock"] {
             let probe = fs::File::options()
                 .create(true)
                 .append(true)
@@ -17754,41 +17757,50 @@ mod self_uninstall_profiles {
 
     #[test]
     fn stage46_final_uninstall_rechecks_earlier_domain_locks() {
-        let install = Installation::new();
-        let state = &install.state;
-        let blocker = fs::File::create(state.join("trust.lock")).unwrap();
-        blocker.try_lock().unwrap();
-        let probe = fs::File::create(state.join("sys-lifecycle.lock")).unwrap();
-        let before = runtime_swap::files(state);
-        let mut child = install
-            .command(&install.copy, ZSH.0)
-            .args(["self", "uninstall", "--yes"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match probe.try_lock() {
-                Err(fs::TryLockError::WouldBlock) => break,
-                Err(error) => panic!("{error}"),
-                Ok(()) => probe.unlock().unwrap(),
+        for (blocked, earlier) in [
+            ("trust.lock", "sys-lifecycle.lock"),
+            ("config-write.lock", "trust.lock"),
+        ] {
+            let install = Installation::new();
+            let state = &install.state;
+            if blocked == "config-write.lock" {
+                // The receipt still owns the copy, but no settings rewrite is needed.
+                fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
             }
-            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
+            let blocker = fs::File::create(state.join(blocked)).unwrap();
+            blocker.try_lock().unwrap();
+            let probe = fs::File::create(state.join(earlier)).unwrap();
+            let before = runtime_swap::files(state);
+            let mut child = install
+                .command(&install.copy, ZSH.0)
+                .args(["self", "uninstall", "--yes"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match probe.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Err(error) => panic!("{error}"),
+                    Ok(()) => probe.unlock().unwrap(),
+                }
+                assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let path = state.join("app-lifecycle.lock");
+            fs::remove_file(&path).unwrap();
+            let replacement = fs::File::create(&path).unwrap();
+            replacement.try_lock().unwrap();
+            drop(blocker);
+            let out = child.wait_with_output().unwrap();
+            assert!(!out.status.success() && install.copy.is_file(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("retry"),
+                "{out:?}"
+            );
+            assert_eq!(runtime_swap::files(state), before);
         }
-        let path = state.join("app-lifecycle.lock");
-        fs::remove_file(&path).unwrap();
-        let replacement = fs::File::create(&path).unwrap();
-        replacement.try_lock().unwrap();
-        drop(blocker);
-        let out = child.wait_with_output().unwrap();
-        assert!(!out.status.success() && install.copy.is_file(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("retry"),
-            "{out:?}"
-        );
-        assert_eq!(runtime_swap::files(state), before);
     }
 
     #[test]
@@ -18647,7 +18659,9 @@ fn f13_init_only_creates_the_project_env_table_and_keeps_an_existing_sidecar() {
         fs::read_to_string(f.0.join("shine.config.toml")).unwrap(),
         "[env]\n"
     );
-    assert!(!f.0.join("state").exists());
+    assert!(f.0.join("state/config-write.lock").is_file());
+    assert_eq!(fs::read_dir(f.0.join("state")).unwrap().count(), 1);
+    assert!(!f.0.join(".shine.config.toml.shine.lock").exists());
     assert_eq!(
         f.run_expect_code(&["env", "get", "MARK"], 0).stdout,
         b"local\n"

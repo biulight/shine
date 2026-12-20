@@ -70,7 +70,7 @@ Git 使用本地仓库，age、GPG、代理目标和 teardown 均为合成探针
 | F14 [项目加载](../../../cli/src/config/load.rs) | `project_age_identities_replace_the_global_identity_set` 以项目列表替换用户单项及列表 | 反转替换断言，保留显式清空样本，另验首次确认与非交互路径 |
 | F15 [App 计划](../../../core/src/runtime/planner/app_plan.rs)、[卸载测试](../../../core/src/runtime/planner/tests/app_transactions.rs) | `app_uninstall_can_use_manifest_without_original_preset` 计划删除指定文件，无执行步骤。`self_uninstall_keeps_restored_cache_files_through_both_inventory_checks` 合成缓存内旧 receipt 与备份，恢复原文件并清除旁边的额外目录 | 保留备份恢复。混合目录另验无归属源码保留与替代来源禁止执行 |
 | F15 [重新绑定](../../../cli/src/git_pull.rs) | `managed_overlay_relink_uses_new_source_and_remote_default` 切换上游与默认分支，`managed_overlay_fetch_failure_keeps_existing_checkout` 拉取失败保留旧 checkout | 单独验证开发信任不会转移 |
-| F16 [普通锁](../../../cli/src/config/env_write.rs)、[独立锁](../../../cli/src/env/workspace/sealing.rs) | `two_processes_cannot_commit_the_same_stale_snapshot` 拒绝过期写入。`workspace_seal_shares_one_lock_across_sources_and_calling_directories` 跨目录共享 seal 锁 | 保留 seal 互斥，另测普通锁切换、超时、迁移中断和强制覆盖 |
+| F16 [普通锁](../../../cli/src/config/write.rs)、[独立锁](../../../cli/src/env/workspace/sealing.rs) | `two_processes_cannot_commit_the_same_stale_snapshot` 拒绝过期写入。`workspace_seal_shares_one_lock_across_sources_and_calling_directories` 跨目录共享 seal 锁 | 保留 seal 互斥，另测普通锁切换、超时、迁移中断和强制覆盖 |
 | F17 [代理发布](../../../cli/src/env/proxy.rs) | `proxy_install_rolls_back_every_failed_write_including_visible_replacements` 逐次注入写失败。`proxy_rollback_preserves_concurrent_edits_and_reports_incomplete_restore` 保留并发编辑 | 报错回滚与中断重启分别验收，另测授权变化后拒绝启动 |
 | F18 [App 恢复](../../../core/src/runtime/action_executor/inspection.rs)、[私有文件](../../../cli/src/apps/secret_files/tests.rs) | `private_recovery_preserves_a_damaged_ordinary_journal_for_reinspection` 在私有 receipt 写失败后合成损坏的普通日志。计划不改两份日志和目标，回滚移除新建的私有文件后复查才报普通日志解析失败。`disabling_auto_keeps_ownership_and_missing_key_blocks_mutation` 覆盖指纹密钥缺失 | [维护检查](../../../cli/src/maintenance/mod.rs) 静态只检查旧服务，尚未分领域报告日志。[迁移](../../../cli/src/state.rs) 须保留恢复依赖 |
 | F18 [普通 App](../../../core/src/runtime/planner/tests/app_recovery.rs)、[Shell](../../../tests/cli_dispatch.rs)、[Sys](../../../core/src/runtime/planner/tests/sys.rs) | `backup_install_receipt_failure_recovers_the_original_file` 恢复原文件。`shell_recovery_reports_rollback_and_committed_cleanup_without_reversing_committed_content` 区分回滚和清理。`committed_sys_file_recovery_verifies_final_resource_after_cleanup` 复查最终资源 | 保留用户修改和权限检查，另验未来格式与跨领域失败隔离 |
@@ -151,6 +151,16 @@ SHINE_TEST_V2142=/path/to/old/target/debug/shine cargo test --locked --target-di
 
 该对照使用 macOS 的真实本地程序、合成安装副本和合成后端。
 原生 Windows、Linux 和真实密钥仍需另行验收。禁止仅替换 manifest 或二进制来实施迁移或降级。
+
+## 阶段 7 的配置写入回归对照
+
+基线脚本保留旧版旁锁观察。当前版本使用[运行时配置锁](../decisions/0223-runtime-configuration-lock.md)。
+
+- [配置写入测试](../../../cli/src/config/write.rs)在持有用户配置锁时写项目，验证超时、换运行时、释放后重试及取消期间的保护。
+- [真实 CLI](../../../tests/cli_dispatch.rs)核对项目初始化、旧锁保留和自卸载最终等待。
+  [Env 竞争测试](../../../tests/env_configuration.rs)在加密阻塞期间提交其他目标，再让两个旧快照竞争。
+- [迁移中断测试](../../../cli/src/state.rs)在删除缓存和各次发布后独立探测配置锁，分别注入错误和退出，再由新进程重试。
+  同时保留普通 seal 互斥、代理启动复查、Git 和服务查询期间的锁探针。
 
 ## 证据范围
 

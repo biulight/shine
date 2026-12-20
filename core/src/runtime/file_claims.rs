@@ -43,12 +43,15 @@ const LIFECYCLE_FILES: &[&str] = &[
     "app-secret-fingerprint.key",
 ];
 
+/// Shared by all cooperating configuration writers in one runtime.
+pub const CONFIG_WRITE_LOCK: &str = "config-write.lock";
+
 const OTHER_CONTROL_ENTRIES: &[&str] = &[
     super::operation_lock::APP_LOCK,
     super::operation_lock::SHELL_LOCK,
     super::operation_lock::SYS_LOCK,
     "config.toml",
-    "config-write.lock",
+    CONFIG_WRITE_LOCK,
     "env.toml",
     ".config.toml.shine.lock",
     "shine.env.toml",

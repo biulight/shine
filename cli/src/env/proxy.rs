@@ -870,7 +870,7 @@ mod tests {
             fs::write(&project, "# original\n").unwrap();
             let locks = [
                 state.join("proxy-lifecycle.lock"),
-                state.join(".config.toml.shine.lock"),
+                state.join("config-write.lock"),
             ];
             let check_locks = |held: bool| {
                 for path in &locks {
@@ -1001,7 +1001,7 @@ mod tests {
             error.to_string().contains("proxy target changed"),
             "{error:#}"
         );
-        for name in ["proxy-lifecycle.lock", ".config.toml.shine.lock"] {
+        for name in ["proxy-lifecycle.lock", "config-write.lock"] {
             let file = fs::File::options()
                 .read(true)
                 .write(true)
@@ -1825,20 +1825,7 @@ mod tests {
         ]
     }
 
-    fn link_directory(target: &Path, link: &Path) {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).unwrap();
-        #[cfg(windows)]
-        {
-            let out = std::process::Command::new("cmd.exe")
-                .args(["/d", "/c", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-        }
-    }
+    use crate::test_support::link_directory;
 
     #[tokio::test]
     async fn f02_proxy_bin_respects_the_volumes_case_behavior() {
@@ -2241,7 +2228,7 @@ mod tests {
                     lifecycle
                         .try_lock()
                         .expect("lifecycle held during confirmation");
-                    let rules = open(".config.toml.shine.lock");
+                    let rules = open("config-write.lock");
                     rules
                         .try_lock()
                         .expect("configuration held during confirmation");
@@ -2375,7 +2362,7 @@ mod tests {
     async fn f02_proxy_rejects_replaced_locks_before_mutation() {
         use std::fs;
         let root = crate::test_support::make_temp_dir("shine-proxy-stale-lock").await;
-        for name in ["proxy-lifecycle.lock", ".config.toml.shine.lock"] {
+        for name in ["proxy-lifecycle.lock", "config-write.lock"] {
             let config = uninstall_fixture(&root.join(name)).await;
             let paths = proxy_files(&config);
             let before = capture_files(&paths).await.unwrap();
@@ -2543,7 +2530,7 @@ mod tests {
         let dir = crate::test_support::make_temp_dir("shine-proxy-uninstall-race").await;
         let config = uninstall_fixture(&dir).await;
         let state_before = proxy_state_bytes(&config).await;
-        let guard = crate::config::env_write::lock_target(config.config_path())
+        let guard = crate::config::lock_runtime(config.shine_dir())
             .await
             .unwrap();
         let mut uninstall = Box::pin(uninstall_for_platform(&config, "demo", true));

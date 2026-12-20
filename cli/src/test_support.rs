@@ -11,6 +11,33 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+#[cfg(test)]
+pub(crate) fn link_directory(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn redirect_directory(link: &Path, target: &Path) {
+    // A Windows junction can move independently of open files below its target.
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+    link_directory(target, link);
+    assert_eq!(link.canonicalize().unwrap(), target.canonicalize().unwrap());
+}
+
 /// Creates and returns a uniquely-named temp directory under the OS temp dir.
 ///
 /// `prefix` should identify the calling module (e.g. `"shine-fileops"`) so

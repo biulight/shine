@@ -13,7 +13,9 @@ mod identity;
 mod load;
 mod save;
 mod write;
-pub(crate) use write::{ConfigTarget, ConfigWriteGuard};
+#[cfg(test)]
+pub(crate) use write::lock_runtime;
+pub(crate) use write::{ConfigTarget, ConfigWriteGuard, RuntimeWriteGuard};
 
 pub use discovery::anchor_path_overrides;
 pub(crate) use discovery::{

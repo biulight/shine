@@ -665,7 +665,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let writer = super::super::env_write::lock_target(&path).await.unwrap();
+            let writer = super::super::lock_runtime(&state).await.unwrap();
             let load = Config::load_or_init();
             tokio::pin!(load);
             assert!(
@@ -1062,7 +1062,9 @@ mod tests {
         let _environment = super::super::test_util::isolated_runtime(&dir);
         std::env::set_current_dir(&dir).unwrap();
         let path = dir.join(PROJECT_CONFIG_FILE);
-        let lock = super::super::env_write::lock_target(&path).await.unwrap();
+        let lock = super::super::lock_runtime(&dir.join("state"))
+            .await
+            .unwrap();
         let init = Config::init_current_dir_config();
         tokio::pin!(init);
         assert!(
@@ -1087,7 +1089,9 @@ mod tests {
         let environment = super::super::test_util::isolated_runtime(&root);
         std::env::set_current_dir(&project).unwrap();
         let path = project.join(PROJECT_CONFIG_FILE);
-        let lock = super::super::write::lock_target(&path).await.unwrap();
+        let lock = super::super::lock_runtime(&root.join("state"))
+            .await
+            .unwrap();
         let mut init = Box::pin(Config::init_current_dir_config());
         // The first poll has performed discovery and is waiting for the held lock.
         std::future::poll_fn(|cx| {
@@ -1101,7 +1105,8 @@ mod tests {
         drop(lock);
         assert!(format!("{:#}", init.await.unwrap_err()).contains("already exists"));
         assert!(!path.exists());
-        assert!(!root.join("state").exists());
+        assert!(!project.join(".shine.config.toml.shine.lock").exists());
+        assert!(!root.join("state/config.toml").exists());
         drop(environment);
         fs::remove_dir_all(root).await.unwrap();
     }

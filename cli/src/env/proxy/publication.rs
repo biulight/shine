@@ -47,7 +47,7 @@ async fn grant(
         },
         None,
         |_| {
-            for name in ["proxy-lifecycle.lock", ".config.toml.shine.lock"] {
+            for name in ["proxy-lifecycle.lock", "config-write.lock"] {
                 fs::File::options()
                     .read(true)
                     .write(true)
@@ -181,6 +181,26 @@ async fn f17_proxy_migration_only_claims_recorded_legacy_members() {
     fs::remove_file(&absent).unwrap();
     grant(&root, "b.exe", |_, _| Ok(())).await.unwrap();
     assert_eq!(probe(&root, false).await.unwrap(), root.join("b.exe"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn f16_proxy_grant_rechecks_the_journal_before_publishing_user_rules() {
+    let root = crate::test_support::make_temp_dir("shine-f16-grant").await;
+    setup(&root, "bound").await;
+    let before = images(&root).await;
+    let journal = root.join(".shine-overlay-clone-switch.json");
+    let error = grant(&root, "b.exe", |path, after| {
+        if !after && path == root.join("config.toml") {
+            fs::write(&journal, "pending")?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("shine preset pull"));
+    assert!(images(&root).await == before);
+    assert_eq!(fs::read(journal).unwrap(), b"pending");
     fs::remove_dir_all(root).unwrap();
 }
 

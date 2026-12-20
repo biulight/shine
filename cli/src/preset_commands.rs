@@ -170,6 +170,7 @@ async fn handle_link(
     let expanded = PathBuf::from(expanded);
 
     if create {
+        config.user_write_target()?;
         config.check_manual_directory(&expanded).with_context(|| {
             format!(
                 "creating directory: {}",
@@ -217,10 +218,6 @@ async fn handle_link(
     absolute
         .to_str()
         .context("resolved preset source path is not valid UTF-8")?;
-
-    if matches!(kind, LinkKind::Overlay) {
-        config::validate_env_override_file(&absolute.join("shine.env.toml")).await?;
-    }
 
     let wanted_mode = if live {
         config::ExternalShellMode::Live
@@ -352,6 +349,7 @@ async fn handle_overlay_link_git(
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty());
 
+    let settings = config.user_write_target()?;
     let mirror = config.shine_dir().join("overlay");
     let existing = !std::fs::symlink_metadata(&mirror)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
@@ -377,7 +375,16 @@ async fn handle_overlay_link_git(
         .context("managed overlay switch failed; check the previous checkout and settings")?;
     } else {
         // Preserve the first-clone retry contract when no previous source exists.
-        updated.save().await?;
+        let guard = settings.lock().await?;
+        updated
+            .save_locked_checked(&guard, move || {
+                anyhow::ensure!(
+                    !Config::managed_overlay_present(&mirror)?,
+                    "overlay appeared before saving; retry the command"
+                );
+                Ok(())
+            })
+            .await?;
     }
     println!(
         "{}",
@@ -590,7 +597,7 @@ mod tests {
             .await
             .unwrap();
         std::os::unix::fs::symlink(&safe, &alias).unwrap();
-        let lock = crate::config::env_write::lock_target(&config.global_config_path())
+        let lock = crate::config::lock_runtime(config.shine_dir())
             .await
             .unwrap();
         let export = handle_preset_export(&config, Some(alias.clone()), true);
@@ -815,6 +822,60 @@ mod tests {
     }
 
     #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn f16_source_link_rechecks_inputs_after_configuration_contention() {
+        for change in ["directory", "env", "journal", "checkout"] {
+            let root = make_temp_dir().await;
+            let state = root.join("state");
+            let source = root.join("manual");
+            fs::create_dir(&source).await.unwrap();
+            let config = config_in(&state);
+            let blocker = crate::config::lock_runtime(&state).await.unwrap();
+            let link = async {
+                match change {
+                    "checkout" => {
+                        handle_overlay_link_git(
+                            &config,
+                            source.to_string_lossy().into_owned(),
+                            None,
+                        )
+                        .await
+                    }
+                    "env" => {
+                        handle_link(&config, source.clone(), false, LinkKind::Overlay, false).await
+                    }
+                    _ => handle_preset_link(&config, source.clone(), false, false).await,
+                }
+            };
+            tokio::pin!(link);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(150), &mut link)
+                    .await
+                    .is_err()
+            );
+            match change {
+                "directory" => {
+                    fs::rename(&source, root.join("previous")).await.unwrap();
+                    fs::create_dir(&source).await.unwrap();
+                }
+                "env" => fs::write(source.join("shine.env.toml"), "KEY='new'")
+                    .await
+                    .unwrap(),
+                "journal" => fs::write(state.join(".shine-overlay-clone-switch.json"), "pending")
+                    .await
+                    .unwrap(),
+                _ => fs::create_dir(state.join("overlay")).await.unwrap(),
+            }
+            drop(blocker);
+            let result = link.await;
+            assert!(
+                result.is_err() && !config.config_path().exists(),
+                "{change}: {result:?}"
+            );
+            fs::remove_dir_all(&root).await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn overlay_link_rejects_invalid_env_without_saving_link() {
         let _guard = env_lock();

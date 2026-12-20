@@ -28,6 +28,18 @@ pub async fn upgrade_to_release(
     channel: ReleaseChannel,
     force_install: bool,
 ) -> Result<UpgradeResult> {
+    crate::self_install::upgrade_paths(config)?;
+    let installation = crate::self_install::lock_installation(config).await?;
+    upgrade_to_release_locked(config, channel, force_install, &installation).await
+}
+
+pub(crate) async fn upgrade_to_release_locked(
+    config: &Config,
+    channel: ReleaseChannel,
+    force_install: bool,
+    installation: &crate::self_install::InstallLock,
+) -> Result<UpgradeResult> {
+    installation.verify()?;
     let (program, sync) = crate::self_install::upgrade_paths(config)?;
     let original = native::path_identity(&program.resolved)?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
@@ -39,6 +51,7 @@ pub async fn upgrade_to_release(
     let (asset, latest) = match channel {
         ReleaseChannel::Stable => {
             let (latest, release) = stable_upgrade_release().await?;
+            installation.verify()?;
             let now_secs = unix_timestamp_now()?;
             let cache_path = config.shine_dir().join(super::UPDATE_CACHE_FILE);
             super::store_cache_if_possible(&cache_path, &latest, now_secs).await;
@@ -57,6 +70,7 @@ pub async fn upgrade_to_release(
         }
         ReleaseChannel::Preview => {
             let release = fetch_release(channel).await?;
+            installation.verify()?;
             if preview_release_matches_commit(&release, version::preview_commit()) {
                 return Ok(UpgradeResult::AlreadyUpToDate {
                     channel,
@@ -69,6 +83,7 @@ pub async fn upgrade_to_release(
 
     let archive_bytes =
         super::download::release_archive(&asset.download_url, &asset.release_tag).await?;
+    installation.verify()?;
     program.verify()?;
     anyhow::ensure!(
         native::path_identity(&program.resolved)? == original,
@@ -80,8 +95,10 @@ pub async fn upgrade_to_release(
         &program,
         sync.as_ref(),
         platform::current_executable_name(),
+        || installation.verify(),
     )
     .await?;
+    installation.verify()?;
 
     if let Some(latest) = &latest {
         let now_secs = unix_timestamp_now()?;
@@ -104,9 +121,11 @@ async fn install_downloaded_archive(
     program: &OutputPath,
     sync: Option<&OutputPath>,
     binary_name: &str,
+    verify_installation: impl Fn() -> Result<()>,
 ) -> Result<String> {
     let extracted = extract_binary_from_archive(archive_bytes, binary_name)?;
     let verify = || -> Result<()> {
+        verify_installation()?;
         program.verify()?;
         if let Some(copy) = sync {
             copy.verify()?;
@@ -127,7 +146,7 @@ async fn install_downloaded_archive(
     let version = staged_binary_version(stage.path()).await?;
     verify()?;
     stage.verify()?;
-    replace_current_binary(program, &stage, original)?;
+    replace_current_binary(program, &stage, original, verify_installation)?;
     Ok(version)
 }
 
@@ -135,6 +154,7 @@ fn replace_current_binary(
     program: &OutputPath,
     stage: &StagedProgram,
     original: native::Identity,
+    verify_installation: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let current_exe = &program.resolved;
     let backup = program.sibling(format!(".shine-backup-{}", uuid::Uuid::new_v4()).as_ref())?;
@@ -143,6 +163,7 @@ fn replace_current_binary(
         native::path_identity(current_exe)? == original,
         "current program changed before upgrade; retry"
     );
+    verify_installation()?;
     match native::publish_new(current_exe, backup_path) {
         Ok(()) => {}
         Err(err)
@@ -179,7 +200,7 @@ fn replace_current_binary(
             native::path_identity(backup_path)? == original,
             "upgrade backup changed"
         );
-        Ok(())
+        verify_installation()
     };
     let publish = || -> Result<()> {
         verify_backup()?;
@@ -197,7 +218,12 @@ fn replace_current_binary(
             ))),
         };
     }
-    verify_backup()?;
+    verify_backup().with_context(|| {
+        format!(
+            "upgrade already published; inspect backup {}",
+            escape_controls(&backup_path.display().to_string())
+        )
+    })?;
     let _ = std::fs::remove_file(backup_path);
     Ok(())
 }
@@ -354,7 +380,7 @@ mod tests {
             current,
         )
         .context("failed to stage upgrade binary")?;
-        install_downloaded_archive(archive, &output, None, name).await
+        install_downloaded_archive(archive, &output, None, name, || Ok(())).await
     }
     fn archive_with_file(name: &str, content: &[u8]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -368,6 +394,76 @@ mod tests {
             .expect("archive entry should be written");
         let encoder = builder.into_inner().expect("archive should finish");
         encoder.finish().expect("gzip should finish")
+    }
+
+    #[cfg(unix)]
+    async fn interrupted_upgrade(swap_runtime: bool) {
+        let root = crate::test_support::make_temp_dir("shine-upgrade-identity").await;
+        let state = root.join("state");
+        let current = root.join("program/shine");
+        let config = Config::new_for_test(&state);
+        crate::self_install::handle_self_install(config.clone(), Some(current.clone()))
+            .await
+            .unwrap();
+        let before = native::path_identity(&current).unwrap();
+        let receipt = fs::read(state.join("self-installed.json")).await.unwrap();
+        let program = OutputPath::new(&state, &current).unwrap();
+        let lock = crate::self_install::lock_installation(&config)
+            .await
+            .unwrap();
+        let change = if swap_runtime {
+            "mv state previous && mkdir state && cp previous/config.toml state/ && mv previous/self-install.lock state/"
+        } else {
+            "mv state/self-install.lock old-lock && touch state/self-install.lock"
+        };
+        let probe = format!(
+            r#"#!/bin/sh
+set -e
+cd "$(dirname "$0")/.."
+{change}
+touch probed
+echo 'shine 1.2.3'
+"#
+        );
+        let archive = archive_with_file("shine", probe.as_bytes());
+        let result =
+            install_downloaded_archive(&archive, &program, None, "shine", || lock.verify()).await;
+        assert!(root.join("probed").is_file(), "{result:?}");
+        assert!(
+            native::path_identity(&current).unwrap() == before,
+            "replaced program: {result:?}"
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("changed"));
+        assert_eq!(
+            std::fs::read_dir(current.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        let owner = if swap_runtime {
+            assert!(!state.join("self-installed.json").exists());
+            root.join("previous")
+        } else {
+            state
+        };
+        assert_eq!(
+            fs::read(owner.join("self-installed.json")).await.unwrap(),
+            receipt
+        );
+        drop(lock);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f16_upgrade_rechecks_runtime_after_probe() {
+        interrupted_upgrade(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f16_upgrade_rechecks_install_lock_after_probe() {
+        interrupted_upgrade(false).await;
     }
 
     #[cfg(unix)]
@@ -394,7 +490,7 @@ ln -s overlay link
 echo 'shine 1.2.3'
 "#,
         );
-        let error = install_downloaded_archive(&archive, &program, None, name)
+        let error = install_downloaded_archive(&archive, &program, None, name, || Ok(()))
             .await
             .unwrap_err();
         assert!(
@@ -405,6 +501,45 @@ echo 'shine 1.2.3'
         assert_eq!(fs::read(mirror.join(name)).await.unwrap(), b"untouched");
         assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 1);
         fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn f16_upgrade_preserves_backup_if_install_lock_is_lost_after_moving_program() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-upgrade-lost-lock").await;
+        let state = root.join("state");
+        let installation = crate::self_install::lock_installation(&Config::new_for_test(&state))
+            .await
+            .unwrap();
+        let current = root.join("shine");
+        fs::write(&current, b"original").unwrap();
+        let program = OutputPath::new(&state, &current).unwrap();
+        let original = native::path_identity(&current).unwrap();
+        let stage =
+            StagedProgram::stage(&program, ".test-", b"candidate".as_slice(), 0o755).unwrap();
+        let error = replace_current_binary(&program, &stage, original, || {
+            if !current.exists() && !state.join("held").exists() {
+                let entry = state.join("self-install.lock");
+                fs::rename(&entry, state.join("held"))?;
+                fs::write(entry, "")?;
+            }
+            installation.verify()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("inspect backup"), "{error:#}");
+        assert!(!current.exists());
+        let backup = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".shine-backup-")
+            })
+            .unwrap();
+        assert!(native::path_identity(&backup.path()).unwrap() == original);
+        drop((stage, installation));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -419,7 +554,7 @@ echo 'shine 1.2.3'
         let path = stage.path().to_owned();
         std::fs::rename(&path, root.join("saved")).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
-        let error = replace_current_binary(&program, &stage, original).unwrap_err();
+        let error = replace_current_binary(&program, &stage, original, || Ok(())).unwrap_err();
         assert!(
             format!("{error:#}").contains("original binary has been restored"),
             "{error:#}"

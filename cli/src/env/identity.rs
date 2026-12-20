@@ -48,6 +48,7 @@ pub async fn handle_phone_identity_init(
         !config.is_project_config(),
         "phone pairing requires user settings"
     );
+    let settings = config.user_write_target()?;
     if recipient_type == PhoneRecipientType::Tag {
         crate::secret::preflight_age().await?;
     }
@@ -85,6 +86,7 @@ pub async fn handle_phone_identity_init(
             toml::Value::String(identity_value.to_owned()),
         )
     };
+    settings.verify().map_err(|_| recovery("save changes to"))?;
     let mut global = Config::load_global_runtime_for_dry_run()
         .await
         .map_err(|_| recovery("reload"))?;
@@ -93,10 +95,13 @@ pub async fn handle_phone_identity_init(
         &result.identity_path,
         identity_value.to_owned(),
     );
-    global
-        .save()
-        .await
-        .map_err(|_| recovery("save changes to"))?;
+    // Merge the fresh identity list only into the originally selected runtime.
+    async {
+        let guard = settings.lock().await?;
+        global.save_locked(&guard).await
+    }
+    .await
+    .map_err(|_| recovery("save changes to"))?;
 
     println!(
         "{}",

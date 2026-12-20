@@ -1,5 +1,47 @@
 # Lessons Learned
 
+## 2026-12-20 — Isolate directory replacement from lock replacement
+
+After Git reset or binary copy, a final configuration check can report failure
+after the wrong mirror was cleaned or another installation received a receipt.
+Check the intermediate artifacts too. To exercise the directory check alone,
+put identical settings at the old path and move the original locked file there.
+On Windows, redirect a junction instead of renaming a parent with open
+descendants. Check that the alias reached the replacement and that the
+operation rejected the intended identity. In a separate case, replace only
+the lock. Queue the receipt behind a busy worker to exercise its own
+publication check.
+
+For self-upgrade, replace the lock during the staged version probe. The
+original program must keep its identity and receipt. Repeat after moving it
+to the backup path. Rollback and cleanup also need the installation lock,
+so preserve the backup for inspection when that lock has changed.
+
+## 2026-12-20 — Exercise both sides of a mirror switch
+
+A blocked configuration lock can stop a rebind before the clone. This does
+not exercise rollback. Introduce the failure after publication, then check
+the original checkout, local edits and journal retirement. Losing the App
+lock at the same point must leave the journal and both checkouts for a new
+owner. Check the same condition after the link has been saved. Separately stop
+the writer there and try proxy edits and self-installation before offline
+recovery. Even a legitimate change to an unrelated user field invalidates
+the switch's original digest.
+
+## 2026-12-20 — Recheck a source before saving its link
+
+An unchanged user file can hide replacement of a manual directory or a changed
+mirror switch record. Checking the record only at retirement reports a conflict
+after the new selection is already on disk. Check source evidence inside the
+guarded save, then assert both the diagnostic and the original user bytes.
+
+## 2026-12-20 — Preflight the lock as an output
+
+An external project can pass destination checks while a dangling `R/overlay`
+link points to the missing `R/config-write.lock`. A regular-file check alone
+accepts that missing path. Apply the runtime output policy to the
+[lock](decisions/0223-runtime-configuration-lock.md) itself before creating it.
+
 ## 2026-12-20 — Interrupt migration at each publication
 
 An unchanged schema does not tell which project or Workspace edits reached
@@ -57,8 +99,8 @@ Check the same destination through App and managed Sys plans. Their file claims
 matched exact names, so protecting a Sys owner file still allowed a preset to
 occupy its missing parent. Keep a normal Sys initialization as a positive control.
 
-Editing a manual Overlay leaves a persistent configuration lock beside the Env
-file. Exporting it as an asset made the destination guard reject an otherwise
+An older Shine version can leave a persistent configuration lock beside a manual
+Overlay Env file. Exporting it as an asset made the destination guard reject an otherwise
 valid export. Test the edit and export together and retain ordinary assets
 such as `bun.lock`.
 
@@ -862,7 +904,7 @@ Use the pipeline status to distinguish valid empty files from failed or partial 
 ## 2026-12-12 — Serialize first-run configuration creation
 
 Concurrent `shell list` processes treated another process's first save as a stale edit.
-After observing a missing global config, recheck under the target lock. Prepare runtime
+After observing a missing global config, recheck under the runtime configuration lock. Prepare runtime
 directories before publishing defaults so a blocked directory leaves no new config.
 If another writer wins, reload its settings and resolve project overrides, preset paths and
 environment layers again. Ordinary edits still require the original snapshot.
@@ -1169,7 +1211,7 @@ the normalized key, since two Unix names can normalize to one entry before migra
 
 ## 2026-11-30 — Bind create-only writes and overlay reads to their original selection
 
-Project initialization can race another creator after ancestor discovery. Hold the target lock and
+Project initialization can race another creator after ancestor discovery. Hold the runtime configuration lock and
 publish a complete private project file with create-only semantics. Ordinary configuration saves
 use atomic replacement, including the first global save on filesystems without hard links.
 During export, keep the selected overlay directory open through enumeration and reads. An

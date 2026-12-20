@@ -36,9 +36,9 @@ fn config_digest(input: &ConfigInput) -> Option<String> {
     input.contents.as_ref().map(|s| sha256_hex(s.as_bytes()))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Switch {
+pub(crate) struct Switch {
     id: uuid::Uuid,
     parent: Identity,
     previous: Option<Identity>,
@@ -113,24 +113,50 @@ impl Switch {
         Ok(())
     }
 
-    pub(super) fn finish_published(&self, state: &Path, root: &Dir) -> Result<()> {
+    pub(crate) fn check_save(&self, state: &Path) -> Result<()> {
+        let root = Dir::open_ambient_dir(state, cap_std::ambient_authority())?;
+        self.verify_published(state, &root)
+    }
+
+    fn verify_published(&self, state: &Path, root: &Dir) -> Result<()> {
         ensure!(
             observe(root, "overlay")? == Some(self.incoming)
                 && observe(root, &self.backup())? == self.previous
                 && observe(root, &self.stage())?.is_none(),
             CONFLICT
         );
-        self.finish(state)
+        self.verify(state)
     }
 
-    fn finish(&self, state: &Path) -> Result<()> {
+    pub(super) fn finish_published(
+        &self,
+        state: &Path,
+        root: &Dir,
+        verify_owner: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.verify_published(state, root)?;
+        Self::retire(state, verify_owner)
+    }
+
+    fn finish(&self, state: &Path, verify_owner: impl Fn() -> Result<()>) -> Result<()> {
         self.verify(state)?;
+        Self::retire(state, verify_owner)
+    }
+
+    fn retire(state: &Path, verify_owner: impl Fn() -> Result<()>) -> Result<()> {
+        verify_owner()?;
         std::fs::remove_file(state.join(JOURNAL)).context("retiring managed overlay switch")
     }
 
     // Every intermediate state is safe to retry, including another interruption
     // between parking the new checkout and restoring the previous one.
-    pub(super) async fn restore(&self, state: &Path, root: &Dir) -> Result<()> {
+    pub(super) async fn restore(
+        &self,
+        state: &Path,
+        root: &Dir,
+        verify_owner: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        verify_owner()?;
         self.verify(state)?;
         let input = ConfigInput::capture(&state.join("config.toml")).await?;
         ensure!(self.before == config_digest(&input), CONFLICT);
@@ -138,10 +164,11 @@ impl Switch {
         let staged = observe(root, &self.stage())?;
         let retired = observe(root, &self.backup())?;
         if live == self.previous && retired.is_none() && staged == Some(self.incoming) {
-            return self.finish(state);
+            return self.finish(state, verify_owner);
         }
         ensure!(retired == self.previous, CONFLICT);
         if live == Some(self.incoming) && staged.is_none() {
+            verify_owner()?;
             publish_clone(root, "overlay", self.stage().as_ref())?;
             #[cfg(test)]
             super::tests::pause_switch(state, "parked");
@@ -150,6 +177,7 @@ impl Switch {
         }
         if self.previous.is_some() {
             ensure!(observe(root, &self.backup())? == self.previous, CONFLICT);
+            verify_owner()?;
             publish_clone(root, &self.backup(), "overlay".as_ref())?;
             #[cfg(test)]
             super::tests::pause_switch(state, "restored");
@@ -159,7 +187,7 @@ impl Switch {
                 && observe(root, &self.stage())? == Some(self.incoming),
             CONFLICT
         );
-        self.finish(state)
+        self.finish(state, verify_owner)
     }
 }
 
@@ -196,7 +224,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
         if std::env::var("SHINE_TEST_SWITCH_PHASE").as_deref() == Ok("changed-head") {
             let probe = std::fs::File::options()
                 .write(true)
-                .open(state.join(".config.toml.shine.lock"))
+                .open(state.join("config-write.lock"))
                 .unwrap();
             probe
                 .try_lock()
@@ -213,7 +241,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
     if let Some((dir, evidence)) = published {
         ensure!(local_source_evidence(dir)? == evidence, CONFLICT);
         guard.verify()?;
-        switch.finish_published(state, &root)?;
+        switch.finish_published(state, &root, || guard.verify())?;
         println!(
             "Verified the published managed overlay. Review development trust for affected targets."
         );
@@ -227,7 +255,7 @@ pub(crate) async fn recover(config: &Config) -> Result<bool> {
         binding::check_consumers(&state.join("overlay")).await?;
         guard.verify()?;
         input.verify_sync()?;
-        switch.restore(state, &root).await?;
+        switch.restore(state, &root, || guard.verify()).await?;
         println!(
             "Restored the previous overlay selection. Unused clone preserved at {}",
             escape_controls(&state.join(switch.stage()).display().to_string())
