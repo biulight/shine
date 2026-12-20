@@ -1,5 +1,7 @@
 //! Observation-only recovery orchestration and resource assessments.
 use super::*;
+use crate::runtime::inspection::RecoverySnapshot;
+use crate::runtime::shell::load_shell_manifest_receipts;
 mod cache;
 mod launcher;
 mod profile;
@@ -19,11 +21,15 @@ struct RecoveryReview<'a> {
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_shell_operation_recovery_from_journal(
         &self,
-        journal: ShellOperationJournalV1,
-        journal_bytes: Vec<u8>,
-    ) -> Result<PlanV1> {
-        let mut manifest =
-            load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        journal: &ShellOperationJournalV1,
+        journal_bytes: &[u8],
+    ) -> Result<RecoverySnapshot<ShellManifest>> {
+        let (original, manifest_bytes) =
+            load_shell_manifest_receipts(self.host(), &self.context().shine_dir)
+                .await
+                .map_err(crate::runtime::inspection::manifest_diagnostic("shell"))?;
+        // Project shared receipts for planning only. Apply must start from the original.
+        let mut manifest = std::borrow::Cow::Borrowed(&original);
         let mut shared_receipts_to_restore = BTreeSet::new();
         let mut projected_previous_receipt_targets = BTreeSet::new();
         let mut shared_receipt_conflicts = BTreeSet::new();
@@ -39,7 +45,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         }
                     } else if shell_removal_receipts_match_previous(&manifest, receipts) {
                     } else if shell_removal_receipts_match_missing(&manifest, receipts) {
-                        restore_shell_removed_receipts(&mut manifest, receipts)?;
+                        restore_shell_removed_receipts(manifest.to_mut(), receipts)?;
                         projected_previous_receipt_targets
                             .extend(receipts.iter().map(|receipt| receipt.target.clone()));
                         shared_receipts_to_restore.insert(action.action_id.clone());
@@ -74,8 +80,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         receipt_removals,
                         legacy_targets,
                     ) {
-                        restore_shell_previous_receipts(&mut manifest, receipt_transitions)?;
-                        restore_shell_removed_receipts(&mut manifest, receipt_removals)?;
+                        restore_shell_previous_receipts(manifest.to_mut(), receipt_transitions)?;
+                        restore_shell_removed_receipts(manifest.to_mut(), receipt_removals)?;
                         projected_previous_receipt_targets.extend(
                             receipt_transitions
                                 .iter()
@@ -104,7 +110,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         }
                     } else if shell_receipts_match_previous(&manifest, receipts) {
                     } else if shell_receipts_match_desired(&manifest, receipts) {
-                        restore_shell_previous_receipts(&mut manifest, receipts)?;
+                        restore_shell_previous_receipts(manifest.to_mut(), receipts)?;
                         projected_previous_receipt_targets
                             .extend(receipts.iter().map(|receipt| receipt.target.clone()));
                         shared_receipts_to_restore.insert(action.action_id.clone());
@@ -114,19 +120,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        let manifest_bytes = match self
-            .host()
-            .read(&self.context().shine_dir.join("shell-manifest.toml"))
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) if error.is_not_found() => b"missing".to_vec(),
-            Err(error) => return Err(error.into_anyhow("reading Shell recovery manifest")),
-        };
         let mut state = SnapshotDigestV1::builder("state:shell-recovery");
         state.add_observation("operation", PlanOperationV1::ShellRecovery.as_str())?;
-        state.add_observation("journal", &journal_bytes)?;
-        state.add_observation("shell-manifest", &manifest_bytes)?;
+        state.add_observation("journal", journal_bytes)?;
+        state.add_observation(
+            "shell-manifest",
+            manifest_bytes.as_deref().unwrap_or(b"missing"),
+        )?;
         let mut required = PermissionSetV1::new([PermissionV1::Filesystem {
             access: FilesystemAccessV1::Remove,
             path: review_path(
@@ -155,7 +155,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             let mut review = RecoveryReview {
                 manifest: &manifest,
-                journal: &journal,
+                journal,
                 state: &mut state,
                 required: &mut required,
                 shared_receipts_to_restore: &shared_receipts_to_restore,
@@ -229,7 +229,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }),
         );
         let preset = self.presets().lifecycle_digest_v1()?;
-        Ok(PlanV1::new(
+        let plan = PlanV1::new(
             PlanOperationV1::ShellRecovery,
             PlanInputsV1 {
                 preset,
@@ -239,6 +239,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             required.clone(),
             &required,
             std::iter::empty::<String>(),
-        ))
+        );
+        Ok(RecoverySnapshot {
+            plan,
+            manifest: original,
+            manifest_bytes,
+        })
     }
 }

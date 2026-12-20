@@ -8,7 +8,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         _manifest: &mut AppManifest,
         _action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::CreateManagedFile {
             destination,
             desired_hash,
@@ -18,7 +18,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             unreachable!("recovery dispatcher selects CreateManagedFile");
         };
         match observe_recovery_file(self.host(), destination).await? {
-            RecoveryFileObservation::Missing => {}
+            RecoveryFileObservation::Missing => return Ok(AppRecoveryEffect::AlreadyRestored),
             RecoveryFileObservation::Regular(bytes, _) if hash_content(&bytes) == *desired_hash => {
                 remove_app_managed_path(
                     &self.io(),
@@ -34,7 +34,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 )
             }
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }
 
@@ -44,7 +44,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         _manifest: &mut AppManifest,
         _action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::CreateManagedFileWithBackup {
             destination,
             backup,
@@ -60,7 +60,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let assessment =
             assess_backup_recovery(&current, &backup_current, *original_hash, *desired_hash);
         match assessment {
-            BackupRecoveryAssessment::NotStarted => {}
+            BackupRecoveryAssessment::NotStarted => return Ok(AppRecoveryEffect::AlreadyRestored),
             BackupRecoveryAssessment::Restore { remove_destination } => {
                 if remove_destination {
                     remove_app_managed_path(
@@ -84,7 +84,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "managed App destination or backup changed after the interrupted operation; recovery preserved both"
             ),
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }
 
@@ -94,7 +94,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
         _action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::UpdateManagedFile {
             destination,
             rollback,
@@ -109,7 +109,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         };
         if matching_app_receipt(manifest, action) {
             match observe_recovery_file(self.host(), rollback).await? {
-                RecoveryFileObservation::Missing => {}
+                RecoveryFileObservation::Missing => return Ok(AppRecoveryEffect::Committed),
                 RecoveryFileObservation::Regular(bytes, mode)
                     if hash_content(&bytes) == *original_hash
                         && recovery_mode_matches(mode, *original_mode) =>
@@ -128,7 +128,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     )
                 }
             }
-            return Ok(false);
+            return Ok(AppRecoveryEffect::CommittedCleanup);
         }
         let current = observe_recovery_file(self.host(), destination).await?;
         let rollback_current = observe_recovery_file(self.host(), rollback).await?;
@@ -139,7 +139,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             *desired_hash,
             *original_mode,
         ) {
-            BackupRecoveryAssessment::NotStarted => {}
+            BackupRecoveryAssessment::NotStarted => return Ok(AppRecoveryEffect::AlreadyRestored),
             BackupRecoveryAssessment::Restore { remove_destination } => {
                 if remove_destination {
                     remove_app_managed_path(
@@ -163,6 +163,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "managed App destination or rollback material changed after the interrupted update; recovery preserved both"
             ),
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }

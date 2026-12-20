@@ -227,6 +227,7 @@ pub struct ShellOperationExecutionV1 {
 pub struct ShellRecoveryReportV1 {
     pub operation_id: String,
     pub rolled_back_actions: Vec<String>,
+    pub summary: super::RecoverySummary,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -521,8 +522,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         {
             bail!(super::RecoveryIssue::PresetSource);
         }
-        self.plan_shell_operation_recovery_from_journal(journal, journal_bytes)
+        self.plan_shell_operation_recovery_from_journal(&journal, &journal_bytes)
             .await
+            .map(|snapshot| snapshot.plan)
     }
 
     pub(crate) async fn inspect_shell_operation_journal(
@@ -551,8 +553,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             applied_actions,
             receipt_committed_actions,
             recovery_plan: self
-                .plan_shell_operation_recovery_from_journal(journal, journal_bytes)
-                .await?,
+                .plan_shell_operation_recovery_from_journal(&journal, &journal_bytes)
+                .await?
+                .plan,
         }))
     }
 }

@@ -438,6 +438,21 @@ evidence, then Shell and Sys. Report each result independently. While a private 
 pending, only decode the ordinary journal. Its recovery assessment needs a fresh read after
 private recovery. No Plan or approval leaves this check.
 
+When both App journals are present, `app recover` announces private recovery first even if review
+fails. One approval covers one transaction. After private recovery succeeds, the CLI checks only
+whether the ordinary journal remains and directs the user to a new review.
+
+App and Shell execute with the journal and original receipts used for the final locked approval
+check. Parsing and fingerprinting use the same manifest bytes. Shell projects receipt changes
+on a separate copy. A change to either file at recheck stops recovery before writes.
+Private App recovery compares the full observations again. Managed JSON key restoration
+rechecks both files before merging. Recovery diagnostics omit journal and manifest excerpts
+and duplicate action identifiers.
+
+Each domain records rollback and cleanup in its execution branches. A profile retry can restore
+one file and clean up a backup for a previously restored file. The CLI reports both effects
+while the serialized V1 report retains its historical counts.
+
 `frontend/events.rs` explicitly projects each `RuntimeEvent` variant to a versioned event kind,
 execution-local sequence, optional reviewed canonical target and typed outcome. It never copies
 raw codes, details, output, labels, paths or environment values. `ProjectedObserver` forwards the

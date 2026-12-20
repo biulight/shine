@@ -197,13 +197,12 @@ pub(super) async fn apply_sys_profile_blocks(
     Ok(())
 }
 
-pub(super) async fn recover_sys_profile_blocks(
+pub(super) async fn recover_sys_profile_blocks<'a>(
     host: &impl FileSystemHost,
-    kind: &ActionKindV1,
-) -> Result<()> {
-    let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = kind else {
-        bail!("expected Sys profile block action");
-    };
+    os_id: &str,
+    files: &'a [SysProfileBlockFileV1],
+) -> Result<Vec<&'a Path>> {
+    let mut restored = Vec::new();
     for file in files.iter().rev() {
         let mode =
             match profile_recovery(host, os_id, file, SysJournalStateV1::RestoringProfile).await? {
@@ -213,7 +212,7 @@ pub(super) async fn recover_sys_profile_blocks(
                     host.remove_file(&file.destination)
                         .await
                         .map_err(|error| error.into_anyhow("removing created Sys profile"))?;
-                    continue;
+                    None
                 }
                 ProfileRecovery::Write(bytes, mode) => {
                     let template = if file.previous.is_some() {
@@ -233,6 +232,23 @@ pub(super) async fn recover_sys_profile_blocks(
                 .await
                 .map_err(|error| error.into_anyhow("restoring Sys profile mode"))?;
         }
+        restored.push(file.rollback.as_path());
     }
-    Ok(())
+    Ok(restored)
+}
+
+/// Count only backups left by earlier attempts as separate cleanup.
+pub(super) async fn cleanup_profile_backups(
+    host: &(impl FileSystemHost + PrivilegedFileSystemHost),
+    files: &[SysProfileBlockFileV1],
+    restored_now: &[&Path],
+) -> Result<bool> {
+    let mut cleaned = false;
+    for file in files {
+        if let Some(previous) = &file.previous {
+            let removed = remove_exact(host, &file.rollback, previous.content_hash, false).await?;
+            cleaned |= removed && !restored_now.contains(&file.rollback.as_path());
+        }
+    }
+    Ok(cleaned)
 }

@@ -1168,7 +1168,10 @@ async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
     restored_bytes.extend_from_slice(b"# after cleanup failure\n");
     runtime.host().put_file(&config, restored_bytes.clone());
     let retry = runtime.plan_shell_operation_recovery().await.unwrap();
-    approve_and_recover_shell(&runtime, &retry).await;
+    let report = approve_and_recover_shell(&runtime, &retry).await;
+    assert_eq!(report.summary.committed_cleanup, 0);
+    assert!(report.summary.restored_cleanup);
+    assert!(report.summary.rolled_back > 0);
     assert!(runtime.host().read(&rollback).await.is_err());
     assert_eq!(runtime.host().read(&config).await.unwrap(), restored_bytes);
     let restored = String::from_utf8(restored_bytes).unwrap();
@@ -1272,7 +1275,10 @@ async fn stage43_same_receipt_repair_needs_positive_commit_evidence() {
                 "shell_recovery_restore_previous_launcher"
             },
         );
-        approve_and_recover_shell(&runtime, &recovery).await;
+        let report = approve_and_recover_shell(&runtime, &recovery).await;
+        assert_eq!(report.rolled_back_actions.len(), 1);
+        assert_eq!(report.summary.rolled_back, usize::from(!committed));
+        assert_eq!(report.summary.committed_cleanup, usize::from(committed));
         assert_eq!(
             host.read_link(&launcher).await.unwrap(),
             if committed { current } else { old }
@@ -1551,6 +1557,53 @@ async fn external_shell_snapshot_upgrade_marker_failure_restores_previous_tree_a
     assert_eq!(restored_receipt, previous_receipt);
 }
 
+pub(super) async fn interrupted_shell_install() -> CoreRuntime<InMemoryHost> {
+    let runtime = runtime(shell_launcher_snapshot());
+    let request = shell_install_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    install_with_failing_receipt(
+        &runtime,
+        request,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await;
+    runtime
+}
+
+#[tokio::test]
+async fn f18_shell_rechecks_journal_bytes_before_recovery() {
+    let runtime = interrupted_shell_install().await;
+    let journal = shell_journal_path(&runtime);
+    let mut edited = runtime.host().read(&journal).await.unwrap();
+    edited.extend_from_slice(b"\n# refreshed during review\n");
+    let plan = runtime.plan_shell_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let guard = runtime.host().acquire_privileged_operation().await.unwrap();
+    let pending = runtime.recover_shell_operation_approved(&approval);
+    tokio::pin!(pending);
+    assert!(
+        crate::runtime::tests::poll_once(pending.as_mut())
+            .await
+            .is_pending()
+    );
+    runtime.host().edit_after_next_read(&journal, &edited);
+    let since = runtime.host().operations().len();
+    drop(guard);
+    assert!(pending.await.is_err());
+    assert_eq!(runtime.host().read(&journal).await.unwrap(), edited);
+    assert!(
+        runtime.host().operations()[since..]
+            .iter()
+            .all(|op| matches!(
+                op,
+                HostOperation::Read(_) | HostOperation::AcquirePrivilegedOperation
+            ))
+    );
+    let fresh = runtime.plan_shell_operation_recovery().await.unwrap();
+    approve_and_recover_shell(&runtime, &fresh).await;
+    assert!(runtime.host().metadata(&journal).await.is_err());
+}
+
 #[tokio::test]
 async fn shell_receipt_failure_leaves_explicit_recovery_that_removes_unchanged_launcher() {
     let runtime = runtime(shell_launcher_snapshot());
@@ -1641,7 +1694,17 @@ async fn shell_recovery_preserves_a_launcher_after_receipt_commit() {
     assert_frontend_journal(&runtime, crate::frontend::CapabilityKindV1::Shell, true).await;
     assert!(recovery.is_ready());
     assert_plan_diagnostic(&recovery, "shell_recovery_receipt_already_committed");
-    let report = approve_and_recover_shell(&runtime, &recovery).await;
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
+    crate::runtime::tests::assert_recovery_rechecks_manifest(
+        runtime.host(),
+        &runtime.context().shine_dir.join("shell-manifest.toml"),
+        &journal,
+        runtime.recover_shell_operation_approved(&approval),
+    )
+    .await;
+    let fresh = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert_ne!(fresh.inputs.state, recovery.inputs.state);
+    let report = approve_and_recover_shell(&runtime, &fresh).await;
     assert!(report.rolled_back_actions.is_empty());
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().read(&journal).await.is_err());

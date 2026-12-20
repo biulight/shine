@@ -21,13 +21,30 @@ where
         }
         let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
-        approval.validate(&self.plan_app_operation_recovery().await?)?;
-        let (journal, _) = load_app_operation_journal(self.host(), &self.context().shine_dir)
+        let (journal, bytes) = load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .context("no interrupted App operation is available for recovery")?;
-        let (mut manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let snapshot = self
+            .plan_app_operation_recovery_from_journal(&journal, &bytes)
+            .await?;
+        approval.validate(&snapshot.plan)?;
+        anyhow::ensure!(
+            self.secret_journal().await?.is_none(),
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        let mut manifest = snapshot
+            .into_verified_manifest(
+                self.host(),
+                &self.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
+                &bytes,
+                &self
+                    .context()
+                    .shine_dir
+                    .join(crate::install::manifest::MANIFEST_FILE),
+            )
+            .await?;
         let mut rolled_back_actions = Vec::new();
+        let mut summary = crate::runtime::RecoverySummary::default();
         for action in journal.action_ir.actions.iter().rev() {
             self.check_mirror_paths(&crate::runtime::file_claims::app_action_paths(&action.kind))
                 .await?;
@@ -41,7 +58,7 @@ where
             {
                 continue;
             }
-            let rolled_back = match &action.kind {
+            let effect = match &action.kind {
                 ActionKindV1::CreateManagedFile { .. } => {
                     self.apply_recovery_create_managed_file(action, &mut manifest, action_state)
                         .await?
@@ -112,14 +129,28 @@ where
                     bail!("opaque App actions cannot be rolled back automatically");
                 }
             };
-            if rolled_back {
-                rolled_back_actions.push(action.action_id.clone());
+            match effect {
+                AppRecoveryEffect::RolledBack => summary.rolled_back += 1,
+                AppRecoveryEffect::RestoredCleanup { rolled_back } => {
+                    summary.restored_cleanup = true;
+                    summary.rolled_back += usize::from(rolled_back);
+                }
+                AppRecoveryEffect::AlreadyRestored => {}
+                AppRecoveryEffect::Committed => continue,
+                AppRecoveryEffect::CommittedCleanup => {
+                    summary.committed_cleanup += 1;
+                    continue;
+                }
             }
+            // The V1 list includes all uncommitted actions, even on a retry.
+            rolled_back_actions.push(action.action_id.clone());
         }
         remove_app_operation_journal(&self.io(), &self.context().shine_dir).await?;
         Ok(AppRecoveryReportV1 {
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,
+            summary,
+            private_files: false,
         })
     }
 }
@@ -129,22 +160,25 @@ pub(super) async fn restore_json_keys_from_rollback<H>(
     destination: &Path,
     rollback: &Path,
     managed_keys: &[String],
+    assessed_current: &RecoveryFileObservation,
+    assessed_rollback: &RecoveryFileObservation,
 ) -> Result<()>
 where
     H: FileSystemHost + PrivilegedFileSystemHost,
 {
-    let destination_metadata = host.metadata(destination).await.map_err(|error| {
-        error.into_anyhow("failed to inspect managed JSON recovery destination")
-    })?;
-    let current = host
-        .read(destination)
-        .await
-        .map_err(|error| error.into_anyhow("failed to read managed JSON recovery destination"))?;
-    let original = host
-        .read(rollback)
-        .await
-        .map_err(|error| error.into_anyhow("failed to read managed JSON rollback material"))?;
-    let restored = restore_managed_json_bytes(&current, &original, managed_keys)?;
+    anyhow::ensure!(
+        observe_recovery_file(host, destination).await? == *assessed_current
+            && observe_recovery_file(host, rollback).await? == *assessed_rollback,
+        crate::plan::PlanApprovalError::PlanChanged
+    );
+    let (
+        RecoveryFileObservation::Regular(current, mode),
+        RecoveryFileObservation::Regular(original, _),
+    ) = (assessed_current, assessed_rollback)
+    else {
+        bail!("managed JSON recovery requires both files");
+    };
+    let restored = restore_managed_json_bytes(current, original, managed_keys)?;
     write_app_managed_path(
         host,
         destination,
@@ -153,7 +187,7 @@ where
         "failed to restore managed JSON keys",
     )
     .await?;
-    if let Some(mode) = destination_metadata.unix_mode {
+    if let Some(mode) = *mode {
         set_app_managed_mode(
             host,
             destination,

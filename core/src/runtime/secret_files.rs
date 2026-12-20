@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 pub(crate) mod managed;
 pub use managed::{
-    SecretEntry, SecretFileIo, SecretFileObservation, SecretFileState, SecretObservation,
-    SecretStore,
+    JOURNAL as APP_SECRET_OPERATION_JOURNAL_FILE, SecretEntry, SecretFileIo, SecretFileObservation,
+    SecretFileState, SecretObservation, SecretStore,
 };
 
 pub type SecretFuture<'a> = std::pin::Pin<

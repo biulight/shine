@@ -8,7 +8,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
         _action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::MergeManagedJson {
             destination,
             rollback,
@@ -24,7 +24,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let rollback_current = observe_recovery_file(self.host(), rollback).await?;
         if matching_app_receipt(manifest, action) {
             match json_rollback_is_exact(&rollback_current, *original_hash, *original_mode) {
-                None => {}
+                None => return Ok(AppRecoveryEffect::Committed),
                 Some(true) => {
                     remove_app_managed_path(
                         &self.io(),
@@ -38,7 +38,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "managed JSON rollback material changed after receipt commit; recovery preserved it"
                 ),
             }
-            return Ok(false);
+            return Ok(AppRecoveryEffect::CommittedCleanup);
         }
         let current = observe_recovery_file(self.host(), destination).await?;
         match assess_json_merge_recovery(
@@ -49,7 +49,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             *desired_managed_hash,
             managed_keys,
         )? {
-            JsonRecoveryAssessment::NotStarted => {}
+            JsonRecoveryAssessment::NotStarted => return Ok(AppRecoveryEffect::AlreadyRestored),
             JsonRecoveryAssessment::RestoreByMove => {
                 move_app_managed_path(
                     &self.io(),
@@ -61,8 +61,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .await?;
             }
             JsonRecoveryAssessment::RestoreKeys => {
-                restore_json_keys_from_rollback(&self.io(), destination, rollback, managed_keys)
-                    .await?;
+                restore_json_keys_from_rollback(
+                    &self.io(),
+                    destination,
+                    rollback,
+                    managed_keys,
+                    &current,
+                    &rollback_current,
+                )
+                .await?;
             }
             JsonRecoveryAssessment::AlreadyRestored => {
                 if matches!(rollback_current, RecoveryFileObservation::Regular(_, _)) {
@@ -73,7 +80,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         "failed to remove restored managed JSON rollback material",
                     )
                     .await?;
+                    return Ok(AppRecoveryEffect::RestoredCleanup { rolled_back: false });
                 }
+                return Ok(AppRecoveryEffect::AlreadyRestored);
             }
             JsonRecoveryAssessment::RemoveCreatedFile => {
                 remove_app_managed_path(
@@ -112,7 +121,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "managed JSON keys or rollback material changed after the interrupted merge; recovery preserved both"
             ),
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }
 
@@ -122,7 +131,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
         action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::RemoveManagedJson {
             destination,
             rollback,
@@ -137,7 +146,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         let rollback_current = observe_recovery_file(self.host(), rollback).await?;
         if action_state == JournalActionStateV1::ReceiptCommitted {
             match json_rollback_is_exact(&rollback_current, Some(*original_hash), *original_mode) {
-                None => {}
+                None => return Ok(AppRecoveryEffect::Committed),
                 Some(true) => {
                     remove_app_removal_path(
                         &self.io(),
@@ -151,7 +160,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "managed JSON removal rollback material changed after receipt commit; recovery preserved it"
                 ),
             }
-            return Ok(false);
+            return Ok(AppRecoveryEffect::CommittedCleanup);
         }
         let current = observe_recovery_file(self.host(), destination).await?;
         let assessment = assess_json_remove_recovery(
@@ -166,11 +175,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "managed JSON keys or rollback material changed after the interrupted uninstall; recovery preserved both"
             );
         }
-        if !matching_previous_app_receipt(manifest, action) {
+        let restore_receipt = !matching_previous_app_receipt(manifest, action);
+        if restore_receipt {
             manifest.upsert(previous_removed_app_receipt(action)?);
             manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         match assessment {
+            JsonRecoveryAssessment::NotStarted if !restore_receipt => {
+                return Ok(AppRecoveryEffect::AlreadyRestored);
+            }
             JsonRecoveryAssessment::NotStarted => {}
             JsonRecoveryAssessment::RestoreByMove => {
                 move_app_removal_path(
@@ -183,8 +196,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 .await?;
             }
             JsonRecoveryAssessment::RestoreKeys => {
-                restore_json_keys_from_rollback(&self.io(), destination, rollback, managed_keys)
-                    .await?;
+                restore_json_keys_from_rollback(
+                    &self.io(),
+                    destination,
+                    rollback,
+                    managed_keys,
+                    &current,
+                    &rollback_current,
+                )
+                .await?;
             }
             JsonRecoveryAssessment::AlreadyRestored => {
                 remove_app_removal_path(
@@ -194,6 +214,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "failed to remove restored managed JSON rollback material",
                 )
                 .await?;
+                return Ok(AppRecoveryEffect::RestoredCleanup {
+                    rolled_back: restore_receipt,
+                });
             }
             JsonRecoveryAssessment::Blocked
             | JsonRecoveryAssessment::RemoveCreatedFile
@@ -201,6 +224,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 unreachable!("managed JSON removal assessment checked above")
             }
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }

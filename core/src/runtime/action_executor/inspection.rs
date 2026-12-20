@@ -38,8 +38,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             load_app_operation_journal(self.host(), &self.context().shine_dir)
                 .await?
                 .context("no interrupted App operation is available for recovery")?;
-        self.plan_app_operation_recovery_from_journal(journal, journal_bytes)
+        self.plan_app_operation_recovery_from_journal(&journal, &journal_bytes)
             .await
+            .map(|snapshot| snapshot.plan)
     }
 }
 
@@ -82,8 +83,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             applied_actions,
             receipt_committed_actions,
             recovery_plan: self
-                .plan_app_operation_recovery_from_journal(journal, journal_bytes)
-                .await?,
+                .plan_app_operation_recovery_from_journal(&journal, &journal_bytes)
+                .await?
+                .plan,
         }))
     }
 }

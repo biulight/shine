@@ -30,7 +30,7 @@ struct MemoryState {
     #[cfg(test)]
     write_failures: BTreeMap<PathBuf, usize>,
     #[cfg(test)]
-    edit_after_read: Option<(PathBuf, Vec<u8>)>,
+    edit_after_read: Option<(PathBuf, usize, Vec<u8>)>,
     #[cfg(test)]
     rename_failures: BTreeMap<(PathBuf, PathBuf), usize>,
     #[cfg(test)]
@@ -116,7 +116,13 @@ impl InMemoryHost {
 
     #[cfg(test)]
     pub(super) fn edit_after_next_read(&self, path: &Path, bytes: &[u8]) {
-        self.state.lock().unwrap().edit_after_read = Some((path.to_owned(), bytes.to_vec()));
+        self.edit_after_reads(path, 1, bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn edit_after_reads(&self, path: &Path, reads: usize, bytes: &[u8]) {
+        assert!(reads > 0);
+        self.state.lock().unwrap().edit_after_read = Some((path.to_owned(), reads, bytes.to_vec()));
     }
 
     pub fn operations(&self) -> Vec<HostOperation> {
@@ -290,7 +296,13 @@ impl FileSystemObservationHost for InMemoryHost {
                 .operations
                 .push(HostOperation::Read(path.to_path_buf()));
             #[cfg(test)]
-            if let Some((_, bytes)) = state.edit_after_read.take_if(|(target, _)| target == path) {
+            if let Some((_, _, bytes)) = state.edit_after_read.take_if(|(target, remaining, _)| {
+                if target != path {
+                    return false;
+                }
+                *remaining -= 1;
+                *remaining == 0
+            }) {
                 let Some(MemoryNode::File(current)) = state.nodes.get_mut(path) else {
                     panic!("edit_after_next_read requires an existing regular file");
                 };

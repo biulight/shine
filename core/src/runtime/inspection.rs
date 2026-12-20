@@ -151,3 +151,47 @@ pub(super) async fn read_journal(
         .map(Some)
         .map_err(|error| error.into_anyhow("reading operation journal"))
 }
+
+/// Readers retain their parser errors. Recovery and ownership diagnostics must
+/// drop the source-bearing TOML cause while preserving I/O and schema errors.
+pub(super) fn manifest_diagnostic(
+    domain: &'static str,
+) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+    move |error| {
+        if error.is::<toml::de::Error>() {
+            anyhow::anyhow!("failed to parse {domain} manifest (contents omitted)")
+        } else {
+            error
+        }
+    }
+}
+
+/// Keep the original receipts alongside the Plan that used their raw bytes.
+pub(super) struct RecoverySnapshot<M> {
+    pub plan: crate::plan::PlanV1,
+    pub manifest: M,
+    pub manifest_bytes: Option<Vec<u8>>,
+}
+
+impl<M> RecoverySnapshot<M> {
+    /// A later read can stop recovery, but cannot supply new actions or receipts.
+    pub(super) async fn into_verified_manifest(
+        self,
+        host: &impl super::FileSystemObservationHost,
+        journal_path: &std::path::Path,
+        journal_bytes: &[u8],
+        manifest_path: &std::path::Path,
+    ) -> anyhow::Result<M> {
+        let current = match host.read(manifest_path).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => return Err(error.into_anyhow("rechecking recovery manifest")),
+        };
+        anyhow::ensure!(
+            current == self.manifest_bytes
+                && read_journal(host, journal_path).await?.as_deref() == Some(journal_bytes),
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        Ok(self.manifest)
+    }
+}

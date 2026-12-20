@@ -1,7 +1,15 @@
 //! Shell transaction recovery apply phase.
 use super::*;
 mod resources;
+
+enum Cleanup {
+    None,
+    Committed,
+    Restored,
+}
+
 struct RecoveryState<'a> {
+    cleanup: Cleanup,
     manifest: &'a mut ShellManifest,
     journal: &'a mut ShellOperationJournalV1,
     restored_shared_receipts: &'a BTreeSet<String>,
@@ -18,13 +26,27 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         approval.validate(&self.plan_shell_operation_recovery().await?)?;
         let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
-        approval.validate(&self.plan_shell_operation_recovery().await?)?;
-        let (mut journal, _) = load_shell_operation_journal(self.host(), &self.context().shine_dir)
-            .await?
-            .context("no interrupted Shell operation is available for recovery")?;
-        let mut manifest =
-            load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let (mut journal, bytes) =
+            load_shell_operation_journal(self.host(), &self.context().shine_dir)
+                .await?
+                .context("no interrupted Shell operation is available for recovery")?;
+        let snapshot = self
+            .plan_shell_operation_recovery_from_journal(&journal, &bytes)
+            .await?;
+        approval.validate(&snapshot.plan)?;
+        let mut manifest = snapshot
+            .into_verified_manifest(
+                self.host(),
+                &self.context().shine_dir.join(SHELL_OPERATION_JOURNAL_FILE),
+                &bytes,
+                &self
+                    .context()
+                    .shine_dir
+                    .join(crate::runtime::SHELL_MANIFEST_FILE),
+            )
+            .await?;
         let mut rolled_back_actions = Vec::new();
+        let mut summary = crate::runtime::RecoverySummary::default();
         let mut restored_shared_receipts = BTreeSet::new();
         for action in &journal.action_ir.actions {
             match ShellAction::from_kind(&action.kind)? {
@@ -109,11 +131,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             let action = &journal.action_ir.actions[index].clone();
             self.validate_shell_action_paths(&action.kind).await?;
             let mut recovery = RecoveryState {
+                cleanup: Cleanup::None,
                 manifest: &mut manifest,
                 journal: &mut journal,
                 restored_shared_receipts: &restored_shared_receipts,
             };
-            let changed = match ShellAction::from_kind(&action.kind)? {
+            let rolled_back = match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { .. } => {
                     self.recover_create_shell_launcher(action, &mut recovery)
                         .await?
@@ -159,14 +182,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         .await?
                 }
             };
-            if changed {
-                rolled_back_actions.push(action.action_id.clone());
+            summary.rolled_back += usize::from(rolled_back);
+            match recovery.cleanup {
+                Cleanup::Committed => summary.committed_cleanup += 1,
+                Cleanup::Restored => summary.restored_cleanup = true,
+                Cleanup::None if !rolled_back => continue,
+                Cleanup::None => {}
             }
+            // V1 counts any changed action once, including cleanup after commit.
+            rolled_back_actions.push(action.action_id.clone());
         }
         remove_shell_operation_journal(&self.io(), &self.context().shine_dir).await?;
         Ok(ShellRecoveryReportV1 {
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,
+            summary,
         })
     }
 }

@@ -891,8 +891,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub(super) async fn app_file_claims(&self) -> Result<FileClaims> {
-        let manifest =
-            crate::install::AppManifest::load(self.host(), &self.context().shine_dir).await?;
+        let manifest = crate::install::AppManifest::load(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(super::inspection::manifest_diagnostic("app"))?;
         let mut paths = self.pending_app_file_paths().await?;
         for entry in manifest.entries {
             paths.extend(managed_paths(&entry.destination, entry.backup.as_deref()));
@@ -903,7 +904,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub(super) async fn sys_managed_file_claims(&self) -> Result<FileClaims> {
-        let manifest = self.inspect_sys_run_manifest().await?;
+        let manifest = self
+            .inspect_sys_run_manifest()
+            .await
+            .map_err(super::inspection::manifest_diagnostic("sys"))?;
         let mut paths = self.pending_sys_file_paths().await?;
         paths.extend(sys_receipt_paths(&manifest));
         let mut claims = FileClaims::from_paths(paths);

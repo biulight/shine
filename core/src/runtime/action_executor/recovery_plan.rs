@@ -1,18 +1,21 @@
 //! App recovery plan.
 
 use super::*;
+use crate::runtime::inspection::RecoverySnapshot;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_operation_recovery_from_journal(
         &self,
-        journal: AppOperationJournalV1,
-        journal_bytes: Vec<u8>,
-    ) -> Result<PlanV1> {
+        journal: &AppOperationJournalV1,
+        journal_bytes: &[u8],
+    ) -> Result<RecoverySnapshot<AppManifest>> {
         let (manifest, manifest_bytes) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+            load_app_manifest_receipts(self.host(), &self.context().shine_dir)
+                .await
+                .map_err(crate::runtime::inspection::manifest_diagnostic("app"))?;
         let mut state = SnapshotDigestV1::builder("state:app-recovery");
         state.add_observation("operation", PlanOperationV1::AppRecovery.as_str())?;
-        state.add_observation("journal", &journal_bytes)?;
+        state.add_observation("journal", journal_bytes)?;
         state.add_observation(
             "app-manifest",
             manifest_bytes.as_deref().unwrap_or(b"missing"),
@@ -209,7 +212,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         );
 
         let preset = self.presets().lifecycle_digest_v1()?;
-        Ok(PlanV1::new(
+        let plan = PlanV1::new(
             PlanOperationV1::AppRecovery,
             PlanInputsV1 {
                 preset,
@@ -219,7 +222,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             required.clone(),
             &required,
             std::iter::empty::<String>(),
-        ))
+        );
+        Ok(RecoverySnapshot {
+            plan,
+            manifest,
+            manifest_bytes,
+        })
     }
 }
 

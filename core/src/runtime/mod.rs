@@ -174,6 +174,16 @@ pub use validation::{
     capture_preset_migration_path, validate_preset_migration_candidate, validate_preset_path,
 };
 
+/// Local execution effects, separate from the historical V1 action lists.
+/// Count actions, not files. A cleared journal alone is not a rollback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecoverySummary {
+    pub rolled_back: usize,
+    pub committed_cleanup: usize,
+    /// A retry may also discard backups for files restored by an earlier attempt.
+    pub restored_cleanup: bool,
+}
+
 /// Development trust must distinguish managed Git sources at a reused path.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OverlaySource {

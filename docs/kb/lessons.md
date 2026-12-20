@@ -27,6 +27,16 @@ lock because the receipt and resource still allowed rollback. Edit only a
 comment in the journal or manifest during the wait. The original approval
 must fail, and fresh review must still permit recovery.
 
+App and Shell could use a different journal or manifest after final review.
+Even with an unchanged journal, rereading receipts could turn a decision to
+keep an installed file into a removal. Change a comment in either file
+during locked review and verify that both survive until fresh approval.
+For private files and managed JSON, change the target or rollback copy
+after assessment. Verify that recovery preserves the edit and the journal.
+
+For a two-file profile, interrupt rollback after restoring the first file.
+On retry, distinguish cleanup of its backup from rollback of the second file.
+
 ## 2026-12-20 — Check the path the transfer tool receives
 
 A literal upload destination containing brackets passed both path checks, then

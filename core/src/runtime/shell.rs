@@ -1457,14 +1457,29 @@ pub(crate) async fn load_shell_manifest_with_host(
     host: &impl super::FileSystemObservationHost,
     shine_dir: &Path,
 ) -> Result<ShellManifest> {
+    load_shell_manifest_receipts(host, shine_dir)
+        .await
+        .map(|(manifest, _)| manifest)
+}
+
+pub(super) async fn load_shell_manifest_receipts(
+    host: &impl super::FileSystemObservationHost,
+    shine_dir: &Path,
+) -> Result<(ShellManifest, Option<Vec<u8>>)> {
     let path = shine_dir.join(SHELL_MANIFEST_FILE);
-    let mut manifest = match host.read(&path).await {
-        Ok(bytes) => toml::from_slice(&bytes).context("failed to parse shell manifest")?,
-        Err(error) if error.is_not_found() => ShellManifest::default(),
+    let bytes = match host.read(&path).await {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.is_not_found() => None,
         Err(error) => return Err(error.into_anyhow("failed to read shell manifest")),
     };
+    let mut manifest = bytes
+        .as_deref()
+        .map(toml::from_slice)
+        .transpose()
+        .context("failed to parse shell manifest")?
+        .unwrap_or_default();
     normalize_shell_manifest(&mut manifest)?;
-    Ok(manifest)
+    Ok((manifest, bytes))
 }
 
 pub(crate) fn normalize_shell_manifest(manifest: &mut ShellManifest) -> Result<()> {

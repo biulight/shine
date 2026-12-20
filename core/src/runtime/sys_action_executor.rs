@@ -66,6 +66,7 @@ impl std::fmt::Debug for SysOperationExecutionV1 {
 pub struct SysRecoveryReportV1 {
     pub operation_id: String,
     pub rolled_back_actions: Vec<String>,
+    pub summary: super::RecoverySummary,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -252,7 +253,9 @@ where
         journal: &SysOperationJournalV1,
         journal_bytes: Vec<u8>,
     ) -> Result<PlanV1> {
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(super::inspection::manifest_diagnostic("sys"))?;
         let receipt_state = receipt_boundary(
             self,
             &manifest,
@@ -574,7 +577,9 @@ where
                 .await?,
         )?;
         let action = &journal.action_ir.actions[0];
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(super::inspection::manifest_diagnostic("sys"))?;
         let boundary = receipt_boundary(
             self,
             &manifest,
@@ -591,32 +596,41 @@ where
             bail!("Sys resource changed before recovery; journal preserved");
         }
         let mut rolled_back_actions = Vec::new();
+        let mut summary = super::RecoverySummary::default();
         if committed {
-            cleanup_sys_action(&self.io(), &action.kind).await?;
+            summary.committed_cleanup =
+                usize::from(cleanup_sys_action(&self.io(), &action.kind).await?);
         } else {
             if boundary == ReceiptBoundary::Desired {
                 let mut previous_manifest = manifest;
                 apply_receipt_transition(&mut previous_manifest, &journal.receipt, false)?;
                 save_manifest_with_host(&self.io(), &self.context().shine_dir, &previous_manifest)
                     .await?;
+                summary.rolled_back = 1;
             }
-            if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
+            if let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = &action.kind {
                 // A retry may accept restored blocks only after a reviewed rollback began.
                 // Keep exact backups until restoration of every file is durable.
+                let mut restored = Vec::new();
                 if journal.state != SysJournalStateV1::ProfileRestored {
                     if journal.state != SysJournalStateV1::RestoringProfile {
                         journal.state = SysJournalStateV1::RestoringProfile;
                         save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal)
                             .await?;
                     }
-                    recover_sys_profile_blocks(&self.io(), &action.kind).await?;
+                    restored = recover_sys_profile_blocks(&self.io(), os_id, files).await?;
+                    if !restored.is_empty() {
+                        summary.rolled_back = 1;
+                    }
                     journal.state = SysJournalStateV1::ProfileRestored;
                     save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal)
                         .await?;
                 }
-                cleanup_sys_action(&self.io(), &action.kind).await?;
+                summary.restored_cleanup =
+                    profile::cleanup_profile_backups(&self.io(), files, &restored).await?;
             } else if assessment != SysRecoveryAssessment::Unchanged {
                 recover_sys_action(&self.io(), &action.kind).await?;
+                summary.rolled_back = 1;
             }
             rolled_back_actions.push(action.action_id.clone());
         }
@@ -624,6 +638,7 @@ where
         Ok(SysRecoveryReportV1 {
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,
+            summary,
         })
     }
 }

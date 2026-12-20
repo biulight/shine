@@ -53,6 +53,16 @@ impl std::fmt::Debug for AppOperationExecutionV1 {
 pub struct AppRecoveryReportV1 {
     pub operation_id: String,
     pub rolled_back_actions: Vec<String>,
+    pub summary: super::RecoverySummary,
+    pub private_files: bool,
+}
+
+enum AppRecoveryEffect {
+    RolledBack,
+    AlreadyRestored,
+    RestoredCleanup { rolled_back: bool },
+    Committed,
+    CommittedCleanup,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -312,7 +322,7 @@ enum JsonRelocationRecoveryAssessment {
     Blocked,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum RecoveryFileObservation {
     Missing,
     Regular(Vec<u8>, Option<u32>),

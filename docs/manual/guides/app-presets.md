@@ -205,7 +205,12 @@ Review the recovery plan and any administrator access it requests. Recovery comp
 the operation only when the affected files still match the recorded state. It preserves later
 changes, including unrelated JSON settings, and stops on conflicts. Back up and inspect the named
 paths before resolving them. Recovery files can contain sensitive configuration; do not edit or
-delete recovery state manually. Automation can use `shine app recover --yes` after reviewing the plan.
+delete recovery state manually. After resolving a conflict, run recovery again and review the new plan.
+
+If Shine finds both private and ordinary file journals, it handles private files first. Restore a
+missing fingerprint key from a backup of the same runtime. If the ordinary journal remains, run
+`shine app recover` again with the same runtime and approve its plan separately. Automation can
+use `--yes` after review. It covers only one transaction per invocation.
 
 ### Use an older Shine version {#upgrade-and-downgrade}
 

@@ -55,6 +55,47 @@ pub(super) async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Out
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
+/// Refresh only a comment after the locked review reads its manifest.
+pub(super) async fn assert_recovery_rechecks_manifest<T>(
+    host: &InMemoryHost,
+    manifest: &Path,
+    journal: &Path,
+    recovery: impl Future<Output = anyhow::Result<T>>,
+) {
+    use super::{HostOperation, PrivilegedFileSystemHost};
+    let evidence = host.read(journal).await.unwrap();
+    let mut refreshed = host.read(manifest).await.unwrap();
+    refreshed.extend_from_slice(b"\n# refreshed during review\n");
+    let guard = host.acquire_privileged_operation().await.unwrap();
+    let start = host.operations().len();
+    tokio::pin!(recovery);
+    assert!(poll_once(recovery.as_mut()).await.is_pending());
+    // Use the pre-lock review to locate the last planning read in the locked review.
+    let reads = host.operations()[start..]
+        .iter()
+        .filter(|op| matches!(op, HostOperation::Read(path) if path == manifest))
+        .count();
+    host.edit_after_reads(manifest, reads, &refreshed);
+    drop(guard);
+    let error = recovery
+        .await
+        .err()
+        .expect("a manifest refresh requires fresh review");
+    assert_eq!(
+        error.downcast_ref::<crate::plan::PlanApprovalError>(),
+        Some(&crate::plan::PlanApprovalError::PlanChanged)
+    );
+    assert_eq!(reads, 1, "parse and fingerprint one manifest snapshot");
+    assert!(host.operations()[start..].iter().all(|op| matches!(
+        op,
+        HostOperation::Read(_)
+            | HostOperation::AcquireOperationLock(_)
+            | HostOperation::AcquirePrivilegedOperation
+    )));
+    assert_eq!(host.read(manifest).await.unwrap(), refreshed);
+    assert_eq!(host.read(journal).await.unwrap(), evidence);
+}
+
 // The consumer must compile with filesystem observation as its only host capability.
 pub(super) struct ObservationOnlyHost(pub(super) InMemoryHost);
 

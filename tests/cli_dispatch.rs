@@ -9932,6 +9932,40 @@ fn dotenv_import_force_reports_writes_and_preserves_preview_and_conflict_boundar
 }
 
 #[test]
+fn f18_recovery_does_not_echo_damaged_journal_contents() {
+    for (command, journal, bytes) in [
+        (
+            "app",
+            "app-operation-journal.toml",
+            "PRIVATE_CANARY = [bad]",
+        ),
+        (
+            "shell",
+            "shell-operation-journal.toml",
+            "PRIVATE_CANARY = [bad]",
+        ),
+        (
+            "sys",
+            "sys-operation-journal.toml",
+            "PRIVATE_CANARY = [bad]",
+        ),
+    ] {
+        let f = Fixture::new();
+        let root = f.0.join("state");
+        fs::create_dir(&root).unwrap();
+        let path = root.join(journal);
+        fs::write(&path, bytes).unwrap();
+        let output = f.run_expect_code(&[command, "recover", "--yes"], 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("operation journal") && !error.contains("PRIVATE_CANARY"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn recovery_requires_the_selected_journal_even_in_a_broken_project() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.0.join("shine.config.toml")).unwrap();
@@ -10039,6 +10073,19 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
         }
         let restored = fixture.run_no_color(&[domain, "recover", "--yes"]);
         assert!(restored.status.success(), "{domain}: {restored:?}");
+        assert!(
+            String::from_utf8_lossy(&restored.stdout).contains("rolled back 1"),
+            "{restored:?}"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), original);
+        assert!(!path.exists() && !backup.exists());
+        // Replaying the original evidence now finds the already restored state.
+        fs::write(&path, &bytes).unwrap();
+        let retry = fixture.run_expect_code(&[domain, "recover", "--yes"], 0);
+        assert!(
+            String::from_utf8_lossy(&retry.stdout).contains("only the operation journal"),
+            "{retry:?}"
+        );
         assert_eq!(fs::read(&destination).unwrap(), original);
         assert!(!path.exists() && !backup.exists());
     }
@@ -10158,11 +10205,12 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
             "recovery must use the fixture's private operation lock"
         );
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            text.contains("recovered 1 Shell resource action(s), including rollback or cleanup"),
+        assert_eq!(text.contains("rolled back 1"), !committed, "{output:?}");
+        assert_eq!(
+            text.contains("cleanup for 1 committed"),
+            committed,
             "{output:?}"
         );
-        assert!(!text.contains("rolled back"), "{output:?}");
         assert_eq!(
             fs::read(&destination).unwrap(),
             if committed {
@@ -10181,8 +10229,7 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
             let output = run(&["shell", "recover", "--yes"]);
             assert!(output.status.success(), "{output:?}");
             assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .contains("no Shell resource action needed recovery"),
+                String::from_utf8_lossy(&output.stdout).contains("only the operation journal"),
                 "{output:?}"
             );
             assert_eq!(fs::read(&destination).unwrap(), b"new content\n");

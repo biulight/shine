@@ -927,7 +927,9 @@ async fn interrupt_sys_manifest_write(
     );
 }
 
-async fn recover_pending_sys_operation(runtime: &CoreRuntime<InMemoryHost>) {
+async fn recover_pending_sys_operation(
+    runtime: &CoreRuntime<InMemoryHost>,
+) -> crate::runtime::SysRecoveryReportV1 {
     let recovery_plan = runtime.plan_sys_operation_recovery().await.unwrap();
     assert_frontend_journal(runtime, crate::frontend::CapabilityKindV1::Sys, true).await;
     assert!(recovery_plan.is_ready());
@@ -935,7 +937,7 @@ async fn recover_pending_sys_operation(runtime: &CoreRuntime<InMemoryHost>) {
     runtime
         .recover_sys_operation_approved(&recovery_approval)
         .await
-        .unwrap();
+        .unwrap()
 }
 
 #[tokio::test]
@@ -988,6 +990,27 @@ async fn f18_sys_recovery_rechecks_approval_after_privileged_lock_wait() {
         assert!(host.read(&rollback).await.unwrap_err().is_not_found());
         assert!(host.read(&journal).await.unwrap_err().is_not_found());
     }
+}
+
+#[tokio::test]
+async fn f18_recovery_manifest_errors_omit_foreign_app_receipts() {
+    let (runtime, _, _) = installed_managed_file_without_preset();
+    let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
+    assert!(
+        runtime
+            .plan_sys_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    let path = runtime.context().shine_dir.join("app-manifest.toml");
+    let damaged = b"PRIVATE_CANARY = [bad]";
+    runtime.host().put_file(&path, damaged.to_vec());
+    let error = runtime.plan_sys_operation_recovery().await.unwrap_err();
+    assert!(!format!("{error:?}").contains("PRIVATE_CANARY"));
+    assert_eq!(runtime.host().read(&path).await.unwrap(), damaged);
 }
 
 #[tokio::test]
@@ -2380,6 +2403,29 @@ async fn staged_sys_backup_move_recovers_removal_and_relocation() {
 }
 
 #[tokio::test]
+async fn f18_sys_recovery_reports_cleanup_only_when_rollback_material_remains() {
+    let runtime = runtime(managed_file_snapshot("managed.txt"));
+    let dest = runtime.context().home_dir.join(".config/managed.txt");
+    let rollback = crate::action::managed_file_rollback_path(&dest);
+    run_reviewed_sys_file(&runtime, LifecycleOperation::Install)
+        .await
+        .unwrap();
+    runtime.host().fail_remove_after(&rollback, 0);
+    assert!(
+        run_reviewed_sys_file(&runtime, LifecycleOperation::Uninstall)
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"desired");
+    let report = recover_pending_sys_operation(&runtime).await;
+    assert!(report.rolled_back_actions.is_empty());
+    assert_eq!(report.summary.committed_cleanup, 1);
+    assert_eq!(report.summary.rolled_back, 0);
+    assert!(runtime.host().metadata(&dest).await.is_err());
+    assert!(runtime.host().metadata(&rollback).await.is_err());
+}
+
+#[tokio::test]
 async fn committed_sys_file_recovery_verifies_final_resource_after_cleanup() {
     let runtime = runtime(managed_file_snapshot("managed.txt"));
     let dest = runtime.context().home_dir.join(".config/managed.txt");
@@ -2421,7 +2467,8 @@ async fn committed_sys_file_recovery_verifies_final_resource_after_cleanup() {
     );
     runtime.host().remove_file(&backup).await.unwrap();
     runtime.host().put_file(&dest, b"original".to_vec());
-    recover_pending_sys_operation(&runtime).await;
+    let report = recover_pending_sys_operation(&runtime).await;
+    assert_eq!(report.summary, crate::runtime::RecoverySummary::default());
     assert_eq!(runtime.host().read(&dest).await.unwrap(), b"original");
     assert!(runtime.host().read(&journal).await.is_err());
     assert!(
@@ -2511,6 +2558,7 @@ async fn same_second_profile_switch_keeps_receipt_and_recovers_at_commit_boundar
             "none",
             "receipt",
             "staged-removal",
+            "partial-rollback",
             "rollback-cleanup",
             "rollback-marker",
             "commit-marker",
@@ -2578,10 +2626,12 @@ path = '$HOME/.tool/bin'
                 .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
             match failure {
                 "staged-removal" => runtime.host().fail_write_after(&bashrc, 0),
-                "rollback-marker" | "rollback-cleanup" | "receipt" | "receipt-conflict"
-                | "owned-conflict" | "lost-rollback" | "invalid-journal" => runtime
-                    .host()
-                    .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0),
+                "partial-rollback" | "rollback-marker" | "rollback-cleanup" | "receipt"
+                | "receipt-conflict" | "owned-conflict" | "lost-rollback" | "invalid-journal" => {
+                    runtime
+                        .host()
+                        .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0)
+                }
                 "commit-marker" => runtime.host().fail_write_after(&journal, 2),
                 "cleanup" | "committed-owned-conflict" => {
                     runtime.host().fail_remove_after(&journal, 0)
@@ -2681,8 +2731,14 @@ path = '$HOME/.tool/bin'
                         assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
                     }
                 }
-                let recovery = if matches!(failure, "rollback-cleanup" | "rollback-marker") {
-                    if failure == "rollback-marker" {
+                let recovery = if matches!(
+                    failure,
+                    "rollback-cleanup" | "rollback-marker" | "partial-rollback"
+                ) {
+                    if failure == "partial-rollback" {
+                        // Reverse order restores Bash before the Zsh write fails.
+                        runtime.host().fail_write_after(&zshrc, 0);
+                    } else if failure == "rollback-marker" {
                         runtime.host().fail_write_after(&journal, 1);
                     } else {
                         // One backup is cleaned before the second removal fails.
@@ -2710,12 +2766,24 @@ path = '$HOME/.tool/bin'
                 } else {
                     recovery
                 };
-                runtime
+                let report = runtime
                     .recover_sys_operation_approved(
                         &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap(),
                     )
                     .await
                     .unwrap();
+                if matches!(
+                    failure,
+                    "rollback-cleanup" | "rollback-marker" | "partial-rollback"
+                ) {
+                    assert!(report.summary.restored_cleanup);
+                    assert_eq!(report.summary.committed_cleanup, 0);
+                    assert_eq!(
+                        report.summary.rolled_back,
+                        usize::from(failure == "partial-rollback")
+                    );
+                    assert_eq!(report.rolled_back_actions.len(), 1);
+                }
             }
             assert!(runtime.host().read(&journal).await.is_err());
             assert_eq!(
@@ -2745,7 +2813,10 @@ path = '$HOME/.tool/bin'
                     Some(0o100640)
                 );
             }
-            if matches!(failure, "rollback-cleanup" | "rollback-marker") {
+            if matches!(
+                failure,
+                "rollback-cleanup" | "rollback-marker" | "partial-rollback"
+            ) {
                 assert!(zsh.contains("# after rollback"));
                 assert_eq!(
                     runtime.host().metadata(&zshrc).await.unwrap().unix_mode,

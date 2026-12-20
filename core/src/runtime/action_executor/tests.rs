@@ -658,7 +658,17 @@ async fn recovery_preserves_a_created_file_after_its_receipt_is_durable() {
                 .diagnostic_codes
                 .contains(&"app_recovery_clear_journal".to_string())
     }));
-    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
+    crate::runtime::tests::assert_recovery_rechecks_manifest(
+        runtime.host(),
+        &runtime.context().shine_dir.join("app-manifest.toml"),
+        &runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
+        runtime.recover_app_operation_approved(&approval),
+    )
+    .await;
+    let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_ne!(fresh.inputs.state, recovery_plan.inputs.state);
+    let recovered = approve_and_recover(&runtime, &fresh).await;
     assert!(recovered.rolled_back_actions.is_empty());
     assert_eq!(
         runtime
@@ -1327,6 +1337,9 @@ async fn f18_committed_json_merge_cleans_only_unchanged_rollback() {
     );
     let report = approve_and_recover(&runtime, &plan).await;
     assert!(report.rolled_back_actions.is_empty());
+    assert_eq!(report.summary.committed_cleanup, 1);
+    assert_eq!(report.summary.rolled_back, 0);
+    assert!(!report.private_files);
     assert_eq!(host.read(&destination).await.unwrap(), edited);
     assert!(host.read(&rollback).await.unwrap_err().is_not_found());
     assert!(host.read(&journal).await.unwrap_err().is_not_found());
@@ -1367,9 +1380,24 @@ async fn interrupted_json_update_restores_only_managed_keys() {
         step.diagnostic_codes
             .contains(&"app_recovery_restore_json_managed_keys".to_string())
     }));
-    approve_and_recover(&runtime, &recovery_plan).await;
+    // A retry after restoring the keys must only clean the remaining backup.
+    runtime.host().fail_remove_after(&rollback, 0);
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
+    assert!(
+        runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    let before_retry = runtime.host().read(&destination).await.unwrap();
+    let retry = runtime.plan_app_operation_recovery().await.unwrap();
+    let report = approve_and_recover(&runtime, &retry).await;
+    assert!(report.summary.restored_cleanup);
+    assert_eq!(report.summary.rolled_back, 0);
+    assert_eq!(report.summary.committed_cleanup, 0);
 
     let restored = runtime.host().read(&destination).await.unwrap();
+    assert_eq!(restored, before_retry);
     assert!(
         std::str::from_utf8(&restored)
             .unwrap()

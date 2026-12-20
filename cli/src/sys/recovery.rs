@@ -27,15 +27,6 @@ pub async fn handle_recover_approved(config: &Config, yes: bool) -> Result<()> {
         shine_core::frontend::OperationDetails::SysRecovery(report) => *report,
         _ => unreachable!("reviewed operation result type"),
     };
-    if report.rolled_back_actions.is_empty() {
-        println!(
-            "Sys recovery complete: cleared the committed operation journal; no managed resource was rolled back."
-        );
-    } else {
-        println!(
-            "Sys recovery complete: rolled back {} interrupted managed resource action(s) and cleared the operation journal.",
-            report.rolled_back_actions.len()
-        );
-    }
+    crate::presentation::print_recovery("Sys", report.summary);
     Ok(())
 }

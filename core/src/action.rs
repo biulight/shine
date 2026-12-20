@@ -1561,7 +1561,7 @@ impl fmt::Display for ActionIrError {
                 write!(formatter, "unsupported action IR schema version {version}")
             }
             Self::Invalid(message) => formatter.write_str(message),
-            Self::DuplicateAction(action) => write!(formatter, "duplicate action id `{action}`"),
+            Self::DuplicateAction(_) => formatter.write_str("duplicate action id"),
         }
     }
 }

@@ -432,7 +432,7 @@ pub(super) async fn recover_sys_action(
 pub(super) async fn cleanup_sys_action(
     host: &(impl FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost),
     kind: &ActionKindV1,
-) -> Result<()> {
+) -> Result<bool> {
     match SysAction::from_kind(kind)? {
         SysAction::UpdateManagedFile {
             rollback,
@@ -468,16 +468,11 @@ pub(super) async fn cleanup_sys_action(
             ..
         } => remove_exact(host, rollback, *managed_hash, *requires_admin).await,
         SysAction::ReconcileSysProfileBlocks { files, .. } => {
-            for file in files {
-                if let Some(previous) = &file.previous {
-                    remove_exact(host, &file.rollback, previous.content_hash, false).await?;
-                }
-            }
-            Ok(())
+            profile::cleanup_profile_backups(host, files, &[]).await
         }
         SysAction::CreateManagedFile { .. }
         | SysAction::CreateManagedFileWithBackup { .. }
         | SysAction::RelocateManagedFile { .. }
-        | SysAction::ReconcileSysSplitDns { .. } => Ok(()),
+        | SysAction::ReconcileSysSplitDns { .. } => Ok(false),
     }
 }

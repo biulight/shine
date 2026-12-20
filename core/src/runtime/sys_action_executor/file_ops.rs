@@ -147,10 +147,13 @@ pub(super) async fn remove_exact(
     path: &Path,
     expected_hash: u64,
     privileged: bool,
-) -> Result<()> {
+) -> Result<bool> {
     match file_hash(host, path).await? {
-        None => Ok(()),
-        Some(hash) if hash == expected_hash => remove_path(host, path, privileged).await,
+        None => Ok(false),
+        Some(hash) if hash == expected_hash => {
+            remove_path(host, path, privileged).await?;
+            Ok(true)
+        }
         Some(_) => bail!("Sys rollback material changed before cleanup; journal preserved"),
     }
 }

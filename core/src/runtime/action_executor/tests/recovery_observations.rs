@@ -66,7 +66,13 @@ fn planning() -> AppRecoveryPlanning {
 #[tokio::test]
 async fn recovery_revalidates_observations_after_each_lock_wait() {
     for privileged in [false, true] {
-        for changed in ["destination", "rollback", "receipt", "receipt-format"] {
+        for changed in [
+            "destination",
+            "rollback",
+            "receipt",
+            "receipt-format",
+            "journal-format",
+        ] {
             let runtime = runtime();
             let destination = runtime.context().home_dir.join(".config/demo/config");
             let rollback = managed_file_rollback_path(&destination);
@@ -108,11 +114,20 @@ async fn recovery_revalidates_observations_after_each_lock_wait() {
                     assert_eq!(toml::from_slice::<AppManifest>(&bytes).unwrap(), before);
                     runtime.host().put_file(&manifest, bytes);
                 }
+                "journal-format" => {}
                 _ => unreachable!(),
             }
             let mut preserved = Vec::new();
             for path in [&destination, &rollback, &journal, &manifest] {
                 preserved.push((path, runtime.host().read(path).await.unwrap()));
+            }
+            if changed == "journal-format" {
+                let (_, bytes) = preserved
+                    .iter_mut()
+                    .find(|(path, _)| **path == journal)
+                    .unwrap();
+                bytes.extend_from_slice(b"\n# refreshed during review\n");
+                runtime.host().edit_after_next_read(&journal, bytes);
             }
             let since_release = runtime.host().operations().len();
             drop(guard);
@@ -133,7 +148,63 @@ async fn recovery_revalidates_observations_after_each_lock_wait() {
             for (path, bytes) in preserved {
                 assert_eq!(runtime.host().read(path).await.unwrap(), bytes);
             }
+            if changed == "journal-format" {
+                let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+                approve_and_recover(&runtime, &fresh).await;
+                assert_eq!(runtime.host().read(&destination).await.unwrap(), ORIGINAL);
+            }
         }
+    }
+}
+
+#[tokio::test]
+async fn f18_json_recovery_rechecks_the_pair_before_restoring_keys() {
+    for change_backup in [false, true] {
+        let runtime = runtime();
+        let host = runtime.host();
+        let destination = runtime.context().home_dir.join(".config/demo/config");
+        let rollback = managed_file_rollback_path(&destination);
+        host.put_file(&destination, ORIGINAL.to_vec());
+        save_json_receipt(&runtime, ORIGINAL).await;
+        let ir = json_merge_action_ir(
+            &runtime,
+            Some(ORIGINAL),
+            Some(managed_json_hash(ORIGINAL, &json_keys()).unwrap()),
+            DESIRED,
+        );
+        let (plan, approval) = approved_update_plan(&runtime, &ir);
+        fail_journal_write_after(&runtime, 1);
+        assert!(
+            runtime
+                .execute_app_managed_json_merge_approved(&plan, &approval, ir, DESIRED)
+                .await
+                .is_err()
+        );
+        let journal = read_journal(&runtime).await.unwrap();
+        let plan = runtime.plan_app_operation_recovery().await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let guard = host.acquire_privileged_operation().await.unwrap();
+        let pending = runtime.recover_app_operation_approved(&approval);
+        tokio::pin!(pending);
+        assert!(poll_once(pending.as_mut()).await.is_pending());
+        let path = if change_backup {
+            &rollback
+        } else {
+            &destination
+        };
+        let prior = host.read(path).await.unwrap();
+        let edited = br#"{"proxy":"edited","containersProxy":"new"}"#;
+        // After the locked plan and the resource assessment, before the JSON merge.
+        host.edit_after_reads(path, 2, edited);
+        drop(guard);
+        assert!(pending.await.is_err());
+        assert_eq!(host.read(path).await.unwrap(), edited);
+        assert_eq!(read_journal(&runtime).await.unwrap(), journal);
+        host.put_file(path, prior);
+        let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+        let report = approve_and_recover(&runtime, &fresh).await;
+        assert_eq!(report.summary.rolled_back, 1);
+        assert!(host.metadata(&rollback).await.is_err());
     }
 }
 

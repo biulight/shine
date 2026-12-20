@@ -8,7 +8,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
         action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::RemoveManagedFile {
             destination,
             rollback,
@@ -24,7 +24,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             let current = observe_recovery_file(self.host(), destination).await?;
             let rollback_current = observe_recovery_file(self.host(), rollback).await?;
             match (&current, &rollback_current) {
-                (RecoveryFileObservation::Missing, RecoveryFileObservation::Missing) => {}
+                (RecoveryFileObservation::Missing, RecoveryFileObservation::Missing) => {
+                    return Ok(AppRecoveryEffect::Committed);
+                }
                 (
                     RecoveryFileObservation::Missing,
                     RecoveryFileObservation::Regular(bytes, mode),
@@ -43,7 +45,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "managed App removal state changed after receipt commit; recovery preserved it"
                 ),
             }
-            return Ok(false);
+            return Ok(AppRecoveryEffect::CommittedCleanup);
         }
         let current = observe_recovery_file(self.host(), destination).await?;
         let rollback_current = observe_recovery_file(self.host(), rollback).await?;
@@ -54,11 +56,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "managed App destination or removal rollback material changed after the interrupted uninstall; recovery preserved both"
             );
         }
-        if !matching_previous_app_receipt(manifest, action) {
+        let restore_receipt = !matching_previous_app_receipt(manifest, action);
+        if restore_receipt {
             manifest.upsert(previous_removed_app_receipt(action)?);
             manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         match assessment {
+            RemoveRecoveryAssessment::NotStarted if !restore_receipt => {
+                return Ok(AppRecoveryEffect::AlreadyRestored);
+            }
             RemoveRecoveryAssessment::NotStarted => {}
             RemoveRecoveryAssessment::Restore => {
                 move_app_removal_path(
@@ -72,7 +78,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             RemoveRecoveryAssessment::Blocked => unreachable!("checked above"),
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }
 
@@ -82,7 +88,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
         action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::RemoveManagedFileWithBackup {
             destination,
             backup,
@@ -110,7 +116,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 *backup_hash,
                 *backup_mode,
             ) {
-                CommittedBackupRemoveRecoveryAssessment::Complete => {}
+                CommittedBackupRemoveRecoveryAssessment::Complete => {
+                    return Ok(AppRecoveryEffect::Committed);
+                }
                 CommittedBackupRemoveRecoveryAssessment::RemoveRollback => {
                     remove_app_removal_path(
                         &self.io(),
@@ -124,7 +132,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "backup-restoring App removal state changed after receipt commit; recovery preserved it"
                 ),
             }
-            return Ok(false);
+            return Ok(AppRecoveryEffect::CommittedCleanup);
         }
         let assessment = assess_backup_remove_recovery(
             &current,
@@ -140,11 +148,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "managed App destination, backup, or removal rollback material changed after the interrupted uninstall; recovery preserved all paths"
             );
         }
-        if !matching_previous_app_receipt(manifest, action) {
+        let restore_receipt = !matching_previous_app_receipt(manifest, action);
+        if restore_receipt {
             manifest.upsert(previous_removed_app_receipt(action)?);
             manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         match assessment {
+            BackupRemoveRecoveryAssessment::NotStarted if !restore_receipt => {
+                return Ok(AppRecoveryEffect::AlreadyRestored);
+            }
             BackupRemoveRecoveryAssessment::NotStarted => {}
             BackupRemoveRecoveryAssessment::RestoreManaged => {
                 move_app_removal_path(
@@ -176,7 +188,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             }
             BackupRemoveRecoveryAssessment::Blocked => unreachable!("checked above"),
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }
 
@@ -186,7 +198,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
         action_state: JournalActionStateV1,
-    ) -> Result<bool> {
+    ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::ForceRemoveManagedFile {
             destination,
             persistent_backup,
@@ -213,7 +225,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     backup.hash,
                     backup.mode,
                 ) {
-                    CommittedBackupRemoveRecoveryAssessment::Complete => {}
+                    CommittedBackupRemoveRecoveryAssessment::Complete => {
+                        return Ok(AppRecoveryEffect::Committed);
+                    }
                     CommittedBackupRemoveRecoveryAssessment::RemoveRollback => {
                         remove_app_removal_path(
                             &self.io(),
@@ -227,7 +241,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         "forced App removal state changed after receipt commit; recovery preserved it"
                     ),
                 }
-                return Ok(false);
+                return Ok(AppRecoveryEffect::CommittedCleanup);
             }
             let assessment = assess_backup_remove_recovery(
                 &current,
@@ -243,11 +257,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "forced App destination, backup, or rollback material changed after the interrupted uninstall; recovery preserved all paths"
                 );
             }
-            if !matching_previous_app_receipt(manifest, action) {
+            let restore_receipt = !matching_previous_app_receipt(manifest, action);
+            if restore_receipt {
                 manifest.upsert(previous_removed_app_receipt(action)?);
                 manifest.save(&self.io(), &self.context().shine_dir).await?;
             }
             match assessment {
+                BackupRemoveRecoveryAssessment::NotStarted if !restore_receipt => {
+                    return Ok(AppRecoveryEffect::AlreadyRestored);
+                }
                 BackupRemoveRecoveryAssessment::NotStarted => {}
                 BackupRemoveRecoveryAssessment::RestoreManaged => {
                     move_app_removal_path(
@@ -284,7 +302,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         } else {
             if action_state == JournalActionStateV1::ReceiptCommitted {
                 match (&current, &rollback_current) {
-                    (RecoveryFileObservation::Missing, RecoveryFileObservation::Missing) => {}
+                    (RecoveryFileObservation::Missing, RecoveryFileObservation::Missing) => {
+                        return Ok(AppRecoveryEffect::Committed);
+                    }
                     (
                         RecoveryFileObservation::Missing,
                         RecoveryFileObservation::Regular(bytes, mode),
@@ -303,7 +323,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         "forced App removal state changed after receipt commit; recovery preserved it"
                     ),
                 }
-                return Ok(false);
+                return Ok(AppRecoveryEffect::CommittedCleanup);
             }
             let assessment =
                 assess_remove_recovery(&current, &rollback_current, *current_hash, *current_mode);
@@ -312,11 +332,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     "forced App destination or rollback material changed after the interrupted uninstall; recovery preserved both"
                 );
             }
-            if !matching_previous_app_receipt(manifest, action) {
+            let restore_receipt = !matching_previous_app_receipt(manifest, action);
+            if restore_receipt {
                 manifest.upsert(previous_removed_app_receipt(action)?);
                 manifest.save(&self.io(), &self.context().shine_dir).await?;
             }
             match assessment {
+                RemoveRecoveryAssessment::NotStarted if !restore_receipt => {
+                    return Ok(AppRecoveryEffect::AlreadyRestored);
+                }
                 RemoveRecoveryAssessment::NotStarted => {}
                 RemoveRecoveryAssessment::Restore => {
                     move_app_removal_path(
@@ -331,6 +355,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 RemoveRecoveryAssessment::Blocked => unreachable!("checked above"),
             }
         }
-        Ok(true)
+        Ok(AppRecoveryEffect::RolledBack)
     }
 }

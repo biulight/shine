@@ -27,15 +27,6 @@ pub async fn handle_recover_approved(config: &Config, yes: bool) -> Result<()> {
         shine_core::frontend::OperationDetails::ShellRecovery(report) => *report,
         _ => unreachable!("reviewed operation result type"),
     };
-    if report.rolled_back_actions.is_empty() {
-        println!(
-            "Shell recovery complete: cleared the operation journal; no Shell resource action needed recovery."
-        );
-    } else {
-        println!(
-            "Shell recovery complete: recovered {} Shell resource action(s), including rollback or cleanup, and cleared the operation journal.",
-            report.rolled_back_actions.len()
-        );
-    }
+    crate::presentation::print_recovery("Shell", report.summary);
     Ok(())
 }

@@ -100,7 +100,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell launcher rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         LauncherUpdateObservation::Changed => {
                             bail!("Shell launcher update changed after recovery approval")
@@ -163,7 +163,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell launcher rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         LauncherRemovalObservation::Changed => {
                             bail!("Shell launcher removal changed after recovery approval")
@@ -211,7 +211,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning legacy Shell launcher rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         LauncherRemovalObservation::Changed => {
                             bail!("Legacy Shell launcher removal changed after recovery approval")
@@ -315,7 +315,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         self.io().remove_dir_all(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning Shell snapshot rollback")
                         })?;
-                        changed = true;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellSnapshotRecoveryAssessment::Blocked => {
                         bail!("Shell snapshot changed after recovery approval")
@@ -400,7 +400,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell cache rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         ShellRenderedFileRecoveryAssessment::Blocked => {
                             bail!("Shell cache changed after recovery approval")
@@ -461,7 +461,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning removed Shell cache rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         ShellRenderedFileRemovalRecoveryAssessment::Blocked => {
                             bail!("Shell cache removal changed after recovery approval")
@@ -523,7 +523,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         self.io().remove_dir_all(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning removed Shell snapshot rollback")
                         })?;
-                        changed = true;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellTreeRemovalRecoveryAssessment::Blocked => {
                         bail!("Shell snapshot removal changed after recovery approval")
@@ -636,7 +636,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell profile rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = if committed {
+                                Cleanup::Committed
+                            } else {
+                                Cleanup::Restored
+                            };
                         }
                         ShellProfileFileRecoveryAssessment::Blocked => {
                             bail!("Shell profile changed after recovery approval")
@@ -718,7 +722,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         self.io().remove_file(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning Shell rendered-file rollback")
                         })?;
-                        changed = true;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellRenderedFileRecoveryAssessment::Blocked => {
                         bail!("Shell rendered file changed after recovery approval")
@@ -779,7 +783,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         self.io().remove_file(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning removed Shell rendered-file rollback")
                         })?;
-                        changed = true;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellRenderedFileRemovalRecoveryAssessment::Blocked => {
                         bail!("Shell rendered-file removal changed after recovery approval")

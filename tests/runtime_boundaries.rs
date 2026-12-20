@@ -463,6 +463,107 @@ fn write_applied_app_journal(root: &Path, dest: &Path) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_pending_private_journal(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+    let root = f.state();
+    let private = root.join("app-secret-operation.json");
+    let key = root.join("app-secret-fingerprint.key");
+    let target = f.0.join("fake-root-home/private");
+    let journal = serde_json::json!({
+        "version": 2, "target": target, "rollback": target.with_extension("shine.secret.rollback"),
+        "desired": {
+            "target": target, "source": "file", "source_version": "v", "category": "demo",
+            "fingerprint": "PRIVATE_CANARY", "permissions": {"mode": 0o600}
+        }
+    });
+    fs::write(&private, journal.to_string()).unwrap();
+    fs::write(&key, [42; 32]).unwrap();
+    for path in [&key, &private] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (private, key, target)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_app_recover_reviews_only_one_transaction_even_with_yes() {
+    let mut f = Fixture::new();
+    f.0 = f.0.canonicalize().unwrap();
+    let root = f.state();
+    let dest = f.0.join("fake-root-home/managed");
+    write_applied_app_journal(&root, &dest);
+    let ordinary = root.join("app-operation-journal.toml");
+    let bytes = fs::read(&ordinary).unwrap();
+    let (private, key, target) = write_pending_private_journal(&f);
+    let evidence = fs::read(&private).unwrap();
+    let run = |yes: bool, expected| {
+        let mut cmd = f.shine();
+        cmd.env("TMPDIR", &f.0).args(["app", "recover"]);
+        if yes {
+            cmd.arg("--yes");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!text.contains("PRIVATE_CANARY"), "{text}");
+        text
+    };
+
+    fs::write(&private, r#"{"PRIVATE_CANARY":123}"#).unwrap();
+    let blocked = run(true, 1);
+    assert!(blocked.contains("private files first"), "{blocked}");
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+    fs::write(&private, &evidence).unwrap();
+    let manifest = root.join("app-secret-manifest.json");
+    fs::write(&manifest, r#"{"version":"PRIVATE_CANARY"}"#).unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(run(true, 1).contains("invalid private App secret manifest"));
+    fs::remove_file(&manifest).unwrap();
+    let denied = run(false, 1);
+    assert!(
+        denied.contains("private files first") && denied.contains("approval requires"),
+        "{denied}"
+    );
+    assert_eq!(fs::read(&private).unwrap(), evidence);
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+
+    // Private recovery must not parse or silently consume the ordinary journal.
+    fs::write(&ordinary, "PRIVATE_CANARY = [").unwrap();
+    let first = run(true, 0);
+    assert!(
+        first.contains("only the operation journal")
+            && first.contains("separate approval")
+            && first.contains("shine app recover")
+            && first.contains("--config-dir"),
+        "{first}"
+    );
+    assert!(!private.exists() && !target.exists());
+    assert_eq!(fs::read(&key).unwrap(), [42; 32]);
+    assert_eq!(fs::read_to_string(&ordinary).unwrap(), "PRIVATE_CANARY = [");
+    fs::write(&ordinary, &bytes).unwrap();
+    // With both journals valid, --yes still covers only the private transaction.
+    write_pending_private_journal(&f);
+    assert!(run(true, 0).contains("ordinary App journal remains"));
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+    assert_eq!(fs::read(&dest).unwrap(), b"owned");
+    fs::write(&dest, "user edit").unwrap();
+    run(true, 1);
+    assert_eq!(fs::read(&dest).unwrap(), b"user edit");
+    fs::write(&dest, "owned").unwrap();
+    assert!(run(false, 1).contains("approval requires"));
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+    let second = run(true, 0);
+    assert!(
+        second.contains("rolled back 1") && !second.contains("private files first"),
+        "{second}"
+    );
+    assert!(!ordinary.exists() && !dest.exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f18_state_check_reserves_profile_owners_under_the_effective_home() {
     let f = MaintenanceFixture::new();
@@ -520,21 +621,7 @@ fn f18_state_check_reports_both_app_journals_without_touching_evidence() {
         report.contains("App files: journal found, recovery blocked"),
         "{report}"
     );
-    let private = root.join("app-secret-operation.json");
-    let key = root.join("app-secret-fingerprint.key");
-    let target = f.0.0.join("fake-root-home/private");
-    let journal = serde_json::json!({
-        "version": 2, "target": target, "rollback": target.with_extension("shine.secret.rollback"),
-        "desired": {
-            "target": target, "source": "file", "source_version": "v", "category": "demo",
-            "fingerprint": "PRIVATE_CANARY", "permissions": {"mode": 0o600}
-        }
-    });
-    fs::write(&private, journal.to_string()).unwrap();
-    fs::write(&key, [42; 32]).unwrap();
-    for path in [&key, &private] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let (_, key, target) = write_pending_private_journal(&f.0);
     let report = f.check_recovery(0);
     assert!(
         report.contains("App private files: journal found, ready for review"),

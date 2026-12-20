@@ -11,6 +11,8 @@ struct Fake {
     io: Provider,
     calls: AtomicUsize,
     locked: AtomicBool,
+    edit_after_locked_read: AtomicBool,
+    permission_writes: AtomicUsize,
     fail_decrypt: AtomicBool,
     fail_receipt: AtomicBool,
     fail_cleanup: AtomicBool,
@@ -37,7 +39,14 @@ impl SecretFileObservation for Fake {
         self.io.exists(p)
     }
     fn observe(&self, p: &Path) -> Result<Option<SecretObservation>> {
-        self.io.observe(p)
+        let observed = self.io.observe(p)?;
+        if self.locked.load(Ordering::SeqCst)
+            && observed.is_some()
+            && self.edit_after_locked_read.swap(false, Ordering::SeqCst)
+        {
+            replace_private_file(p, b"edited");
+        }
+        Ok(observed)
     }
     fn state(&self, n: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.io.state(n)
@@ -87,6 +96,7 @@ impl SecretFileIo for Fake {
         self.io.check_rollback_access(p)
     }
     fn set_permissions(&self, p: &Path, m: &SecretFilePermissions) -> Result<()> {
+        self.permission_writes.fetch_add(1, Ordering::SeqCst);
         self.io.set_permissions(p, m)
     }
     fn rename(&self, a: &Path, b: &Path) -> Result<()> {
@@ -248,6 +258,8 @@ async fn setup() -> (PathBuf, Arc<Fake>) {
             io: Provider::new(config),
             calls: AtomicUsize::new(0),
             locked: AtomicBool::new(false),
+            edit_after_locked_read: AtomicBool::new(false),
+            permission_writes: AtomicUsize::new(0),
             fail_decrypt: AtomicBool::new(false),
             fail_receipt: AtomicBool::new(false),
             fail_cleanup: AtomicBool::new(false),
@@ -792,6 +804,9 @@ async fn f18_private_removal_distinguishes_missing_and_empty_receipts() {
             .await
             .unwrap();
         assert_eq!(report.rolled_back_actions.is_empty(), committed);
+        assert!(report.private_files);
+        assert_eq!(report.summary.rolled_back, usize::from(!committed));
+        assert_eq!(report.summary.committed_cleanup, usize::from(committed));
         assert!(!rollback.exists() && provider.journal().is_none());
         assert_eq!(provider.receipt().unwrap(), receipt);
         if committed {
@@ -1403,6 +1418,81 @@ async fn disabling_auto_keeps_ownership_and_missing_key_blocks_mutation() {
         b"old"
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn f18_private_recovery_preserves_an_edit_during_the_final_review() {
+    let (root, provider) = setup().await;
+    let runtime = runtime(&root, provider.clone(), "original", true);
+    provider.fail_receipt.store(true, Ordering::SeqCst);
+    assert!(install(&runtime, false).await.is_err());
+    let target = root.join("service/secrets/password");
+    let journal = provider.journal().unwrap();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    provider.locked.store(false, Ordering::SeqCst);
+    provider
+        .edit_after_locked_read
+        .store(true, Ordering::SeqCst);
+    assert!(
+        runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"edited");
+    assert_eq!(provider.journal().unwrap(), journal);
+    assert!(
+        !runtime
+            .plan_app_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn f18_private_retry_only_writes_changed_permissions() {
+    for mode in [0o600, 0o400] {
+        let (root, provider) = setup().await;
+        let initial = runtime_with_metadata(
+            &root,
+            provider.clone(),
+            "old",
+            &secret_metadata(true).replace("0400", &format!("{mode:04o}")),
+        );
+        install(&initial, false).await.unwrap();
+        let runtime = runtime(&root, provider.clone(), "new", true);
+        provider.fail_create.store(true, Ordering::SeqCst);
+        assert!(install(&runtime, false).await.is_err());
+        let target = root.join("service/secrets/password");
+        let rollback = target.with_file_name("password.shine.secret.rollback");
+        // A prior attempt restored the file and stopped before retiring its journal.
+        fs::rename(&rollback, &target).unwrap();
+        let plan = runtime.plan_app_operation_recovery().await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let before = provider.permission_writes.load(Ordering::SeqCst);
+        let report = runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .unwrap();
+        let changed = usize::from(mode != 0o600);
+        assert_eq!(
+            provider.permission_writes.load(Ordering::SeqCst) - before,
+            changed
+        );
+        assert_eq!(report.summary.rolled_back, changed);
+        assert_eq!(report.rolled_back_actions.len(), 1);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert_eq!(fs::read(target).unwrap(), b"old");
+        assert!(provider.journal().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tokio::test]

@@ -121,9 +121,10 @@ bugs. Check this list before changing the modules named in each entry.
   state as receipt-based, never a live check; missing sources stay explicit. App summary generator
   unknown/trust/failure counts must not be described as user modifications. Table padding uses
   terminal display width, with one shared label width across the visible managed Sys result rows.
-  Generator summary units remain categories by default and files with `--diff`. Shell recovery's
-  legacy `rolled_back_actions` report also counts cleanup after commit; CLI wording must not claim
-  that committed content was rolled back.
+  Generator summary units remain categories by default and files with `--diff`. Recovery output uses
+  the executor's local action summary. Keep the serialized V1 counts stable. The legacy Shell list
+  includes cleanup after commit, and App and Sys may list actions already restored before a retry.
+  Clearing a journal alone must never be reported as a resource rollback.
   Receipt-owned App resources absent from active metadata remain visible even when their entire
   category is gone; they prevent the empty-installation message and retain uninstall-preview
   guidance without becoming upgrade candidates or changing files, receipts or exit status.
