@@ -157,8 +157,8 @@ pub async fn describe_workspace(
 /// Anchors a remote path spec to the remote cwd without disturbing glob
 /// metacharacters anywhere in it. `~`/`$VAR` are expanded (the remote trusts its
 /// own environment); a relative result is prefixed with the cwd by a string
-/// join, never component-canonicalized, so `*`, `?`, `[...]` in any component
-/// survive for rsync/scp's remote shell to expand.
+/// join. Only rsync download sources will expand remote patterns. Upload
+/// targets must reach the receiving tool with this exact spelling.
 fn absolutize_remote_spec(raw: &str) -> Result<String> {
     let expanded = home::full_expand(raw).with_context(|| format!("expanding path {raw:?}"))?;
     if Path::new(&expanded).is_absolute() {

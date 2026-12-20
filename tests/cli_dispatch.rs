@@ -404,6 +404,10 @@ fn f16_review_overlay_export_omits_configuration_locks_after_env_edit() {
         .unwrap();
     legacy.try_lock().unwrap();
     f.run_expect_code(&["env", "set", "PROFILE", "updated-again", "--overlay"], 0);
+    let seal = "workspace/.shine-seal.lock";
+    fs::create_dir(manual.join("workspace")).unwrap();
+    let held = fs::File::create(manual.join(seal)).unwrap();
+    held.try_lock().unwrap();
     fs::write(manual.join("bun.lock"), b"keep").unwrap();
     let export = f.0.join("exported");
     for args in [
@@ -413,6 +417,15 @@ fn f16_review_overlay_export_omits_configuration_locks_after_env_edit() {
         f.run_expect_code(args, 0);
         assert!(manual.join(lock).is_file());
         assert!(!export.join(lock).exists());
+        assert!(!export.join(seal).exists());
+        let probe = fs::File::options()
+            .write(true)
+            .open(manual.join(seal))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
         assert!(
             fs::read_to_string(export.join("shine.env.toml"))
                 .unwrap()

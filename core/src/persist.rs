@@ -206,6 +206,27 @@ pub async fn write_checked(
     checked_publication(path, contents, replace_existing, mode, move |_| verify()).await
 }
 
+/// Replace an existing startup file, keeping its permissions and
+/// Windows streams. The blocking worker owns the checks through replacement.
+pub async fn rewrite_profile_checked(
+    output: OutputPath,
+    contents: Vec<u8>,
+    verify: impl Fn(&OutputPath) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let path = output.resolved.clone();
+    checked_publication(
+        &path,
+        contents,
+        true,
+        PublicationMode::ExistingProfile,
+        move |_| {
+            output.verify()?;
+            verify(&output)
+        },
+    )
+    .await
+}
+
 /// An error after publication (e.g. directory sync) must still undo this write.
 #[derive(Debug)]
 pub struct WritePublished;
@@ -245,6 +266,7 @@ pub async fn write_private_checked(
 
 enum PublicationMode {
     Regular,
+    ExistingProfile,
     Private,
     #[cfg(unix)]
     PrivateExact(u32, fn(&std::fs::File) -> std::io::Result<()>),
@@ -371,7 +393,10 @@ async fn checked_publication(
         #[cfg(unix)]
         let private = private || private_exact;
         #[cfg(windows)]
-        let preserve_security = matches!(mode, PublicationMode::PreserveSecurity(_));
+        let preserve_security = matches!(
+            mode,
+            PublicationMode::PreserveSecurity(_) | PublicationMode::ExistingProfile
+        );
         #[cfg(windows)]
         let private = private || preserve_security;
         let executable = matches!(mode, PublicationMode::Asset { executable: true });
@@ -468,6 +493,10 @@ async fn checked_publication(
             #[cfg(any(windows, test))]
             if let PublicationMode::PreserveSecurity(replace) = &mode {
                 return proxy_replace::publish(&path, &parent.join(&temp), *replace, recheck);
+            }
+            #[cfg(windows)]
+            if matches!(mode, PublicationMode::ExistingProfile) {
+                return windows_profile::replace_profile(&path, &parent.join(&temp));
             }
             #[cfg(unix)]
             {

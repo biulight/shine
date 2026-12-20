@@ -21,6 +21,8 @@ pub async fn handle_self_upgrade(config: &Config, channel: Option<ReleaseChannel
     let (program, sync) = upgrade_paths(config)?;
     let original = crate::env::workspace::file_groups::platform::path_identity(&program.resolved)?;
     let installation = super::receipt::lock(config).await?;
+    // A completed uninstall may have retired the copy while we waited.
+    config.verify_loaded_inputs("self upgrade")?;
     anyhow::ensure!(
         crate::env::workspace::file_groups::platform::path_identity(&program.resolved)? == original,
         "current program changed while waiting for the installation lock; retry"

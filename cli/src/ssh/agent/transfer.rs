@@ -9,7 +9,7 @@ use super::connection::send_error;
 use super::{DuplexStream, SessionContext};
 use crate::home;
 use crate::ssh::protocol::{self, Direction, LogStream, ServerMessage, Tool};
-use crate::ssh::session_context::transfer_outputs;
+use crate::ssh::session_context::{transfer_basename, transfer_outputs};
 use anyhow::{Context, Result, bail};
 use argv::*;
 use relay::spawn_and_relay;
@@ -97,6 +97,29 @@ pub(super) async fn handle_transfer(
         )
         .await?;
         return protocol::write_message(stream, &ServerMessage::Done { code: 0 }).await;
+    }
+
+    // The peer checked the source spelling before local expansion. SCP may
+    // follow a link at an unchecked destination child, even without --force.
+    if tool == Tool::Scp
+        && req.direction == Direction::Upload
+        && req
+            .local_spec
+            .as_deref()
+            .and_then(transfer_basename)
+            .is_none_or(|name| {
+                local_paths
+                    .iter()
+                    .any(|path| path.file_name() != Some(name))
+            })
+    {
+        let message = match req.local_spec.as_deref() {
+            Some(source) if source.contains('\\') && !has_glob_metacharacters(source) => {
+                "SCP cannot verify a source filename containing a backslash. On Windows, use / as in logs/report.txt."
+            }
+            _ => "SCP uploads require a literal source filename; use rsync for wildcard filenames",
+        };
+        return send_error(stream, message).await;
     }
 
     let plan = TransferPlan {

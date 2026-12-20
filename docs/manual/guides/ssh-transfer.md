@@ -39,8 +39,9 @@ Default `posix` mode requires a macOS or Linux remote capable of running a compa
 
 Choose a destination outside the receiving machine's managed preset mirror, even with
 `--force`. For downloads, check the local destination. For uploads, check the remote one.
-If a wildcard or directory transfer could include the mirror, choose a separate receiving
-directory such as `./downloaded/`.
+For wildcard or directory transfers, choose a separate receiving directory such as
+`./downloaded/` if the transfer could reach the mirror or Shine's account files under
+`~/.shine/`. Those files stay protected even when you set `SHINE_CONFIG_DIR` elsewhere.
 
 If a transfer is interrupted, files already copied are not rolled back. Check both locations
 before retrying.
@@ -61,12 +62,16 @@ allowing replacement; SCP may overwrite existing files even without `--force`.
 The remote side resolves the source; the local side resolves the destination. Without a destination,
 the item is placed in the local directory from which `shine ssh` started, using the source name.
 
-Transfers prefer `rsync` and fall back to `scp`. Both ends need SSH and a common transfer tool
-for directories. Rsync skips existing files unless `--force`
-is supplied; for an existing directory, `--force` merges into it. Use `--scp` to skip rsync probing.
-IPv6 literal SSH destinations use SCP for compatibility with system rsync. SCP may overwrite existing
-files even without `--force`, and Shine prints a warning. Its `--dry-run` shows resolved paths without
-copying files.
+Install `rsync` on both ends for directories or wildcard filenames. Rsync skips existing
+files unless you use `--force` to merge changes. Shine excludes persistent lock files such as
+`.shine-seal.lock` even with `--force`.
+
+Shine uses SCP for `--scp`, automatic fallback and literal IPv6 hosts. SCP supports individual
+files with literal remote paths. For SCP uploads, spell out the local filename even if a
+pattern would match only one file. To use rsync over IPv6, connect through an SSH
+host alias. SCP may overwrite files even without `--force`. Its
+`--dry-run` only previews paths.
+
 With rsync, quote paths containing spaces and wildcard patterns in the command you enter:
 
 ```bash
@@ -74,13 +79,14 @@ shine local download './build output/*.log' ./downloaded/
 shine local upload './release notes.txt' '/tmp/release files'
 ```
 
-Spaces and shell punctuation remain part of the remote path; `*`, `?`, and bracket patterns still
-select matching remote files.
+Use `*`, `?` and bracket patterns in sources. Rsync treats these characters literally in upload
+destinations.
 
 ## Upload from local to remote
 
 Run uploads inside the same remote shell. Preview first, and use `--force` only when replacement
-is intended.
+is intended. When uploading from Windows with SCP, use forward slashes in the local source
+path, for example `logs/report.txt` or `C:/work/report.txt`.
 
 | Operation | Command |
 | --- | --- |

@@ -122,7 +122,19 @@ pub async fn handle_seal(
             );
         }
         if seen.insert(std::fs::canonicalize(&path)?) {
-            targets.push(OutputPath::seal_source(state, &config.home_dir, &path)?);
+            let target = OutputPath::seal_source(state, &config.home_dir, &path)?;
+            // A different directory may contain a legitimate same-named source.
+            // Pin it before any file is edited and exclude concurrent seal owners.
+            let source_lock = if shine_core::runtime::is_configuration_sidecar(&target.resolved) {
+                let file = super::file_groups::platform::open_read(&target.resolved)?;
+                file.try_lock_shared().context(
+                    "environment source may be an active seal lock; check the selected sources",
+                )?;
+                Some(same_file::Handle::from_file(file)?)
+            } else {
+                None
+            };
+            targets.push((target, source_lock));
             files.push(path);
         }
     }
@@ -197,7 +209,9 @@ pub async fn handle_seal(
         );
         Ok(())
     });
-    for (completed, ((path, contents), target)) in captured.iter().zip(targets).enumerate() {
+    for (completed, ((path, contents), (target, source_lock))) in
+        captured.iter().zip(targets).enumerate()
+    {
         let result = async {
             verify()?;
             target.verify()?;
@@ -211,12 +225,22 @@ pub async fn handle_seal(
                 .context("source disappeared before sealing")?;
             let updated = prepare_sealed_file(path, contents, &config, encryption.as_ref()).await?;
             let verify = Arc::clone(&verify);
+            let source_path = source_lock.map(|held| (target.resolved.clone(), held));
             replace_sealed_file(
                 target,
                 updated.as_bytes(),
                 contents,
                 workspace_path.as_deref().zip(workspace_snapshot.as_deref()),
-                move || verify(),
+                move || {
+                    verify()?;
+                    if let Some((path, held)) = &source_path {
+                        anyhow::ensure!(
+                            same_file::Handle::from_path(path)? == *held,
+                            "seal source lock changed; retry"
+                        );
+                    }
+                    Ok(())
+                },
             )
             .await
         }

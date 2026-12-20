@@ -1625,7 +1625,8 @@ and asset list. Preview uses the API directly for its moving tag and release-bod
 See [ADR 0175](../decisions/0175-stable-self-upgrade-discovery.md).
 
 `self install` records its explicit or platform-default destination in the user configuration.
-`self upgrade` reads that destination for copy synchronization. Both commands skip project
+`self upgrade` reads that destination for copy synchronization. After acquiring the self-install
+lock it rechecks the user settings before release discovery. Both commands skip project
 discovery and environment sidecars. Check binary destinations and the self-install
 lock before initializing the selected user settings. Recheck the original runtime
 and held locks after administrator waits and before publishing the copy. The
@@ -1812,7 +1813,9 @@ Env catalog lookup uses the user overlay and base for descriptions and sensitivi
 A legacy project base or overlay declaration hides all values by default without
 opening the old catalog. A missing user overlay catalog falls back to the base. An inaccessible selected root or unreadable catalog stops the command before it lists values.
 Export opens the selected directory once, follows an explicit root alias and excludes links below it. It finishes
-the overlay inventory before creating the destination, skipping an existing nested output by directory identity. Reads use the retained root and the inventoried
+the overlay inventory before creating the destination, skipping an existing nested output by directory identity.
+It omits legacy configuration locks and `.shine-seal.lock` without opening or removing them.
+Reads use the retained root and the inventoried
 source for each name. A forced export to an ancestor checks for outputs that would replace overlay inputs
 before initializing state or writing preset files. Export binds the physical output root,
 checks it and the output inventory against the reserved mirror after initialization, and
@@ -1994,7 +1997,10 @@ tools (download) or contacting the agent (upload), then again before handing off
 The local agent retains the session runtime in memory. The remote client uses its
 own selected runtime. Check the resulting basename for a literal source copied
 into a directory. A glob or a trailing slash can cover the destination tree.
-Preview and source-only access remain available.
+Rsync expands patterns only in sources and skips lock names in both directions.
+SCP has no exclusion filters and runs without recursion. After final tool selection,
+the agent checks expanded SCP upload basenames against the original literal filename.
+Preview remains available.
 
 Transfer control connections monitor peer closure concurrently with child output and final wait.
 Failure terminates and reaps the local transfer child, and cancellation drops a child guard. Unix
@@ -2191,6 +2197,8 @@ files disabled and preflights both encryption branches before decrypting old pay
 A fresh OS-random data key encrypts one payload;
 GPG and age wrap its versioned nonce-bound key record. The complete header and wrappers are AEAD
 associated data. The blocking publication task retains the seal lock through staging and rename.
+For a same-named source in another directory, take a nonblocking shared lock before
+reading the batch and recheck that handle against the source at publication.
 Its final check includes the held lock's identity, [policy inputs](../decisions/0208-workspace-encryption-owner.md),
 Workspace and source bytes. Partial multi-file success is reported, never rolled back over external edits.
 
@@ -2273,6 +2281,7 @@ prepare Git-backed inputs and query the service manager. After contention, relea
 locks and repeat the service check and acquisition once. Take the runtime configuration
 lock after the account lock even if user settings will stay unchanged. Final cleanup rechecks the
 remaining inventory, programs and startup edits under the domain and config locks, then removes
-verified copies last.
+verified copies last. Each startup file publication retains the final locks and checks their
+identities and the original file digest again after staging.
 Both final inventories carry forward the exact cache scopes skipped by App removal.
 They still check other categories and all receipts. A retry starts with a fresh inventory. See [ADR 0165](../decisions/0165-self-uninstall.md).

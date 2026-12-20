@@ -211,6 +211,51 @@ fn scp_ipv6_operands_keep_the_complete_address_and_remote_path() {
     }
 }
 
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // Shared process environment, per test_support.
+async fn f16_scp_upload_explains_windows_path_separators() {
+    let _env = crate::test_support::env_lock();
+    let mut ctx = ctx_with("fixture.invalid", vec![], None);
+    ctx.local_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    // SAFETY: the environment guard restores both overrides. No transfer tool
+    // should run, even if a future change incorrectly admits a source.
+    unsafe {
+        std::env::set_var("SHINE_TEST_RSYNC", ctx.local_dir.join("no-rsync"));
+        std::env::set_var("SHINE_TEST_SCP", ctx.local_dir.join("no-scp"));
+    }
+    for source in ["logs/report.txt", "C:/work/report.txt"] {
+        let paths = resolve_local_sources(&ctx, Some(source)).unwrap();
+        assert_eq!(
+            transfer_basename(source),
+            Some(std::ffi::OsStr::new("report.txt"))
+        );
+        assert_eq!(paths[0].file_name(), transfer_basename(source));
+    }
+    for source in [r"logs\report.txt", r"C:\work\report.txt"] {
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        handle_transfer(
+            &mut server,
+            &ctx,
+            TransferRequest {
+                direction: Direction::Upload,
+                remote_spec: "/tmp/report.txt".into(),
+                local_spec: Some(source.into()),
+                force: false,
+                dry_run: false,
+                use_scp: true,
+            },
+        )
+        .await
+        .unwrap();
+        let reply: ServerMessage = protocol::read_message(&mut client).await.unwrap();
+        assert!(
+            matches!(&reply, ServerMessage::Error { message }
+            if message.contains("Windows") && message.contains('/') && !message.contains("wildcard")),
+            "{source}: {reply:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // Shared process environment, per test_support.
@@ -353,8 +398,138 @@ fn rsync_remote_paths_preserve_spaces_and_globs_without_shell_evaluation() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn system_rsync_transfers_remote_spaces_metacharacters_and_globs() {
+async fn f16_rsync_upload_keeps_the_checked_literal_destination() {
+    use std::fs;
+    if !Path::new("/usr/bin/rsync").is_file() {
+        eprintln!("system rsync unavailable; skipping native transfer check");
+        return;
+    }
+    let root = crate::test_support::make_temp_dir("shine-literal-target").await;
+    let lock = root.join("config-write.lock");
+    let literal = root.join("config-write.loc[k]");
+    let source = root.join("input");
+    fs::write(&source, b"content").unwrap();
+    let held = fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+    transfer_outputs(&root, &literal, "input").unwrap();
+    let request = plan(
+        Direction::Upload,
+        literal.to_str().unwrap(),
+        &[source.to_str().unwrap()],
+        true,
+    );
+    run_local_rsync(&root, request).await;
+    assert_eq!(fs::read(&lock).unwrap(), b"");
+    assert!(matches!(
+        fs::File::open(&lock).unwrap().try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    assert_eq!(fs::read(literal).unwrap(), b"content");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn f16_rsync_directory_merge_keeps_nested_sidecars() {
+    use std::fs;
+    if !Path::new("/usr/bin/rsync").is_file() {
+        eprintln!("system rsync unavailable; skipping native transfer check");
+        return;
+    }
+    for direction in [Direction::Download, Direction::Upload] {
+        let root = crate::test_support::make_temp_dir("shine-transfer-tree").await;
+        let source = root.join("source");
+        let dest = root.join("dest");
+        let locks = [
+            ".shine-seal.lock",
+            "child/.shine.env.toml.shine.lock",
+            "child/.shine.config.toml.shine.lock",
+            "child/.config.toml.shine.lock",
+            "child/.shine-seal.lock",
+        ];
+        fs::create_dir_all(source.join("child")).unwrap();
+        fs::create_dir_all(dest.join("child")).unwrap();
+        fs::write(source.join("child/bun.lock"), "asset").unwrap();
+        let held = locks.map(|name| {
+            fs::write(source.join(name), "source lock").unwrap();
+            let file = fs::File::create(dest.join(name)).unwrap();
+            file.try_lock().unwrap();
+            file
+        });
+        let src = format!("{}/", source.display());
+        let dst = dest.to_str().unwrap();
+        transfer_outputs(&root.join("state"), &dest, &src).unwrap();
+        let request = match direction {
+            Direction::Download => plan(direction, &src, &[dst], true),
+            Direction::Upload => plan(direction, dst, &[&src], true),
+        };
+        run_local_rsync(&root, request).await;
+        assert_eq!(fs::read(dest.join("child/bun.lock")).unwrap(), b"asset");
+        if direction == Direction::Download {
+            fs::write(source.join(".ordinary.lock"), "ordinary").unwrap();
+            let pattern = format!("{src}.*.lock");
+            run_local_rsync(&root, plan(direction, &pattern, &[dst], true)).await;
+            assert_eq!(fs::read(dest.join(".ordinary.lock")).unwrap(), b"ordinary");
+        }
+        for name in locks {
+            let path = dest.join(name);
+            assert_eq!(fs::read(&path).unwrap(), b"", "{direction:?} {name}");
+            assert!(matches!(
+                fs::File::open(path).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+async fn run_local_rsync(dir: &Path, request: TransferPlan) {
     use std::os::unix::fs::PermissionsExt;
+    // Model SSH's shell boundary with the system rsync as both endpoints.
+    let ssh = dir.join("ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$*\"\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ctx = ctx_with("fixture", vec![], None);
+    let mut command = build_transfer_argv(Tool::Rsync, &ctx, &request).unwrap();
+    command.program = "/usr/bin/rsync".into();
+    let output = command
+        .process()
+        .env("RSYNC_RSH", ssh)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn f16_scp_does_not_merge_unchecked_trees() {
+    let ctx = ctx_with("dev", vec![], None);
+    for request in [
+        plan(Direction::Download, "/data/", &["/local"], true),
+        plan(Direction::Download, "/data/.*lock", &["/local"], true),
+        plan(
+            Direction::Upload,
+            "/data",
+            &["/local/file", "/local/.shine-seal.lock"],
+            true,
+        ),
+        plan(Direction::Upload, "/data/loc[k]", &["/local/file"], true),
+    ] {
+        assert!(build_transfer_argv(Tool::Scp, &ctx, &request).is_err());
+    }
+    for direction in [Direction::Upload, Direction::Download] {
+        let request = plan(direction, "/data/file", &["/local/file"], true);
+        let cmd = build_transfer_argv(Tool::Scp, &ctx, &request).unwrap();
+        assert!(!cmd.args.iter().any(|arg| arg == "-r"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn system_rsync_transfers_remote_spaces_metacharacters_and_globs() {
     let rsync = Path::new("/usr/bin/rsync");
     if !rsync.is_file() {
         eprintln!("system rsync unavailable; skipping native transfer check");
@@ -370,23 +545,6 @@ async fn system_rsync_transfers_remote_spaces_metacharacters_and_globs() {
     for name in ["report a1.log", "report b2.log", "report c3.log"] {
         std::fs::write(remote.join(name), name).unwrap();
     }
-    // Model SSH's remote-shell command boundary, but execute the peer rsync
-    // locally. No SSH server, credentials, or external host is involved.
-    let ssh = dir.join("ssh");
-    std::fs::write(&ssh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$*\"\n").unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let ctx = ctx_with("fixture", vec![], None);
-    let run_rsync = async |request: TransferPlan| {
-        let mut command = build_transfer_argv(Tool::Rsync, &ctx, &request).unwrap();
-        command.program = rsync.display().to_string();
-        let output = command
-            .process()
-            .env("RSYNC_RSH", &ssh)
-            .output()
-            .await
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-    };
     for pattern in [literal, "report [!c]?.log"] {
         let request = plan(
             Direction::Download,
@@ -394,7 +552,7 @@ async fn system_rsync_transfers_remote_spaces_metacharacters_and_globs() {
             &[local.to_str().unwrap()],
             false,
         );
-        run_rsync(request).await;
+        run_local_rsync(&dir, request).await;
     }
     assert_eq!(
         std::fs::read(local.join(literal)).unwrap(),
@@ -412,7 +570,7 @@ async fn system_rsync_transfers_remote_spaces_metacharacters_and_globs() {
         &[local.join(literal).to_str().unwrap()],
         true,
     );
-    run_rsync(request).await;
+    run_local_rsync(&dir, request).await;
     assert_eq!(
         std::fs::read(destination.join(literal)).unwrap(),
         b"literal contents"
@@ -507,7 +665,7 @@ fn scp_download_argv_shape() {
     let plan = plan(Direction::Download, "/abs/file", &["/home/u/proj"], false);
     let cmd = build_transfer_argv(Tool::Scp, &ctx, &plan).unwrap();
     assert_eq!(cmd.program, "scp");
-    assert!(cmd.args.contains(&"-r".to_string()));
+    assert!(!cmd.args.contains(&"-r".to_string()));
     assert_eq!(operands(&cmd), ["dev:/abs/file", "/home/u/proj"]);
 }
 

@@ -283,6 +283,49 @@ fn sigint_during_osc_restores_termios_and_stops_the_command() {
 }
 
 #[test]
+fn f16_scp_upload_never_hands_off_an_unchecked_child() {
+    for (host, flags, rsync) in [
+        ("fixture.invalid", &["--scp"][..], "/usr/bin/true"),
+        ("fixture.invalid", &[][..], "/usr/bin/false"),
+        ("2001:db8::1", &[][..], "/usr/bin/true"),
+    ] {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let mut command = upload_command(&fixture, root, root, &[], host);
+        let dest = root.join("receive");
+        fs::create_dir(&dest).unwrap();
+        fs::write(root.join("report.txt"), "source").unwrap();
+        let protected = root.join("s/config-write.lock");
+        let held = fs::File::create(&protected).unwrap();
+        held.try_lock().unwrap();
+        std::os::unix::fs::symlink(&protected, dest.join("report.txt")).unwrap();
+        command
+            .env("SHINE_TEST_RSYNC", rsync)
+            .arg("*.txt")
+            .arg(&dest)
+            .args(flags);
+        let output = command.output().unwrap();
+        assert!(
+            !root.join("scp-argv").exists(),
+            "{host} {flags:?}: {output:?}"
+        );
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("use rsync"),
+            "{output:?}"
+        );
+        let preview = command.arg("--dry-run").output().unwrap();
+        assert!(
+            preview.status.success()
+                && String::from_utf8_lossy(&preview.stdout).contains("via scp"),
+            "{preview:?}"
+        );
+        assert!(!root.join("scp-argv").exists());
+        assert_eq!(fs::read(&protected).unwrap(), b"");
+    }
+}
+
+#[test]
 fn upload_glob_in_a_bracketed_session_directory_selects_only_its_files() {
     assert_upload_glob("logs/[ab]/*.txt", "project[1]");
 }
@@ -302,13 +345,18 @@ fn assert_upload_glob(pattern: &str, selected: &str) {
             fs::write(logs.join(format!("{sub}.txt")), dir).unwrap();
         }
     }
-    let args = capture_scp_upload(
+    let output = upload_command(
         &fixture,
         &root.join("project[1]"),
         &root.join("home[1]"),
-        &[],
-        pattern,
-    );
+        &["-S", "/tmp/dev.sock"],
+        "fixture.invalid",
+    )
+    .args([pattern, "/fixture"])
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let args = captured_args(&fixture, "rsync");
     let (_, operands) = args.split_at(args.iter().position(|arg| arg == "--").unwrap() + 1);
     assert_eq!(
         operands.last().map(String::as_str),
@@ -337,11 +385,15 @@ fn assert_user_control_upload(options: &[&str]) {
     let root = fixture.0.canonicalize().unwrap();
     let file = root.join("upload.txt");
     fs::write(&file, "fixture").unwrap();
-    let args = capture_scp_upload(&fixture, &root, &root, options, "upload.txt");
+    let output = upload_command(&fixture, &root, &root, options, "fixture.invalid")
+        .args(["upload.txt", "/fixture", "--scp"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let args = captured_args(&fixture, "scp");
     assert_eq!(
         args,
         [
-            "-r",
             "-o",
             "Port=2222",
             "-o",
@@ -359,13 +411,18 @@ fn assert_user_control_upload(options: &[&str]) {
     assert_eq!(initial, options);
 }
 
-fn capture_scp_upload(
+fn captured_args(fixture: &Fixture, tool: &str) -> Vec<String> {
+    let argv = fs::read_to_string(fixture.0.join(format!("{tool}-argv"))).unwrap();
+    argv.split_terminator('\0').map(str::to_owned).collect()
+}
+
+fn upload_command(
     fixture: &Fixture,
     cwd: &Path,
     home: &Path,
     options: &[&str],
-    source: &str,
-) -> Vec<String> {
+    host: &str,
+) -> Command {
     let root = &fixture.0;
     let bin = root.join("bin");
     for (name, script) in [
@@ -382,7 +439,11 @@ exec /bin/sh -c "$1"
         ),
         (
             "scp",
-            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ARGV_CAPTURE\"\n",
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$CAPTURE_DIR/scp-argv\"\n",
+        ),
+        (
+            "rsync",
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nprintf '%s\\0' \"$@\" > \"$CAPTURE_DIR/rsync-argv\"\n",
         ),
     ] {
         let path = bin.join(name);
@@ -396,14 +457,15 @@ exec /bin/sh -c "$1"
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
     });
     fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
-    let capture = root.join("scp-argv");
     let shine = env!("CARGO_BIN_EXE_shine");
-    let upload = r#"SHINE_SSH_REMOTE_SOCK="$TEST_LOCAL_SOCKET" exec "$SHINE_BIN" local upload "$1" /fixture --scp"#;
+    let upload =
+        r#"SHINE_SSH_REMOTE_SOCK="$TEST_LOCAL_SOCKET" exec "$SHINE_BIN" local upload "$@""#;
     let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]).unwrap();
-    let output = Command::new(shine)
+    let mut command = Command::new(shine);
+    command
         .args(["ssh", "--"])
         .args(options)
-        .args(["fixture.invalid", "/bin/sh", "-c", upload, "upload", source])
+        .args([host, "/bin/sh", "-c", upload, "upload"])
         .current_dir(cwd)
         .env("HOME", home)
         .env_remove("SUDO_USER")
@@ -412,15 +474,11 @@ exec /bin/sh -c "$1"
         .env("PATH", path)
         .env("SHINE_BIN", shine)
         .env("SHINE_TEST_SCP", bin.join("scp"))
-        .env("SHINE_TEST_RSYNC", "/usr/bin/false")
-        .env("ARGV_CAPTURE", &capture)
+        .env("SHINE_TEST_RSYNC", bin.join("rsync"))
+        .env("CAPTURE_DIR", root)
         .env("SSH_CAPTURE", root.join("ssh-argv"))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let argv = fs::read_to_string(capture).unwrap();
-    argv.split_terminator('\0').map(str::to_owned).collect()
+        .stdin(std::process::Stdio::null());
+    command
 }
 
 #[test]

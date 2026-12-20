@@ -107,7 +107,7 @@ pub fn check_output_directory<'a>(
 }
 
 /// A recursive writer has no closed inventory. It cannot claim an ancestor
-/// of the runtime mirror or a detached checkout either.
+/// of the runtime mirror, a detached checkout or account control files either.
 pub fn check_output_tree(state: &Path, home: &Path, directory: &Path) -> anyhow::Result<PathBuf> {
     check_directory(
         state,
@@ -200,6 +200,17 @@ fn check_directory<'a>(
     check(&target, false)?;
     if tree {
         let root = key(&target);
+        let declared = key(&declared);
+        // A transfer's child filters never see the receiving root itself.
+        for path in [&declared, &root] {
+            anyhow::ensure!(
+                !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(crate::runtime::is_file_group_lock_directory),
+                STATE_RESERVED_MESSAGE
+            );
+        }
         anyhow::ensure!(
             !mirror.starts_with(&root) && !roots.iter().any(|state| state.starts_with(&root)),
             "managed mirrors are read-only; choose a different directory"
@@ -210,6 +221,17 @@ fn check_directory<'a>(
                 .is_some_and(|path| path.starts_with(&root)),
             STATE_RESERVED_MESSAGE
         );
+        // The account lock and owner records can live outside the runtime,
+        // and either parent can be redirected independently.
+        if let OutputKind::User(home) = kind {
+            for parent in [home.join(".shine"), home.join(".shine/profile")] {
+                anyhow::ensure!(
+                    !key(&parent).starts_with(&declared)
+                        && !key(&resolve_output_directory(&parent)?).starts_with(&root),
+                    STATE_RESERVED_MESSAGE
+                );
+            }
+        }
     }
     // Export rejects interior links independently and supplies its complete inventory.
     for relative in outputs {

@@ -58,6 +58,15 @@ impl SessionContext {
     }
 }
 
+// Only this spelling lets the receiver check a specific child of a directory.
+pub(super) fn transfer_basename(source: &str) -> Option<&std::ffi::OsStr> {
+    let name = source.rsplit('/').next()?;
+    if matches!(name, "" | "." | "..") || name.contains(['*', '?', '[', '\\']) {
+        return None;
+    }
+    Path::new(name).file_name().filter(|part| *part == name)
+}
+
 // Check on the receiving machine. A transfer can target a directory or an
 // existing file, including a link that SCP may follow and truncate.
 pub(super) fn transfer_outputs(state: &Path, dest: &Path, source: &str) -> Result<Vec<PathBuf>> {
@@ -80,10 +89,7 @@ pub(super) fn transfer_outputs(state: &Path, dest: &Path, source: &str) -> Resul
     // A literal source copied into an existing directory writes below its
     // basename. Globs and trailing slashes can select multiple children.
     if dest.is_dir()
-        && let Some(name) = source.rsplit('/').next()
-        && !matches!(name, "" | "." | "..")
-        && !name.contains(['*', '?', '[', '\\'])
-        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+        && let Some(name) = transfer_basename(source)
     {
         return Ok(vec![
             check_output_directory(state, dest, std::iter::empty())?,
@@ -96,6 +102,86 @@ pub(super) fn transfer_outputs(state: &Path, dest: &Path, source: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn f16_recursive_transfer_rejects_file_group_lock_roots_and_aliases() {
+        use std::fs;
+        let root = crate::test_support::make_temp_dir("shine-transfer-lock-directory").await;
+        let state = root.join("state");
+        let locks = root.join("shine-file-group-locks-123");
+        let ordinary = root.join("ordinary");
+        let alias = root.join("alias");
+        let declared = root.join("shine-file-group-locks-456");
+        fs::create_dir(&locks).unwrap();
+        fs::create_dir(&ordinary).unwrap();
+        crate::test_support::link_directory(&locks, &alias);
+        crate::test_support::link_directory(&ordinary, &declared);
+        let name = "a".repeat(64);
+        let path = locks.join(&name);
+        let held = fs::File::create(&path).unwrap();
+        held.try_lock().unwrap();
+        fs::write(ordinary.join(&name), "ordinary").unwrap();
+        transfer_outputs(&state, &ordinary, "/data/").unwrap();
+        transfer_outputs(&state, &ordinary, &name).unwrap();
+        for dest in [&locks, &alias, &declared] {
+            for source in ["/data/", "/data/*"] {
+                let result = transfer_outputs(&state, dest, source);
+                assert!(result.is_err(), "{source} -> {dest:?}: {result:?}");
+                assert!(result.unwrap_err().to_string().contains("reserved"));
+            }
+        }
+        let probe = fs::File::options().write(true).open(path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop((held, probe));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f16_recursive_transfer_protects_account_files_with_detached_runtime() {
+        use std::fs;
+        let _guard = crate::test_support::env_lock();
+        let root = std::env::temp_dir().join(format!("shine-transfer-{}", uuid::Uuid::new_v4()));
+        let state = root.join("runtime");
+        let home = root.join("home");
+        let account = home.join(".shine");
+        let profiles = root.join("profiles");
+        fs::create_dir_all(&account).unwrap();
+        fs::create_dir(&profiles).unwrap();
+        crate::test_support::link_directory(&profiles, &account.join("profile"));
+        crate::test_support::link_directory(&account, &root.join("alias"));
+        // SAFETY: the shared environment guard serializes and restores these changes.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("SUDO_USER");
+        }
+        let lock = account.join("sys-profile.lock");
+        let held = fs::File::create(&lock).unwrap();
+        held.try_lock().unwrap();
+        transfer_outputs(&state, &account, "/data/notes").unwrap();
+        transfer_outputs(&state, &profiles, "/data/notes").unwrap();
+        let downloads = account.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        transfer_outputs(&state, &downloads, "/data/*").unwrap();
+        for target in [&account, &home, &root.join("alias"), &profiles] {
+            for source in ["/data/*.lock", "/data/"] {
+                let result = transfer_outputs(&state, target, source);
+                assert!(
+                    result.unwrap_err().to_string().contains("reserved"),
+                    "{source} -> {target:?}"
+                );
+            }
+        }
+        let probe = fs::File::options().write(true).open(lock).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop((held, probe));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn mirror_transfer_checks_named_children_and_recursive_targets() {

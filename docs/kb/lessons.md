@@ -1,5 +1,25 @@
 # Lessons Learned
 
+## 2026-12-20 — Check the path the transfer tool receives
+
+A literal upload destination containing brackets passed both path checks, then
+the remote shell expanded it to the held lock. Test the shell boundary with
+local rsync peers. Also merge a directory containing nested locks and an ordinary
+`bun.lock`. Check both transferred bytes and contention on the original lock path.
+Test the lock directory as a receiving root too, since child filters never see it.
+For SCP uploads, a wildcard matching just one file still leaves the receiver
+unable to check the child for links. Assert that the copy tool never starts.
+The POSIX receiver cannot assume a backslash separates Windows path components.
+Suggest forward slashes for Windows sources and keep the same basename check on both sides.
+
+## 2026-12-20 — Recheck both the selected copy and the startup edits
+
+An unchanged program and lock can outlive the setting that selected a second
+copy. Let uninstall clear that setting while upgrade waits, then check that
+upgrade stops before release discovery. For startup cleanup, queue publication
+behind a busy worker. Change the account lock and the original file separately.
+Cancelling the waiter must leave the locks with the worker until it finishes.
+
 ## 2026-12-20 — Isolate directory replacement from lock replacement
 
 After Git reset or binary copy, a final configuration check can report failure

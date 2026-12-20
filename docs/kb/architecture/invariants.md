@@ -1835,8 +1835,13 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   again. Remove only owned entries and the empty directory. Preserve replacements and
   unexpected files.
 - **SSH transfers check the receiving runtime.** Guard local download targets and remote
-  upload targets before handoff. Keep previews available. The peer cannot choose the
-  runtime used for local path checks.
+  upload targets before handoff. Without a closed inventory, reject trees that could
+  reach the account lock or Sys owner records, including redirected parents outside
+  the runtime. [Filter sidecar names](../decisions/0224-transfer-locks.md) at every
+  depth in rsync and reject file-group lock directories as recursive targets.
+  Keep SCP nonrecursive, including fallback. Require each uploaded basename
+  to match the literal name checked by the receiver. Keep previews available.
+  The peer cannot choose the runtime used for local path checks.
 - **SSH construction preserves the user option boundary and wrapper bytes.** The named parsed
   result is local input data, not approval. Preserve separate/attached option values, repeated
   option order, `--`, destination and remote argv; POSIX quoting and encoded Windows wrappers stay
@@ -1875,7 +1880,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   imply support for modern GNU options. Use per-file `--progress`, supported by macOS's rsync
   2.6.9-compatible implementation, rather than `--info=progress2`.
 - **Rsync remote paths cross a shell boundary.** Escape whitespace and shell-active syntax while
-  retaining `*`, `?`, and bracket glob patterns. Pin `RSYNC_OLD_ARGS=1` and `RSYNC_PROTECT_ARGS=0`
+  retaining `*`, `?`, and bracket glob patterns only for download sources.
+  Pin `RSYNC_OLD_ARGS=1` and `RSYNC_PROTECT_ARGS=0`
   on the transfer child so new rsync does not double-escape and older versions do not enable
   protocol argument protection from ambient settings. SCP retains its own operand handling.
 

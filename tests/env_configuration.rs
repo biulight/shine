@@ -551,6 +551,39 @@ fn workspace_seal_succeeds_with_legacy_locks_retained_or_cleaned_before_upgrade(
 }
 
 #[test]
+fn f16_seal_rejects_another_workspaces_active_lock_before_any_write() {
+    let f = Fixture::new();
+    f.write(
+        "project/shine.workspace.toml",
+        "[env]\nfiles=['.env','child/.shine-seal.lock']\n",
+    );
+    f.write("project/.env", PLAIN_SOURCE);
+    let path = f.0.join("project/child/.shine-seal.lock");
+    let held = fs::File::create_new(&path).unwrap();
+    held.try_lock().unwrap();
+    for args in [
+        &["secret", "seal", ".shine-seal.lock"][..],
+        &["secret", "seal"],
+    ] {
+        f.fail(true, args, "active seal lock");
+        assert_eq!(f.read("project/.env"), PLAIN_SOURCE);
+        let probe = fs::File::options().write(true).open(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+    drop(held);
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    f.write("project/child/.shine-seal.lock", PLAIN_SOURCE);
+    f.ok(true, &["secret", "seal"]);
+    assert!(
+        f.read("project/child/.shine-seal.lock")
+            .contains("[payload]")
+    );
+}
+
+#[test]
 fn seal_rejects_its_own_lock_before_any_replacement() {
     let f = Fixture::new();
     f.write(

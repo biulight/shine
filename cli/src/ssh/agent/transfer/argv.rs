@@ -5,6 +5,7 @@ use crate::ssh::{
     session_context::SessionContext,
 };
 use anyhow::{Context, Result, bail};
+use shine_core::runtime::CONFIGURATION_SIDECARS;
 use std::path::{Path, PathBuf};
 
 /// A validated, resolved transfer ready to be turned into an argv.
@@ -43,6 +44,27 @@ impl TransferCommand {
     }
 }
 
+fn lock_names() -> impl Iterator<Item = &'static str> {
+    CONFIGURATION_SIDECARS
+        .iter()
+        .copied()
+        .chain(["shine-admin.lockfile", "sys-profile.lock"])
+}
+
+// The receiver may be case-insensitive. Match basenames at every depth
+// without treating ordinary files such as bun.lock as control files.
+fn exclude_lock(name: &str) -> String {
+    let mut filter = String::from("--exclude=");
+    for ch in name.chars() {
+        if ch.is_ascii_lowercase() {
+            filter.extend(['[', ch, ch.to_ascii_uppercase(), ']']);
+        } else {
+            filter.push(ch);
+        }
+    }
+    filter
+}
+
 /// Builds the rsync/scp argv (the pure, unit-tested seam). Never lets wire input
 /// reach an option position: the remote operand is always `<host>:<remote_spec>`
 /// after a `--`, and the ssh reconnection string is built solely from `ctx`.
@@ -55,7 +77,7 @@ pub(super) fn build_transfer_argv(
         bail!("remote path contains an illegal control character");
     }
     let remote_spec = if tool == Tool::Rsync {
-        escape_rsync_remote_spec(&plan.remote_spec)
+        escape_rsync_remote_spec(&plan.remote_spec, plan.direction)
     } else {
         plan.remote_spec.clone()
     };
@@ -73,6 +95,11 @@ pub(super) fn build_transfer_argv(
     match tool {
         Tool::Rsync => {
             args.push("-a".to_string());
+            args.extend(
+                lock_names()
+                    .chain(["shine-file-group-locks-*/"])
+                    .map(exclude_lock),
+            );
             if plan.dry_run {
                 args.push("-n".to_string());
                 args.push("--itemize-changes".to_string());
@@ -90,7 +117,26 @@ pub(super) fn build_transfer_argv(
             args.push("--".to_string());
         }
         Tool::Scp => {
-            args.push("-r".to_string());
+            // SCP cannot filter descendants. Leave recursion disabled even on
+            // automatic fallback. Only the upload side has expanded local globs.
+            if plan.remote_spec.contains(['*', '?', '[', '\\', '{'])
+                || (plan.remote_spec.ends_with('/') && plan.direction == Direction::Download)
+            {
+                bail!(
+                    "SCP needs a literal remote file path; use rsync for patterns or directories"
+                );
+            }
+            if plan.direction == Direction::Upload
+                && plan.local_paths.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            lock_names().any(|reserved| name.eq_ignore_ascii_case(reserved))
+                        })
+                })
+            {
+                bail!("SCP cannot safely transfer a Shine lock file");
+            }
             for opt in scp_connection_options(ctx)? {
                 args.push(opt);
             }
@@ -142,30 +188,17 @@ pub(super) fn transfer_host(host: &str) -> String {
     }
 }
 
-/// Preserve remote glob expansion while keeping whitespace and shell syntax in
-/// the path literal. A local argv separator does not protect the remote shell.
-fn escape_rsync_remote_spec(spec: &str) -> String {
+/// Only a download source is a pattern. The upload destination must remain
+/// the exact path checked on the receiving host.
+fn escape_rsync_remote_spec(spec: &str, direction: Direction) -> String {
     let mut escaped = String::with_capacity(spec.len());
     for ch in spec.chars() {
         if !(ch.is_ascii_alphanumeric()
             || matches!(
                 ch,
-                '/' | '.'
-                    | '_'
-                    | '-'
-                    | ':'
-                    | '@'
-                    | '+'
-                    | ','
-                    | '%'
-                    | '='
-                    | '*'
-                    | '?'
-                    | '['
-                    | ']'
-                    | '!'
-                    | '^'
-            ))
+                '/' | '.' | '_' | '-' | ':' | '@' | '+' | ',' | '%' | '='
+            )
+            || direction == Direction::Download && matches!(ch, '*' | '?' | '[' | ']' | '!' | '^'))
         {
             escaped.push('\\');
         }

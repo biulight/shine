@@ -101,29 +101,34 @@ pub(crate) fn control_entry(relative: &Path) -> Option<ControlEntry> {
         .then_some(ControlEntry::Reserved)
 }
 
-fn configuration_sidecar(name: &str) -> bool {
-    matches!(
-        name,
-        ".shine.config.toml.shine.lock" | ".shine.env.toml.shine.lock" | ".config.toml.shine.lock"
-    )
-}
+/// Exact basenames reserved even in a project outside the runtime.
+pub const CONFIGURATION_SIDECARS: &[&str] = &[
+    ".shine.config.toml.shine.lock",
+    ".shine.env.toml.shine.lock",
+    ".config.toml.shine.lock",
+    ".shine-seal.lock",
+];
 
-/// Historical configuration locks are runtime artifacts, including in manual overlays.
+/// Neither historical configuration locks nor active seal locks are preset assets.
 pub fn is_configuration_sidecar(path: &Path) -> bool {
     crate::install::manifest::claim_key(path)
         .file_name()
         .and_then(entry_component)
-        .is_some_and(configuration_sidecar)
+        .is_some_and(|name| CONFIGURATION_SIDECARS.contains(&name))
+}
+
+pub(crate) fn is_file_group_lock_directory(name: &str) -> bool {
+    name.starts_with("shine-file-group-locks-")
 }
 
 /// These names also live outside the runtime, beside the files they coordinate.
 pub(crate) fn contains_sidecar_lock(path: &Path) -> bool {
     let mut parent = None;
     for name in path.iter().map(entry_component) {
-        if name.is_some_and(configuration_sidecar)
-            || matches!(name, Some(".shine-seal.lock" | "shine-admin.lockfile"))
+        if name.is_some_and(|name| CONFIGURATION_SIDECARS.contains(&name))
+            || name == Some("shine-admin.lockfile")
             || (parent == Some(".shine") && name == Some("sys-profile.lock"))
-            || (parent.is_some_and(|p: &str| p.starts_with("shine-file-group-locks-"))
+            || (parent.is_some_and(is_file_group_lock_directory)
                 && name.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
         {
             return true;

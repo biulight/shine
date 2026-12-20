@@ -832,7 +832,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             verify_installation()?;
             let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
-            rewrite_existing(output, text.as_bytes()).await?;
+            rewrite_existing(output, text.as_bytes(), &config_guard, hash).await?;
         }
         for (path, hash) in &cleanup.files {
             verify_installation()?;
@@ -871,14 +871,20 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-async fn rewrite_existing(output: OutputPath, bytes: &[u8]) -> Result<()> {
-    output.write(bytes.to_vec(), true, false).await
-}
-
-#[cfg(windows)]
-async fn rewrite_existing(output: OutputPath, bytes: &[u8]) -> Result<()> {
-    crate::persist::publish_profile(output.clone(), bytes, output, true).await
+async fn rewrite_existing(
+    output: OutputPath,
+    bytes: &[u8],
+    guard: &crate::config::RuntimeWriteGuard,
+    hash: &str,
+) -> Result<()> {
+    let guard = guard.clone();
+    let hash = hash.to_owned();
+    crate::persist::rewrite_profile_checked(output, bytes.to_vec(), move |output| {
+        guard.verify()?;
+        crate::git_pull::recovery::check_pending(output.state())?;
+        verify_file(&output.resolved, &hash)
+    })
+    .await
 }
 
 fn verify_file(path: &Path, hash: &str) -> Result<()> {
@@ -892,6 +898,117 @@ fn verify_file(path: &Path, hash: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone, Copy)]
+    enum DuringRewrite {
+        Edit,
+        ReplaceLock,
+        Cancel,
+    }
+
+    fn queued_startup_rewrite(change: DuringRewrite) {
+        use shine_core::runtime::{HeldLocks, RealHost};
+        use std::fs;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = crate::test_support::make_temp_dir("shine-startup").await;
+                let config = super::Config::new_for_test(&root);
+                let path = root.join(".profile");
+                fs::write(&path, b"original").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+                }
+                let account = root.join("sys-profile.lock");
+                let held = HeldLocks::default();
+                let outer = held.acquire(&RealHost, &account).await.unwrap();
+                let guard = config
+                    .write_runtime()
+                    .unwrap()
+                    .lock_config(&held)
+                    .await
+                    .unwrap();
+                let output = super::OutputPath::new(&root, &path).unwrap();
+                let hash = shine_core::digest::sha256_hex(b"original");
+                guard.verify().unwrap();
+                super::verify_file(&path, &hash).unwrap();
+                let (release, wait) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = wait.recv();
+                });
+                let mut pending =
+                    Box::pin(super::rewrite_existing(output, b"clean", &guard, &hash));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                match change {
+                    DuringRewrite::Edit => fs::write(&path, b"edited").unwrap(),
+                    DuringRewrite::ReplaceLock => {
+                        fs::rename(&account, root.join("old.lock")).unwrap();
+                        fs::write(&account, "").unwrap();
+                    }
+                    DuringRewrite::Cancel => {
+                        drop(pending);
+                        drop((guard, outer));
+                        let probes = [account, root.join("config-write.lock")]
+                            .map(|p| fs::File::options().write(true).open(p).unwrap());
+                        let queued = probes.each_ref().map(fs::File::try_lock);
+                        release.send(()).unwrap();
+                        blocker.await.unwrap();
+                        tokio::task::spawn_blocking(|| ()).await.unwrap();
+                        for (probe, result) in probes.into_iter().zip(queued) {
+                            assert!(matches!(result, Err(fs::TryLockError::WouldBlock)));
+                            probe.try_lock().unwrap();
+                        }
+                        assert_eq!(fs::read(&path).unwrap(), b"clean");
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            assert_eq!(
+                                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                                0o640
+                            );
+                        }
+                        fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
+                }
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                let result = pending.await;
+                let (expected, message) = match change {
+                    DuringRewrite::Edit => ("edited", "changed during cleanup"),
+                    DuringRewrite::ReplaceLock => ("original", "lock changed"),
+                    DuringRewrite::Cancel => unreachable!(),
+                };
+                assert_eq!(fs::read_to_string(path).unwrap(), expected, "{result:?}");
+                assert!(format!("{:#}", result.unwrap_err()).contains(message));
+                drop((outer, guard));
+                fs::remove_dir_all(root).unwrap();
+            });
+    }
+
+    #[test]
+    fn f16_startup_rewrite_rechecks_original() {
+        queued_startup_rewrite(DuringRewrite::Edit);
+    }
+
+    #[test]
+    fn f16_startup_rewrite_rechecks_account_lock() {
+        queued_startup_rewrite(DuringRewrite::ReplaceLock);
+    }
+
+    #[test]
+    fn f16_startup_rewrite_keeps_locks_after_cancel() {
+        queued_startup_rewrite(DuringRewrite::Cancel);
+    }
+
     #[tokio::test]
     async fn f16_windows_config_cleanup_rejects_extra_links_during_preflight() {
         let dir = crate::test_support::make_temp_dir("shine-config-links").await;
@@ -933,9 +1050,16 @@ mod tests {
         let before = security(query);
         let stream = dir.join("profile.ps1:personal");
         std::fs::write(&stream, b"stream").unwrap();
-        super::rewrite_existing(super::OutputPath::new(&dir, &path).unwrap(), b"# retained")
-            .await
-            .unwrap();
+        let guard = crate::config::lock_runtime(&dir).await.unwrap();
+        super::rewrite_existing(
+            super::OutputPath::new(&dir, &path).unwrap(),
+            b"# retained",
+            &guard,
+            &shine_core::digest::sha256_hex(b"# profile"),
+        )
+        .await
+        .unwrap();
+        drop(guard);
         assert_eq!(std::fs::read(&path).unwrap(), b"# retained");
         assert_eq!(security(query), before);
         assert_eq!(std::fs::read(&stream).unwrap(), b"stream");

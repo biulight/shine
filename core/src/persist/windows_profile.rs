@@ -116,7 +116,7 @@ pub(super) async fn write_profile_like_inner(
     result.context("preserving Windows profile security")
 }
 
-fn replace_profile(path: &Path, temp: &Path) -> Result<()> {
+pub(super) fn replace_profile(path: &Path, temp: &Path) -> Result<()> {
     replace(path, temp, None)
 }
 
