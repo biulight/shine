@@ -32,16 +32,12 @@ where
             self.check_mirror_paths(&crate::runtime::file_claims::app_action_paths(&action.kind))
                 .await?;
             let action_state = journal.action_state(&action.action_id)?;
-            if matching_app_receipt(&manifest, action)
-                && !matches!(
-                    action.kind,
-                    ActionKindV1::UpdateManagedFile { .. }
-                        | ActionKindV1::RelocateManagedFile { .. }
-                        | ActionKindV1::RelocateManagedJson { .. }
-                        | ActionKindV1::RemoveManagedFile { .. }
-                        | ActionKindV1::RemoveManagedFileWithBackup { .. }
-                        | ActionKindV1::ForceRemoveManagedFile { .. }
-                )
+            // Only creation has no rollback material to clean after receipt commit.
+            if matches!(
+                action.kind,
+                ActionKindV1::CreateManagedFile { .. }
+                    | ActionKindV1::CreateManagedFileWithBackup { .. }
+            ) && matching_app_receipt(&manifest, action)
             {
                 continue;
             }

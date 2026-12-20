@@ -939,6 +939,58 @@ async fn recover_pending_sys_operation(runtime: &CoreRuntime<InMemoryHost>) {
 }
 
 #[tokio::test]
+async fn f18_sys_recovery_rechecks_approval_after_privileged_lock_wait() {
+    for changed in [
+        crate::runtime::SYS_OPERATION_JOURNAL_FILE,
+        "sys-manifest.toml",
+    ] {
+        let (runtime, destination, _) = installed_managed_file_without_preset();
+        let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
+        let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+        interrupt_sys_manifest_write(&runtime, request, &plan).await;
+        let host = runtime.host();
+        let rollback = crate::action::managed_file_rollback_path(&destination);
+        let root = &runtime.context().shine_dir;
+        let journal = root.join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+        let manifest = root.join("sys-manifest.toml");
+        let plan = runtime.plan_sys_operation_recovery().await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let guard = host.acquire_privileged_operation().await.unwrap();
+        let pending = runtime.recover_sys_operation_approved(&approval);
+        tokio::pin!(pending);
+        assert!(
+            crate::runtime::tests::poll_once(pending.as_mut())
+                .await
+                .is_pending()
+        );
+
+        // Keep both the receipt boundary and the resource assessment valid.
+        let path = root.join(changed);
+        let mut bytes = host.read(&path).await.unwrap();
+        bytes.extend_from_slice(b"\n# edited during lock wait\n");
+        host.put_file(path, bytes);
+        let evidence = host.read(&journal).await.unwrap();
+        let receipts = host.read(&manifest).await.unwrap();
+        drop(guard);
+        let error = pending.await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::plan::PlanApprovalError>(),
+            Some(&crate::plan::PlanApprovalError::PlanChanged),
+            "{changed}: {error:#}"
+        );
+        assert_eq!(host.read(&journal).await.unwrap(), evidence);
+        assert_eq!(host.read(&manifest).await.unwrap(), receipts);
+        assert_eq!(host.read(&rollback).await.unwrap(), b"managed");
+        assert!(host.read(&destination).await.unwrap_err().is_not_found());
+
+        recover_pending_sys_operation(&runtime).await;
+        assert_eq!(host.read(&destination).await.unwrap(), b"managed");
+        assert!(host.read(&rollback).await.unwrap_err().is_not_found());
+        assert!(host.read(&journal).await.unwrap_err().is_not_found());
+    }
+}
+
+#[tokio::test]
 async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_recovery() {
     let (runtime, destination, previous_entry) = installed_managed_file_without_preset();
     let rollback = crate::action::managed_file_rollback_path(&destination);

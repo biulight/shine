@@ -1,5 +1,17 @@
 # Lessons Learned
 
+## 2026-12-20 — Check cleanup and approval at recovery boundaries
+
+An App JSON merge with a durable receipt skipped its approved cleanup and
+left the rollback file behind. Interrupt after saving the receipt, change an
+unrelated JSON key and check both the destination and the rollback path.
+Only committed file creation can skip the resource handler entirely.
+
+Sys recovery accepted changed evidence after waiting for the privileged
+lock because the receipt and resource still allowed rollback. Edit only a
+comment in the journal or manifest during the wait. The original approval
+must fail, and fresh review must still permit recovery.
+
 ## 2026-12-20 — Check the path the transfer tool receives
 
 A literal upload destination containing brackets passed both path checks, then

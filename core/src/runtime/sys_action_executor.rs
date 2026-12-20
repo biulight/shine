@@ -210,7 +210,7 @@ where
             load_sys_operation_journal(self.host(), &self.context().shine_dir)
                 .await?
                 .context("no interrupted Sys operation is available for recovery")?;
-        self.plan_sys_operation_recovery_from_journal(journal, journal_bytes)
+        self.plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
             .await
     }
 
@@ -237,14 +237,14 @@ where
             applied_actions,
             receipt_committed_actions,
             recovery_plan: self
-                .plan_sys_operation_recovery_from_journal(journal, journal_bytes)
+                .plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
                 .await?,
         }))
     }
 
     async fn plan_sys_operation_recovery_from_journal(
         &self,
-        journal: SysOperationJournalV1,
+        journal: &SysOperationJournalV1,
         journal_bytes: Vec<u8>,
     ) -> Result<PlanV1> {
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
@@ -553,17 +553,21 @@ where
         };
         self.verify_configuration().await?;
         let plan = self
-            .plan_sys_operation_recovery_from_journal(journal, journal_bytes)
+            .plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
             .await?;
         approval.validate(&plan)?;
-        if !plan.is_ready() {
-            bail!("Sys recovery Plan is blocked");
-        }
         let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
-        let (mut journal, _) = load_sys_operation_journal(self.host(), &self.context().shine_dir)
-            .await?
-            .context("no interrupted Sys operation is available for recovery")?;
+        let (mut journal, journal_bytes) =
+            load_sys_operation_journal(self.host(), &self.context().shine_dir)
+                .await?
+                .context("no interrupted Sys operation is available for recovery")?;
+        // Bind the exact journal used below, even when its receipt transition is still valid.
+        approval.validate(
+            &self
+                .plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
+                .await?,
+        )?;
         let action = &journal.action_ir.actions[0];
         let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let boundary = receipt_boundary(

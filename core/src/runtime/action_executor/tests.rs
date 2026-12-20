@@ -1289,6 +1289,50 @@ async fn recovery_after_update_receipt_commit_cleans_only_rollback_material() {
 }
 
 #[tokio::test]
+async fn f18_committed_json_merge_cleans_only_unchanged_rollback() {
+    let runtime = runtime();
+    let host = runtime.host();
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let rollback = managed_file_rollback_path(&destination);
+    let journal = runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE);
+    let original = br#"{"proxy":"old","containersProxy":"old","theme":"light"}"#;
+    let source = br#"{"proxy":"new","containersProxy":"new"}"#;
+    host.put_file(&destination, original.to_vec());
+    save_json_receipt(&runtime, original).await;
+    let previous = managed_json_hash(original, &json_keys()).unwrap();
+    let ir = json_merge_action_ir(&runtime, Some(original), Some(previous), source);
+    let (plan, approval) = approved_update_plan(&runtime, &ir);
+    runtime
+        .execute_app_managed_json_merge_approved(&plan, &approval, ir, source)
+        .await
+        .unwrap();
+    save_json_receipt(&runtime, source).await;
+    let edited = br#"{"proxy":"new","containersProxy":"new","theme":"dark"}"#;
+    host.put_file(&destination, edited.to_vec());
+    let evidence = host.read(&journal).await.unwrap();
+    assert_eq!(host.read(&rollback).await.unwrap(), original);
+
+    host.put_file(&rollback, b"changed".to_vec());
+    let blocked = runtime.plan_app_operation_recovery().await.unwrap();
+    assert!(!blocked.is_ready());
+    assert_eq!(host.read(&journal).await.unwrap(), evidence);
+    assert_eq!(host.read(&rollback).await.unwrap(), b"changed");
+    host.put_file(&rollback, original.to_vec());
+
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &plan,
+        PlanActionV1::Remove,
+        "app_recovery_remove_committed_json_rollback",
+    );
+    let report = approve_and_recover(&runtime, &plan).await;
+    assert!(report.rolled_back_actions.is_empty());
+    assert_eq!(host.read(&destination).await.unwrap(), edited);
+    assert!(host.read(&rollback).await.unwrap_err().is_not_found());
+    assert!(host.read(&journal).await.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
 async fn interrupted_json_update_restores_only_managed_keys() {
     let runtime = runtime();
     let previous_source = br#"{"proxy":{"mode":"old"},"containersProxy":{"mode":"old"}}"#;

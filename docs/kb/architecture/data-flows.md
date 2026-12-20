@@ -1038,9 +1038,10 @@ If execution is interrupted, recovery is separate from ordinary lifecycle planni
 
 ```text
 read versioned journal + App manifest + destination + optional persistent/transaction backup
+  → build app-recovery Plan bound to exact journal, manifest, and current path bytes
   → matching durable creation receipt => preserve manifest-owned destination/backup; clean journal
-  → matching durable update receipt => preserve destination; remove only unchanged rollback material
-  → otherwise build app-recovery Plan bound to exact journal, manifest, and current path bytes
+  → matching durable update or JSON merge receipt => preserve the current destination and
+    remove only unchanged rollback material
   → absent-create: remove only unchanged desired bytes
   → backup-create: restore only original/missing, missing/original, or desired/original safe state
   → managed-update: use the same safe states with `.shine.rollback` and the previous receipt
@@ -1401,9 +1402,10 @@ split DNS binds the complete previous and desired typed state rather than shelli
 recovery.
 
 A pending journal blocks later mutating Sys Plans. `shine sys recover` captures the journal,
-manifest, resource, and rollback observations in a fresh `sys-recovery` Plan, revalidates approval
-under the operation lock, and restores only fingerprint-matching previous state before receipt
-commit. After commit it keeps the desired resource and cleans exact rollback.
+manifest, resource, and rollback observations in a fresh `sys-recovery` Plan. Under the lifecycle
+locks it validates approval before and after acquiring the privileged lock, using the freshly
+read journal for recovery. Before receipt commit it restores only fingerprint-matching previous
+state. After commit it keeps the desired resource and cleans exact rollback.
 Disabling an item without a bootstrap receipt completes without profile writes. Profile
 previews use the approval planner, including detection, ownership and recovery diagnostics. Explicit
 `sys profile enable/disable` also journals its shell rc changes, but owns only per-phase Shine
