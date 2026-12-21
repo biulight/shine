@@ -15,12 +15,6 @@ pub(super) enum Operation<'a> {
         rule: &'a EnvProxyRule,
         target: &'a Path,
     },
-    #[cfg(test)]
-    Install {
-        with: &'a [String],
-        target: &'a Path,
-        rule_path: &'a Path,
-    },
     Remove(Option<(bool, bool)>),
 }
 
@@ -189,22 +183,17 @@ pub(super) async fn run(
     hook: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {
     let state = config.shine_dir();
-    let global = config.global_config_path();
-    let (rule_path, review) = match operation {
+    let rule_path = config.global_config_path();
+    let review = match operation {
         Operation::Grant { .. } => {
             validate_install_command(command, windows)?;
-            (global.as_path(), None)
+            None
         }
-        #[cfg(test)]
-        Operation::Install { rule_path, .. } => {
-            validate_install_command(command, windows)?;
-            (rule_path, None)
-        }
-        Operation::Remove(review) => (global.as_path(), review),
+        Operation::Remove(review) => review,
     };
-    let scope = Scope::new(config, rule_path, installation)?;
+    let scope = Scope::new(config, &rule_path, installation)?;
     let mut paths = launcher::paths(command, state, windows)?;
-    paths.push(OutputPath::new(state, rule_path)?);
+    paths.push(OutputPath::new(state, &rule_path)?);
     paths.push(OutputPath::new(state, &manifest_path(state))?);
     let mut guards = if matches!(review, Some((true, _))) {
         None
@@ -292,10 +281,6 @@ async fn plan(
             );
             RuleEdit::Install(rule.clone())
         }
-        #[cfg(test)]
-        Operation::Install { with, .. } => {
-            RuleEdit::Install(EnvProxyRule::legacy(command, with.to_vec(), true))
-        }
         Operation::Remove(_) => RuleEdit::Remove,
     };
     let installing = !matches!(operation, Operation::Remove(_));
@@ -308,8 +293,6 @@ async fn plan(
         recorded.context("proxy receipt changed; retry")?;
     }
     let migration = launcher::verify_edit(state, command, recorded, windows, &snapshots[..count])?;
-    #[cfg(test)]
-    let bound = matches!(recorded, Some(super::Receipt::Bound { .. }));
     let recorded = recorded.is_some();
     let rewrite_rule = rendered != text || installing;
     let mut changes: Vec<_> = paths
@@ -360,18 +343,6 @@ async fn plan(
             }
             changes.insert(1, receipt);
             return Ok((changes, recorded));
-        }
-        #[cfg(test)]
-        Operation::Install { target, .. } => {
-            ensure!(!bound, "cannot modify a bound proxy with the legacy writer");
-            let contents = launcher::prepare_shims(command, target, state, windows)?;
-            for (index, bytes) in contents.into_iter().enumerate() {
-                changes[index].write(bytes, (index == 0).then_some(0o755));
-            }
-            manifest
-                .entries
-                .insert(command.into(), super::Receipt::Legacy(target.into()));
-            true
         }
         // Keep the rule until the last launcher is gone, including an old
         // receipt paired with the first write of an interrupted migration.

@@ -43,17 +43,6 @@ impl ProxyManifest {
         Ok(entry)
     }
 
-    #[cfg(test)]
-    pub(super) fn legacy_target(&self, command: &str, windows: bool) -> Result<Option<&Path>> {
-        match self.entry(command, windows)? {
-            None => Ok(None),
-            Some(Receipt::Legacy(path)) => Ok(Some(path)),
-            Some(Receipt::Bound { .. }) => {
-                bail!("cannot modify a bound proxy with the legacy writer")
-            }
-        }
-    }
-
     pub(super) fn association(
         &self,
         config: &Config,
@@ -347,7 +336,10 @@ mod tests {
         ));
         manifest.entries.insert("demo".into(), item);
         assert!(manifest.association(&config, "demo", false).is_err());
-        assert!(manifest.legacy_target("demo", false).is_err());
+        assert!(matches!(
+            manifest.entry("demo", false).unwrap(),
+            Some(Receipt::Bound { .. })
+        ));
         assert!(toml::from_str::<ProxyManifest>(&format!("{receipt}\npublishing=true\n")).is_err());
     }
 

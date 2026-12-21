@@ -37,7 +37,11 @@ pub(super) async fn grant_for(
     windows: bool,
     hook: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {
-    let config = snapshot(root);
+    // Leave rule parsing to the transaction, including malformed preimages.
+    let mut config = Config::new_for_test(root);
+    config
+        .config_inputs
+        .push(ConfigInput::capture_sync(config.config_path())?);
     let rule = EnvProxyRule {
         command: command.into(),
         mapping: ProxyMapping::Bound {
@@ -72,28 +76,44 @@ pub(super) async fn grant_for(
     .await
 }
 
+pub(super) fn write_program(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+// A single historical installation, with no edit, repair or publication logic.
+pub(super) async fn legacy_fixture(config: &Config, target: &Path, windows: bool) {
+    let root = config.shine_dir();
+    fs::create_dir_all(config.bin_dir()).unwrap();
+    let paths = launcher::paths("demo", root, windows).unwrap();
+    for (path, bytes) in paths
+        .iter()
+        .zip(prepare_shims("demo", target, root, windows).unwrap())
+    {
+        write_program(path.declared(), &bytes);
+    }
+    let manifest = ProxyManifest {
+        entries: BTreeMap::from([("demo".into(), Receipt::Legacy(target.into()))]),
+    };
+    fs::write(manifest_path(root), toml::to_string(&manifest).unwrap()).unwrap();
+    crate::persist::atomic_write_private_new(
+        config.config_path(),
+        b"schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n",
+    )
+    .await
+    .unwrap();
+}
+
 async fn setup(root: &Path, kind: &str) {
     for name in ["a.exe", "b.exe"] {
-        let path = root.join(name);
-        fs::write(&path, b"fixture, never executed").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&root.join(name), b"fixture, never executed");
     }
-    let config = snapshot(root);
     match kind {
-        "legacy" => install_proxy_files(
-            &config,
-            "demo",
-            &["OLD".into()],
-            &root.join("a.exe"),
-            config.config_path(),
-            true,
-        )
-        .await
-        .unwrap(),
+        "legacy" => legacy_fixture(&Config::new_for_test(root), &root.join("a.exe"), true).await,
         "bound" => grant(root, "a.exe", |_, _| Ok(())).await.unwrap(),
         "first" => (),
         _ => unreachable!(),
@@ -148,7 +168,7 @@ async fn f17_proxy_reported_failures_restore_both_receipt_images() {
     }
 }
 
-async fn probe(root: &Path, legacy: bool) -> Result<PathBuf> {
+pub(super) async fn probe(root: &Path, legacy: bool) -> Result<PathBuf> {
     let config = snapshot(root);
     let target = root.join("a.exe");
     verified_launch(

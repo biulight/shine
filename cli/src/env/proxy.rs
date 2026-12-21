@@ -782,31 +782,6 @@ async fn capture_files<'a>(
     Ok(snapshots)
 }
 
-#[cfg(test)]
-async fn install_proxy_files(
-    config: &Config,
-    command: &str,
-    with: &[String],
-    target: &Path,
-    rule_path: &Path,
-    windows: bool,
-) -> Result<()> {
-    transaction::run(
-        config,
-        command,
-        windows,
-        Operation::Install {
-            with,
-            target,
-            rule_path,
-        },
-        None,
-        |_| unreachable!("only self removal requests confirmation"),
-        |_, _| Ok(()),
-    )
-    .await
-}
-
 fn manifest_path(shine_dir: &Path) -> PathBuf {
     shine_dir.join("proxy-manifest.toml")
 }
@@ -819,6 +794,7 @@ async fn load_manifest(shine_dir: &Path) -> Result<ProxyManifest> {
 
 #[cfg(test)]
 mod tests {
+    use super::publication::{legacy_fixture, write_program};
     use super::*;
 
     async fn verified_command(
@@ -864,7 +840,7 @@ mod tests {
             let config = Config::new_for_test(&state);
             let target = dir.join("demo.exe");
             write_program(&target, b"real");
-            install_windows_demo(&config, &target).await.unwrap();
+            legacy_fixture(&config, &target, true).await;
             let user = config.global_config_path();
             let project = dir.join("project/shine.config.toml");
             fs::write(&user, DISABLED_DEMO).unwrap();
@@ -970,16 +946,7 @@ mod tests {
         let config = Config::new_for_test(&root.join("state"));
         let target = root.join("demo");
         write_program(&target, b"real");
-        install_proxy_files(
-            &config,
-            "demo",
-            &["TOKEN".into()],
-            &target,
-            config.config_path(),
-            false,
-        )
-        .await
-        .unwrap();
+        legacy_fixture(&config, &target, false).await;
         fs::write(config.global_config_path(), DISABLED_DEMO).unwrap();
         let result: Result<()> = verified_launch(
             &config,
@@ -1009,15 +976,6 @@ mod tests {
                 .open(config.shine_dir().join(name))
                 .unwrap();
             file.try_lock().expect("lock retained after FIFO rejection");
-        }
-    }
-
-    fn write_program(path: &Path, bytes: &[u8]) {
-        std::fs::write(path, bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 
@@ -1071,7 +1029,7 @@ mod tests {
         let plain = root.join("demo");
         let exe = root.join("demo.exe");
         write_program(&plain, b"original");
-        install_windows_demo(&config, &plain).await.unwrap();
+        legacy_fixture(&config, &plain, true).await;
         for during in [true, false] {
             let result = verified_command(&config, &plain, "demo", true, async {
                 assert!(during, "shadowed target reached configuration reload");
@@ -1095,7 +1053,7 @@ mod tests {
         fs::create_dir(&tools).unwrap();
         write_program(&target, b"original");
         let config = Config::new_for_test(&state);
-        install_windows_demo(&config, &target).await.unwrap();
+        legacy_fixture(&config, &target, true).await;
         for dir in [&tools, &state] {
             let result = verified_command(&config, &target, "demo", true, async {
                 // Move the same files back under a different directory object.
@@ -1153,9 +1111,7 @@ mod tests {
             write_program(&dir.join("demo"), b"identical");
         }
         symlink(&original, &alias).unwrap();
-        install_proxy_files(&config, "demo", &[], &target, config.config_path(), false)
-            .await
-            .unwrap();
+        legacy_fixture(&config, &target, false).await;
         for dir in [&original, &replacement] {
             let result = verified_command(&config, &target, "demo", false, async {
                 std::fs::remove_file(&alias)?;
@@ -1223,13 +1179,12 @@ mod tests {
         let original = "# retain configuration\n[env]\nTOKEN = 'original'\n";
         std::fs::write(config.config_path(), original).unwrap();
 
-        let result = install_proxy_files(
-            &config,
+        let result = publication::grant_for(
+            &state,
             "demo",
-            &["TOKEN".into()],
             Path::new("/real/demo"),
-            config.config_path(),
             false,
+            |_, _| Ok(()),
         )
         .await;
 
@@ -1328,13 +1283,12 @@ mod tests {
                 for path in &paths {
                     before.push(capture_file(path).await.unwrap());
                 }
-                let error = install_proxy_files(
-                    &config,
+                let error = publication::grant_for(
+                    &dir,
                     "demo",
-                    &["KEY".into()],
                     Path::new("/real/demo"),
-                    &rule_path,
                     windows,
+                    |_, _| Ok(()),
                 )
                 .await
                 .unwrap_err();
@@ -1405,13 +1359,12 @@ mod tests {
         for name in [
             "gh.exe", "gh.EXE", "tool.com", "tool.bat", "tool.cmd", "tool.ps1",
         ] {
-            let error = install_proxy_files(
-                &config,
+            let error = publication::grant_for(
+                config.shine_dir(),
                 name,
-                &["TOKEN".into()],
                 &dir.join("target.exe"),
-                &dir.join("config.toml"),
                 true,
+                |_, _| Ok(()),
             )
             .await
             .unwrap_err();
@@ -1444,7 +1397,7 @@ mod tests {
     }
 
     async fn install_windows_demo(config: &Config, target: &Path) -> Result<()> {
-        install_proxy_files(config, "demo", &[], target, config.config_path(), true).await
+        publication::grant_for(config.shine_dir(), "demo", target, true, |_, _| Ok(())).await
     }
 
     async fn proxy_state_bytes(config: &Config) -> (Vec<u8>, Vec<u8>) {
@@ -1457,16 +1410,7 @@ mod tests {
 
     async fn uninstall_fixture(dir: &Path) -> Config {
         let config = Config::new_for_test(dir);
-        install_proxy_files(
-            &config,
-            "demo",
-            &["TOKEN".into()],
-            &dir.join("real"),
-            config.config_path(),
-            true,
-        )
-        .await
-        .unwrap();
+        legacy_fixture(&config, &dir.join("real"), true).await;
         assert!(
             load_manifest(config.shine_dir())
                 .await
@@ -1483,7 +1427,7 @@ mod tests {
         let mut config = Config::new_for_test(&root.join("state"));
         let target = root.join("demo.exe");
         write_program(&target, b"real");
-        install_windows_demo(&config, &target).await.unwrap();
+        legacy_fixture(&config, &target, true).await;
         std::fs::write(config.global_config_path(), "schema_version=2\n").unwrap();
         let mut manifest = load_manifest(config.shine_dir()).await.unwrap();
         for legacy in [false, true] {
@@ -1524,7 +1468,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(manifest.association(&config, "DEMO", true).is_err());
-            assert!(manifest.legacy_target("DEMO", true).is_err());
+            assert!(manifest.entry("DEMO", true).is_err());
             assert_eq!(
                 View::read(&config, false)
                     .unwrap()
@@ -1775,9 +1719,7 @@ mod tests {
         for review in [None, Some((false, true))] {
             install_windows_demo(&config, &target).await.unwrap();
             install_windows_demo(&config, &target).await.unwrap();
-            verified_command(&config, &target, "demo", true, async { Ok(()) })
-                .await
-                .unwrap();
+            assert_eq!(publication::probe(&root, false).await.unwrap(), target);
             uninstall_reviewed(&config, "demo", true, Some((true, false)))
                 .await
                 .unwrap();
@@ -1800,7 +1742,7 @@ mod tests {
         let target = root.join("real");
         let [a, b] = ["a", "b"].map(|name| Config::new_for_test(&root.join(name)));
         for config in [&a, &b] {
-            install_windows_demo(config, &target).await.unwrap();
+            legacy_fixture(config, &target, true).await;
             for (name, bytes) in ["demo", "demo.cmd", "demo.ps1"]
                 .into_iter()
                 .zip(legacy_demo(&target))
@@ -1820,7 +1762,7 @@ mod tests {
         assert_proxy_group_preserved(&a).await;
         let original = proxy_state_bytes(&a).await;
         assert!(
-            install_proxy_files(&a, "new", &[], &target, a.config_path(), true)
+            publication::grant_for(a.shine_dir(), "new", &target, true, |_, _| Ok(()))
                 .await
                 .is_err()
         );
@@ -1847,10 +1789,10 @@ mod tests {
         let config = Config::new_for_test(&alias);
         let target = root.join("tool");
         write_program(&target, b"real");
-        let verify = || verified_command(&config, &target, "demo", true, async { Ok(()) });
+        let verify = || publication::probe(&alias, false);
         install_windows_demo(&config, &target).await.unwrap();
         install_windows_demo(&config, &target).await.unwrap();
-        verify().await.unwrap();
+        assert_eq!(verify().await.unwrap(), target);
         let moved = root.join("moved");
         fs::rename(config.bin_dir(), &moved).unwrap();
         link_directory(&moved, config.bin_dir());
@@ -1868,9 +1810,8 @@ mod tests {
         let legacy = legacy_demo(&target);
         for (i, review) in [None, Some((false, true))].into_iter().enumerate() {
             let config = Config::new_for_test(&root.join(i.to_string()));
-            install_windows_demo(&config, &target).await.unwrap();
+            legacy_fixture(&config, &target, true).await;
             let paths = ["demo", "demo.cmd", "demo.ps1"].map(|name| config.bin_dir().join(name));
-            let bound = paths.each_ref().map(|path| fs::read(path).unwrap());
             for (index, (path, bytes)) in paths.iter().zip(&legacy).enumerate() {
                 fs::write(path, bytes).unwrap();
                 if index == 0 {
@@ -1891,7 +1832,10 @@ mod tests {
             if i == 0 {
                 fs::remove_file(&paths[1]).unwrap();
                 install_windows_demo(&config, &target).await.unwrap();
-                assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), bound);
+                assert_eq!(
+                    publication::probe(config.shine_dir(), false).await.unwrap(),
+                    target
+                );
             }
             fs::remove_file(&paths[2]).unwrap();
             uninstall_reviewed(&config, "demo", true, review)
@@ -1946,16 +1890,9 @@ mod tests {
         assert_eq!(proxy_state_bytes(&config).await, before);
         assert!(config.bin_dir().join("demo").is_file());
         assert!(
-            install_proxy_files(
-                &config,
-                "other",
-                &[],
-                &dir.join("real"),
-                config.config_path(),
-                true
-            )
-            .await
-            .is_err()
+            publication::grant_for(&dir, "other", &dir.join("real"), true, |_, _| Ok(()))
+                .await
+                .is_err()
         );
         assert!(!config.bin_dir().join("other").exists());
         tokio::fs::remove_dir_all(dir).await.unwrap();
@@ -2109,29 +2046,6 @@ mod tests {
         assert_eq!(std::fs::read(&project).unwrap(), b"schema_version = 2\n");
         assert!(config.bin_dir().join("other.cmd").exists());
         tokio::fs::remove_dir_all(dir).await.unwrap();
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn f02_proxy_relative_runtime_keeps_first_global_schema() {
-        let dir = crate::test_support::make_temp_dir("shine-proxy-relative").await;
-        {
-            let _guard = crate::test_support::env_lock();
-            std::env::set_current_dir(&dir).unwrap();
-            let config = Config::new_for_test(Path::new("state"));
-            install_windows_demo(&config, &dir.join("real"))
-                .await
-                .unwrap();
-            let text = std::fs::read_to_string(config.config_path()).unwrap();
-            let table: toml::Table = toml::from_str(&text).unwrap();
-            assert_eq!(
-                table
-                    .get("schema_version")
-                    .and_then(toml::Value::as_integer),
-                Some(i64::from(crate::config::CURRENT_RUNTIME_SCHEMA_VERSION))
-            );
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2339,13 +2253,12 @@ mod tests {
             link_directory(&physical, &alias);
             let config = Config::new_for_test(&alias);
             for command in ["first", "demo"] {
-                install_proxy_files(
-                    &config,
+                publication::grant_for(
+                    &alias,
                     command,
-                    &["TOKEN".into()],
                     &dir.join("real-tool"),
-                    config.config_path(),
                     cfg!(windows),
+                    |_, _| Ok(()),
                 )
                 .await
                 .unwrap();
@@ -2791,16 +2704,9 @@ mod tests {
         )
         .await
         .unwrap();
-        install_proxy_files(
-            &config,
-            "gh",
-            &["GH_TOKEN".into()],
-            &dir.join("real-gh"),
-            path,
-            true,
-        )
-        .await
-        .unwrap();
+        publication::grant_for(&dir, "gh", &dir.join("real-gh"), true, |_, _| Ok(()))
+            .await
+            .unwrap();
         let parsed: toml::Table =
             toml::from_str(&tokio::fs::read_to_string(path).await.unwrap()).unwrap();
         let rules: Vec<EnvProxyRule> = parsed["env_proxy"].clone().try_into().unwrap();
@@ -2811,7 +2717,7 @@ mod tests {
                 .find(|rule| rule.command == "gh")
                 .unwrap()
                 .mappings(),
-            ["GH_TOKEN"]
+            ["TOKEN=CHILD"]
         );
         assert!(rules.iter().any(|rule| rule.command == "docker"));
         tokio::fs::remove_dir_all(dir).await.unwrap();
@@ -2823,7 +2729,7 @@ mod tests {
         let state = dir.join("state with 'quotes' and %NAME%");
         let target = dir.join("real tool's %PATH%");
         let config = Config::new_for_test(&state);
-        install_windows_demo(&config, &target).await.unwrap();
+        legacy_fixture(&config, &target, true).await;
         // Freeze v2.14.2 bytes independently of the ownership renderer.
         let root = state.to_str().unwrap();
         let program = target.to_str().unwrap();
@@ -2987,25 +2893,17 @@ mod tests {
         tokio::fs::write(bin.join("demo.ps1"), b"user replacement")
             .await
             .unwrap();
-        assert!(
-            install_windows_demo(&config, &dir.join("second"))
-                .await
-                .is_err()
-        );
+        let second = dir.join("second");
+        write_program(&second, b"target");
+        assert!(install_windows_demo(&config, &second).await.is_err());
         assert_eq!(tokio::fs::read(bin.join("demo")).await.unwrap(), before);
         assert_eq!(proxy_state_bytes(&config).await, state_before);
         tokio::fs::remove_file(bin.join("demo.ps1")).await.unwrap();
-        install_windows_demo(&config, &dir.join("second"))
-            .await
-            .unwrap();
-        for name in ["demo", "demo.cmd", "demo.ps1"] {
-            assert!(
-                tokio::fs::read_to_string(bin.join(name))
-                    .await
-                    .unwrap()
-                    .contains("second")
-            );
-        }
+        install_windows_demo(&config, &second).await.unwrap();
+        assert_eq!(
+            publication::probe(config.shine_dir(), false).await.unwrap(),
+            second
+        );
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 

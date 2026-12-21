@@ -4103,6 +4103,31 @@ fn task_run_rejects_missing_or_empty_saved_program_before_appending_arguments() 
 }
 
 #[test]
+fn f02_proxy_relative_runtime_keeps_first_global_schema() {
+    let fixture = Fixture::new();
+    fixture.run_expect_code(
+        &[
+            "--config-dir",
+            "relative",
+            "env",
+            "proxy",
+            "install",
+            "rustc",
+            "--with",
+            "RUST_LOG",
+        ],
+        0,
+    );
+    let text = fs::read_to_string(fixture.0.join("relative/config.toml")).unwrap();
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(i64::from(cli::config::CURRENT_RUNTIME_SCHEMA_VERSION))
+    );
+    assert!(!fixture.0.join("state/config.toml").exists());
+}
+
+#[test]
 fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change() {
     let fixture = Fixture::new();
     let work = fixture.0.join("work");
