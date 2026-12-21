@@ -92,6 +92,18 @@
    另列 Touch ID、手机、SSH/Broker、系统服务与受影响的特权操作，确认授权后在专用环境验成功、取消或拒绝及实际状态。
    未实测的外部能力保留缺口，实验能力例外需明确决定适用范围。
 
+### 两代 CLI 的隔离对照
+
+[代理升级测试](../../../tests/proxy_upgrade.rs)的常规用例只使用本次构建的 CLI。
+在独立的可信 `v2.14.2` 标签源码目录用固定工具链执行 `cargo build --locked --target-dir target --bin shine`。
+核对源码提交与程序 SHA-256，保留 Git 构建信息。测试还会核对旧版的提交缩写、日期、两代安装选项和摘要差异。
+这些检查可以发现误选程序，不能证明任意外部程序可信。
+
+回到当前源码目录，单次设置 `SHINE_TEST_V2142` 为该平台旧程序的绝对路径，执行
+`cargo test --locked --target-dir target --all-features --test proxy_upgrade -- --include-ignored --nocapture`。
+临时目录的祖先不能包含项目或 Workspace 定义。对照两代程序从同一运行时和项目读到的值，
+并将输出的两份程序摘要与构建记录核对。
+
 ## 证据与放行
 
 每例隔离 HOME、平台配置目录、运行时、工具及 PATH，清除无关覆盖，分别限制项目和 Workspace 的向上发现。
