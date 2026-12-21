@@ -11,6 +11,9 @@ use std::{
 
 const CURRENT: &str = env!("CARGO_BIN_EXE_shine");
 
+#[path = "support/proxy_history.rs"]
+mod history;
+
 struct Case(PathBuf);
 
 // Old releases read SHINE_CONFIG_DIR as Unicode. Never let a failed conversion
