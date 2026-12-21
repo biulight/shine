@@ -5,6 +5,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "support/state_upgrade.rs"]
+mod state_upgrade;
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {

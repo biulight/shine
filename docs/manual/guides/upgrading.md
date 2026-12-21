@@ -16,6 +16,64 @@ When upgrading from **1.x**, also read [Upgrade from Shine 1.x](./upgrade-to-2.m
 This page covers advance preparation and manual migration. For new features and fixes, see
 [Release notes](https://github.com/biulight/shine/releases).
 
+## Upgrade from 2.x to 3.0 in place {#upgrade-to-shine-3}
+
+**Keep the existing runtime directory for the upgrade.** Stop older writers and pause
+automation that uses Shine wrappers. Keep the matching 2.x program and privately back up
+the entire runtime, affected project settings, environment files and workspace definitions.
+If 2.x reports an interrupted operation, resolve it with that version and refresh the backup.
+
+1. With 3.0, run `shine state check`. For a custom runtime, use the same
+   `--config-dir` or `SHINE_CONFIG_DIR` throughout. Read each result even on exit code 0.
+   If a check is incomplete or recovery is blocked, keep the files and resolve the issue
+   before proceeding. Follow the [recovery instructions](../reference/commands.md#maintenance-reminders)
+   and check again after each recovery.
+2. From each affected project, run `shine state migrate --dry-run`, review the changes
+   and run `shine state migrate`. Only the nearest project and workspace are selected
+   alongside the user configuration. For another workspace, pass the same
+   `--workspace <FILE>` to both commands. After an interruption, preview again.
+   Leave old lock files in place until you have confirmed their origin and stopped old writers.
+3. Check your user preset sources and scripts. Project preset paths, overlays, Shell mode
+   and installation destinations are ignored. `shine preset link` and `shine preset unlink` change user
+   settings. Restore a missing Live source or review uninstall using its installation record.
+   A same-named replacement cannot take over an old installation.
+4. Check `shine env explain KEY` and, for encrypted values, `shine env explain KEY_SECRET`.
+   Supply values formerly provided by a project overlay in that project.
+   Review relative age identity paths against the
+   runtime directory and confirm the intended absolute user paths before retiring project
+   overrides. [Rebind old wrappers](./environment.md#install-a-transparent-wrapper-for-fixed-credential-variables)
+   only after checking the target and all mappings. Keep old project disables while any
+   machine still uses 2.x.
+5. Run `shine update` and review changes before upgrading installed categories.
+   If a Shell launcher still points elsewhere, review an upgrade of its category.
+   Reopen your shell and verify the commands, decryption and installed files you use
+   before resuming automation.
+
+**Downgrade as a set.** Shine 2.14.2 ignores the new project disable list and cannot
+read new bound user rules or newer Shell installation records. Stop writers, finish
+recovery with the newer version and preserve any later edits. Restore the matching
+program, runtime (including launchers and installation records), project files and
+workspaces together. Replacing the binary alone can leave incompatible settings.
+
+## Move a runtime to another directory {#move-runtime}
+
+Changing `--config-dir` selects a different runtime. Existing launchers can still
+point to the old one. Move only after the original installation works.
+
+1. In the old runtime, check and finish recovery, back up the whole directory, then
+   use the relevant App, Shell, Sys or proxy uninstall command for installations that
+   need rebuilding. Stop on ownership or backup conflicts. Avoid `shine self uninstall`
+   for a directory move because it also affects the program and shared startup files.
+2. Privately transfer only reviewed user settings, Env data, tasks and identities.
+   Check absolute and relative paths, task working directories, trust and Broker
+   permissions. Keep the old installation records, backups, journals, private App
+   records and fingerprint key together. Don't copy locks, rendered caches or launchers.
+3. Select the new directory explicitly. A custom runtime uses its own `presets/`
+   unless you select another source. Check the source, sync managed overlays again
+   and rebuild installations and wrappers after review. Update PATH and startup
+   files. Keep the old directory until `shine state check`, `shine update`, installed
+   files, shell commands, wrappers and decryption all work with the new runtime.
+
 ## Review external App presets when moving to 2.10 {#upgrade-to-shine-210}
 
 If you maintain App presets with Bun scripts, use Shine 2.10 to run

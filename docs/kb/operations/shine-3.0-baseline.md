@@ -177,7 +177,41 @@ macOS 上的本地 `v2.14.2` 在项目内外均能预演旧配置。换用新用
 - [迁移中断测试](../../../cli/src/state.rs)在删除缓存和各次发布后独立探测配置锁，分别注入错误和退出，再由新进程重试。
   同时保留普通 seal 互斥、代理启动复查、Git 和服务查询期间的锁探针。
 
-## 证据范围
+## 阶段 8 的升级、恢复与搬迁对照
+
+用可信标签 `v2.14.2`（`bf70cf18`）单独构建旧程序，保留其绝对路径，避免被当前构建覆盖。
+在当前源码目录运行[跨平台 CLI 对照](../../../tests/support/state_upgrade.rs)。
+先运行常规合成用例。运行第二条命令时，将 `SHINE_TEST_V2142` 设为该平台旧程序的绝对路径。
+不要以版本字符串区分两个程序。
+
+```sh
+cargo test --locked --target-dir target --all-features --test cli_dispatch state_upgrade::
+cargo test --locked --target-dir target --all-features --test cli_dispatch f18_in_place_upgrade_from_v2142 -- --ignored
+```
+
+常规用例从合成的旧用户设置开始。历史对照先让真实旧程序将同一目录的用户配置从 schema 1
+迁到 2，再放入合成项目、工作区和[中断的 App 文件创建记录](../../../tests/support/app_journal.rs)。
+两条路径都保留旧代理停用项。用户改动使恢复受阻时，预演和执行均须保留原状。解除冲突后，
+先确认无审批不会恢复，再单独批准恢复，复查四个领域，迁移选定工作区并重试，核对密文来源。
+旧程序能预演保留旧规则的配置。当前程序在隔离副本中重绑后，旧程序应报告全局配置解析失败。
+换回成套旧运行时后，旧版预演再次成功。项目和工作区在这组读写对照期间保持不变。
+
+| F18 场景 | 复核入口与边界 |
+|---|---|
+| 01–03、14 检查与维护 | [CLI 检查](../../../tests/runtime_boundaries.rs)覆盖损坏配置、多领域报告、旧服务与缓存。区分探测失败和[恢复检查不完整](../decisions/0225-recovery-evidence.md) |
+| 04–08 双日志和私有文件 | [私有文件测试](../../../cli/src/apps/secret_files/tests.rs)与 CLI 对照覆盖私有优先、原指纹密钥、权限和用户编辑。两次恢复分别审批 |
+| 09–13 回滚、已提交清理和重试 | [App](../../../core/src/runtime/planner/tests/app_recovery.rs)、[Shell](../../../core/src/runtime/planner/tests/shell_recovery.rs)、[Sys](../../../core/src/runtime/planner/tests/sys.rs)用合成事务区分已提交与未提交部分。CLI 对照验证冲突解除后重新审批 |
+| 15–18 迁移、锁和中断 | [迁移测试](../../../cli/src/state.rs)按发布边界中断并重试，[镜像切换](../../../cli/src/git_pull.rs)单独核对用户配置保护。保留[未完成事务依赖](../decisions/0226-migration-recovery-dependencies.md) |
+| 19 旧代理与降级 | 上述配置读取对照与[显式停用转换](../decisions/0227-project-disable-migration.md)分开检查。启动及注入行为见[阶段 6 矩阵](#阶段-6-的代理降级对照) |
+| 20 缺失来源、替代来源与搬迁 | [Shell 缺来源](../../../core/src/runtime/planner/tests/shell_transactions.rs)与 [App 同名来源](../../../core/src/runtime/app/execution_tests.rs)按原记录判断。搬迁用例先解除旧代理，手动转移一个用户设置，新建绑定并核对启动器指向新目录，旧目录快照保持不变 |
+
+macOS、WSL2 Ubuntu x86_64、Windows x86_64 MSVC 均用本机编译的两代 CLI 对照原地升级和配置读取，
+再用当前 CLI 验证手动搬迁。Windows 另核对 CMD 与 PowerShell 伴随文件中的运行时路径。
+搬迁用例的私有文件和备份是占位样本，未使用实际凭据。它检查文件保留和启动器内容，
+未启动包装器或解密后端。模板、内存主机和隔离文件测试不能替代实际 Shell 启动、
+系统服务变更、设备解密、断电或跨版本代理执行矩阵的发布前验证。
+
+## 阶段 0 的证据范围
 
 - 本地重放验证安装、配置、进程和磁盘结果。部分 Rust 测试使用内存主机或模拟 Windows 文件集合。
   不据此推断 Windows 原生替换、真实设备授权或远端服务行为。
