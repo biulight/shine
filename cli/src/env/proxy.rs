@@ -1258,21 +1258,11 @@ mod tests {
             let dir = crate::test_support::make_temp_dir("shine-proxy-install-success").await;
             let config = Config::new_for_test(&dir);
             let target = dir.join("real/demo");
-            let path = dir.join("project/shine.config.toml");
-            tokio::fs::create_dir_all(path.parent().unwrap())
+            let path = config.global_config_path();
+            tokio::fs::write(&path, "# retain this comment\n[env]\nPRIVATE = 'keep'\n[[env_proxy]]\ncommand = 'other'\nwith = ['OTHER']\n").await.unwrap();
+            publication::grant_for(&dir, "demo", &target, windows, |_, _| Ok(()))
                 .await
                 .unwrap();
-            tokio::fs::write(&path, "# retain this comment\n[env]\nPRIVATE = 'keep'\n[[env_proxy]]\ncommand = 'other'\nwith = ['OTHER']\n").await.unwrap();
-            install_proxy_files(
-                &config,
-                "demo",
-                &["KEY=ALIAS".into()],
-                &target,
-                &path,
-                windows,
-            )
-            .await
-            .unwrap();
             let contents = tokio::fs::read_to_string(&path).await.unwrap();
             assert!(contents.contains("# retain this comment"));
             let table: toml::Table = toml::from_str(&contents).unwrap();
@@ -1285,17 +1275,14 @@ mod tests {
                     .find(|rule| rule.command == "demo")
                     .unwrap()
                     .mappings(),
-                ["KEY=ALIAS"]
+                ["TOKEN=CHILD"]
             );
-            assert_eq!(
-                load_manifest(config.shine_dir())
-                    .await
-                    .unwrap()
-                    .legacy_target("demo", windows)
-                    .unwrap()
-                    .unwrap(),
-                target
-            );
+            let loaded = load_proxy_fixture(&config).await.unwrap();
+            let manifest = load_manifest(&dir).await.unwrap();
+            assert!(matches!(
+                manifest.association(&loaded, "demo", windows).unwrap(),
+                Association::Bound(path) if path == target
+            ));
             assert!(config.bin_dir().join("demo").is_file());
             assert_eq!(config.bin_dir().join("demo.cmd").is_file(), windows);
             assert_eq!(config.bin_dir().join("demo.ps1").is_file(), windows);
@@ -1373,68 +1360,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_install_rolls_back_every_failed_write_including_visible_replacements() {
-        for existing in [false, true] {
-            let dir = crate::test_support::make_temp_dir("shine-proxy-rollback").await;
-            let config = if existing {
-                uninstall_fixture(&dir).await
-            } else {
-                Config::new_for_test(&dir)
-            };
-            let paths = proxy_files(&config);
-            let before = capture_files(&paths).await.unwrap();
-            for after_write in [false, true] {
-                for failed in &paths {
-                    let error = install_fault(&config, |path, visible| {
-                        if path == failed.declared() && visible == after_write {
-                            bail!("injected installation failure");
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .unwrap_err();
-                    assert!(
-                        format!("{error:#}").contains("injected installation failure"),
-                        "{error:#}"
-                    );
-                    assert_eq!(error.is::<crate::persist::WritePublished>(), after_write);
-                    assert!(
-                        capture_files(&paths).await.unwrap() == before,
-                        "{}",
-                        failed.declared().display()
-                    );
-                }
-            }
-            tokio::fs::remove_dir_all(dir).await.unwrap();
-        }
-    }
-
-    async fn install_fault(
-        config: &Config,
-        hook: impl FnMut(&Path, bool) -> Result<()>,
-    ) -> Result<()> {
-        transaction::run(
-            config,
-            "demo",
-            true,
-            Operation::Install {
-                with: &["NEW".into()],
-                target: &config.shine_dir().join("new-target"),
-                rule_path: config.config_path(),
-            },
-            None,
-            |_| unreachable!(),
-            hook,
-        )
-        .await
-    }
-
-    #[tokio::test]
     async fn proxy_rollback_preserves_concurrent_edits_and_reports_incomplete_restore() {
         let dir = crate::test_support::make_temp_dir("shine-proxy-rollback-edit").await;
         let config = Config::new_for_test(&dir);
         let edited = config.bin_dir().join("demo");
-        let error = install_fault(&config, |path, visible| {
+        let error = publication::grant(&dir, "new-target", |path, visible| {
             if !visible && path.ends_with("demo.ps1") {
                 std::fs::write(&edited, b"user edit")?;
                 bail!("injected failure");
@@ -2130,7 +2060,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_project_install_and_uninstall_share_lifecycle_lock_and_receipts() {
+    async fn proxy_grant_and_uninstall_share_lifecycle_lock_and_receipts() {
         let dir = crate::test_support::make_temp_dir("shine-proxy-lifecycle").await;
         let config = uninstall_fixture(&dir).await;
         let project = dir.join("project/shine.config.toml");
@@ -2146,9 +2076,12 @@ mod tests {
             .await
             .unwrap();
         let target = dir.join("real-other");
-        let with = vec!["TOKEN".to_string()];
-        let mut install = Box::pin(install_proxy_files(
-            &config, "other", &with, &target, &project, true,
+        let mut install = Box::pin(publication::grant_for(
+            &dir,
+            "other",
+            &target,
+            true,
+            |_, _| Ok(()),
         ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut install)
@@ -2168,10 +2101,12 @@ mod tests {
         uninstall_for_platform(&config, "demo", true).await.unwrap();
         let manifest = load_manifest(&dir).await.unwrap();
         assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(
-            manifest.legacy_target("other", true).unwrap().unwrap(),
-            target
-        );
+        let loaded = load_proxy_fixture(&config).await.unwrap();
+        assert!(matches!(
+            manifest.association(&loaded, "other", true).unwrap(),
+            Association::Bound(path) if path == target
+        ));
+        assert_eq!(std::fs::read(&project).unwrap(), b"schema_version = 2\n");
         assert!(config.bin_dir().join("other.cmd").exists());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -2341,7 +2276,7 @@ mod tests {
         let root = crate::test_support::make_temp_dir("shine-proxy-mode-edit").await;
         let config = Config::new_for_test(&root);
         let edited = config.bin_dir().join("demo");
-        let error = install_fault(&config, |path, visible| {
+        let error = publication::grant(&root, "new-target", |path, visible| {
             if visible && path.ends_with("demo.cmd") {
                 fs::set_permissions(&edited, fs::Permissions::from_mode(0o600))?;
                 bail!("injected failure");
@@ -2955,28 +2890,22 @@ mod tests {
             } else {
                 state.join("config.toml")
             };
-            crate::persist::atomic_write_private(
-                &path,
-                b"# retained\n[env]\nTOKEN = 'synthetic-value'\n",
-            )
-            .await
-            .unwrap();
+            let mut original = String::from("# retained\n[env]\nTOKEN = 'synthetic-value'\n");
+            if project {
+                original.push_str("[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n");
+            }
+            crate::persist::atomic_write_private(&path, original.as_bytes())
+                .await
+                .unwrap();
             let config = Config::load_read_only().await.unwrap();
             assert_eq!(config.is_project_config(), project);
             assert_eq!(config.config_path(), path);
             let mut before_uninstall = Vec::new();
             for action in 0..3 {
                 match action {
-                    0 => install_proxy_files(
-                        &config,
-                        "demo",
-                        &["TOKEN".into()],
-                        &root.join("real-demo"),
-                        &path,
-                        true,
-                    )
-                    .await
-                    .unwrap(),
+                    0 => publication::grant(&state, "real-demo", |_, _| Ok(()))
+                        .await
+                        .unwrap(),
                     1 => {
                         let config = Config::load_read_only().await.unwrap();
                         set_enabled(&config, "demo", false, project).await.unwrap();
@@ -2994,6 +2923,9 @@ mod tests {
                     0o600
                 );
                 let contents = tokio::fs::read_to_string(&path).await.unwrap();
+                if project && action == 0 {
+                    assert_eq!(contents, original);
+                }
                 assert!(contents.contains("# retained"));
                 let table: toml::Table = toml::from_str(&contents).unwrap();
                 assert_eq!(table["env"]["TOKEN"].as_str(), Some("synthetic-value"));

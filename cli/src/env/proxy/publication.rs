@@ -22,14 +22,24 @@ fn snapshot(root: &Path) -> Config {
     config
 }
 
-async fn grant(
+pub(super) async fn grant(
     root: &Path,
     target: &str,
     hook: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {
+    grant_for(root, "demo", &root.join(target), true, hook).await
+}
+
+pub(super) async fn grant_for(
+    root: &Path,
+    command: &str,
+    target: &Path,
+    windows: bool,
+    hook: impl FnMut(&Path, bool) -> Result<()>,
+) -> Result<()> {
     let config = snapshot(root);
     let rule = EnvProxyRule {
-        command: "demo".into(),
+        command: command.into(),
         mapping: ProxyMapping::Bound {
             grant_id: uuid::Uuid::new_v4().to_string(),
             mappings: vec!["TOKEN=CHILD".into()],
@@ -39,11 +49,11 @@ async fn grant(
     };
     transaction::run(
         &config,
-        "demo",
-        true,
+        command,
+        windows,
         Operation::Grant {
             rule: &rule,
-            target: &root.join(target),
+            target,
         },
         None,
         |_| {
@@ -102,13 +112,23 @@ const CASES: [(&str, usize); 3] = [("first", 5), ("legacy", 6), ("bound", 2)];
 
 #[tokio::test]
 async fn f17_proxy_reported_failures_restore_both_receipt_images() {
+    let order = [
+        "config.toml",
+        "proxy-manifest.toml",
+        "bin/demo",
+        "bin/demo.cmd",
+        "bin/demo.ps1",
+        "proxy-manifest.toml",
+    ];
     for (kind, writes) in CASES {
         let root = crate::test_support::make_temp_dir("shine-f17-write").await;
         setup(&root, kind).await;
         let before = images(&root).await;
         for fault in 0..writes * 2 {
             let mut index = 0;
-            let error = grant(&root, "b.exe", |_, _| {
+            let error = grant(&root, "b.exe", |path, visible| {
+                assert_eq!(path, root.join(order[index / 2]), "{kind} {fault}");
+                assert_eq!(visible, index % 2 == 1);
                 if index == fault {
                     bail!("reported failure");
                 }
