@@ -163,14 +163,14 @@ pub(super) fn grant_shims(state: &Path, command: &str, windows: bool) -> Result<
         // Keep batch literals ASCII regardless of the active console code page.
         // Resolve only on PATH. The inner scope restores the scratch variable
         // before launch while the outer scope keeps delayed expansion disabled.
+        // Leave the process last. A bare exit /b loses its status under cmd /C.
         let encoded = STANDARD.encode(root);
         files.push(
             format!(
                 "@echo off\r\nREM {MARKER}\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n\
                  setlocal\r\nfor %%I in (shine.exe) do set \"_shine_proxy_exe=%%~$PATH:I\"\r\n\
                  if not defined _shine_proxy_exe exit /b 127\r\n\
-                 endlocal & \"%_shine_proxy_exe%\" env proxy __launch --config-dir-base64 \"{encoded}\" -- {command} %*\r\n\
-                 exit /b\r\n"
+                 endlocal & \"%_shine_proxy_exe%\" env proxy __launch --config-dir-base64 \"{encoded}\" -- {command} %*\r\n"
             )
             .into_bytes(),
         );
@@ -410,6 +410,12 @@ exit $LASTEXITCODE
             assert!(String::from_utf8_lossy(&before).contains(code_page));
             assert_eq!(fs::read(project.join("after.txt")).unwrap(), before);
         }
+        // CALL observes ERRORLEVEL inside the driver. Direct /C returns the
+        // status of the batch file to the invoking process.
+        check_streams(
+            cmd_shell(&path).raw_arg(r#".\demo.cmd -- --target --config-dir other "" "a b""#),
+            "cmd.exe /C",
+        );
         for program in ["powershell.exe", "pwsh.exe"] {
             let mut cmd = Command::new(program);
             cmd.env("PATH", &path)
@@ -485,7 +491,7 @@ exit $LASTEXITCODE
         .unwrap();
         assert_eq!(cli.startup_config_dir().unwrap(), state.to_str());
         assert!(text[1].ends_with(&format!(
-            "env proxy __launch --config-dir-base64 \"{encoded}\" -- demo %*\r\nexit /b\r\n"
+            "env proxy __launch --config-dir-base64 \"{encoded}\" -- demo %*\r\n"
         )));
         assert!(text[2].starts_with("\u{feff}# shine-env-proxy\n"));
         assert!(text[2].contains(&format!("'env', 'proxy', '__launch', '--config-dir-base64', '{encoded}', '--', 'demo') + @($args)")));

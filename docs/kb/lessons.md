@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-22 — Check CMD status both directly and through CALL
+
+The bound proxy returned 37 to a batch driver using `call`, but direct
+`cmd /C` reported success for the same failing child. A trailing bare
+`exit /b` lost the process status. Leave the application last and check
+the exit code from outside CMD as well as inside the calling batch file.
+Check a rejected launch too. A diagnostic on stderr alone cannot signal
+failure to a caller that branches on the exit code.
+
 ## 2026-12-20 — Separate resolver files from active DNS and check profile bytes
 
 Fail the Ubuntu resolver restart after the file write. A retry can find the correct
