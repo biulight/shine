@@ -43,10 +43,7 @@ where
         .collect())
 }
 
-pub(super) fn parse_env_descriptions(contents: &str) -> BTreeMap<String, String> {
-    let Ok(table) = toml::from_str::<toml::Table>(contents) else {
-        return BTreeMap::new();
-    };
+pub(super) fn env_descriptions(table: &toml::Table) -> BTreeMap<String, String> {
     let Some(env) = table.get("env").and_then(toml::Value::as_table) else {
         return BTreeMap::new();
     };
@@ -193,8 +190,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn detailed_env_values_are_normalized_with_descriptions() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn detailed_env_values_are_normalized_with_descriptions() {
         let contents = r#"
             [env]
             PLAIN = "value"
@@ -204,12 +201,18 @@ mod tests {
 
         assert_eq!(config.env["PLAIN"], "value");
         assert_eq!(config.env["TOKEN"], "secret");
-        assert_eq!(
-            parse_env_descriptions(contents)
-                .get("TOKEN")
-                .map(String::as_str),
-            Some("Internal token")
-        );
+
+        let root = make_temp_dir().await;
+        let _guard = super::super::test_util::isolated_runtime(&root);
+        let state = root.join("state");
+        write_env_file(&state, "broken = [").await;
+        fs::write(state.join("config.toml"), contents)
+            .await
+            .unwrap();
+        let settings = Config::load_global_runtime_for_dry_run().await.unwrap();
+        assert_eq!(settings.env_descriptions["TOKEN"], "Internal token");
+        assert!(!settings.env_descriptions.contains_key("PLAIN"));
+        fs::remove_dir_all(root).await.unwrap();
     }
 
     #[allow(clippy::await_holding_lock)]

@@ -11,7 +11,7 @@ use super::discovery::{
     PresetRoot, find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
     resolve_config_path, resolve_presets_dir,
 };
-use super::env_layer::{deserialize_env_values, parse_env_descriptions};
+use super::env_layer::{deserialize_env_values, env_descriptions};
 use super::{
     Config, ConfigSaveState, EnvProxyRule, GLOBAL_CONFIG_FILE, LegacyProject, PROJECT_CONFIG_FILE,
 };
@@ -482,8 +482,9 @@ impl Config {
                     _ => bail!("hybrid_decrypt_backend must be gpg or age"),
                 }
             }
-            config.env_descriptions = parse_env_descriptions(contents);
-            config.config_inputs.push(global_input.clone());
+            let original = toml::from_str(contents).map_err(super::config_parse_error)?;
+            config.env_descriptions = env_descriptions(&original);
+            config.config_inputs.push(global_input);
             config.config_path = config_path.clone();
             config.is_project_config = false;
             config.shine_dir = shine_dir;
@@ -504,7 +505,7 @@ impl Config {
             }
             // Recovery/settings-only loaders also preserve raw unrelated fields.
             config.save_state = Some(ConfigSaveState {
-                original: toml::from_str(contents).map_err(super::config_parse_error)?,
+                original,
                 loaded: config.serialize_effective_table()?,
             });
             Ok(config)
