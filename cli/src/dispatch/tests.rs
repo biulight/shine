@@ -370,17 +370,26 @@ fn cli_parses_state_migrate_dry_run() {
         Commands::State {
             command: StateCommands::Migrate(StateMigrateCommand {
                 dry_run: false,
+                convert_project_disables: false,
                 workspace: None
             })
         }
     ));
 
-    let cli = Cli::try_parse_from(["shine", "state", "migrate", "--dry-run"]).unwrap();
+    let cli = Cli::try_parse_from([
+        "shine",
+        "state",
+        "migrate",
+        "--dry-run",
+        "--convert-project-disables",
+    ])
+    .unwrap();
     assert!(matches!(
         cli.command,
         Commands::State {
             command: StateCommands::Migrate(StateMigrateCommand {
                 dry_run: true,
+                convert_project_disables: true,
                 workspace: None
             })
         }
@@ -1110,6 +1119,7 @@ fn runtime_schema_warning_is_skipped_for_lifecycle_commands() {
     let state = Commands::State {
         command: StateCommands::Migrate(StateMigrateCommand {
             dry_run: false,
+            convert_project_disables: false,
             workspace: None,
         }),
     };

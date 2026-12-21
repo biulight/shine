@@ -143,7 +143,7 @@ shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
 shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
-shine state migrate [--workspace <FILE>] [--dry-run]
+shine state migrate [--workspace <FILE>] [--convert-project-disables] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -160,6 +160,11 @@ Tab completion does not execute Preset code or grant trust.
 state migrations. By default it checks the nearest `shine.workspace.toml` along with global and
 project configuration. To select another workspace, pass the same `--workspace <FILE>` for
 preview and apply. If a configuration file fails validation, correct it before retrying.
+
+Review any notices about ignored project settings, age identities and command wrappers,
+even when the runtime schema is current. Migration preserves legacy project proxy rules
+by default. Use `--convert-project-disables` only after [checking wrapper compatibility
+and backing up the installation](../guides/environment.md#install-a-transparent-wrapper-for-fixed-credential-variables).
 
 If an App, Shell, or Sys operation is unfinished, migration stops before changing a project
 or workspace file. A runtime-only migration can proceed if Shine can verify that it leaves

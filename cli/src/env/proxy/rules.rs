@@ -24,27 +24,31 @@ pub(super) struct View<'a> {
     windows: bool,
 }
 
-impl<'a> View<'a> {
-    pub(super) fn read(config: &'a Config, windows: bool) -> Result<Self> {
-        const INVALID: &str = "invalid project proxy settings. Only proxy.disable with a list of bare command names is supported";
-        let mut disabled = Vec::new();
-        if let Some(proxy) = &config.project_proxy {
-            let table = proxy.as_table().context(INVALID)?;
-            ensure!(table.keys().all(|key| key == "disable"), "{INVALID}");
-            if let Some(names) = table.get("disable") {
-                for value in names.as_array().context(INVALID)? {
-                    let name = value.as_str().context(INVALID)?;
-                    ensure!(
-                        super::validate_install_command(name, windows).is_ok(),
-                        "{INVALID}"
-                    );
-                    disabled.push(name);
-                }
+pub(super) fn project_disables(proxy: Option<&toml::Value>, windows: bool) -> Result<Vec<&str>> {
+    const INVALID: &str = "invalid project proxy settings. Only proxy.disable with a list of bare command names is supported";
+    let mut disabled = Vec::new();
+    if let Some(proxy) = proxy {
+        let table = proxy.as_table().context(INVALID)?;
+        ensure!(table.keys().all(|key| key == "disable"), "{INVALID}");
+        if let Some(names) = table.get("disable") {
+            for value in names.as_array().context(INVALID)? {
+                let name = value.as_str().context(INVALID)?;
+                ensure!(
+                    super::validate_install_command(name, windows).is_ok(),
+                    "{INVALID}"
+                );
+                disabled.push(name);
             }
         }
+    }
+    Ok(disabled)
+}
+
+impl<'a> View<'a> {
+    pub(super) fn read(config: &'a Config, windows: bool) -> Result<Self> {
         Ok(Self {
             config,
-            disabled,
+            disabled: project_disables(config.project_proxy.as_ref(), windows)?,
             windows,
         })
     }
@@ -419,17 +423,8 @@ pub(super) fn render(
                 .as_table_like_mut()
                 .context("expected proxy rule table")?;
             patch_rule(table, original, &rule);
-        } else if env_proxy.len() == 1 {
-            doc.remove("env_proxy");
-        } else if let Some(tables) = entries.as_array_of_tables_mut() {
-            tables.remove(index);
         } else {
-            remove_inline_rule(
-                entries
-                    .as_array_mut()
-                    .context("expected inline proxy rules")?,
-                index,
-            );
+            remove_rule(&mut doc, index)?;
         }
     } else if let Some(rule) = desired {
         let mut table = Table::new();
@@ -452,6 +447,11 @@ pub(super) fn render(
 // Keep the surrounding table (including inline or dotted syntax) and its notes.
 fn edit_project_list(text: &str, command: &str, enabled: bool, windows: bool) -> Result<String> {
     let mut doc = text.parse::<DocumentMut>().map_err(config_parse_error)?;
+    edit_disables(&mut doc, command, enabled, windows)?;
+    Ok(doc.to_string())
+}
+
+fn edit_disables(doc: &mut DocumentMut, command: &str, enabled: bool, windows: bool) -> Result<()> {
     let names = doc
         .entry("proxy")
         .or_insert(Item::Table(Table::new()))
@@ -471,7 +471,31 @@ fn edit_project_list(text: &str, command: &str, enabled: bool, windows: bool) ->
         ensure!(index.is_none(), "duplicate project restriction");
         append_inline_value(names, command.into());
     }
-    Ok(doc.to_string())
+    Ok(())
+}
+
+fn remove_rule(doc: &mut DocumentMut, index: usize) -> Result<()> {
+    let entries = doc.get_mut("env_proxy").context("missing proxy rules")?;
+    let empty = if let Some(tables) = entries.as_array_of_tables_mut() {
+        tables.remove(index);
+        tables.is_empty()
+    } else {
+        let array = entries
+            .as_array_mut()
+            .context("expected inline proxy rules")?;
+        remove_inline_rule(array, index);
+        array.is_empty()
+    };
+    if empty {
+        doc.remove("env_proxy");
+    }
+    Ok(())
+}
+
+/// The caller has checked the rule and its index against the captured project.
+pub(super) fn move_disable(doc: &mut DocumentMut, index: usize, command: &str) -> Result<()> {
+    remove_rule(doc, index)?;
+    edit_disables(doc, command, false, cfg!(windows))
 }
 
 // In an inline array, toml_edit attaches a comment following a comma to the

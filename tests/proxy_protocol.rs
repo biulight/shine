@@ -301,6 +301,221 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
     fn log(&self) -> String {
         fs::read_to_string(self.0.join("home/log")).unwrap()
     }
+
+    fn migrate(&self, binary: &Path, inside: bool, options: &[&str]) -> std::process::Output {
+        self.command(binary, inside)
+            .arg("--config-dir")
+            .arg(self.state())
+            .args(["state", "migrate"])
+            .args(options)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
+    let current = Path::new(CURRENT);
+    let f = Fixture::new(current);
+    let project = f.0.join("project/shine.config.toml");
+    let user = f.state().join("config.toml");
+    let convert = "--convert-project-disables";
+    for bound in [false, true] {
+        f.image(bound, bound, "old-off");
+        let old = format!(
+            "# keep\npresets_overlay_dir='PRIVATE'\nage_identity='PRIVATE'\nexternal_shell_mode='live'\n{}\n[[env_proxy]]\ncommand='other'\nwith=['A=B']\nenabled=false\n",
+            fs::read_to_string(&project).unwrap()
+        );
+        fs::write(&project, &old).unwrap();
+        let inputs = [
+            user.clone(),
+            f.state().join("proxy-manifest.toml"),
+            f.wrapper(),
+        ];
+        fs::write(
+            &user,
+            format!(
+                "last_cleared_schema_version=2\n{}",
+                fs::read_to_string(&user).unwrap()
+            ),
+        )
+        .unwrap();
+        let snapshot = || inputs.each_ref().map(|p| fs::read(p).unwrap());
+        let before = snapshot();
+        let run = |options: &[&str]| {
+            let result = f.migrate(current, true, options);
+            assert!(result.status.success(), "{result:?}");
+            let message = String::from_utf8(result.stdout).unwrap();
+            assert!(!message.contains("PRIVATE"));
+            assert_eq!(snapshot(), before);
+            assert!(f.log().is_empty());
+            message
+        };
+        for args in [&["--dry-run"][..], &[], &[convert, "--dry-run"]] {
+            let message = run(args);
+            assert!(
+                message.contains("overlay")
+                    && message.contains("link and unlink")
+                    && message.contains("age identities")
+                    && message.contains("proxy demo")
+                    && message.contains("proxy other"),
+                "{message}"
+            );
+            assert_eq!(fs::read_to_string(&project).unwrap(), old);
+        }
+        assert!(!f.state().join("proxy-lifecycle.lock").exists());
+        let message = run(&[convert]);
+        let new = fs::read_to_string(&project).unwrap();
+        if bound {
+            assert!(message.contains("proxy.disable"), "{message}");
+            assert!(new.contains("# keep\npresets_overlay_dir='PRIVATE'\nage_identity='PRIVATE'\nexternal_shell_mode='live'"));
+            assert!(new.contains("[[env_proxy]]\ncommand='other'\nwith=['A=B']\nenabled=false"));
+            let doc: toml::Table = toml::from_str(&new).unwrap();
+            assert_eq!(doc["env_proxy"].as_array().unwrap().len(), 1);
+            assert_eq!(doc["proxy"]["disable"][0].as_str(), Some("demo"));
+        } else {
+            assert!(message.contains("rebind"), "{message}");
+            assert_eq!(new, old);
+        }
+        run(&[convert]);
+        assert_eq!(fs::read_to_string(&project).unwrap(), new);
+    }
+}
+
+#[test]
+fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
+    let current = Path::new(CURRENT);
+    let f = Fixture::new(current);
+    let project = f.0.join("project/shine.config.toml");
+    for bound in [true, false] {
+        f.image(bound, bound, "old-map");
+        let mapping = fs::read_to_string(&project).unwrap();
+        for (text, issue) in [
+            (mapping.clone(), "project mapping retained"),
+            (format!("{mapping}\n{mapping}"), "ambiguous rules retained"),
+        ] {
+            fs::write(&project, &text).unwrap();
+            for options in [&["--dry-run"][..], &["--convert-project-disables"]] {
+                let out = f.migrate(current, true, options);
+                assert!(out.status.success(), "{out:?}");
+                let message = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    message.contains(&format!("proxy demo: {issue}")),
+                    "{message}"
+                );
+                assert_eq!(message.contains("explicitly rebind"), !bound, "{message}");
+                assert!(!message.contains("OTHER=CHILD"));
+                assert_eq!(fs::read_to_string(&project).unwrap(), text);
+                assert!(f.log().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn f18_ambiguous_or_unrecognized_project_rules_remain_verbatim() {
+    let current = Path::new(CURRENT);
+    let f = Fixture::new(current);
+    f.image(true, true, "old-off");
+    let path = f.0.join("project/shine.config.toml");
+    let disabled = "{command='demo',with=[],enabled=false}";
+    for old in [
+        "env_proxy=[{command='demo',with=[],enabled=true}]\n".to_owned(),
+        "env_proxy=[{command='demo',with=['A=B'],enabled=false}]\n".to_owned(),
+        "env_proxy=[{command='demo',with=[],enabled=false,future='PRIVATE'}]\n".to_owned(),
+        format!("env_proxy=[{disabled}, {disabled}]\n"),
+        format!("env_proxy=[{disabled}, {{command='Demo',with=[],enabled=false}}]\n"),
+        format!("env_proxy=[{disabled}]\n[proxy]\ndisable=['demo']\n"),
+        format!("env_proxy=[{disabled}] # keep attached note\n"),
+    ] {
+        fs::write(&path, &old).unwrap();
+        let out = f.migrate(current, true, &["--convert-project-disables"]);
+        assert!(out.status.success(), "{out:?}");
+        let message = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            message.contains("proxy demo") && !message.contains("PRIVATE"),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        assert!(f.log().is_empty());
+    }
+}
+
+#[test]
+fn f18_incomplete_installation_preserves_project_disables() {
+    let current = Path::new(CURRENT);
+    let f = Fixture::new(current);
+    let project = f.0.join("project/shine.config.toml");
+    let manifest = f.state().join("proxy-manifest.toml");
+    for case in ["pending", "missing wrapper", "missing target"] {
+        f.image(true, true, "old-off");
+        match case {
+            "pending" => {
+                let text = fs::read_to_string(&manifest).unwrap();
+                let root = toml::Value::try_from(f.state()).unwrap();
+                let target = toml::Value::try_from(f.0.join("tools/demo")).unwrap();
+                fs::write(&manifest, format!("{text}\n[entries.other]\nformat='bound-v1'\ntarget={target}\nbinding='pending'\n[entries.other.migration]\nruntime={root}\ntarget={target}\nformat='bound'\npresent=[true]\n")).unwrap();
+            }
+            "missing wrapper" => fs::remove_file(f.wrapper()).unwrap(),
+            _ => fs::remove_file(f.0.join("tools/demo")).unwrap(),
+        }
+        let before = fs::read(&project).unwrap();
+        for options in [
+            &["--convert-project-disables", "--dry-run"][..],
+            &["--convert-project-disables"],
+        ] {
+            let out = f.migrate(current, true, options);
+            assert!(out.status.success(), "{out:?}");
+            let message = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                message.contains("proxy demo: legacy disable retained"),
+                "{message}"
+            );
+            assert_eq!(fs::read(&project).unwrap(), before);
+            assert!(f.log().is_empty());
+        }
+    }
+}
+
+#[test]
+#[ignore = "set SHINE_TEST_V2142 to a trusted local v2.14.2 build for configuration compatibility"]
+fn f18_old_cli_reads_restored_configuration_without_launching_proxies() {
+    let old = PathBuf::from(std::env::var_os("SHINE_TEST_V2142").unwrap());
+    assert!(old.is_absolute());
+    let f = Fixture::new(&old);
+    f.image(false, false, "old-off");
+    let paths = [
+        f.wrapper(),
+        f.state().join("config.toml"),
+        f.state().join("proxy-manifest.toml"),
+        f.0.join("project/shine.config.toml"),
+    ];
+    let backup = paths.each_ref().map(|p| fs::read(p).unwrap());
+    let check = |compatible: bool| {
+        for inside in [false, true] {
+            let out = f.migrate(&old, inside, &["--dry-run"]);
+            assert_eq!(out.status.success(), compatible, "{out:?}");
+            if !compatible {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("Failed to parse global config file"),
+                    "{out:?}"
+                );
+            }
+            assert!(f.log().is_empty());
+        }
+    };
+    check(true);
+    f.image(true, true, "old-off");
+    let out = f.migrate(Path::new(CURRENT), true, &["--convert-project-disables"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: toml::Table = toml::from_str(&fs::read_to_string(&paths[3]).unwrap()).unwrap();
+    assert_eq!(doc["proxy"]["disable"][0].as_str(), Some("demo"));
+    check(false);
+    for (path, contents) in paths.iter().zip(backup) {
+        fs::write(path, contents).unwrap();
+    }
+    check(true);
 }
 
 #[test]

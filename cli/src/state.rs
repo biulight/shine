@@ -1,6 +1,7 @@
 use crate::colors;
 use crate::config::{CURRENT_RUNTIME_SCHEMA_VERSION, Config};
 use crate::config::{ConfigInput, ConfigTarget, RuntimeWriteGuard};
+use crate::env::proxy::migration::Review;
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail, ensure};
 use shine_core::runtime::{
@@ -19,13 +20,14 @@ const JOURNALS: [(&str, &str); 4] = [
 ];
 
 pub async fn handle_migrate(config: &Config, dry_run: bool) -> Result<()> {
-    migrate_with_workspace(config, None, dry_run).await
+    migrate_with_workspace(config, None, dry_run, false).await
 }
 
 pub(crate) async fn migrate_with_workspace(
     config: &Config,
     workspace: Option<&Path>,
     dry_run: bool,
+    convert_project_disables: bool,
 ) -> Result<()> {
     let schema_version = config.schema_version;
     if schema_version > CURRENT_RUNTIME_SCHEMA_VERSION {
@@ -36,7 +38,17 @@ pub(crate) async fn migrate_with_workspace(
         );
     }
 
-    let mut plan = MigrationPlan::prepare(config, workspace).await?;
+    let mut plan = MigrationPlan::prepare(config, workspace, convert_project_disables).await?;
+    if plan.review.evidence.is_some() {
+        println!(
+            "  Shine 2.x ignores proxy.disable. Apply only after backing up the runtime and project and retiring 2.x on every machine using this project."
+        );
+    } else if convert_project_disables && plan.selection.project.is_none() {
+        println!("  No project configuration found. No project proxy rules to convert.");
+    }
+    for note in &plan.review.notices {
+        println!("  {note}");
+    }
     let upgrading = config.schema_version < CURRENT_RUNTIME_SCHEMA_VERSION;
     if upgrading {
         println!("{}", colors::bold("Migrating old runtime state"));
@@ -217,13 +229,14 @@ struct MigrationPlan {
     explicit: Option<PathBuf>,
     runtime: crate::lifecycle_plan::RuntimeDirectory,
     protection: Option<MigrationProtection>,
+    review: std::sync::Arc<Review>,
     user_edit_root: Option<PathBuf>,
     cache: Option<(crate::persist::OutputPath, Option<String>)>,
     files: Vec<PlannedFile>,
 }
 
 impl MigrationPlan {
-    async fn prepare(config: &Config, explicit: Option<&Path>) -> Result<Self> {
+    async fn prepare(config: &Config, explicit: Option<&Path>, convert: bool) -> Result<Self> {
         let runtime = config.write_runtime()?;
         let selection = Selection::capture(explicit)?;
         let cache = if config.schema_version == 0 {
@@ -282,6 +295,24 @@ impl MigrationPlan {
                 );
             }
         }
+        let review = if let Some(path) = &selection.project {
+            let project = &mut files[0];
+            let text = project
+                .edit
+                .as_ref()
+                .map(|(_, text)| text.as_str())
+                .or(project.input.contents.as_deref())
+                .context("missing project input")?;
+            let mut document = parse_migration_document(text, path)?;
+            let review = Review::prepare(config, &mut document, convert)?;
+            if review.evidence.is_some() {
+                project.project_disables = true;
+                project.edit = Some((config.config_target(path)?, document.to_string()));
+            }
+            review
+        } else {
+            Review::prepare(config, &mut toml_edit::DocumentMut::new(), false)?
+        };
         let external = files
             .iter()
             .any(|file| file.edit.is_some() && file.input.path != global);
@@ -294,6 +325,7 @@ impl MigrationPlan {
             explicit: explicit.map(Path::to_owned),
             runtime,
             protection,
+            review: std::sync::Arc::new(review),
             user_edit_root,
             cache,
             files,
@@ -306,6 +338,9 @@ impl MigrationPlan {
         self.runtime.verify()?;
         if let Some(protection) = &self.protection {
             protection.verify(self.runtime.resolved())?;
+        }
+        if let Some(proxy) = &self.review.evidence {
+            proxy.verify()?;
         }
         // Restoring an interrupted switch requires the exact original user bytes.
         if let Some(root) = &self.user_edit_root {
@@ -344,6 +379,13 @@ impl MigrationPlan {
         } else {
             None
         };
+        let _proxy = if let Some(proxy) = &self.review.evidence {
+            let guard = held.acquire(&RealHost, &proxy.lock.resolved).await?;
+            self.verify()?;
+            Some(guard)
+        } else {
+            None
+        };
         let guard = self.runtime.lock_config(&held).await?;
         self.verify()?;
         guard.verify()?;
@@ -373,6 +415,7 @@ impl MigrationPlan {
 
 #[derive(Clone)]
 struct PlannedFile {
+    project_disables: bool,
     input: ConfigInput,
     changes: RecipientChanges,
     kind: RecipientFile,
@@ -385,6 +428,9 @@ impl PlannedFile {
             return;
         }
         let kind = match self.kind {
+            RecipientFile::Config if self.project_disables => {
+                "recipient configuration and project proxy restrictions"
+            }
             RecipientFile::Config => "recipient configuration",
             RecipientFile::Workspace => "workspace format and recipients",
         };
@@ -395,7 +441,12 @@ impl PlannedFile {
         };
         let path = escape_controls(&self.input.path.display().to_string());
         if !self.changes.changed {
-            println!("{verb} runtime schema in {path}");
+            let change = if self.project_disables {
+                "project proxy restrictions"
+            } else {
+                "runtime schema"
+            };
+            println!("{verb} {change} in {path}");
             return;
         }
         let count = self.changes.age_count;
@@ -486,6 +537,7 @@ impl RecipientFile {
             None
         };
         Ok(PlannedFile {
+            project_disables: false,
             kind: self,
             input,
             changes,
@@ -814,7 +866,7 @@ mod tests {
         const PHASE: &str = "SHINE_TEST_MIGRATION_STOP";
         if let Ok(stop) = std::env::var(PHASE) {
             let config = Config::load_global_runtime_for_dry_run().await.unwrap();
-            let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
+            let mut plan = MigrationPlan::prepare(&config, None, false).await.unwrap();
             let result = plan
                 .apply(|path| {
                     let probe = std::fs::File::options()
@@ -986,7 +1038,7 @@ mod tests {
 
         // The journal stays valid and independent. Only its original bytes change.
         let comment = "\n# refreshed after cleanup\n";
-        let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
+        let mut plan = MigrationPlan::prepare(&config, None, false).await.unwrap();
         let error = plan
             .apply(|path| {
                 assert_eq!(path, cache);
@@ -1023,6 +1075,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn f18_project_conversion_rechecks_the_proxy_snapshot_and_holds_all_three_locks() {
+        let root = make_temp_dir().await;
+        let env = crate::test_support::env_lock();
+        std::env::set_current_dir(&root).unwrap();
+        let config = crate::env::proxy::migration::bound_fixture(&root);
+        let project = std::env::current_dir().unwrap().join("shine.config.toml");
+        let original = "gpg_key_id='old'\nenv_proxy=[{command='demo',with=['KEY'],enabled=false}]\nproxy.disable=['other'] # keep\n";
+        std::fs::write(&project, original).unwrap();
+        let manifest = root.join("proxy-manifest.toml");
+        let locks = [
+            "app-lifecycle.lock",
+            "proxy-lifecycle.lock",
+            "config-write.lock",
+        ];
+        for (index, lock) in locks.iter().enumerate() {
+            let blocker = crate::persist::RegistryWrite::acquire(&root, lock)
+                .await
+                .unwrap();
+            let mut plan = MigrationPlan::prepare(&config, None, true).await.unwrap();
+            assert!(plan.review.evidence.is_some());
+            let pending = plan.apply(|_| Ok(()));
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
+            for later in &locks[index + 1..] {
+                assert!(!root.join(later).exists());
+            }
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            std::fs::write(&manifest, format!("# refreshed\n{text}")).unwrap();
+            drop(blocker);
+            assert!(
+                pending
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Proxy installation changed")
+            );
+            assert_eq!(std::fs::read_to_string(&project).unwrap(), original);
+        }
+        let mut plan = MigrationPlan::prepare(&config, None, true).await.unwrap();
+        let mut writes = Vec::new();
+        plan.apply(|path| {
+            for lock in locks {
+                let file = std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(root.join(lock))?;
+                assert!(matches!(
+                    file.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+            }
+            writes.push(path.to_owned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(writes, [project.clone(), config.global_config_path()]);
+        let text = std::fs::read_to_string(&project).unwrap();
+        assert!(text.contains("# keep") && text.contains("gpg_recipients"));
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        assert!(!doc.contains_key("env_proxy"));
+        assert_eq!(doc["proxy"]["disable"][1].as_str(), Some("demo"));
+        drop(plan);
+        drop(env);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn f18_migration_rechecks_journals_after_each_lock_wait() {
         let root = make_temp_dir().await;
         let env = crate::test_support::env_lock();
@@ -1038,7 +1162,7 @@ mod tests {
             let blocker = crate::persist::RegistryWrite::acquire(&root, lock)
                 .await
                 .unwrap();
-            let mut plan = MigrationPlan::prepare(&config, Some(&workspace))
+            let mut plan = MigrationPlan::prepare(&config, Some(&workspace), false)
                 .await
                 .unwrap();
             let pending = plan.apply(|_| Ok(()));
@@ -1061,7 +1185,7 @@ mod tests {
             assert!(!config.config_path().exists());
             std::fs::remove_file(journal).unwrap();
         }
-        migrate_with_workspace(&config, Some(&workspace), false)
+        migrate_with_workspace(&config, Some(&workspace), false, false)
             .await
             .unwrap();
         assert_ne!(std::fs::read_to_string(workspace).unwrap(), original);
@@ -1085,7 +1209,7 @@ mod tests {
         let workspace = root.join("custom.toml");
         let original = "version=1\n[env]\nfiles=['base.toml']\n";
         std::fs::write(&workspace, original).unwrap();
-        let run = |preview| migrate_with_workspace(&config, Some(&workspace), preview);
+        let run = |preview| migrate_with_workspace(&config, Some(&workspace), preview, false);
         run(true).await.unwrap();
         let app_lock = state.join("app-lifecycle.lock");
         assert!(!app_lock.exists());
@@ -1137,7 +1261,7 @@ mod tests {
         ] {
             std::fs::write(&project, "gpg_key_id='old'\n").unwrap();
             std::fs::write(&workspace, "version=1\n").unwrap();
-            let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
+            let mut plan = MigrationPlan::prepare(&config, None, false).await.unwrap();
             let result = plan
                 .apply(|path| {
                     assert!(same_file::is_same_file(path, &project)?);
@@ -1150,7 +1274,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(config.config_path()).unwrap(), user);
             std::fs::remove_file(change).unwrap();
         }
-        let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
+        let mut plan = MigrationPlan::prepare(&config, None, false).await.unwrap();
         std::fs::write(&cache, "refreshed").unwrap();
         assert!(plan.apply(|_| Ok(())).await.is_err());
         assert_eq!(std::fs::read_to_string(cache).unwrap(), "refreshed");
@@ -1171,7 +1295,7 @@ mod tests {
         std::fs::write(config.config_path(), "schema_version=0\n").unwrap();
         std::fs::write(&cache, "keep").unwrap();
         std::fs::write(&project, "gpg_key_id='alice'\n").unwrap();
-        let mut plan = MigrationPlan::prepare(&config, None).await.unwrap();
+        let mut plan = MigrationPlan::prepare(&config, None, false).await.unwrap();
         std::fs::write(&journal, "pending").unwrap();
         let error = plan.apply(|_| Ok(())).await.unwrap_err();
         assert!(format!("{error:#}").contains("shine preset pull"));

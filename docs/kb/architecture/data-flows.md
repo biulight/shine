@@ -1759,6 +1759,9 @@ It builds the [same plan](../decisions/0222-migration-and-external-observations.
 for preview and apply, including the stale cache and the final user configuration.
 For a nonempty plan, [check recovery dependencies](../decisions/0226-migration-recovery-dependencies.md)
 before cleanup. A project or Workspace edit requires the App lifecycle lock first.
+For an [explicit project disable conversion](../decisions/0227-project-disable-migration.md),
+take the proxy lifecycle lock next. Recheck the manifest bytes, current launchers
+and target identities together with the original user and project inputs.
 Acquire the runtime configuration lock last and only once. Recheck the selection,
 missing inputs, original bytes and recovery journals after each wait and before
 publication. Retain the locks through cleanup and the last changed file. Each

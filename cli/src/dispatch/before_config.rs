@@ -103,6 +103,7 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
             &config,
             cmd.workspace.as_deref(),
             cmd.dry_run,
+            cmd.convert_project_disables,
         ))
         .await?;
         return Ok(std::ops::ControlFlow::Break(()));

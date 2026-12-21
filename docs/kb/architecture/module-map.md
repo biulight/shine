@@ -191,7 +191,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `init` | `cli/src/init.rs` |
 | `self install/upgrade/uninstall` | `cli/src/self_install.rs` facade → `self_install/{binary,program,release,receipt,uninstall}.rs`, `cli/src/update_check/` |
 | `update [TARGET]`, `upgrade [TARGET]` | `self_install/{update,config_upgrade}.rs`; untargeted upgrade retains Shell/App/managed Sys batch review |
-| `state migrate` | `cli/src/state.rs` |
+| `state migrate` | `cli/src/state.rs` plans and publishes the batch. `cli/src/env/proxy/migration.rs` reviews historical settings and verifies selected project disable conversions. |
 | `ssh ...` | `cli/src/ssh/mod.rs` |
 | `local download/upload/status` | `cli/src/ssh/remote_client.rs` |
 | `task save/run/list/info/delete`, `run <NAME>` | `cli/src/task/` |

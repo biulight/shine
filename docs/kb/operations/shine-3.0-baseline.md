@@ -152,6 +152,21 @@ SHINE_TEST_V2142=/path/to/old/target/debug/shine cargo test --locked --target-di
 该对照使用 macOS 的真实本地程序、合成安装副本和合成后端。
 原生 Windows、Linux 和真实密钥仍需另行验收。禁止仅替换 manifest 或二进制来实施迁移或降级。
 
+### 只核对旧版配置读取与成套恢复
+
+检查[项目停用转换](../decisions/0227-project-disable-migration.md)的配置兼容性时，可单独运行
+以下对照。旧版只运行 `state migrate --dry-run`。当前版在隔离副本上执行
+`state migrate --convert-project-disables`，将旧项目停用项转入新列表。
+整个对照不启动代理或解密后端。
+
+```sh
+SHINE_TEST_V2142=/path/to/old/target/debug/shine cargo test --locked --target-dir target --test proxy_protocol f18_old_cli_reads_restored_configuration_without_launching_proxies -- --ignored
+```
+
+macOS 上的本地 `v2.14.2` 在项目内外均能预演旧配置。换用新用户授权格式和转换后的项目配置时，
+旧版报告全局配置解析失败。成套恢复旧启动器、用户配置、安装记录和项目配置后，旧版再次预演成功。
+此项只验证配置读取，启动行为仍以上述分代矩阵为准。
+
 ## 阶段 7 的配置写入回归对照
 
 基线脚本保留旧版旁锁观察。当前版本使用[运行时配置锁](../decisions/0223-runtime-configuration-lock.md)。

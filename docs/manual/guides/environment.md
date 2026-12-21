@@ -266,6 +266,22 @@ a legacy project restriction. Keep older wrappers disabled separately.
 `shine env proxy uninstall gh` removes the wrapper and user rule, leaving project
 restrictions in place.
 
+To keep a command disabled while moving its old project rule to `[proxy].disable`,
+first make the backup described above and confirm that **no machine using this project
+still relies on Shine 2.x**. Older versions ignore the new list. From the project,
+preview all proposed changes, then apply them with the same runtime selected.
+
+```bash
+shine state migrate --convert-project-disables --dry-run
+shine state migrate --convert-project-disables
+shine env proxy list
+```
+
+This converts only unambiguous disabled rules with a verified user binding, target and
+wrappers. It grants no access. Review any retained rules individually, including aliases
+and duplicates. If the old project overlay supplied credentials, provide those values
+in the project before using the wrapper.
+
 If an interrupted installation or a mismatched authorization already blocks
 the wrapper, `disable` can also fail. Stop using that wrapper, make the same
 backup and proceed directly to rebinding or uninstalling it.

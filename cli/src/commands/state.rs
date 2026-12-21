@@ -16,4 +16,7 @@ pub struct StateMigrateCommand {
     /// Print migration steps without changing files
     #[arg(long)]
     pub dry_run: bool,
+    /// Convert verified project proxy disables. Applying confirms backups and retirement of all 2.x readers
+    #[arg(long)]
+    pub convert_project_disables: bool,
 }

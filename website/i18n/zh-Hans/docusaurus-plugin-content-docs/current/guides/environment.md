@@ -238,6 +238,20 @@ shine env proxy list
 用户已停用的规则，也不能清除旧项目停用项。旧版包装器需要单独保持停用。
 `shine env proxy uninstall gh` 移除包装器和用户规则，保留项目限制。
 
+要把旧项目规则转入 `[proxy].disable` 并让命令继续保持停用，请先按上文备份，并确认
+**使用该项目的所有机器都已停用 Shine 2.x**。旧版会忽略新列表。在项目目录中预演，
+核对全部改动后，选择同一运行时执行迁移。
+
+```bash
+shine state migrate --convert-project-disables --dry-run
+shine state migrate --convert-project-disables
+shine env proxy list
+```
+
+只有停用规则明确且唯一，用户授权绑定、目标程序和包装器均可核实时才会转换。
+转换不会授予访问权限。请逐项检查保留的规则，包括别名映射和重复项。
+如果凭据原来由项目 overlay 提供，请先在项目中补齐所需值，再使用包装器。
+
 如果安装中断或授权失配已导致包装器无法运行，`disable` 也可能失败。请停止使用该包装器，
 按上述范围备份现状，然后直接重绑或卸载。
 

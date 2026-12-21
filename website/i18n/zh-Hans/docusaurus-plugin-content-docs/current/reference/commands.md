@@ -133,7 +133,7 @@ shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
 shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
-shine state migrate [--workspace <FILE>] [--dry-run]
+shine state migrate [--workspace <FILE>] [--convert-project-disables] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -149,6 +149,10 @@ shine completions <bash|zsh|powershell>
 `info` 查看文件但不修复它们。`state migrate --dry-run` 预览受支持的旧状态迁移。
 默认检查全局配置、项目配置以及最近的 `shine.workspace.toml`。要选择其他工作区文件，
 请在预演和执行时传入相同的 `--workspace <FILE>`。如果配置文件校验失败，请修正该文件后重试。
+
+即使运行时 schema 已是最新，也请核对有关已忽略的项目设置、age 身份和命令包装器的提示。
+迁移默认保留旧项目代理规则。只有在[检查包装器兼容性并完成备份](../guides/environment.md#为固定凭据变量安装透明代理)后，
+才可使用 `--convert-project-disables`。
 
 如果有未完成的 App、Shell 或 Sys 操作，迁移会在修改项目或工作区文件前停止。
 仅更新运行时的迁移，在 Shine 能确认恢复所需文件不受影响时可以继续。

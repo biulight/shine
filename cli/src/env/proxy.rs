@@ -2,6 +2,7 @@
 
 mod authorization;
 mod launcher;
+pub(crate) mod migration;
 #[cfg(test)]
 mod publication;
 mod rules;

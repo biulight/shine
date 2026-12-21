@@ -1325,6 +1325,9 @@ bugs. Check this list before changing the modules named in each entry.
   Do not generate or repair authorization evidence during listing, toggles or execution.
   Reject duplicates and enabled project entries even for disabled user rules. Count
   [both project formats](../decisions/0215-project-proxy-restrictions.md) together.
+  Only [explicit migration](../decisions/0227-project-disable-migration.md) can move
+  a verified legacy disable into the new list. Preserve the restriction throughout
+  the replacement. Never derive or update a user grant during migration.
   A management operation cannot resolve duplicate rules by overwriting or deleting them.
   Reinstalling a disabled rule preserves its switch. Windows command
   identities fold ASCII case. Legacy execution never resolves Env layers, including

@@ -31,7 +31,7 @@ struct ProjectSettings {
 }
 
 impl LegacyProject {
-    fn detect(table: &toml::Table, user: &Config) -> Self {
+    pub(crate) fn detect(table: &toml::Table, user: &Config) -> Self {
         Self {
             source: table.contains_key("presets_dir"),
             overlay: table.contains_key("presets_overlay_dir")
