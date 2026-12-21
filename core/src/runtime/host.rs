@@ -1361,7 +1361,9 @@ async fn change_split_dns(
         privileged_write(state, &request.resource, &request.content).await?;
     }
     if request.os_id == "ubuntu" {
-        restart_systemd_resolved().await?;
+        restart_systemd_resolved()
+            .await
+            .map_err(resolved_restart_error)?;
     }
     Ok(())
 }
@@ -1652,6 +1654,10 @@ async fn privileged_remove(path: &Path) -> anyhow::Result<()> {
         anyhow::bail!("administrator permission was not granted");
     }
     Ok(())
+}
+
+pub(super) fn resolved_restart_error(error: anyhow::Error) -> anyhow::Error {
+    error.context("Split DNS configuration changed, but systemd-resolved did not restart successfully. Check `systemctl status systemd-resolved` and verify the active DNS servers and routing domains with `resolvectl status`.")
 }
 
 async fn restart_systemd_resolved() -> anyhow::Result<()> {

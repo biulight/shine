@@ -1,11 +1,54 @@
 //! Sys observations; resource rules remain domain-owned.
 use super::*;
 
+#[derive(Default)]
+pub(super) struct ReviewedSysFiles {
+    paths: std::collections::BTreeMap<PathBuf, FileState>,
+    dns: Vec<(SplitDnsRequest, Option<u64>)>,
+}
+
+impl ReviewedSysFiles {
+    pub(super) fn present(&self, path: &Path) -> bool {
+        matches!(self.paths.get(path), Some(FileState::Regular(..)))
+    }
+
+    pub(super) async fn recheck(
+        &self,
+        host: &(impl FileSystemObservationHost + SplitDnsObservationHost),
+    ) -> Result<()> {
+        for (request, expected) in &self.dns {
+            let current = host.inspect_split_dns(request).await?;
+            anyhow::ensure!(
+                current.exists.then(|| hash_content(&current.content)) == *expected,
+                crate::plan::PlanApprovalError::PlanChanged
+            );
+        }
+        for path in self.paths.keys() {
+            self.recheck_path(host, path).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recheck_path(
+        &self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
+    ) -> Result<()> {
+        let actual = observe_file(host, path).await?.identity();
+        anyhow::ensure!(
+            Some(&actual) == self.paths.get(path),
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        Ok(())
+    }
+}
+
 pub(super) async fn add_action_observations(
     host: &(impl FileSystemObservationHost + SplitDnsObservationHost),
     state: &mut crate::plan::SnapshotDigestBuilderV1,
     kind: &ActionKindV1,
-) -> Result<()> {
+) -> Result<ReviewedSysFiles> {
+    let mut reviewed = ReviewedSysFiles::default();
     let mut paths = Vec::<PathBuf>::new();
     match SysAction::from_kind(kind)? {
         SysAction::CreateManagedFile { destination, .. } => paths.push(destination.clone()),
@@ -50,18 +93,15 @@ pub(super) async fn add_action_observations(
             for (index, dns) in previous.iter().chain(desired.iter()).enumerate() {
                 let request = split_dns_request(dns);
                 let current = host.inspect_split_dns(&request).await?;
+                let digest = current.exists.then(|| hash_content(&current.content));
                 state.add_observation(
                     format!("split-dns:{index}"),
-                    if current.exists {
-                        format!(
-                            "{}:{}",
-                            request.resource.display(),
-                            hash_content(&current.content)
-                        )
-                    } else {
-                        format!("{}:missing", request.resource.display())
+                    match digest {
+                        Some(hash) => format!("{}:{hash}", request.resource.display()),
+                        None => format!("{}:missing", request.resource.display()),
                     },
                 )?;
+                reviewed.dns.push((request, digest));
             }
         }
         SysAction::ReconcileSysProfileBlocks { files, .. } => {
@@ -71,14 +111,14 @@ pub(super) async fn add_action_observations(
         }
     }
     for (index, path) in paths.iter().enumerate() {
-        let observation = match observe_file(host, path).await? {
-            ObservedFile::Missing => "missing".to_string(),
-            ObservedFile::Regular(bytes, mode) => {
-                format!("file:{}:{mode:?}", hash_content(&bytes))
-            }
-            ObservedFile::Other => "other".to_string(),
+        let identity = observe_file(host, path).await?.identity();
+        reviewed.paths.insert(path.clone(), identity);
+        let observation = match identity {
+            FileState::Missing => "missing".to_string(),
+            FileState::Regular(hash, mode) => format!("file:{hash}:{mode:?}"),
+            FileState::Other => "other".to_string(),
         };
         state.add_observation(format!("path:{index}"), observation)?;
     }
-    Ok(())
+    Ok(reviewed)
 }

@@ -590,6 +590,105 @@ async fn sys_profile_writers_reject_incompatible_targets_before_effects() {
 }
 
 #[tokio::test]
+async fn f18_sys_windows_profile_restores_original_bytes_without_unix_mode() {
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "sys/windows/shine.toml",
+            br#"version = 2
+[[items]]
+id = 'tool'
+label = 'Tool'
+permissions = { schema_version = 1 }
+detect = { kind = 'path', path = '$HOME/.tool-present' }
+install = { kind = 'package', provider = 'winget', package = 'tool' }
+[[items.shell]]
+shells = ['powershell']
+phase = 'post'
+path = '$HOME/.tool/bin'
+"#
+            .to_vec(),
+        )
+        .build();
+    let mut rt = runtime(snapshot);
+    let context = rt.context_mut_for_test();
+    context.platform = RuntimePlatform::Windows;
+    context.shell = crate::runtime::ShellType::PowerShell;
+    let home = context.home_dir.clone();
+    let host = rt.host();
+    host.put_file(home.join(".tool-present"), b"yes".to_vec());
+    let [profile, personal] = ["PowerShell", "WindowsPowerShell"].map(|folder| {
+        home.join("Documents")
+            .join(folder)
+            .join("Microsoft.PowerShell_profile.ps1")
+    });
+    let original = b"# original without trailing newline";
+    for path in [&profile, &personal] {
+        host.put_file(path, original.to_vec());
+        host.omit_unix_mode(path);
+    }
+    let request = SysProfilePlanRequest {
+        os_id: "windows".into(),
+        item_id: "tool".into(),
+        enabled: true,
+    };
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
+    assert!(
+        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+    let mut edited = host.read(&personal).await.unwrap();
+    edited.extend_from_slice(b"\n# later edit\n");
+    host.put_file(&personal, edited);
+    for path in [&profile, &personal] {
+        host.omit_unix_mode(path);
+        assert_eq!(
+            host.read(&crate::action::managed_file_rollback_path(path))
+                .await
+                .unwrap(),
+            original
+        );
+    }
+    recover_pending_sys_operation(&rt).await;
+    assert_eq!(host.read(&profile).await.unwrap(), original);
+    assert!(
+        host.read(&personal)
+            .await
+            .unwrap()
+            .ends_with(b"# later edit\n")
+    );
+}
+
+#[tokio::test]
+async fn f18_sys_profile_mode_only_change_restores_exact_bytes() {
+    let (rt, request) = profile_toggle_fixture();
+    let host = rt.host();
+    let path = rt.context().home_dir.join(".bashrc");
+    let original = b"# original without trailing newline";
+    host.put_file_with_mode(&path, original.to_vec(), 0o100644);
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
+    assert!(
+        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+    assert_ne!(host.read(&path).await.unwrap(), original);
+    assert_eq!(
+        host.metadata(&path).await.unwrap().unix_mode,
+        Some(0o100644)
+    );
+    host.set_mode(&path, 0o100600).await.unwrap();
+    recover_pending_sys_operation(&rt).await;
+    assert_eq!(
+        host.metadata(&path).await.unwrap().unix_mode,
+        Some(0o100600)
+    );
+    assert_eq!(host.read(&path).await.unwrap(), original);
+}
+
+#[tokio::test]
 async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edits() {
     let (mut runtime, request) = profile_toggle_fixture();
     let profile = runtime.context().home_dir.join(".bashrc");
@@ -993,6 +1092,93 @@ async fn f18_sys_recovery_rechecks_approval_after_privileged_lock_wait() {
 }
 
 #[tokio::test]
+async fn f18_sys_save_during_receipt_repair_preserves_files_and_journal() {
+    let (runtime, destination, previous) = installed_managed_file_without_preset();
+    let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    let host = runtime.host();
+    let root = &runtime.context().shine_dir;
+    let journal = root.join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let rollback = crate::action::managed_file_rollback_path(&destination);
+    host.fail_write_after(&journal, 2);
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    assert!(
+        runtime
+            .run_managed_sys_approved(
+                request,
+                &approval,
+                &mut Interaction,
+                &mut crate::runtime::NullObserver
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .inspect_sys_run_manifest()
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let evidence = host.read(&journal).await.unwrap();
+    let plan = runtime.plan_sys_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    host.save_after_write(
+        &root.join("sys-manifest.toml"),
+        &destination,
+        b"new user save",
+    );
+    let error = runtime
+        .recover_sys_operation_approved(&approval)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::plan::PlanApprovalError>(),
+        Some(&crate::plan::PlanApprovalError::PlanChanged)
+    );
+    assert_eq!(host.read(&destination).await.unwrap(), b"new user save");
+    assert_eq!(host.read(&rollback).await.unwrap(), b"managed");
+    assert_eq!(host.read(&journal).await.unwrap(), evidence);
+    assert_eq!(
+        runtime.inspect_sys_run_manifest().await.unwrap().entries,
+        vec![previous]
+    );
+    assert!(
+        !runtime
+            .plan_sys_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    host.remove_file(&destination).await.unwrap();
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(host.read(&destination).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
+async fn f18_sys_recovery_rechecks_locked_manifest_before_rollback() {
+    let (runtime, destination, _) = installed_managed_file_without_preset();
+    let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
+    let root = &runtime.context().shine_dir;
+    let plan = runtime.plan_sys_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    crate::runtime::tests::assert_recovery_rechecks_manifest(
+        runtime.host(),
+        &root.join("sys-manifest.toml"),
+        &root.join(crate::runtime::SYS_OPERATION_JOURNAL_FILE),
+        runtime.recover_sys_operation_approved(&approval),
+    )
+    .await;
+    let rollback = crate::action::managed_file_rollback_path(&destination);
+    assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
 async fn f18_recovery_manifest_errors_omit_foreign_app_receipts() {
     let (runtime, _, _) = installed_managed_file_without_preset();
     let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
@@ -1206,6 +1392,128 @@ async fn f18_file_only_dns_check_never_runs_a_native_provider() {
 }
 
 #[tokio::test]
+async fn f18_sys_ubuntu_dns_retry_requires_manual_service_check() {
+    let mut rt = split_dns_runtime("ubuntu");
+    let req = managed_request(LifecycleOperation::Install, "ubuntu", Some("split-dns"));
+    let plan = rt.plan_managed_sys(req.clone()).await.unwrap();
+    rt.run_managed_sys_approved(
+        req.clone(),
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        &mut Interaction,
+        &mut crate::runtime::NullObserver,
+    )
+    .await
+    .unwrap();
+    let file = Path::new("/etc/systemd/resolved.conf.d/shine-split-dns-split-dns.conf");
+    let journal = rt
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let original = rt.host().read(file).await.unwrap();
+    rt.context_mut_for_test()
+        .env
+        .insert("PRIVATE_DNS_SERVERS".into(), "10.0.0.54".into());
+    let plan = rt.plan_managed_sys(req.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&rt, req, &plan).await;
+    let host = rt.host();
+    assert_ne!(host.read(file).await.unwrap(), original);
+    let evidence = host.read(&journal).await.unwrap();
+    let plan = rt.plan_sys_operation_recovery().await.unwrap();
+    host.fail_next_resolved_restart();
+    let error = rt
+        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(host.read(file).await.unwrap(), original);
+    assert_eq!(host.read(&journal).await.unwrap(), evidence);
+    let since = host.operations().len();
+    let retry = rt.plan_sys_operation_recovery().await.unwrap();
+    assert!(
+        !retry
+            .permissions
+            .required
+            .contains(&PermissionV1::Administrator)
+    );
+    let report = recover_pending_sys_operation(&rt).await;
+    assert!(report.verify_systemd_resolved);
+    assert_eq!(report.summary, crate::runtime::RecoverySummary::default());
+    assert!(host.metadata(&journal).await.is_err());
+    assert!(!host.operations()[since..].iter().any(|op| matches!(
+        op,
+        HostOperation::ApplySplitDns { .. } | HostOperation::RemoveSplitDns { .. }
+    )));
+    assert!(
+        format!("{error:#}").contains("resolvectl status"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn f18_sys_dns_save_during_receipt_repair_preserves_configuration() {
+    for (os, path) in [
+        ("macos", "/etc/resolver/corp.test"),
+        (
+            "ubuntu",
+            "/etc/systemd/resolved.conf.d/shine-split-dns-split-dns.conf",
+        ),
+    ] {
+        let runtime = split_dns_runtime(os);
+        let host = runtime.host();
+        let path = Path::new(path);
+        let root = &runtime.context().shine_dir;
+        let journal = root.join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+        let run = async |op| {
+            let req = managed_request(op, os, Some("split-dns"));
+            let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
+            runtime
+                .run_managed_sys_approved(
+                    req,
+                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                    &mut Interaction,
+                    &mut crate::runtime::NullObserver,
+                )
+                .await
+        };
+        run(LifecycleOperation::Install).await.unwrap();
+        let original = host.read(path).await.unwrap();
+        host.fail_write_after(&journal, 2);
+        run(LifecycleOperation::Uninstall).await.unwrap_err();
+        assert!(
+            runtime
+                .inspect_sys_run_manifest()
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let evidence = host.read(&journal).await.unwrap();
+        let plan = runtime.plan_sys_operation_recovery().await.unwrap();
+        host.save_after_write(
+            &root.join("sys-manifest.toml"),
+            path,
+            b"new DNS configuration",
+        );
+        runtime
+            .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(host.read(path).await.unwrap(), b"new DNS configuration");
+        assert_eq!(host.read(&journal).await.unwrap(), evidence);
+        assert!(
+            !runtime
+                .plan_sys_operation_recovery()
+                .await
+                .unwrap()
+                .is_ready()
+        );
+        host.remove_file(path).await.unwrap();
+        let report = recover_pending_sys_operation(&runtime).await;
+        assert!(!report.verify_systemd_resolved);
+        assert_eq!(host.read(path).await.unwrap(), original);
+    }
+}
+
+#[tokio::test]
 async fn split_dns_manifest_failure_removes_created_resource_on_explicit_recovery() {
     let (runtime, resource) = interrupted_split_dns_install().await;
     recover_pending_sys_operation(&runtime).await;
@@ -1320,7 +1628,30 @@ async fn interrupted_dns_move_recovers_when_both_exact_resolvers_are_present() {
     let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
     interrupt_sys_manifest_write(&runtime, req, &plan).await;
     let new_bytes = runtime.host().read(new).await.unwrap();
-    runtime.host().put_file(old, old_bytes.clone());
+    let journal = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let evidence = runtime.host().read(&journal).await.unwrap();
+    let recovery = runtime.plan_sys_operation_recovery().await.unwrap();
+    runtime
+        .host()
+        .save_after_write(old, new, b"local DNS update");
+    runtime
+        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(runtime.host().read(new).await.unwrap(), b"local DNS update");
+    assert_eq!(runtime.host().read(old).await.unwrap(), old_bytes);
+    assert_eq!(runtime.host().read(&journal).await.unwrap(), evidence);
+    assert!(
+        !runtime
+            .plan_sys_operation_recovery()
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    runtime.host().put_file(new, new_bytes.clone());
     for path in [old, new] {
         runtime
             .host()
@@ -2411,6 +2742,354 @@ async fn staged_sys_backup_move_recovers_removal_and_relocation() {
 }
 
 #[tokio::test]
+async fn f18_sys_sync_after_review_preserves_created_file() {
+    let runtime = runtime(managed_file_snapshot("managed.txt"));
+    let dest = runtime.context().home_dir.join(".config/managed.txt");
+    let request = managed_request(LifecycleOperation::Install, "test", Some("managed"));
+    let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+    interrupt_sys_manifest_write(&runtime, request, &plan).await;
+    runtime.host().remove_file(&dest).await.unwrap();
+    let journal = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let plan = runtime.plan_sys_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    crate::runtime::tests::assert_save_after_locked_review_stops_recovery(
+        runtime.host(),
+        &dest,
+        b"desired",
+        &journal,
+        runtime.recover_sys_operation_approved(&approval),
+    )
+    .await;
+    recover_pending_sys_operation(&runtime).await;
+    assert!(
+        runtime
+            .host()
+            .metadata(&dest)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[tokio::test]
+async fn f18_sys_cleanup_preserves_unreviewed_profile_backup() {
+    let (mut rt, request) = profile_toggle_fixture();
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    rt.set_sys_profile_approved(
+        request.clone(),
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    let bash = rt.context().home_dir.join(".bashrc");
+    let zsh = rt.context().home_dir.join(".zshrc");
+    rt.host().put_file(&zsh, b"# personal zsh\n".to_vec());
+    rt.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
+    let host = rt.host();
+    let first = crate::action::managed_file_rollback_path(&zsh);
+    let other = crate::action::managed_file_rollback_path(&bash);
+    let journal = rt
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    host.fail_remove_after(&first, 0);
+    assert!(
+        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+    let bytes = host.read(&other).await.unwrap();
+    host.save_after_remove(&first, &other, &bytes);
+    host.remove_file(&other).await.unwrap();
+    let plan = rt.plan_sys_operation_recovery().await.unwrap();
+    assert!(
+        !plan
+            .permissions
+            .required
+            .contains(&PermissionV1::Filesystem {
+                access: FilesystemAccessV1::Remove,
+                path: crate::runtime::review_path::review_path(rt.context(), &other)
+            })
+    );
+    rt.recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(host.read(&other).await.unwrap(), bytes);
+    assert!(host.metadata(&journal).await.is_ok());
+    recover_pending_sys_operation(&rt).await;
+    assert!(host.metadata(&other).await.is_err());
+}
+
+#[tokio::test]
+async fn f18_sys_recovery_requests_admin_only_for_privileged_actions() {
+    use crate::frontend::{ExecutionOptions, FrontendService, ReviewRequest};
+    for admin in [true, false] {
+        let (rt, resource) = if admin {
+            interrupted_split_dns_install().await
+        } else {
+            let rt = runtime(managed_file_snapshot("managed.txt"));
+            let dest = rt.context().home_dir.join(".config/managed.txt");
+            let request = managed_request(LifecycleOperation::Install, "test", Some("managed"));
+            let plan = rt.plan_managed_sys(request.clone()).await.unwrap();
+            interrupt_sys_manifest_write(&rt, request, &plan).await;
+            (rt, dest)
+        };
+        let host = rt.host().clone();
+        let journal = rt
+            .context()
+            .shine_dir
+            .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+        let evidence = host.read(&journal).await.unwrap();
+        let current = host.read(&resource).await.unwrap();
+        let frontend = || {
+            FrontendService::new(CoreRuntime::new(
+                host.clone(),
+                rt.context().clone(),
+                rt.presets().clone(),
+            ))
+            .into_trusted()
+        };
+        let approved = frontend()
+            .review(ReviewRequest::SysRecovery)
+            .await
+            .unwrap()
+            .approve_for_automation()
+            .unwrap();
+        let mut interaction = DenyAdmin { calls: 0 };
+        let result = frontend()
+            .apply(
+                approved,
+                ExecutionOptions::default(),
+                &mut crate::runtime::NullObserver,
+                &mut interaction,
+                &mut Vec::new(),
+            )
+            .await;
+        assert_eq!(interaction.calls, usize::from(admin));
+        if admin {
+            assert!(result.is_err());
+            assert_eq!(host.read(&journal).await.unwrap(), evidence);
+            assert_eq!(host.read(&resource).await.unwrap(), current);
+            let fresh = frontend()
+                .review(ReviewRequest::SysRecovery)
+                .await
+                .unwrap()
+                .approve_for_automation()
+                .unwrap();
+            frontend()
+                .apply(
+                    fresh,
+                    ExecutionOptions::default(),
+                    &mut crate::runtime::NullObserver,
+                    &mut Interaction,
+                    &mut Vec::new(),
+                )
+                .await
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        assert!(host.metadata(&journal).await.is_err());
+        assert!(host.metadata(&resource).await.is_err());
+    }
+}
+
+async fn interrupted_profile_switch() -> (CoreRuntime<InMemoryHost>, PathBuf, PathBuf, Vec<u8>) {
+    let (mut runtime, request) = profile_toggle_fixture();
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    runtime
+        .set_sys_profile_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    let root = runtime.context().shine_dir.clone();
+    let bash = runtime.context().home_dir.join(".bashrc");
+    let zsh = runtime.context().home_dir.join(".zshrc");
+    let original = runtime.host().read(&bash).await.unwrap();
+    runtime.host().put_file(&zsh, b"# personal zsh\n".to_vec());
+    runtime.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
+    let host = runtime.host();
+    let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
+    host.fail_write_after(root.join("sys-manifest.toml"), 0);
+    assert!(
+        runtime
+            .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+    (runtime, bash, zsh, original)
+}
+
+#[tokio::test]
+async fn f18_sys_profile_rechecks_all_blocks_before_cleanup() {
+    for keep_blocks in [false, true] {
+        let (rt, bash, zsh, original) = interrupted_profile_switch().await;
+        let host = rt.host();
+        let journal = rt
+            .context()
+            .shine_dir
+            .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+        let mut later = if keep_blocks { original } else { Vec::new() };
+        later.extend_from_slice(b"\n# later personal line\n");
+        host.save_after_write(&zsh, &bash, &later);
+        let plan = rt.plan_sys_operation_recovery().await.unwrap();
+        let result = rt
+            .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await;
+        if keep_blocks {
+            result.unwrap();
+            assert_eq!(host.read(&bash).await.unwrap(), later);
+        } else {
+            result.unwrap_err();
+            let evidence = String::from_utf8(host.read(&journal).await.unwrap()).unwrap();
+            assert!(evidence.contains("restoring-profile"));
+            for path in [&bash, &zsh] {
+                assert!(
+                    host.metadata(&crate::action::managed_file_rollback_path(path))
+                        .await
+                        .is_ok()
+                );
+            }
+            recover_pending_sys_operation(&rt).await;
+            assert!(
+                String::from_utf8(host.read(&bash).await.unwrap())
+                    .unwrap()
+                    .contains("later personal line")
+            );
+        }
+        assert!(host.metadata(&journal).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn f18_sys_profile_save_during_completion_keeps_both_backups() {
+    let (rt, bash, zsh, original) = interrupted_profile_switch().await;
+    let host = rt.host();
+    let journal = rt
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    // The retry already has a durable restoring-profile marker.
+    let plan = rt.plan_sys_operation_recovery().await.unwrap();
+    host.fail_write_after(&zsh, 0);
+    rt.recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap_err();
+    let retry = rt.plan_sys_operation_recovery().await.unwrap();
+    host.save_after_write(&journal, &bash, b"# saved during completion\n");
+    rt.recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&retry).unwrap())
+        .await
+        .unwrap_err();
+    assert!(host.metadata(&journal).await.is_ok());
+    for path in [&bash, &zsh] {
+        assert!(
+            host.metadata(&crate::action::managed_file_rollback_path(path))
+                .await
+                .is_ok()
+        );
+    }
+    assert!(!rt.plan_sys_operation_recovery().await.unwrap().is_ready());
+    host.put_file(&bash, original);
+    recover_pending_sys_operation(&rt).await;
+}
+
+#[tokio::test]
+async fn f18_sys_profile_preserves_later_save_and_mode() {
+    let (rt, _, zsh, _) = interrupted_profile_switch().await;
+    let host = rt.host();
+    host.set_mode(&zsh, 0o100600).await.unwrap();
+    let plan = rt.plan_sys_operation_recovery().await.unwrap();
+    host.save_after_write(&zsh, &zsh, b"later save");
+    let result = rt
+        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await;
+    assert_eq!(host.metadata(&zsh).await.unwrap().unix_mode, Some(0o100644));
+    assert_eq!(host.read(&zsh).await.unwrap(), b"later save");
+    assert!(result.is_err());
+    assert!(
+        host.metadata(&crate::action::managed_file_rollback_path(&zsh))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn f18_sys_partial_profile_keeps_each_reviewed_decision() {
+    let (runtime, bash, zsh, original) = interrupted_profile_switch().await;
+    let host = runtime.host();
+    let root = runtime.context().shine_dir.clone();
+    let edited = host.read(&bash).await.unwrap_or_default();
+    let plan = runtime.plan_sys_operation_recovery().await.unwrap();
+    host.fail_write_after(&zsh, 0);
+    assert!(
+        runtime
+            .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(host.read(&bash).await.unwrap(), original);
+    let retry = runtime.plan_sys_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&retry).unwrap();
+    crate::runtime::tests::assert_save_after_locked_review_stops_recovery(
+        host,
+        &bash,
+        &edited,
+        &root.join(crate::runtime::SYS_OPERATION_JOURNAL_FILE),
+        runtime.recover_sys_operation_approved(&approval),
+    )
+    .await;
+    recover_pending_sys_operation(&runtime).await;
+    assert_eq!(host.read(&bash).await.unwrap(), original);
+}
+
+#[tokio::test]
+async fn f18_sys_file_permissions_follow_recovery_direction() {
+    for op in [LifecycleOperation::Install, LifecycleOperation::Uninstall] {
+        let runtime = runtime(managed_file_snapshot("managed.txt"));
+        let dest = runtime.context().home_dir.join(".config/managed.txt");
+        if op == LifecycleOperation::Uninstall {
+            run_reviewed_sys_file(&runtime, LifecycleOperation::Install)
+                .await
+                .unwrap();
+        }
+        let request = managed_request(op, "test", Some("managed"));
+        let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+        interrupt_sys_manifest_write(&runtime, request, &plan).await;
+        let recovery = runtime.plan_sys_operation_recovery().await.unwrap();
+        assert_eq!(recovery.steps[0].resource.as_deref(), Some("managed-file"));
+        let permission = |access| PermissionV1::Filesystem {
+            access,
+            path: crate::runtime::review_path::review_path(runtime.context(), &dest),
+        };
+        assert_eq!(
+            recovery
+                .permissions
+                .required
+                .contains(&permission(FilesystemAccessV1::Remove)),
+            op == LifecycleOperation::Install
+        );
+        assert_eq!(
+            recovery
+                .permissions
+                .required
+                .contains(&permission(FilesystemAccessV1::Write)),
+            op == LifecycleOperation::Uninstall
+        );
+        recover_pending_sys_operation(&runtime).await;
+        assert_eq!(
+            runtime.host().metadata(&dest).await.is_ok(),
+            op == LifecycleOperation::Uninstall
+        );
+    }
+}
+
+#[tokio::test]
 async fn f18_sys_recovery_reports_cleanup_only_when_rollback_material_remains() {
     let runtime = runtime(managed_file_snapshot("managed.txt"));
     let dest = runtime.context().home_dir.join(".config/managed.txt");
@@ -2425,6 +3104,33 @@ async fn f18_sys_recovery_reports_cleanup_only_when_rollback_material_remains() 
             .is_err()
     );
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"desired");
+    let cleanup = runtime.plan_sys_operation_recovery().await.unwrap();
+    assert_eq!(
+        cleanup.steps[0].resource.as_deref(),
+        Some("managed-file-rollback")
+    );
+    let permission = |path: &Path, access| PermissionV1::Filesystem {
+        access,
+        path: crate::runtime::review_path::review_path(runtime.context(), path),
+    };
+    assert!(
+        cleanup
+            .permissions
+            .required
+            .contains(&permission(&rollback, FilesystemAccessV1::Remove))
+    );
+    for access in [FilesystemAccessV1::Write, FilesystemAccessV1::Remove] {
+        assert!(
+            !cleanup
+                .permissions
+                .required
+                .contains(&permission(&dest, access))
+        );
+    }
+    assert!(!cleanup.permissions.required.contains(&permission(
+        &runtime.context().shine_dir.join("sys-manifest.toml"),
+        FilesystemAccessV1::Write
+    )));
     let report = recover_pending_sys_operation(&runtime).await;
     assert!(report.rolled_back_actions.is_empty());
     assert_eq!(report.summary.committed_cleanup, 1);

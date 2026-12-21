@@ -70,7 +70,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let applied_actions = journal
             .actions
             .iter()
-            .filter(|action| action.state == JournalActionStateV1::Applied)
+            .filter(|action| {
+                matches!(
+                    action.state,
+                    JournalActionStateV1::Applied | JournalActionStateV1::JsonRestored { .. }
+                )
+            })
             .count() as u64;
         let receipt_committed_actions = journal
             .actions

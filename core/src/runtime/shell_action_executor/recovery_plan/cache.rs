@@ -34,6 +34,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             serde_json::to_vec(&observation)
                                 .context("serializing Shell cache recovery observation")?,
                         )?;
+                        review
+                            .reviewed
+                            .files
+                            .insert(path.to_path_buf(), observation);
                     }
                     let assessment = if receipt_conflict {
                         ShellRenderedFileRecoveryAssessment::Blocked
@@ -48,6 +52,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                         .await?
                     };
+                    review
+                        .reviewed
+                        .decisions
+                        .insert(file.destination.clone(), ShellDecision::Render(assessment));
                     any_blocked |= assessment == ShellRenderedFileRecoveryAssessment::Blocked;
                     any_cleanup |=
                         assessment == ShellRenderedFileRecoveryAssessment::CleanupRollback;
@@ -144,6 +152,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             serde_json::to_vec(&observation)
                                 .context("serializing Shell cache removal recovery observation")?,
                         )?;
+                        review
+                            .reviewed
+                            .files
+                            .insert(path.to_path_buf(), observation);
                     }
                     let assessment = if receipt_conflict {
                         ShellRenderedFileRemovalRecoveryAssessment::Blocked
@@ -157,6 +169,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                         .await?
                     };
+                    review
+                        .reviewed
+                        .decisions
+                        .insert(file.destination.clone(), ShellDecision::Remove(assessment));
                     any_blocked |=
                         assessment == ShellRenderedFileRemovalRecoveryAssessment::Blocked;
                     any_restore |=

@@ -109,6 +109,15 @@ fn managed_json_payload<'a>(source: &'a [u8], managed_keys: &[String]) -> Result
     Ok(managed)
 }
 
+/// A restored subset can be empty, partial, or contain explicit nulls.
+pub(super) fn restored_json_hash(bytes: &[u8], managed_keys: &[String]) -> Result<u64> {
+    Ok(hash_content(&serialize_json_object(subset(
+        bytes,
+        managed_keys,
+        DESTINATION,
+    )?)?))
+}
+
 pub(crate) fn installed_json_hash(bytes: &[u8], managed_keys: &[String]) -> Result<Option<u64>> {
     let managed = subset(bytes, managed_keys, DESTINATION)?;
     if managed.is_empty() && !managed_keys.is_empty() {

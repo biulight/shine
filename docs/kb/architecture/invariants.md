@@ -261,7 +261,8 @@ bugs. Check this list before changing the modules named in each entry.
 
 - **[Recovery checks](../decisions/0225-recovery-evidence.md) preserve uncertainty.** Only
   a missing journal entry establishes absence. Report failed observations separately and
-  keep checking other domains. Never assume default preset roots for a Shell cache or
+  keep checking other domains. A launcher read error leaves the check incomplete.
+  A readable mismatch blocks recovery. Never assume default preset roots for a Shell cache or
   snapshot, or launch a native DNS provider to fill a gap. A private journal requires the
   durable fingerprint key even before the first receipt and when both paths are absent.
   A previous private receipt also requires a readable manifest. An empty manifest can
@@ -895,7 +896,10 @@ bugs. Check this list before changing the modules named in each entry.
   write/move/remove/mode operations for destination, persistent backup, and transaction rollback
   paths. A freshly reviewed recovery Plan requests Administrator only when its exact safe state
   changes one of those paths; receipt-only repair and journal cleanup do not. CLI recovery obtains
-  authorization after Plan approval and before mutation.
+  authorization after Plan approval and before mutation. A missing Copy destination at
+  locked review cannot authorize removing a file that appears before execution, even
+  when its bytes match the installation. Recheck the affected paths after restoring
+  the previous receipt. Preserve any intervening save, rollback material and journal.
 - **App JSON merge owns the managed keys in its receipt.** Install/update and ordinary or
   forced removal bind the exact pre-operation JSON file as same-directory rollback material, but
   recovery reads it only to restore declared unique top-level keys into the current object. It must
@@ -903,7 +907,11 @@ bugs. Check this list before changing the modules named in each entry.
   when no unrelated keys exist; after removal receipt commit, current JSON is user-owned and only
   unchanged rollback material may be removed. Invalid JSON, changed managed keys, changed rollback
   kind/hash/mode, or a receipt conflict blocks without mutation. Prior and desired JSON values never
-  enter Action IR or the journal.
+  enter Action IR or the journal. Compare each live JSON file with its locked review identity
+  before acting. A cleanup approval cannot become a write after an application autosaves.
+  Before discarding an exact rollback copy after key restoration,
+  record the restored subset hash and preserved mode. On retry, verify both before cleanup.
+  A missing copy alone cannot prove restoration ([ADR 0228](../decisions/0228-restored-json-progress.md)).
 - **Managed JSON helpers preserve byte and subset identity.** The host-free `managed_json` module
   hashes the sorted, pretty-printed subset with a trailing LF using FNV-1a. JSONC conversion,
   mutation and recovery use the same number writer. Only reuse a floating-point spelling
@@ -946,7 +954,9 @@ bugs. Check this list before changing the modules named in each entry.
   old resource moves to rollback before its replacement is written. While the old receipt remains,
   recovery restores only exact missing-or-replaced states; after the new receipt is durable,
   commit/recovery keeps exact replacements and removes only unchanged rollback material. Any
-  changed resource, rollback path, or conflicting receipt blocks and preserves all paths. Foreign,
+  changed resource, rollback path, or conflicting receipt blocks and preserves all paths.
+  Require a unique receipt for each matched target. A duplicate cannot be resolved by
+  accepting the first record and replacing the entire set. Foreign,
   already modified, removal, shared snapshot/render, and profile-block paths do not inherit this
   update proof.
 - **A receipt-owned Shell launcher removal commits through a positive journal marker.**
@@ -1027,10 +1037,13 @@ bugs. Check this list before changing the modules named in each entry.
 - **Shell profile recovery preserves user bytes and loader order.**
   `ReconcileShellProfile` binds the previous and desired Shine-owned sentinel subset for every
   affected profile. When the destination still contains the exact forward output, restore the
-  original bytes from verified rollback material. A later edit requires a sentinel-level merge.
+  original bytes from verified rollback material. If no file existed, remove only an exact
+  first publication, including its leading separator. A later edit requires a sentinel-level merge.
   A detached block needs an identifiable insertion point before recovery can proceed.
   Before writing, record the destination in the journal so a failed cleanup can recognize the
   restored block and retain subsequent personal edits. A changed owned block blocks recovery.
+  Bind each file's rollback or cleanup decision to the reviewed destination and rollback
+  identities. An autosave after review requires fresh approval before recovery continues.
   After all command receipts have been removed, full uninstall may remove remaining integration
   using the reserved `shell/profile` legacy boundary only. It cannot mix with command boundaries
   or create/replace a whole profile: execution and recovery both require an empty manifest, exact
@@ -1044,10 +1057,21 @@ bugs. Check this list before changing the modules named in each entry.
   same exact non-managed receipt: its positive journal commit marker, never receipt equality,
   decides rollback versus cleanup (ADR 0168). Committed profile cleanup permits missing rollback
   files but still verifies desired owned blocks and any remaining rollback material.
-  Profile rollback retains the full staged file through restoration. A durable restoration marker
+  Profile rollback retains the full staged file through restoration. When the published
+  bytes still match, restore the verified backup byte for byte. A missing Windows mode
+  or a Unix permission change alone does not require a merge. Preserve the intersection
+  of the original and current Unix permissions. Recheck all previous
+  owned blocks before marking restoration complete and before cleanup. Unrelated edits
+  may survive that comparison. A durable restoration marker
   permits retrying cleanup after one or more backups have been removed (ADR 0178).
   Managed-file recovery recognizes the complete path layout after each rename. An intact
   pre-operation layout needs no file writes, even when original and desired bytes match.
+  Derive recovery permissions from the reviewed changes. Each move needs removal of the
+  source and a write to the destination. Check each profile file independently and
+  revalidate the reviewed paths and DNS observations after any manifest repair.
+  A profile backup absent at review cannot be removed on that approval, even if
+  an identical copy reappears. The trusted frontend requests administrator access
+  only for a revalidated recovery Plan requiring it, before Core starts recovery.
   After the commit marker the final destinations and persistent backup must match, whether
   or not cleanup already removed the rollback file.
   File-backed DNS resources share the managed-file destination, backup and rollback ownership checks.

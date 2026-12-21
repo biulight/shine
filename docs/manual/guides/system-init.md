@@ -180,6 +180,12 @@ approval. Use `shine sys info split-dns` for details and `shine sys status` for 
 - **A managed operation was interrupted:** when Shine requests recovery, run `shine sys recover`
   and review its plan. Recovery completes or rolls back the interrupted operation only when the
   relevant state has not changed. It preserves modified resources and unrelated shell content.
+- **Ubuntu Split DNS restart failed.** The configuration file may already be restored.
+  If it matches, `shine sys recover` can clear the journal without restarting the service.
+  Check `systemctl status systemd-resolved`. Use `resolvectl status` to compare the active
+  DNS servers and routing domains with the configuration you expect after recovery.
+  If the service is down or the rules differ, resolve the service error with your
+  administrator and check again.
 - **Another system operation is running:** wait for it to finish. If Shine reports that the state
   changed, review the new plan before retrying.
 - **Shell configuration conflicts:** if the result says `needs action`, inspect the reported

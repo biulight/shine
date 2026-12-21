@@ -40,6 +40,7 @@ impl RelocateManagedJsonCommit<'_> {
             *desired_managed_hash,
             desired_managed_keys,
             true,
+            JournalActionStateV1::Applied,
         )? {
             JsonRelocationRecoveryAssessment::Committed => {}
             JsonRelocationRecoveryAssessment::RemoveCommittedRollback => {

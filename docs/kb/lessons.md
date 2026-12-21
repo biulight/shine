@@ -1,5 +1,38 @@
 # Lessons Learned
 
+## 2026-12-20 — Separate resolver files from active DNS and check profile bytes
+
+Fail the Ubuntu resolver restart after the file write. A retry can find the correct
+file and clear the journal without knowing whether the service loaded it. Check the
+manual verification hint and the absence of another privileged operation.
+
+For profile rollback, distinguish a missing startup file from a file containing
+one newline. Model Windows file observations without a Unix mode and use an
+original PowerShell profile without a final newline. On Unix, tighten only the
+mode and check both the original bytes and the tighter mode. Check an edited sibling too.
+
+## 2026-12-20 — Verify the result before discarding recovery evidence
+
+A successful write to one resource does not prove the others are unchanged.
+During a resolver move, save the new rule while the old one is being restored.
+For a two-shell profile, save the first file while the second is written and
+again while recording completion. Keep both backups if an owned block changed.
+A personal line outside the blocks must not prevent completion.
+
+Exercise cleanup retries with the backup already absent. A committed Shell
+launcher still needs its exact replacement. Include a duplicate affected
+receipt behind a matching first entry and a separate unrelated duplicate.
+
+## 2026-12-20 — Bound both migration discovery walks in tests
+
+Selecting a temporary runtime still let migration rewrite a parent project or Workspace.
+Each discovery walk needs its own local file or explicit selection. Put legacy files in a
+synthetic parent and check their original bytes after migration and lock-wait tests.
+Include child processes that retry migration after an overlay switch. A malformed parent
+project can also hide the Workspace diagnostic a negative test should exercise.
+Only cases that actually run outside a project require a project-free ancestor chain.
+For in-project migration tests, verify the local project file before launching the CLI.
+
 ## 2026-12-20 — Distinguish absent recovery evidence from failed reads
 
 A dangling journal link produced the same read error as a missing journal.
@@ -22,20 +55,47 @@ left the rollback file behind. Interrupt after saving the receipt, change an
 unrelated JSON key and check both the destination and the rollback path.
 Only committed file creation can skip the resource handler entirely.
 
+After a key-only rollback, unrelated edits prevent a whole-file match. Fail removal of
+the journal *after* successful backup cleanup. Fresh review must recognize the restored
+subset while preserving later edits to unrelated keys.
+
 Sys recovery accepted changed evidence after waiting for the privileged
 lock because the receipt and resource still allowed rollback. Edit only a
 comment in the journal or manifest during the wait. The original approval
 must fail, and fresh review must still permit recovery.
 
-App and Shell could use a different journal or manifest after final review.
+App, Shell and Sys could use a different journal or manifest after final review.
 Even with an unchanged journal, rereading receipts could turn a decision to
 keep an installed file into a removal. Change a comment in either file
 during locked review and verify that both survive until fresh approval.
-For private files and managed JSON, change the target or rollback copy
-after assessment. Verify that recovery preserves the edit and the journal.
+For managed JSON, an autosave after locked review could turn backup cleanup into a
+destination rewrite. Two later reads could agree with each other while differing from
+the approved observation. Exercise edits both after locked review and after execution
+assessment. For private files, also check changes to the target or rollback copy after
+assessment. Verify that recovery preserves the edit and the journal.
 
-For a two-file profile, interrupt rollback after restoring the first file.
-On retry, distinguish cleanup of its backup from rollback of the second file.
+A sync tool can repopulate a missing Copy destination between review and cleanup.
+Exercise this with and without a backup. For a two-file profile, interrupt rollback
+after restoring the first file. On retry, distinguish cleanup of its backup from rollback
+of the second file. Saving an older editor buffer must invalidate that cleanup approval
+even when a different file in the same action still needs a write.
+
+A receipt repair is another interruption point. Simulate a user saving the destination
+or backup during the manifest write. The repaired receipt may remain, but recovery must
+stop before moving files and keep both the new data and rollback evidence. Compare
+recovery permissions with the actual moves and removals. Forward installation and
+uninstall permissions can describe the opposite direction.
+
+Also save a file in the gap between two moves, and restore an already cleaned
+profile backup while its sibling is being removed. Approval must cover each
+individual change. A second, fallible existence probe after checking a staged
+snapshot once allowed cleanup to skip the stage and still discard the journal.
+Use the verified tree inventory to decide whether to remove it. Interrupt the
+next rename to verify that the retry drops only the stage removal permission.
+
+For Shell category removal, combine a rendered command and a plain one.
+Restoring the first receipt before checking the shared snapshot made an empty
+manifest look partially restored. A genuinely partial manifest must still block.
 
 ## 2026-12-20 — Check the path the transfer tool receives
 

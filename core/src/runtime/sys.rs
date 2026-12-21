@@ -1057,10 +1057,17 @@ pub(crate) async fn load_manifest_with_host(
     host: &impl crate::runtime::FileSystemObservationHost,
     shine_dir: &Path,
 ) -> Result<SysRunManifest> {
+    Ok(load_manifest_snapshot(host, shine_dir).await?.0)
+}
+
+pub(super) async fn load_manifest_snapshot(
+    host: &impl crate::runtime::FileSystemObservationHost,
+    shine_dir: &Path,
+) -> Result<(SysRunManifest, Option<Vec<u8>>)> {
     let path = shine_dir.join(SYS_MANIFEST_FILE);
     match host.read(&path).await {
-        Ok(bytes) => SysRunManifest::parse(&bytes),
-        Err(error) if error.is_not_found() => Ok(SysRunManifest::default()),
+        Ok(bytes) => Ok((SysRunManifest::parse(&bytes)?, Some(bytes))),
+        Err(error) if error.is_not_found() => Ok((SysRunManifest::default(), None)),
         Err(error) => Err(error.into_anyhow("failed to read sys manifest")),
     }
 }

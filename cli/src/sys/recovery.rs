@@ -27,6 +27,13 @@ pub async fn handle_recover_approved(config: &Config, yes: bool) -> Result<()> {
         shine_core::frontend::OperationDetails::SysRecovery(report) => *report,
         _ => unreachable!("reviewed operation result type"),
     };
-    crate::presentation::print_recovery("Sys", report.summary);
+    if report.verify_systemd_resolved {
+        crate::presentation::print_recovery("Ubuntu Split DNS configuration", report.summary);
+        eprintln!(
+            "Active DNS rules are unverified. Check `systemctl status systemd-resolved` and compare the DNS servers and routing domains in `resolvectl status` with the intended configuration."
+        );
+    } else {
+        crate::presentation::print_recovery("Sys", report.summary);
+    }
     Ok(())
 }

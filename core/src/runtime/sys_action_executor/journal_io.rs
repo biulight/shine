@@ -1,17 +1,6 @@
 //! Sys journal io; resource rules remain domain-owned.
 use super::*;
 
-pub(super) async fn read_missing_marker(
-    host: &impl FileSystemObservationHost,
-    path: &Path,
-) -> Result<Vec<u8>> {
-    match host.read(path).await {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.is_not_found() => Ok(b"missing".to_vec()),
-        Err(error) => Err(error.into_anyhow("reading Sys recovery state")),
-    }
-}
-
 pub(super) async fn load_sys_operation_journal(
     host: &impl FileSystemObservationHost,
     shine_dir: &Path,

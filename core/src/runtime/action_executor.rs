@@ -1,7 +1,7 @@
 use super::managed_json::{
     installed_json_hash, managed_json_hash, managed_json_keys_absent, managed_json_keys_match,
     merge_managed_json_bytes, parse_json_object, remove_managed_json_bytes,
-    restore_managed_json_bytes,
+    restore_managed_json_bytes, restored_json_hash,
 };
 use super::review_path::review_path;
 use super::{
@@ -21,7 +21,7 @@ use crate::plan::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const APP_OPERATION_JOURNAL_FILE: &str = "app-operation-journal.toml";
@@ -202,6 +202,27 @@ impl AppOperationJournalV1 {
             .iter()
             .zip(&self.action_ir.actions)
             .any(|(journal, action)| {
+                matches!(journal.state, JournalActionStateV1::JsonRestored { .. })
+                    && !matches!(
+                        action.kind,
+                        ActionKindV1::MergeManagedJson {
+                            original_hash: Some(_),
+                            ..
+                        } | ActionKindV1::RemoveManagedJson { .. }
+                            | ActionKindV1::RelocateManagedJson {
+                                previous_present: true,
+                                ..
+                            }
+                    )
+            })
+        {
+            bail!("restored JSON progress requires a previous JSON destination");
+        }
+        if self
+            .actions
+            .iter()
+            .zip(&self.action_ir.actions)
+            .any(|(journal, action)| {
                 journal.state == JournalActionStateV1::ReceiptCommitted
                     && !is_app_removal_action(&action.kind)
             })
@@ -251,11 +272,15 @@ struct JournalActionV1 {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum JournalActionStateV1 {
     Prepared,
     Applied,
     ReceiptCommitted,
+    JsonRestored {
+        managed_hash: u64,
+        mode: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -344,9 +369,47 @@ impl RecoveryFileObservation {
 /// Observations and review requirements accumulated across typed recovery actions.
 struct AppRecoveryPlanning {
     state: SnapshotDigestBuilderV1,
+    reviewed_files: ReviewedAppFiles,
     required: PermissionSetV1,
     steps: Vec<PlanStepV1>,
     blocked: bool,
+}
+
+/// Keep the file identities used for review local to this recovery attempt.
+#[derive(Default)]
+struct ReviewedAppFiles(BTreeMap<PathBuf, String>);
+
+impl ReviewedAppFiles {
+    async fn observe(
+        &mut self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
+    ) -> Result<RecoveryFileObservation> {
+        let file = observe_recovery_file(host, path).await?;
+        let identity = file.identity();
+        if let Some(previous) = self.0.get(path) {
+            anyhow::ensure!(
+                *previous == identity,
+                crate::plan::PlanApprovalError::PlanChanged
+            );
+        } else {
+            self.0.insert(path.to_owned(), identity);
+        }
+        Ok(file)
+    }
+
+    async fn recheck(
+        &self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
+    ) -> Result<RecoveryFileObservation> {
+        let current = observe_recovery_file(host, path).await?;
+        anyhow::ensure!(
+            self.0.get(path) == Some(&current.identity()),
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        Ok(current)
+    }
 }
 
 mod authority;
@@ -375,7 +438,6 @@ use authority::*;
 use file_ops::*;
 use journal_io::*;
 use receipts::*;
-use recovery_apply::restore_json_keys_from_rollback;
 use recovery_assessment::*;
 use recovery_plan::observe_recovery_pair;
 

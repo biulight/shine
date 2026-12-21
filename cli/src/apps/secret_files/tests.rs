@@ -13,6 +13,8 @@ struct Fake {
     calls: AtomicUsize,
     locked: AtomicBool,
     edit_after_locked_read: AtomicBool,
+    edit_after_remove: AtomicBool,
+    edit_after_move: AtomicBool,
     permission_writes: AtomicUsize,
     fail_decrypt: AtomicBool,
     fail_receipt: AtomicBool,
@@ -101,14 +103,25 @@ impl SecretFileIo for Fake {
         self.io.set_permissions(p, m)
     }
     fn rename(&self, a: &Path, b: &Path) -> Result<()> {
-        self.io.rename(a, b)
+        self.io.rename(a, b)?;
+        if self.edit_after_move.swap(false, Ordering::SeqCst) {
+            replace_private_file(b, b"later save");
+        }
+        Ok(())
     }
     fn remove(&self, p: &Path) -> Result<()> {
         ensure!(
             !self.fail_cleanup.swap(false, Ordering::SeqCst),
             "injected rollback cleanup failure"
         );
-        self.io.remove(p)
+        self.io.remove(p)?;
+        if self.edit_after_remove.swap(false, Ordering::SeqCst) {
+            replace_private_file(
+                &p.with_file_name("password.shine.secret.rollback"),
+                b"later save",
+            );
+        }
+        Ok(())
     }
     fn check_target(&self, p: &Path, permissions: &SecretFilePermissions) -> Result<()> {
         self.io.check_target(p, permissions)
@@ -260,6 +273,8 @@ async fn setup() -> (PathBuf, Arc<Fake>) {
             calls: AtomicUsize::new(0),
             locked: AtomicBool::new(false),
             edit_after_locked_read: AtomicBool::new(false),
+            edit_after_remove: AtomicBool::new(false),
+            edit_after_move: AtomicBool::new(false),
             permission_writes: AtomicUsize::new(0),
             fail_decrypt: AtomicBool::new(false),
             fail_receipt: AtomicBool::new(false),
@@ -1397,6 +1412,44 @@ async fn disabling_auto_keeps_ownership_and_missing_key_blocks_mutation() {
         b"old"
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn f18_private_save_before_rollback_move() {
+    check_private_save(false).await;
+}
+
+#[tokio::test]
+async fn f18_private_save_after_rollback_move() {
+    check_private_save(true).await;
+}
+
+async fn check_private_save(after_move: bool) {
+    let (root, provider) = setup().await;
+    install(&runtime(&root, provider.clone(), "old", true), false)
+        .await
+        .unwrap();
+    let rt = runtime(&root, provider.clone(), "new", true);
+    provider.fail_receipt.store(true, Ordering::SeqCst);
+    assert!(install(&rt, false).await.is_err());
+    let target = root.join("service/secrets/password");
+    let rollback = target.with_file_name("password.shine.secret.rollback");
+    let journal = provider.journal().unwrap();
+    let plan = rt.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let writes = provider.permission_writes.load(Ordering::SeqCst);
+    provider.edit_after_move.store(after_move, Ordering::SeqCst);
+    provider
+        .edit_after_remove
+        .store(!after_move, Ordering::SeqCst);
+    let result = rt.recover_app_operation_approved(&approval).await;
+    let preserved = fs::read(if after_move { &target } else { &rollback }).ok();
+    let pending = provider.journal();
+    fs::remove_dir_all(root).unwrap();
+    assert!(result.is_err());
+    assert_eq!(preserved.as_deref(), Some(b"later save".as_slice()));
+    assert_eq!(provider.permission_writes.load(Ordering::SeqCst), writes);
+    assert_eq!(pending, Some(journal));
 }
 
 #[tokio::test]

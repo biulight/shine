@@ -25,7 +25,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let current = observe_recovery_file(self.host(), destination).await?;
+        let current = planning
+            .reviewed_files
+            .observe(self.host(), destination)
+            .await?;
         state.add_observation(
             format!("destination:{}", action.action_id),
             current.identity(),
@@ -91,8 +94,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let current = observe_recovery_file(self.host(), destination).await?;
-        let backup_current = observe_recovery_file(self.host(), backup).await?;
+        let current = planning
+            .reviewed_files
+            .observe(self.host(), destination)
+            .await?;
+        let backup_current = planning.reviewed_files.observe(self.host(), backup).await?;
         state.add_observation(
             format!("destination:{}", action.action_id),
             current.identity(),
@@ -181,9 +187,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let (current, rollback_current) =
-            observe_recovery_pair(self.host(), state, &action.action_id, destination, rollback)
-                .await?;
+        let (current, rollback_current) = observe_recovery_pair(
+            &mut planning.reviewed_files,
+            self.host(),
+            state,
+            &action.action_id,
+            destination,
+            rollback,
+        )
+        .await?;
         let (plan_action, code) = if matching_app_receipt(manifest, action) {
             match &rollback_current {
                 RecoveryFileObservation::Missing => {

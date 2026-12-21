@@ -1018,24 +1018,35 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let paths = [&journal.target, &journal.rollback];
         self.check_mirror_paths(&paths).await?;
         let mut summary = crate::runtime::RecoverySummary::default();
+        let verify = |target: Option<&SecretObservation>,
+                      backup: Option<&SecretObservation>|
+         -> Result<()> {
+            ensure!(
+                io.observe(&journal.target)?.as_ref() == target
+                    && io.observe(&journal.rollback)?.as_ref() == backup,
+                crate::plan::PlanApprovalError::PlanChanged
+            );
+            Ok(())
+        };
         if committed {
             if rollback.is_some() {
                 io.remove(&journal.rollback)?;
                 summary.committed_cleanup = 1;
             }
-        } else if rollback.is_some() {
-            if current.is_some() {
-                io.remove(&journal.target)?;
-            }
-            self.check_mirror_paths(&paths).await?;
-            io.rename(&journal.rollback, &journal.target)?;
-            summary.rolled_back = 1;
-            if let Some(before) = &journal.before {
-                self.check_mirror_paths(&paths).await?;
-                io.set_permissions(&journal.target, &before.permissions)?;
-            }
         } else if let Some(before) = &journal.before {
-            if current == journal.protected && current.as_ref() != Some(before) {
+            if rollback.is_some() {
+                if current.is_some() {
+                    io.remove(&journal.target)?;
+                }
+                self.check_mirror_paths(&paths).await?;
+                verify(None, rollback.as_ref())?;
+                io.rename(&journal.rollback, &journal.target)?;
+                summary.rolled_back = 1;
+            }
+            let restored = rollback.as_ref().or(current.as_ref());
+            if restored != Some(before) {
+                self.check_mirror_paths(&paths).await?;
+                verify(restored, None)?;
                 io.set_permissions(&journal.target, &before.permissions)?;
                 summary.rolled_back = 1;
             }
@@ -1044,6 +1055,14 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             summary.rolled_back = 1;
         }
         self.check_mirror_paths(&paths).await?;
+        verify(
+            if committed {
+                current.as_ref()
+            } else {
+                journal.before.as_ref()
+            },
+            None,
+        )?;
         io.save_state(JOURNAL, None)?;
         Ok(crate::runtime::AppRecoveryReportV1 {
             operation_id: "app-secret-operation".into(),

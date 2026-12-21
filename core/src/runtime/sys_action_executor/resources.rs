@@ -306,127 +306,152 @@ pub(super) async fn apply_sys_action(
     }
 }
 
-pub(super) async fn recover_sys_action(
-    host: &(impl FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost),
+/// Reverse only completed steps of the reviewed layout. A move removes its
+/// source and writes its destination. Use these same steps for Plan and apply.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FileChange {
+    pub source: PathBuf,
+    pub destination: Option<PathBuf>,
+    pub admin: bool,
+}
+
+pub(super) fn recovery_file_changes(
     kind: &ActionKindV1,
-) -> Result<()> {
-    match SysAction::from_kind(kind)? {
+    files: &ReviewedSysFiles,
+    assessment: SysRecoveryAssessment,
+    committed: bool,
+) -> Result<Vec<FileChange>> {
+    let action = SysAction::from_kind(kind)?;
+    let mut changes = Vec::new();
+    if assessment == SysRecoveryAssessment::Blocked
+        || (!committed && assessment == SysRecoveryAssessment::Unchanged)
+    {
+        return Ok(changes);
+    }
+    let mut add = |from: &Path, to: Option<&Path>, admin: bool| {
+        if files.present(from) {
+            changes.push(FileChange {
+                source: from.to_owned(),
+                destination: to.map(Path::to_owned),
+                admin,
+            });
+        }
+    };
+    match action {
         SysAction::CreateManagedFile {
             destination,
-            desired_hash,
             requires_admin,
+            ..
         } => {
-            if file_hash(host, destination).await? == Some(*desired_hash) {
-                remove_path(host, destination, *requires_admin).await?;
+            if !committed {
+                add(destination, None, *requires_admin);
             }
-            Ok(())
         }
         SysAction::CreateManagedFileWithBackup {
             destination,
             backup,
-            original_hash,
-            desired_hash,
             requires_admin,
+            ..
         } => {
-            if file_hash(host, destination).await? == Some(*desired_hash) {
-                remove_path(host, destination, *requires_admin).await?;
+            if !committed {
+                add(destination, None, *requires_admin);
+                add(backup, Some(destination), *requires_admin);
             }
-            if file_hash(host, backup).await? == Some(*original_hash) {
-                move_path(host, backup, destination, *requires_admin).await?;
-            }
-            Ok(())
         }
         SysAction::UpdateManagedFile {
             destination,
             rollback,
-            original_hash,
-            desired_hash,
             requires_admin,
             ..
         } => {
-            if file_hash(host, destination).await? == Some(*desired_hash) {
-                remove_path(host, destination, *requires_admin).await?;
+            if !committed {
+                add(destination, None, *requires_admin);
             }
-            if file_hash(host, rollback).await? == Some(*original_hash) {
-                move_path(host, rollback, destination, *requires_admin).await?;
-            }
-            Ok(())
+            add(
+                rollback,
+                (!committed).then_some(destination.as_path()),
+                *requires_admin,
+            );
         }
         SysAction::RelocateManagedFile {
             previous_destination,
             previous_backup,
             previous_rollback,
             desired_destination,
-            previous_present,
-            previous_hash,
-            desired_hash,
             previous_requires_admin,
             desired_requires_admin,
             ..
         } => {
-            if file_hash(host, desired_destination).await? == Some(*desired_hash) {
-                remove_path(host, desired_destination, *desired_requires_admin).await?;
+            if !committed {
+                add(desired_destination, None, *desired_requires_admin);
+                if let Some(backup) = previous_backup {
+                    add(
+                        previous_destination,
+                        Some(&backup.path),
+                        *previous_requires_admin,
+                    );
+                }
             }
-            if let Some(backup) = previous_backup
-                && file_hash(host, previous_destination).await? == Some(backup.hash)
-            {
-                move_path(
-                    host,
-                    previous_destination,
-                    &backup.path,
-                    *previous_requires_admin,
-                )
-                .await?;
-            }
-            if *previous_present
-                && file_hash(host, previous_rollback).await? == Some(*previous_hash)
-            {
-                move_path(
-                    host,
-                    previous_rollback,
-                    previous_destination,
-                    *previous_requires_admin,
-                )
-                .await?;
-            }
-            Ok(())
+            add(
+                previous_rollback,
+                (!committed).then_some(previous_destination.as_path()),
+                *previous_requires_admin,
+            );
         }
         SysAction::RemoveManagedFile {
             destination,
             rollback,
-            original_hash,
             requires_admin,
             ..
         } => {
-            if file_hash(host, rollback).await? == Some(*original_hash) {
-                move_path(host, rollback, destination, *requires_admin).await?;
-            }
-            Ok(())
+            add(
+                rollback,
+                (!committed).then_some(destination.as_path()),
+                *requires_admin,
+            );
         }
         SysAction::RemoveManagedFileWithBackup {
             destination,
             backup,
             rollback,
-            managed_hash,
-            backup_hash,
             requires_admin,
             ..
         } => {
-            if file_hash(host, destination).await? == Some(*backup_hash) {
-                move_path(host, destination, backup, *requires_admin).await?;
+            if !committed {
+                add(destination, Some(backup), *requires_admin);
             }
-            if file_hash(host, rollback).await? == Some(*managed_hash) {
-                move_path(host, rollback, destination, *requires_admin).await?;
-            }
-            Ok(())
+            add(
+                rollback,
+                (!committed).then_some(destination.as_path()),
+                *requires_admin,
+            );
         }
-        SysAction::ReconcileSysSplitDns { previous, desired } => {
-            recover_split_dns_transition(host, previous.as_ref(), desired.as_ref()).await
-        }
-        SysAction::ReconcileSysProfileBlocks { .. } => {
-            bail!("Sys profile rollback requires its journal markers")
+        SysAction::ReconcileSysSplitDns { .. } | SysAction::ReconcileSysProfileBlocks { .. } => {}
+    }
+    Ok(changes)
+}
+
+pub(super) async fn recover_files(
+    host: &(impl FileSystemHost + PrivilegedFileSystemHost),
+    reviewed: &ReviewedSysFiles,
+    changes: &[FileChange],
+) -> Result<()> {
+    for change in changes {
+        reviewed.recheck_path(host, &change.source).await?;
+        if let Some(destination) = &change.destination {
+            anyhow::ensure!(
+                matches!(
+                    observe_file(host, destination).await?,
+                    ObservedFile::Missing
+                ),
+                crate::plan::PlanApprovalError::PlanChanged
+            );
+            move_path(host, &change.source, destination, change.admin).await?;
+        } else {
+            remove_path(host, &change.source, change.admin).await?;
         }
     }
+    Ok(())
 }
 
 pub(super) async fn cleanup_sys_action(
@@ -468,7 +493,7 @@ pub(super) async fn cleanup_sys_action(
             ..
         } => remove_exact(host, rollback, *managed_hash, *requires_admin).await,
         SysAction::ReconcileSysProfileBlocks { files, .. } => {
-            profile::cleanup_profile_backups(host, files, &[]).await
+            profile::cleanup_profile_backups(host, files, &[], None).await
         }
         SysAction::CreateManagedFile { .. }
         | SysAction::CreateManagedFileWithBackup { .. }

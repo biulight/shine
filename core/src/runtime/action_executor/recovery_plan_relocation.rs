@@ -33,9 +33,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let previous = observe_recovery_file(self.host(), previous_destination).await?;
-        let rollback = observe_recovery_file(self.host(), previous_rollback).await?;
-        let desired = observe_recovery_file(self.host(), desired_destination).await?;
+        let previous = planning
+            .reviewed_files
+            .observe(self.host(), previous_destination)
+            .await?;
+        let rollback = planning
+            .reviewed_files
+            .observe(self.host(), previous_rollback)
+            .await?;
+        let desired = planning
+            .reviewed_files
+            .observe(self.host(), desired_destination)
+            .await?;
         state.add_observation(
             format!("previous-destination:{}", action.action_id),
             previous.identity(),
@@ -49,7 +58,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             desired.identity(),
         )?;
         let backup = if let Some(backup) = previous_backup {
-            let observed = observe_recovery_file(self.host(), &backup.path).await?;
+            let observed = planning
+                .reviewed_files
+                .observe(self.host(), &backup.path)
+                .await?;
             state.add_observation(
                 format!("previous-backup:{}", action.action_id),
                 observed.identity(),
@@ -174,7 +186,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         action: &crate::action::DeclarativeActionV1,
         manifest: &AppManifest,
-        _action_state: JournalActionStateV1,
+        action_state: JournalActionStateV1,
         planning: &mut AppRecoveryPlanning,
     ) -> Result<()> {
         let ActionKindV1::RelocateManagedJson {
@@ -199,9 +211,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let previous = observe_recovery_file(self.host(), previous_destination).await?;
-        let rollback = observe_recovery_file(self.host(), previous_rollback).await?;
-        let desired = observe_recovery_file(self.host(), desired_destination).await?;
+        let previous = planning
+            .reviewed_files
+            .observe(self.host(), previous_destination)
+            .await?;
+        let rollback = planning
+            .reviewed_files
+            .observe(self.host(), previous_rollback)
+            .await?;
+        let desired = planning
+            .reviewed_files
+            .observe(self.host(), desired_destination)
+            .await?;
         state.add_observation(
             format!("previous-json-destination:{}", action.action_id),
             previous.identity(),
@@ -225,6 +246,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             *desired_managed_hash,
             desired_managed_keys,
             matching_app_receipt(manifest, action),
+            action_state,
         )?;
         let (plan_action, code) = match assessment {
             JsonRelocationRecoveryAssessment::RemoveCommittedRollback => {
@@ -249,6 +271,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
             }
             JsonRelocationRecoveryAssessment::Uncommitted { previous, desired } => {
+                if let Some(assessment) = previous {
+                    self.require_json_progress(required, assessment, action_state);
+                }
                 let mut writes = false;
                 let mut removes = false;
                 match previous {
@@ -316,6 +341,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 };
                 let code = if writes || removes {
                     "app_recovery_restore_json_relocation"
+                } else if matches!(action_state, JournalActionStateV1::JsonRestored { .. }) {
+                    "app_recovery_json_keys_restored"
                 } else {
                     "app_recovery_json_relocation_not_started"
                 };

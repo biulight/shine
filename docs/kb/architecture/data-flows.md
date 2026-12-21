@@ -442,12 +442,20 @@ When both App journals are present, `app recover` announces private recovery fir
 fails. One approval covers one transaction. After private recovery succeeds, the CLI checks only
 whether the ordinary journal remains and directs the user to a new review.
 
-App and Shell execute with the journal and original receipts used for the final locked approval
+App, Shell and Sys execute with the journal and original receipts used for the final locked approval
 check. Parsing and fingerprinting use the same manifest bytes. Shell projects receipt changes
 on a separate copy. A change to either file at recheck stops recovery before writes.
-Private App recovery compares the full observations again. Managed JSON key restoration
-rechecks both files before merging. Recovery diagnostics omit journal and manifest excerpts
-and duplicate action identifiers.
+Private App recovery compares the full observations again. After removing a replacement,
+verify the protected rollback identity and vacant destination before moving the file.
+Verify the moved identity before any remaining permission repair and the final pair before
+clearing the journal. Copy and managed JSON recovery
+compare live destinations, backups and rollback material with the final locked Plan before
+selecting an action, including both ends of a relocation. Removal recovery checks all
+affected paths again after restoring a receipt. JSON recovery checks the pair again
+before merging and verifies publication before recording progress. Shell verifies
+launchers, rendered files, caches, snapshots and profiles
+before restoring receipts. It checks each resource against its reviewed decision at execution.
+Recovery diagnostics omit journal and manifest excerpts and duplicate action identifiers.
 
 Each domain records rollback and cleanup in its execution branches. A profile retry can restore
 one file and clean up a backup for a previously restored file. The CLI reports both effects
@@ -729,8 +737,11 @@ those records, taking paths, previous presence and desired mode from each contra
 Journal admission, marker eligibility, commit and recovery dispatch share a private borrowed
 `ShellAction` view with exhaustive domain conversion. Commit checks all live resources and receipts
 before starting ordered rollback cleanup, then removes the journal only after every cleanup succeeds.
-Recovery retains forward receipt projection and reverse resource dispatch through the existing
-handlers. Launcher creation/update still commit from matching receipts without positive markers;
+Recovery checks overlapping receipt sets against the same original manifest. A rendered
+file and its category snapshot can cover different subsets of the same commands. Merge
+their reviewed receipt repairs before reversing the resources. A legacy launcher that
+acquired a receipt blocks review even when no profile needs updating.
+Launcher creation/update still commit from matching receipts without positive markers;
 other Shell actions keep their explicit markers. No persisted schema or Plan changes (ADR 0118).
 
 Command install filters metadata before transforms and launcher creation. Only selected
@@ -748,7 +759,9 @@ deterministic stage/rollback directories, selected command receipts and any inve
 transitions on verified siblings. After saving the desired receipts, Core records a positive commit marker
 before cleaning the exact old tree. Before that marker, recovery projects the previous receipts
 into both planning and execution so dependent launcher actions are assessed at the same old
-boundary, then restores the exact old category tree. Modified tree state blocks the whole recovery.
+boundary, then restores the exact old category tree. When restoring a moved tree, planning
+and execution use the same reviewed stage inventory. A retry after stage cleanup no longer
+requests permission to remove that directory. Modified tree state blocks the whole recovery.
 For every selected command whose lifecycle transforms produce missing or changed output, Core also
 derives a payload-free `ReplaceShellRenderedFile` action before launcher actions. One file-scoped
 action binds its previous/desired hash and mode, canonical same-directory rollback, all consuming
@@ -820,7 +833,9 @@ snapshot category, Core derives `RemoveShellCache` or `RemoveShellSnapshot`. Exa
 receipt removal, and a positive marker distinguishes committed absence from an interruption that
 must reconstruct old receipts and restore exact material. Shell profile reconciliation uses
 `ReconcileShellProfile`; recovery merges only the recorded Shine sentinel transition into the
-current profile so unrelated later edits survive.
+current profile so unrelated later edits survive. Before dropping the rollback copy,
+check both the restored block and exact backup. A completed launcher update still needs
+its exact replacement even when the rollback copy has already been cleaned.
 Status treats a manifest receipt or a compatible legacy launcher as installed; extracted source
 files alone are only cache state. Command uninstall removes only the selected managed launcher,
 rendered output, and receipt, rebuilds source-command profile wrappers from the remaining launchers,
@@ -1079,6 +1094,9 @@ read versioned journal + App manifest + private receipt claims
   → JSON merge/remove: exact rollback supplies prior managed-key values, but recovery changes only
     those declared keys in current JSON and preserves unrelated values; absent-path creation removes
     the file only when no unrelated keys exist
+  → existing JSON destinations (including the old side of relocation): before deleting the exact
+    rollback file, persist the restored subset hash and preserved mode in the journal. After an
+    interruption, review the remaining cleanup against that evidence and the current receipts
   → committed JSON removal: preserve the now user-owned current object, even if a formerly managed
     key was reintroduced, and remove only exact rollback material
   → privileged removal recovery: request Administrator only when the selected safe state mutates a
@@ -1421,8 +1439,11 @@ Managed-file and split-DNS apply/update/uninstall first derive typed actions and
 and desired `SysRunEntry`. Core writes `sys-operation-journal.toml` before the first resource
 mutation, persists the desired receipt, records receipt commit, and then removes exact rollback
 material and the journal. Managed files reuse the create/update/relocate/remove state machines;
-split DNS binds the complete previous and desired typed state rather than shelling out during
-recovery.
+split DNS binds the previous and desired typed state. On Ubuntu a file change precedes
+the restart of `systemd-resolved`. Failure at that point leaves the journal for review.
+An uncommitted recovery that finds the previous file state already in place reports
+that active DNS rules need manual verification. It neither restarts the service nor
+requests administrator access solely to repeat that step.
 
 A pending journal blocks later mutating Sys Plans. `shine sys recover` captures the journal,
 manifest, resource, and rollback observations in a fresh `sys-recovery` Plan. Validate the
@@ -1430,7 +1451,15 @@ previous, desired and matching current receipt versions independently of the con
 Reject duplicate records for the affected item before replacing its receipt. Under the lifecycle
 locks it validates approval before and after acquiring the privileged lock, using the freshly
 read journal for recovery. Before receipt commit it restores only fingerprint-matching previous
-state. After commit it keeps the desired resource and cleans exact rollback.
+state. After commit it keeps the desired resource and cleans exact rollback. The reviewed
+managed-file moves and removals determine both the permissions and execution. Recheck
+the paths and split-DNS observations after restoring a receipt. Require an absent
+destination before each move. DNS recovery checks the approved transition, verifies
+both files after restoring the old resolver and confirms the final layout before
+clearing the journal. Committed file cleanup identifies the rollback copy in
+the approval step.
+Profile recovery compares per-file decisions and identities, including files already
+restored during an earlier attempt ([ADR 0229](../decisions/0229-reviewed-recovery-operations.md)).
 Disabling an item without a bootstrap receipt completes without profile writes. Profile
 previews use the approval planner, including detection, ownership and recovery diagnostics. Explicit
 `sys profile enable/disable` also journals its shell rc changes, but owns only per-phase Shine

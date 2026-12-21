@@ -9,10 +9,10 @@ enum Cleanup {
 }
 
 struct RecoveryState<'a> {
+    reviewed: &'a ReviewedShellResources,
     cleanup: Cleanup,
     manifest: &'a mut ShellManifest,
     journal: &'a mut ShellOperationJournalV1,
-    restored_shared_receipts: &'a BTreeSet<String>,
 }
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
@@ -34,7 +34,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             .plan_shell_operation_recovery_from_journal(&journal, &bytes)
             .await?;
         approval.validate(&snapshot.plan)?;
-        let mut manifest = snapshot
+        let (mut manifest, reviewed) = snapshot
             .into_verified_manifest(
                 self.host(),
                 &self.context().shine_dir.join(SHELL_OPERATION_JOURNAL_FILE),
@@ -45,96 +45,47 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .join(crate::runtime::SHELL_MANIFEST_FILE),
             )
             .await?;
+        reviewed.preflight(self.host(), &journal).await?;
         let mut rolled_back_actions = Vec::new();
         let mut summary = crate::runtime::RecoverySummary::default();
-        let mut restored_shared_receipts = BTreeSet::new();
+        // Replay only the receipt repairs selected against the verified original.
         for action in &journal.action_ir.actions {
+            if !reviewed.restore_receipts.contains(&action.action_id) {
+                continue;
+            }
             match ShellAction::from_kind(&action.kind)? {
                 ShellAction::RemoveShellRenderedFile { receipts, .. }
                 | ShellAction::RemoveShellCache { receipts, .. }
                 | ShellAction::RemoveShellSnapshot { receipts, .. } => {
-                    if journal.receipt_committed.contains(&action.action_id) {
-                        if !shell_removal_receipts_match_missing(&manifest, receipts) {
-                            bail!(
-                                "Shell rendered-file removal receipts changed after recovery approval"
-                            );
-                        }
-                    } else if shell_removal_receipts_match_previous(&manifest, receipts) {
-                    } else if shell_removal_receipts_match_missing(&manifest, receipts) {
-                        restore_shell_removed_receipts(&mut manifest, receipts)?;
-                        restored_shared_receipts.insert(action.action_id.clone());
-                    } else {
-                        bail!(
-                            "Shell rendered-file removal receipts changed after recovery approval"
-                        );
-                    }
+                    restore_shell_removed_receipts(&mut manifest, receipts)?;
                 }
                 ShellAction::ReconcileShellProfile {
                     receipt_transitions,
                     receipt_removals,
-                    legacy_targets,
                     ..
                 } => {
-                    if journal.receipt_committed.contains(&action.action_id) {
-                        if !shell_profile_receipts_match_desired(
-                            &manifest,
-                            receipt_transitions,
-                            receipt_removals,
-                            legacy_targets,
-                        ) {
-                            bail!("Shell profile receipts changed after recovery approval");
-                        }
-                    } else if shell_profile_receipts_match_previous(
-                        &manifest,
-                        receipt_transitions,
-                        receipt_removals,
-                        legacy_targets,
-                    ) {
-                    } else if shell_profile_receipts_match_desired(
-                        &manifest,
-                        receipt_transitions,
-                        receipt_removals,
-                        legacy_targets,
-                    ) {
-                        restore_shell_previous_receipts(&mut manifest, receipt_transitions)?;
-                        restore_shell_removed_receipts(&mut manifest, receipt_removals)?;
-                        restored_shared_receipts.insert(action.action_id.clone());
-                    } else {
-                        bail!("Shell profile receipts changed after recovery approval");
-                    }
+                    restore_shell_previous_receipts(&mut manifest, receipt_transitions)?;
+                    restore_shell_removed_receipts(&mut manifest, receipt_removals)?;
                 }
-                ShellAction::CreateShellLauncher { .. }
-                | ShellAction::UpdateShellLauncher { .. }
-                | ShellAction::RemoveShellLauncher { .. }
-                | ShellAction::RemoveLegacyShellLauncher { .. } => {}
                 ShellAction::ReplaceShellSnapshot { receipts, .. }
                 | ShellAction::ReplaceShellCache { receipts, .. }
                 | ShellAction::ReplaceShellRenderedFile { receipts, .. } => {
-                    if journal.receipt_committed.contains(&action.action_id) {
-                        if !shell_receipts_match_desired(&manifest, receipts) {
-                            bail!("Shell shared-resource receipts changed after recovery approval");
-                        }
-                    } else if shell_receipts_match_previous(&manifest, receipts) {
-                    } else if shell_receipts_match_desired(&manifest, receipts) {
-                        restore_shell_previous_receipts(&mut manifest, receipts)?;
-                        restored_shared_receipts.insert(action.action_id.clone());
-                    } else {
-                        bail!("Shell shared-resource receipts changed after recovery approval");
-                    }
+                    restore_shell_previous_receipts(&mut manifest, receipts)?;
                 }
+                _ => bail!("unexpected Shell receipt repair"),
             }
         }
-        if !restored_shared_receipts.is_empty() {
+        if !reviewed.restore_receipts.is_empty() {
             manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
         for index in (0..journal.action_ir.actions.len()).rev() {
             let action = &journal.action_ir.actions[index].clone();
             self.validate_shell_action_paths(&action.kind).await?;
             let mut recovery = RecoveryState {
+                reviewed: &reviewed,
                 cleanup: Cleanup::None,
                 manifest: &mut manifest,
                 journal: &mut journal,
-                restored_shared_receipts: &restored_shared_receipts,
             };
             let rolled_back = match ShellAction::from_kind(&action.kind)? {
                 ShellAction::CreateShellLauncher { .. } => {

@@ -974,6 +974,48 @@ mod tests {
         }
     }
 
+    fn switch_children(root: &Path) -> impl Fn(&str) -> StdCommand + Copy + '_ {
+        // Both migration competitors and the retry inherit this working directory.
+        std::fs::write(root.join("shine.config.toml"), "").unwrap();
+        std::fs::write(root.join("shine.workspace.toml"), "version=2\n").unwrap();
+        move |role| {
+            let mut cmd = StdCommand::new(std::env::current_exe().unwrap());
+            cmd.arg("killed_overlay_switch_at_directory_and_config_boundaries")
+                .current_dir(root)
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env_remove("SHINE_PRESETS")
+                .env_remove("SUDO_USER")
+                .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("SHINE_CONFIG_DIR", root.join("state"))
+                .env("SHINE_TEST_SWITCH_PHASE", role)
+                .env("SHINE_TEST_SWITCH_URL", root.join("second"));
+            cmd
+        }
+    }
+
+    #[test]
+    fn overlay_switch_migration_retry_preserves_parent_files() {
+        use std::fs;
+        let parent = temp_dir("switch-parent");
+        let root = parent.join("work");
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+        let project = parent.join("shine.config.toml");
+        let workspace = parent.join("shine.workspace.toml");
+        fs::write(&project, "gpg_key_id='parent'\n").unwrap();
+        fs::write(&workspace, "version=1\n").unwrap();
+        let child = switch_children(&root);
+        let retry = child("migrate").output().unwrap();
+        assert!(retry.status.success(), "{retry:?}");
+        assert!(read_text(state.join("config.toml")).contains("last_cleared_schema_version"));
+        assert_eq!(fs::read(project).unwrap(), b"gpg_key_id='parent'\n");
+        assert_eq!(fs::read(workspace).unwrap(), b"version=1\n");
+        fs::remove_dir_all(parent).unwrap();
+    }
+
     #[tokio::test]
     async fn killed_overlay_switch_at_directory_and_config_boundaries() {
         use std::{
@@ -1093,21 +1135,7 @@ mod tests {
             .unwrap();
             fs::write(dir.join("local"), "kept").unwrap();
             fs::write(root.join("gitconfig"), "").unwrap();
-            let child = |role: &str| {
-                let mut cmd = StdCommand::new(std::env::current_exe().unwrap());
-                cmd.arg("killed_overlay_switch_at_directory_and_config_boundaries")
-                    .current_dir(&root)
-                    .env("HOME", &root)
-                    .env("USERPROFILE", &root)
-                    .env_remove("SHINE_PRESETS")
-                    .env_remove("SUDO_USER")
-                    .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("SHINE_CONFIG_DIR", &state)
-                    .env("SHINE_TEST_SWITCH_PHASE", role)
-                    .env("SHINE_TEST_SWITCH_URL", &second);
-                cmd
-            };
+            let child = switch_children(&root);
             let interrupt = |phase: &str| {
                 let mut switching = child(phase).spawn().unwrap();
                 let until = Instant::now() + Duration::from_secs(30);

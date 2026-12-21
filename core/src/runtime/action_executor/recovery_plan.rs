@@ -8,7 +8,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         journal: &AppOperationJournalV1,
         journal_bytes: &[u8],
-    ) -> Result<RecoverySnapshot<AppManifest>> {
+    ) -> Result<RecoverySnapshot<(AppManifest, ReviewedAppFiles)>> {
         let (manifest, manifest_bytes) =
             load_app_manifest_receipts(self.host(), &self.context().shine_dir)
                 .await
@@ -30,6 +30,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let mut planning = AppRecoveryPlanning {
             state,
+            reviewed_files: ReviewedAppFiles::default(),
             required,
             steps: Vec::new(),
             blocked: false,
@@ -42,14 +43,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let foreign = self.foreign_claims_for_app().await?;
         for action in &journal.action_ir.actions {
             let action_state = journal.action_state(&action.action_id)?;
+            let restored_json = matches!(action_state, JournalActionStateV1::JsonRestored { .. });
             let receipt_conflict = if is_app_removal_action(&action.kind) {
                 removal_receipt_conflict(
                     &manifest,
                     action,
                     action_state == JournalActionStateV1::ReceiptCommitted,
-                )
+                ) || (restored_json && !matching_previous_app_receipt(&manifest, action))
             } else {
                 conflicting_app_receipt(&manifest, action)
+                    || (restored_json && matching_app_receipt(&manifest, action))
             };
             let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
             if receipt_conflict
@@ -189,6 +192,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let AppRecoveryPlanning {
             state,
+            reviewed_files,
             required,
             mut steps,
             blocked,
@@ -225,7 +229,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         );
         Ok(RecoverySnapshot {
             plan,
-            manifest,
+            manifest: (manifest, reviewed_files),
             manifest_bytes,
         })
     }
@@ -233,14 +237,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
 /// Both reads precede digest registration; preserve error and observation order.
 pub(super) async fn observe_recovery_pair(
+    reviewed: &mut ReviewedAppFiles,
     host: &impl FileSystemObservationHost,
     state: &mut SnapshotDigestBuilderV1,
     action_id: &str,
     destination: &Path,
     rollback: &Path,
 ) -> Result<(RecoveryFileObservation, RecoveryFileObservation)> {
-    let current = observe_recovery_file(host, destination).await?;
-    let rollback_current = observe_recovery_file(host, rollback).await?;
+    let current = reviewed.observe(host, destination).await?;
+    let rollback_current = reviewed.observe(host, rollback).await?;
     state.add_observation(format!("destination:{action_id}"), current.identity())?;
     state.add_observation(format!("rollback:{action_id}"), rollback_current.identity())?;
     Ok((current, rollback_current))

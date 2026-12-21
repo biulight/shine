@@ -166,6 +166,21 @@ fn script(path: &Path, body: &str) {
 
 impl Fixture {
     fn new(binary: &Path) -> Self {
+        let f = Self::create(binary);
+        f.assert_outside_project();
+        f
+    }
+
+    fn assert_outside_project(&self) {
+        assert!(
+            self.0
+                .join("outside")
+                .ancestors()
+                .all(|dir| !dir.join("shine.config.toml").exists())
+        );
+    }
+
+    fn create(binary: &Path) -> Self {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -179,10 +194,6 @@ impl Fixture {
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        assert!(
-            root.ancestors()
-                .all(|dir| !dir.join("shine.config.toml").exists())
-        );
         symlink(binary, root.join("tools/shine")).unwrap();
         script(
             &root.join("tools/gpg"),
@@ -302,21 +313,42 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
         fs::read_to_string(self.0.join("home/log")).unwrap()
     }
 
+    fn for_migration(binary: &Path) -> Self {
+        let f = Self::create(binary);
+        fs::write(f.0.join("shine.workspace.toml"), "version=1\n").unwrap();
+        for dir in ["project", "outside"] {
+            fs::write(f.0.join(dir).join("shine.workspace.toml"), "version=2\n").unwrap();
+        }
+        f
+    }
+
     fn migrate(&self, binary: &Path, inside: bool, options: &[&str]) -> std::process::Output {
-        self.command(binary, inside)
+        if inside {
+            // The local project stops discovery even when TMPDIR is inside another project.
+            assert!(self.0.join("project/shine.config.toml").is_file());
+        } else {
+            self.assert_outside_project();
+        }
+        let output = self
+            .command(binary, inside)
             .arg("--config-dir")
             .arg(self.state())
             .args(["state", "migrate"])
             .args(options)
             .output()
-            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(self.0.join("shine.workspace.toml")).unwrap(),
+            "version=1\n"
+        );
+        output
     }
 }
 
 #[test]
 fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
     let current = Path::new(CURRENT);
-    let f = Fixture::new(current);
+    let f = Fixture::for_migration(current);
     let project = f.0.join("project/shine.config.toml");
     let user = f.state().join("config.toml");
     let convert = "--convert-project-disables";
@@ -385,7 +417,7 @@ fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
 #[test]
 fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
     let current = Path::new(CURRENT);
-    let f = Fixture::new(current);
+    let f = Fixture::for_migration(current);
     let project = f.0.join("project/shine.config.toml");
     for bound in [true, false] {
         f.image(bound, bound, "old-map");
@@ -415,7 +447,7 @@ fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
 #[test]
 fn f18_ambiguous_or_unrecognized_project_rules_remain_verbatim() {
     let current = Path::new(CURRENT);
-    let f = Fixture::new(current);
+    let f = Fixture::for_migration(current);
     f.image(true, true, "old-off");
     let path = f.0.join("project/shine.config.toml");
     let disabled = "{command='demo',with=[],enabled=false}";
@@ -444,7 +476,7 @@ fn f18_ambiguous_or_unrecognized_project_rules_remain_verbatim() {
 #[test]
 fn f18_incomplete_installation_preserves_project_disables() {
     let current = Path::new(CURRENT);
-    let f = Fixture::new(current);
+    let f = Fixture::for_migration(current);
     let project = f.0.join("project/shine.config.toml");
     let manifest = f.state().join("proxy-manifest.toml");
     for case in ["pending", "missing wrapper", "missing target"] {
@@ -482,7 +514,7 @@ fn f18_incomplete_installation_preserves_project_disables() {
 fn f18_old_cli_reads_restored_configuration_without_launching_proxies() {
     let old = PathBuf::from(std::env::var_os("SHINE_TEST_V2142").unwrap());
     assert!(old.is_absolute());
-    let f = Fixture::new(&old);
+    let f = Fixture::for_migration(&old);
     f.image(false, false, "old-off");
     let paths = [
         f.wrapper(),

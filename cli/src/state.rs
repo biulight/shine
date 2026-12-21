@@ -705,7 +705,15 @@ mod tests {
         "age1tag1qgg72x2qfk9wg3wh0qg9u0v7l5dkq4jx69fv80p6wdus3ftg6flwgc25f05";
 
     async fn make_temp_dir() -> std::path::PathBuf {
-        crate::test_support::make_temp_dir("shine-state-migrate").await
+        let dir = crate::test_support::make_temp_dir("shine-state-migrate").await;
+        migration_defaults(&dir);
+        dir
+    }
+
+    fn migration_defaults(dir: &Path) {
+        // Project and Workspace discovery walk upward independently.
+        std::fs::write(dir.join("shine.config.toml"), "").unwrap();
+        std::fs::write(dir.join("shine.workspace.toml"), "version=2\n").unwrap();
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -984,7 +992,7 @@ mod tests {
     async fn f18_migration_preserves_uncertain_journals_before_cleanup() {
         let root = make_temp_dir().await;
         let env = crate::test_support::env_lock();
-        std::env::set_current_dir(&root).unwrap();
+        let check_parent = migration_scope(&root);
         let mut config = Config::new_for_test(&root);
         config.schema_version = 0;
         let cache = root.join(UPDATE_CACHE_FILE);
@@ -1010,8 +1018,27 @@ mod tests {
             }
             std::fs::remove_file(path).unwrap();
         }
+        check_parent();
         drop(env);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn migration_scope(root: &Path) -> impl Fn() + use<> {
+        let project = root.join("shine.config.toml");
+        let workspace = root.join("shine.workspace.toml");
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(&project, "gpg_key_id='parent'\n").unwrap();
+        std::fs::write(&workspace, "version=1\n").unwrap();
+        migration_defaults(&work);
+        std::env::set_current_dir(&work).unwrap();
+        move || {
+            assert_eq!(
+                std::fs::read_to_string(&project).unwrap(),
+                "gpg_key_id='parent'\n"
+            );
+            assert_eq!(std::fs::read_to_string(&workspace).unwrap(), "version=1\n");
+        }
     }
 
     #[tokio::test]
@@ -1020,7 +1047,7 @@ mod tests {
 
         let root = make_temp_dir().await.canonicalize().unwrap();
         let env = crate::test_support::env_lock();
-        std::env::set_current_dir(&root).unwrap();
+        let check_parent = migration_scope(&root);
         let state = root.join("state");
         std::fs::create_dir(&state).unwrap();
         let mut config = Config::new_for_test(&state);
@@ -1070,6 +1097,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(journal).unwrap(), refreshed);
         assert_eq!(std::fs::read_to_string(destination).unwrap(), "owned");
         assert!(!cache.exists());
+        check_parent();
         drop(env);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1078,7 +1106,7 @@ mod tests {
     async fn f18_project_conversion_rechecks_the_proxy_snapshot_and_holds_all_three_locks() {
         let root = make_temp_dir().await;
         let env = crate::test_support::env_lock();
-        std::env::set_current_dir(&root).unwrap();
+        let check_parent = migration_scope(&root);
         let config = crate::env::proxy::migration::bound_fixture(&root);
         let project = std::env::current_dir().unwrap().join("shine.config.toml");
         let original = "gpg_key_id='old'\nenv_proxy=[{command='demo',with=['KEY'],enabled=false}]\nproxy.disable=['other'] # keep\n";
@@ -1135,6 +1163,7 @@ mod tests {
         })
         .await
         .unwrap();
+        check_parent();
         assert_eq!(writes, [project.clone(), config.global_config_path()]);
         let text = std::fs::read_to_string(&project).unwrap();
         assert!(text.contains("# keep") && text.contains("gpg_recipients"));
@@ -1150,7 +1179,7 @@ mod tests {
     async fn f18_migration_rechecks_journals_after_each_lock_wait() {
         let root = make_temp_dir().await;
         let env = crate::test_support::env_lock();
-        std::env::set_current_dir(&root).unwrap();
+        let check_parent = migration_scope(&root);
         let mut config = Config::new_for_test(&root);
         config.schema_version = 0;
         let workspace = root.join("custom.toml");
@@ -1189,6 +1218,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(std::fs::read_to_string(workspace).unwrap(), original);
+        check_parent();
         assert_schema_recorded(config.config_path()).await;
         drop(env);
         std::fs::remove_dir_all(root).unwrap();

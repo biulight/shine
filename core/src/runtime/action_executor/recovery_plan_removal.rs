@@ -28,9 +28,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let (current, rollback_current) =
-            observe_recovery_pair(self.host(), state, &action.action_id, destination, rollback)
-                .await?;
+        let (current, rollback_current) = observe_recovery_pair(
+            &mut planning.reviewed_files,
+            self.host(),
+            state,
+            &action.action_id,
+            destination,
+            rollback,
+        )
+        .await?;
         let committed = action_state == JournalActionStateV1::ReceiptCommitted;
         let previous_receipt_present = matching_previous_app_receipt(manifest, action);
         let (plan_action, code) = if committed {
@@ -150,9 +156,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let current = observe_recovery_file(self.host(), destination).await?;
-        let backup_current = observe_recovery_file(self.host(), backup).await?;
-        let rollback_current = observe_recovery_file(self.host(), rollback).await?;
+        let current = planning
+            .reviewed_files
+            .observe(self.host(), destination)
+            .await?;
+        let backup_current = planning.reviewed_files.observe(self.host(), backup).await?;
+        let rollback_current = planning
+            .reviewed_files
+            .observe(self.host(), rollback)
+            .await?;
         state.add_observation(
             format!("destination:{}", action.action_id),
             current.identity(),
@@ -310,11 +322,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let (current, rollback_current) =
-            observe_recovery_pair(self.host(), state, &action.action_id, destination, rollback)
-                .await?;
+        let (current, rollback_current) = observe_recovery_pair(
+            &mut planning.reviewed_files,
+            self.host(),
+            state,
+            &action.action_id,
+            destination,
+            rollback,
+        )
+        .await?;
         let backup_current = if let Some(backup) = persistent_backup {
-            let observed = observe_recovery_file(self.host(), &backup.path).await?;
+            let observed = planning
+                .reviewed_files
+                .observe(self.host(), &backup.path)
+                .await?;
             state.add_observation(format!("backup:{}", action.action_id), observed.identity())?;
             Some(observed)
         } else {

@@ -7,7 +7,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
-        _action_state: JournalActionStateV1,
+        reviewed: &ReviewedAppFiles,
     ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::RelocateManagedFile {
             previous_destination,
@@ -25,11 +25,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         else {
             unreachable!("recovery dispatcher selects RelocateManagedFile");
         };
-        let previous = observe_recovery_file(self.host(), previous_destination).await?;
-        let rollback = observe_recovery_file(self.host(), previous_rollback).await?;
-        let desired = observe_recovery_file(self.host(), desired_destination).await?;
+        let previous = reviewed.recheck(self.host(), previous_destination).await?;
+        let rollback = reviewed.recheck(self.host(), previous_rollback).await?;
+        let desired = reviewed.recheck(self.host(), desired_destination).await?;
         let backup = if let Some(backup) = previous_backup {
-            Some(observe_recovery_file(self.host(), &backup.path).await?)
+            Some(reviewed.recheck(self.host(), &backup.path).await?)
         } else {
             None
         };
@@ -76,8 +76,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     let backup = previous_backup
                         .as_ref()
                         .expect("relocation backup restoration assessment");
-                    move_app_managed_path(
-                        &self.io(),
+                    self.restore_app_file(
+                        reviewed,
                         previous_destination,
                         &backup.path,
                         *previous_requires_admin,
@@ -85,8 +85,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     )
                     .await?;
                 }
-                move_app_managed_path(
-                    &self.io(),
+                self.restore_app_file(
+                    reviewed,
                     previous_rollback,
                     previous_destination,
                     *previous_requires_admin,
@@ -118,7 +118,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         action: &crate::action::DeclarativeActionV1,
         manifest: &mut AppManifest,
-        _action_state: JournalActionStateV1,
+        journal: &mut AppOperationJournalV1,
+        reviewed: &ReviewedAppFiles,
     ) -> Result<AppRecoveryEffect> {
         let ActionKindV1::RelocateManagedJson {
             previous_destination,
@@ -135,9 +136,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         else {
             unreachable!("recovery dispatcher selects RelocateManagedJson");
         };
-        let previous = observe_recovery_file(self.host(), previous_destination).await?;
-        let rollback = observe_recovery_file(self.host(), previous_rollback).await?;
-        let desired = observe_recovery_file(self.host(), desired_destination).await?;
+        let previous = reviewed.recheck(self.host(), previous_destination).await?;
+        let rollback = reviewed.recheck(self.host(), previous_rollback).await?;
+        let desired = reviewed.recheck(self.host(), desired_destination).await?;
         match assess_json_relocation_recovery(
             &previous,
             &rollback,
@@ -149,6 +150,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             *desired_managed_hash,
             desired_managed_keys,
             matching_app_receipt(manifest, action),
+            journal.action_state(&action.action_id)?,
         )? {
             JsonRelocationRecoveryAssessment::RemoveCommittedRollback => {
                 remove_app_managed_path(
@@ -184,24 +186,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             unreachable!("assessment requires a regular desired JSON destination")
                         };
                         let removed = remove_managed_json_bytes(bytes, desired_managed_keys)?;
-                        write_app_managed_path(
-                            &self.io(),
-                            desired_destination,
-                            &removed,
-                            false,
-                            "failed to remove interrupted relocated managed JSON keys",
-                        )
-                        .await?;
-                        if let Some(mode) = mode {
-                            set_app_managed_mode(
-                                &self.io(),
-                                desired_destination,
-                                *mode,
-                                false,
-                                "failed to preserve relocated managed JSON recovery mode",
-                            )
+                        self.publish_recovered_json(desired_destination, &removed, *mode)
                             .await?;
-                        }
                         true
                     }
                     JsonRecoveryAssessment::NotStarted
@@ -214,8 +200,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 };
                 match previous_assessment {
                     Some(JsonRecoveryAssessment::RestoreByMove) => {
-                        move_app_managed_path(
-                            &self.io(),
+                        self.restore_app_file(
+                            reviewed,
                             previous_rollback,
                             previous_destination,
                             false,
@@ -224,25 +210,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         .await?;
                     }
                     Some(JsonRecoveryAssessment::RestoreKeys) => {
-                        restore_json_keys_from_rollback(
-                            &self.io(),
-                            previous_destination,
-                            previous_rollback,
-                            previous_managed_keys,
-                            &previous,
-                            &rollback,
-                        )
-                        .await?;
+                        self.finish_json_restore(journal, action, &previous, &rollback)
+                            .await?;
                     }
                     Some(JsonRecoveryAssessment::AlreadyRestored) => {
                         if matches!(rollback, RecoveryFileObservation::Regular(_, _)) {
-                            remove_app_managed_path(
-                                &self.io(),
-                                previous_rollback,
-                                false,
-                                "failed to remove restored managed JSON relocation rollback material",
-                            )
-                            .await?;
+                            self.finish_json_restore(journal, action, &previous, &rollback)
+                                .await?;
                             return Ok(AppRecoveryEffect::RestoredCleanup {
                                 rolled_back: restored_desired,
                             });

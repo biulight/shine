@@ -818,6 +818,33 @@ enum ShellProfileFileRecoveryAssessment {
     Blocked,
 }
 
+/// A profile action can mix rollback and cleanup. Retain the decision for each file.
+struct ReviewedProfileFile {
+    destination: ShellFileObservation,
+    rollback: ShellFileObservation,
+    assessment: ShellProfileFileRecoveryAssessment,
+}
+
+type ReviewedProfiles = BTreeMap<PathBuf, ReviewedProfileFile>;
+
+mod reviewed;
+use reviewed::{ReviewedShellResources, ShellDecision};
+
+impl ReviewedProfileFile {
+    async fn recheck(
+        &self,
+        host: &impl FileSystemObservationHost,
+        file: &ShellProfileFileV1,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            observe_shell_file(host, &file.destination).await? == self.destination
+                && observe_shell_file(host, &file.rollback).await? == self.rollback,
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        Ok(())
+    }
+}
+
 async fn observe_shell_file(
     host: &impl FileSystemObservationHost,
     path: &Path,
@@ -1000,6 +1027,15 @@ async fn assess_shell_profile_file_recovery(
         None => rollback == ShellFileObservation::Missing,
     };
     if rollback_safe && current_block == file.desired_block_hash {
+        // Only an exact first publication owns the separator before the loader.
+        if file.previous.is_none()
+            && file
+                .desired
+                .as_ref()
+                .is_some_and(|desired| destination.matches(desired))
+        {
+            return Ok(ShellProfileFileRecoveryAssessment::RemoveWholeCreated);
+        }
         if file.previous_block_hash.is_some()
             && current_block.is_none()
             && restored_shell_sentinel(host, file).await?.is_none()
@@ -1068,30 +1104,33 @@ async fn restored_shell_sentinel(
 async fn restore_shell_profile_sentinel(
     host: &impl FileSystemHost,
     file: &ShellProfileFileV1,
+    reviewed: &ReviewedProfileFile,
 ) -> Result<()> {
-    let observed = observe_shell_file(host, &file.destination).await?;
-    let ShellFileObservation::Regular(identity) = observed else {
+    let ShellFileObservation::Regular(_) = &reviewed.destination else {
         bail!("Shell profile changed before restoring its sentinel");
     };
     let restored = restored_shell_sentinel(host, file)
         .await?
         .context("Shell loader position changed before restoration")?;
-    if file.previous.is_none() && restored.is_empty() {
-        match host.remove_file(&file.destination).await {
-            Ok(()) => {}
-            Err(error) if error.is_not_found() => {}
-            Err(error) => return Err(error.into_anyhow("removing created Shell profile")),
-        }
+    // Saving the retry marker and merging the block both happen after the action check.
+    reviewed.recheck(host, file).await?;
+    host.write_profile_like(&file.destination, restored.as_bytes(), &file.destination)
+        .await
+        .map_err(|error| error.into_anyhow("restoring Shell profile sentinel"))?;
+    // Publication preserves the profile mode. Recheck the owned block and
+    // the exact backup independently before discarding recovery evidence.
+    let expected = if file.previous.is_some() {
+        ShellProfileFileRecoveryAssessment::CleanupRollback
     } else {
-        host.write_profile_like(&file.destination, restored.as_bytes(), &file.destination)
-            .await
-            .map_err(|error| error.into_anyhow("restoring Shell profile sentinel"))?;
-        if let Some(mode) = identity.unix_mode {
-            host.set_mode(&file.destination, mode)
-                .await
-                .map_err(|error| error.into_anyhow("restoring Shell profile mode"))?;
-        }
-    }
+        ShellProfileFileRecoveryAssessment::Stable
+    };
+    anyhow::ensure!(
+        assess_shell_profile_file_recovery(host, file, ShellProfilePhase::RestoringSentinel)
+            .await?
+            == expected
+            && observe_shell_file(host, &file.rollback).await? == reviewed.rollback,
+        crate::plan::PlanApprovalError::PlanChanged
+    );
     if file.previous.is_some() {
         host.remove_file(&file.rollback)
             .await
@@ -1291,11 +1330,13 @@ fn shell_profile_recovery_permissions(
         ShellProfileFileRecoveryAssessment::RemoveWholeCreated => {
             vec![(FilesystemAccessV1::Remove, &file.destination)]
         }
-        ShellProfileFileRecoveryAssessment::RestoreSentinel => vec![
-            (FilesystemAccessV1::Write, &file.destination),
-            (FilesystemAccessV1::Remove, &file.destination),
-            (FilesystemAccessV1::Remove, &file.rollback),
-        ],
+        ShellProfileFileRecoveryAssessment::RestoreSentinel => {
+            let mut permissions = vec![(FilesystemAccessV1::Write, file.destination.as_path())];
+            if file.previous.is_some() {
+                permissions.push((FilesystemAccessV1::Remove, &file.rollback));
+            }
+            permissions
+        }
         ShellProfileFileRecoveryAssessment::CleanupRollback => {
             vec![(FilesystemAccessV1::Remove, &file.rollback)]
         }
@@ -1428,6 +1469,7 @@ fn snapshot_recovery_permissions<'a>(
     destination: &'a Path,
     stage: &'a Path,
     rollback: &'a Path,
+    stage_present: bool,
 ) -> Vec<(FilesystemAccessV1, &'a Path)> {
     match assessment {
         ShellSnapshotRecoveryAssessment::Stable | ShellSnapshotRecoveryAssessment::Blocked => {
@@ -1436,11 +1478,16 @@ fn snapshot_recovery_permissions<'a>(
         ShellSnapshotRecoveryAssessment::RemoveStage => {
             vec![(FilesystemAccessV1::Remove, stage)]
         }
-        ShellSnapshotRecoveryAssessment::RestoreMoved => vec![
-            (FilesystemAccessV1::Remove, stage),
-            (FilesystemAccessV1::Write, destination),
-            (FilesystemAccessV1::Remove, rollback),
-        ],
+        ShellSnapshotRecoveryAssessment::RestoreMoved => {
+            let mut permissions = vec![
+                (FilesystemAccessV1::Write, destination),
+                (FilesystemAccessV1::Remove, rollback),
+            ];
+            if stage_present {
+                permissions.push((FilesystemAccessV1::Remove, stage));
+            }
+            permissions
+        }
         ShellSnapshotRecoveryAssessment::RestoreReplaced => vec![
             (FilesystemAccessV1::Remove, destination),
             (FilesystemAccessV1::Write, destination),
@@ -1575,7 +1622,8 @@ async fn observe_launcher_resource(
                 && host
                     .read_link(resource.destination())
                     .await
-                    .is_ok_and(|current| current == *target)
+                    .map_err(|e| e.into_anyhow("reading Shell launcher link"))?
+                    == *target
         }
         ShellLauncherResourceV1::File {
             desired_hash,
@@ -1583,10 +1631,12 @@ async fn observe_launcher_resource(
             ..
         } => {
             metadata.kind == FileKind::File
-                && host
-                    .read(resource.destination())
-                    .await
-                    .is_ok_and(|bytes| hash_content(&bytes) == *desired_hash)
+                && hash_content(
+                    &host
+                        .read(resource.destination())
+                        .await
+                        .map_err(|e| e.into_anyhow("reading Shell launcher file"))?,
+                ) == *desired_hash
                 && unix_mode.is_none_or(|expected| {
                     metadata
                         .unix_mode
@@ -1634,14 +1684,14 @@ async fn observe_launcher_update_resource(
     let rollback =
         observe_launcher_resource_at(host, &resource.previous, &resource.rollback).await?;
     if committed {
-        return Ok(match rollback {
-            LauncherObservation::Missing => LauncherUpdateObservation::Stable,
-            LauncherObservation::Exact if desired == LauncherObservation::Exact => {
+        return Ok(match (desired, rollback) {
+            (LauncherObservation::Exact, LauncherObservation::Missing) => {
+                LauncherUpdateObservation::Stable
+            }
+            (LauncherObservation::Exact, LauncherObservation::Exact) => {
                 LauncherUpdateObservation::CleanupRollback
             }
-            LauncherObservation::Exact | LauncherObservation::Changed => {
-                LauncherUpdateObservation::Changed
-            }
+            _ => LauncherUpdateObservation::Changed,
         });
     }
     Ok(match (previous, desired, rollback) {
@@ -1869,17 +1919,22 @@ mod tests {
             previous_block_hash: shell_profile_block_hash(previous).unwrap(),
             desired_block_hash: shell_profile_block_hash(current).unwrap(),
         };
+        let reviewed = ReviewedProfileFile {
+            destination: observe_shell_file(&RealHost, &destination).await.unwrap(),
+            rollback: observe_shell_file(&RealHost, &rollback).await.unwrap(),
+            assessment: ShellProfileFileRecoveryAssessment::RestoreSentinel,
+        };
         let edited = b"new user edit\n# >>> shine >>>\nsource personal\n# <<< shine <<<\n";
         std::fs::write(&destination, edited).unwrap();
         assert!(
-            restore_shell_profile_sentinel(&RealHost, &file)
+            restore_shell_profile_sentinel(&RealHost, &file, &reviewed)
                 .await
                 .is_err()
         );
         assert_eq!(std::fs::read(&destination).unwrap(), edited);
         assert_eq!(std::fs::read(&rollback).unwrap(), previous);
         std::fs::write(&destination, current).unwrap();
-        restore_shell_profile_sentinel(&RealHost, &file)
+        restore_shell_profile_sentinel(&RealHost, &file, &reviewed)
             .await
             .unwrap();
         let restored = std::fs::read_to_string(&destination).unwrap();

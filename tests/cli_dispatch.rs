@@ -17,6 +17,16 @@ impl Fixture {
         }
         Self(root)
     }
+    fn for_migration() -> Self {
+        let f = Self::new();
+        f.init_migration_files();
+        f
+    }
+    fn init_migration_files(&self) {
+        // Keep both discovery walks local even when the test supplies only one file.
+        fs::write(self.0.join("shine.config.toml"), "").unwrap();
+        fs::write(self.0.join("shine.workspace.toml"), "version=2\n").unwrap();
+    }
     fn command(&self) -> Command {
         self.configure(Command::new(env!("CARGO_BIN_EXE_shine")))
     }
@@ -2859,7 +2869,7 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
 
 #[test]
 fn f16_migration_rejects_a_control_file_before_cache_cleanup() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -2883,7 +2893,7 @@ fn f16_migration_rejects_a_control_file_before_cache_cleanup() {
 
 #[test]
 fn state_migration_rejects_mirror_edits_before_any_cleanup() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     let mirror = state.join("overlay/sub");
     fs::create_dir_all(&mirror).unwrap();
@@ -2917,7 +2927,7 @@ fn state_migration_rejects_mirror_edits_before_any_cleanup() {
 
 #[test]
 fn f16_migration_rejects_shared_config_lock_before_cleanup() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     let cache = state.join("update-check.json");
@@ -2954,7 +2964,7 @@ fn f16_migration_rejects_shared_config_lock_before_cleanup() {
 #[test]
 fn state_migration_previews_all_cleanup_and_final_schema_blockers() {
     for (schema, blocked) in [(0, "update-check.json"), (2, "config-write.lock")] {
-        let f = Fixture::new();
+        let f = Fixture::for_migration();
         let state = f.0.join("state");
         fs::create_dir_all(state.join(blocked)).unwrap();
         fs::write(
@@ -3001,7 +3011,7 @@ fn local_identity_init_rejects_mirrors_before_creating_directories_or_keygen() {
 
 #[test]
 fn state_migration_skips_unchanged_project_write_locks() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -3024,7 +3034,7 @@ fn state_migration_skips_unchanged_project_write_locks() {
 
 #[test]
 fn state_migration_rejects_an_env_source_as_a_custom_workspace() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -3053,7 +3063,7 @@ fn state_migration_rejects_an_env_source_as_a_custom_workspace() {
 
 #[test]
 fn state_migration_targets_the_workspace_named_by_the_failing_command() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -3126,7 +3136,7 @@ fn state_migration_targets_the_workspace_named_by_the_failing_command() {
 
 #[test]
 fn state_migration_keeps_comments_on_version_fields() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     let global = state.join("config.toml");
@@ -4444,6 +4454,7 @@ fn state_migration_rejects_invalid_documents_before_cleanup_or_writes() {
         ] {
             for dry_run in [false, true] {
                 let fixture = display_path_fixture();
+                fixture.init_migration_files();
                 let state = fixture.0.join("state");
                 fs::create_dir(&state).unwrap();
                 let config = state.join("config.toml");
@@ -4492,7 +4503,7 @@ fn state_migration_accepts_workspace_without_encryption_settings() {
         "version=2\n[env.encryption]\n",
         "version=2\nenv={ encryption={} }\n",
     ] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::for_migration();
         let state = fixture.0.join("state");
         fs::create_dir(&state).unwrap();
         let original = b"schema_version=2\nlast_cleared_schema_version=2\n";

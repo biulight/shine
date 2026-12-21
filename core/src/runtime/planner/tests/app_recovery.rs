@@ -457,24 +457,31 @@ async fn json_relocation_receipt_failure_restores_only_owned_keys_on_both_sides(
         .host()
         .fail_write_after(runtime.context().shine_dir.join("app-manifest.toml"), 0);
     assert_upgrade_fails(&runtime, request, &approval).await;
-    runtime
-        .host()
-        .put_file(&previous, br#"{"theme":"dark","zoom":2}"#.to_vec());
-    runtime
-        .host()
-        .put_file(&desired, br#"{"proxy":"next","font":"large"}"#.to_vec());
+    crate::runtime::tests::assert_json_autosave_requires_review(
+        &runtime,
+        &previous,
+        br#"{"theme":"dark","zoom":2}"#,
+    )
+    .await;
+    crate::runtime::tests::assert_json_autosave_requires_review(
+        &runtime,
+        &desired,
+        br#"{"proxy":"next","font":"large"}"#,
+    )
+    .await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
     assert!(recovery_plan.is_ready());
     assert_plan_diagnostic(&recovery_plan, "app_recovery_restore_json_relocation");
-    approve_and_recover_app(&runtime, &recovery_plan).await;
+    crate::runtime::tests::assert_json_journal_cleanup_retry(&runtime, &recovery_plan, &previous)
+        .await;
     let previous_json: serde_json::Value =
         serde_json::from_slice(&runtime.host().read(&previous).await.unwrap()).unwrap();
     let desired_json: serde_json::Value =
         serde_json::from_slice(&runtime.host().read(&desired).await.unwrap()).unwrap();
     assert_eq!(
         previous_json,
-        serde_json::json!({"proxy": "previous", "theme": "dark", "zoom": 2})
+        serde_json::json!({"proxy": "previous", "theme": "blue", "zoom": 2})
     );
     assert_eq!(desired_json, serde_json::json!({"font": "large"}));
     assert!(runtime.host().read(&rollback).await.is_err());

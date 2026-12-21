@@ -27,6 +27,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     let mut action_blocked = false;
                     for (index, resource) in resources.iter().enumerate() {
                         let observation = observe_launcher_resource(self.host(), resource).await?;
+                        review.reviewed.launchers.insert(
+                            resource.destination().to_path_buf(),
+                            (false, observation.identity()),
+                        );
                         state.add_observation(
                             format!("launcher:{}:{index}", action.action_id),
                             observation.identity(),
@@ -109,6 +113,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         let observation =
                             observe_launcher_update_resource(self.host(), resource, committed)
                                 .await?;
+                        review.reviewed.launchers.insert(
+                            resource.previous.destination().to_path_buf(),
+                            (committed, observation.identity()),
+                        );
                         state.add_observation(
                             format!("launcher-update:{}:{index}", action.action_id),
                             observation.identity(),
@@ -206,6 +214,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         let observation =
                             observe_launcher_removal_resource(self.host(), resource, committed)
                                 .await?;
+                        review.reviewed.launchers.insert(
+                            resource.previous.destination().to_path_buf(),
+                            (committed, observation.identity()),
+                        );
                         state.add_observation(
                             format!("launcher-remove:{}:{index}", action.action_id),
                             observation.identity(),
@@ -270,12 +282,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } = review;
         Ok(match &action.kind {
             ActionKindV1::RemoveLegacyShellLauncher { resources } => {
+                if review.manifest.find(&action.target).is_some() {
+                    return Ok((
+                        PlanActionV1::Blocked,
+                        "shell_recovery_receipt_conflict",
+                        true,
+                    ));
+                }
                 let committed = journal.receipt_committed.contains(&action.action_id);
                 let mut action_changed = false;
                 let mut action_blocked = false;
                 for (index, resource) in resources.iter().enumerate() {
                     let observation =
                         observe_launcher_removal_resource(self.host(), resource, committed).await?;
+                    review.reviewed.launchers.insert(
+                        resource.previous.destination().to_path_buf(),
+                        (committed, observation.identity()),
+                    );
                     state.add_observation(
                         format!("legacy-launcher-remove:{}:{index}", action.action_id),
                         observation.identity(),

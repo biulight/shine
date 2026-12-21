@@ -3,11 +3,32 @@
 use super::*;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) fn require_json_progress(
+        &self,
+        required: &mut PermissionSetV1,
+        assessment: JsonRecoveryAssessment,
+        state: JournalActionStateV1,
+    ) {
+        if matches!(
+            assessment,
+            JsonRecoveryAssessment::RestoreKeys | JsonRecoveryAssessment::AlreadyRestored
+        ) && !matches!(state, JournalActionStateV1::JsonRestored { .. })
+        {
+            required.insert(PermissionV1::Filesystem {
+                access: FilesystemAccessV1::Write,
+                path: review_path(
+                    self.context(),
+                    &self.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
+                ),
+            });
+        }
+    }
+
     pub(super) async fn plan_recovery_merge_managed_json(
         &self,
         action: &crate::action::DeclarativeActionV1,
         manifest: &AppManifest,
-        _action_state: JournalActionStateV1,
+        action_state: JournalActionStateV1,
         planning: &mut AppRecoveryPlanning,
     ) -> Result<()> {
         let ActionKindV1::MergeManagedJson {
@@ -29,9 +50,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let (current, rollback_current) =
-            observe_recovery_pair(self.host(), state, &action.action_id, destination, rollback)
-                .await?;
+        let (current, rollback_current) = observe_recovery_pair(
+            &mut planning.reviewed_files,
+            self.host(),
+            state,
+            &action.action_id,
+            destination,
+            rollback,
+        )
+        .await?;
         let (plan_action, code) = if matching_app_receipt(manifest, action) {
             match json_rollback_is_exact(&rollback_current, *original_hash, *original_mode) {
                 Some(false) => {
@@ -54,14 +81,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 ),
             }
         } else {
-            match assess_json_merge_recovery(
+            let assessment = assess_json_merge_recovery(
                 &current,
                 &rollback_current,
                 *original_hash,
                 *original_mode,
                 *desired_managed_hash,
                 managed_keys,
-            )? {
+                action_state,
+            )?;
+            if matches!(rollback_current, RecoveryFileObservation::Regular(..)) {
+                self.require_json_progress(required, assessment, action_state);
+            }
+            match assessment {
                 JsonRecoveryAssessment::NotStarted => {
                     (PlanActionV1::None, "app_recovery_json_merge_not_started")
                 }
@@ -76,7 +108,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             "app_recovery_remove_restored_json_rollback",
                         )
                     } else {
-                        (PlanActionV1::None, "app_recovery_json_merge_not_started")
+                        (PlanActionV1::None, "app_recovery_json_keys_restored")
                     }
                 }
                 JsonRecoveryAssessment::RestoreByMove | JsonRecoveryAssessment::RestoreKeys => {
@@ -153,9 +185,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             blocked,
             ..
         } = planning;
-        let (current, rollback_current) =
-            observe_recovery_pair(self.host(), state, &action.action_id, destination, rollback)
-                .await?;
+        let (current, rollback_current) = observe_recovery_pair(
+            &mut planning.reviewed_files,
+            self.host(),
+            state,
+            &action.action_id,
+            destination,
+            rollback,
+        )
+        .await?;
         let committed = action_state == JournalActionStateV1::ReceiptCommitted;
         let previous_receipt_present = matching_previous_app_receipt(manifest, action);
         let (plan_action, code) = if committed {
@@ -189,13 +227,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     ),
                 });
             }
-            match assess_json_remove_recovery(
+            let assessment = assess_existing_json_recovery(
                 &current,
                 &rollback_current,
                 *original_hash,
                 *original_mode,
                 managed_keys,
-            )? {
+                None,
+                action_state,
+            )?;
+            if matches!(rollback_current, RecoveryFileObservation::Regular(..)) {
+                self.require_json_progress(required, assessment, action_state);
+            }
+            match assessment {
                 JsonRecoveryAssessment::NotStarted if previous_receipt_present => {
                     (PlanActionV1::None, "app_recovery_json_removal_not_started")
                 }
@@ -216,6 +260,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         PlanActionV1::Update,
                         "app_recovery_restore_removed_json_keys",
                     )
+                }
+                JsonRecoveryAssessment::AlreadyRestored
+                    if matches!(rollback_current, RecoveryFileObservation::Missing) =>
+                {
+                    (PlanActionV1::None, "app_recovery_json_keys_restored")
                 }
                 JsonRecoveryAssessment::AlreadyRestored => {
                     required.insert(PermissionV1::Filesystem {

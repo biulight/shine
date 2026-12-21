@@ -9,6 +9,17 @@ pub(super) fn mode_matches(observed: Option<u32>, expected: Option<u32>) -> bool
 pub(super) enum FileState {
     Missing,
     Regular(u64, Option<u32>),
+    Other,
+}
+
+impl ObservedFile {
+    pub(super) fn identity(&self) -> FileState {
+        match self {
+            Self::Missing => FileState::Missing,
+            Self::Regular(bytes, mode) => FileState::Regular(hash_content(bytes), *mode),
+            Self::Other => FileState::Other,
+        }
+    }
 }
 
 /// Each row describes all paths after an atomic step. Rollback traverses the same rows
@@ -23,13 +34,7 @@ pub(super) async fn assess_file_steps<const N: usize>(
     let mut actual = [FileState::Missing; N];
     for (slot, path) in actual.iter_mut().zip(paths) {
         if let Some(path) = path {
-            *slot = match observe_file(host, path).await? {
-                ObservedFile::Missing => FileState::Missing,
-                ObservedFile::Regular(bytes, mode) => {
-                    FileState::Regular(hash_content(&bytes), mode)
-                }
-                ObservedFile::Other => return Ok(SysRecoveryAssessment::Blocked),
-            };
+            *slot = observe_file(host, path).await?.identity();
         }
     }
     let matches = |expected: &[FileState; N]| {

@@ -57,6 +57,7 @@ async fn review(
 fn planning() -> AppRecoveryPlanning {
     AppRecoveryPlanning {
         state: SnapshotDigestV1::builder("state:app-recovery"),
+        reviewed_files: ReviewedAppFiles::default(),
         required: PermissionSetV1::default(),
         steps: Vec::new(),
         blocked: false,

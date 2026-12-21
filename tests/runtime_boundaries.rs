@@ -443,6 +443,9 @@ use app_journal::write_applied_app_journal;
 fn f18_migration_separates_runtime_edits_from_pending_project_work() {
     let mut f = Fixture::new();
     f.0 = f.0.canonicalize().unwrap();
+    let parent = f.0.join("shine.workspace.toml");
+    fs::write(&parent, "version=1\n").unwrap();
+    fs::write(f.0.join("project/shine.workspace.toml"), "version=2\n").unwrap();
     let root = f.state();
     let user = root.join("config.toml");
     let project = f.0.join("project/shine.config.toml");
@@ -489,12 +492,16 @@ fn f18_migration_separates_runtime_edits_from_pending_project_work() {
     assert_eq!(fs::read(key).unwrap(), [42; 32]);
     assert!(!target.exists());
     assert_eq!(fs::read(dest).unwrap(), b"owned");
+    assert_eq!(fs::read_to_string(parent).unwrap(), "version=1\n");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f18_migration_keeps_a_cache_named_in_an_old_receipt_transaction() {
     let f = Fixture::new();
+    let parent = f.0.join("shine.workspace.toml");
+    fs::write(&parent, "version=1\n").unwrap();
+    fs::write(f.0.join("project/shine.workspace.toml"), "version=2\n").unwrap();
     let root = f.state();
     let user = root.join("config.toml");
     let cache = root.join("update-check.json");
@@ -515,6 +522,7 @@ fn f18_migration_keeps_a_cache_named_in_an_old_receipt_transaction() {
         );
         assert_eq!(fs::read(&journal).unwrap(), evidence);
         assert_eq!(fs::read(&cache).unwrap(), b"owned");
+        assert_eq!(fs::read_to_string(&parent).unwrap(), "version=1\n");
         assert_eq!(fs::read_to_string(&user).unwrap(), "schema_version=0\n");
     }
 }

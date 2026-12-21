@@ -3,8 +3,8 @@ mod action;
 use action::SysAction;
 mod resources;
 use resources::{
-    apply_sys_action, assess_sys_action, cleanup_sys_action, preflight_sys_action,
-    recover_sys_action,
+    apply_sys_action, assess_sys_action, cleanup_sys_action, preflight_sys_action, recover_files,
+    recovery_file_changes,
 };
 mod profile;
 use profile::{apply_sys_profile_blocks, assess_sys_profile_blocks, recover_sys_profile_blocks};
@@ -14,19 +14,21 @@ use split_dns::{
 };
 mod file_ops;
 use file_ops::{
-    FileState, ObservedFile, assess_file_steps, file_hash, mode_matches, move_path, observe_file,
+    FileState, ObservedFile, assess_file_steps, mode_matches, move_path, observe_file,
     remove_exact, remove_path, write_path,
 };
 mod journal_io;
 use journal_io::{
-    load_sys_operation_journal, read_missing_marker, remove_sys_operation_journal,
-    save_sys_operation_journal,
+    load_sys_operation_journal, remove_sys_operation_journal, save_sys_operation_journal,
 };
 mod observations;
-use observations::add_action_observations;
+use observations::{ReviewedSysFiles, add_action_observations};
 
+use super::inspection::RecoverySnapshot;
 use super::review_path::review_path;
-use super::sys::{load_manifest_with_host, save_manifest_with_host};
+use super::sys::{
+    SYS_MANIFEST_FILE, load_manifest_snapshot, load_manifest_with_host, save_manifest_with_host,
+};
 use super::{
     CoreRuntime, FileKind, FileSystemHost, FileSystemObservationHost, PrivilegedFileSystemHost,
     SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest, SysRunEntry, SysRunManifest,
@@ -34,8 +36,8 @@ use super::{
 use crate::action::{ACTION_IR_SCHEMA_VERSION, ActionIrV1, ActionKindV1, SysSplitDnsStateV1};
 use crate::install::hash_content;
 use crate::plan::{
-    FilesystemAccessV1, PLAN_APPROVAL_SCHEMA_VERSION, PermissionV1, PlanActionV1, PlanApprovalV1,
-    PlanInputsV1, PlanOperationV1, PlanStepV1, PlanV1, SnapshotDigestV1,
+    FilesystemAccessV1, PLAN_APPROVAL_SCHEMA_VERSION, PermissionSetV1, PermissionV1, PlanActionV1,
+    PlanApprovalV1, PlanInputsV1, PlanOperationV1, PlanStepV1, PlanV1, SnapshotDigestV1,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,13 @@ use std::path::{Path, PathBuf};
 
 pub const SYS_OPERATION_JOURNAL_FILE: &str = "sys-operation-journal.toml";
 const SYS_OPERATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+struct SysReview {
+    files: ReviewedSysFiles,
+    changes: Vec<resources::FileChange>,
+    profile: Vec<Option<FilesystemAccessV1>>,
+    assessment: SysRecoveryAssessment,
+}
 
 pub struct SysOperationExecutionV1 {
     pub operation_id: String,
@@ -67,6 +76,8 @@ pub struct SysRecoveryReportV1 {
     pub operation_id: String,
     pub rolled_back_actions: Vec<String>,
     pub summary: super::RecoverySummary,
+    /// The files matched on entry, so a prior service restart cannot be confirmed.
+    pub verify_systemd_resolved: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -246,8 +257,10 @@ where
             load_sys_operation_journal(self.host(), &self.context().shine_dir)
                 .await?
                 .context("no interrupted Sys operation is available for recovery")?;
-        self.plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
-            .await
+        Ok(self
+            .plan_sys_operation_recovery_from_journal(&journal, &journal_bytes)
+            .await?
+            .plan)
     }
 
     pub(crate) async fn inspect_sys_operation_journal(
@@ -273,19 +286,21 @@ where
             applied_actions,
             receipt_committed_actions,
             recovery_plan: self
-                .plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
-                .await?,
+                .plan_sys_operation_recovery_from_journal(&journal, &journal_bytes)
+                .await?
+                .plan,
         }))
     }
 
     async fn plan_sys_operation_recovery_from_journal(
         &self,
         journal: &SysOperationJournalV1,
-        journal_bytes: Vec<u8>,
-    ) -> Result<PlanV1> {
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir)
-            .await
-            .map_err(super::inspection::manifest_diagnostic("sys"))?;
+        journal_bytes: &[u8],
+    ) -> Result<RecoverySnapshot<(SysRunManifest, SysReview)>> {
+        let (manifest, manifest_bytes) =
+            load_manifest_snapshot(self.host(), &self.context().shine_dir)
+                .await
+                .map_err(super::inspection::manifest_diagnostic("sys"))?;
         let receipt_state = receipt_boundary(
             self,
             &manifest,
@@ -295,7 +310,15 @@ where
         .await?;
         let action = &journal.action_ir.actions[0];
         let committed = journal.state == SysJournalStateV1::ReceiptCommitted;
-        let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
+        let (assessment, profile) =
+            if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
+                profile::review_profile(self.host(), &action.kind, journal.state).await?
+            } else {
+                (
+                    assess_sys_action(self.host(), &action.kind, journal.state).await?,
+                    Vec::new(),
+                )
+            };
         let receipt_conflict = !receipt_state.allows_recovery(journal.state);
         let foreign_profile =
             if let ActionKindV1::ReconcileSysProfileBlocks { os_id, .. } = &action.kind {
@@ -305,50 +328,63 @@ where
             };
         let blocked = foreign_profile || receipt_conflict || !assessment.allows_recovery(committed);
 
-        let manifest_bytes = read_missing_marker(
-            self.host(),
-            &self.context().shine_dir.join("sys-manifest.toml"),
-        )
-        .await?;
         let mut state = SnapshotDigestV1::builder("state:sys-recovery");
         state.add_observation("operation", PlanOperationV1::SysRecovery.as_str())?;
-        state.add_observation("journal", &journal_bytes)?;
-        state.add_observation("sys-manifest", &manifest_bytes)?;
-        add_action_observations(self.host(), &mut state, &action.kind).await?;
-
-        let requirements = journal
-            .action_ir
-            .permission_requirements(|path| review_path(self.context(), path));
-        let mut required = requirements.required;
-        for (access, path) in [
-            (
-                FilesystemAccessV1::Write,
-                self.context().shine_dir.join("sys-manifest.toml"),
-            ),
-            (
-                FilesystemAccessV1::Remove,
-                self.context().shine_dir.join(SYS_OPERATION_JOURNAL_FILE),
-            ),
-        ] {
+        state.add_observation("journal", journal_bytes)?;
+        state.add_observation(
+            "sys-manifest",
+            manifest_bytes.as_deref().unwrap_or(b"missing"),
+        )?;
+        let files = add_action_observations(self.host(), &mut state, &action.kind).await?;
+        let changes = recovery_file_changes(&action.kind, &files, assessment, committed)?;
+        let mut required = PermissionSetV1::default();
+        let mut file_permission = |access, path: &Path| {
             required.insert(PermissionV1::Filesystem {
                 access,
-                path: review_path(self.context(), &path),
+                path: review_path(self.context(), path),
             });
+        };
+        let journal_path = self.context().shine_dir.join(SYS_OPERATION_JOURNAL_FILE);
+        file_permission(FilesystemAccessV1::Remove, &journal_path);
+        let restore_receipt = !committed && receipt_state == ReceiptBoundary::Desired;
+        if restore_receipt {
+            file_permission(
+                FilesystemAccessV1::Write,
+                &self.context().shine_dir.join(SYS_MANIFEST_FILE),
+            );
         }
-        if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. })
-            && !matches!(
-                journal.state,
-                SysJournalStateV1::ReceiptCommitted | SysJournalStateV1::ProfileRestored
-            )
+        for change in &changes {
+            file_permission(FilesystemAccessV1::Remove, &change.source);
+            if let Some(to) = &change.destination {
+                file_permission(FilesystemAccessV1::Write, to);
+            }
+        }
+        if let ActionKindV1::ReconcileSysProfileBlocks { files: targets, .. } = &action.kind {
+            if !committed && journal.state != SysJournalStateV1::ProfileRestored {
+                file_permission(FilesystemAccessV1::Write, &journal_path);
+            }
+            for (file, access) in targets.iter().zip(&profile) {
+                if let Some(access) = access {
+                    file_permission(*access, &file.destination);
+                }
+                if files.present(&file.rollback) {
+                    file_permission(FilesystemAccessV1::Remove, &file.rollback);
+                }
+            }
+        }
+        if changes.iter().any(|step| step.admin)
+            || (matches!(action.kind, ActionKindV1::ReconcileSysSplitDns { .. })
+                && !committed
+                && assessment != SysRecoveryAssessment::Unchanged)
         {
-            required.insert(PermissionV1::Filesystem {
-                access: FilesystemAccessV1::Write,
-                path: review_path(
-                    self.context(),
-                    &self.context().shine_dir.join(SYS_OPERATION_JOURNAL_FILE),
-                ),
-            });
+            required.insert(PermissionV1::Administrator);
         }
+        let reviewed = SysReview {
+            files,
+            changes,
+            profile,
+            assessment,
+        };
         let steps = vec![
             PlanStepV1::new(
                 &action.target,
@@ -357,14 +393,19 @@ where
                 Some(match &action.kind {
                     ActionKindV1::ReconcileSysSplitDns { .. } => "split-dns",
                     ActionKindV1::ReconcileSysProfileBlocks { .. } => "profile-blocks",
+                    _ if committed && !reviewed.changes.is_empty() => "managed-file-rollback",
                     _ => "managed-file",
                 }),
                 if blocked {
                     PlanActionV1::Blocked
-                } else if matches!(
-                    journal.state,
-                    SysJournalStateV1::ReceiptCommitted | SysJournalStateV1::ProfileRestored
-                ) {
+                } else if !reviewed.changes.is_empty()
+                    && reviewed.changes.iter().all(|c| c.destination.is_none())
+                {
+                    PlanActionV1::Remove
+                } else if !restore_receipt
+                    && assessment == SysRecoveryAssessment::Unchanged
+                    && reviewed.changes.is_empty()
+                {
                     PlanActionV1::None
                 } else {
                     PlanActionV1::Update
@@ -389,7 +430,7 @@ where
                 },
             ),
         ];
-        Ok(PlanV1::new(
+        let plan = PlanV1::new(
             PlanOperationV1::SysRecovery,
             PlanInputsV1 {
                 preset: SnapshotDigestV1::builder("preset:sys-recovery").finish(),
@@ -398,8 +439,13 @@ where
             steps,
             required.clone(),
             &required,
-            requirements.uncomputable_codes,
-        ))
+            std::iter::empty::<String>(),
+        );
+        Ok(RecoverySnapshot {
+            plan,
+            manifest: (manifest, reviewed),
+            manifest_bytes,
+        })
     }
 }
 
@@ -591,8 +637,9 @@ where
         };
         self.verify_configuration().await?;
         let plan = self
-            .plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
-            .await?;
+            .plan_sys_operation_recovery_from_journal(&journal, &journal_bytes)
+            .await?
+            .plan;
         approval.validate(&plan)?;
         let _guard = self.io().acquire_privileged_operation().await?;
         self.verify_configuration().await?;
@@ -601,15 +648,19 @@ where
                 .await?
                 .context("no interrupted Sys operation is available for recovery")?;
         // Bind the exact journal used below, even when its receipt transition is still valid.
-        approval.validate(
-            &self
-                .plan_sys_operation_recovery_from_journal(&journal, journal_bytes)
-                .await?,
-        )?;
+        let snapshot = self
+            .plan_sys_operation_recovery_from_journal(&journal, &journal_bytes)
+            .await?;
+        approval.validate(&snapshot.plan)?;
         let action = &journal.action_ir.actions[0];
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir)
-            .await
-            .map_err(super::inspection::manifest_diagnostic("sys"))?;
+        let (manifest, reviewed) = snapshot
+            .into_verified_manifest(
+                self.host(),
+                &self.context().shine_dir.join(SYS_OPERATION_JOURNAL_FILE),
+                &journal_bytes,
+                &self.context().shine_dir.join(SYS_MANIFEST_FILE),
+            )
+            .await?;
         let boundary = receipt_boundary(
             self,
             &manifest,
@@ -621,21 +672,45 @@ where
         if !boundary.allows_recovery(journal.state) {
             bail!("Sys receipt state changed after recovery approval");
         }
-        let assessment = assess_sys_action(self.host(), &action.kind, journal.state).await?;
-        if !assessment.allows_recovery(committed) {
-            bail!("Sys resource changed before recovery; journal preserved");
-        }
+        let assessment = if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
+            let (assessment, profile) =
+                profile::review_profile(self.host(), &action.kind, journal.state).await?;
+            anyhow::ensure!(
+                profile == reviewed.profile,
+                crate::plan::PlanApprovalError::PlanChanged
+            );
+            assessment
+        } else {
+            assess_sys_action(self.host(), &action.kind, journal.state).await?
+        };
+        anyhow::ensure!(
+            assessment == reviewed.assessment && assessment.allows_recovery(committed),
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        reviewed.files.recheck(self.host()).await?;
         let mut rolled_back_actions = Vec::new();
         let mut summary = super::RecoverySummary::default();
         if committed {
-            summary.committed_cleanup =
-                usize::from(cleanup_sys_action(&self.io(), &action.kind).await?);
+            summary.committed_cleanup = if let ActionKindV1::ReconcileSysProfileBlocks {
+                files,
+                ..
+            } = &action.kind
+            {
+                usize::from(
+                    profile::cleanup_profile_backups(&self.io(), files, &[], Some(&reviewed.files))
+                        .await?,
+                )
+            } else {
+                recover_files(&self.io(), &reviewed.files, &reviewed.changes).await?;
+                usize::from(!reviewed.changes.is_empty())
+            };
         } else {
             if boundary == ReceiptBoundary::Desired {
                 let mut previous_manifest = manifest;
                 apply_receipt_transition(&mut previous_manifest, &journal.receipt, false)?;
                 save_manifest_with_host(&self.io(), &self.context().shine_dir, &previous_manifest)
                     .await?;
+                reviewed.files.recheck(self.host()).await?;
                 summary.rolled_back = 1;
             }
             if let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = &action.kind {
@@ -648,24 +723,52 @@ where
                         save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal)
                             .await?;
                     }
-                    restored = recover_sys_profile_blocks(&self.io(), os_id, files).await?;
+                    restored =
+                        recover_sys_profile_blocks(&self.io(), os_id, files, &reviewed).await?;
                     if !restored.is_empty() {
                         summary.rolled_back = 1;
                     }
+                    // A later profile write may overlap a save to an earlier one.
+                    // Require the previous owned blocks, allowing unrelated edits.
+                    profile::verify_restored_profiles(self.host(), &action.kind).await?;
                     journal.state = SysJournalStateV1::ProfileRestored;
                     save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal)
                         .await?;
                 }
-                summary.restored_cleanup =
-                    profile::cleanup_profile_backups(&self.io(), files, &restored).await?;
+                // Saving the completion marker is itself an interruption point.
+                profile::verify_restored_profiles(self.host(), &action.kind).await?;
+                summary.restored_cleanup = profile::cleanup_profile_backups(
+                    &self.io(),
+                    files,
+                    &restored,
+                    Some(&reviewed.files),
+                )
+                .await?;
             } else if assessment != SysRecoveryAssessment::Unchanged {
-                recover_sys_action(&self.io(), &action.kind).await?;
+                if let ActionKindV1::ReconcileSysSplitDns { previous, desired } = &action.kind {
+                    recover_split_dns_transition(
+                        &self.io(),
+                        previous.as_ref(),
+                        desired.as_ref(),
+                        assessment,
+                    )
+                    .await?;
+                } else {
+                    recover_files(&self.io(), &reviewed.files, &reviewed.changes).await?;
+                }
                 summary.rolled_back = 1;
             }
             rolled_back_actions.push(action.action_id.clone());
         }
         remove_sys_operation_journal(&self.io(), &self.context().shine_dir).await?;
+        // A failed restart can leave exactly the same files as a completed
+        // rollback. Do not infer service state or repeat a privileged operation.
+        let verify_systemd_resolved = !committed
+            && assessment == SysRecoveryAssessment::Unchanged
+            && matches!(&action.kind, ActionKindV1::ReconcileSysSplitDns { previous, desired }
+                if previous.iter().chain(desired).any(|dns| dns.os_id == "ubuntu"));
         Ok(SysRecoveryReportV1 {
+            verify_systemd_resolved,
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,
             summary,

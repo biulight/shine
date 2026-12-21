@@ -215,12 +215,21 @@ use `--yes` after review. It covers only one transaction per invocation.
 ### Use an older Shine version {#upgrade-and-downgrade}
 
 Shine 2.8 and later save App installation records that 2.7.x and earlier cannot read. Once you
-keep a JSON setting personal, use Shine 2.14 or later to manage or uninstall the App. Before switching to an older version:
+keep a JSON setting personal, use Shine 2.14 or later to manage or uninstall the App.
+
+If you use Shine 3.0 project disables, bound proxy rules or newer Shell installation records,
+follow the [instructions for restoring a matching backup](./upgrading.md#upgrade-to-shine-3).
+Uninstalling Apps alone leaves those changes in place.
+
+If only App records are incompatible:
 
 1. Back up configuration you want to keep. Use the newer binary to resolve protected files and
    pending recovery, then preview and complete App uninstall.
-2. If uninstall was interrupted, rerun the same uninstall command to finish cleanup.
-3. Replace the binary and reinstall using presets supported by the older version.
+2. If uninstall stops, keep using the newer binary and the same runtime. On Shine 3.0, run
+   `shine state check`. If an App journal remains, run `shine app recover` and review its plan
+   before approving. Check again and repeat for any remaining App journal.
+3. Preview and finish any remaining uninstall work before replacing the binary. Reinstall
+   using presets supported by the older version.
 
 Installing an old binary, resealing encrypted sources, or using `--replace-managed` cannot convert
 the records. Do not delete them or edit their version to bypass the check.

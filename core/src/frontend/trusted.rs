@@ -459,9 +459,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost + ProcessHost> 
                 ReviewRequest::ShellRecovery => OperationDetails::ShellRecovery(Box::new(
                     runtime.recover_shell_operation_approved(&approval).await?,
                 )),
-                ReviewRequest::SysRecovery => OperationDetails::SysRecovery(Box::new(
-                    runtime.recover_sys_operation_approved(&approval).await?,
-                )),
+                ReviewRequest::SysRecovery => {
+                    if current
+                        .permissions
+                        .required
+                        .contains(&crate::plan::PermissionV1::Administrator)
+                        && !interaction.authorize_admin(1).await?
+                    {
+                        anyhow::bail!("administrator authorization was not granted");
+                    }
+                    OperationDetails::SysRecovery(Box::new(
+                        runtime.recover_sys_operation_approved(&approval).await?,
+                    ))
+                }
             })
         }
         .await;
