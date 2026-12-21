@@ -205,14 +205,19 @@ impl Config {
         if config.is_project_config {
             return Ok(config);
         }
-        let original = config
-            .config_inputs
-            .iter()
-            .find(|input| input.path == config.config_path())
-            .and_then(|input| input.contents.as_deref())
-            .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
-            .transpose()?
-            .unwrap_or_default();
+        // Existing files (including a concurrent winner) already have a raw table.
+        // Only first creation can supply new bytes without a settings reload.
+        let original = match config.save_state.take() {
+            Some(state) => state.original,
+            None => config
+                .config_inputs
+                .iter()
+                .find(|input| input.path == config.config_path())
+                .and_then(|input| input.contents.as_deref())
+                .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
+                .transpose()?
+                .unwrap_or_default(),
+        };
         let loaded = config.serialize_effective_table()?;
         config.save_state = Some(ConfigSaveState { original, loaded });
         Ok(config)
@@ -601,6 +606,7 @@ mod tests {
         );
         let content = fs::read_to_string(dir.join("config.toml")).await.unwrap();
         let parsed: toml::Table = toml::from_str(&content).unwrap();
+        assert_eq!(config.serialize_table_for_save().unwrap(), parsed);
         assert_eq!(
             parsed["schema_version"].as_integer(),
             Some(CURRENT_RUNTIME_SCHEMA_VERSION.into())
@@ -697,6 +703,10 @@ mod tests {
                     .find(|input| input.path == path)
                     .unwrap();
                 assert_eq!(snapshot.contents.as_deref(), Some(original));
+                assert_eq!(
+                    config.serialize_table_for_save().unwrap(),
+                    toml::from_str::<toml::Table>(original).unwrap()
+                );
                 assert!(!state.join("presets").exists());
             } else {
                 assert!(result.unwrap_err().to_string().contains("Failed to parse"));
@@ -870,6 +880,10 @@ mod tests {
         assert_eq!(user.env["K"], "user");
         assert_eq!(user.env_descriptions["K"], "shared");
         assert_eq!(user.env_description_sources["K"], EnvLayerKind::Overlay);
+        assert_eq!(
+            user.serialize_table_for_save().unwrap()["env"]["K"].as_str(),
+            Some("config")
+        );
         assert_eq!(
             user.env_value_layer("K").unwrap().kind,
             EnvLayerKind::GlobalEnv
