@@ -1,0 +1,126 @@
+# Shine 3.0 发布验收清单
+
+10.1 固定验收范围和判定依据。盘点基线为 `79c4563f100c2b942c28c28de6ba6c21fbe30b84`。
+本页列出待取得的证据，未给任何候选签发通过结论。后续各批单独安排。
+
+## 验收依据
+
+以 [PRD 的 F01–F20](../../shine-3.0-prd.md#缺陷与回归验收)规定观察结果，
+按[架构不变量](../architecture/invariants.md)、[数据流](../architecture/data-flows.md)与生效 ADR 判断具体行为。
+若代码、测试和契约互相矛盾，保留差异，先判明原因再放行。以下决策取代 PRD 中对应的过渡方案。
+
+- [用户选择预设、项目提供执行值、运行时持有安装](../decisions/0187-user-presets-project-environment.md)。
+  [等待后复查运行时与持锁身份](../decisions/0206-runtime-directory-and-held-locks.md)也适用于审批和启动边界。
+- [定向加密](../decisions/0207-directed-encryption-scope.md)按目标限制明文来源。
+  [Workspace 归属](../decisions/0208-workspace-encryption-owner.md)决定策略，[缓存](../decisions/0209-workspace-cache-validity.md)须复查策略和输入。
+- [目标与映射共同绑定](../decisions/0213-proxy-grant-binding.md)。新用户规则含 `grant_id`、`mappings` 和 `source`，
+  [发布时先写规则](../decisions/0218-proxy-publication.md)。只有[已验证的新入口](../decisions/0219-bound-proxy-activation.md)
+  可自动注入。[旧入口限制](../decisions/0200-automatic-injection-during-migration.md)继续适用。
+- [配置锁](../decisions/0223-runtime-configuration-lock.md)协调同一运行时内的写入。
+  [迁移保护](../decisions/0226-migration-recovery-dependencies.md)按改动范围选锁，转换停用项时按 App、代理、配置顺序取锁。
+  [恢复](../decisions/0229-reviewed-recovery-operations.md)逐资源复查审批，保留用户编辑与重试证据。
+
+### 历史证据的适用范围
+
+- [阶段 0](shine-3.0-baseline.md#重放方式)记录 macOS 上的旧行为和合成样本，重现旧缺陷只证明对照有效。
+  阶段 1–5、7 的回归和阶段 9 的复审可复用测试设计。阶段 9 调整了配置读取、迁移和代理测试路径，
+  候选须复核来源、描述继承、迁移计划和实际授权写入。
+- [阶段 6](shine-3.0-baseline.md#阶段-6-的代理降级对照)使用 macOS 上的两代程序及合成后端。
+  [协议矩阵](../../../tests/proxy_protocol.rs)只在 Unix 编译。
+  [Windows 脚本测试](../../../cli/src/env/proxy/launcher.rs)使用探针接收参数，不能证明两代 CLI 的实际注入行为。
+- [阶段 8](shine-3.0-baseline.md#阶段-8-的升级恢复与搬迁对照)覆盖 macOS、WSL2 Ubuntu 和 Windows 的配置读写。
+  [原地升级样本](../../../tests/support/state_upgrade.rs)由旧 CLI 迁移用户配置，项目、Workspace 和中断记录另行合成。
+  搬迁样本使用占位私有文件，没有启动包装器和解密后端。WSL2 结果单列。
+
+## F01–F20 复核分工
+
+每行列出一个可定位的回归入口。执行时保留 PRD 该编号的全部子场景，逐平台记录实际命中的测试及未覆盖分支。
+领域维护者核对回归，平台验收人用候选补齐右栏，外部集成由获授权的设备或服务操作人完成。
+右栏包括已有场景的候选复验，不能据此推断缺少自动化测试。
+
+| 编号 | 领域与 ADR | 现有回归入口 | 候选补验与正向对照 |
+|---|---|---|---|
+| F01 | 代理 0210 | [Env](../../../tests/env_configuration.rs) `f01_proxy_pass_through_preserves_dispatch_name_and_rejects_a_new_chain` | 跨运行时 PATH、目录别名及目标变化。正常分发保留原名 |
+| F02 | 代理 0211–0212 | [代理](../../../cli/src/env/proxy.rs) `f02_proxy_edited_member_blocks_the_whole_group_even_with_marker` | 三种管理操作遇冲突整组不变，归属明确时可移除 |
+| F03 | 代理 0213–0214 | [Env](../../../tests/env_configuration.rs) `f03_proxy_mixed_receipts_verify_binding_without_enabling_a_new_launcher` | 真实旧版用户 A 后项目 B，离开项目仍拒绝旧授权，显式重绑后成功 |
+| F04 | 代理 0215、0219 | [Env](../../../tests/env_configuration.rs) `proxy_legacy_overlay_blocks_automatic_fallback_without_opening_the_old_source` | 旧停用仍有效。旧项目 overlay 声明仍在时，目录缺失或损坏不得回退到用户凭据。授权无冲突且项目完整提供所需值时可用 |
+| F05 | 代理 0215 | [代理](../../../cli/src/env/proxy.rs) `f05_proxy_duplicate_and_windows_case_conflicts_preserve_the_full_group` | 调换顺序和大小写，冲突时不写，显式修复后读写一致 |
+| F06 | 持久化 0194 | [Env](../../../tests/env_configuration.rs) `inactive_mirror_rejects_project_writes_before_locks_or_encryption` | 按[写入入口](../../shine-3.0-prd.md#托管镜像)查别名、暂存和提交前变化，保留合法读取与同步 |
+| F07 | 发现 0188 | [CLI](../../../tests/cli_dispatch.rs) `relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change` | 三种相对覆盖、默认目录别名和任务换目录。隐式跳过父仓库，显式子目录可拉取 |
+| F08 | 身份 0199 | [CLI](../../../tests/cli_dispatch.rs) `f08_age_reads_the_same_runtime_identities_from_two_projects` | 核对本机、代理、Workspace、Broker 实际身份，区分默认、显式缺失与手机，输出仍按调用目录 |
+| F09 | 加密 0207–0209 | [Workspace](../../../tests/workspace_secret_files.rs) `f09_cache_tracks_only_effective_ordered_recipients_and_backend` | 双向跨层拒绝零调用，stdin 成功。跨项目封存、文件组及缓存核对实际收件人 |
+| F10 | 代理 0216 | [取值](../../../cli/src/env/proxy/values/tests.rs) `f10_proxy_partial_project_never_mixes_sources` | 两种策略按整条规则选值，失败不启动，合法停用透传。显式 Env、SSH 和 Broker 分验 |
+| F11 | 安装 0201–0202、0206 | [CLI](../../../tests/cli_dispatch.rs) `projects_share_outputs_approvals_and_read_only_convergence` | 改项目仍收敛，改用户输入或换锁使审批失效，含批量、刷新和拉取后重建 |
+| F12 | Shell、代理 0203–0206、0217 | [Live](../../../tests/live_bun_launch.rs) `stage44_native_live_executes_and_sources_in_the_callers_shell` | 干扰运行时下联跑新旧 Bun、Native、source 和代理，核对参数、流、状态及目录变化时拒绝启动 |
+| F13 | 安装 0198 | [CLI](../../../tests/cli_dispatch.rs) `f13_project_install_and_upgrade_use_user_app_root_and_shell_mode` | 项目设置不改变安装，验证已有自安装记录、保存和自卸载，保留旧项目原文 |
+| F14 | 身份 0199 | [CLI](../../../tests/cli_dispatch.rs) `f14_review_binds_runtime_paths_once_before_tools_and_never_prompts_a_proxy` | 终端只确认本次，非交互和自动代理遇待审路径不调用后端 |
+| F15 | 来源 0195–0197 | [App](../../../core/src/runtime/app/execution_tests.rs) `logical_receipts_never_authorize_even_trusted_replacement_teardown` | 混合缓存保留用户文件和备份，换仓不转移信任，同源正常更新 |
+| F16 | 持久化 0220–0224 | [迁移](../../../cli/src/state.rs) `f16_migration_interrupt_and_retry_at_every_publication` | 双进程、超时、强制输出、自卸载及传输后复查原锁互斥，重试保留已提交编辑 |
+| F17 | 代理 0212、0218–0219 | [发布](../../../cli/src/env/proxy/publication.rs) `f17_proxy_killed_writer_and_fresh_reader` | 分开记录写入报错后的回滚与进程终止后的状态。失配不启动，显式重绑恢复，解密期间停用不得交付旧值 |
+| F18 | 恢复 0225–0229 | [运行时](../../../tests/runtime_boundaries.rs) `f18_state_check_reports_both_app_journals_without_touching_evidence` | 分领域验证损坏、缺钥、用户编辑、回滚及清理，解除冲突后重新审批成功 |
+| F19 | 分发 0192 | [CLI](../../../tests/cli_dispatch.rs) `user_commands_ignore_broken_project_inputs_without_initializing_on_reads` | 按[命令入口](../../shine-3.0-prd.md#命令入口)查损坏项目、补全、保存后复查和恢复，无关读取不初始化 |
+| F20 | Shell 0205–0206 | [Live](../../../tests/live_bun_launch.rs) `stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer` | 双项目并发分别查共享文件和进程值。转换失败保留旧输出，发布后失败不撤销有效输出 |
+
+## 候选必须补齐的证据
+
+1. **原生环境。** 每个平台都跑跨项目安装、启动、加密、升级、中断恢复和降级。macOS arm64 覆盖 Zsh、Bash、Fish 和目录别名。
+   原生 Linux x86_64 覆盖权限、非 UTF-8 路径、链接和持久锁竞争。Windows x86_64 MSVC 覆盖 PowerShell 5.1、7 和 CMD，
+   核对无扩展名、`.cmd`、`.ps1` 三件套、大小写、占用和替换。另按[发行目标](../architecture/platform-support.md#verification-coverage)
+   检查六份归档，注明 QEMU 和仅下载检查的范围。
+2. **两代程序。** 每个平台分别保留可信 `v2.14.2`（`bf70cf18`）生成的真实安装、合成异常副本和候选全新安装。
+   核对程序来源和摘要，盘点基线的 Cargo 版本仍为 `2.14.2`。用绝对路径 `SHINE_TEST_V2142` 单独选择
+   `f18_in_place_upgrade_from_v2142`，Unix 另选 `f12_proxy_downgrade_matrix` 和
+   `f18_old_cli_reads_restored_configuration_without_launching_proxies`。三项默认忽略。测试构建和归档内程序分别标识。
+3. **代理执行。** 每个平台交叉两代 CLI、两代实际生成的启动器、两代配套授权及记录，再单独改变记录代际或目标。
+   覆盖项目内外、严格缺值、用户和项目停用。2.14.2 拒绝新入口，配旧启动器和新用户规则时全局配置解析失败。
+   2.14.2 配旧启动器和旧规则可能忽略新项目停用、来源限制或替换后的记录，只作历史反例。
+   3.0 能解析新用户规则，但[授权检查](../../../cli/src/env/proxy.rs)拒绝旧启动器使用新授权。
+   旧入口不注入，仅允许完整绑定运行时且通过核验的历史透传。新入口须匹配新授权，
+   失配即使停用也要拒绝。[新协议](../decisions/0217-proxy-launch-protocol.md)下的合法调用须保留字面参数和退出状态。
+4. **升级与恢复。** 暂停旧写入者和自动调用，保留匹配备份。在同一运行时按[升级指南](../../manual/guides/upgrading.md#upgrade-to-shine-3)
+   演练。逐项读 `state check`，阻塞可返回 0，恢复检查不完整会失败。维护缓存可变化，安装和恢复证据须保留。
+   双 App 日志先私有再普通，分别审批。项目或 Workspace 有待写入时，任一未决日志阻断整批，另验仅运行时编辑的依赖检查。
+   预演和应用选择同一项目与 Workspace，重试验证收敛。重绑保留旧停用，确认所有共享项目的旧读取者退出后才单独预演和应用
+   [显式转换](../decisions/0227-project-disable-migration.md)。实际运行两个项目的 Shell、代理和解密。
+5. **降级与搬迁分开。** [新版 Shell 记录](../decisions/0203-shell-launcher-compatibility.md)、新代理授权和
+   [JSON 恢复进度](../decisions/0228-restored-json-progress.md)各有兼容边界。停止写入，用新版完成恢复并保留后续编辑，
+   成套恢复旧程序、运行时、启动器、安装证据、项目及 Workspace，再对比旧版行为。另在新目录按
+   [搬迁步骤](../../manual/guides/upgrading.md#move-runtime)重建安装并启动，核对旧证据完整。
+6. **真实集成。** 软件 age、GPG、hybrid 用临时测试身份实测。单独选择默认忽略的
+   [身份派生](../../../tests/cli_dispatch.rs) `identity_list_derives_every_native_recipient_independently_of_comments` 和
+   [Unix 混合后端](../../../cli/src/secret/hybrid.rs) `real_gpg_age_and_implicit_recipient_isolation`。
+   另列 Touch ID、手机、SSH/Broker、系统服务与受影响的特权操作，确认授权后在专用环境验成功、取消或拒绝及实际状态。
+   未实测的外部能力保留缺口，实验能力例外需明确决定适用范围。
+
+## 证据与放行
+
+每例隔离 HOME、平台配置目录、运行时、工具及 PATH，清除无关覆盖，分别限制项目和 Workspace 的向上发现。
+默认目录用临时 HOME，清除继承的 `SUDO_USER`，避免[有效 home](../../../cli/src/home.rs)优先指向真实账户。
+其他调用逐次指定独立 `SHINE_CONFIG_DIR`。写入前确认有效 home 和实际运行时均在隔离范围内，
+无法确认就停止。sudo 专项使用独立测试账户。使用本地 Git 样本和经审阅的测试来源。
+竞争用真实持锁进程或可控阻塞点，终止后另起进程读盘。进程终止不能证明断电恢复。
+
+在交付报告或 CI 中逐项记录编号、平台及工具版本、候选完整 SHA 和程序摘要、样本来源、步骤及中断点、
+预期与实际、退出状态、磁盘变化、后端及目标调用次数、脱敏证据链接和复验范围。值只在测试端比对，检查输出和日志无泄露。
+结论用“通过、失败、未验证、不适用”，后两项说明原因。跳过或零命中记未验证。
+候选变化后按差异复验受影响项，最终候选补齐适用检查，复用结论注明依据。
+
+| 阶段 | 进入与后续批次 | 放行前由发布维护者确认 |
+|---|---|---|
+| 内部 Alpha | 10.1 确认清单并独立复审后，10.2 优先补 Windows 跨版执行和真实旧安装样本 | 回归通过，关键场景能重复执行，升级与降级可在隔离环境演练 |
+| 内部 Beta | Alpha 通过后，10.3 原生联合验收、10.4 升降级与恢复、10.5 外部集成、10.6 文档收口 | 三平台必验项通过，外部缺口有明确处置，按双语指南可操作，ADR、KB 和手写变更记录与行为一致 |
+| 公开 RC | Beta 阻断项清零后，10.7 冻结源码、依赖、版本与手册 | 发布前核验候选和归档，获授权发布后检查六目标 binstall 和三原生安装，保持最新稳定版不变 |
+| 稳定版 | RC 通过后，10.8 复核差异和最终候选。影响行为、格式或升级流程的修复重新走 RC | 获授权发布后核对两包、资产、安装器、更新发现、网站版本及同步 PR |
+
+[普通 CI](../../../.github/workflows/ci.yml)不会因推送 `next` 自动运行。核对同一候选的
+[测试与质量检查](../../../.github/workflows/test.yml)、MSRV、专项回归、双语网站及[打包检查](../../../.github/workflows/package-assets.yml)。
+内部 Alpha、Beta 不推版本标签。[所有 `v*` 标签](../../../.github/workflows/release.yml)都会触发含 crates 发布的流程，
+binstall 在公开后验证。按[发布手册](release-runbook.md)处理部分发布，摘要冲突停止。
+
+合入 `release` 前评估[滚动预览](../../../.github/workflows/preview.yml)和[文档部署](../../../.github/workflows/docs.yml)。
+预览切回 2.x stable 不能替代成套恢复。正式发布前 3.0 文档留在 Next，按[版本保留规则](../decisions/0089-documentation-version-retention.md)
+协调稳定首页切换。验收通过不授权推送、打标签、部署或发布。
+
+数据损失、错误凭据交付、越权写入或恢复证据破坏立即停止相关操作并保留现场。
+必验缺证、支持路径失败、候选身份不明、交付错误或迁移指引会误导用户时暂停放行。
+缺陷先保留失败回归与正向对照，修复后独立复审、复验。仅非关键问题可记录影响和延期理由后另行决定。

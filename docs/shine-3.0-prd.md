@@ -1,9 +1,11 @@
 # Shine 3.0 整体架构设计与实施计划
 
-**状态**　2026-12-17 阶段 4「安装隔离」已通过阶段级独立复审，覆盖 F11、F12 的 Shell 部分和 F20。
-4.1–4.5 已逐批通过复审，4.6 的[运行时目录、领域锁与 Bun 脚本位置复查](kb/decisions/0206-runtime-directory-and-held-locks.md)也已通过复审。
-F12 的代理部分仍须在阶段 6D 联合复验。历史对照版本为 [`v2.14.2`（`bf70cf18`）](kb/operations/shine-3.0-baseline.md)。
-本文中的新字段、命令和行为均为 3.0 目标。当前版本行为以代码、测试及已生效的 ADR 为准。
+**状态**　阶段 9 已完成阶段级复审，9.5 暂缓。阶段 10.1 以 `79c4563f` 为盘点基线。
+按[发布验收清单](kb/operations/shine-3.0-acceptance.md)核对 F01–F20 的现有覆盖、候选缺口和放行条件。
+[2.14.2 历史对照](kb/operations/shine-3.0-baseline.md)和分阶段回归不能代替最终候选验收。
+
+下文保留设计时的提案和实施顺序。“待定契约”记录当时的问题。阶段 5–8 的实际取舍见
+[验收依据](kb/operations/shine-3.0-acceptance.md#验收依据)，尤其是代理授权格式、启动协议和停用项转换。
 
 [产品路线图](ROADMAP.md#shine-30) · [架构决策](kb/decisions/0187-user-presets-project-environment.md) ·
 [已落实的契约](#已落实的契约) · [待定契约](#待定契约) · [实施顺序](#实施顺序) · [缺陷与回归验收](#缺陷与回归验收)
