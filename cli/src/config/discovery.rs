@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 use super::{ConfigInput, GLOBAL_CONFIG_FILE, PROJECT_CONFIG_FILE, tilde_expand};
@@ -143,11 +143,11 @@ pub(crate) async fn discover_migration_paths() -> Result<ReadOnlyRuntimePaths> {
     tokio::task::spawn_blocking(discover_runtime_paths_read_only).await?
 }
 
-fn read_minimal_config_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+fn read_minimal_config_file(path: &Path) -> Result<Option<MinimalConfig>> {
     ConfigInput::capture_sync(path)?
         .contents
         .as_deref()
-        .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
+        .map(read_minimal_config)
         .transpose()
         .with_context(|| {
             format!(
@@ -331,7 +331,7 @@ mod tests {
     async fn minimal_config_distinguishes_missing_file_absent_key_and_configured_path() {
         let dir = make_temp_dir().await;
         let path = dir.join("config.toml");
-        let read = || read_minimal_config_file::<MinimalConfig>(&path).unwrap();
+        let read = || read_minimal_config_file(&path).unwrap();
         assert!(read().is_none());
 
         for (contents, expected) in [
