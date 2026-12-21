@@ -11,11 +11,30 @@ fn main() {
         writeln!(log, "gpg").unwrap();
         assert!(env::args_os().any(|arg| arg == "--decrypt"));
         assert!(fs::read(env::args_os().next_back().unwrap()).unwrap() == b"a");
+        if env::var_os("PROXY_TEST_FAIL").is_some() {
+            std::process::exit(9);
+        }
         print!("PRIVATE_CANARY_USER");
         return;
     }
 
     let target = exe.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    #[cfg(windows)]
+    if let Some(cwd) = env::var_os("PROXY_TEST_CWD") {
+        writeln!(log, "{target} {}", windows_route()).unwrap();
+        assert_eq!(
+            fs::canonicalize(".").unwrap(),
+            fs::canonicalize(cwd).unwrap()
+        );
+        let mut expected = vec!["--", "--target", "--config-dir", "other", "", "a b"];
+        if env::var_os("PROXY_TEST_PS").is_some() {
+            expected.extend(["quote\"value", "trailing\\", "slash\\\"quote"]);
+        }
+        assert_eq!(env::args().skip(1).collect::<Vec<_>>(), expected);
+        std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
+        std::io::stderr().write_all(b"probe\0\xff\n").unwrap();
+        std::process::exit(37);
+    }
     if env::var_os("OTHER").is_some() || env::var_os("TOKEN_SECRET").is_some() {
         writeln!(log, "{target} unexpected").unwrap();
         return;
@@ -32,4 +51,24 @@ fn main() {
         _ => "unexpected",
     };
     writeln!(log, "{target} {route}").unwrap();
+}
+
+#[cfg(windows)]
+fn windows_route() -> &'static str {
+    if ["TOKEN", "TOKEN_SECRET", "URL", "OTHER"]
+        .iter()
+        .any(|key| env::var_os(key).is_some())
+    {
+        return "unexpected";
+    }
+    match (
+        env::var("VALUE").as_deref(),
+        env::var("MIRROR").as_deref(),
+        env::var("ENDPOINT").as_deref(),
+    ) {
+        (Ok("PRIVATE_CANARY_USER"), Ok("PRIVATE_CANARY_USER"), Ok("user")) => "user",
+        (Ok("PRIVATE_CANARY_PROJECT"), Ok("PRIVATE_CANARY_PROJECT"), Ok("project")) => "project",
+        (Ok("parent"), Ok("original"), Ok("parent")) => "pass",
+        _ => "unexpected",
+    }
 }

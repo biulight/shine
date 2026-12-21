@@ -95,6 +95,12 @@
 ### 两代 CLI 的隔离对照
 
 [代理升级测试](../../../tests/proxy_upgrade.rs)的常规用例只使用本次构建的 CLI。
+在原生 Windows 上执行
+`cargo test --locked --target-dir target --all-features --test proxy_upgrade -- history::windows:: --nocapture`，
+确认 [CMD、Windows PowerShell 5.1 和 PowerShell 7](../../../tests/support/proxy_windows.rs) 三项均运行。
+测试要求 PATH 可定位 `pwsh.exe`。每项由当前 CLI 安装代理，再由对应 Shell 执行生成的脚本和当前 `shine.exe`。
+对照项目内外取值、停用透传、失败时的调用次数，以及三件套缺失或被占用后恢复的行为。
+合成后端和原生目标用于核对参数、字节流与退出码，真实解密和跨版本执行另验。
 
 Windows 上若已用早期 `next` 安装 `bound-v1` 代理，先检查生成的 `.cmd` 是否以单独一行
 `exit /b` 结尾。修正直接调用的退出码后，[整组核验](../../../cli/src/env/proxy/launcher.rs)会拒绝该开发版模板，

@@ -9,6 +9,10 @@ use std::{
     sync::OnceLock,
 };
 
+#[cfg(windows)]
+#[path = "proxy_windows.rs"]
+mod windows;
+
 const USER: &str = "runtime/config.toml";
 const PROJECT: &str = "project/shine.config.toml";
 const MANIFEST: &str = "runtime/proxy-manifest.toml";
@@ -36,7 +40,10 @@ fn probe(root: &Path) -> &'static [u8] {
 
 impl Case {
     fn proxy() -> Self {
-        let case = Self::new();
+        Self::proxy_fixture(Self::new())
+    }
+
+    fn proxy_fixture(case: Self) -> Self {
         case.write(USER, "schema_version=2\n[env]\nTOKEN_SECRET='YQ=='\n");
         case.write(PROJECT, "[env]\nOTHER='PRIVATE_CANARY_PROJECT'\n");
         case.write("events", "");
@@ -152,28 +159,26 @@ impl Case {
     }
 
     fn bind(&self, dir: &str) {
+        self.bind_rule(dir, "inherit", &[]);
+    }
+
+    fn bind_rule(&self, dir: &str, source: &str, extra: &[&str]) {
         let project = fs::read(self.0.join(PROJECT)).unwrap();
         self.run(
             self.cli(Path::new(CURRENT), false)
                 .env("PATH", self.0.join(dir))
                 .args([
-                    "env",
-                    "proxy",
-                    "install",
-                    "demo",
-                    "--with",
-                    ALIAS,
-                    "--source",
-                    "inherit",
-                    "--expect-target",
+                    "env", "proxy", "install", "demo", "--with", ALIAS, "--source", source,
                 ])
+                .args(extra.iter().flat_map(|mapping| ["--with", *mapping]))
+                .arg("--expect-target")
                 .arg(self.target(dir)),
             0,
         );
         let user = self.table(USER);
         let rule = &user["env_proxy"][0];
         assert_eq!(rule["mappings"][0].as_str(), Some(ALIAS));
-        assert_eq!(rule["source"].as_str(), Some("inherit"));
+        assert_eq!(rule["source"].as_str(), Some(source));
         let manifest = self.table(MANIFEST);
         let entry = &manifest["entries"]["demo"];
         assert_eq!(entry["format"].as_str(), Some("bound-v1"));

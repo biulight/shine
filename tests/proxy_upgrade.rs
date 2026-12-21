@@ -58,9 +58,13 @@ impl Drop for Case {
 
 impl Case {
     fn new() -> Self {
+        Self::named("shine-upgrade")
+    }
+
+    fn named(prefix: &str) -> Self {
         let root = isolated_parent(&env::temp_dir())
             .unwrap()
-            .join(format!("shine-upgrade-{}", uuid::Uuid::new_v4()));
+            .join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let case = Self(root);
         for dir in [
@@ -121,13 +125,21 @@ impl Case {
     }
 
     fn run(&self, cmd: &mut Command, expected: i32) -> (String, String) {
+        let (out, err) = self.capture(cmd, Stdio::null(), expected);
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn capture(&self, cmd: &mut Command, stdin: Stdio, expected: i32) -> (Vec<u8>, Vec<u8>) {
         // Files cannot fill a pipe or keep a reader waiting after a timeout.
         let stdout = self.0.join("stdout");
         let stderr = self.0.join("stderr");
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(cmd, 0);
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(fs::File::create(&stdout).unwrap())
             .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
@@ -164,13 +176,15 @@ impl Case {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let stdout = fs::read_to_string(stdout).unwrap();
-        let stderr = fs::read_to_string(stderr).unwrap();
+        let stdout = fs::read(stdout).unwrap();
+        let stderr = fs::read(stderr).unwrap();
+        let out = String::from_utf8_lossy(&stdout);
+        let err = String::from_utf8_lossy(&stderr);
         assert!(
-            !stdout.contains("PRIVATE_CANARY") && !stderr.contains("PRIVATE_CANARY"),
+            !out.contains("PRIVATE_CANARY") && !err.contains("PRIVATE_CANARY"),
             "fixture value in CLI output"
         );
-        assert_eq!(status.code(), Some(expected), "{stdout}\n{stderr}");
+        assert_eq!(status.code(), Some(expected), "{out}\n{err}");
         (stdout, stderr)
     }
 
