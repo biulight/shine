@@ -1692,6 +1692,105 @@ fn stage44_empty_bun_is_direct_and_nested_shine_uses_installation() {
 
 #[cfg(unix)]
 #[test]
+fn fish_profile_sources_native_live_only_after_successful_render() {
+    let f = Fixture::uninstalled(false, |_, state| state);
+    let fish = || {
+        let mut cmd = f.command(Path::new("fish"));
+        cmd.env("XDG_CONFIG_HOME", f.root.join("home/.config"))
+            .env("XDG_DATA_HOME", f.root.join("home/.local/share"))
+            .env("XDG_CACHE_HOME", f.root.join("home/.cache"))
+            .env("PROFILE", f.state.join("shell/config.fish"));
+        cmd
+    };
+    match fish().arg("--version").output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        out => assert!(out.unwrap().status.success()),
+    }
+    let dir = f.state.join("presets/shell/demo");
+    fs::write(
+        dir.join("shine.toml"),
+        r#"[permission_defaults]
+schema_version=2
+opaque_code='unrestricted'
+environment=[{name='VALUE',sensitivity='plain'}]
+[[files]]
+source='run.sh'
+target='run'
+needs_source=true
+transforms=['template']
+"#,
+    )
+    .unwrap();
+    let script = dir.join("run.sh");
+    fs::write(
+        &script,
+        "set -gx OBSERVED '@@VALUE@@'\nprintf '<%s>' $argv\nreturn 29\n",
+    )
+    .unwrap();
+    for args in [
+        &["trust", "grant", "shell/demo/run", "--development", "--yes"][..],
+        &["install", "shell/demo/run", "--yes"],
+    ] {
+        f.assert_ok(
+            f.shine()
+                .env("SHELL", "/bin/fish")
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+    }
+    let invoke = || {
+        fish()
+            .args([
+                "-c",
+                r#"source "$PROFILE"; or exit 70
+functions -q run; or exit 71
+function count; return 71; end
+function test; return 72; end
+set -gx OBSERVED untouched
+run '' 'two words' --
+echo "|$OBSERVED|$status|$SHINE_CONFIG_DIR""#,
+            ])
+            .output()
+            .unwrap()
+    };
+    fs::write(f.state.join("shine.env.toml"), "VALUE='updated'\n").unwrap();
+    let other = f.root.join("other");
+    let ok = invoke();
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout),
+        format!("<><two words><-->|updated|29|{}\n", other.display()),
+        "{ok:?}"
+    );
+    let rendered = f.state.join("rendered/shell/demo/run.sh");
+    let before = fs::read(&rendered).unwrap();
+    let launcher = f.state.join("bin/run");
+    let held = f.state.join("held");
+    fs::rename(&launcher, &held).unwrap();
+    std::os::unix::fs::symlink(&rendered, &launcher).unwrap();
+    fs::write(f.state.join("shine.env.toml"), "VALUE='retry'\n").unwrap();
+    let swapped = invoke();
+    assert_eq!(
+        String::from_utf8_lossy(&swapped.stdout),
+        format!("|untouched|1|{}\n", other.display()),
+        "{swapped:?}"
+    );
+    assert_eq!(fs::read(&rendered).unwrap(), before);
+    fs::rename(held, launcher).unwrap();
+    assert!(f.assert_ok(invoke()).contains("|retry|29|"));
+    let before = fs::read(&rendered).unwrap();
+    fs::remove_file(script).unwrap();
+    let failed = invoke();
+    assert_eq!(
+        String::from_utf8_lossy(&failed.stdout),
+        format!("|untouched|1|{}\n", other.display()),
+        "{failed:?}"
+    );
+    assert_eq!(fs::read(rendered).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
 fn stage44_native_live_executes_and_sources_in_the_callers_shell() {
     use std::os::unix::fs::PermissionsExt;
     for source in [true, false] {
@@ -1704,6 +1803,22 @@ fn stage44_native_live_executes_and_sources_in_the_callers_shell() {
             state
         });
         fs::write(f.state.join("shine.env.toml"), "VALUE='updated'\n").unwrap();
+        // Exercise the Fish handoff even on Unix runners without Fish.
+        let render = || {
+            f.shine()
+                .args(["__shell-render", "--source-command", "--", "shell/demo/run"])
+                .output()
+                .unwrap()
+        };
+        let file = f.state.join("rendered/shell/demo/run.sh");
+        let launcher = f.state.join("bin/run");
+        let original = fs::read(&launcher).unwrap();
+        let installed = fs::read(&file).unwrap();
+        fs::write(&launcher, b"# changed").unwrap();
+        let changed = render();
+        assert!(!changed.status.success() && changed.stdout.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), installed);
+        fs::write(&launcher, &original).unwrap();
         if source {
             for shell in ["bash", "zsh"] {
                 if shell == "zsh" && !Path::new("/bin/zsh").exists() {
@@ -1726,7 +1841,11 @@ fn stage44_native_live_executes_and_sources_in_the_callers_shell() {
                 );
                 assert!(text.contains("args=<><two words><-->"));
             }
+            assert_eq!(f.assert_ok(render()), format!("{}\n", file.display()));
         } else {
+            let refused = render();
+            assert!(!refused.status.success() && refused.stdout.is_empty());
+            assert_eq!(fs::read(&file).unwrap(), installed);
             let out = f.launcher().args(["", "two words", "--"]).output().unwrap();
             assert_eq!(out.status.code(), Some(29), "{out:?}");
             assert!(String::from_utf8_lossy(&out.stdout).contains("args=<><two words><-->"));

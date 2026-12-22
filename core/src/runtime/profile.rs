@@ -68,18 +68,28 @@ impl ManagedShellProfile {
 impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
     pub async fn managed_shell_profiles(&self) -> Result<Vec<ManagedShellProfile>> {
         let ctx = self.context();
-        let commands = self.installed_shell_source_commands(None).await?;
+        let commands = self.installed_profile_commands(None).await?;
         let mut profiles = BTreeMap::<_, Vec<_>>::new();
         for shell in ShellType::ALL {
-            profiles
+            let versions = profiles
                 .entry(managed_shell_profile_path(&ctx.shine_dir, shell))
-                .or_default()
-                .push(managed_profile_snippet(
+                .or_default();
+            versions.push(profile_for_commands(
+                shell,
+                &ctx.bin_dir,
+                &ctx.home_dir,
+                &commands,
+            ));
+            if shell == ShellType::Fish && commands.values().any(Option::is_some) {
+                // Older Fish profiles sourced the launcher even for transformed Live scripts.
+                let names = commands.keys().cloned().collect::<Vec<_>>();
+                versions.push(managed_profile_snippet(
                     shell,
                     &ctx.bin_dir,
                     &ctx.home_dir,
-                    &commands,
+                    &names,
                 ));
+            }
         }
         Ok(profiles
             .into_iter()
@@ -94,6 +104,20 @@ pub(super) fn managed_profile_snippet(
     home_dir: &Path,
     source_commands: &[String],
 ) -> String {
+    let commands = source_commands
+        .iter()
+        .cloned()
+        .map(|name| (name, None))
+        .collect();
+    profile_for_commands(shell, bin_dir, home_dir, &commands)
+}
+
+pub(super) fn profile_for_commands(
+    shell: ShellType,
+    bin_dir: &Path,
+    home_dir: &Path,
+    source_commands: &super::shell::ProfileCommands,
+) -> String {
     let bin = home_relative_path(bin_dir, home_dir);
     let quoted_bin = escape_shell_path_double_quoted(&bin, shell);
     let mut body = match shell {
@@ -103,11 +127,26 @@ pub(super) fn managed_profile_snippet(
             "if [[ \":$PATH:\" != *\":{quoted_bin}:\"* ]]; then\n  export PATH=\"{quoted_bin}:$PATH\"\nfi"
         ),
     };
-    for command in source_commands {
+    for (command, live_target) in source_commands {
         match shell {
-            ShellType::Fish => body.push_str(&format!(
-                "\nfunction {command}\n  source \"{quoted_bin}/{command}\" $argv\nend"
-            )),
+            ShellType::Fish => {
+                if let Some(target) = live_target {
+                    let root = home_relative_path(bin_dir.parent().unwrap_or(bin_dir), home_dir);
+                    let root = escape_shell_path_double_quoted(&root, shell);
+                    let target = escape_shell_path_double_quoted(target, shell);
+                    body.push_str(&format!(r#"
+function {command}
+  set -l __shine_source (command shine --config-dir "{root}" __shell-render --source-command -- "{target}")
+  or return $status
+  builtin test (builtin count $__shine_source) -eq 1; or return 1
+  builtin source "$__shine_source" $argv
+end"#));
+                } else {
+                    body.push_str(&format!(
+                        "\nfunction {command}\n  source \"{quoted_bin}/{command}\" $argv\nend"
+                    ));
+                }
+            }
             ShellType::PowerShell => {
                 let script = if cfg!(windows) {
                     format!("{command}.ps1")
@@ -437,7 +476,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn install_shell_profile(
         &self,
         force: bool,
-        source_commands: &[String],
+        source_commands: &super::shell::ProfileCommands,
     ) -> Result<ShellConfigUpdate> {
         use super::shell::{ShellProfileEdit, prepare_shell_profile_files};
         let edit = if force {

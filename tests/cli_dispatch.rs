@@ -17755,6 +17755,57 @@ mod self_uninstall_profiles {
     }
 
     #[test]
+    fn old_fish_source_profile_is_owned_only_while_exact() {
+        for edited in [false, true] {
+            let install = Installation::new();
+            install.fixture.cache_current_version("state");
+            let config = install.state.join("config.toml");
+            let mut settings: toml::Table =
+                toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+            settings.insert("external_shell_mode".into(), "live".into());
+            fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
+            let preset = install.state.join("presets/shell/demo");
+            fs::create_dir_all(&preset).unwrap();
+            fs::write(preset.join("demo.sh"), "# fixture\n").unwrap();
+            fs::write(preset.join("shine.toml"),
+                "[[files]]\nsource='demo.sh'\ntarget='demo-run'\nneeds_source=true\ntransforms=['template']\n").unwrap();
+            install.run(
+                ZSH.0,
+                &[
+                    "trust",
+                    "grant",
+                    "shell/demo/demo-run",
+                    "--development",
+                    "--yes",
+                ],
+            );
+            install.run(ZSH.0, &["shell", "install", "demo/demo-run", "--yes"]);
+            install.completions(&[FISH]);
+            let path = install.state.join("shell/config.fish");
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("__shell-render")
+            );
+            let bin = install.state.join("bin");
+            let mut old = format!(
+                "fish_add_path \"{0}\"\nfunction demo-run\n  source \"{0}/demo-run\" $argv\nend\n",
+                bin.display()
+            );
+            if edited {
+                old.push_str("# personal\n");
+            }
+            fs::write(&path, old).unwrap();
+            if edited {
+                check_preserved(&install, Some("Retain modified Shell script"));
+            } else {
+                install.uninstall(ZSH.0, &[ZSH, FISH], None);
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
     fn bash_recognizes_only_unmodified_zsh_script_at_shared_path() {
         check_removal(&[ZSH], "/bin/bash");
         let install = Installation::new();

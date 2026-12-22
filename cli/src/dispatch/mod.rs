@@ -194,7 +194,14 @@ async fn run_command(cli: Cli) -> Result<()> {
         return shells::handle_launch_live(&config, target, args).await;
     }
 
-    if let Commands::ShellRender { target } = &cli.command {
+    if let Commands::ShellRender {
+        target,
+        source_command,
+    } = &cli.command
+    {
+        if *source_command {
+            return shells::handle_source_live(&config, target).await;
+        }
         return shells::handle_render_live(&config, target).await;
     }
 

@@ -26,6 +26,13 @@ pub async fn handle_render_live(config: &Config, target: &str) -> Result<()> {
     runtime.render_live_shell(target).await
 }
 
+pub async fn handle_source_live(config: &Config, target: &str) -> Result<()> {
+    let (runtime, _) = live_runtime(config).await?;
+    let path = runtime.prepare_live_shell_source(target).await?;
+    println!("{path}");
+    Ok(())
+}
+
 /// Render with user inputs under the receipt lock. Resolve declared process values afterward.
 pub async fn handle_launch_live(
     config: &Config,

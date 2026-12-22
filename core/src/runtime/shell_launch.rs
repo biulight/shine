@@ -34,7 +34,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     /// Capture and render one receipt while holding the lifecycle operation lock.
     /// The returned description owns no lock, configuration values, or runtime.
     pub async fn prepare_live_bun_launch(&self, target: &str) -> Result<LiveBunLaunch> {
-        self.with_live_render(target, |entry| {
+        self.with_live_render(target, async |entry| {
             if entry.runtime != "bun" || entry.needs_source {
                 bail!("installed command is not a transformed Live Bun command");
             }
@@ -49,7 +49,33 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     }
 
     pub async fn render_live_shell(&self, target: &str) -> Result<()> {
-        self.with_live_render(target, |_| Ok(())).await
+        self.with_live_render(target, async |_| Ok(())).await
+    }
+
+    /// Fish cannot source the Bash launcher. Return one literal path only after
+    /// checking that the current receipt still owns the entry being invoked.
+    pub async fn prepare_live_shell_source(&self, target: &str) -> Result<String> {
+        self.with_live_render(target, async |entry| {
+            use super::launcher::{
+                prepare_launcher_resources, prepared_launcher_resource_is_exact,
+            };
+            if entry.runtime != "native" || !entry.needs_source {
+                bail!("installed command is not a sourced Native Live command");
+            }
+            let spec = shell_link_spec_from_manifest_entry(entry)?;
+            for resource in prepare_launcher_resources(&self.context().bin_dir, &spec) {
+                if !prepared_launcher_resource_is_exact(self.host(), &resource).await? {
+                    bail!("installed Native Live launcher has changed");
+                }
+            }
+            let path = entry
+                .rendered_path
+                .to_str()
+                .filter(|path| !path.contains(['\r', '\n']))
+                .context("expected a single UTF-8 path for Fish source")?;
+            Ok(path.to_owned())
+        })
+        .await
     }
 
     // The legacy renderer also serves historical two-step Bun launchers.
@@ -57,7 +83,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     async fn with_live_render<T>(
         &self,
         target: &str,
-        prepare: impl FnOnce(&ShellManifestEntry) -> Result<T>,
+        prepare: impl AsyncFnOnce(&ShellManifestEntry) -> Result<T>,
     ) -> Result<T> {
         validate_live_shell_target(target)?;
         self.check_live_shell_output(target).await?;
@@ -79,13 +105,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if entries.next().is_some() {
             bail!("duplicate installed Shell target");
         }
+
         if entry.mode != super::ExternalShellMode::Live {
             bail!("shell command is not installed in live mode: {target}");
         }
         if entry.transforms.is_empty() {
             bail!("installed Live command has no rendering step");
         }
-        let result = prepare(entry)?;
+        let result = prepare(entry).await?;
         crate::install::transforms::validate(&entry.transforms)?;
         crate::env::validate_shell_env_targets(
             &crate::env::parse_env_specs(&entry.env)?,

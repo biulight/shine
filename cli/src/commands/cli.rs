@@ -63,6 +63,8 @@ pub enum Commands {
     },
     #[command(name = "__shell-render", hide = true)]
     ShellRender {
+        #[arg(long)]
+        source_command: bool,
         #[arg(value_name = "TARGET")]
         target: String,
     },

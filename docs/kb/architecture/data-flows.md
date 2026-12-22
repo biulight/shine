@@ -871,7 +871,10 @@ for ordinary Bun and transformed Native Live. Ordinary Bun with declared inputs 
 `shine --config-dir <root> env run --no-workspace` with the ordered mappings. With no
 inputs it runs Bun directly and passes the installation directory to nested Shine commands
 via the child's environment. Native Live passes the root to `__shell-render` before executing
-or sourcing the rendered script. Both Bun routes reject reserved mapping targets before
+or sourcing the rendered script. [Fish functions](../decisions/0230-fish-native-live-source.md)
+use `__shell-render --source-command` for transformed Native Live receipts and source
+the returned path in the calling session. Native links are sourced directly.
+Both Bun routes reject reserved mapping targets before
 value resolution, including aliases and Windows case variants.
 
 A `live-bun-v2` or `live-bun-v3` launcher binds its absolute installation root and calls hidden `__shell-launch`

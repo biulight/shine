@@ -1611,7 +1611,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   must [recheck the installation and script directories](../decisions/0206-runtime-directory-and-held-locks.md)
   before passing declared values to the child. Keep the resolved script path stable while
   allowing atomic refresh at that location. Source Native Live output in the caller's
-  session when sourced (ADR 0204).
+  session when sourced (ADR 0204). For [Fish](../decisions/0230-fish-native-live-source.md),
+  require an exact launcher and a unique sourced Native Live receipt before returning a
+  rendered path. Never fall back to previously rendered bytes on failure.
 - **Single-process Live Bun launch is receipt-bound.** Shell receipts since schema 2 record
   `live-bun-v2` (v3 on new Windows deliveries) and an explicit installation root only for
   transformed, nonsourced Live Bun commands.

@@ -71,9 +71,9 @@
   [Shell 测试](../../../tests/live_bun_launch.rs)可能跳过缺失的 Zsh 或 PowerShell 7。单独核对实际进程，
   macOS 的 Fish 用含 `set -gx` 和 `return` 的兼容脚本声明 `needs_source=true`，加载生成的
   `config.fish` 后调用函数，核对参数、当前会话变量和返回值。分别验证原样 Live、模板 Snapshot
-  和模板 Live。最后一项若在 `_shine_code=$?` 处报语法错误，用 `fish -n` 分别检查
-  [函数加载的入口](../../../core/src/runtime/profile.rs)和渲染文件。
-  直接加载渲染文件成功不能替代经[受管启动器](../../../core/src/runtime/launcher/templates.rs)调用成功。
+  和模板 Live。用旧版生成的函数验证升级刷新，核对启动器及清单不变。模板 Live 还要修改用户值，
+  确认[受管函数](../decisions/0230-fish-native-live-source.md)读取新值，渲染失败时不执行旧文件。
+  将入口替换为指向旧渲染文件的链接，确认调用失败，恢复原入口后可以重试。仅直接加载渲染文件成功不足以通过此项。
 - 上表的 F01、F08、F12、F14、F18 入口仅在 Unix 编译。逐项核对 Windows 等价路径及缺口，
   包括交互身份确认和双 App 日志。区分 [Shell 的两件套](../../../core/src/runtime/launcher.rs)
   （`.ps1`、`.cmd`）和[代理的三件套](../../../tests/support/proxy_matrix.rs)（另有无扩展名入口）。

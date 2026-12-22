@@ -836,7 +836,7 @@ async fn completion_and_profile_reconciliation_keep_an_equivalent_crlf_loader_in
     let changes = crate::runtime::shell::prepare_shell_profile_files(
         runtime.host(),
         runtime.context(),
-        &[],
+        &Default::default(),
         crate::runtime::shell::ShellProfileEdit::Refresh,
     )
     .await

@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## 2026-12-22 — Exercise the generated Fish function
+
+A Fish-compatible script passed when loaded directly, but its generated function
+sourced a Bash launcher and failed at `_shine_code=$?`. Run the
+[profile regression](../../tests/live_bun_launch.rs) with Fish on PATH. Check
+arguments, session state and status after changing a user value, then remove the
+source and verify that the last successful output does not run.
+
 ## 2026-12-22 — Isolate release checks before timing CLI operations
 
 A [trust grant](../../tests/preset_overlay.rs) can check for releases even when

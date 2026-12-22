@@ -199,33 +199,42 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut projected = manifest
             .entries
             .iter()
+            .filter(|entry| entry.needs_source)
             .map(|entry| {
                 (
                     (entry.category.clone(), entry.command.clone()),
-                    entry.needs_source,
+                    entry.profile_live_target(),
                 )
             })
             .collect::<BTreeMap<_, _>>();
         let selected = categories
             .iter()
             .flat_map(|category| {
-                category.files.iter().map(|file| {
+                category.files.iter().map(move |file| {
                     (
                         (category.name.clone(), file.command_name.clone()),
-                        file.needs_source,
+                        (category, file),
                     )
                 })
             })
             .collect::<BTreeMap<_, _>>();
         let mut changed = BTreeMap::new();
-        for (target, needs_source) in selected {
-            projected.insert(target, needs_source);
+        for (target, (category, file)) in selected {
+            if file.needs_source {
+                let live = if self.context().shell == crate::runtime::ShellType::Fish {
+                    self.desired_shell_manifest_entry(category, file)?
+                        .profile_live_target()
+                } else {
+                    None
+                };
+                projected.insert(target, live);
+            } else {
+                projected.remove(&target);
+            }
             let commands = projected
                 .iter()
-                .filter_map(|((_, command), needs_source)| needs_source.then_some(command.clone()))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
+                .map(|((_, command), live)| (command.clone(), live.clone()))
+                .collect();
             let files = crate::runtime::shell::prepare_shell_profile_files(
                 self.host(),
                 self.context(),

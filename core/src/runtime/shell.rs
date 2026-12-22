@@ -382,14 +382,35 @@ fn embedded_shell_cache_mode(logical: &str) -> Option<u32> {
     }
 }
 
+/// Command name to the canonical target when sourcing requires a fresh Live render.
+pub(super) type ProfileCommands = BTreeMap<String, Option<String>>;
+
+impl ShellManifestEntry {
+    pub(super) fn profile_live_target(&self) -> Option<String> {
+        (self.mode == ExternalShellMode::Live && !self.transforms.is_empty())
+            .then(|| canonical_target(self))
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub async fn installed_shell_source_commands(
         &self,
         category: Option<&str>,
     ) -> Result<Vec<String>> {
+        Ok(self
+            .installed_profile_commands(category)
+            .await?
+            .into_keys()
+            .collect())
+    }
+
+    pub(super) async fn installed_profile_commands(
+        &self,
+        category: Option<&str>,
+    ) -> Result<ProfileCommands> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let mut commands = BTreeSet::new();
+        let mut commands = ProfileCommands::new();
         for entry in manifest.entries {
             if !entry.needs_source || category.is_some_and(|value| value != entry.category) {
                 continue;
@@ -400,7 +421,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             );
             match self.host().metadata(&launcher).await {
                 Ok(_) => {
-                    commands.insert(entry.command);
+                    commands.insert(entry.command.clone(), entry.profile_live_target());
                 }
                 Err(error) if error.is_not_found() => {}
                 Err(error) => {
@@ -408,7 +429,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        Ok(commands.into_iter().collect())
+        Ok(commands)
     }
 }
 
@@ -427,10 +448,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "an interrupted Shell operation must be recovered with 'shine shell recover' before installing completions"
             );
         }
-        let source_commands = self.installed_shell_source_commands(None).await?;
+        let source_commands = self.installed_profile_commands(None).await?;
         let profile = self.install_shell_profile(force, &source_commands).await?;
         Ok(ShellCompletionReport {
-            source_commands,
+            source_commands: source_commands.into_keys().collect(),
             profile,
         })
     }
@@ -1141,13 +1162,13 @@ async fn read_shell_profile_file(
 pub(super) async fn prepare_shell_profile_files(
     host: &impl FileSystemObservationHost,
     context: &super::RuntimeContext,
-    source_commands: &[String],
+    source_commands: &ProfileCommands,
     edit: ShellProfileEdit,
 ) -> Result<Vec<ShellProfilePreparedFile>> {
     let mut files = Vec::new();
     let managed_profile = super::managed_shell_profile_path(&context.shine_dir, context.shell);
     let desired_profile = (edit != ShellProfileEdit::Remove).then(|| {
-        super::profile::managed_profile_snippet(
+        super::profile::profile_for_commands(
             context.shell,
             &context.bin_dir,
             &context.home_dir,
@@ -1206,7 +1227,7 @@ pub(super) async fn prepare_shell_profile_files(
                         context.shell,
                         &context.bin_dir,
                         &context.home_dir,
-                        source_commands,
+                        &source_commands.keys().cloned().collect::<Vec<_>>(),
                     ) {
                         bail!(
                             "Shell loader in {} differs from this configuration; inspect the startup file before retrying",
@@ -1345,10 +1366,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .entries
             .iter()
             .filter(|entry| entry.needs_source)
-            .map(|entry| entry.command.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+            .map(|entry| (entry.command.clone(), entry.profile_live_target()))
+            .collect();
         prepare_shell_profile_files(
             self.host(),
             self.context(),
