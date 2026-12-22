@@ -7,6 +7,20 @@ use std::{
 
 struct Fixture(PathBuf);
 
+// Keep source and trust checks independent of the live release service.
+fn cache_current_version(state: &Path) {
+    fs::write(
+        state.join("update-check.json"),
+        serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "checked_at_unix_secs": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
 impl Fixture {
     fn new() -> Self {
         let root =
@@ -23,6 +37,7 @@ impl Fixture {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("state/config.toml"), "schema_version = 2\n").unwrap();
+        cache_current_version(&root.join("state"));
         fs::write(root.join("gitconfig"), "").unwrap();
         fs::write(
             root.join("project/shine.config.toml"),
@@ -163,16 +178,7 @@ fn preset_pull_with_state_base_updates_only_the_selected_overlay_across_projects
     let project = f.0.join("checkout");
     let state = project.join("state");
     fs::create_dir(&state).unwrap();
-    fs::write(
-        state.join("update-check.json"),
-        serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
-            "checked_at_unix_secs": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-        })
-        .to_string(),
-    )
-    .unwrap();
+    cache_current_version(&state);
     let run = |cwd: &Path, args: &[&str]| {
         let out = f
             .command(true)
@@ -380,10 +386,6 @@ fn dot_preset_pull_does_not_update_a_trimmed_neighbor() {
 #[test]
 fn source_priority_saved_link_beats_custom_default_but_invocation_wins() {
     let f = Fixture::new();
-    fs::write(f.0.join("state/update-check.json"),serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-    }).to_string()).unwrap();
     for (base, name) in [
         ("manual", "saved"),
         ("state/presets", "fallback"),
@@ -1029,10 +1031,6 @@ fn write_shell_source(root: &Path, category: &str, contents: &str) {
 fn historical_implicit_code_needs_an_explicit_source_even_with_saved_trust() {
     let f = Fixture::new();
     let root = f.0.join("state/presets");
-    fs::write(f.0.join("state/update-check.json"),serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-    }).to_string()).unwrap();
     write_shell_source(&root, "utils", "throw new Error('fixture');");
     let app = root.join("app/starship");
     fs::create_dir_all(&app).unwrap();
@@ -1601,10 +1599,6 @@ fn stage42_update_and_upgrade_reload_pulled_env_before_planning() {
     publish("one");
     let link = f.link_git(true);
     assert!(link.status.success(), "{link:?}");
-    fs::write(f.0.join("state/update-check.json"),serde_json::json!({
-        "latest_version":env!("CARGO_PKG_VERSION"),
-        "checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-    }).to_string()).unwrap();
     let run = |project, args: &[&str]| {
         let out = f.run(project, args);
         assert!(out.status.success(), "{out:?}");

@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-22 — Isolate release checks before timing CLI operations
+
+A [trust grant](../../tests/preset_overlay.rs) can check for releases even when
+its Git source is local. An [installation](../../tests/cli_dispatch.rs) can do
+the same before reaching the lifecycle lock that a test is waiting for.
+Seed a fresh `update-check.json` with the current package version in the selected
+test runtime when release policy is unrelated to the assertion. Keep the original
+lock deadline. Leave missing-state and version-gate tests in control of their own cache.
+
 ## 2026-12-22 — Check CMD status both directly and through CALL
 
 The bound proxy returned 37 to a batch driver using `call`, but direct

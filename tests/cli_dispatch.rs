@@ -10384,6 +10384,7 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
 }
 
 fn stage41_sources(f: &Fixture) -> PathBuf {
+    f.cache_current_version("state");
     write_app_fixture(f, "demo", "demo", &["demo.conf"]);
     let sources = f.0.join("sources");
     fs::rename(f.0.join("state/presets"), &sources).unwrap();
