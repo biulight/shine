@@ -1,7 +1,7 @@
 # Shine 3.0 发布验收清单
 
 10.1 固定验收范围和判定依据。盘点基线为 `79c4563f100c2b942c28c28de6ba6c21fbe30b84`。
-本页列出待取得的证据，未给任何候选签发通过结论。后续各批单独安排。
+10.2 的[内部 Alpha 评审](#内部-alpha-评审)只确认关键场景可复验。最终候选的放行条件见[证据与放行](#证据与放行)。
 
 ## 验收依据
 
@@ -154,6 +154,25 @@ H10 实际运行样本中的 Bun 和 Native 脚本。仅对这些临时来源授
 
 这些样本与 [F18 的合成恢复事务](../../../tests/support/state_upgrade.rs)分别运行。
 来源切换使用本地目录，托管 Git 换仓、真实解密及整套降级另验。
+
+## 内部 Alpha 评审
+
+10.2.6 的内部 Alpha 评审通过。复验基线为 `e359c9f6804fef57521fb2b545d6e2d54a160c40`，
+历史对照为 `v2.14.2`（`bf70cf183be6729538d173e73283ee260f1e101a`）。两者的包版本相同，按提交和程序摘要区分。
+
+- macOS、原生 Windows 和 WSL2 Ubuntu 均可生成 H01–H11，验证显式重绑、停用项转换或保留、
+  旧 App 备份恢复、Shell 快照保护和来源切换。F18 在原位置恢复匹配的旧配置后，旧程序可再次读取。
+- 对照两代 CLI、启动器和规则与记录的八种组合，每组十个场景。两个 Unix 环境及 Windows 三种 Shell
+  的目标选择、后端调用与拒绝结果一致。旧程序配旧脚本时仍可能忽略新停用项或已更换的记录。
+  **单换程序或记录不能安全降级。** Unix 样本逐步恢复旧脚本、记录和规则，整组恢复后才重新注入。
+- macOS 逐项命中上表 F01–F20 的回归入口。其余平台在本批复验历史兼容和恢复路径。
+  WSL2 仅作预演。原生 Linux、各平台全部子场景、成套升降级与搬迁、真实设备和服务、最终候选与归档仍待验收。
+
+复验时沿用上节的可信旧程序和隔离条件。除 `proxy_upgrade` 和 `installation_upgrade` 外，
+三端执行 `cargo test --locked --target-dir target --all-features --test cli_dispatch -- state_upgrade:: --include-ignored`。
+Unix 另执行 `cargo test --locked --target-dir target --all-features --test proxy_protocol -- --include-ignored --nocapture`。
+若启动临时脚本时报 `Text file busy`，保留失败记录并单独复跑该测试，再按原并行度核对。
+进程未启动不能计作授权拒绝。F17 的写入中断和新进程复查仍需单独执行。
 
 ## 证据与放行
 

@@ -1,7 +1,8 @@
 # Shine 3.0 整体架构设计与实施计划
 
-**状态**　阶段 9 已完成阶段级复审，9.5 暂缓。阶段 10.1 以 `79c4563f` 为盘点基线。
-按[发布验收清单](kb/operations/shine-3.0-acceptance.md)核对 F01–F20 的现有覆盖、候选缺口和放行条件。
+**状态**　阶段 10.2 [内部 Alpha 评审](kb/operations/shine-3.0-acceptance.md#内部-alpha-评审)通过，
+复验基线为 `e359c9f6`。阶段 9.5 仍暂缓。
+按[发布验收清单](kb/operations/shine-3.0-acceptance.md)继续核对 F01–F20 的平台子场景、候选缺口和放行条件。
 [2.14.2 历史对照](kb/operations/shine-3.0-baseline.md)和分阶段回归不能代替最终候选验收。
 
 下文保留设计时的提案和实施顺序。“待定契约”记录当时的问题。阶段 5–8 的实际取舍见
