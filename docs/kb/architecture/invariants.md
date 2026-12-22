@@ -1803,6 +1803,12 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
 - **Ordinary seal checks the whole selection before processing any file.** A nonblank old
   payload requires a safe decryption temp directory. Any secret declaration requires
   recipients before backend probes, decryption, password prompts or the first replacement.
+  Reject the workspace's own lock by file identity. A different directory's
+  `.shine-seal.lock` can be a source. Keep its shared lock through final identity and
+  snapshot checks and replacement. For this open destination on Windows, use
+  [rename](https://doc.rust-lang.org/std/fs/fn.rename.html) with support for replacing
+  open files, then sync the retained staging handle again. If the filesystem cannot
+  replace it, fail without unlinking the source or dropping the guard to retry.
 - **Hybrid sealing binds the complete workspace and source snapshots.** Resolve and
   preflight exact public recipients before old-payload decryption; both wrappers must
   produce nonempty output for both the probe and the data key. Hold the single seal lock

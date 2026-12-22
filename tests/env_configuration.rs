@@ -584,6 +584,56 @@ fn f16_seal_rejects_another_workspaces_active_lock_before_any_write() {
 }
 
 #[test]
+fn f16_seal_pins_a_same_named_source_and_rejects_an_identical_replacement() {
+    use std::process::Stdio;
+    let f = Fixture::new();
+    fake_encryption_tools(&f);
+    f.write(
+        "project/shine.workspace.toml",
+        "[env]\nfiles=['child/.shine-seal.lock']\n[env.encryption]\ngpg_recipients=['fixture']\n",
+    );
+    let path = f.0.join("project/child/.shine-seal.lock");
+    let moved = path.with_file_name("held");
+    let original = "[secret]\nTOKEN='PENDING_CANARY'\n";
+    fs::write(&path, original).unwrap();
+    let ready = f.0.join("ready");
+    let release = f.0.join("release");
+    let seal = || {
+        let mut cmd = f.command(true);
+        cmd.env("PATH", f.0.join("tools"))
+            .env("SIGNAL", &ready)
+            .env("RELEASE", &release)
+            .args(["env", "secret", "seal"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let child = seal().spawn().unwrap();
+    wait_for(&ready);
+    let probe = fs::File::options().write(true).open(&path).unwrap();
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(probe);
+    fs::rename(&path, &moved).unwrap();
+    fs::write(&path, original).unwrap();
+    fs::write(&release, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("seal source lock changed"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let retry = seal().output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    let sealed = fs::read_to_string(path).unwrap();
+    assert!(sealed.contains("[payload]") && !sealed.contains("PENDING_CANARY"));
+    assert_eq!(fs::read_to_string(moved).unwrap(), original);
+}
+
+#[test]
 fn seal_rejects_its_own_lock_before_any_replacement() {
     let f = Fixture::new();
     f.write(

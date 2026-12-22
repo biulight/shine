@@ -206,6 +206,24 @@ pub async fn write_checked(
     checked_publication(path, contents, replace_existing, mode, move |_| verify()).await
 }
 
+/// The caller holds a shared lock on a same-named source in another
+/// directory. Keep that guard in `verify` through the replacement.
+#[cfg(windows)]
+pub async fn replace_locked_seal_source(
+    path: &Path,
+    contents: impl AsRef<[u8]> + Send + 'static,
+    verify: impl Fn() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    checked_publication(
+        path,
+        contents,
+        true,
+        PublicationMode::LockedSealSource,
+        move |_| verify(),
+    )
+    .await
+}
+
 /// Replace an existing startup file, keeping its permissions and
 /// Windows streams. The blocking worker owns the checks through replacement.
 pub async fn rewrite_profile_checked(
@@ -268,6 +286,8 @@ enum PublicationMode {
     Regular,
     ExistingProfile,
     Private,
+    #[cfg(windows)]
+    LockedSealSource,
     #[cfg(unix)]
     PrivateExact(u32, fn(&std::fs::File) -> std::io::Result<()>),
     #[cfg(any(windows, test))]
@@ -398,7 +418,8 @@ async fn checked_publication(
             PublicationMode::PreserveSecurity(_) | PublicationMode::ExistingProfile
         );
         #[cfg(windows)]
-        let private = private || preserve_security;
+        let private =
+            private || preserve_security || matches!(mode, PublicationMode::LockedSealSource);
         let executable = matches!(mode, PublicationMode::Asset { executable: true });
         #[cfg(not(unix))]
         let _ = executable;
@@ -484,10 +505,15 @@ async fn checked_publication(
             }
             file.sync_all()?;
             #[cfg(windows)]
-            if preserve_security {
+            let seal_stage = if matches!(mode, PublicationMode::LockedSealSource) {
+                Some(file)
+            } else {
                 // The protected staging handle does not share deletion with ReplaceFileW.
-                drop(file);
-            }
+                if preserve_security {
+                    drop(file);
+                }
+                None
+            };
             recheck(&path)?;
             anyhow::ensure!(owns_temp()?, "staging file changed; retry");
             #[cfg(any(windows, test))]
@@ -526,6 +552,14 @@ async fn checked_publication(
                     dir.hard_link(&temp, &dir, name)?;
                     dir.remove_file(&temp)?;
                 }
+            }
+            #[cfg(windows)]
+            if let Some(stage) = seal_stage {
+                // MoveFileExW cannot replace the open source. Rust's rename
+                // can use FileRenameInfoEx while the shared lock remains held.
+                // Flush the same staged file again after the rename.
+                std::fs::rename(parent.join(&temp), &path)?;
+                return stage.sync_all().context(WritePublished);
             }
             #[cfg(windows)]
             replace_synced_blocking(&parent.join(&temp), &path, replace_existing)?;

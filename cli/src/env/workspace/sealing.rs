@@ -483,21 +483,23 @@ pub(super) async fn replace_sealed_file(
         workspace.map(|(path, bytes)| (path.to_owned(), Zeroizing::new(bytes.to_owned())));
     let original = Zeroizing::new(original.to_owned());
     let path = target.resolved.clone();
-    crate::persist::write_checked(
-        &path,
-        Zeroizing::new(contents.to_vec()),
-        true,
-        true,
-        move || {
-            verify()?;
-            target.verify()?;
-            if let Some((path, original)) = &workspace {
-                verify_snapshot(path, original)?;
-            }
-            validate_seal_source(&target.resolved)?;
-            verify_snapshot(&target.resolved, &original)
-        },
-    )
-    .await
-    .context("replacing sealed source")
+    let bytes = Zeroizing::new(contents.to_vec());
+    let recheck = move || {
+        verify()?;
+        target.verify()?;
+        if let Some((path, original)) = &workspace {
+            verify_snapshot(path, original)?;
+        }
+        validate_seal_source(&target.resolved)?;
+        verify_snapshot(&target.resolved, &original)
+    };
+    #[cfg(windows)]
+    if shine_core::runtime::is_configuration_sidecar(&path) {
+        return crate::persist::replace_locked_seal_source(&path, bytes, recheck)
+            .await
+            .context("replacing sealed source");
+    }
+    crate::persist::write_checked(&path, bytes, true, true, recheck)
+        .await
+        .context("replacing sealed source")
 }
