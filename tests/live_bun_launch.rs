@@ -159,6 +159,13 @@ impl Fixture {
         }
         let config = "schema_version = 2\nexternal_shell_mode = 'live'\n[env]\nTOKEN = 'installed'\nUNDECLARED = 'must-not-inject'\nVALUE = 'installed-template'\n";
         fs::write(state.join("config.toml"), config).unwrap();
+        // Trust and installation must not wait for a release lookup before the launch probe.
+        let cache = serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "checked_at_unix_secs": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        });
+        fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
         fs::write(
             root.join("other/config.toml"),
             config.replace("installed", "wrong-store"),

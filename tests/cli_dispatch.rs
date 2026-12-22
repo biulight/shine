@@ -7931,6 +7931,7 @@ fn preset_lint_summarizes_only_advisory_analysis_without_changing_json_or_exits(
 
 fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
     let f = Fixture::new();
+    f.cache_current_version("state");
     for os in ["macos", "windows", "ubuntu"] {
         let dir = f.0.join("state/presets/sys").join(os);
         fs::create_dir_all(&dir).unwrap();
@@ -12487,6 +12488,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
 fn top_level_uninstall_uses_receipts_after_app_source_removal() {
     for target in ["app/retired", "retired"] {
         let fixture = Fixture::new();
+        fixture.cache_current_version("state");
         let state = fixture.0.join("state");
         let preset = state.join("presets/app/retired");
         let destination = fixture.0.join("destination");
@@ -19964,6 +19966,8 @@ mod stage42 {
             assert_eq!(files(&a), before);
             assert_eq!(files(&p.state), before);
             drop(held);
+            // The duplicate intentionally omits the release cache. Keep the retry local.
+            p.f.cache_current_version("state");
             p.run("beta", args);
             assert!(p.state.join(format!("{domain}-manifest.toml")).exists());
         }
