@@ -61,6 +61,22 @@
 | F19 | 分发 0192 | [CLI](../../../tests/cli_dispatch.rs) `user_commands_ignore_broken_project_inputs_without_initializing_on_reads` | 按[命令入口](../../shine-3.0-prd.md#命令入口)查损坏项目、补全、保存后复查和恢复，无关读取不初始化 |
 | F20 | Shell 0205–0206 | [Live](../../../tests/live_bun_launch.rs) `stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer` | 双项目并发分别查共享文件和进程值。转换失败保留旧输出，发布后失败不撤销有效输出 |
 
+## 原生联合验收前的核对
+
+在每台原生主机上用 `cargo test --workspace --locked --target-dir target --all-features --lib --tests -- --list`
+枚举测试，再在 `--list` 后加 `--ignored` 单列默认忽略项。省略 `--workspace` 会漏掉 Core 的单元测试。按测试程序和完整名称对照上表，
+区分未编译、默认忽略和运行时跳过。枚举成功不能证明场景执行。WSL2 仅供预演。
+
+- Unix 的 [F01 执行权限检查](../../../tests/proxy_protocol.rs)在 root 下提前返回，须用普通用户。
+  [Shell 测试](../../../tests/live_bun_launch.rs)可能跳过缺失的 Zsh 或 PowerShell 7。单独核对实际进程，
+  macOS 的 Fish 还要用兼容脚本验证生成的函数和 source 效果。
+- 上表的 F01、F08、F12、F14、F18 入口仅在 Unix 编译。逐项核对 Windows 等价路径及缺口，
+  包括交互身份确认和双 App 日志。区分 [Shell 的两件套](../../../core/src/runtime/launcher.rs)
+  （`.ps1`、`.cmd`）和[代理的三件套](../../../tests/support/proxy_matrix.rs)（另有无扩展名入口）。
+- 仅对满足 [ADR 0153](../decisions/0153-read-only-converged-upgrade.md) 的收敛升级要求只读返回。
+  代理查询与普通执行保持安装证据不变。[显式重绑](../../../tests/env_configuration.rs)生成新 `grant_id`，
+  核对配套记录和原有停用状态。[身份确认](../decisions/0199-age-identity-review.md)只在同次调用内有效。
+
 ## 候选必须补齐的证据
 
 1. **原生环境。** 每个平台都跑跨项目安装、启动、加密、升级、中断恢复和降级。macOS arm64 覆盖 Zsh、Bash、Fish 和目录别名。
