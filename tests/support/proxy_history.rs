@@ -239,6 +239,72 @@ impl Case {
 }
 
 #[test]
+fn f17_installed_proxy_discards_pending_values_after_identical_rebind() {
+    use std::time::{Duration, Instant};
+
+    let case = Case::proxy();
+    fs::copy(CURRENT, case.0.join(format!("tools/shine{EXE_SUFFIX}"))).unwrap();
+    case.bind("A");
+    let launch = || {
+        let bin = case.0.join("runtime/bin");
+        #[cfg(unix)]
+        let mut cmd = case.cli(&bin.join("demo"), true);
+        #[cfg(windows)]
+        let mut cmd = {
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+            let mut cmd = case.cli(&system.join("System32").join("cmd.exe"), true);
+            cmd.args(["/d", "/v:off", "/c", "demo.cmd"]);
+            cmd
+        };
+        cmd.env("SHINE_CONFIG_DIR", case.0.join("other")).env(
+            "PATH",
+            std::env::join_paths([bin, case.0.join("tools"), case.0.join("B")]).unwrap(),
+        );
+        cmd
+    };
+    let grant = || {
+        case.table(USER)["env_proxy"][0]["grant_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = grant();
+    let launchers = case.launchers();
+    // Separate capture files so the concurrent installer cannot truncate this invocation's output.
+    let pending = Case::new();
+    pending.write("events", "");
+    let (events, resume) = (pending.0.join("events"), pending.0.join("resume"));
+    let mut cmd = launch();
+    cmd.env("PROXY_TEST_EVENTS", &events)
+        .env("PROXY_TEST_RESUME", &resume);
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| pending.run(&mut cmd, 1));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while fs::read(&events).unwrap().is_empty() {
+            assert!(
+                !child.is_finished() && Instant::now() < deadline,
+                "backend did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        case.bind("A");
+        assert_ne!(first, grant());
+        assert!(launchers == case.launchers());
+        let rebound = case.installed();
+        fs::write(resume, "").unwrap();
+        let (out, err) = child.join().unwrap();
+        assert!(
+            out.is_empty() && err.contains("configuration changed during proxy preparation"),
+            "{err}"
+        );
+        assert_eq!(fs::read(events).unwrap(), b"gpg\n");
+        assert!(rebound == case.installed());
+    });
+    case.invoke(&mut launch(), Ok("gpg\nA alias\n"));
+    assert!(!case.0.join("other").exists());
+}
+
+#[test]
 fn current_binding_reaches_synthetic_backend_and_target() {
     let case = Case::proxy();
     case.bind("A");

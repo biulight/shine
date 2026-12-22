@@ -1056,11 +1056,18 @@ mod tests {
         legacy_fixture(&config, &target, true).await;
         for dir in [&tools, &state] {
             let result = verified_command(&config, &target, "demo", true, async {
-                // Move the same files back under a different directory object.
+                // Windows can refuse to rename a directory containing an open
+                // executable. Move the files out first, retaining their identities.
                 let old = dir.with_extension("old");
-                fs::rename(dir, &old)?;
+                let holding = dir.with_extension("holding");
+                fs::create_dir(&holding)?;
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    fs::rename(entry.path(), holding.join(entry.file_name()))?;
+                }
+                fs::rename(dir, old)?;
                 fs::create_dir(dir)?;
-                for entry in fs::read_dir(old)? {
+                for entry in fs::read_dir(holding)? {
                     let entry = entry?;
                     fs::rename(entry.path(), dir.join(entry.file_name()))?;
                 }

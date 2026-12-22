@@ -1484,11 +1484,15 @@ fn f03_proxy_child_wait_does_not_hold_either_lock() {
     #[cfg(unix)]
     cmd.args(["-c", r#": > "$SIGNAL"; read -r gate; exit 0"#]);
     #[cfg(windows)]
-    cmd.args([
-        "/d",
-        "/c",
-        r#"echo ready>"%SIGNAL%" & set /p gate= & exit /b 0"#,
-    ]);
+    {
+        // The copied cmd.exe receives ordinary process arguments. Keep CMD
+        // quoting and redirection in a script, outside the argv encoder.
+        f.write(
+            "outside/wait.cmd",
+            "@echo off\r\necho ready>\"%SIGNAL%\"\r\nset /p gate=\r\nexit /b 0\r\n",
+        );
+        cmd.args(["/d", "/c", "wait.cmd"]);
+    }
     let signal = f.0.join("ready");
     let mut child = cmd
         .env("SIGNAL", &signal)

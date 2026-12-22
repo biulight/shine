@@ -112,6 +112,19 @@
    另列 Touch ID、手机、SSH/Broker、系统服务与受影响的特权操作，确认授权后在专用环境验成功、取消或拒绝及实际状态。
    未实测的外部能力保留缺口，实验能力例外需明确决定适用范围。
 
+### 代理执行与重绑
+
+先从两个项目和项目外调用同一入口，让另一个运行时占用 `SHINE_CONFIG_DIR`，并让 PATH 优先找到另一份同名目标。
+用两个有效安装互为对照。分别核对实际目标、取值来源和停用透传，查询和执行前后比对规则、记录与启动器。
+用户停用后按原参数重绑，要求 `grant_id` 更新，记录与新授权匹配，启动器及用户和项目停用状态保留。
+即使当前停用，换回旧记录也必须拒绝启动。恢复配套记录后再验正常透传和启用。
+
+在 Unix 和 Windows 上运行
+`cargo test --locked --target-dir target --all-features --test proxy_upgrade f17_installed_proxy`。
+[跨进程用例](../../../tests/support/proxy_history.rs)通过 Unix 脚本或 CMD 启动，在合成后端等待时由另一个 CLI
+按原参数重绑。旧调用必须明确报告配置变化，后端只调用一次，目标没有启动。新调用应到达原绑定目标。
+这项检查与[发布失败回滚及进程终止](../../../cli/src/env/proxy/publication.rs)分开记录。
+
 ### 两代 CLI 的隔离对照
 
 [代理升级测试](../../../tests/proxy_upgrade.rs)的常规用例只使用本次构建的 CLI。

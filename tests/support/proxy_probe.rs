@@ -11,6 +11,16 @@ fn main() {
         writeln!(log, "gpg").unwrap();
         assert!(env::args_os().any(|arg| arg == "--decrypt"));
         assert!(fs::read(env::args_os().next_back().unwrap()).unwrap() == b"a");
+        if let Some(resume) = env::var_os("PROXY_TEST_RESUME") {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !std::path::Path::new(&resume).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "rebind did not finish"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         if env::var_os("PROXY_TEST_FAIL").is_some() {
             std::process::exit(9);
         }

@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-22 — Confirm that Windows proxy tests reach the intended checkpoint
+
+Windows refused a directory rename before the [identity check](../../cli/src/env/proxy.rs)
+could run. Move the open files aside, replace the empty directory, then put the
+same files back. Require the directory-change diagnostic. For a
+[waiting child](../../tests/env_configuration.rs) using a renamed copy of CMD,
+put redirection in a batch file. Check the ready signal and both locks while
+stdin is still open. A setup failure proves neither refusal nor lock release.
+
 ## 2026-12-22 — Exercise the generated Fish function
 
 A Fish-compatible script passed when loaded directly, but its generated function
