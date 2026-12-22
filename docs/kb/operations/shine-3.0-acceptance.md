@@ -77,6 +77,14 @@
 - 上表的 F01、F08、F12、F14、F18 入口仅在 Unix 编译。逐项核对 Windows 等价路径及缺口，
   包括交互身份确认和双 App 日志。区分 [Shell 的两件套](../../../core/src/runtime/launcher.rs)
   （`.ps1`、`.cmd`）和[代理的三件套](../../../tests/support/proxy_matrix.rs)（另有无扩展名入口）。
+- 用两个隔离项目区分身份读取和生成。读取时核对后端收到的运行时路径和顺序。
+  生成时参照[相对输出回归](../../../tests/env_configuration.rs)
+  `f08_relative_identity_output_belongs_to_each_caller_and_hint_round_trips`，将同名 `--output` 写入各自调用目录，
+  回读提示中的 TOML 路径，确认指向各自新文件。重试不带 `--force` 时不得再次调用生成器。
+- Windows 经 SSH 使用 ConPTY 时，先确认子进程的标准输入和标准错误都连接到终端。
+  用 GPG 在前、age 在后的混合请求验证默认拒绝、管道输入和确认期间修改配置均无后端调用。
+  连续两次显式执行各确认一次，再用相同身份运行已绑定代理，待审时不得提示或启动目标。
+  换成绝对用户路径并移除项目旧设置后复验交付，分别记录版本探测、解密和目标启动次数。
 - 仅对满足 [ADR 0153](../decisions/0153-read-only-converged-upgrade.md) 的收敛升级要求只读返回。
   代理查询与普通执行保持安装证据不变。[显式重绑](../../../tests/env_configuration.rs)生成新 `grant_id`，
   核对配套记录和原有停用状态。[身份确认](../decisions/0199-age-identity-review.md)只在同次调用内有效。

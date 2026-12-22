@@ -3944,6 +3944,56 @@ fn fake_gpg(f: &Fixture) {
     fake_encryption_tools(f);
 }
 
+#[test]
+fn f08_relative_identity_output_belongs_to_each_caller_and_hint_round_trips() {
+    let f = Fixture::new();
+    fake_encryption_tools(&f);
+    let tool = |name: &str| {
+        f.0.join(format!("tools/{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    fs::rename(tool("age"), tool("age-keygen")).unwrap();
+    f.write("outside/shine.config.toml", "");
+    f.write("project/shine.config.toml", "");
+    f.write("state/identity.txt", "runtime decoy");
+    for (project, dir) in [(false, "outside"), (true, "project/child")] {
+        let init = || {
+            f.command(project)
+                .env("PATH", f.0.join("tools"))
+                .env("SHINE_TEST_ENCRYPT_LOG", "keygen")
+                .env("NO_COLOR", "1")
+                .args([
+                    "env",
+                    "secret",
+                    "identity",
+                    "init",
+                    "--output",
+                    "identity.txt",
+                ])
+                .output()
+                .unwrap()
+        };
+        let out = init();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let (_, hint) = text.split_once("Set age_identity = ").unwrap();
+        let (value, _) = hint.split_once(" in config.toml").unwrap();
+        let hint: toml::Value = toml::from_str(&format!("age_identity = {value}")).unwrap();
+        let path = Path::new(hint["age_identity"].as_str().unwrap());
+        let expected = f.0.join(dir).join("identity.txt");
+        assert_eq!(path, expected.canonicalize().unwrap());
+        let retry = init();
+        assert!(!retry.status.success(), "{retry:?}");
+        assert!(String::from_utf8_lossy(&retry.stderr).contains("already exists"));
+        assert_eq!(
+            fs::read_to_string(expected).unwrap(),
+            "# recipient: age1fixture\n"
+        );
+    }
+    assert_eq!(f.read("calls"), "keygen\nkeygen\n");
+    assert_eq!(f.read("state/identity.txt"), "runtime decoy");
+    assert!(!f.0.join("state/config.toml").exists());
+}
+
 fn fake_encryption_tools(f: &Fixture) {
     static PROBE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let probe = PROBE.get_or_init(|| {
@@ -3952,13 +4002,22 @@ fn fake_encryption_tools(f: &Fixture) {
         let binary = root.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
         fs::write(
             &source,
-            r#"
+            r##"
 use std::{env, fs, io::{self, Read, Write}, path::Path, thread, time::{Duration, Instant}};
 fn main() {
     if let Some(mode) = env::var_os("SHINE_TEST_ENCRYPT_LOG") {
         let tool = env::current_exe().unwrap();
         let dir = tool.parent().unwrap().parent().unwrap();
         let mut log = fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
+        if mode == "keygen" {
+            writeln!(log, "keygen").unwrap();
+            let args = env::args_os().skip(1).collect::<Vec<_>>();
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[0], "-o");
+            let mut output = fs::File::create_new(&args[1]).unwrap();
+            writeln!(output, "# recipient: age1fixture").unwrap();
+            return;
+        }
         if mode == "seal" {
             let name = tool.file_stem().unwrap().to_str().unwrap();
             let has = |flag: &str| env::args_os().any(|arg| arg == flag);
@@ -4005,7 +4064,7 @@ fn main() {
     }
     print!("fake-ciphertext");
 }
-"#,
+"##,
         )
         .unwrap();
         let out = Command::new("rustc")
