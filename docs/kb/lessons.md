@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## 2026-12-23 — Verify the Windows junction before testing a runtime switch
+
+CMD can parse the slash in a joined path such as `home/.shine` as a switch to
+`mklink`. Rebuild both [junction operands](../../tests/support/directory_link.rs)
+from native path components and compare the resolved directories. When an open
+descendant prevents a rename, switch the junction while the caller is waiting.
+Recreate it against the original directory as the positive control, then verify
+that a different directory prevents launch.
+
 ## 2026-12-22 — Confirm that Windows proxy tests reach the intended checkpoint
 
 Windows refused a directory rename before the [identity check](../../cli/src/env/proxy.rs)

@@ -56,7 +56,7 @@
 | F14 | 身份 0199 | [CLI](../../../tests/cli_dispatch.rs) `f14_review_binds_runtime_paths_once_before_tools_and_never_prompts_a_proxy` | 终端只确认本次，非交互和自动代理遇待审路径不调用后端 |
 | F15 | 来源 0195–0197 | [App](../../../core/src/runtime/app/execution_tests.rs) `logical_receipts_never_authorize_even_trusted_replacement_teardown` | 混合缓存保留用户文件和备份，换仓不转移信任，同源正常更新 |
 | F16 | 持久化 0220–0224 | [迁移](../../../cli/src/state.rs) `f16_migration_interrupt_and_retry_at_every_publication` | 双进程、超时、强制输出、自卸载及传输后复查原锁互斥，重试保留已提交编辑 |
-| F17 | 代理 0212、0218–0219 | [发布](../../../cli/src/env/proxy/publication.rs) `f17_proxy_killed_writer_and_fresh_reader` | 分开记录写入报错后的回滚与进程终止后的状态。失配不启动，显式重绑恢复，解密期间停用不得交付旧值 |
+| F17 | 代理 0212、0218–0219 | [发布](../../../cli/src/env/proxy/publication.rs) `f17_proxy_killed_writer_and_fresh_reader` | 分开记录写入报错后的回滚与进程终止后的状态。失配不解密、不启动，显式重绑恢复，解密期间停用不得交付旧值 |
 | F18 | 恢复 0225–0229 | [运行时](../../../tests/runtime_boundaries.rs) `f18_state_check_reports_both_app_journals_without_touching_evidence` | 分领域验证损坏、缺钥、用户编辑、回滚及清理，解除冲突后重新审批成功 |
 | F19 | 分发 0192 | [CLI](../../../tests/cli_dispatch.rs) `user_commands_ignore_broken_project_inputs_without_initializing_on_reads` | 按[命令入口](../../shine-3.0-prd.md#命令入口)查损坏项目、补全、保存后复查和恢复，无关读取不初始化 |
 | F20 | Shell 0205–0206 | [Live](../../../tests/live_bun_launch.rs) `stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer` | 双项目并发分别查共享文件和进程值。转换失败保留旧输出，发布后失败不撤销有效输出 |
@@ -132,6 +132,27 @@
 [跨进程用例](../../../tests/support/proxy_history.rs)通过 Unix 脚本或 CMD 启动，在合成后端等待时由另一个 CLI
 按原参数重绑。旧调用必须明确报告配置变化，后端只调用一次，目标没有启动。新调用应到达原绑定目标。
 这项检查与[发布失败回滚及进程终止](../../../cli/src/env/proxy/publication.rs)分开记录。
+在每个中断点用新进程读取授权，独立核对[模拟 GPG](../../../tests/support/proxy_probe.rs) 调用和目标启动回调。
+失配时两者都应为零。完整且启用的绑定及显式重绑后的正常调用各解密一次，停用透传不解密。
+
+### 并发写入和恢复
+
+- **配置写入。** 用两个独立 CLI 对同一项目写不同的键。让合成加密后端分别报告已收到输入，再轮换放行顺序。
+  先完成的编辑必须保留，持有旧快照的写入应拒绝并可重新执行。另用独立进程持有运行时锁直至超时，
+  核对锁文件身份、原持锁者的互斥和释放后的重试。首次创建项目配置时检查项目目录没有新增配置锁。
+- **封存。** [另一目录的同名源文件](../../../tests/env_configuration.rs)
+  `f16_seal_rejects_another_workspaces_active_lock_before_any_write` 有两段独立断言。
+  持锁时整批拒绝，第一份文件不变。释放后将该路径写成普通源文件，再检查整批结果。
+  单独选择该文件和通过工作区选择都应成功。在等待加密时换入字节相同的文件，旧调用必须拒绝，
+  两份原文都保留。重试后只更新新选择的文件。
+- **Live。** 用[两个真实启动器调用](../../../tests/live_bun_launch.rs)
+  `stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer`。
+  在第一个调用等待解密时让第二个发布并启动。分别让首次调用解密失败、找不到 Bun 和遇到运行时替换，
+  核对目标启动标记、返回状态、共享脚本内容及修改时间。Windows 用目录联接分别指回原目录和指向另一目录。
+- **恢复。** 在同一隔离运行时并置私有与普通 App 日志，分别测试损坏、密钥缺失及目标被编辑。
+  Windows 私有样本须使用仅当前用户可访问的受保护 ACL。目标被用户修改时核对
+  `app_recovery_user_modified` 和 `app_recovery_journal_preserved`，并对比日志、目标和备份。
+  首次批准只处理私有事务，普通事务需重新检查并另行批准。区分写入报错、终止进程和断电，分别记录已验证范围。
 
 ### 两代 CLI 的隔离对照
 

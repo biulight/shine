@@ -43,6 +43,7 @@ include = [
     "/presets/**",
     "/skills/**",
     "/tests/source_package.rs",
+    "/tests/support/proxy_probe.rs",
     "!**/node_modules/**",
     "!**/.DS_Store",
 ]

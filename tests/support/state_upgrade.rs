@@ -144,7 +144,15 @@ fn upgrade(old: Option<&Path>) {
         assert!(migrate(preview, 1).contains("shine app recover"));
         assert_eq!(upgrade_tree_state(&f.0), blocked);
     }
-    current(&["app", "recover", "--yes"], 1);
+    let conflict = current(&["app", "recover", "--yes"], 1);
+    assert!(
+        conflict.contains("app_recovery_user_modified"),
+        "{conflict}"
+    );
+    assert!(
+        conflict.contains("app_recovery_journal_preserved"),
+        "{conflict}"
+    );
     assert_eq!(fs::read(&journal).unwrap(), original);
     assert_eq!(fs::read(&dest).unwrap(), b"user change");
     fs::write(&dest, "owned").unwrap();

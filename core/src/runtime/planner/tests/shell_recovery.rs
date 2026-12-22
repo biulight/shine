@@ -656,6 +656,15 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
     assert!(plan.is_ready());
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     install_with_failing_receipt(&runtime, request, &approval).await;
+    // A failed journal read must not be attributed to a missing preset source.
+    runtime.host().fail_next_read(&shell_journal_path(&runtime));
+    assert_eq!(
+        recovery_checks(&runtime).await.shell,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::Evidence,
+        }
+    );
     assert_eq!(
         recovery_checks(&runtime).await.shell,
         RecoveryCheck::Incomplete {

@@ -284,19 +284,16 @@ async fn probe_enabled(root: &Path, legacy: bool, expected: Option<&str>) {
             assert!(
                 cmd.as_std()
                     .get_envs()
-                    .any(|(k, v)| k == "CHILD" && v == Some("synthetic".as_ref()))
+                    .any(|(k, v)| k == "CHILD" && v == Some("PRIVATE_CANARY_USER".as_ref()))
             );
             Ok(PathBuf::from(cmd.as_std().get_program()))
         },
     )
     .await;
     assert_eq!(starts, usize::from(expected.is_some()), "{result:?}");
-    #[cfg(unix)]
-    {
-        let calls = root.join("calls");
-        assert_eq!(fs::read_to_string(&calls).unwrap(), "gpg\n".repeat(starts));
-        fs::write(calls, "").unwrap();
-    }
+    let calls = root.join("calls");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "gpg\n".repeat(starts));
+    fs::write(calls, "").unwrap();
     match expected {
         Some(name) => assert_eq!(result.unwrap(), root.join(name)),
         None => assert!(result.is_err()),
@@ -322,6 +319,7 @@ async fn restart(root: &Path, kind: &str, point: usize, writes: usize) {
     if !legacy {
         assert!(probe(root, true).await.is_err());
     }
+    assert!(fs::read(root.join("calls")).unwrap().is_empty());
     let config = snapshot(root);
     let manifest = load_manifest(root).await.unwrap();
     let status = View::read(&config, true)
@@ -354,6 +352,7 @@ async fn restart(root: &Path, kind: &str, point: usize, writes: usize) {
     grant(root, "b.exe", |_, _| Ok(())).await.unwrap();
     probe_enabled(root, false, Some("b.exe")).await;
     assert_eq!(probe(root, false).await.unwrap(), root.join("b.exe"));
+    assert!(fs::read(root.join("calls")).unwrap().is_empty());
     uninstall_for_platform(&snapshot(root), "demo", true)
         .await
         .unwrap();
@@ -400,33 +399,37 @@ async fn f17_proxy_killed_writer_and_fresh_reader() {
         }
         return;
     }
+    // Compile once outside the writer roots. Both complete and interrupted
+    // installations must take the encrypted path on every platform.
+    let tools = crate::test_support::make_temp_dir("shine-f17-tools").await;
+    let backend = tools.join(format!("gpg{}", std::env::consts::EXE_SUFFIX));
+    let build = Process::new("rustc")
+        .args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/proxy_probe.rs"))
+        .arg("-o")
+        .arg(&backend)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
     for (case, (kind, writes)) in CASES.into_iter().enumerate() {
         for point in 0..=writes {
             let root = crate::test_support::make_temp_dir("shine-f17-kill")
                 .await
                 .canonicalize()
                 .unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let backend = root.join("gpg");
-                fs::write(
-                    &backend,
-                    "#!/bin/sh\necho gpg >> \"$HOME/calls\"\nprintf synthetic\n",
-                )
-                .unwrap();
-                fs::set_permissions(&backend, fs::Permissions::from_mode(0o700)).unwrap();
-                fs::write(root.join("calls"), "").unwrap();
-                fs::write(root.join("shine.config.toml"), "[env]\nTOKEN_SECRET='YQ=='").unwrap();
-            }
-            #[cfg(windows)]
-            fs::write(root.join("shine.config.toml"), "[env]\nTOKEN='synthetic'").unwrap();
+            fs::write(root.join("calls"), "").unwrap();
+            fs::write(root.join("shine.config.toml"), "[env]\nTOKEN_SECRET='YQ=='").unwrap();
             setup(&root, kind).await;
             let mut cmd = Process::new(std::env::current_exe().unwrap());
-            #[cfg(unix)]
-            cmd.env("PATH", &root).env("TMPDIR", &root);
             cmd.args(["--exact", TEST, "--nocapture"])
                 .current_dir(&root)
+                .env("PATH", &tools)
+                .env("TMPDIR", &root)
+                .env("TEMP", &root)
+                .env("TMP", &root)
+                .env("PROXY_TEST_EVENTS", root.join("calls"))
+                .env_remove("PROXY_TEST_RESUME")
+                .env_remove("PROXY_TEST_FAIL")
                 .env("SHINE_F17_CHILD", format!("{case}:{point}"))
                 .env("SHINE_CONFIG_DIR", &root)
                 .env_remove("SHINE_PRESETS")
@@ -457,4 +460,5 @@ async fn f17_proxy_killed_writer_and_fresh_reader() {
             fs::remove_dir_all(root).unwrap();
         }
     }
+    fs::remove_dir_all(tools).unwrap();
 }

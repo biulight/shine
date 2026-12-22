@@ -14492,20 +14492,9 @@ fn creation_preflight_errors_encode_paths_without_replacing_files_or_configurati
     assert!(!state.join("age").exists());
 }
 
-fn mirror_directory_link(target: &std::path::Path, link: &std::path::Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-    #[cfg(windows)]
-    {
-        let result = Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-    }
-}
+#[path = "support/directory_link.rs"]
+mod directory_link;
+use directory_link::link_directory as mirror_directory_link;
 
 #[cfg(unix)]
 #[test]

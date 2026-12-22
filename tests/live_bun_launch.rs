@@ -569,6 +569,10 @@ fn live_bun_receipt_is_read_after_operation_lock_is_acquired() {
 #[path = "support/runtime_swap.rs"]
 mod runtime_swap;
 
+#[cfg(windows)]
+#[path = "support/directory_link.rs"]
+mod directory_link;
+
 #[cfg(unix)]
 #[test]
 fn stage46_live_swap_blocks_publication_and_launch() {
@@ -776,13 +780,33 @@ fn f08_ordinary_and_live_bun_use_runtime_identity_for_project_ciphertext() {
 
 #[test]
 fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_peer() {
-    for (fail, swap) in [
-        (false, false),
-        (true, false),
-        #[cfg(unix)]
-        (false, true),
+    enum Outcome {
+        Success,
+        DecryptFailure,
+        MissingBun,
+        ReplacedRuntime,
+    }
+    for outcome in [
+        Outcome::Success,
+        Outcome::DecryptFailure,
+        Outcome::MissingBun,
+        Outcome::ReplacedRuntime,
     ] {
-        let f = Fixture::new(true);
+        let f = Fixture::with_root(true, |root, state| {
+            // Windows cannot rename the runtime with open descendants. Switch
+            // the junction independently of the handles held by the launcher.
+            #[cfg(windows)]
+            if matches!(outcome, Outcome::Success | Outcome::ReplacedRuntime) {
+                let original = root.join("original");
+                fs::rename(state, &original).unwrap();
+                let link = root.join("active");
+                directory_link::link_directory(&original, &link);
+                return link;
+            }
+            #[cfg(unix)]
+            let _ = root;
+            state
+        });
         let second = f.root.join("second");
         let rendered = f.state.join("rendered/shell/demo/run.ts");
         let user = f.state.join("shine.env.toml");
@@ -813,14 +837,14 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
         }
         a.env("PROBE_GATE", &f.root)
             .env("PROBE_BUN_STARTED", &started);
-        if fail {
+        if matches!(outcome, Outcome::DecryptFailure) {
             a.env("PROBE_FAIL", "1");
         }
         let first = wait_for_decryption(&f, &mut a);
         assert_eq!(fs::read_to_string(&rendered).unwrap(), "user-first\n");
         assert!(!started.exists());
         let before = fs::metadata(&rendered).unwrap().modified().unwrap();
-        let expected = if fail {
+        let expected = if matches!(outcome, Outcome::DecryptFailure | Outcome::MissingBun) {
             fs::write(&user, "VALUE='user-new'\n").unwrap();
             "user-new"
         } else {
@@ -828,16 +852,36 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
         };
         let peer = b.current_dir(second).output().unwrap();
         let published = fs::metadata(&rendered).unwrap().modified().unwrap();
-        if swap {
+        #[cfg(windows)]
+        if matches!(outcome, Outcome::Success | Outcome::ReplacedRuntime) {
+            let next = if matches!(outcome, Outcome::Success) {
+                f.root.join("original")
+            } else {
+                f.root.join("other")
+            };
+            fs::remove_dir(&f.state).unwrap();
+            directory_link::link_directory(&next, &f.state);
+        }
+        if matches!(outcome, Outcome::MissingBun) {
+            // B has already used Bun. Only A's final spawn should fail.
+            fs::remove_file(f.root.join("tools").join(executable("bun"))).unwrap();
+        }
+        if matches!(outcome, Outcome::ReplacedRuntime) {
             // The first caller has released both locks. It must not hand
             // its resolved values to a different installation's script.
+            #[cfg(unix)]
             fs::rename(&f.state, f.root.join("original")).unwrap();
             fs::create_dir_all(rendered.parent().unwrap()).unwrap();
             fs::write(&rendered, "different installation").unwrap();
         }
         fs::write(f.root.join("release"), "").unwrap();
         let result = first.wait_with_output().unwrap();
-        if swap {
+        let text = f.assert_ok(peer);
+        assert!(
+            text.contains("token=project-b") && text.contains(&format!("script={expected}")),
+            "{text}"
+        );
+        if matches!(outcome, Outcome::ReplacedRuntime) {
             assert!(!result.status.success() && !started.exists(), "{result:?}");
             assert!(
                 String::from_utf8_lossy(&result.stderr).contains("retry"),
@@ -850,17 +894,18 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
             );
             continue;
         }
-        let text = f.assert_ok(peer);
-        assert!(
-            text.contains("token=project-b") && text.contains(&format!("script={expected}")),
-            "{text}"
-        );
-        assert_eq!(started.exists(), !fail);
-        if fail {
+        assert_eq!(started.exists(), matches!(outcome, Outcome::Success));
+        if !matches!(outcome, Outcome::Success) {
             assert!(!result.status.success() && result.stdout.is_empty());
             let error = String::from_utf8_lossy(&result.stderr);
+            let message = if matches!(outcome, Outcome::MissingBun) {
+                assert_eq!(result.status.code(), Some(127), "{result:?}");
+                "Bun was not found"
+            } else {
+                "gpg decrypt failed"
+            };
             assert!(
-                error.contains("gpg decrypt failed")
+                error.contains(message)
                     && !error.contains("project-a")
                     && !error.contains("Y2lwaGVydGV4dA=="),
                 "{error}"
