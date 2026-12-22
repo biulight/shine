@@ -28,7 +28,11 @@ fn main() {
         );
         let mut expected = vec!["--", "--target", "--config-dir", "other", "", "a b"];
         if env::var_os("PROXY_TEST_PS").is_some() {
-            expected.extend(["quote\"value", "trailing\\", "slash\\\"quote"]);
+            if env::var_os("PROXY_TEST_LEGACY").is_some() {
+                expected = vec!["first", "--target", "--config-dir", "other", "a b"];
+            } else {
+                expected.extend(["quote\"value", "trailing\\", "slash\\\"quote"]);
+            }
         }
         assert_eq!(env::args().skip(1).collect::<Vec<_>>(), expected);
         std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
@@ -62,13 +66,17 @@ fn windows_route() -> &'static str {
         return "unexpected";
     }
     match (
+        env::var_os("PROXY_TEST_SINGLE").is_some(),
         env::var("VALUE").as_deref(),
         env::var("MIRROR").as_deref(),
         env::var("ENDPOINT").as_deref(),
     ) {
-        (Ok("PRIVATE_CANARY_USER"), Ok("PRIVATE_CANARY_USER"), Ok("user")) => "user",
-        (Ok("PRIVATE_CANARY_PROJECT"), Ok("PRIVATE_CANARY_PROJECT"), Ok("project")) => "project",
-        (Ok("parent"), Ok("original"), Ok("parent")) => "pass",
+        (false, Ok("PRIVATE_CANARY_USER"), Ok("PRIVATE_CANARY_USER"), Ok("user"))
+        | (true, Ok("PRIVATE_CANARY_USER"), Ok("original"), Ok("parent")) => "user",
+        (false, Ok("PRIVATE_CANARY_PROJECT"), Ok("PRIVATE_CANARY_PROJECT"), Ok("project"))
+        | (true, Ok("PRIVATE_CANARY_PROJECT"), Ok("original"), Ok("parent")) => "project",
+        (true, Ok("PRIVATE_CANARY_LEGACY"), Ok("original"), Ok("parent")) => "legacy",
+        (_, Ok("parent"), Ok("original"), Ok("parent")) => "pass",
         _ => "unexpected",
     }
 }

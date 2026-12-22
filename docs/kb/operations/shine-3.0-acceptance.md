@@ -97,7 +97,8 @@
 [代理升级测试](../../../tests/proxy_upgrade.rs)的常规用例只使用本次构建的 CLI。
 在原生 Windows 上执行
 `cargo test --locked --target-dir target --all-features --test proxy_upgrade -- history::windows:: --nocapture`，
-确认 [CMD、Windows PowerShell 5.1 和 PowerShell 7](../../../tests/support/proxy_windows.rs) 三项均运行。
+确认 [CMD、Windows PowerShell 5.1 和 PowerShell 7](../../../tests/support/proxy_windows.rs) 三项均运行，
+另核对三件套损坏、大小写冲突和运行时搬迁。
 测试要求 PATH 可定位 `pwsh.exe`。每项由当前 CLI 安装代理，再由对应 Shell 执行生成的脚本和当前 `shine.exe`。
 对照项目内外取值、停用透传、失败时的调用次数，以及三件套缺失或被占用后恢复的行为。
 合成后端和原生目标用于核对参数、字节流与退出码，真实解密和跨版本执行另验。
@@ -113,14 +114,26 @@ Windows 上若已用早期 `next` 安装 `bound-v1` 代理，先检查生成的 
 
 回到当前源码目录，单次设置 `SHINE_TEST_V2142` 为该平台旧程序的绝对路径，执行
 `cargo test --locked --target-dir target --all-features --test proxy_upgrade -- --include-ignored --nocapture`。
-临时目录的祖先不能包含项目或 Workspace 定义。对照两代程序从同一运行时和项目读到的值，
+临时目录的祖先不能包含项目或 Workspace 定义。Windows 跨版对照使用纯 ASCII 临时根目录，
+避免旧脚本的解码差异改变所选运行时。对照两代程序从同一运行时和项目读到的值，
 并将输出的两份程序摘要与构建记录核对。
 
 [历史安装样本](../../../tests/support/proxy_history.rs)在各自的临时目录用旧程序生成规则、安装记录和启动器。
 H01–H02 对照用户启用与停用，H03–H04 在相同新绑定下比较旧项目普通映射与别名映射的停用转换。
 H05–H06 对照同名项目重装和仅项目安装。H07 保留旧 overlay 声明，在重绑后检查回退限制和完整项目值。
-配置输入和[后端与目标程序](../../../tests/support/proxy_probe.rs)均为合成样本。测试直接调用两代 CLI 的执行入口，
+配置输入和[后端与目标程序](../../../tests/support/proxy_probe.rs)均为合成样本。H01–H07 直接调用两代 CLI 的执行入口，
 检查调用顺序及文件变化，无法证明真实解密或 Windows 脚本的执行结果。
+
+在原生 Windows 上，上述含忽略项的命令还会运行[跨版脚本矩阵](../../../tests/support/proxy_matrix.rs)。
+在同一路径先用旧程序安装，再用当前程序重绑。分别选择 CLI、启动器和用户规则与记录，
+按 [POSIX 对照](shine-3.0-baseline.md#阶段-6-的代理降级对照)的十个场景核对每种 Shell 的 80 次调用。
+错代、目标失配和迁移中途的文件组合由测试构造。单独核对有迁移记录时的显式修复，
+进程终止仍用 F17 的写入检查点。旧 PowerShell 脚本按两代 Shell 共有的参数能力对照，
+空参数及引号保真由当前脚本单验。
+
+对照同一中文目标路径时，旧 CMD 脚本在代码页 437 下会找不到目标，65001 可用。
+旧 PowerShell 脚本没有 UTF-8 BOM，Windows PowerShell 5.1 按系统默认编码读取，
+代码页 936 下会找不到目标。PowerShell 7 和重绑后的当前脚本应正确启动。
 
 ## 证据与放行
 

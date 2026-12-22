@@ -1,4 +1,4 @@
-//! Current installer → installed Windows script → current CLI → native target.
+//! Installed Windows script → selected CLI → native target.
 use super::{CURRENT, Case, PROJECT, USER};
 use std::{
     env, fs,
@@ -7,6 +7,9 @@ use std::{
     process::Command,
 };
 
+#[path = "proxy_matrix.rs"]
+mod matrix;
+
 const INPUT: &[u8] = b"input\0\xfe\r\n";
 const FULL: &str = "[env]\nTOKEN='PRIVATE_CANARY_PROJECT'\nURL='project'\n";
 
@@ -14,6 +17,7 @@ const FULL: &str = "[env]\nTOKEN='PRIVATE_CANARY_PROJECT'\nURL='project'\n";
 enum Expected {
     Target(&'static str),
     Refusal(&'static str),
+    UnknownEntry,
     BackendFailure,
 }
 use Expected::*;
@@ -21,6 +25,7 @@ use Expected::*;
 #[derive(Clone, Copy, Debug)]
 enum Shell {
     Cmd,
+    CmdPage(u16),
     PowerShell51,
     Pwsh,
 }
@@ -31,11 +36,17 @@ impl Shell {
         let cwd = case.0.join(if project { "project" } else { "outside" });
         let bin = case.0.join("runtime/bin");
         let mut cmd = match self {
-            Self::Cmd => {
+            Self::Cmd | Self::CmdPage(_) => {
                 let mut cmd = case.cli(&system.join("cmd.exe"), project);
                 cmd.creation_flags(0x08000000) // CREATE_NO_WINDOW
-                    .args(["/D", "/V:OFF", "/C"])
-                    .raw_arg(r#"DeMo.cmd -- --target --config-dir other "" "a b""#);
+                    .args(["/D", "/V:OFF", "/C"]);
+                if let Self::CmdPage(page) = self {
+                    // Do not let chcp consume the caller's input stream.
+                    cmd.raw_arg(format!(
+                        r#"@"%SystemRoot%\System32\chcp.com" {page} <nul >nul &&"#
+                    ));
+                }
+                cmd.raw_arg(r#"DeMo.cmd -- --target --config-dir other "" "a b""#);
                 cmd
             }
             Self::PowerShell51 | Self::Pwsh => {
@@ -55,7 +66,11 @@ impl Shell {
                 case.write("entry.ps1", r#"$ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -ne [int]$env:PROXY_TEST_PS) { exit 52 }
 if ($env:PROXY_TEST_PS -eq '5' -and $PSVersionTable.PSVersion.Minor -ne 1) { exit 53 }
-& $env:PROXY_SHIM '--' '--target' '--config-dir' 'other' '' 'a b' 'quote"value' 'trailing\' 'slash\"quote'
+if ($env:PROXY_TEST_LEGACY) {
+    & $env:PROXY_SHIM 'first' '--target' '--config-dir' 'other' 'a b'
+} else {
+    & $env:PROXY_SHIM '--' '--target' '--config-dir' 'other' '' 'a b' 'quote"value' 'trailing\' 'slash\"quote'
+}
 exit $LASTEXITCODE
 "#);
                 let mut cmd = case.cli(&exe, project);
@@ -89,11 +104,15 @@ exit $LASTEXITCODE
     }
 
     fn execute(self, case: &Case, project: bool, outcome: Expected) {
+        self.run_script(case, self.command(case, project), outcome);
+    }
+
+    fn run_script(self, case: &Case, mut cmd: Command, outcome: Expected) {
         eprintln!("{self:?} expected {outcome:?}");
-        let mut cmd = self.command(case, project);
         let (status, events, refusal) = match outcome {
             Target(events) => (37, events, None),
             Refusal(reason) => (1, "", Some(reason)),
+            UnknownEntry => (2, "", Some("unrecognized subcommand '__launch'")),
             BackendFailure => {
                 cmd.env("PROXY_TEST_FAIL", "1");
                 (1, "gpg\n", Some("gpg decrypt failed"))
