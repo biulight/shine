@@ -135,6 +135,26 @@ H05–H06 对照同名项目重装和仅项目安装。H07 保留旧 overlay 声
 旧 PowerShell 脚本没有 UTF-8 BOM，Windows PowerShell 5.1 按系统默认编码读取，
 代码页 936 下会找不到目标。PowerShell 7 和重绑后的当前脚本应正确启动。
 
+### 旧版 App、Shell 与来源切换
+
+沿用上节核对过的 `SHINE_TEST_V2142` 和[隔离目录](../../../tests/support/upgrade_case.rs)。
+H10 核对 [mise.toml](../../../mise.toml) 固定的 Bun 版本。让 PATH 首先找到实际程序，
+避免复制依赖外部环境的转发脚本。Windows 上 H10 执行旧脚本前要求临时根目录为纯 ASCII。
+执行 `cargo test --locked --target-dir target --all-features --test installation_upgrade -- --ignored --nocapture`。
+[安装样本](../../../tests/installation_upgrade.rs)使用最小本地来源，由旧 CLI 写入安装记录、备份、快照和启动器。
+H10 实际运行样本中的 Bun 和 Native 脚本。仅对这些临时来源授予信任。
+
+- H08 在旧 App 来源离线后核对用户修改保护。目标恢复为受管内容后，再卸载并比对原始备份。
+- H09 分开验证两条路径。旧快照没有完整目录摘要，卸载可移除启动器并保留未核实的目录。
+  重新安装前先核对来源并移开旧快照，分别检查新版本信任和安装审批，验证新快照可在来源离线后清理。
+- H10 对照普通 Bun、模板 Live Bun 和模板 Native。检查隐式来源的开发信任、升级审批及启动器格式，
+  在干扰运行时下分别核对共享渲染与进程输入。用旧 CLI 确认新版记录在渲染前被拒绝。
+- H11 用旧 CLI 保存用户来源并安装项目选中的文件。旧项目字段由样本提供。
+  对照迁移预演、应用和重试，检查调用级覆盖、用户来源和自定义运行时的优先级，保留用户文件及备份。
+
+这些样本与 [F18 的合成恢复事务](../../../tests/support/state_upgrade.rs)分别运行。
+来源切换使用本地目录，托管 Git 换仓、真实解密及整套降级另验。
+
 ## 证据与放行
 
 每例隔离 HOME、平台配置目录、运行时、工具及 PATH，清除无关覆盖，分别限制项目和 Workspace 的向上发现。

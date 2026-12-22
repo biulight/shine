@@ -76,13 +76,6 @@ impl Case {
         self.0.join(dir).join(format!("demo{EXE_SUFFIX}"))
     }
 
-    fn table(&self, name: &str) -> toml::Table {
-        fs::read_to_string(self.0.join(name))
-            .unwrap()
-            .parse()
-            .unwrap()
-    }
-
     fn cli(&self, binary: &Path, project: bool) -> Command {
         let mut cmd = self.command(binary, project);
         cmd.env("PROXY_TEST_EVENTS", self.0.join("events"));
