@@ -845,7 +845,8 @@ entries are never removed.
 Every mutating or dry-run Shell lifecycle entry loads `shell-manifest.toml` before extraction,
 snapshot, render, launcher, receipt, or profile work. Normalize supported schemas in memory.
 Read-only status/update preserves the file. Mutations write v2 unless a
-`runtime-bound-v1` or `live-bun-v3` entry requires v3. Self removal computes the expected empty receipt with the same encoder.
+`runtime-bound-v1`, `live-bun-v3` or `windows-bun-utf8-v1` entry requires v3.
+Self removal computes the expected empty receipt with the same encoder.
 Reject future versions before mutation. The Shell adapter emits one `shell/<category>/<command>` outcome per installed or
 selected command. Read-only update maps typed row changes to `pending` plus write-preview effects;
 foreign launcher ownership is `conflict`, not pending, and upgrade preserves that launcher and its
@@ -877,7 +878,9 @@ the returned path in the calling session. Native links are sourced directly.
 Both Bun routes reject reserved mapping targets before
 value resolution, including aliases and Windows case variants.
 
-A `live-bun-v2` or `live-bun-v3` launcher binds its absolute installation root and calls hidden `__shell-launch`
+Windows Bun commands with non-ASCII paths or names use
+[`windows-bun-utf8-v1`](../decisions/0231-windows-shell-unicode-paths.md) with the same dispatch rules.
+A transformed Live Bun launcher binds its absolute installation root and calls hidden `__shell-launch`
 once. CLI loads the user Env layers and captures a check of their inputs.
 `prepare_live_bun_launch` uses the shared renderer and returns only the script path,
 dependency enum and env specs from that receipt. Core releases both locks and CLI drops the

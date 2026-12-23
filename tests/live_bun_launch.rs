@@ -1073,6 +1073,156 @@ fn live_bun_accepts_inherited_terminal_input() {
 }
 
 #[cfg(windows)]
+fn unicode_state(root: &Path, state: PathBuf) -> PathBuf {
+    let moved = root.join("新 state Ω & %PROBE_EXPAND% !").join(".shine");
+    fs::create_dir(moved.parent().unwrap()).unwrap();
+    fs::rename(state, &moved).unwrap();
+    moved
+}
+
+#[cfg(windows)]
+fn unicode_bun(live: bool, env: bool) -> Fixture {
+    let f = Fixture::with_root(env, |root, state| {
+        if !live {
+            let config = state.join("config.toml");
+            fs::write(
+                &config,
+                fs::read_to_string(&config)
+                    .unwrap()
+                    .replace("'live'", "'snapshot'"),
+            )
+            .unwrap();
+        }
+        unicode_state(root, state)
+    });
+    let manifest = fs::read_to_string(f.state.join("shell-manifest.toml")).unwrap();
+    assert!(manifest.contains("windows-bun-utf8-v1"));
+    fs::copy(f.state.join("bin/run.cmd"), f.root.join("entry.cmd")).unwrap();
+    f
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_bun_cmd_reports_missing_dependencies() {
+    use std::os::windows::process::CommandExt;
+
+    let f = unicode_bun(false, true);
+    let tools = f.root.join("tools");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let path = std::env::join_paths([&tools, &system]).unwrap();
+    for (binary, name) in [("bun.exe", "Bun"), ("shine.exe", "shine")] {
+        fs::rename(tools.join(binary), tools.join("hidden")).unwrap();
+        let out = f
+            .command(Path::new("cmd.exe"))
+            .creation_flags(0x08000000)
+            .env("PATH", &path)
+            .args(["/D", "/C", r"..\entry.cmd"])
+            .output()
+            .unwrap();
+        fs::rename(tools.join("hidden"), tools.join(binary)).unwrap();
+        assert_eq!(out.status.code(), Some(127), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("{name} was not found")),
+            "{out:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_bun_cmd_restores_distinct_console_pages() {
+    use std::os::windows::process::CommandExt;
+
+    let f = unicode_bun(false, false);
+    let ps = r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command"#;
+    for (input, output) in [(936, 65001), (65001, 936)] {
+        // Use fresh readers before and after CALL. chcp alone only reports the input page.
+        let check = format!(
+            "{ps} \"if ([Console]::InputEncoding.CodePage -ne {input} -or [Console]::OutputEncoding.CodePage -ne {output}) {{ exit 90 }}\" || exit /b 90"
+        );
+        fs::write(f.root.join("split.cmd"), format!(
+            "@echo off\r\n\
+             {ps} \"[Console]::InputEncoding=[Text.Encoding]::GetEncoding({input}); [Console]::OutputEncoding=[Text.Encoding]::GetEncoding({output})\" || exit /b 89\r\n\
+             {check}\r\ncall ..\\entry.cmd\r\nset \"rc=%errorlevel%\"\r\n{check}\r\nexit /b %rc%\r\n"
+        )).unwrap();
+        let out = f
+            .command(Path::new("cmd.exe"))
+            .creation_flags(0x08000000)
+            .env("PROBE_ROOT", "1")
+            .env("PROBE_EXIT", "29")
+            .args(["/D", "/V:OFF", "/C", r"..\split.cmd"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(29), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(&format!("root={}", f.state.display()))
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_bun_cmd_preserves_unicode_paths_arguments_and_caller_page() {
+    use std::os::windows::process::CommandExt;
+
+    for (live, env) in [(true, true), (false, true), (false, false)] {
+        let f = unicode_bun(live, env);
+        for page in [936, 65001] {
+            for call in [false, true] {
+                let invocation = r#"..\entry.cmd "" "--" "two words""#;
+                let runner = if call {
+                    fs::write(f.root.join("driver.cmd"), format!(
+                        "@echo off\r\ncall {invocation}\r\nset \"rc=%errorlevel%\"\r\nchcp >..\\page.txt\r\nexit /b %rc%\r\n"
+                    )).unwrap();
+                    r"..\driver.cmd"
+                } else {
+                    invocation
+                };
+                let out = f
+                    .command(Path::new("cmd.exe"))
+                    .creation_flags(0x08000000)
+                    .env("PROBE_ROOT", "1")
+                    .env("PROBE_EXIT", "29")
+                    .args(["/D", "/V:OFF", "/C"])
+                    .raw_arg(format!("chcp {page} <nul >nul && {runner}"))
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(29), "{out:?}");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("probe stderr"));
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    text.contains(&format!("root={}", f.state.display())),
+                    "{text}"
+                );
+                assert!(text.contains(if env {
+                    "token=override"
+                } else {
+                    "token=inherited-wrong"
+                }));
+                assert_eq!(
+                    text.lines()
+                        .filter_map(|l| l.strip_prefix("arg="))
+                        .collect::<Vec<_>>(),
+                    ["", "2d2d", "74776f20776f726473"]
+                );
+                if call {
+                    let actual = fs::read(f.root.join("page.txt")).unwrap();
+                    assert!(
+                        String::from_utf8_lossy(&actual)
+                            .trim()
+                            .ends_with(&page.to_string())
+                    );
+                }
+            }
+        }
+        if !env {
+            assert!(!f.root.join("shine.log").exists());
+        }
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn live_bun_powershell_launcher_executes_with_literal_state_path() {
     let fixture = Fixture::new(true);

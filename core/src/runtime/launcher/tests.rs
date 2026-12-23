@@ -94,6 +94,39 @@ async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_prote
 }
 
 #[test]
+fn utf8_bun_cmd_keeps_the_literal_owner_and_separate_historical_templates() {
+    let root = Path::new(r"C:\新 state %TMP% Ω");
+    let source = root.join("installed/shell/demo/run.ts");
+    let mut spec = bun_spec(&source, "run");
+    let old = cmd_shim_content(
+        &source,
+        spec.runtime,
+        "run",
+        spec.bun_dependencies,
+        &[],
+        None,
+        Some(root),
+    );
+    let direct = cmd_utf8_bun_content(&spec, root);
+    assert_eq!(
+        shim_target_from_content(&old),
+        shim_target_from_content(&direct)
+    );
+    assert!(!old.contains("chcp") && old.contains("bun --no-install"));
+    assert!(direct.contains("%%TMP%%") && !direct.contains("where shine"));
+    spec.render_target = Some("shell/demo/run".into());
+    let live = cmd_utf8_bun_content(&spec, root);
+    let previous = cmd_live_bun_launch_content(&source, root, "shell/demo/run");
+    assert_eq!(
+        shim_target_from_content(&previous),
+        shim_target_from_content(&live)
+    );
+    assert!(!previous.contains("chcp"));
+    assert_eq!(live.matches("__shell-launch").count(), 1);
+    assert!(!live.contains("__shell-render"));
+}
+
+#[test]
 fn native_cmd_paths_preserve_apostrophes_and_legacy_reconstruction() {
     for source in [
         r"C:\Users\O'Connor\.shine\presets\shell\demo\run.ps1",

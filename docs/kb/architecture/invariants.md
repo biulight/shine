@@ -1599,7 +1599,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   target recorded in `shell-manifest.toml`; the renderer writes only below `rendered_dir`, stores
   no env values in the manifest, uses atomic replacement, and fails rather than executing stale
   output after a transform error.
-- **Launcher format and root are validated together.** Both `runtime-bound-v1` and `live-bun-v3` require
+- **Launcher format and root are validated together.** `runtime-bound-v1`, `live-bun-v3` and
+  [`windows-bun-utf8-v1`](../decisions/0231-windows-shell-unicode-paths.md) require
   schema 3. Preserve legacy bytes, require an absolute binding without parent components,
   and keep alias equivalence for invocation separate from resource deletion. Resolve
   parent traversals in the recorded Live Bun source root independently of the installation
@@ -1615,8 +1616,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   require an exact launcher and a unique sourced Native Live receipt before returning a
   rendered path. Never fall back to previously rendered bytes on failure.
 - **Single-process Live Bun launch is receipt-bound.** Shell receipts since schema 2 record
-  `live-bun-v2` (v3 on new Windows deliveries) and an explicit installation root only for
-  transformed, nonsourced Live Bun commands.
+  `live-bun-v2` or `live-bun-v3` with an explicit root only for transformed, nonsourced Live Bun.
+  The Windows UTF-8 format also covers ordinary Bun. Only transformed Live uses the single-process entry.
   Legacy receipts reconstruct the exact old templates. Format/root affect Plan and Action receipt
   identity, update, uninstall and recovery; old receipt readers reject new journal fields.
   CLI drops the runtime before resolving declared execution inputs, with no workspace or

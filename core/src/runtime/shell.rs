@@ -1635,7 +1635,9 @@ impl ShellManifest {
         for entry in &self.entries {
             if matches!(
                 receipt_configuration(entry)?.format,
-                LauncherFormat::RuntimeBoundV1 { .. } | LauncherFormat::LiveBunV3 { .. }
+                LauncherFormat::RuntimeBoundV1 { .. }
+                    | LauncherFormat::LiveBunV3 { .. }
+                    | LauncherFormat::WindowsUtf8Bun { .. }
             ) {
                 version = SHELL_MANIFEST_SCHEMA_VERSION;
             }

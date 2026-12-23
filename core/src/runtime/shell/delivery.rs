@@ -118,14 +118,24 @@ impl<H> CoreRuntime<H> {
         let render_live = self.context().is_external_presets
             && self.context().external_shell_mode == ExternalShellMode::Live
             && !layout.transforms.is_empty();
-        let binding = || {
-            self.context()
-                .launcher_root
-                .as_ref()
-                .unwrap_or(&self.context().shine_dir)
-                .clone()
-        };
+        let root = self
+            .context()
+            .launcher_root
+            .as_ref()
+            .unwrap_or(&self.context().shine_dir);
+        let binding = || root.clone();
         let format = match file.runtime {
+            LinkRuntime::Bun
+                if cfg!(windows)
+                    && (!root.as_os_str().is_ascii()
+                        || !layout.effective_source().as_os_str().is_ascii()
+                        || !category.is_ascii()
+                        || !file.command_name.is_ascii()) =>
+            {
+                LauncherFormat::WindowsUtf8Bun {
+                    config_dir: binding(),
+                }
+            }
             LinkRuntime::Bun if render_live && cfg!(windows) => LauncherFormat::LiveBunV3 {
                 config_dir: binding(),
             },

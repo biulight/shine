@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## Windows Shell paths need a full startup test
+
+Run the [installed launchers](../../tests/live_bun_launch.rs) under CMD 936 and 65001,
+both directly and through a batch caller. Check the child's arguments, streams and
+status. Check input and output code pages separately in a private console, including
+initially different pages. The environment proxy uses a different protocol.
+
 ## 2026-12-23 — Verify the Windows junction before testing a runtime switch
 
 CMD can parse the slash in a joined path such as `home/.shine` as a switch to

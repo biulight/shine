@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub const RUNTIME_BOUND_LAUNCHER_FORMAT: &str = "runtime-bound-v1";
 pub const LIVE_BUN_LAUNCHER_FORMAT: &str = "live-bun-v2";
 pub const WINDOWS_LIVE_BUN_FORMAT: &str = "live-bun-v3";
+const WINDOWS_UTF8_BUN_FORMAT: &str = "windows-bun-utf8-v1";
 pub const NATIVE_CMD_LAUNCHER_FORMAT: &str = "native-cmd-v2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +28,7 @@ pub enum LauncherFormat {
     NativeCmdV2,
     LiveBunV2 { config_dir: PathBuf },
     LiveBunV3 { config_dir: PathBuf },
+    WindowsUtf8Bun { config_dir: PathBuf },
     RuntimeBoundV1 { config_dir: PathBuf },
 }
 impl LauncherFormat {
@@ -35,6 +37,7 @@ impl LauncherFormat {
             Self::Legacy | Self::NativeCmdV2 => None,
             Self::LiveBunV2 { config_dir }
             | Self::LiveBunV3 { config_dir }
+            | Self::WindowsUtf8Bun { config_dir }
             | Self::RuntimeBoundV1 { config_dir } => Some(config_dir),
         }
     }
@@ -46,6 +49,7 @@ impl LauncherFormat {
             Self::RuntimeBoundV1 { .. } => Some(RUNTIME_BOUND_LAUNCHER_FORMAT),
             Self::LiveBunV2 { .. } => Some(LIVE_BUN_LAUNCHER_FORMAT),
             Self::LiveBunV3 { .. } => Some(WINDOWS_LIVE_BUN_FORMAT),
+            Self::WindowsUtf8Bun { .. } => Some(WINDOWS_UTF8_BUN_FORMAT),
         }
     }
 }
@@ -116,6 +120,15 @@ impl<'a> ShellReceiptConfiguration<'a> {
                     LauncherFormat::LiveBunV3 { config_dir }
                 } else {
                     LauncherFormat::LiveBunV2 { config_dir }
+                }
+            }
+            (Some(WINDOWS_UTF8_BUN_FORMAT), Some(config_dir))
+                if valid_root(config_dir)
+                    && runtime == ReceiptRuntime::Bun
+                    && !self.needs_source =>
+            {
+                LauncherFormat::WindowsUtf8Bun {
+                    config_dir: config_dir.to_owned(),
                 }
             }
             (Some(RUNTIME_BOUND_LAUNCHER_FORMAT), Some(config_dir))

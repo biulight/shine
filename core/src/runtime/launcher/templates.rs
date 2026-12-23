@@ -187,6 +187,60 @@ fn powershell_bun_process(
 }
 
 #[cfg(any(not(unix), test))]
+pub(super) fn cmd_utf8_bun_content(spec: &LinkSpec, config: &Path) -> String {
+    // Read only the installation literals as UTF-8. Restore the original page
+    // before expanding argv or starting any application. Never read caller stdin.
+    let source = windows_native_path(&spec.source);
+    let root = windows_native_path(config).replace('%', "%%");
+    let target = spec
+        .render_target
+        .as_deref()
+        .unwrap_or(&source)
+        .replace('%', "%%");
+    let install = spec.bun_dependencies.install_arg();
+    let launch = if spec.render_target.is_some() {
+        "shine --config-dir \"%_shine_root%\" __shell-launch \"%_shine_target%\" -- %*".to_owned()
+    } else if spec.env.is_empty() {
+        format!("set \"SHINE_CONFIG_DIR=%_shine_root%\" & bun {install} \"%_shine_target%\" %*")
+    } else {
+        let args = spec
+            .env
+            .iter()
+            .map(|s| format!("--with {s}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "shine --config-dir \"%_shine_root%\" env run --no-workspace {args} -- bun {install} \"%_shine_target%\" %*"
+        )
+    };
+    let mut cmd = format!(
+        "@echo off\r\ngoto :shine_launch\r\nREM shine-managed\r\nREM shine-target: {source}\r\n:shine_launch\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+    );
+    if spec.render_target.is_none() {
+        cmd.push_str("where bun >nul 2>nul || (echo shine: Bun was not found on PATH. 1>&2 & exit /b 127)\r\n");
+    }
+    if spec.render_target.is_some() || !spec.env.is_empty() {
+        cmd.push_str("where shine >nul 2>nul || (echo shine: shine was not found on PATH. 1>&2 & exit /b 127)\r\n");
+    }
+    // chcp reports the input page but writes both. CMD decodes the batch
+    // file using the output page, which can differ in an inherited console.
+    cmd.push_str(&format!(
+        "setlocal EnableExtensions\r\nset \"_shine_out=\"\r\n\
+         set \"_shine_ps=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"\r\n\
+         for /f \"tokens=1,2\" %%I in ('\"\"%_shine_ps%\" -NoProfile -NonInteractive -Command \"[string][Console]::InputEncoding.CodePage + [char]32 + [Console]::OutputEncoding.CodePage\" <nul\"') do (set \"_shine_in=%%I\"& set \"_shine_out=%%J\")\r\n\
+         if not defined _shine_out (echo shine: cannot read console code pages. 1>&2 & exit /b 1)\r\n\
+         if not \"%_shine_out%\"==\"65001\" \"%SystemRoot%\\System32\\chcp.com\" 65001 <nul >nul || exit /b 1\r\n\
+         set \"_shine_root={root}\"\r\nset \"_shine_target={target}\"\r\n\
+         if not \"%_shine_out%\"==\"65001\" (\r\n\
+         \"%SystemRoot%\\System32\\chcp.com\" %_shine_in% <nul >nul || exit /b 1\r\n\
+         if not \"%_shine_in%\"==\"%_shine_out%\" \"%_shine_ps%\" -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(%_shine_out%)\" <nul || exit /b 1\r\n\
+         )\r\n\
+         endlocal & {launch}\r\n"
+    ));
+    cmd
+}
+
+#[cfg(any(not(unix), test))]
 pub(super) fn cmd_live_bun_launch_content(source: &Path, config: &Path, target: &str) -> String {
     // Percent signs in batch-file literals need doubling; delayed expansion
     // must be off so literal exclamation marks survive. User argv stays %*.

@@ -116,8 +116,13 @@ pub(crate) fn prepare_launcher_resources(
 ) -> Vec<PreparedLauncherResource> {
     let link_path = command_path_for_name(bin_dir, &spec.link_name);
     let (binding, live_bun) = match &spec.format {
+        LauncherFormat::WindowsUtf8Bun { config_dir } if spec.render_target.is_none() => {
+            (Some(config_dir.as_path()), None)
+        }
         LauncherFormat::RuntimeBoundV1 { config_dir } => (Some(config_dir.as_path()), None),
-        LauncherFormat::LiveBunV2 { config_dir } | LauncherFormat::LiveBunV3 { config_dir } => (
+        LauncherFormat::LiveBunV2 { config_dir }
+        | LauncherFormat::LiveBunV3 { config_dir }
+        | LauncherFormat::WindowsUtf8Bun { config_dir } => (
             None,
             spec.render_target
                 .as_deref()
@@ -170,7 +175,7 @@ pub(crate) fn prepare_launcher_resources(
                 &spec.source,
                 config,
                 target,
-                matches!(spec.format, LauncherFormat::LiveBunV3 { .. }),
+                !matches!(spec.format, LauncherFormat::LiveBunV2 { .. }),
             )
         } else {
             powershell_shim_content(
@@ -183,7 +188,9 @@ pub(crate) fn prepare_launcher_resources(
                 binding,
             )
         };
-        let cmd = if let Some((config, target)) = live_bun {
+        let cmd = if let LauncherFormat::WindowsUtf8Bun { config_dir } = &spec.format {
+            cmd_utf8_bun_content(spec, config_dir)
+        } else if let Some((config, target)) = live_bun {
             cmd_live_bun_launch_content(&spec.source, config, target)
         } else {
             let content = cmd_shim_content(
