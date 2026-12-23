@@ -74,12 +74,11 @@ impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
             let versions = profiles
                 .entry(managed_shell_profile_path(&ctx.shine_dir, shell))
                 .or_default();
-            versions.push(profile_for_commands(
-                shell,
-                &ctx.bin_dir,
-                &ctx.home_dir,
-                &commands,
-            ));
+            let profile = profile_for_commands(shell, &ctx.bin_dir, &ctx.home_dir, &commands);
+            if let Some(previous) = profile.strip_prefix('\u{feff}') {
+                versions.push(previous.to_owned());
+            }
+            versions.push(profile);
             if shell == ShellType::Fish && commands.values().any(Option::is_some) {
                 // Older Fish profiles sourced the launcher even for transformed Live scripts.
                 let names = commands.keys().cloned().collect::<Vec<_>>();
@@ -166,6 +165,11 @@ end"#));
     if let Some(completion) = completion_registration_snippet(shell) {
         body.push_str(completion);
     }
+    // Windows PowerShell 5.1 reads a BOM-less script in the system code page.
+    // This file belongs entirely to Shine, unlike the user's startup file.
+    if shell == ShellType::PowerShell && !body.is_ascii() {
+        body.insert(0, '\u{feff}');
+    }
     format!("{body}\n")
 }
 
@@ -187,7 +191,9 @@ pub(super) fn is_legacy_inline_loader(
     [bin_dir, &default_bin].into_iter().any(|bin| {
         [commands, &[]].into_iter().any(|commands| {
             let generated = managed_profile_snippet(shell, bin, home, commands);
-            let generated = generated.trim_end_matches('\n');
+            let generated = generated
+                .trim_start_matches('\u{feff}')
+                .trim_end_matches('\n');
             body == generated
                 || completion_registration_snippet(shell)
                     .and_then(|suffix| generated.strip_suffix(suffix))
@@ -216,6 +222,34 @@ pub fn supports_completion_registration(shell: ShellType) -> bool {
 }
 
 pub(super) fn shell_config_snippet(
+    shell: ShellType,
+    profile_path: &Path,
+    home_dir: &Path,
+) -> String {
+    let original = original_shell_loader(shell, profile_path, home_dir);
+    if shell != ShellType::PowerShell || original.is_ascii() {
+        return original;
+    }
+    // Keep the user's encoding and all bytes outside our block. Use UTF-16
+    // code units, including surrogate pairs, without evaluating path text.
+    let path = home_relative_path(profile_path, home_dir);
+    let path = strip_windows_verbatim_prefix(&path);
+    let (prefix, path, suffix) = if let Some(relative) = path.strip_prefix("$HOME/") {
+        ("(Join-Path $HOME ", relative, ")")
+    } else {
+        ("", path.as_str(), "")
+    };
+    let units = path
+        .encode_utf16()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{SHELL_SENTINEL_START}\n. {prefix}(-join [char[]]({units})){suffix}\n{SHELL_SENTINEL_END}\n"
+    )
+}
+
+pub(super) fn original_shell_loader(
     shell: ShellType,
     profile_path: &Path,
     home_dir: &Path,
@@ -375,14 +409,29 @@ pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Optio
 /// Parsing only supplies a candidate. The entire block must round-trip through the renderer.
 fn account_loader_path(line: &str, shell: ShellType, home: &Path) -> Option<PathBuf> {
     let path = if shell == ShellType::PowerShell {
-        if let Some(relative) = line.strip_prefix(". (Join-Path $HOME '") {
-            home.join(relative.strip_suffix("')")?.replace("''", "'"))
+        let relative = line.strip_prefix(". (Join-Path $HOME ");
+        let expr = if let Some(relative) = relative {
+            relative.strip_suffix(')')?
         } else {
-            PathBuf::from(
-                line.strip_prefix(". '")?
-                    .strip_suffix('\'')?
-                    .replace("''", "'"),
-            )
+            line.strip_prefix(". ")?
+        };
+        let value = if let Some(units) = expr.strip_prefix("(-join [char[]](") {
+            let units = units
+                .strip_suffix("))")?
+                .split(',')
+                .map(str::parse::<u16>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            String::from_utf16(&units).ok()?
+        } else {
+            expr.strip_prefix('\'')?
+                .strip_suffix('\'')?
+                .replace("''", "'")
+        };
+        if relative.is_some() {
+            home.join(value)
+        } else {
+            PathBuf::from(value)
         }
     } else if let Some(relative) = line.strip_prefix("source \"$HOME/") {
         let mut chars = relative.strip_suffix('"')?.chars();
@@ -422,6 +471,7 @@ pub fn detach_account_shell_loader(
         .and_then(|line| account_loader_path(line, shell, home))
         .is_some_and(|path| {
             shell_config_snippet(shell, &path, home).trim_end_matches('\n') == block
+                || original_shell_loader(shell, &path, home).trim_end_matches('\n') == block
         });
     anyhow::ensure!(
         recognized || is_legacy_inline_loader(&block, shell, bin, home, &[]),
@@ -518,6 +568,32 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_unicode_loader_recognizes_only_exact_current_and_previous_blocks() {
+        let shell = ShellType::PowerShell;
+        let home = std::env::temp_dir().join("home");
+        for base in [home.clone(), std::env::temp_dir()] {
+            let root = base.join("新 🌙 ' $dir");
+            let path = managed_shell_profile_path(&root, shell);
+            let current = shell_config_snippet(shell, &path, &home);
+            let old = original_shell_loader(shell, &path, &home);
+            assert!(current.is_ascii() && !old.is_ascii());
+            let detach = |s: &str| detach_account_shell_loader(s, shell, &home, &root.join("bin"));
+            for block in [&current, &old] {
+                assert_eq!(
+                    detach(&format!("\u{feff}{block}personal\r\n"))
+                        .unwrap()
+                        .unwrap(),
+                    "\u{feff}personal\r\n"
+                );
+                assert!(detach(&block.replace("\n. ", "\n. extra ")).is_err());
+            }
+            assert!(detach(&current.replace("[char[]](", "[char[]](0+")).is_err());
+            let profile = managed_profile_snippet(shell, &root.join("bin"), &home, &[]);
+            assert!(profile.starts_with('\u{feff}'));
+        }
+    }
 
     #[test]
     fn account_detach_requires_a_round_trip_of_the_entire_shell_block() {

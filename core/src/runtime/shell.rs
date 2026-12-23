@@ -1196,6 +1196,8 @@ pub(super) async fn prepare_shell_profile_files(
         let profile = managed_profile.clone();
         let snippet =
             super::profile::shell_config_snippet(context.shell, &profile, &context.home_dir);
+        let original =
+            super::profile::original_shell_loader(context.shell, &profile, &context.home_dir);
         for path in &context.shell_config_paths {
             let (bytes, mode) =
                 read_shell_profile_file(host, path, edit == ShellProfileEdit::Remove)
@@ -1203,16 +1205,34 @@ pub(super) async fn prepare_shell_profile_files(
                     .unwrap_or_default();
             let existing = String::from_utf8(bytes)
                 .with_context(|| format!("Shell configuration {} is not UTF-8", path.display()))?;
-            let previous_block = super::profile::shell_sentinel_block(&existing)?;
+            let range = super::profile::shell_sentinel_range(&existing)?;
+            let previous_block = range.clone().map(|r| &existing[r]);
             let previous_block_hash =
                 previous_block.map(|block| crate::install::hash_content(block.as_bytes()));
+            let literal_range = range.filter(|r| {
+                original != snippet
+                    && crate::install::eol_eq(
+                        existing[r.clone()].as_bytes(),
+                        original.trim_end_matches('\n').as_bytes(),
+                    )
+            });
             let desired = if edit == ShellProfileEdit::Remove {
-                let Some(cleaned) = super::profile::detach_shell_loader(&existing, &snippet)
+                let expected = if literal_range.is_some() {
+                    &original
+                } else {
+                    &snippet
+                };
+                let Some(cleaned) = super::profile::detach_shell_loader(&existing, expected)
                     .with_context(|| format!("checking Shell loader in {path:?}"))?
                 else {
                     continue;
                 };
                 cleaned
+            } else if let Some(range) = literal_range {
+                // Keep personal commands on the same side of the old loader.
+                let mut updated = existing;
+                updated.replace_range(range, snippet.trim_end_matches('\n'));
+                updated
             } else {
                 if let Some(block) = previous_block {
                     if crate::install::eol_eq(

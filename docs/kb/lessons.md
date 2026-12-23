@@ -6,6 +6,10 @@ Run the [installed launchers](../../tests/live_bun_launch.rs) under CMD 936 and 
 both directly and through a batch caller. Check the child's arguments, streams and
 status. Check input and output code pages separately in a private console, including
 initially different pages. The environment proxy uses a different protocol.
+In both PowerShell generations load the user's startup file before resolving the command.
+Windows PowerShell 5.1 can run the command directly even when it misreads the path
+to the managed profile. Include personal lines before and after the loader and test
+both a leading BOM and its absence.
 
 ## 2026-12-23 — Verify the Windows junction before testing a runtime switch
 

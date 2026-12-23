@@ -1224,6 +1224,57 @@ fn windows_bun_cmd_preserves_unicode_paths_arguments_and_caller_page() {
 
 #[cfg(windows)]
 #[test]
+fn windows_powershell_loads_both_unicode_profile_layers_without_reencoding_user_files() {
+    let f = Fixture::with_root(true, |root, state| {
+        let state = unicode_state(root, state);
+        for (folder, bom) in [("WindowsPowerShell", ""), ("PowerShell", "\u{feff}")] {
+            let dir = root.join("home/Documents").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let profile = dir.join("Microsoft.PowerShell_profile.ps1");
+            let path = state.join("shell").join("profile.ps1");
+            fs::write(profile, format!(
+                "{bom}# personal\r\n\r\n# >>> shine >>>\r\n. '{}'\r\n# <<< shine <<<\r\n# keep\r\n",
+                path.display()
+            )).unwrap();
+        }
+        state
+    });
+    let managed = fs::read(f.state.join("shell/profile.ps1")).unwrap();
+    assert!(managed.starts_with(b"\xef\xbb\xbf"));
+    for (shell, folder, bom) in [
+        ("powershell.exe", "WindowsPowerShell", ""),
+        ("pwsh.exe", "PowerShell", "\u{feff}"),
+    ] {
+        let path = f
+            .root
+            .join("home/Documents")
+            .join(folder)
+            .join("Microsoft.PowerShell_profile.ps1");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with(&format!("{bom}# personal\r\n\r\n# >>> shine >>>"))
+                && text.ends_with("# <<< shine <<<\r\n# keep\r\n"),
+            "{text}"
+        );
+        assert!(text.strip_prefix(bom).unwrap().is_ascii());
+        let mut command = f.command(Path::new(shell));
+        let output = command
+            .args([
+                "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; . $env:TEST_STARTUP; if ((Get-Command run.ps1).Source -ne $env:TEST_SCRIPT) { exit 91 }; & run.ps1 'two words'; exit $LASTEXITCODE",
+            ])
+            .env("TEST_STARTUP", path)
+            .env("TEST_SCRIPT", f.state.join("bin").join("run.ps1"))
+            .output();
+        match output {
+            Err(e) if shell == "pwsh.exe" && e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => assert!(f.assert_ok(other.unwrap()).contains("token=override")),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn live_bun_powershell_launcher_executes_with_literal_state_path() {
     let fixture = Fixture::new(true);
     assert_powershell_argv(&fixture, "override");

@@ -2,6 +2,8 @@
 
 The [bound templates](0204-shell-runtime-binding.md) put literal paths in CMD files.
 With code page 936, a UTF-8 path can fail before Shine reaches the installed command.
+Windows PowerShell 5.1 can also fail one step earlier, while loading the user profile.
+An explicit invocation of a BOM-prefixed command does not exercise that path.
 
 ## Decision
 
@@ -18,3 +20,10 @@ output page. Preserve the same invocation routes, including direct Bun without
 declared inputs. Never feed caller stdin into a code page change.
 Console code pages are shared. Restoration on normal launch does not isolate other
 processes sharing the console or guarantee restoration after forced termination.
+
+Keep user startup files in their existing encoding. When the PowerShell loader would
+contain non-ASCII text, represent the path as UTF-16 code units in an ASCII expression.
+Write a UTF-8 BOM on Shine's own non-ASCII profile. Accept an old literal loader only
+for the same expected path during replacement or removal. Account cleanup still
+requires exact regeneration of the entire block. Keep the old generated profile
+recognizable without its BOM.
