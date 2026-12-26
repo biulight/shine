@@ -21,6 +21,8 @@ This page covers advance preparation and manual migration. For new features and 
 **Keep the existing runtime directory for the upgrade.** Stop older writers and pause
 automation that uses Shine wrappers. Keep the matching 2.x program and privately back up
 the entire runtime, affected project settings, environment files and workspace definitions.
+Include startup files, installed files outside the runtime and their original backups.
+Check that you can restore them to their original paths with the same ownership and permissions.
 If 2.x reports an interrupted operation, resolve it with that version and refresh the backup.
 
 1. With 3.0, run `shine state check`. For a custom runtime, use the same
@@ -49,11 +51,19 @@ If 2.x reports an interrupted operation, resolve it with that version and refres
    Reopen your shell and verify the commands, decryption and installed files you use
    before resuming automation.
 
-**Downgrade as a set.** Shine 2.14.2 ignores the new project disable list and cannot
-read new bound user rules or newer Shell installation records. Stop writers, finish
-recovery with the newer version and preserve any later edits. Restore the matching
-program, runtime (including launchers and installation records), project files and
-workspaces together. Replacing the binary alone can leave incompatible settings.
+**Downgrade as a set.** Restoring only the old program and runtime can re-enable
+credential injection in a project. Shine 2.14.2 ignores the new project disable list
+and cannot read new bound user rules or newer Shell installation records.
+
+1. Pause automation and stop writers. Finish pending recovery with the newer version.
+   Save any data and edits made since the backup separately and privately.
+2. Restore the matching 2.x program and the entire backup to the original paths.
+   Include the runtime with its launchers and installation records, the backed-up
+   project settings, environment files and workspace definitions, and the startup
+   files, installed files and original backups outside the runtime.
+   If any part is missing, keep automation paused.
+3. In a fresh shell, verify the program and launcher paths, installed files and
+   project disables before using credentials or resuming automation.
 
 ## Move a runtime to another directory {#move-runtime}
 
