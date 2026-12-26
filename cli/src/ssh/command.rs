@@ -1,6 +1,26 @@
 //! Pure POSIX and encoded PowerShell remote wrappers. No session resources or execution.
 use super::*;
 
+// The listening socket belongs to sshd on the remote host. Its filesystem
+// entry can outlive the listener. Compare the original device and inode
+// before unlinking, using GNU or BSD stat. Keep the identity in $1 so it
+// cannot overwrite a forwarded environment variable.
+const REMOTE_SOCKET_CLEANUP: &str = r#"
+socket_id() {
+    [ ! -L "$SHINE_SSH_REMOTE_SOCK" ] && [ -S "$SHINE_SSH_REMOTE_SOCK" ] &&
+        [ -O "$SHINE_SSH_REMOTE_SOCK" ] || return 1
+    command -p stat -c '%d:%i' "$SHINE_SSH_REMOTE_SOCK" 2>/dev/null ||
+        command -p stat -f '%d:%i' "$SHINE_SSH_REMOTE_SOCK" 2>/dev/null
+}
+set -- "$(socket_id)"
+if [ -n "$1" ]; then
+    trap 'if [ "$1" = "$(socket_id)" ]; then command -p rm -f "$SHINE_SSH_REMOTE_SOCK"; fi' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
+"#;
+
 pub(super) fn build_wrapped_remote_command(
     session_id: &str,
     token: &str,
@@ -19,11 +39,9 @@ pub(super) fn build_wrapped_remote_command(
             .join(" ");
         format!("exec {quoted}")
     };
-    // Double quotes here are safe: this text is only ever embedded through
-    // `single_quote`, which POSIX-escapes it as one opaque literal for the
-    // outer shell, so nothing inside (single or double quotes, `$`, etc.)
-    // is interpreted until the inner `sh -c` re-parses it.
-    let inner_script = format!(r#"trap "rm -f $SHINE_SSH_REMOTE_SOCK" EXIT; {inner_exec}"#);
+    // Only replace the subshell. The parent must run EXIT after the
+    // foreground command or login shell and preserve its status.
+    let inner_script = format!("{REMOTE_SOCKET_CLEANUP}({inner_exec})");
 
     let mut env_prefix = format!(
         "SHINE_SSH_SESSION={session_id} SHINE_SSH_TOKEN={token} SHINE_SSH_REMOTE_SOCK={remote_sock}"

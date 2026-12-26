@@ -1,5 +1,13 @@
 # Lessons Learned
 
+## Keep the remote SSH cleanup shell alive
+
+A successful `exec` replaces the shell that installed the exit trap. Run it in a
+foreground subshell and keep the trap in the parent. Check the socket entry again
+after the command ends. A stopped listener can still leave a filesystem entry.
+The [wrapper regression](../../cli/src/ssh/mod.rs) checks login, nonzero exit,
+replacement and late creation.
+
 ## Match SSH connection lifetime to the session directory
 
 The default master can serve transfers while the foreground SSH process runs.

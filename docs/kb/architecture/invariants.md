@@ -1881,7 +1881,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   await the accept loop before draining connection tasks. Before propagating the SSH exit
   status, including `process::exit` paths, check the mirror and session directory identity
   again. Remove only owned entries and the empty directory. Preserve replacements and
-  unexpected files.
+  unexpected files. On the POSIX remote, arm cleanup only for an owned socket at entry.
+  Recheck type, owner, device and inode at exit. Preserve symlinks and replacements.
 - **SSH transfers check the receiving runtime.** Guard local download targets and remote
   upload targets before handoff. Without a closed inventory, reject trees that could
   reach the account lock or Sys owner records, including redirected parents outside

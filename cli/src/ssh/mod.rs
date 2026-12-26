@@ -786,7 +786,7 @@ mod tests {
         let wrapped = build_wrapped_remote_command(
             "sid",
             "tok",
-            "/tmp/shine-ssh-mod-test-sid.sock",
+            "/dev/null",
             None,
             &BTreeMap::new(),
             &["echo".to_string(), "it's a test".to_string()],
@@ -948,8 +948,63 @@ mod tests {
             &[],
         );
         assert!(wrapped.contains(r#"exec "$SHELL" -l"#));
-        assert!(wrapped.contains("trap \"rm -f $SHINE_SSH_REMOTE_SOCK\" EXIT"));
         assert!(!wrapped.contains("SHINE_TERMINAL_THEME"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_shell_removes_only_its_original_socket_and_preserves_status() {
+        use std::fs;
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let root = PathBuf::from("/tmp").join(format!("ssh-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let socket = root.join("remote.sock");
+        let shell = root.join("login");
+        fs::write(&shell, "#!/bin/sh\n[ \"$1\" = -l ] && exit 37\nexit 1\n").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |args: &[String]| {
+            let wrapped = build_wrapped_remote_command(
+                "sid",
+                "tok",
+                socket.to_str().unwrap(),
+                None,
+                &BTreeMap::new(),
+                args,
+            );
+            std::process::Command::new("sh")
+                .args(["-c", &wrapped])
+                .current_dir(&root)
+                .env("SHELL", &shell)
+                .output()
+                .unwrap()
+        };
+        for args in [vec![], vec!["sh".into(), "-c".into(), "exit 37".into()]] {
+            let _listener = UnixListener::bind(&socket).unwrap();
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(37), "{output:?}");
+            assert!(
+                output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            assert!(!socket.exists());
+        }
+        let _replacement = UnixListener::bind(root.join("other")).unwrap();
+        for replace in [
+            "mv other remote.sock",
+            "mv remote.sock saved && ln -s saved remote.sock",
+            "rm remote.sock && echo keep > remote.sock",
+        ] {
+            let _listener = UnixListener::bind(&socket).unwrap();
+            let output = run(&["sh".into(), "-c".into(), replace.into()]);
+            assert!(output.status.success(), "{output:?}");
+            assert!(socket.exists(), "{replace}");
+            fs::remove_file(&socket).unwrap();
+        }
+        let _late = UnixListener::bind(root.join("late")).unwrap();
+        let output = run(&["mv".into(), "late".into(), "remote.sock".into()]);
+        assert!(output.status.success() && socket.exists(), "{output:?}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -979,7 +1034,7 @@ mod tests {
         let wrapped = build_wrapped_remote_command(
             "sid",
             "tok",
-            "/tmp/shine-ssh-mod-test-theme-sid.sock",
+            "/dev/null",
             Some("dark"),
             &BTreeMap::new(),
             &["printenv".to_string(), "SHINE_TERMINAL_THEME".to_string()],
@@ -998,7 +1053,7 @@ mod tests {
         let wrapped = build_wrapped_remote_command(
             "sid",
             "tok",
-            "/tmp/shine-ssh-mod-test-env-sid.sock",
+            "/dev/null",
             None,
             &forwarded,
             &["printenv".to_string(), "REMOTE_VALUE".to_string()],

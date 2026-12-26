@@ -2093,8 +2093,12 @@ the macOS system rsync parser's first-colon split.
 `ssh/arguments.rs` parses the option/destination/command boundary into a named local result and
 builds transport argv without reinterpreting user options. `ssh/command.rs` owns pure POSIX quoting
 and UTF-16LE/Base64 PowerShell wrapping. The session facade keeps capture, broker setup, listener
-ownership, PID handoff, Ctrl-C handling, shutdown and exit propagation; moving pure construction
-changes neither command bytes nor the distinct POSIX/Windows transport behavior (ADR 0130).
+ownership, PID handoff, Ctrl-C handling, shutdown and exit propagation (ADR 0130).
+
+On POSIX remotes the wrapper keeps a parent `sh` alive while a subshell execs the command
+or login shell. The parent records the socket's device and inode with GNU or BSD `stat`.
+Its exit trap checks the same owned socket before unlinking it. After a disconnect the
+listener can close first. The trap may wait for the foreground child to exit.
 
 `ssh::handle_ssh` resolves each `--with KEY[=ALIAS]` from the exact plaintext key in the active
 config `[env]`; it never performs the secret-first fallback used by `env run`. Each
