@@ -3454,6 +3454,61 @@ fn completions_generate_registration_for_each_shell() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn bash_completion_install_registers_and_completes_in_a_fresh_shell() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let f = Fixture::new();
+    f.cache_current_version("state");
+    let install = f
+        .command()
+        .env_remove("COMPLETE")
+        .env("SHELL", "/bin/bash")
+        .args(["completions", "install"])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let tools = f.0.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let shine = tools.join("shine");
+    symlink(env!("CARGO_BIN_EXE_shine"), &shine).unwrap();
+    let bash = |script: &str| {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.env_clear();
+        let output = f
+            .configure(cmd)
+            .env("SHELL", "/bin/bash")
+            .env("PATH", &tools)
+            .args(["--noprofile", "--norc", "-c", script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+    };
+    // Bash 3.2 can report success sourcing a pipe without registering anything.
+    bash(
+        r#"
+        __shine_completion=personal
+        source "$HOME/.bashrc" || exit 1
+        [[ $__shine_completion == personal ]] || exit 4
+        spec=$(complete -p shine) || exit 2
+        handler=${spec#* -F }
+        COMP_WORDS=(shine compl)
+        COMP_CWORD=1 COMP_TYPE=9
+        "${handler%% *}" shine compl shine || exit 3
+        [[ " ${COMPREPLY[*]} " == *" completions "* ]]
+    "#,
+    );
+
+    fs::remove_file(&shine).unwrap();
+    fs::write(&shine, "#!/bin/bash\necho 'partial=yes'\nexit 1\n").unwrap();
+    fs::set_permissions(&shine, fs::Permissions::from_mode(0o755)).unwrap();
+    bash(r#"set -eu; source "$HOME/.bashrc"; [[ -z ${partial+x} ]]"#);
+}
+
 #[test]
 fn completion_install_encodes_paths_preserving_profile_identity_and_idempotence() {
     for f in [Fixture::new(), display_path_fixture()] {

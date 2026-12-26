@@ -1,5 +1,17 @@
 # Lessons Learned
 
+## Check Bash completion in a fresh shell
+
+On macOS Bash 3.2, `source <(COMPLETE=bash shine)` can succeed without registering
+completion. The generator may report a broken pipe. Load only the complete output
+of a successful generator. Keep the exact previous profile recognizable for inline
+migration and self-uninstall.
+
+For an existing Bash installation, run `shine completions install` after updating
+Shine. In a new Bash session check `complete -p shine` and request a candidate for
+`shine compl`. The [CLI regression](../../tests/cli_dispatch.rs) also checks that a
+failed generator cannot apply partial output.
+
 ## Windows Shell paths need a full startup test
 
 Run the [installed launchers](../../tests/live_bun_launch.rs) under CMD 936 and 65001,

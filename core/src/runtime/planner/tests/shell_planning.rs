@@ -821,6 +821,33 @@ async fn completion_checks_all_startup_markers_before_refreshing_managed_profile
 }
 
 #[tokio::test]
+async fn completion_recognizes_only_the_exact_previous_bash_profile() {
+    use crate::runtime::profile::{is_legacy_inline_loader, managed_profile_snippet};
+
+    let runtime = runtime(shell_launcher_snapshot());
+    let ctx = runtime.context();
+    let current = managed_profile_snippet(ctx.shell, &ctx.bin_dir, &ctx.home_dir, &[]);
+    let (prefix, _) = current.split_once("if command -v shine").unwrap();
+    let old = format!(
+        "{prefix}if command -v shine >/dev/null 2>&1; then\n  source <(COMPLETE=bash shine)\nfi\n"
+    );
+    let profiles = runtime.managed_shell_profiles().await.unwrap();
+    let profile = profiles
+        .iter()
+        .find(|p| p.path.ends_with("profile.sh"))
+        .unwrap();
+    assert!(profile.matches(current.as_bytes()));
+    for (body, owned) in [(&old, true), (&format!("{old}# personal edit\n"), false)] {
+        assert_eq!(profile.matches(body.as_bytes()), owned);
+        let block = format!("# >>> shine >>>\n{body}# <<< shine <<<").replace('\n', "\r\n");
+        assert_eq!(
+            is_legacy_inline_loader(&block, ctx.shell, &ctx.bin_dir, &ctx.home_dir, &[]),
+            owned
+        );
+    }
+}
+
+#[tokio::test]
 async fn completion_and_profile_reconciliation_keep_an_equivalent_crlf_loader_in_place() {
     let runtime = runtime(shell_launcher_snapshot());
     runtime.install_shell_completion(false).await.unwrap();

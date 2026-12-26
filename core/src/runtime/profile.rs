@@ -75,6 +75,9 @@ impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
                 .entry(managed_shell_profile_path(&ctx.shine_dir, shell))
                 .or_default();
             let profile = profile_for_commands(shell, &ctx.bin_dir, &ctx.home_dir, &commands);
+            if let Some(previous) = previous_bash_profile(&profile) {
+                versions.push(previous);
+            }
             if let Some(previous) = profile.strip_prefix('\u{feff}') {
                 versions.push(previous.to_owned());
             }
@@ -191,6 +194,11 @@ pub(super) fn is_legacy_inline_loader(
     [bin_dir, &default_bin].into_iter().any(|bin| {
         [commands, &[]].into_iter().any(|commands| {
             let generated = managed_profile_snippet(shell, bin, home, commands);
+            if previous_bash_profile(&generated)
+                .is_some_and(|previous| body == previous.trim_end_matches('\n'))
+            {
+                return true;
+            }
             let generated = generated
                 .trim_start_matches('\u{feff}')
                 .trim_end_matches('\n');
@@ -202,11 +210,26 @@ pub(super) fn is_legacy_inline_loader(
     })
 }
 
+// Bash 3.2 can silently skip a process substitution passed to source. Capture
+// only successful output, keeping the scratch variable in the subshell.
+const BASH_COMPLETION: &str = r#"
+if command -v shine >/dev/null 2>&1; then
+  builtin eval -- "$(
+    __shine_completion=$(COMPLETE=bash shine) && builtin printf '%s' "$__shine_completion"
+  )"
+fi"#;
+
+// Self-uninstall and inline migration must still recognize the exact old body.
+fn previous_bash_profile(profile: &str) -> Option<String> {
+    let prefix = profile.strip_suffix('\n')?.strip_suffix(BASH_COMPLETION)?;
+    Some(format!(
+        "{prefix}\nif command -v shine >/dev/null 2>&1; then\n  source <(COMPLETE=bash shine)\nfi\n"
+    ))
+}
+
 fn completion_registration_snippet(shell: ShellType) -> Option<&'static str> {
     match shell {
-        ShellType::Bash => {
-            Some("\nif command -v shine >/dev/null 2>&1; then\n  source <(COMPLETE=bash shine)\nfi")
-        }
+        ShellType::Bash => Some(BASH_COMPLETION),
         ShellType::Zsh => Some(
             "\nif command -v shine >/dev/null 2>&1; then\n  if (( ! $+functions[compdef] )); then\n    autoload -Uz compinit\n    compinit -i\n  fi\n  source <(COMPLETE=zsh shine)\nfi",
         ),
