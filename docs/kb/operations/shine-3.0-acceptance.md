@@ -420,6 +420,22 @@ Windows 的 [Bun 启动器和 PowerShell 配置](../decisions/0231-windows-shell
    复验需覆盖直接解密、代理、缓存、hybrid 的 GPG 分支及文件组。保留旧版和 age 成功对照，
    不能以加密成功、失败时未交付或切换到 age 代替合法 GPG 解密。
 
+## SSH 转发与文件传输
+
+10.5.3 分开发起端与远端。用不同的用户和项目样本，在同一键下同时提供明文和密文。
+核对默认不选、`--with`、`--with-secret` 和双别名的实际交付。拒绝时检查 SSH 未启动。
+
+1. [Windows 远端](../decisions/0015-windows-ssh-environment-forwarding.md)只验选定值和会话提示，
+   另查传输及 Broker 被拒绝。用同一条返回指定非零码的命令，对照系统 SSH 和 Shine，
+   分别记录管道、终端、外层 Shell 与子进程退出码。分配终端后，命令失败也可能返回零。
+   用下一次输入复查本地回显和行模式。默认交互式登录会加载用户配置，需独立测试账户。
+2. [双向传输](../decisions/0011-ssh-local-transfer-rsync-scp.md)分开验证预演、默认、强制和自动回退。
+   对照接收端镜像别名、[持久锁](../decisions/0224-transfer-locks.md)及相邻普通文件。
+   中断前确认已有数据写入，退出后分别复查已完成文件、部分文件、源文件和传输进程组。
+3. 对照[默认复用](../../../cli/src/ssh/arguments.rs)和 `-o ControlPersist=no`。退出时和保持期结束后，
+   都要检查本地会话目录与控制套接字。另核对[远端套接字](../../../cli/src/ssh/command.rs)是否仍在监听、
+   文件是否残留。清理前核对归属和文件身份，不能按名称批量删除。
+
 ## 证据与放行
 
 每例隔离 HOME、平台配置目录、运行时、工具及 PATH，清除无关覆盖，分别限制项目和 Workspace 的向上发现。
