@@ -1894,8 +1894,10 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   result is local input data, not approval. Preserve separate/attached option values, repeated
   option order, `--`, destination and remote argv. Quote POSIX arguments individually and encode
   Windows payloads as UTF-16LE Base64. [Windows commands](../decisions/0232-windows-ssh-command-status.md)
-  default to no PTY and run once. An explicit `-S`, `-o ControlPath` or `-o ControlMaster` keeps the user's
-  reconnect options authoritative for transfers. Pure builders own no listener, process or broker
+  default to no PTY and run once. An explicit control path or master keeps the user's reconnect
+  options authoritative. [Shine's private master](../decisions/0011-ssh-local-transfer-rsync-scp.md)
+  pins `ControlPersist=no` before user options. Leave control socket removal to OpenSSH.
+  Pure builders own no listener, process or broker
   capability. Session setup,
   broker mode/trust/nonce checks and cleanup remain at the original orchestration boundaries
   (ADR 0130).

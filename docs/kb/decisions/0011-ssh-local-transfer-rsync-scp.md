@@ -43,11 +43,12 @@ its own.
   SCP receives a bracketed address, preserving an optional user and zone identifier. The ordinary
   SCP overwrite warning and metadata-only dry-run semantics still apply.
 - **ControlMaster reuse.** At `shine ssh` time shine injects
-  `-o ControlMaster=auto -o ControlPath=<session_dir>/ctl.sock -o
-  ControlPersist=60` (unless the user set their own multiplexing). The rsync/scp
-  child reconnects over that master, so there is **no second authentication /
-  2FA prompt**, and the ssh reconnection options are our own UUID ControlPath —
-  never anything from the wire.
+  `-o ControlPersist=no -o ControlMaster=auto -o ControlPath=<session_dir>/ctl.sock`
+  before user options. OpenSSH uses the first persistence setting, so the private
+  master serves transfers only during the session. A standalone `ControlPersist`
+  does not select a different master. Replaying an option such as `ControlPersist 2`
+  through rsync instead could force SCP fallback and allow an overwrite. Explicit
+  `-S`, `ControlPath` or `ControlMaster` leaves multiplexing and lifetime to the user.
 - **Wildcards.** Remote-owned globs are expanded by rsync/scp's remote shell
   (the remote spec is anchored to the remote cwd with metacharacters preserved,
   never canonicalized); local-owned (upload-source) globs are expanded with the

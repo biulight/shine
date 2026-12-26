@@ -696,8 +696,13 @@ mod tests {
             .await
             .unwrap();
         std::fs::write(other.join("extra"), b"user").unwrap();
+        std::fs::write(other.join("ctl.sock"), b"replacement").unwrap();
         drop(session);
         assert_eq!(std::fs::read(other.join("extra")).unwrap(), b"user");
+        assert_eq!(
+            std::fs::read(other.join("ctl.sock")).unwrap(),
+            b"replacement"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -872,11 +877,11 @@ mod tests {
             invocation,
             vec![
                 "-o",
+                "ControlPersist=no",
+                "-o",
                 "ControlMaster=auto",
                 "-o",
                 "ControlPath=/tmp/shine-ssh-sid/ctl.sock",
-                "-o",
-                "ControlPersist=60",
                 "-t",
                 "-R",
                 "/tmp/.shine-ssh-sid.sock:/tmp/shine-ssh-sid/local.sock",

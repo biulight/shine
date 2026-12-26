@@ -94,10 +94,9 @@ fn tty_setting(value: &str) -> Option<bool> {
     Some(mode.eq_ignore_ascii_case("yes") || mode.eq_ignore_ascii_case("force"))
 }
 
-/// Assembles the argument list passed to the `ssh` binary: the user's own
-/// options first (untouched, per module docs), then our `-t`/`-R` forward,
-/// the destination, and the wrapped remote command. Kept as a pure function
-/// so the composition can be unit-tested without spawning a real `ssh`.
+/// Private master settings, when present, precede the user's options.
+/// Keep those options verbatim and in order, followed by `-t`, `-R`,
+/// the destination and the wrapped remote command.
 pub(super) fn build_ssh_invocation_args(
     ssh_options: &[String],
     remote_sock: &str,
@@ -106,18 +105,20 @@ pub(super) fn build_ssh_invocation_args(
     host: &str,
     wrapped_command: &str,
 ) -> Vec<String> {
-    let mut args = ssh_options.to_vec();
-    // Enable connection multiplexing so a later `rsync`/`scp` child can reuse
-    // this authenticated master connection (ADR 0011). Only injected when the
-    // user didn't set their own ControlMaster/ControlPath.
+    let mut args = Vec::new();
+    // OpenSSH takes the first ControlPersist value. A private control path
+    // must expire with the session, even if later options request persistence.
+    // Keep using it for transfers; replaying a space-containing -o value
+    // instead could force rsync to fall back to scp (ADR 0011).
     if let Some(control_path) = control_path {
+        args.push("-o".to_string());
+        args.push("ControlPersist=no".to_string());
         args.push("-o".to_string());
         args.push("ControlMaster=auto".to_string());
         args.push("-o".to_string());
         args.push(format!("ControlPath={}", control_path.display()));
-        args.push("-o".to_string());
-        args.push("ControlPersist=60".to_string());
     }
+    args.extend_from_slice(ssh_options);
     args.push("-t".to_string());
     args.push("-R".to_string());
     args.push(format!("{remote_sock}:{local_forward_target}"));
@@ -176,6 +177,8 @@ mod tests {
             (&["-vS/tmp/x", "dev"][..], true),
             (&["-o", "controlpath /tmp/x", "dev"], true),
             (&["-oControlMaster=auto", "dev"], true),
+            (&["-o", "ControlPersist=60", "dev"], false),
+            (&["-ocontrolpersist yes", "-S/tmp/x", "dev"], true),
             (&["-p", "2222", "-oPort=22", "dev"], false),
             (&["-i", "-S/tmp/x", "-F", "ControlPathFile", "dev"], false),
             (&["--", "dev", "-S", "/tmp/x"], false),

@@ -371,6 +371,32 @@ fn assert_upload_glob(pattern: &str, selected: &str) {
 }
 
 #[test]
+fn private_master_persistence_options_keep_rsync_overwrite_protection() {
+    for options in [
+        &["-o", "ControlPersist 2"][..],
+        &["-o", "ControlPersist=2"],
+        &["-oControlPersist=no", "-oControlPersist=60"],
+        &["-oControlPersist=60", "-oControlPersist=no"],
+    ] {
+        let fixture = Fixture::new();
+        let root = fixture.0.canonicalize().unwrap();
+        fs::write(root.join("upload.txt"), b"new").unwrap();
+        let output = upload_command(&fixture, &root, &root, options, "fixture.invalid")
+            .args(["upload.txt", "/fixture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let ssh = captured_args(&fixture, "ssh");
+        assert_eq!(&ssh[..2], ["-o", "ControlPersist=no"]);
+        assert!(ssh.windows(options.len()).any(|w| w == options));
+        assert!(!root.join("scp-argv").exists());
+        let args = captured_args(&fixture, "rsync");
+        assert!(args.iter().any(|a| a == "--ignore-existing"));
+        assert!(args.iter().any(|a| a.contains("ControlPath=")));
+    }
+}
+
+#[test]
 fn scp_upload_reuses_a_separate_ssh_control_socket_option() {
     assert_user_control_upload(&["-p", "2222", "-S", "/tmp/dev.sock"]);
 }
@@ -430,6 +456,7 @@ fn upload_command(
             "ssh",
             r#"#!/bin/sh
 set -eu
+case "$*" in *"command -v rsync >/dev/null 2>&1") exit 0 ;; esac
 printf '%s\0' "$@" > "$SSH_CAPTURE"
 while [ "$1" != "-R" ]; do shift; done
 export TEST_LOCAL_SOCKET="${2#*:}"

@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## Match SSH connection lifetime to the session directory
+
+The default master can serve transfers while the foreground SSH process runs.
+With `ControlPersist=60`, `ctl.sock` outlived Shine's directory cleanup and left an
+empty directory after the minute elapsed. Use [session-scoped reuse](decisions/0011-ssh-local-transfer-rsync-scp.md)
+and preserve any unexpected entry, even one named `ctl.sock`.
+
 ## Check Windows SSH exit status at the client
 
 A remote process can return 37 while the SSH client reports 1 through PowerShell or 0 with

@@ -585,6 +585,7 @@ fn operands(command: &TransferCommand) -> &[String] {
 
 #[test]
 fn rsync_download_argv_uses_dashdash_and_control_master() {
+    let _env = crate::test_support::env_lock();
     let ctx = ctx_with("dev", vec![], Some("/run/ctl.sock"));
     let plan = plan(
         Direction::Download,
@@ -661,6 +662,7 @@ fn rsync_upload_puts_local_sources_before_remote_dest() {
 
 #[test]
 fn scp_download_argv_shape() {
+    let _env = crate::test_support::env_lock();
     let ctx = ctx_with("dev", vec![], Some("/run/ctl.sock"));
     let plan = plan(Direction::Download, "/abs/file", &["/home/u/proj"], false);
     let cmd = build_transfer_argv(Tool::Scp, &ctx, &plan).unwrap();
