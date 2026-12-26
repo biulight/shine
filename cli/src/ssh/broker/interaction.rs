@@ -85,6 +85,52 @@ impl BrokerInteraction for TtyInteraction {
     }
 }
 
+/// On macOS, poll can still report terminal input after the broker consumed
+/// the answer while SSH was stopped. Let SSH see EAGAIN on that stale read.
+/// A dup would share O_NONBLOCK with the caller and possibly stdout/stderr.
+#[cfg(target_os = "macos")]
+pub(in crate::ssh) fn ssh_tty_input(
+    input: &impl std::os::fd::AsFd,
+) -> Result<Option<std::fs::File>> {
+    use std::ffi::{CStr, OsStr};
+    use std::fs::{File, OpenOptions};
+    use std::io::IsTerminal;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let fd = input.as_fd();
+    if !fd.is_terminal() {
+        return Ok(None);
+    }
+    // SAFETY: F_GETFL only queries this live descriptor. Reopening a write-only
+    // terminal for reading would change which input SSH can receive.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if flags & libc::O_ACCMODE == libc::O_WRONLY || flags & libc::O_NONBLOCK != 0 {
+        return Ok(None);
+    }
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: fd is borrowed for the call and path has the advertised capacity.
+    let rc = unsafe { libc::ttyname_r(fd.as_raw_fd(), path.as_mut_ptr().cast(), path.len()) };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc).into());
+    }
+    let name = CStr::from_bytes_until_nul(&path)?;
+    let tty = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(OsStr::from_bytes(name.to_bytes()))?;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino(), m.rdev());
+    let original = File::from(fd.try_clone_to_owned()?);
+    if !tty.is_terminal() || id(tty.metadata()?) != id(original.metadata()?) {
+        bail!("SSH terminal input changed while reopening it");
+    }
+    Ok(Some(tty))
+}
+
 #[cfg(unix)]
 struct TtyRestore {
     tty: std::fs::File,

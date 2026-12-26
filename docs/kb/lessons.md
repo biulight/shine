@@ -1,5 +1,15 @@
 # Lessons Learned
 
+## Drain a local approval without blocking OpenSSH on macOS
+
+A stopped process polling a PTY can still see readable input after another reader
+consumes the line. A blocking read then waits for the next keystroke while the
+SSH channel has a reply to deliver. Reopen the same terminal for the macOS
+[Broker's SSH child](../../cli/src/ssh/broker/interaction.rs) with independent
+nonblocking input. A duplicated descriptor would share flags with the caller.
+Verify a remote command that needs no further input and check that the next
+interactive command still works.
+
 ## Keep the remote SSH cleanup shell alive
 
 A successful `exec` replaces the shell that installed the exit trap. Run it in a

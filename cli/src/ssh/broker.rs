@@ -13,6 +13,8 @@ use std::sync::Arc;
 mod interaction;
 #[cfg(test)]
 use interaction::confirmation_approved;
+#[cfg(target_os = "macos")]
+pub(super) use interaction::ssh_tty_input;
 use interaction::{BrokerInteraction, LocalConfirmation, TtyInteraction, raw_tty_safe_log};
 #[cfg(test)]
 mod tests;

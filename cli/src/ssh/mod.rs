@@ -465,6 +465,13 @@ async fn run_ssh_with_ctrl_c_broker(
     cmd: &mut tokio::process::Command,
     broker: Option<&broker::BrokerSession>,
 ) -> Result<std::process::ExitStatus> {
+    #[cfg(target_os = "macos")]
+    if broker.is_some()
+        && let Some(input) = broker::ssh_tty_input(&std::io::stdin())
+            .context("preparing SSH terminal input for local broker interaction")?
+    {
+        cmd.stdin(input);
+    }
     let mut child = cmd.spawn().context("failed to start ssh")?;
     if let Some(broker) = broker {
         broker.set_ssh_pid(child.id());

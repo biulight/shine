@@ -1987,6 +1987,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   The private interaction port owns terminal mechanics and the returned guard only. Mode/policy
   authorization, nonce claims and the operation lock remain with the broker coordinator; a mock or
   successful prompt is never itself secret-release authority (ADR 0128).
+  On macOS, isolate the SSH child's nonblocking terminal read from the caller's descriptor flags.
+  Preserve piped input and the local blocking confirmation read.
 - **Broker UI is rendered only inside the local-TTY guard.** OpenSSH raw mode disables normal LF
   cursor handling, so inspect/enrollment details printed before termios restoration form a
   staircase and can interleave with the remote shell. Confirmation accepts plain `y`/`yes` and

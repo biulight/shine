@@ -1,5 +1,71 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn ssh_read_after_local_approval_does_not_wait_for_another_key() {
+    use std::fs::File;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes both descriptors on success, with default settings.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: each fresh descriptor is transferred to exactly one File.
+    let (mut terminal, mut local) =
+        unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    let mut ssh = ssh_tty_input(&local).unwrap().unwrap();
+    let nonblocking = |file: &File| {
+        // SAFETY: F_GETFL reads the flags of this live descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        flags & libc::O_NONBLOCK != 0
+    };
+    assert!(!nonblocking(&local));
+    assert!(nonblocking(&ssh));
+    assert!(ssh_tty_input(&ssh).unwrap().is_none());
+
+    let fd = ssh.as_raw_fd();
+    let mut send = |line| {
+        terminal.write_all(line).unwrap();
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: ready points to one initialized pollfd for the live tty.
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 5_000) }, 1);
+        assert_ne!(ready.revents & libc::POLLIN, 0);
+    };
+    // SSH was notified about input, but the local confirmation consumed it.
+    send(b"y\n");
+    let mut buf = [0; 2];
+    local.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"y\n");
+    assert_eq!(
+        ssh.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    send(b"z\n");
+    ssh.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"z\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ssh_keeps_piped_input() {
+    let (input, _output) = std::io::pipe().unwrap();
+    assert!(ssh_tty_input(&input).unwrap().is_none());
+}
+
 #[test]
 fn confirmation_accepts_plain_and_bracketed_paste_yes() {
     assert!(confirmation_approved("y\n"));
