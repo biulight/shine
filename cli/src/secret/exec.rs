@@ -240,7 +240,7 @@ impl TempFile {
         file.write_all(&decoded).await?;
         file.flush().await?;
         drop(file);
-        temp.verify()?;
+        temp.verify_at(temp.path())?;
         // Windows readers may deny write sharing. Retain only a read handle
         // while the external tool is running, without losing the original identity.
         #[cfg(windows)]
@@ -257,13 +257,29 @@ impl TempFile {
         Ok(temp)
     }
 
-    fn verify(&self) -> Result<()> {
+    fn verify_at(&self, path: &Path) -> Result<()> {
         self.output.verify()?;
         anyhow::ensure!(
-            native::path_identity(self.path())? == native::identity(&self.held)?,
+            native::path_identity(path)? == native::identity(&self.held)?,
             "temporary ciphertext file changed"
         );
         Ok(())
+    }
+
+    pub(super) fn gpg_path(&self) -> Result<std::borrow::Cow<'_, Path>> {
+        #[cfg(windows)]
+        {
+            // GnuPG rejects verbatim paths. Only change the tool argument, and
+            // check that Win32 normalization still opens the staged file.
+            let path = self.path().to_str().context("invalid GPG input path")?;
+            let path =
+                std::path::PathBuf::from(crate::path_display::strip_windows_verbatim_prefix(path));
+            anyhow::ensure!(path.is_absolute(), "unsupported GPG input path");
+            self.verify_at(&path)?;
+            Ok(path.into())
+        }
+        #[cfg(not(windows))]
+        Ok(self.path().into())
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -273,7 +289,7 @@ impl TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        if self.verify().is_ok() {
+        if self.verify_at(self.path()).is_ok() {
             let _ = std::fs::remove_file(self.path());
         }
     }
@@ -422,6 +438,8 @@ mod tests {
         #[cfg(windows)]
         std::fs::rename(&path, root.join("saved")).unwrap();
         std::fs::write(&path, b"keep").unwrap();
+        #[cfg(windows)]
+        assert!(file.gpg_path().is_err());
         drop(file);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_dir_all(root).unwrap();

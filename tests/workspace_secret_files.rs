@@ -100,6 +100,9 @@ fn main() {
   if let Some(path)=env::var_os("PROBE_MUTATE") { fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n# changed\n").unwrap(); }
   let decrypt=args.iter().any(|a| a=="--decrypt");
   if decrypt {
+   // GnuPG 2.5.18 on Windows rejects verbatim paths even when Rust can open them.
+   #[cfg(windows)]
+   assert!(!args.last().unwrap().as_encoded_bytes().starts_with(br"\\?\"), "verbatim GPG input");
    if let Some(log)=env::var_os("PROBE_DECRYPT_LOG") {
     writeln!(fs::OpenOptions::new().append(true).open(log).unwrap(), "decrypt").unwrap();
    }

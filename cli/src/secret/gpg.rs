@@ -48,7 +48,7 @@ async fn decrypt_base64_gpg(
     ensure_command("gpg")?;
 
     let encrypted_file = TempFile::stage(output, encoded_secret).await?;
-    decrypt_gpg_file(encrypted_file.path(), key, strict).await
+    decrypt_gpg_file(&encrypted_file, key, strict).await
 }
 
 pub async fn encrypt_gpg_secret_to_base64(
@@ -95,7 +95,7 @@ pub(super) async fn decrypt_bytes(
     let file = TempFile::stage(output, encoded).await?;
     let child = Command::new("gpg")
         .args(["--no-options", "--decrypt", "--output", "-"])
-        .arg(file.path())
+        .arg(file.gpg_path()?.as_os_str())
         .kill_on_drop(true)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped())
@@ -119,7 +119,7 @@ fn validate_recipients(recipients: &[String]) -> Result<Vec<&str>> {
     Ok(cleaned)
 }
 
-async fn decrypt_gpg_file(path: &Path, key: bool, strict: bool) -> Result<String> {
+async fn decrypt_gpg_file(file: &TempFile, key: bool, strict: bool) -> Result<String> {
     let mut command = crate::proc::tool_command("gpg");
     if strict {
         command.arg("--no-options");
@@ -128,7 +128,7 @@ async fn decrypt_gpg_file(path: &Path, key: bool, strict: bool) -> Result<String
         .kill_on_drop(true)
         .arg("--decrypt")
         .args(["--output", "-"])
-        .arg(path)
+        .arg(file.gpg_path()?.as_os_str())
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped())
         .stderr(if key {

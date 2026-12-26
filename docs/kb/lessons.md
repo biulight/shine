@@ -1,5 +1,17 @@
 # Lessons Learned
 
+## Check the Windows path passed to GnuPG
+
+GnuPG 2.5.18 on Windows reported a missing file for a verbatim path that Rust
+could open. With the same ciphertext and keyring, the ordinary drive path worked.
+Keep the resolved path for [staging and cleanup](../../cli/src/secret/exec.rs).
+Before passing a different spelling to [GPG](../../cli/src/secret/gpg.rs), recheck
+the output location and match the file to the held handle. Reject a replacement.
+
+The [Workspace probe](../../tests/workspace_secret_files.rs) rejects verbatim
+GPG inputs on Windows. Exercise both a cache hit and a binary file group so that
+the string and byte decryption paths both run.
+
 ## Check Bash completion in a fresh shell
 
 On macOS Bash 3.2, `source <(COMPLETE=bash shine)` can succeed without registering
