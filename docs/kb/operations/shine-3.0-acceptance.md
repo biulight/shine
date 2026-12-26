@@ -382,6 +382,26 @@ Windows 的 [Bun 启动器和 PowerShell 配置](../decisions/0231-windows-shell
    有时还会出现 `Broken pipe`。用同一份补全输出对照普通文件和进程替换两种加载方式。
    `shine completions install` 成功或缺少错误输出都不能证明补全可用。
 
+## 外部集成前的隔离检查
+
+10.5.1 只判定后续验收条件。按下节隔离运行时，记录工具的实际路径、版本和摘要。
+清除继承的身份、代理和 SSH 会话变量，分别确认管道与终端的标准输入和标准错误。
+核对版本管理器、系统目录和用户目录中同名程序的选择顺序。插件存在不能证明设备可用。
+
+1. **软件加密。** 同时隔离用户目录和空的 `GNUPGHOME`。Windows 上仅查询 GPG 版本也可能在
+   临时用户目录中生成 `AppData/Roaming/gnupg/common.conf`。复查两处写入。
+   [混合后端测试](../../../cli/src/secret/hybrid.rs)另建两个密钥环，完成或中断后逐个核实测试 agent 和目录的清理。
+   用不同收件人区分各层加密策略。解密时，Shine 按[用户运行时](../decisions/0199-age-identity-review.md)选择 age 身份路径，
+   GnuPG 从对应密钥环选择私钥。[hybrid](../decisions/0084-hybrid-secret-envelope.md) 按本机选定的后端遵循相应规则。
+2. **SSH。** 精简 Windows 子进程环境时保留指向隔离目录的 `ProgramData`，先验证 `ssh -V`。
+   [传输](../../manual/guides/ssh-transfer.md)分开检查 rsync 默认跳过和 SCP 可能覆盖已有文件的行为，
+   中断后核对两端。Broker 直接请求每次都要本地确认。对[混合请求](../../../cli/src/ssh/broker/tests.rs)
+   在审批期间改变身份选择，复查失败时连首个 GPG 调用也不得发生。
+3. **系统集成。** 盘点只查管理工具。不要用 `shine state check` 探测可用性，它可能触发
+   [原生服务检查和维护缓存写入](../../../cli/src/maintenance/mod.rs)。Windows 的
+   [历史任务](../../../cli/src/legacy_serve.rs)位于计划任务根目录，换账户不能隔离同名任务。
+   仅在独立可恢复的系统中确认没有既有同名任务后安排实测。已有管理员会话不能证明普通用户提权行为。
+
 ## 证据与放行
 
 每例隔离 HOME、平台配置目录、运行时、工具及 PATH，清除无关覆盖，分别限制项目和 Workspace 的向上发现。
