@@ -313,6 +313,7 @@ pub async fn handle_ssh(
     let ParsedSshArgs {
         options: ssh_options,
         user_set_control_options,
+        request_tty,
         host,
         remote_command,
     } = split_ssh_args(args)?;
@@ -343,12 +344,14 @@ pub async fn handle_ssh(
             local_theme.map(theme::Theme::as_str),
             &forwarded_env,
             &remote_command,
+            request_tty,
         )?;
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.args(build_windows_ssh_invocation_args(
             &ssh_options,
             &host,
             &wrapped_command,
+            remote_command.is_empty(),
         ));
         return finish_ssh_status(run_ssh_with_ctrl_c(&mut cmd).await?);
     }
@@ -825,6 +828,7 @@ mod tests {
             &["-p".to_string(), "2222".to_string()],
             "windows-host",
             "powershell.exe -NoProfile -EncodedCommand QQ==",
+            true,
         );
 
         assert_eq!(
@@ -840,6 +844,12 @@ mod tests {
         assert!(!invocation.iter().any(|arg| arg == "-R"));
         assert!(!invocation.iter().any(|arg| arg.contains("env ")));
         assert!(!invocation.iter().any(|arg| arg.contains("sh -c")));
+        for option in ["-t", "-T", "-tt"] {
+            assert_eq!(
+                build_windows_ssh_invocation_args(&[option.into()], "host", "wrapped", false),
+                [option, "-oRequestTTY=no", "host", "wrapped"]
+            );
+        }
     }
 
     #[test]
@@ -1006,13 +1016,13 @@ mod tests {
                 "C:\\Program Files\\tool.exe".to_string(),
                 "one ' $ & % !".to_string(),
             ],
+            false,
         )
         .unwrap();
 
-        assert!(wrapped.starts_with("powershell.exe -NoProfile -EncodedCommand "));
         assert!(!wrapped.contains("REMOTE_VALUE"));
         assert!(!wrapped.contains("$dollar"));
-        let bootstrap = decode_powershell_script(wrapped.rsplit_once(' ').unwrap().1);
+        let bootstrap = decode_windows_bootstrap(&wrapped);
         let encoded = bootstrap
             .split(" -EncodedCommand '")
             .nth(1)
@@ -1036,6 +1046,11 @@ mod tests {
         assert!(script.contains("exit $LASTEXITCODE"));
     }
 
+    fn decode_windows_bootstrap(command: &str) -> String {
+        let encoded = command.split_once("FromBase64String('").unwrap().1;
+        decode_powershell_script(encoded.split_once('\'').unwrap().0)
+    }
+
     fn decode_powershell_script(encoded: &str) -> String {
         let bytes = BASE64.decode(encoded).unwrap();
         let units = bytes
@@ -1050,7 +1065,8 @@ mod tests {
     #[test]
     fn windows_wrapped_command_uses_no_exit_for_interactive_session() {
         let wrapped =
-            build_windows_wrapped_remote_command("sid", None, &BTreeMap::new(), &[]).unwrap();
+            build_windows_wrapped_remote_command("sid", None, &BTreeMap::new(), &[], false)
+                .unwrap();
         let bootstrap = decode_powershell_script(wrapped.rsplit_once(' ').unwrap().1);
         assert!(bootstrap.contains("& $shell -NoExit -EncodedCommand "));
         assert!(!bootstrap.contains("& $shell -NoProfile"));
@@ -1063,11 +1079,12 @@ mod tests {
             None,
             &BTreeMap::new(),
             &["exit".to_string(), "7".to_string()],
+            false,
         )
         .unwrap();
 
-        assert!(wrapped.starts_with("powershell.exe -NoProfile -EncodedCommand "));
-        let bootstrap = decode_powershell_script(wrapped.rsplit_once(' ').unwrap().1);
+        assert!(wrapped.ends_with("; exit $LASTEXITCODE"));
+        let bootstrap = decode_windows_bootstrap(&wrapped);
         assert!(bootstrap.contains("Get-Command pwsh.exe -CommandType Application"));
         assert!(bootstrap.contains("$pwsh.Source"));
         assert!(bootstrap.contains("else { 'powershell.exe' }"));
@@ -1077,9 +1094,54 @@ mod tests {
     }
 
     #[test]
+    fn windows_explicit_tty_keeps_the_command_opaque_without_loading_a_profile() {
+        let wrapped = build_windows_wrapped_remote_command(
+            "sid",
+            None,
+            &BTreeMap::new(),
+            &["hostname".into()],
+            true,
+        )
+        .unwrap();
+        let encoded = wrapped
+            .strip_prefix("powershell.exe -NoProfile -EncodedCommand ")
+            .unwrap();
+        let bootstrap = decode_powershell_script(encoded);
+        assert!(bootstrap.contains("& $shell -NoProfile -EncodedCommand "));
+        assert!(!bootstrap.contains("-NoExit"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_remote_command_preserves_native_status_through_each_login_shell() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let wrapped = build_windows_wrapped_remote_command(
+            "sid",
+            None,
+            &BTreeMap::new(),
+            &["cmd.exe", "/d", "/c", "echo ran&&exit /b 37"].map(String::from),
+            false,
+        )
+        .unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/s", "/c"])
+            .raw_arg(format!(r#""{wrapped}""#));
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+        for shell in [&mut cmd, &mut ps] {
+            let output = shell.output().unwrap();
+            assert_eq!(output.status.code(), Some(37), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ran");
+        }
+    }
+
+    #[test]
     fn windows_wrapped_command_rejects_nul_values() {
         let forwarded = BTreeMap::from([("REMOTE_VALUE".to_string(), "bad\0value".to_string())]);
-        let error = build_windows_wrapped_remote_command("sid", None, &forwarded, &[]).unwrap_err();
+        let error =
+            build_windows_wrapped_remote_command("sid", None, &forwarded, &[], false).unwrap_err();
         assert!(error.to_string().contains("NUL"));
     }
 

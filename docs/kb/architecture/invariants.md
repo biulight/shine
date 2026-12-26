@@ -1890,10 +1890,11 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   Keep SCP nonrecursive, including fallback. Require each uploaded basename
   to match the literal name checked by the receiver. Keep previews available.
   The peer cannot choose the runtime used for local path checks.
-- **SSH construction preserves the user option boundary and wrapper bytes.** The named parsed
+- **SSH construction preserves the user option boundary and payload quoting.** The named parsed
   result is local input data, not approval. Preserve separate/attached option values, repeated
-  option order, `--`, destination and remote argv; POSIX quoting and encoded Windows wrappers stay
-  byte-compatible. An explicit `-S`, `-o ControlPath` or `-o ControlMaster` keeps the user's
+  option order, `--`, destination and remote argv. Quote POSIX arguments individually and encode
+  Windows payloads as UTF-16LE Base64. [Windows commands](../decisions/0232-windows-ssh-command-status.md)
+  default to no PTY and run once. An explicit `-S`, `-o ControlPath` or `-o ControlMaster` keeps the user's
   reconnect options authoritative for transfers. Pure builders own no listener, process or broker
   capability. Session setup,
   broker mode/trust/nonce checks and cleanup remain at the original orchestration boundaries

@@ -139,9 +139,12 @@ shine ssh --remote-shell windows --with-secret GH_TOKEN windows-host
 shine ssh --remote-shell windows --with API_URL windows-host Get-ChildItem Env:API_URL
 ```
 
-Shine uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. Interactive sessions load
-your normal PowerShell profile; explicit remote commands do not. If a command depends on your
-profile settings, account for that when running it remotely.
+Shine uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. Opening a shell loads
+your normal PowerShell profile. Running a single command skips the profile and requests no
+terminal by default so scripts can check the exit code.
+
+If the command needs a terminal, put `-t` before the host. With a terminal, Windows OpenSSH
+can return zero even when the command fails. Use `-T` for automation that relies on the exit code.
 
 Windows remote mode does not support `shine local download`, `upload`, or `status`. Use system
 `scp`, `sftp`, or another transfer tool.

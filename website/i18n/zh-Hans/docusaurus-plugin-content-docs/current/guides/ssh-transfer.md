@@ -123,8 +123,11 @@ shine ssh --remote-shell windows --with-secret GH_TOKEN windows-host
 shine ssh --remote-shell windows --with API_URL windows-host Get-ChildItem Env:API_URL
 ```
 
-Shine 优先使用 PowerShell 7，否则使用 Windows PowerShell 5.1。交互会话会加载正常的
-PowerShell profile，显式远端命令不会。如果命令依赖 profile 中的设置，远端执行时需考虑这一差异。
+Shine 优先使用 PowerShell 7，否则使用 Windows PowerShell 5.1。打开交互式 Shell 时会加载
+你的 PowerShell profile。执行单条命令时跳过 profile，默认不分配终端，便于脚本检查退出码。
+
+如果命令需要终端，在主机名前加 `-t`。分配终端后，即使命令失败，Windows OpenSSH
+也可能返回零。依赖退出码的自动化脚本可用 `-T` 明确禁用终端。
 
 Windows 远端模式不支持 `shine local download`、`upload` 或 `status`。需要传文件时，
 请使用系统 `scp`、`sftp` 或其他传输工具。

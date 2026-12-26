@@ -2107,7 +2107,8 @@ in the quoted `env ... sh -c` wrapper and creates the transfer listener/`-R` cha
 the session hint, theme, and selected variables and creates no listener, reverse forward, or
 `shine local` channel. Its interactive child loads the selected PowerShell's normal profile so
 managed PATH entries and source-command wrappers are available; an explicit remote command keeps
-`-NoProfile` for deterministic execution. Values are session-only but
+`-NoProfile` for deterministic execution. Explicit commands [default to no PTY](../decisions/0232-windows-ssh-command-status.md)
+and propagate native status through the outer shell. Values are session-only but
 necessarily exposed in process argv/environments on the local and remote hosts; see
 [ADR 0014](../decisions/0014-explicit-ssh-env-forwarding.md) and
 [ADR 0015](../decisions/0015-windows-ssh-environment-forwarding.md).

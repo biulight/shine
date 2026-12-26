@@ -43,17 +43,15 @@ pub(super) fn build_wrapped_remote_command(
 }
 
 /// Builds an opaque Windows PowerShell remote command. OpenSSH passes this
-/// through cmd.exe on typical Windows servers, so only the Base64 alphabet is
-/// allowed to carry user-controlled values across that boundary. A small
-/// Windows PowerShell bootstrap probes for PowerShell 7 before launching the
-/// real encoded payload in the selected shell. Keeping the outer command free
-/// of CMD operators also works when the SSH server's default shell has already
-/// been changed from CMD to PowerShell.
+/// through CMD or PowerShell. Only Base64 carries user-controlled values
+/// across that boundary. Probe for PowerShell 7 before launching the selected
+/// shell so a failing command never runs a second time.
 pub(super) fn build_windows_wrapped_remote_command(
     session_id: &str,
     local_theme: Option<&str>,
     forwarded_env: &BTreeMap<String, String>,
     remote_command: &[String],
+    request_tty: bool,
 ) -> Result<String> {
     let mut script = String::new();
     push_powershell_env_assignment(&mut script, "SHINE_SSH_SESSION", session_id)?;
@@ -76,7 +74,7 @@ pub(super) fn build_windows_wrapped_remote_command(
             script.push_str(&powershell_single_quoted_literal(argument)?);
         }
         script.push_str(
-            "\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\nif (-not $?) { exit 1 }\n",
+            "\n$ok = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\nif (-not $ok) { exit 1 }\n",
         );
     }
 
@@ -93,8 +91,20 @@ pub(super) fn build_windows_wrapped_remote_command(
          if (-not $ok) {{ exit 1 }}\n"
     );
     let bootstrap_encoded = BASE64.encode(utf16le_bytes(&bootstrap)?);
+    // Windows OpenSSH's PTY path can strip quotes around -Command. Keep
+    // the opaque invocation there, even for an explicit command with -t.
+    if interactive || request_tty {
+        return Ok(format!(
+            "powershell.exe -NoProfile -EncodedCommand {bootstrap_encoded}"
+        ));
+    }
+
+    // PowerShell as the SSH login shell maps native errors to 1 unless it
+    // exits with the actual code. CMD passes the same suffix to -Command,
+    // where it is valid PowerShell too. Keep the fixed decoder double-quoted
+    // for CMD and free of variable references for the outer PowerShell.
     Ok(format!(
-        "powershell.exe -NoProfile -EncodedCommand {bootstrap_encoded}"
+        r#"powershell.exe -NoProfile -Command "& ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{bootstrap_encoded}'))))"; exit $LASTEXITCODE"#
     ))
 }
 

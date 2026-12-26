@@ -484,12 +484,7 @@ exec /bin/sh -c "$1"
 #[test]
 fn ssh_cli_preserves_option_order_and_remote_wrapper_boundaries_in_both_modes() {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    fn decoded_command(command: &str) -> String {
-        let encoded = command
-            .rsplit("-EncodedCommand ")
-            .next()
-            .unwrap()
-            .trim_matches('\'');
+    fn decoded_command(encoded: &str) -> String {
         let bytes = BASE64.decode(encoded).unwrap();
         String::from_utf16(
             &bytes
@@ -558,19 +553,21 @@ fn ssh_cli_preserves_option_order_and_remote_wrapper_boundaries_in_both_modes() 
             .map(|arg| std::str::from_utf8(arg).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(&argv[..options.len()], options);
-        assert_eq!(argv[options.len()], "-t");
         assert_eq!(argv[argv.len() - 2], "fixture.invalid");
         let wrapped = argv.last().unwrap();
         if mode == "posix" {
+            assert_eq!(argv[options.len()], "-t");
             assert_eq!(argv[options.len() + 1], "-R");
             assert!(wrapped.contains("FORWARDED='O'"));
             assert!(wrapped.contains("spaced argument"));
             assert!(wrapped.contains("$literal"));
             assert!(!argv.iter().any(|arg| arg.starts_with("ControlPath=")));
         } else {
-            assert!(!argv.contains(&"-R"));
+            assert_eq!(&argv[options.len()..argv.len() - 2], ["-oRequestTTY=no"]);
             assert!(!wrapped.contains("O'Connor"));
-            let bootstrap = decoded_command(wrapped);
+            let encoded = wrapped.split_once("FromBase64String('").unwrap().1;
+            let bootstrap = decoded_command(encoded.split_once('\'').unwrap().0);
+            assert!(wrapped.ends_with("; exit $LASTEXITCODE"));
             let payload_encoded = bootstrap
                 .split("-EncodedCommand '")
                 .nth(1)

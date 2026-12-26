@@ -1,6 +1,6 @@
 # 0015 — Explicit PowerShell environment forwarding for Windows SSH remotes
 
-- **Status**: accepted
+- **Status**: accepted, amended for [explicit command status](0232-windows-ssh-command-status.md)
 - **Evidence**: `cli/src/commands/cli.rs` (`RemoteShell`), `cli/src/ssh/mod.rs`
   (`build_windows_wrapped_remote_command`)
 
@@ -19,10 +19,9 @@ encoded Windows PowerShell bootstrap uses `Get-Command` to prefer `pwsh.exe` (Po
 back to `powershell.exe` (Windows PowerShell 5.1) when `pwsh.exe` is unavailable. Interactive
 sessions invoke the selected shell with `-NoExit -EncodedCommand <payload>` so its normal profile
 loads; explicit remote commands use `-NoProfile -EncodedCommand <payload>` for deterministic
-execution. The outer remote command stays a single `powershell.exe -EncodedCommand` invocation
-with no CMD operators, so it also works when
-the SSH server's default shell is already PowerShell rather than CMD. Shell selection happens
-before the payload runs, and the bootstrap invokes it exactly once and propagates its exit code.
+execution. Shell selection happens before the payload runs, and the bootstrap invokes it
+exactly once. [ADR 0232](0232-windows-ssh-command-status.md) defines the outer invocation
+and exit status limits for terminal and non-terminal commands.
 The outer remote command contains no user values. It injects the session hint, terminal theme, and
 explicit `--with`/`--with-secret` variables, but creates no listener, `-R` forwarding, token, or
 transfer context.

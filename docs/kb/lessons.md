@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## Check Windows SSH exit status at the client
+
+A remote process can return 37 while the SSH client reports 1 through PowerShell or 0 with
+a PTY. Compare the same child command with and without a terminal. Count an output marker
+unique to the remote child. A local prompt or a successful wrapper launch does not prove
+the command ran. See [ADR 0232](decisions/0232-windows-ssh-command-status.md).
+
 ## Check the Windows path passed to GnuPG
 
 GnuPG 2.5.18 on Windows reported a missing file for a verbatim path that Rust
