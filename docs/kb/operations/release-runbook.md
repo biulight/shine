@@ -5,21 +5,37 @@ How to cut a stable release. Prerequisite reading:
 [ADR 0002](../decisions/0002-hand-written-changelog.md) (changelog policy),
 [`conventions.md`](../conventions.md) § Versioning.
 
+## Select the stable baseline
+
+Before creating a tag on `release`, use the latest stable `vX.Y.Z` for the version
+decision and the hand-written changelog. Recheck it before each RC and the stable release.
+
+```bash
+baseline=$(git tag --list 'v[0-9]*' --sort=-version:refname |
+  grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sed -n '1p')
+git log "${baseline:?No stable version tag found}..HEAD" --oneline
+```
+
+For example, with `v2.14.2` and `v3.0.0-rc.1` present, review changes since
+`v2.14.2`. If no stable tag is available, check the local tag history before continuing.
+
 ## Steps
 
-1. **Establish the baseline.** On `release`:
-   ```bash
-   git tag --list 'v*' --sort=-version:refname | head -1   # latest stable tag — NOT `preview`
-   git log <latest-tag>..HEAD --oneline
-   ```
+1. **Review the [stable baseline](#select-the-stable-baseline).** Check the actual changes
+   against that version, including incompatible behavior and required migration steps.
 2. **Decide the bump.** Incompatible public CLI, configuration, automation, or library contracts
    → major; backward-compatible user-facing features → minor; only backward-compatible fixes →
    patch. Ignore `fix(lint|clippy|fmt|typo|build|ci|internal)` commits.
-3. **Bump versions.** Update the workspace version in root `Cargo.toml`, which keeps
-   `shine-cli` and `shine-core` in sync; refresh `Cargo.lock` (`cargo check`).
-4. **Write CHANGELOG.md by hand.** New `## [x.y.z] — YYYY-MM-DD` section, entries grouped under
-   Features / Bug Fixes / Internal / Docs, plain English, user-facing. Do **not** use git-cliff
-   for this file.
+3. **Bump versions.** For stable releases and RCs, set both `workspace.package.version`
+   and `workspace.dependencies.shine-core.version` in the root `Cargo.toml` to the same
+   version, including the `-rc.N` suffix when applicable. Both crates inherit the package
+   version, but the CLI's dependency requirement is separate. Run `cargo check` to
+   refresh `Cargo.lock` and verify both crate versions there.
+4. **Write CHANGELOG.md by hand.** Maintain the English summary under `Unreleased` until
+   preparing the dated `## [x.y.z] — YYYY-MM-DD` entry. Lead with breaking changes and a
+   migration link when applicable, then group entries under Features / Bug Fixes / Internal / Docs.
+   Exclude regressions introduced and fixed within this development cycle. The workflow
+   uses git-cliff only for the GitHub Release body.
 5. **Verify public documentation** when the release changes user-visible behavior: update both the
    English default manual and Simplified Chinese locale. Publish only the latest stable
    documentation within each major, plus `Next` ([ADR 0089](../decisions/0089-documentation-version-retention.md)).

@@ -5194,9 +5194,10 @@ local rule files beside the profile rather than into the old publishing director
 
 ## Release practice — count from the latest stable tag
 
-When cutting a release, always diff against the latest stable `v*` tag
-(`git tag --list 'v*' --sort=-version:refname | head -1`), never `preview` and never
-`git describe --tags --abbrev=0` alone (it can resolve to `preview`).
+Taking the first version-sorted `v*` tag can select an RC and omit changes already in it.
+`git describe --tags --abbrev=0` can also select `preview`. Use the runbook's
+[stable baseline](operations/release-runbook.md#select-the-stable-baseline) for the
+version decision and hand-written changelog. Generated GitHub RC notes are incremental.
 
 ## 2026-09-05 — Shell ownership and missing-source inspection must agree with planning
 

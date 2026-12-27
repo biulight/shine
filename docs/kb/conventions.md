@@ -31,9 +31,9 @@ Repository-specific conventions. Build/test/lint commands live in [`AGENTS.md`](
 
 ## Versioning
 
-- Baseline for any version-bump decision is the **latest stable `v*` tag** — never the moving
-  `preview` tag. Find it with:
-  `git tag --list 'v*' --sort=-version:refname | head -1`
+- Base version decisions and the hand-written changelog on the
+  [latest stable `vX.Y.Z` tag](operations/release-runbook.md#select-the-stable-baseline).
+  Exclude prereleases and the moving `preview` tag even when preparing an RC.
 - Follow Semantic Versioning for the published CLI and `shine-core`: incompatible public CLI,
   configuration, automation, or library-contract changes → major; backward-compatible
   user-facing features → minor; only backward-compatible user-facing fixes → patch.
