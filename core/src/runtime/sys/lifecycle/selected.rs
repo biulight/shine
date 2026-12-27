@@ -18,7 +18,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             missing,
             needs_admin,
         } = self
-            .preflight_managed_sys(request, selected, manifest)
+            .preflight_managed_sys(request, selected, manifest, approval.map(|(plan, _)| plan))
             .await?;
         if needs_admin > 0 {
             for item in selected {

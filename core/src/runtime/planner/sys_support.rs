@@ -421,12 +421,20 @@ pub(super) fn validate_sys_request(request: &SysManagedPlanRequest) -> Result<()
     Ok(())
 }
 
-pub(super) async fn sys_receipt_modified<H: FileSystemObservationHost + SplitDnsObservationHost>(
+#[derive(PartialEq, Eq)]
+pub(super) enum SysReceiptState {
+    Unmodified,
+    Modified,
+    MissingWithoutBackup,
+}
+
+pub(super) async fn sys_receipt_state<H: FileSystemObservationHost + SplitDnsObservationHost>(
     runtime: &CoreRuntime<H>,
     receipt: &SystemReceipt,
     state: &mut StateCapture,
     target: &str,
-) -> Result<bool> {
+) -> Result<SysReceiptState> {
+    use SysReceiptState::*;
     match receipt {
         SystemReceipt::ManagedFile(receipt) => {
             capture_path_state(
@@ -437,10 +445,13 @@ pub(super) async fn sys_receipt_modified<H: FileSystemObservationHost + SplitDns
             )
             .await?;
             let current = read_optional(runtime.host(), &receipt.destination).await?;
-            Ok(current
-                .as_deref()
-                .map(crate::install::hash_content)
-                .is_some_and(|hash| hash != receipt.content_hash))
+            Ok(match current {
+                None if receipt.backup.is_none() => MissingWithoutBackup,
+                Some(bytes) if crate::install::hash_content(&bytes) != receipt.content_hash => {
+                    Modified
+                }
+                _ => Unmodified,
+            })
         }
         SystemReceipt::SplitDns(receipt) => {
             let request = SplitDnsRequest {
@@ -458,11 +469,18 @@ pub(super) async fn sys_receipt_modified<H: FileSystemObservationHost + SplitDns
                 format!("receipt-resource:{target}"),
                 observed.exists.then_some(observed.content.as_slice()),
             )?;
-            Ok(observed.exists
-                && !String::from_utf8_lossy(&observed.content)
-                    .contains(&format!("split-dns:{}", receipt.item_id)))
+            Ok(
+                if observed.exists
+                    && !String::from_utf8_lossy(&observed.content)
+                        .contains(&format!("split-dns:{}", receipt.item_id))
+                {
+                    Modified
+                } else {
+                    Unmodified
+                },
+            )
         }
-        SystemReceipt::Script { .. } => Ok(true),
+        SystemReceipt::Script { .. } => Ok(Modified),
     }
 }
 

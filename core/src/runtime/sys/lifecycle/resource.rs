@@ -15,6 +15,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             .find(|entry| entry.os_id == request.os_id && entry.item_id == item.id);
         let previous = previous_entry.and_then(|entry| entry.receipt.as_ref());
         let (resource, execution) = if let Some((plan, approval)) = approval {
+            if reviewed_step(Some(plan), &item.id)
+                .is_some_and(|step| step.action == PlanActionV1::Preserve)
+            {
+                return Ok((
+                    Err(preserved_resource(
+                        previous.context("missing preserved Sys receipt")?,
+                    )),
+                    None,
+                ));
+            }
             let prepared = self
                 .prepare_sys_apply_transaction(&request.os_id, item, previous_entry)
                 .await;

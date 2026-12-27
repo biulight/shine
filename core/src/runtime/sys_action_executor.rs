@@ -478,6 +478,7 @@ where
         };
         if !plan.steps.iter().any(|step| {
             step.target == action.target
+                && step.kind != Some(crate::plan::PlanStepKindV1::SysMissingFileReceiptRemoval)
                 && matches!(
                     step.action,
                     PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove

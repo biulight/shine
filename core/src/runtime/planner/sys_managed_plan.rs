@@ -205,12 +205,13 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
             let action = if request.operation == LifecycleOperation::Uninstall {
                 match previous {
                     Some(receipt) => {
-                        let modified =
-                            sys_receipt_modified(self, receipt, &mut state, &target).await?;
-                        if modified {
-                            PlanActionV1::Preserve
-                        } else {
-                            PlanActionV1::Remove
+                        match sys_receipt_state(self, receipt, &mut state, &target).await? {
+                            SysReceiptState::Modified => PlanActionV1::Preserve,
+                            SysReceiptState::MissingWithoutBackup => {
+                                receipt_only = true;
+                                PlanActionV1::Remove
+                            }
+                            SysReceiptState::Unmodified => PlanActionV1::Remove,
                         }
                     }
                     None => PlanActionV1::None,
@@ -236,13 +237,14 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 }) {
                     PlanActionV1::Blocked
                 } else if previous.is_some()
-                    && sys_receipt_modified(
+                    && sys_receipt_state(
                         self,
                         previous.expect("checked receipt"),
                         &mut state,
                         &target,
                     )
                     .await?
+                        == SysReceiptState::Modified
                 {
                     PlanActionV1::Preserve
                 } else {
@@ -289,9 +291,14 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                     },
                 );
             }
-            if action == PlanActionV1::None {
+            if receipt_only && action == PlanActionV1::Remove {
+                step = step.with_kind(PlanStepKindV1::SysMissingFileReceiptRemoval);
+            }
+            if matches!(action, PlanActionV1::None | PlanActionV1::Preserve)
+                || step.kind == Some(PlanStepKindV1::SysMissingFileReceiptRemoval)
+            {
                 // Keep author statements and observations, but no operation capabilities
-                // for an item whose desired state already matches its owned receipt.
+                // for a resource that the reviewed operation must leave untouched.
                 item_permissions.required.clear();
                 item_permissions.filesystem_review.clear();
             }

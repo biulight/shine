@@ -1814,9 +1814,10 @@ async fn split_dns_unrecognized_receipt_observes_native_file_content() {
         tokio::fs::write(&resource, bytes).await.unwrap();
         let mut state = StateCapture::new("sys", LifecycleOperation::Uninstall).unwrap();
         assert_eq!(
-            sys_receipt_modified(&runtime, &receipt, &mut state, "sys/split-dns")
+            sys_receipt_state(&runtime, &receipt, &mut state, "sys/split-dns")
                 .await
-                .unwrap(),
+                .unwrap()
+                == SysReceiptState::Modified,
             modified,
         );
         assert_eq!(tokio::fs::read(&resource).await.unwrap(), bytes);
@@ -2410,6 +2411,134 @@ target = '~/.config/managed.txt'
                 .unwrap(),
             manifest
         );
+    }
+}
+
+#[tokio::test]
+async fn protected_sys_preservation_needs_no_admin_for_apply_or_uninstall() {
+    let (base, destination, mut entry) = installed_managed_file_without_preset();
+    let Some(SystemReceipt::ManagedFile(file)) = &mut entry.receipt else {
+        unreachable!()
+    };
+    file.privileged = true;
+    let runtime = CoreRuntime::new(
+        base.host().clone(),
+        base.context().clone(),
+        managed_file_snapshot("managed.txt"),
+    );
+    runtime.host().put_file(&destination, b"personal".to_vec());
+    let manifest = SysRunManifest {
+        schema_version: crate::runtime::SYS_MANIFEST_SCHEMA_VERSION,
+        entries: vec![entry],
+    };
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    for operation in [LifecycleOperation::Install, LifecycleOperation::Uninstall] {
+        let request = managed_request(operation, "test", Some("managed"));
+        let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+        assert_eq!(plan.steps[0].action, PlanActionV1::Preserve);
+        assert_plan_diagnostic(&plan, "sys_resource_user_modified");
+        assert!(
+            !plan
+                .permissions
+                .required
+                .contains(&PermissionV1::Administrator)
+        );
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let report = runtime
+            .run_managed_sys_approved(
+                request,
+                &approval,
+                &mut NoAdminInteraction,
+                &mut crate::runtime::NullObserver,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.summary.failed, 1);
+        assert_eq!(
+            report.lifecycle.outcomes[0].diagnostic_codes,
+            ["sys_resource_user_modified"]
+        );
+        assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
+        assert_eq!(
+            runtime.host().read(&destination).await.unwrap(),
+            b"personal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_sys_file_allows_only_receipt_removal_even_after_lock_wait() {
+    for change in ["none", "file", "receipt"] {
+        let (runtime, destination, mut entry) = installed_managed_file_without_preset();
+        let Some(SystemReceipt::ManagedFile(file)) = &mut entry.receipt else {
+            unreachable!()
+        };
+        file.privileged = true;
+        let mut manifest = SysRunManifest {
+            schema_version: crate::runtime::SYS_MANIFEST_SCHEMA_VERSION,
+            entries: vec![entry],
+        };
+        manifest
+            .save(runtime.host(), &runtime.context().shine_dir)
+            .await
+            .unwrap();
+        runtime.host().remove_file(&destination).await.unwrap();
+        let request = managed_request(LifecycleOperation::Uninstall, "test", None);
+        let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
+        assert!(
+            !plan
+                .permissions
+                .required
+                .contains(&PermissionV1::Administrator)
+        );
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let guard = runtime.host().acquire_privileged_operation().await.unwrap();
+        let mut observer = crate::runtime::NullObserver;
+        let mut interaction = NoAdminInteraction;
+        let pending =
+            runtime.run_managed_sys_approved(request, &approval, &mut interaction, &mut observer);
+        tokio::pin!(pending);
+        assert!(
+            crate::runtime::tests::poll_once(pending.as_mut())
+                .await
+                .is_pending()
+        );
+        if change == "file" {
+            runtime.host().put_file(&destination, b"managed".to_vec());
+        } else if change == "receipt" {
+            manifest.entries[0].label = "Changed".to_owned();
+            manifest
+                .save(runtime.host(), &runtime.context().shine_dir)
+                .await
+                .unwrap();
+        }
+        drop(guard);
+        let result = pending.await;
+        if change != "none" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("review removal again")
+            );
+            if change == "file" {
+                assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
+            }
+            assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
+        } else {
+            assert_eq!(result.unwrap().summary.failed, 0);
+            assert!(
+                runtime
+                    .inspect_sys_run_manifest()
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
     }
 }
 

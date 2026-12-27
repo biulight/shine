@@ -1441,6 +1441,13 @@ and administrator preflight, resource execution, and outcome persistence. Batch 
 original order; a later failure leaves earlier committed resources intact. Transaction preparation
 uses fresh observations under the approved facade's existing lifecycle lock (ADR 0116).
 
+Preserved Sys resources report a conflict without requesting administrator access.
+When a managed file is absent and has no recorded backup, the reviewed
+`SysMissingFileReceiptRemoval` step permits only removal of the receipt. Under the
+privileged transaction lock, recheck the manifest, pending journal and absence of
+the file. Even a matching file that reappears needs fresh review. Changing the
+privilege recorded for a current file still requires authorization.
+
 Managed-file and split-DNS apply/update/uninstall first derive typed actions and an exact previous
 and desired `SysRunEntry`. Core writes `sys-operation-journal.toml` before the first resource
 mutation, persists the desired receipt, records receipt commit, and then removes exact rollback
