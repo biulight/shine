@@ -100,6 +100,8 @@ where
             .values()
             .filter(|assessment| {
                 assessment.file.requires_admin
+                    && assessment.content.bytes().is_some()
+                    && !assessment.unchanged_privileged_copy(approved.plan)
                     && !manifest
                         .find_by_source(&assessment.file.logical_source(&assessment.category.name))
                         .is_some_and(|entry| {
@@ -342,6 +344,7 @@ where
         if assessment
             .file
             .keeps_personal_file(&entry, &assessment.destination)
+            || assessment.unchanged_privileged_copy(approved.plan)
         {
             report.skipped += 1;
             report.lifecycle.push(LifecycleOutcomeV1::new(

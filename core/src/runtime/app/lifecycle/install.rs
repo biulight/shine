@@ -10,7 +10,6 @@ struct PreparedInstall {
     state: InstallState,
     categories: Vec<AppCategory>,
     assessed: Vec<AssessedAppFile>,
-    admin_authorized: bool,
 }
 impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn install_apps_inner(
@@ -25,19 +24,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             mut state,
             categories,
             assessed,
-            admin_authorized,
         } = self
             .prepare_app_install(&request, plan, observer, interaction)
             .await?;
         for assessment in assessed {
-            self.install_app_file(
-                assessment,
-                &request,
-                &mut approved,
-                admin_authorized,
-                &mut state,
-            )
-            .await?;
+            self.install_app_file(assessment, &request, &mut approved, &mut state)
+                .await?;
         }
 
         if let Some(approved) = approved
@@ -158,13 +150,20 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         let admin_count = assessed
             .iter()
             .filter(|assessment| {
-                assessment.file.requires_admin && !assessment.keeps_personal_file(&manifest)
+                assessment.file.requires_admin
+                    && !assessment.keeps_personal_file(&manifest)
+                    && !plan.is_some_and(|plan| assessment.unchanged_privileged_copy(plan))
             })
             .count();
-        let admin_authorized = request.dry_run
-            || admin_count == 0
-            || self.context.running_as_admin
-            || interaction.authorize_admin(admin_count).await?;
+        // Decide before dispatch. Direct copies may not persist their receipts
+        // until the entire file loop has completed.
+        if !request.dry_run
+            && admin_count > 0
+            && !self.context.running_as_admin
+            && !interaction.authorize_admin(admin_count).await?
+        {
+            bail!("administrator permission was not granted");
+        }
 
         Ok(PreparedInstall {
             state: InstallState {
@@ -178,7 +177,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             },
             categories,
             assessed,
-            admin_authorized,
         })
     }
 
@@ -187,7 +185,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         assessment: AssessedAppFile,
         request: &AppLifecycleRequest,
         approved: &mut Option<ApprovedAppInstall<'_>>,
-        admin_authorized: bool,
         state: &mut InstallState,
     ) -> Result<()> {
         let InstallState {
@@ -201,43 +198,22 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         }
         let source = assessment.file.source_rel.clone();
         let target = format!("app/{}", assessment.category.name);
-        if assessment.keeps_personal_file(manifest) {
+        if assessment.keeps_personal_file(manifest)
+            || approved
+                .as_ref()
+                .is_some_and(|a| assessment.unchanged_privileged_copy(a.plan))
+        {
             report.lifecycle.push(LifecycleOutcomeV1::new(
                 &target,
                 Some(source.display().to_string()),
                 LifecycleStatus::Unchanged,
                 [],
             ));
-            report.files.push(app_upgrade_file_report(
-                &assessment,
-                AppFileOutcome::Unchanged,
-            ));
-            return Ok(());
-        }
-        if assessment.file.requires_admin && !admin_authorized {
-            report.lifecycle.push(
-                LifecycleOutcomeV1::new(
-                    &target,
-                    Some(source.display().to_string()),
-                    LifecycleStatus::Failed,
-                    [],
-                )
-                .with_diagnostic_code("app_admin_not_authorized"),
-            );
-            report.files.push(
-                AppFileReportContext {
-                    category: assessment.category.name,
-                    source,
-                    destination: assessment.destination,
-                    transforms: assessment.file.transforms,
-                    backup: None,
-                    uninstall_strategy: None,
-                    restart_hint: assessment.file.restart_hint,
-                }
-                .finish(AppFileOutcome::Failed(
-                    "administrator permission was not granted".to_string(),
-                )),
-            );
+            let mut file = app_upgrade_file_report(&assessment, AppFileOutcome::Unchanged);
+            file.backup = manifest
+                .find_by_dest(&assessment.destination)
+                .and_then(|entry| entry.backup.clone());
+            report.files.push(file);
             return Ok(());
         }
         let content = match &assessment.content {

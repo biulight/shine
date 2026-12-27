@@ -575,6 +575,110 @@ async fn approved_app_upgrade_journals_key_owned_json_relocation() {
 }
 
 #[tokio::test]
+async fn denied_app_install_never_leaves_a_fallback_without_its_receipt() {
+    // An inactive generator uses a direct copy whose receipt is saved at the end.
+    let fallback = "[[files]]\nsource='plain'\ngenerator={script='gen.sh',when_env='ENABLE',auto=false,env=[{source='ENABLE',sensitivity='plain'}]}\n";
+    let protected = "[[files]]\nsource='protected'\nrequires_admin=true\n";
+    for files in [[fallback, protected], [protected, fallback]] {
+        let metadata = format!(
+            "metadata_schema_version=2\ndest='/etc/demo'\n[permissions]\nschema_version=1\nadministrator=true\nfilesystem=[{{access=['execute'],base='preset',path='gen.sh'}}]\nenvironment=[{{name='ENABLE',sensitivity='plain'}}]\n{}",
+            files.concat()
+        );
+        let runtime = runtime(
+            PresetSnapshot::builder(PresetSourceKind::Embedded)
+                .file("app/demo/shine.toml", metadata.into_bytes())
+                .file("app/demo/plain", b"fallback".to_vec())
+                .file("app/demo/protected", b"managed".to_vec())
+                .file("app/demo/gen.sh", b"# not triggered".to_vec())
+                .build(),
+        );
+        let plain = PathBuf::from("/etc/demo/plain");
+        let protected = PathBuf::from("/etc/demo/protected");
+        let backup = crate::install::backup_path(&plain);
+        runtime.host().put_file(&plain, b"original".to_vec());
+        let request = app_request(LifecycleOperation::Install, Some("demo"));
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let mut observer = crate::runtime::NullObserver;
+        let error = runtime
+            .install_apps_approved(request.clone(), &approval, &mut observer, &mut DenyAdmin)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("administrator permission was not granted")
+        );
+        assert_eq!(runtime.host().read(&plain).await.unwrap(), b"original");
+        for path in [
+            &protected,
+            &backup,
+            &runtime.context().shine_dir.join("app-manifest.toml"),
+        ] {
+            assert!(runtime.host().read(path).await.unwrap_err().is_not_found());
+        }
+        assert_no_app_journal(&runtime).await;
+        // The denied run may have reconciled the embedded cache. Review the retry anew.
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        runtime
+            .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+            .await
+            .unwrap();
+        assert_eq!(runtime.host().read(&plain).await.unwrap(), b"fallback");
+        assert_eq!(runtime.host().read(&protected).await.unwrap(), b"managed");
+        assert_eq!(runtime.host().read(&backup).await.unwrap(), b"original");
+        assert_eq!(app_manifest(&runtime).await.entries.len(), 2);
+        assert_no_app_journal(&runtime).await;
+    }
+}
+
+#[tokio::test]
+async fn privileged_app_install_skips_current_copy() {
+    let runtime = runtime(privileged_static_copy_app_snapshot());
+    let request = app_request(LifecycleOperation::Install, Some("demo"));
+    let mut observer = crate::runtime::NullObserver;
+    let (destination, backup) =
+        seed_privileged_static_copy_app(&runtime, b"managed", Some(b"original")).await;
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let report = runtime
+        .install_apps_approved(request, &approval, &mut observer, &mut NoAdminInteraction)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.files[0].action,
+        crate::runtime::AppFileAction::Unchanged
+    );
+    assert_eq!(report.files[0].backup, backup);
+    assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
+async fn privileged_app_upgrade_skips_current_and_preserved_copies() {
+    let runtime = runtime(privileged_static_copy_app_snapshot());
+    for content in [b"managed".as_slice(), b"personal"] {
+        let (destination, _) = seed_privileged_static_copy_app(&runtime, content, None).await;
+        let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+        let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let report = runtime
+            .upgrade_apps_approved(
+                request,
+                &approval,
+                AppApprovedUpgradeOptions::default(),
+                &mut crate::runtime::NullObserver,
+                &mut NoAdminInteraction,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.user_modified, usize::from(content == b"personal"));
+        assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
+    }
+}
+
+#[tokio::test]
 async fn approved_privileged_app_install_journals_static_copy_creation() {
     let runtime = runtime(privileged_static_copy_app_snapshot());
     let request = app_request(LifecycleOperation::Install, Some("demo"));

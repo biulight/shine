@@ -360,6 +360,22 @@ struct AssessedAppFile {
 }
 
 impl AssessedAppFile {
+    fn unchanged_privileged_copy(&self, plan: &PlanV1) -> bool {
+        if !self.file.requires_admin
+            || self.file.generator.is_some()
+            || !self.file.install_strategy.is_copy()
+        {
+            return false;
+        }
+        let target = format!("app/{}", self.category.name);
+        let resource = self.file.source_rel.display().to_string();
+        plan.steps.iter().any(|step| {
+            step.target == target
+                && step.resource.as_deref() == Some(&resource)
+                && step.action == PlanActionV1::None
+        })
+    }
+
     fn keeps_personal_file(&self, manifest: &AppManifest) -> bool {
         manifest
             .find_by_source(&self.file.logical_source(&self.category.name))

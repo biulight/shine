@@ -1,5 +1,15 @@
 # Lessons Learned
 
+## Count protected App changes after review
+
+An administrator flag on a static Copy file survives even when installation
+has converged or an upgrade preserves a user edit. Exclude those files from
+authorization and keep their destinations out of the write path. Stop on
+denied authorization before dispatching any file. An inactive generator may
+install its fallback directly and save the receipt only at the end of the loop.
+The [App regressions](../../core/src/runtime/planner/tests/app_transactions.rs)
+reject unexpected prompts and check that denial leaves no new receipt or journal.
+
 ## Verify launchd removal before deleting the registration
 
 On macOS, `launchctl unload -w` can report a failure on stderr and exit zero
