@@ -48,9 +48,15 @@ Keep the 2026-10-11 macOS removal observation separate from the later
 Check [actual registration state](../operations/shine-3.0-acceptance.md#原生服务识别与历史清理)
 after cleanup. Windows read-only detection and simulated cleanup leave real task changes unverified.
 
-For 3.0, Windows as an SSH remote does not cover Windows as the initiating client.
-WSL2 rehearsal leaves native Linux open. An existing administrator session and a
-substitute authorization tool leave standard-account behavior and real elevation open.
+For 3.0, keep WSL2 rehearsals separate from the
+[native Linux checks](../operations/shine-3.0-acceptance.md#原生-linux-交叉复验).
+An SSH loopback test covers both processes on one host. It leaves cross-host behavior
+unverified. If the systemd user bus is unreachable, a successful `state check`
+exit with an incomplete check does not establish that a service is absent.
+
+Windows as an SSH remote does not cover Windows as the initiating client.
+An existing administrator session and a substitute authorization tool leave
+standard-account behavior and real elevation open.
 [Hardware authorization](../operations/shine-3.0-acceptance.md#touch-id-与手机授权)
 requires the actual device, including cancellation and retry.
 
