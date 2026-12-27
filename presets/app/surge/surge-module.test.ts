@@ -246,10 +246,14 @@ describe("Surge native General module", () => {
     });
   }
 
-  test("remove clears its module even when SURGE_PROFILE is unset", async () => {
+  test("missing SURGE_PROFILE suggests a user setting and only removal touches the module", async () => {
     const f = await fixture();
+    const options = { profile: "", command: f.command };
+    const hint = /SURGE_PROFILE is not set.*shine env set SURGE_PROFILE \S+ --global/;
+    await expect(runProfileArtifact("build", options)).rejects.toThrow(hint);
+    expect(f.calls).toEqual([]);
     f.setEnabled(true);
-    await expect(runProfileArtifact("unbuild", { profile: "", command: f.command })).rejects.toThrow("SURGE_PROFILE is not set");
+    await expect(runProfileArtifact("unbuild", options)).rejects.toThrow(hint);
     expect(f.enabled()).toBe(false);
     expect(f.calls).toContain("reload");
   });

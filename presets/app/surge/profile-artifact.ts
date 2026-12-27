@@ -284,7 +284,7 @@ export async function runProfileArtifact(
   const configuredPath = options.profile ?? Bun.env.SURGE_PROFILE;
   if (!configuredPath) {
     throw new Error(
-      "SURGE_PROFILE is not set — run: shine env set SURGE_PROFILE /absolute/path/to/Profile.conf",
+      "SURGE_PROFILE is not set — run: shine env set SURGE_PROFILE /absolute/path/to/Profile.conf --global",
     );
   }
   const apply = await prepareProfileArtifact(action, configuredPath);
