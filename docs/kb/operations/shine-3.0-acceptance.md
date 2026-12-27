@@ -349,8 +349,10 @@ Unix 另执行 `cargo test --locked --target-dir target --all-features --test pr
 
 ## 联合验收交叉复验
 
-10.3.7 以 `4b9b218e` 复验 macOS 和 Windows，WSL2 仅作预演。**原生 Linux 待验，10.3 暂不放行。**
-补验时先确认普通用户、本地文件系统及工具，再核对同一基线和旧程序。优先复验上节的并行代理矩阵，
+10.3.7 以 `4b9b218e` 复验 macOS 和 Windows，WSL2 仅作预演。原生 Linux 在 `4dc1f7ad`
+补验 F01–F20，发现 F18 的 App 私有文件同步会在变更后报权限错误。修复后在原权限下复验通过。
+**10.3 暂不放行。** 候选仍需复核各平台验收基线与最终程序之间的差异。
+复验时先确认普通用户、本地文件系统及工具，再核对当前程序和旧程序。优先复验上节的并行代理矩阵，
 另跑两代程序实际生成的启动器。逐项核对 F01–F20，不能用 WSL2 或其他平台的通过数填补 Linux 缺项。
 
 - 在同一安装中运行 App、Shell、Sys 和代理。项目 B 停用代理后，A 仍可注入，B 透传。
@@ -362,6 +364,13 @@ Unix 另执行 `cargo test --locked --target-dir target --all-features --test pr
   在相同临时目录下确认 `.env.dev` 与 `.env.DEV` 能否共存，再判定[大小写导入](../../../tests/cli_dispatch.rs)
   是否执行。无法创建非 UTF-8 目录时，F02、F06 对应分支记为未验证。
   [dotenv 读取](../../../tests/workspace_export.rs)分别确认 Node 支持 `util.parseEnv` 和 Bun 实际参与。
+- 私有 Zsh 在 PATH 中时，[Live 启动](../../../tests/live_bun_launch.rs)和[代理命令](../../../tests/builtin_presets/shell.rs)
+  仍可能因缺少 `/bin/zsh` 跳过 Zsh 分支。用绝对路径补验，核对进程实际程序、版本、调用方变量与退出状态。
+- F18 用 Unix 普通账户分别测试运行时目录和目标目录。已有上级目录只可穿过时，
+  [App 私有文件](../../../cli/src/apps/secret_files.rs)仍应正常发布和恢复。逐层核对新建目录项和文件所在目录的同步。
+  若实际需要变更的目录可写、可穿过却无法打开以同步，[验证](../../../cli/src/apps/secret_files/tests.rs)操作在变更前停止。
+  复查旧失败现场时，先核对目标、收据和两份日志。目标已写出却缺少 `applied` 时，
+  [恢复](../../../core/src/runtime/secret_files/managed.rs)仍应拒绝接管。私有日志已删除时，重试前确认待恢复的事务。
 
 ## 升级与恢复交叉复验
 
