@@ -23,7 +23,10 @@ shine list
 shine info shell/utils
 ```
 
-If `~/.shine/bin` is missing from `PATH` or shell functions like `setproxy` are still not found, ensure Shine's shell integration is installed (`shine sys init --dry-run` to preview, then `shine sys init`) or add `~/.shine/bin` to your shell `PATH`.
+For standalone commands, check that the installation's `bin` directory (normally
+`~/.shine/bin`) is on `PATH`. For functions such as `setproxy`, check that your shell
+loaded its startup file. If commands or completion still fail after updating Shine,
+[refresh the integration for your shell](./guides/shell-presets.md#refresh-shell-integration).
 
 If a command file is still missing, review local edits before rebuilding the managed files and command entries with `shine shell install <CATEGORY> --replace-managed`.
 
@@ -153,17 +156,16 @@ exist, merge the values into `shine.env.toml` and resolve duplicate keys before 
 
 ### Refreshing a generated application file fails
 
-Confirm that the category is installed and check the file's source name in `shine app info <CATEGORY>`
-output before passing it as `SOURCE_FILE`:
+Confirm the category is installed. Find the source filename with `shine app info <CATEGORY>`.
+Prepare the runtime required by the preset. Outside any project, use `shine env explain <KEY>`
+to check which user file supplies each generator input. Retry with the source filename
+in place of `<SOURCE_FILE>`.
 
 ```bash
-shine app info <CATEGORY>
-shine env list
 shine app refresh <CATEGORY> <SOURCE_FILE>
 ```
 
-Prepare the runtime and environment inputs required by that preset. For Surge-specific subscription
-errors, see [Refresh subscriptions](./built-in-presets/surge.md#refresh-subscriptions).
+For Surge subscription errors, see [Refresh subscriptions](./built-in-presets/surge.md#refresh-subscriptions).
 
 If the destination was modified, inspect the difference. Add `--force` only if you intend to replace
 those local changes. A failed refresh preserves the last successfully generated file.

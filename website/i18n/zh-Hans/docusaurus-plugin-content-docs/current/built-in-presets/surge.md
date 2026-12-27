@@ -30,10 +30,12 @@ wGetCloud 变量及下方的离线缓存小节。
 | wGetCloud 的 HTTPS Base64 URI 订阅 | `W_GET_CLOUD_SURGE_SUBSCRIPTION_URL` | `WgetCloud` |
 | Surge 已下载的 wGetCloud 缓存 | `W_GET_CLOUD_SURGE_CACHE_SOURCE` | `WgetCloud` |
 
-例如，可以这样设置服务商的 URI 订阅地址。
+订阅地址可能包含访问令牌。请用编辑器将对应变量写入当前用户运行时的私密文件
+`shine.env.toml`（默认为 `~/.shine/shine.env.toml`），直接写在顶层。文件保存明文，
+请将文件权限设为仅本人可读写。不要把真实地址写进命令历史、项目文件或共享 overlay。
 
-```bash
-shine env set SURGE_SUBSCRIPTION_URL 'https://provider.example/subscription?...'
+```toml
+SURGE_SUBSCRIPTION_URL = "https://provider.example/subscription?..."
 ```
 
 两个 URL 变量都使用服务商提供的 URI/Base64 订阅地址。Shine 会导入兼容的 `ss://`、`vmess://` 和
@@ -47,7 +49,7 @@ Surge 配置 URL。`[Proxy]` 和 `[Proxy Group]` 两节合计只能引用这一�
 例如 `WgetCloud.conf`。
 
 ```bash
-shine env set W_GET_CLOUD_SURGE_CACHE_SOURCE WgetCloud.conf
+shine env set W_GET_CLOUD_SURGE_CACHE_SOURCE WgetCloud.conf --global
 ```
 
 也可以填已下载的缓存文件的绝对路径。Shine 会导入缓存中直接定义在 `[Proxy]` 节里的节点。离线使用时请让
@@ -72,9 +74,17 @@ overlay，保留要定制的副本，在 overlay 中编辑。
 把下方的 `MySurge.conf` 换成**要让 Shine 修改的那份链接配置的文件名**。内置预设会把文件安装到命令中所示的
 本机 Profiles 目录，Shine 会从目标配置所在目录找到要接入的文件。确认已配置的订阅 URL 可访问，
 并在批准前审阅安装和应用计划。
+安装、应用和刷新都读取用户设置。如果应用时提示缺少 `SURGE_PROFILE`，
+请确认设置路径时带上了 `--global`。
 
 ```bash
-shine env set SURGE_PROFILE "~/Library/Application Support/Surge/Profiles/MySurge.conf"
+shine env set SURGE_PROFILE "~/Library/Application Support/Surge/Profiles/MySurge.conf" --global
+```
+
+在项目之外运行 `shine env explain SURGE_PROFILE`，并用同样的命令核对所选订阅变量的来源。
+确认指向预期的用户文件后再继续。
+
+```bash
 shine app install surge --dry-run
 shine app install surge
 shine app artifact apply surge

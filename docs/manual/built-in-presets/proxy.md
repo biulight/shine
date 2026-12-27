@@ -10,17 +10,22 @@ The `proxy` preset provides commands to set and clear proxy settings for the ter
 ## Install and use
 
 Point the preset at an existing proxy server through [Shine's environment settings](../guides/environment.md#inspect-and-set-values).
-For a local server with HTTP on port `7890` and SOCKS5 on `7891`:
+Substitute your server's address and ports. Shine uses user settings to install the shared scripts.
 
 ```bash
-shine env set PROXY_HOST 127.0.0.1
-shine env set HTTP_PROXY_PORT 7890
-shine env set SOCKS5_PROXY_PORT 7891
-shine env set PROXY_NO_PROXY 'localhost,127.0.0.1,::1'
+shine env set PROXY_HOST 127.0.0.1 --global
+shine env set HTTP_PROXY_PORT 7890 --global
+shine env set SOCKS5_PROXY_PORT 7891 --global
+shine env set PROXY_NO_PROXY 'localhost,127.0.0.1,::1' --global
+```
+
+Outside any project, run `shine env explain HTTP_PROXY_PORT` and repeat for the other keys.
+Check that the expected user settings take effect before installing.
+
+```bash
 shine shell install proxy
 ```
 
-Replace the address and ports with your server's values. The preset does not provide a proxy server.
 Open a new shell after installation, then choose an operation:
 
 | Operation | Command |

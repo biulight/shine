@@ -22,8 +22,8 @@ Choose the workflow you need:
 
 | Use case | Files | Share in Git? |
 | --- | --- | --- |
-| Machine-wide preset variables & defaults | `~/.shine/config.toml` (`[env]`), `~/.shine/shine.env.toml` | No (personal machine state) |
-| Per-project preset variables | `shine.config.toml` (`[env]`), `shine.env.toml` | Only non-sensitive values or ciphertext |
+| Installation inputs and personal defaults | `~/.shine/config.toml` (`[env]`), `~/.shine/shine.env.toml` | No (personal machine state) |
+| Project values for execution, such as declared Shell Bun inputs | `shine.config.toml` (`[env]`), `shine.env.toml` | Only non-sensitive values or ciphertext |
 | Layered project environments & team secrets | `shine.workspace.toml` + `.env*.shine.toml` | Yes, after sealing sensitive values |
 | Personal machine-only overrides | `shine.config.local.toml` | Never (keep gitignored) |
 
@@ -33,15 +33,16 @@ the plaintext.
 
 ## Inspect and set values
 
-Choose commands for the operation you need; do not run this as a set/delete sequence:
+To inspect installation values, run these commands outside any project. Choose only the
+operation you need. Deleting removes the saved user setting.
 
 | Operation | Command |
 | --- | --- |
 | List variables and their sources | `shine env list` |
 | Read the effective value | `shine env get HTTP_PROXY_PORT` |
 | Inspect precedence and sources | `shine env explain HTTP_PROXY_PORT` |
-| Save a value | `shine env set HTTP_PROXY_PORT 6152` |
-| Delete the selected stored value | `shine env delete HTTP_PROXY_PORT` |
+| Save a user default for installation | `shine env set HTTP_PROXY_PORT 6152 --global` |
+| Delete that user setting | `shine env delete HTTP_PROXY_PORT --global` |
 
 Preset-specific defaults and usage are in [Built-in presets](../built-in-presets/index.md).
 
@@ -87,6 +88,12 @@ Write targets depend on options and cwd, independently of the effective source:
 Choose one scope: `--global`, `--project`, or `--overlay`. Add `--env-file` when you want that
 scope's environment file; for `--overlay` it is optional because both forms use the same file.
 In scripts, select the destination explicitly instead of depending on the working directory.
+
+Shared templates, App generators and Sys settings use values from user layers.
+Inside a project, `shine env explain KEY` can show a project override. To check
+installation inputs, run it outside any project with the same runtime. Use an absolute
+path for a custom runtime when changing directories. The user's `shine.env.toml`
+takes precedence over the `config.toml` entry written with `--global`.
 
 Use `--global` to edit user settings even when the current project configuration is broken.
 

@@ -42,6 +42,8 @@ Shell 配置，按需选择操作：
 
 `IMAGE_QUALITY`、`IMAGE_MAX_WIDTH`、`IMAGE_MAX_HEIGHT` 默认分别为 `80`、`1920`、`1080`。
 质量设置适用于 JPEG/WebP，PNG 使用固定压缩级别。用 `--quality`、`--width`、`--height`
-覆盖当次运行，或用 `shine env set` 保留本机默认值，
+覆盖当次运行。用 `shine env set IMAGE_QUALITY 75 --global` 设置本机用户默认值，
+或在已有项目中用 `shine env set IMAGE_QUALITY 85 --project` 仅为该项目设置质量。
+已安装的命令在运行时读取这些值，
 详见[环境设置](../guides/environment.md#查看和设置变量)。默认 snapshot 模式下，修改
 复制或外部来源后仍需执行 `shine upgrade`，已安装命令才会变化。

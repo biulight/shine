@@ -119,8 +119,8 @@ shine sys bootstrap fzf --proxy --dry-run
 shine sys bootstrap fzf --proxy
 ```
 
-Configure `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY` in Shine's
-[environment settings](./environment.md). The default address is `http://127.0.0.1:6152`;
+Set `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY` in your
+[user environment settings](./environment.md#inspect-and-set-values). The default address is `http://127.0.0.1:6152`;
 check the effective values in the preview.
 
 On Windows, winget may first require this command in an administrator PowerShell:

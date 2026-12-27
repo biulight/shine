@@ -33,10 +33,13 @@ wGetCloud, skip the two wGetCloud rows and the offline cache subsection below.
 | wGetCloud's HTTPS Base64 URI subscription | `W_GET_CLOUD_SURGE_SUBSCRIPTION_URL` | `WgetCloud` |
 | Surge's downloaded wGetCloud cache | `W_GET_CLOUD_SURGE_CACHE_SOURCE` | `WgetCloud` |
 
-To set a provider's URI subscription URL, use the following command.
+Subscription URLs can contain access tokens. Use an editor to set the relevant key
+at the top level of your private user `shine.env.toml` (normally `~/.shine/shine.env.toml`).
+It stores plaintext. Restrict access to yourself and keep real URLs out of command
+history, project files and shared overlays.
 
-```bash
-shine env set SURGE_SUBSCRIPTION_URL 'https://provider.example/subscription?...'
+```toml
+SURGE_SUBSCRIPTION_URL = "https://provider.example/subscription?..."
 ```
 
 Use your provider's URI/Base64 link for either URL variable. Shine imports compatible `ss://`,
@@ -51,7 +54,7 @@ it downloads the subscription. Set `W_GET_CLOUD_SURGE_CACHE_SOURCE` to this **so
 filename** in the local Profiles folder, for example `WgetCloud.conf`.
 
 ```bash
-shine env set W_GET_CLOUD_SURGE_CACHE_SOURCE WgetCloud.conf
+shine env set W_GET_CLOUD_SURGE_CACHE_SOURCE WgetCloud.conf --global
 ```
 
 You can also give the absolute path to the downloaded cache file. Shine imports the nodes
@@ -79,9 +82,17 @@ Replace `MySurge.conf` with the filename of the **Linked Profile you want Shine 
 The built-in preset installs its files in the local Profiles folder shown below. Shine finds the
 files to connect beside the target profile. Make sure any configured subscription URLs are
 reachable, then review the install and apply plans before approving them.
+Installation, apply and refresh all use user settings. If apply reports that
+`SURGE_PROFILE` is missing, check that you set the path with `--global`.
 
 ```bash
-shine env set SURGE_PROFILE "~/Library/Application Support/Surge/Profiles/MySurge.conf"
+shine env set SURGE_PROFILE "~/Library/Application Support/Surge/Profiles/MySurge.conf" --global
+```
+
+Outside any project, run `shine env explain SURGE_PROFILE` and repeat for each subscription
+variable you selected. Check that the expected user files supply the values before continuing.
+
+```bash
 shine app install surge --dry-run
 shine app install surge
 shine app artifact apply surge

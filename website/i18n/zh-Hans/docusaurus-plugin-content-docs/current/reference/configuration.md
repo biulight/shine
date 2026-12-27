@@ -190,6 +190,7 @@ Shine 依次按 `--config-dir`、`SHINE_CONFIG_DIR`、`~/.shine` 确定用户配
 `shine --config-dir <DIR> upgrade shell/<CATEGORY>`，将 `<DIR>` 换成安装命令时的配置目录。
 运行或查询旧命令不会更新启动器，旧启动器仍可能使用调用方的配置。安装了绑定配置目录的
 新启动器后，Shine 2.14.2 无法再读取该目录的 Shell 安装记录。
+需要更新已加载的函数或补全时，请[按 Shell 刷新并验证](../guides/shell-presets.md#refresh-shell-integration)。
 
 更新后的启动器使用安装所属的用户环境渲染。Bun 命令可以从调用目录所在的项目读取已声明的输入。
 未声明输入的普通 Bun 命令直接运行，通过 `SHINE_CONFIG_DIR` 将安装所属的配置目录传给嵌套的 Shine 调用。

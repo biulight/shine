@@ -321,8 +321,11 @@ env = [
 ]
 ```
 
-这里只声明名称和敏感度，实际值通过[环境指南](./environment.md)配置和加密。
-`sensitivity = "secret"` 不会加密值。别名、读取规则及旧字符串数组的迁移见
+用 `sensitivity = "secret"` 声明敏感输入，供权限审阅使用。这项声明不会加密实际值。
+App 入口从用户设置读取同名值，不会自动解密。如果值需要随项目变化，
+在 Shell Bun 命令里声明输入，执行时从进程环境读取。
+共享模板使用用户值。实际值的配置见[环境指南](./environment.md)。
+别名、读取规则及旧字符串数组的迁移见
 [输入参考](../reference/preset-configuration.md#environment-inputs)。
 
 ## 可选运行时的 Shell 入口

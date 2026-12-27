@@ -210,6 +210,7 @@ installation that uses Bun or live rendering. Use the configuration directory th
 commands. Running an old command or inspecting it leaves its launcher unchanged, so it may
 still use the caller's configuration. Shine 2.14.2 cannot read the Shell installation record
 once it contains a new runtime-bound launcher.
+For functions and completions, [refresh and verify your shell integration](../guides/shell-presets.md#refresh-shell-integration).
 
 Updated launchers use the installation's user environment for rendering. Bun commands can
 take declared inputs from the caller's project. Without declared inputs, ordinary Bun commands

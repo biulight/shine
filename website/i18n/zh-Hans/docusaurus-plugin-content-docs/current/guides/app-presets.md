@@ -55,7 +55,7 @@ shine app install starship --replace-managed
 
 ### 理解配置变化 {#配置变换}
 
-部分预设会将 JSONC 或支持的 JSON5 转为 JSON、用 `[env]` 填充 `@@VAR_NAME@@`，或只管理指定的
+部分预设会将 JSONC 或支持的 JSON5 转为 JSON、用用户环境值填充 `@@VAR_NAME@@`，或只管理指定的
 JSON 键。更新时比较的是安装结果与处理后的配置；受管 JSON 键之外的设置会保留。
 
 如果新版预设首次声明了你已有的 JSON 键，运行 `shine upgrade app/<CATEGORY>` 时，默认保留你的设置，
@@ -70,7 +70,7 @@ shine upgrade app/<CATEGORY> --review-keys
 
 ### 刷新生成的配置 {#生成式文件与-surge-uri-订阅}
 
-部分预设会根据订阅 URL 等输入生成文件。普通 `list`、`info` 和 `update` 不运行生成器。
+生成器从用户设置读取订阅 URL 等输入。普通 `list`、`info` 和 `update` 不运行生成器。
 `generator not evaluated` 表示尚未检查生成内容，并不代表已安装文件是最新状态。
 
 只检查生成内容、不安装时，运行：

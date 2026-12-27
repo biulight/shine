@@ -5,9 +5,8 @@ sidebar_position: 1
 
 # Manage shell presets
 
-Shell presets install reusable scripts as commands you can call directly in Bash, Zsh, or
-PowerShell. Some commands need an additional runtime such as Bun; check the preset's requirements
-before installing.
+Shell presets install commands for shells including Bash, Zsh and PowerShell. Some require a runtime
+such as Bun. Scripts that change your current session must work in the shell you use.
 
 :::info What this changes & how to undo
 - **What Shine writes:** standalone command shims under `~/.shine/bin/`, internal preset files under `~/.shine/presets/shell/`, and (for commands that modify your current shell session, such as `setproxy`) managed fragments in your shell startup profile.
@@ -38,11 +37,33 @@ with `--yes` requires an existing trust grant. This option skips only the prompt
 checks, and cannot be combined with `--dry-run`. See
 [Custom presets](./custom-presets.md#declare-permissions) for authorization steps.
 
-Open a new terminal or reload the shell profile after installation. To install completions, run:
+Open a new terminal after installation. To register Shine completions for Bash, Zsh
+or PowerShell, run the command below. On Unix, check that `SHELL` identifies the
+intended shell first, especially if you started Bash inside another shell.
 
 ```bash
 shine completions install
 ```
+
+## Refresh commands and completions after updating Shine {#refresh-shell-integration}
+
+Updating Shine alone leaves installed launchers and functions in the current session
+unchanged. For a custom runtime, put `--config-dir <DIR>` immediately after `shine`
+when upgrading commands or installing completions.
+
+- **macOS Bash 3.2**. If Shine runs but completion fails, rerun `shine completions install`.
+  Open a new Bash session that loads `~/.bashrc`. Check registration with
+  `complete -p shine`, then type `shine compl` and press Tab.
+- **Fish**. For a Live command that needs to be sourced, check that `SHELL` points to Fish.
+  Run `shine upgrade shell/<CATEGORY>/<COMMAND>` and review the plan before confirming.
+  Try the function in a new session. Automatic Shine completion registration is unavailable in Fish.
+- **Windows**. If the runtime directory, script path (including an external Live source),
+  category name or command name contains non-ASCII characters, run
+  `shine upgrade shell/<CATEGORY>` for affected Bun launchers. Review the plan before
+  confirming. If an older PowerShell startup file still fails to load the managed profile,
+  run `shine completions install` to refresh its loader. Check the command in fresh CMD and
+  PowerShell sessions with the PowerShell profile loaded. If Shine reports an edited
+  startup block, review and preserve your changes first.
 
 ## Repair an installation
 

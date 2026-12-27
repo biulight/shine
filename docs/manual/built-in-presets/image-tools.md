@@ -46,6 +46,8 @@ when no output directory was supplied.
 
 `IMAGE_QUALITY`, `IMAGE_MAX_WIDTH`, and `IMAGE_MAX_HEIGHT` default to `80`, `1920`, and `1080`.
 Quality settings apply to JPEG/WebP; PNG uses a fixed compression level. Use `--quality`, `--width`,
-or `--height` for one invocation, or `shine env set` to keep different defaults on this machine; see [environment settings](../guides/environment.md#inspect-and-set-values).
+or `--height` for one invocation. Set a personal default with `shine env set IMAGE_QUALITY 75 --global`
+or set the quality for an existing project with `shine env set IMAGE_QUALITY 85 --project`.
+Installed commands read these [environment settings](../guides/environment.md#inspect-and-set-values) at run time.
 In the default snapshot mode, changing a copied or external source still requires `shine upgrade`
 before the installed command changes.

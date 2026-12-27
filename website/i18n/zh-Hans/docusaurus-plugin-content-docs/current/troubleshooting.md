@@ -22,7 +22,9 @@ shine list
 shine info shell/utils
 ```
 
-如果 `PATH` 中缺少 `~/.shine/bin`，或 `setproxy` 这类 Shell 函数依然找不到，请确认已启用 Shine 的 Shell 集成（运行 `shine sys init --dry-run` 预览后执行 `shine sys init`），或手动将 `~/.shine/bin` 加入 `PATH`。
+如果是独立命令，请检查安装目录下的 `bin`（默认为 `~/.shine/bin`）是否在 `PATH` 中。
+如果缺少 `setproxy` 等函数，请检查当前 Shell 是否加载了对应的启动文件。
+更新 Shine 后命令或补全仍异常时，请[按 Shell 刷新命令和补全](./guides/shell-presets.md#refresh-shell-integration)。
 
 如果依然缺少命令文件，先检查本地修改，再用 `shine shell install <CATEGORY> --replace-managed` 重建受管文件和命令入口。
 
@@ -130,15 +132,15 @@ shine preset overlay info
 
 ### 生成式 App 文件刷新失败
 
-先确认类别已经安装，并从 `shine app info <CATEGORY>` 输出中查看对应的源文件名作为 `SOURCE_FILE`：
+先确认类别已安装。用 `shine app info <CATEGORY>` 找到对应的源文件名。
+按预设要求准备运行时，在项目之外用 `shine env explain <KEY>` 逐项核对生成器输入的用户来源。
+再用源文件名替换 `<SOURCE_FILE>` 重试。
 
 ```bash
-shine app info <CATEGORY>
-shine env list
 shine app refresh <CATEGORY> <SOURCE_FILE>
 ```
 
-按该预设的要求准备运行时和环境输入。Surge 特有的订阅错误见[刷新订阅](./built-in-presets/surge.md#刷新订阅)。
+Surge 特有的订阅错误见[刷新订阅](./built-in-presets/surge.md#刷新订阅)。
 
 如果目标文件已被修改，先查看差异；只有确定要覆盖本地修改时才加 `--force`。
 刷新失败会保留上次成功生成的文件。

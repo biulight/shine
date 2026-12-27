@@ -21,8 +21,8 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 
 | 使用场景 | 涉及文件 | 能否提交到 Git |
 | --- | --- | --- |
-| 本机全局预设变量与默认值 | `~/.shine/config.toml`（`[env]`）、`~/.shine/shine.env.toml` | 否（本机个人配置） |
-| 单项目预设变量 | `shine.config.toml`（`[env]`）、`shine.env.toml` | 仅限非敏感值或密文 |
+| 用户级安装输入与个人默认值 | `~/.shine/config.toml`（`[env]`）、`~/.shine/shine.env.toml` | 否（本机个人配置） |
+| 项目执行变量（如 Shell Bun 命令声明的输入） | `shine.config.toml`（`[env]`）、`shine.env.toml` | 仅限非敏感值或密文 |
 | 分层项目环境与团队密钥 | `shine.workspace.toml` + `.env*.shine.toml` | 加密敏感值后可以提交 |
 | 仅限本机的个人覆盖 | `shine.config.local.toml` | 绝不提交（加入 `.gitignore`） |
 
@@ -31,15 +31,15 @@ Shine 可以保存预设模板变量，也可以使用 GPG 或 age 封存项目�
 
 ## 查看和设置变量
 
-按需选择查看、设置或删除操作，不要将以下示例作为设置后立即删除的流程执行：
+要检查用于安装的值，请在项目之外运行以下命令。按需选择操作，删除会移除保存的用户设置。
 
 | 操作 | 命令 |
 | --- | --- |
 | 查看变量及其来源 | `shine env list` |
 | 读取生效值 | `shine env get HTTP_PROXY_PORT` |
 | 检查优先级和来源 | `shine env explain HTTP_PROXY_PORT` |
-| 保存变量值 | `shine env set HTTP_PROXY_PORT 6152` |
-| 删除所选位置保存的值 | `shine env delete HTTP_PROXY_PORT` |
+| 为安装设置用户默认值 | `shine env set HTTP_PROXY_PORT 6152 --global` |
+| 删除该用户设置 | `shine env delete HTTP_PROXY_PORT --global` |
 
 预设专属的默认值与用法见[内置预设](../built-in-presets/index.md)。
 
@@ -82,6 +82,11 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 在 `--global`、`--project` 和 `--overlay` 中选择一个范围。需要写入该范围的环境文件时，
 添加 `--env-file`；对 `--overlay`，加与不加都指向同一个文件。脚本中应明确指定写入位置，
 避免依赖执行时的目录。
+
+安装或更新共享模板、运行 App 生成器和应用 Sys 设置时，Shine 读取用户层的值。
+在项目内运行 `shine env explain KEY` 可能看到项目覆盖。要核对安装输入，
+请在项目之外用同一运行时检查。自定义运行时请用绝对路径，以免切换目录后选中别处。
+用户目录的 `shine.env.toml` 优先于 `--global` 写入的 `config.toml`。
 
 当前项目配置损坏时，仍可用 `--global` 修改用户设置。
 全局编辑完成后，先查看全局生效结果。如果另有警告提示无法核对项目覆盖，说明编辑已经保存。

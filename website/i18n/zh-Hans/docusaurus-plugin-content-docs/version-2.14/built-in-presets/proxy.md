@@ -10,17 +10,23 @@ sidebar_position: 4
 ## 安装与使用
 
 通过 [Shine 环境设置](../guides/environment.md#查看和设置变量)指定已有代理服务器。
-例如，本机代理的 HTTP 端口为 `7890`、SOCKS5 端口为 `7891`：
+请按服务器实际配置替换下例中的地址和端口。在所有 Shine 项目之外执行以下步骤，避免项目值覆盖用户设置。
 
 ```bash
-shine env set PROXY_HOST 127.0.0.1
-shine env set HTTP_PROXY_PORT 7890
-shine env set SOCKS5_PROXY_PORT 7891
-shine env set PROXY_NO_PROXY 'localhost,127.0.0.1,::1'
+shine env set PROXY_HOST 127.0.0.1 --global
+shine env set HTTP_PROXY_PORT 7890 --global
+shine env set SOCKS5_PROXY_PORT 7891 --global
+shine env set PROXY_NO_PROXY 'localhost,127.0.0.1,::1' --global
+```
+
+在项目之外运行 `shine env explain HTTP_PROXY_PORT`，换用其余变量名逐项核对来源。
+确认用户设置生效后再安装。
+
+```bash
 shine shell install proxy
 ```
 
-请按服务器实际配置替换地址和端口；预设不提供代理服务器。安装后打开新的 Shell，按需选择操作：
+安装后打开新的 Shell，按需选择操作：
 
 | 操作 | 命令 |
 | --- | --- |

@@ -358,8 +358,12 @@ env = [
 ]
 ```
 
-Declare names and sensitivity here, then configure and encrypt actual values through the
-[environment guide](./environment.md). `sensitivity = "secret"` does not encrypt a value. See the
+Use `sensitivity = "secret"` to declare a sensitive input for permission review.
+This does not encrypt the value. App entries read the named user setting without
+automatic decryption. For a value that varies
+by project, declare a Shell Bun input and read it from the process environment at
+run time. Shared templates use user values.
+See the [environment guide](./environment.md) for setting values and the
 [input reference](../reference/preset-configuration.md#environment-inputs) for aliases, lookup rules,
 and migration from legacy string arrays.
 

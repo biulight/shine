@@ -109,7 +109,7 @@ shine sys bootstrap fzf --proxy --dry-run
 shine sys bootstrap fzf --proxy
 ```
 
-在 Shine 的[环境设置](./environment.md)中配置 `PROXY_HOST`、`HTTP_PROXY_PORT` 和
+在 Shine 的[用户环境设置](./environment.md#查看和设置变量)中配置 `PROXY_HOST`、`HTTP_PROXY_PORT` 和
 `PROXY_NO_PROXY`。默认代理地址为 `http://127.0.0.1:6152`，请在预览中确认实际值。
 
 Windows 上，winget 可能需要先在管理员 PowerShell 中启用代理选项：

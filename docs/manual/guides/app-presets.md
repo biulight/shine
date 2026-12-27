@@ -61,7 +61,7 @@ command you review. Modified files remain preserved.
 
 ### Understand configuration changes {#configuration-transforms}
 
-Some presets convert JSONC or supported JSON5 to JSON, fill `@@VAR_NAME@@` from `[env]`, or manage
+Some presets convert JSONC or supported JSON5 to JSON, fill `@@VAR_NAME@@` from user settings, or manage
 only selected JSON keys. Updates compare the installed result with the processed configuration;
 settings outside managed JSON keys are preserved.
 
@@ -81,7 +81,7 @@ shine upgrade app/<CATEGORY> --review-keys
 
 ### Refresh generated configuration {#generated-files-and-surge-uri-subscriptions}
 
-Some presets generate files from inputs such as subscription URLs. Ordinary `list`, `info`, and
+Generators read inputs such as subscription URLs from user settings. Ordinary `list`, `info`, and
 `update` do not run generators. `generator not evaluated` means the content has not been checked,
 not that the installed file is current.
 
