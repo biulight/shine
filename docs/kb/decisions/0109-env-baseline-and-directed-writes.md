@@ -1,6 +1,9 @@
 # 0109 — Env defaults are runtime fallbacks; writes target explicit layers
 
 - **Status**: accepted
+- **3.0 amendments**: [ADR 0207](0207-directed-encryption-scope.md) scopes encryption
+  inputs to the destination. [ADR 0223](0223-runtime-configuration-lock.md) replaces
+  the per-target configuration locks below with one lock per runtime.
 - **Evidence**: `cli/src/config/env_resolution.rs`, `env_write.rs`, `save.rs`,
   `cli/src/env/commands.rs`, `tests/env_configuration.rs`
 

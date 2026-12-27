@@ -30,12 +30,12 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/permission.rs` | Versioned target-local Preset permission declarations, normalization, and payload-free identity validation |
 | `core/src/env.rs` | Strict structured Shell/App input declarations and derived environment permissions; separate string mapping protocol for launchers and `env run --with` |
 | `core/src/trust.rs` | Versioned target-local external-code trust grants, exact matching, and stale-scope decisions |
-| `core/src/runtime/` | Internal Core runtime facade, immutable preset inputs, host ports, in-memory host, domain models, manifests, and migrated executors |
+| `core/src/runtime/mod.rs` | Doc-hidden runtime facade, `RuntimeContext`, configuration rechecks after lock waits and `RecoverySummary` shared by domain reports |
 | `core/src/runtime/preset_tree.rs` | Directory-relative preset traversal and same-handle file observations for runtime capture and authoring |
 | `core/src/runtime/bootstrap.rs` | CLI/UI-shared, host-backed external/overlay discovery and immutable snapshot construction |
 | `core/src/runtime/file_claims.rs`, `guarded_io.rs` | Lifecycle reservations, native mirror checks and guarded host mutations |
-| `core/src/runtime/host.rs` | Observation-only filesystem/split-DNS ports plus inheriting filesystem, scoped operation-lock, process, privileged, and system mutation ports |
-| `core/src/runtime/launcher.rs` | Borrowed launcher inputs, shared resource preparation, exact comparison, Host installation and ownership probes |
+| `core/src/runtime/host.rs` | Observation-only filesystem/split-DNS ports, `FileSystemHost` with a `Sync` bound, scoped operation-lock, process, privileged, and system mutation ports |
+| `core/src/runtime/launcher.rs` | `LinkSpec` with an explicit launcher format, shared resource preparation, exact comparison, Host installation and ownership probes |
 | `core/src/runtime/launcher/templates.rs` | Pure Unix/PowerShell/CMD launcher byte generation, quoting and legacy/current format reconstruction |
 | `core/src/runtime/launcher/tests.rs` | Launcher consumer regressions against production Host APIs and prepared transaction resources; no parallel test-only filesystem implementation |
 | `core/src/runtime/privileged_files.rs` | Shared App/Sys privileged byte install/remove primitives, holding the admin lock through comparison, backup, mutation and failure restoration; callers retain approval, dry-run, force and non-privileged routing |
@@ -103,7 +103,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/shell/{cache,rendered}.rs` | Ordered embedded-cache/source selection and rendered-resource preparation with shared-destination consistency; existing effect timing stays with lifecycle orchestration |
 | `core/src/runtime/shell/delivery.rs` | Pure captured-input source layout and desired delivery shared by inspection, planning, launcher preparation and receipt construction |
 | `core/src/runtime/shell/lifecycle.rs`, `shell/lifecycle/{deploy,remove,report}.rs` | Typed Shell deployment/removal phases and pure lifecycle reporting; preparation retains legacy effects |
-| `core/src/action/shell_receipt.rs` | Shared internal receipt delivery validation for manifest reconstruction, Action IR and recovery; persisted DTOs remain unchanged |
+| `core/src/action/shell_receipt.rs` | Typed launcher formats and binding checks shared by manifest reconstruction, Action IR and recovery. `ShellManifest::encode` in `runtime/shell.rs` selects the on-disk schema. |
 | `core/src/runtime/sys.rs` | Managed Sys models, receipt assessment, lifecycle-owned managed-file/split-DNS primitives and run-manifest persistence/schema normalization; roundtrip tests use the approved planner facade |
 | `core/src/runtime/sys/inspect.rs` | Observation-only managed receipt inspection and pure desired-versus-receipt details; installed-only inventory filtering belongs to FrontendService, with no detection probes |
 | `core/src/runtime/sys/{lifecycle,transaction}.rs`, `sys/lifecycle/` | Current-item/receipt-only selection, preflight, resource execution, result persistence and fresh transaction preparation; approved facade retains the lifecycle lock |

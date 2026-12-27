@@ -30,5 +30,10 @@ that item make the transition ambiguous.
 
 Shell snapshot and cache actions require the actual source selection. Native
 DNS rules require a provider query. Leave these checks incomplete and defer
-full review to the domain command. Preserve the existing serialized operation
-reports, approvals, journal formats and lifecycle lock order.
+full review to the domain command. Inspection preserves the existing serialized
+operation reports, approvals, journal formats and lifecycle lock order.
+
+[ADR 0228](0228-restored-json-progress.md) subsequently added `json-restored`
+to ordinary App recovery. Older readers reject this progress state even though
+the journal schema number is unchanged. Complete recovery with the newer program
+before downgrading.

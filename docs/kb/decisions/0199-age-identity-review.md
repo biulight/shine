@@ -34,5 +34,6 @@ starting SSH because a later request must not prompt on SSH's stdin. Broker poli
 and release approval remain independent. Pairing and listing use only user settings.
 
 This replaces the temporary stop in [ADR 0198](0198-project-execution-fields.md).
-The remaining [stage 5 work](../../shine-3.0-prd.md) includes verifying all consumers,
-Workspace encryption inputs and Broker authorization.
+For [Workspace encryption](0208-workspace-encryption-owner.md), distinguish recipient
+selection from local identities. Check [Broker authorization](0024-ssh-on-demand-secret-broker.md)
+separately for each release.

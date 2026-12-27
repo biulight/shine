@@ -25,8 +25,8 @@ Only project layers suffice while the old marker remains. This covers transforme
 and ordinary launchers. A manual invocation identical to an old launcher has the same
 restriction. Do not parse the retired tree or infer a grant from its absence.
 
-## Consequences
+## Transition
 
-Installed enabled wrappers stop working until disabled or removed. Report the pause
-during installation and inspection. Keep [stage 6](../../shine-3.0-prd.md) responsible for
-joint authorization, value selection, launcher publication and downgrade compatibility.
+Stage 3 paused all enabled wrappers. The legacy entry still cannot inject.
+Only [explicit installation or rebinding](0218-proxy-publication.md) can publish
+a verified grant. Invocation never upgrades a legacy rule.

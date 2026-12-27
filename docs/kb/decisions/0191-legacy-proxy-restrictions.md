@@ -2,7 +2,7 @@
 
 **Status** Accepted for Shine 3.0 stage 2
 
-## Decision
+## Stage 2 decision
 
 The [historical baseline](../operations/shine-3.0-baseline.md) demonstrates that project
 installation could replace a shared target without changing the user's grant. Reject
@@ -16,7 +16,7 @@ cannot be re-enabled by a project. New project disables use the old disabled sha
 an empty mapping. Keep existing mappings when explicitly disabling them. Ordinary enabling
 cannot remove a project restriction until explicit migration and downgrade checks exist.
 
-## Consequences
+## Transition
 
 While joint authorization is unavailable, an explicit project overlay blocks an otherwise
 enabled proxy even if the directory is gone, broken or the project supplies all keys.
@@ -24,6 +24,12 @@ Do not read that overlay to infer safe inheritance. [ADR 0200](0200-automatic-in
 extends this guard to all enabled mappings, including newly installed rules. Explicit
 Env operations retain their own [identity checks](0199-age-identity-review.md).
 
-The [remaining migration work](../../shine-3.0-prd.md) includes target and launcher
-ownership, joint authorization, project-only source selection, downgrade testing and the
-new disable format. No new grant format or automatic conversion is introduced here.
+## Current behavior
+
+Only the user can [bind a wrapper](0219-bound-proxy-activation.md).
+`--source project` requires the project to [supply every mapped value](0216-proxy-value-selection.md)
+under that user authorization. A retired overlay prevents fallback to user values.
+Projects can [disable a bound command](0215-project-proxy-restrictions.md) through
+`[proxy].disable`. Enabling it there removes only that restriction. Preserve legacy
+disables until [explicit conversion](0227-project-disable-migration.md) is safe for
+every reader of the project.

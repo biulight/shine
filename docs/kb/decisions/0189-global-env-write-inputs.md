@@ -20,6 +20,6 @@ remains available. After saving, failure to verify the selected target is an err
 the two project Env layers for shadowing is advisory and cannot change the result of a
 successful global edit. The retired `--force` diagnostic retains its historical lookup.
 
-This change keeps the [existing target locks](0109-env-baseline-and-directed-writes.md)
-and [transitional preset selection](0188-runtime-paths-and-implicit-pulls.md). Project and
-overlay encryption, Workspace selection and automatic credential release remain separate work.
+Stage 2 retained the original target locks and transitional preset selection.
+See [runtime locking](0223-runtime-configuration-lock.md), [source selection](0197-source-selection-and-interrupted-rebinds.md)
+and [directed encryption](0207-directed-encryption-scope.md) for the subsequent changes.

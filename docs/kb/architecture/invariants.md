@@ -648,8 +648,8 @@ bugs. Check this list before changing the modules named in each entry.
   `launcher::unlink_managed_command_with_host` removes only symlinks pointing into the managed presets dir,
   plus **regular files that carry the native `# shine-managed`/`REM shine-managed` marker and a
   matching `# shine-target:`/`REM shine-target:` under the managed root** (Windows `.ps1`/`.cmd`
-  shims and Unix `runtime = "bun"` launcher scripts); app
-  uninstall is driven by `~/.shine/app-manifest.toml` entries only.
+  shims and Unix `runtime = "bun"` launcher scripts). Ordinary App file removal uses
+  the selected runtime's `app-manifest.toml`. Private files have separate receipts.
   Windows compares roots in the same native spelling as shim markers, removing only the verbatim
   prefix before component-wise containment. Non-Unicode paths fail closed; sibling directories
   and a foreign member of a shim pair remain conflicts.
@@ -675,22 +675,27 @@ bugs. Check this list before changing the modules named in each entry.
 - **Native CMD script escaping is receipt-versioned.** `native-cmd-v2` preserves apostrophes in
   a double-quoted PowerShell `-File` argument. Absent format fields retain exact legacy bytes for
   update, uninstall and recovery; PowerShell expression escaping must not be applied to CMD argv.
-- **Backups use the `<name>.shine.bak` suffix** (`install_core/file_ops.rs::backup_path`).
+- **Backups use the `<name>.shine.bak` suffix** ([`backup_path`](../../../core/src/install/file_ops.rs)).
   Uninstall restores from that exact name; changing the suffix orphans existing backups.
 - **An app source has exactly one manifest destination.** A per-file `dest` overrides the category
   root, but changing that effective destination must relocate by manifest `source`: verify the old
   copy is unmodified and the new path is free, then replace the manifest entry. Never update the old
   path and separately install the new one; that leaves two owned copies for one source. Duplicate
   effective destinations within the active metadata fail before any install or upgrade writes.
-- **`requires_admin` must persist on every manifest entry** (`install_core/manifest.rs::AppEntry`).
-  Uninstall routes to the sudo removal path based on the stored flag, not by re-checking the
-  path. Dropping it during (de)serialization silently breaks privileged uninstall (commit
-  `70ee910`).
+- **Preserve `requires_admin` on each [App entry](../../../core/src/install/manifest.rs).**
+  Uninstall chooses the privilege path from the stored flag. An unchanged protected file
+  can skip an installation write without losing that flag. Resolve required administrator
+  authorization before dispatching any file in a mixed install.
 - **Privileged filesystem transactions must hold the host-provided cross-process admin lock** for
   their complete ownership-check, backup, mutation, and rollback sequence
   (`PrivilegedFileSystemHost::acquire_privileged_operation`, `$TMPDIR/shine-admin.lockfile`). Locking
   individual writes is insufficient because another process could race between backup and replace.
   Self-install uses the same host lock (commit `fbd9c55`).
+- **Transaction recovery and temporary file cleanup have separate lifetimes.**
+  [`AdminTemp`](../../../core/src/runtime/host.rs) checks file identity on drop before
+  attempting removal. `SIGKILL` skips that cleanup. A successful App or Sys rollback
+  can leave a caller-owned staging copy behind. Never infer ownership from a
+  `shine-system-*` name or remove matching files in bulk.
 - **Starting and finishing a transaction have different approval checks.** Use `action_io()`
   for the privileged lock at the start of a new operation. A wait requires fresh CLI source
   and trust observations before journal publication. Use `io()` for commit and rollback so
@@ -785,6 +790,14 @@ bugs. Check this list before changing the modules named in each entry.
   effect paths and content hashes, but never managed bytes, environment values, secret plaintext, or
   raw argv. Do not embed the Action IR in `PlanV1` or reinterpret semantic Plan steps as executable
   instructions.
+- **Check source, serialization and recovery compatibility separately.** Adding
+  `SysMissingFileReceiptRemoval` to [Plan step kinds](../../../core/src/plan.rs) or
+  `MigrateLegacyShellLauncher` to [Action kinds](../../../core/src/action.rs) affects
+  exhaustive Rust matches. Older decoders can reject new variants even within V1.
+  Defaults for `cache_helpers` and `snapshot_digest` let newer Shell receipt readers
+  accept missing fields. They do not update struct literals or make an older strict
+  decoder accept populated fields. Check the [on-disk format](../decisions/0203-shell-launcher-compatibility.md)
+  and any pending journal before changing binaries.
 - **Resource contract routing is exhaustive and fail-closed.** Action DTOs retain their schemas;
   private resource handlers must reject incompatible kinds or mark permissions uncomputable.
   App commit converts to an App-only borrowed view and explicitly dispatches every supported

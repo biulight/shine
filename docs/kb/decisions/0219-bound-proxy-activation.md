@@ -55,4 +55,6 @@ Project enable removes only the selected list entry. The user switch, grant
 and other commands stay unchanged. Keep existing legacy restrictions in place,
 including disabled entries on rebind. Only explicit migration can convert them.
 Preserve [legacy edits](0215-project-proxy-restrictions.md) for unbound rules.
-Shine 2.14.2 ignores the list. Retain the [complete downgrade procedure](../operations/shine-3.0-baseline.md#阶段-6-的代理降级对照).
+Shine 2.14.2 ignores the list. Keep [legacy disables](0227-project-disable-migration.md)
+while a 2.x reader still uses the project. Check [complete downgrade and re-upgrade](../operations/shine-3.0-acceptance.md#成套降级与再次升级)
+separately from the [historical proxy matrix](../operations/shine-3.0-baseline.md#阶段-6-的代理降级对照).

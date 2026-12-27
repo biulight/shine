@@ -16,12 +16,15 @@ template. Preserve the exact [Live Bun](0102-single-process-live-bun-launch.md) 
 | `live-bun-v2` | Absolute | Transformed Live Bun without sourcing on Unix and historical Windows installations |
 | `live-bun-v3` | Absolute | Transformed Live Bun without sourcing on Windows |
 | `runtime-bound-v1` | Absolute | Other nonsourced Bun commands and transformed Native Live, including sourced scripts |
+| `windows-bun-utf8-v1` | Absolute | [ADR 0231](0231-windows-shell-unicode-paths.md) takes precedence for new Windows Bun deliveries with a non-ASCII root, effective source path, category or command name |
 
 Reject unknown or inconsistent fields before acting on a receipt. Version 0/1 receipts
 cannot specify either field. Shine 2.14.2 accepts an unknown format in a version 2 manifest
 on the Native Live render path and can write output. Version 3 stops it before the write.
-Use version 3 while a `runtime-bound-v1` or `live-bun-v3` receipt exists. Keep version 2 otherwise,
-including the empty file expected during self removal. Ordinary invocation and inspection
+Normalize supported manifests to version 3 in memory. [Encode](../../../core/src/runtime/shell.rs)
+version 3 on disk if any entry uses `runtime-bound-v1`, `live-bun-v3` or `windows-bun-utf8-v1`.
+Otherwise write version 2, including the empty file expected during self removal.
+Ordinary invocation and inspection
 leave receipt and launcher bytes alone. Stage 4.3 introduced reconstruction and recovery
 before [stage 4.4 enabled selection](0204-shell-runtime-binding.md).
 

@@ -421,8 +421,9 @@ CLI 主版本、运行时配置 schema 和各领域磁盘格式分别管理。�
 2.14.2 的[代理规则](../cli/src/config/mod.rs)不识别新来源策略，旧启动器通过 PATH 调用 Shine，
 且[旧执行入口](../cli/src/commands/env.rs)要求 `--target`。不能依赖提高配置 schema 让旧程序拒绝注入。
 
-Shell 清单中存在 `runtime-bound-v1` 或 Windows 的 `live-bun-v3` 记录时写入 schema 3，
-2.14.2 无法读取。其余清单写入时保留 schema 2。旧模板的调用和查询不触发格式迁移。
+Shell 清单按[实际记录](../core/src/runtime/shell.rs)选择磁盘版本。只要有一条记录使用
+`runtime-bound-v1`、`live-bun-v3` 或 [`windows-bun-utf8-v1`](kb/decisions/0231-windows-shell-unicode-paths.md)，
+就写入 2.14.2 无法读取的 schema 3。其余清单仍写入 schema 2。旧模板的调用和查询不触发格式迁移。
 此边界只适用于 [Shell 清单](kb/decisions/0203-shell-launcher-compatibility.md)，不代表代理已完成降级验证。
 
 在写入新授权或移除旧停用项前，用隔离副本和真实旧二进制验证以下组合。覆盖项目内外、严格来源缺值、

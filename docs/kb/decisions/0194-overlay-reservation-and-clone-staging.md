@@ -10,9 +10,9 @@ Preset templates, copies, exports, bundles, migration edits and backups, fast-fo
 pull targets and the existing [Core control-file checks](0183-reserved-control-files.md).
 Reading a project inside the mirror and writing a user setting outside it remain valid.
 
-Check the selected Env parent and its persistent lock before encryption. Compare the
-physical destination before and after the lock wait and again at private publication.
-Keep the [target-lock protocol](0109-env-baseline-and-directed-writes.md).
+Check the selected Env parent and the [runtime configuration lock](0223-runtime-configuration-lock.md)
+path before encryption. Compare the physical destination before and after the lock
+wait and again at private publication.
 Project initialization and first user configuration publication still use create-only
 semantics. Early authoring commands derive the runtime path from the selected override
 or the default directory without parsing any project or user settings. A broken mirror

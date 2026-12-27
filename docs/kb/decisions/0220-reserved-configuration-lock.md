@@ -2,7 +2,8 @@
 
 Extend [control file protection](0183-reserved-control-files.md) to
 `config-write.lock` at the runtime root. Reservation works on an empty runtime.
-It neither creates the lock nor changes the current configuration lock protocol.
+Reservation alone creates no lock. [ADR 0223](0223-runtime-configuration-lock.md)
+subsequently switched cooperating configuration writers to this path.
 Keep existing sidecar locks in place. Never infer abandonment from an empty file.
 
 Share control names between lifecycle claims and native CLI output checks.

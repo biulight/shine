@@ -2,6 +2,9 @@
 
 **Status** Accepted for Shine 3.0 stage 4.4 (F12)
 
+[ADR 0231](0231-windows-shell-unicode-paths.md) changes template selection for Windows
+Bun commands with non-ASCII paths or names. The invocation and binding rules below still apply.
+
 ## Decision
 
 Enable [runtime-bound-v1](0203-shell-launcher-compatibility.md) for ordinary Bun and

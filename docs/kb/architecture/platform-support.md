@@ -1,7 +1,8 @@
 # Platform support assessment
 
-Reviewed at `4e2f98a5` on 2026-11-25. The Sys manifests define what ships for each OS or
-distribution. The release and CI matrices identify the binary targets and native test hosts.
+The initial assessment at `4e2f98a5` dates from 2026-11-25. The Sys manifests define
+what ships for each OS or distribution. Workflow matrices define targets and test hosts.
+Use [candidate evidence](../operations/shine-3.0-acceptance.md#证据与放行) for release decisions.
 
 ## Built-in Sys presets
 
@@ -27,7 +28,8 @@ applied with `shine sys apply split-dns`. [Sys initialization](../decisions/0172
 | App and Shell presets | The [generated availability table](../../manual/built-in-presets/index.md#platform-support) lists shipped App categories and Shell commands for macOS, Linux and Windows. The [conformance test](../../../tests/builtin_presets/docs.rs) compares both manual locales with Core discovery. Use the Sys manifests above for distribution-specific support. |
 | Shell integration | Unix uses symlinks or managed launchers. Windows uses marked PowerShell and CMD shims. Automatic completion registration supports Bash, Zsh and PowerShell. [Launcher implementation](../../../core/src/runtime/launcher.rs) · [Completion registration](../../../core/src/runtime/profile.rs) |
 | Terminal theme | Windows can use an explicit theme or environment hints. The OSC 11 background-color query requires a Unix terminal. [Theme resolution](../../../cli/src/theme/mod.rs) |
-| SSH | macOS, Linux and Windows can initiate a session to a compatible POSIX remote with file transfer and on-demand secret release. With `--remote-shell windows`, Shine forwards selected environment values through PowerShell. Transfer and on-demand release require a POSIX remote. [SSH transport and remote modes](../../manual/guides/ssh-transfer.md) |
+| SSH transport | Transfer and Broker require a compatible POSIX remote. With `--remote-shell windows`, Shine forwards selected values through PowerShell. For exit status use an [explicit command without a PTY](../decisions/0232-windows-ssh-command-status.md). |
+| Broker client | Direct release, inspection and enrollment need [local interaction](../../../cli/src/ssh/broker/interaction.rs). Non-Unix clients reject confirmation and display. Assess exact Workspace or file policy matches eligible for prompt-free release separately. |
 | Hardware-backed identities | Touch ID uses the macOS Secure Enclave with `age-plugin-se`. Phone authorization on macOS and Windows uses the experimental external age plugin. Shine has no built-in Windows Hello backend. [Identity setup](../../manual/guides/environment.md#use-age-identities) · [Windows Hello decision](../decisions/0032-defer-windows-hello-to-external-age-plugin.md) |
 | Legacy HTTP service | Shine 2.4.0 retired the server and its installation commands. `shine clear serve` stops and removes the old launchd, systemd user or Windows Task Scheduler registration and preserves published files. [Cleanup implementation](../../../cli/src/legacy_serve.rs) · [Migration guide](../../manual/guides/upgrading.md#retire-an-older-local-http-service) |
 
@@ -37,14 +39,20 @@ applied with `shine sys apply split-dns`. [Sys initialization](../decisions/0172
 | --- | --- |
 | [Workspace test workflow](../../../.github/workflows/test.yml) | The native Rust test targets are Ubuntu x86_64, macOS arm64 and Windows x86_64. Offline installer tests also run on all three OS families. |
 | [Release packaging](../../../.github/workflows/package-assets.yml) | The matrix builds x86_64 and aarch64 archives for macOS, GNU/Linux and Windows. Linux archives are checked against Ubuntu 22.04 / glibc 2.35. The x86_64 binary runs natively and aarch64 runs under QEMU for version, help and schema checks. |
-| [Stable release verification](../../../.github/workflows/release.yml) | The `verify-binstall` job checks package resolution for all six targets and installs and runs the binary on the three native test architectures. |
+| [RC and stable release verification](../../../.github/workflows/release.yml) | The `verify-binstall` job checks package resolution for all six targets and installs and runs the binary on the three native test architectures. |
 | [Arch preset regressions](../../../tests/builtin_presets/arch.rs) | Fixtures exercise the pacman invocation, detection, reruns and shell integration. Live package installation, mirrors and signatures require separate acceptance on official x86_64 Arch. [Arch scope](../decisions/0167-arch-minimal-bootstrap.md) |
 
-For a compatibility claim about an external integration, record the host, operation and observed
-result. The 2026-10-11 macOS check observed removal of the legacy launchd
-registration. Native Linux and Windows service-manager
-cleanup still need their own smoke results. Apply the same distinction to privileged DNS
-changes, package installations, terminal probes, SSH peers and hardware authorization.
+For a compatibility claim, record the host, operation, build and observed result.
+Keep the 2026-10-11 macOS removal observation separate from the later
+[launchd failure case](../lessons.md#verify-launchd-removal-before-deleting-the-registration).
+Check [actual registration state](../operations/shine-3.0-acceptance.md#原生服务识别与历史清理)
+after cleanup. Windows read-only detection and simulated cleanup leave real task changes unverified.
+
+For 3.0, Windows as an SSH remote does not cover Windows as the initiating client.
+WSL2 rehearsal leaves native Linux open. An existing administrator session and a
+substitute authorization tool leave standard-account behavior and real elevation open.
+[Hardware authorization](../operations/shine-3.0-acceptance.md#touch-id-与手机授权)
+requires the actual device, including cancellation and retry.
 
 When support changes, update the owning manifest or platform implementation and its regression
 coverage. Refresh the generated App/Shell table in both manual locales when availability changes.

@@ -11,8 +11,9 @@ user recipient changes with both schema fields in that final edit. Recheck
 the selected files against the expected contents after each lock wait and
 private staging. A completed edit becomes the expected input for later writes.
 On interruption, reconstruct a fresh plan from disk. There is no rollback of
-earlier files or additional journal. The [per-target protocol](0221-config-publication-guards.md)
-continues to apply to ordinary configuration files.
+earlier files or additional journal. [ADR 0223](0223-runtime-configuration-lock.md)
+extends the [publication guard](0221-config-publication-guards.md) across the batch.
+Check [recovery dependencies](0226-migration-recovery-dependencies.md) before cleanup.
 
 During [mirror recovery](0197-source-selection-and-interrupted-rebinds.md),
 keep the App lock while verifying Git. Compare local checkout evidence before

@@ -43,5 +43,6 @@ coverage when removing a 2.x feature. Keep [discovery](0005-config-discovery-pri
 contracts authoritative for 2.x. Record the replacement contracts with the corresponding
 3.0 changes. Establish safe reads and test older binaries before publishing new authorization
 formats. Keep [proxy write rollback](0101-proxy-install-failure-rollback.md) separate from
-detecting incomplete authorization after a crash. Proxy defaults, lock scope, migration
-prompts and on-disk formats remain open as identified in the plan.
+detecting incomplete authorization after a crash. For the decisions left open in the
+original plan, follow the [implemented contracts](../operations/shine-3.0-acceptance.md#验收依据)
+and the [downgrade boundaries](../../shine-3.0-prd.md#降级验证).

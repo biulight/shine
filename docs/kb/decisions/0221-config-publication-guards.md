@@ -1,5 +1,7 @@
 # 0221 — Keep configuration locks alive through publication
 
+## Original per-target protocol
+
 Bind each configuration target to its declared and resolved paths and the
 runtime directory observed during loading or target selection. Before waiting,
 check the sidecar and create any missing target parent explicitly. Recheck
@@ -21,7 +23,11 @@ their identities and the relevant input snapshot again after private staging.
 An absent input requires create-only publication. Cancellation can still
 leave a completed write on disk.
 
-Keep the [runtime lock name reserved](0220-reserved-configuration-lock.md).
+## Runtime-wide coordination
+
 Switching individual writers early would let cooperating processes enter the
-same critical section under different locks. The current protocol covers one
-target at a time. It cannot exclude an external editor or Git.
+same critical section under different locks. [ADR 0223](0223-runtime-configuration-lock.md)
+switched them together. The guard lifetime and target checks above still apply.
+Acquire the runtime lock before creating missing destination parents. Project
+initialization can now create the runtime directory and lock. External editors
+and Git do not participate.

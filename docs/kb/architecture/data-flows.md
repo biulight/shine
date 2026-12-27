@@ -513,8 +513,10 @@ item succeeded. Validation rejection produces no execution events or effects. Se
 discovery for the active external source and overlay. It skips absent configuration files.
 A missing explicit base or manual overlay stops planning. The implicit state-local preset directory
 and a managed overlay awaiting its first checkout may be absent. An explicit repository,
-category, or manifest path still requires discovery to identify the global managed checkout.
-Migration compares resolved source paths even when a project selects a different overlay. Core
+category, or manifest path still requires discovery to identify the runtime's managed checkout.
+[Migration discovery](../../../cli/src/config/discovery.rs) reads user settings without loading
+project configuration. Compare resolved edit paths against the reserved checkout even when
+the user has selected a manual overlay or unlinked the mirror. Core
 plans only `shine.toml` changes from one effective snapshot and returns a content-free report plus
 process-local candidate bytes. The CLI facade retains approval and execution order;
 `preset_migration/discovery.rs` returns named immutable inputs, `assessment.rs` validates candidates, `render.rs` formats reports/diffs, and `apply.rs`
@@ -707,9 +709,10 @@ approval before preparation. Snapshot and rendered replacements use the journale
 preview and apply select the same receipt-bound, byte-verified Embedded scripts.
 Neither enumerates a whole preset directory for deletion. App cleanup preserves
 preset trees without a physical ownership record ([ADR 0193](../decisions/0193-uninstall-cache-ownership.md)).
-The split retains the original action, manifest, commit-marker and cleanup order. Manifest launcher
-reconstruction, Action IR validation and recovery conversion share the borrowed delivery rules in
-`action/shell_receipt`; persisted receipt fields and schema versions remain unchanged (ADR 0114).
+Manifest reconstruction, Action IR validation and recovery conversion share
+[receipt validation](../../../core/src/action/shell_receipt.rs). Use the recorded format
+to reconstruct an installed launcher. [Delivery selection](../../../core/src/runtime/shell/delivery.rs)
+determines the desired format for a reviewed install or upgrade.
 
 Inspection, planning, launcher preparation and manifest construction share pure source layout and
 `DesiredShellDelivery` facts. No Host observation is retained across human approval. Delivery is
@@ -938,30 +941,33 @@ App mutation entry points, including explicit recovery, share this lock (ADR 010
 
 The Core flow is:
 
-1. **Metadata** — `apps/metadata.rs` parses `presets/app/<category>/shine.toml` (category `dest`,
+1. **Metadata** — [Core metadata](../../../core/src/runtime/app_metadata.rs) parses `presets/app/<category>/shine.toml` (category `dest`,
    optional per-`[[files]]` `dest`, `transforms`, `requires_admin`, …). A file destination overrides
-   the category root. Exact `macos`/`linux`/`windows` selection (with `unix` as the macOS/Linux
-   fallback) filters a targeted category before env loading or embedded extraction; an exact
-   destination overrides the fallback. `{ base = "data-dir", path = "..." }` remains structured
-   until a `Config` resolves the current user's platform data directory. Duplicate effective
-   destinations fail before any writes. Legacy categories without `shine.toml` (git, starship) use
-   `apps/annotation.rs` to read a `shine-dest:` comment from the file itself.
-2. **Runtime state gate** — `install_core/manifest.rs` loads `app-manifest.toml` before env
-   initialization, embedded extraction, generator execution, or destination writes. A missing
-   `schema_version` is legacy v0 and normalizes to v1 in memory; an unsupported future version
-   fails before lifecycle mutation.
-3. **Transforms** — `install_core/transforms/` applies `jsonc-to-json` and/or `template`
-   (`@@VAR@@` substitution from the `[env]` config table) in declaration order, in memory, before
-   writing.
-4. **File ops** — `install_core/file_ops.rs` backs up any pre-existing user file to
-   `<name>.shine.bak`, then writes the (transformed) content to `dest`. Destinations with
-   `requires_admin = true` (e.g. `/etc/docker/daemon.json`) go through the sudo path, serialized
-   by a cross-process OS file lock (`$TMPDIR/shine-admin.lockfile`). The persistent file is never
-   deleted to reclaim ownership; a 30-second wait timeout returns an error.
-5. **Manifest** — `install_core/manifest.rs` upserts an `AppEntry` into `~/.shine/app-manifest.toml`,
-   recording dest, content hash, strategy, and **`requires_admin`** (must persist — uninstall
-   routes on it; see lessons entry 2026-07-04). Successful saves from mutation commands write
-   `schema_version = 1`.
+   the category root. Core filters by platform before cache extraction, generator execution
+   and destination writes. The CLI may already have resolved user Env. An exact platform
+   destination takes precedence over the `unix` fallback on macOS and Linux.
+   Core resolves `{ base = "data-dir", path = "..." }` against the runtime context's data
+   directory. Duplicate effective destinations block installation. Legacy metadata can
+   use a `shine-dest:` annotation.
+2. **Runtime state gate** — [Install preparation](../../../core/src/runtime/app/lifecycle/install.rs)
+   loads the selected runtime's `app-manifest.toml` before cache extraction, generator execution
+   or destination writes. [AppManifest](../../../core/src/install/manifest.rs) normalizes versions
+   0 and 1 to 2 in memory, accepts 2 and 3 and rejects future versions.
+3. **Assessment** — Apply [transforms](../../../core/src/install/transforms/mod.rs) in declaration
+   order using user inputs. Exclude preserved personal files and reviewed unchanged privileged
+   static copies from the administrator request. A denial stops the entire file loop, including
+   ordinary fallback copies. Preparation may already have reconciled caches or run generators.
+4. **File operations** — The App lifecycle lock covers both installation paths.
+   [Journaled privileged copies](../../../core/src/runtime/action_executor/file_apply.rs)
+   retain the privileged operation lock through receipt commit. For a
+   [direct privileged copy](../../../core/src/runtime/privileged_files.rs), that lock
+   covers file checks, backup, write and any immediate rollback. The file helper releases
+   it before the install loop saves the manifest.
+5. **Manifest** — Preserve destination, ownership evidence, strategy and `requires_admin` in
+   the receipt. The writer emits schema 3 when any JSON merge entry has personal keys and
+   schema 2 otherwise. A repeated install can save the same contents again. The
+   [read-only convergence guarantee](../decisions/0153-read-only-converged-upgrade.md)
+   applies to upgrade.
 6. **Result and report** — the App adapter records safe file/receipt canonical targets, logical
    resources, statuses, effects, and diagnostic codes in `shine-core`'s `LifecycleResultV1`.
    App upgrade, hooks, skipped teardown, embedded preset-cache, and purge join the same result.
@@ -977,12 +983,18 @@ Top-level install resolves explicit categories within the named namespace. Expli
 resolve through Core inventory, including receipt-only targets; ambiguity
 requires an explicit namespace. Source availability never substitutes for uninstall ownership.
 
-Reverse of install, driven entirely by the manifest — never by re-scanning presets:
+Ordinary file removal uses the selected runtime's `app-manifest.toml`. Source association
+and authorization for teardown are separate checks.
 
-1. Select the latest receipt for each logical source in the requested categories of `~/.shine/app-manifest.toml`.
-2. Remove the installed static Copy (sudo path if `requires_admin = true`) or remove only the
+1. Select the latest receipt for each logical source in the requested categories.
+2. Remove the installed static Copy using the recorded privilege requirement or remove only the
    receipt-declared top-level keys for JSON merge.
-3. Restore `<name>.shine.bak` if one exists.
+3. For a recorded Copy backup, the [removal Plan](../../../core/src/runtime/planner/app_plan.rs)
+   captures current destination and backup state. The receipt records the backup path,
+   without an installation-time backup digest. [Journaled removal](../../../core/src/runtime/action_executor/removal_apply.rs)
+   rechecks backup type, mode and content hash against the reviewed action.
+   [Direct restoration](../../../core/src/install/file_ops.rs) checks that both paths
+   are regular files. Preserve conflicts for review.
 4. Retire all receipts for the removed logical source. Historical destinations remain untouched.
 
 CLI cleanup also plans removal of the existing App manifest if it will exhaust both ordinary and
@@ -2132,8 +2144,11 @@ before opening the session, even without named mappings. Inspection and enrollme
 This path omits Env sidecars unless a mapping requires them. The local process freezes the user
 policy and identity settings, encrypted direct-secret inputs from the execution view, and
 the policy file for the lifetime of that SSH session; private-key operations remain local.
-The private `ssh/broker/interaction.rs` port owns terminal mechanics only. Session mode, exact
-allow-list/policy matching, nonce claims and the operation lock stay in `BrokerSession`. A successful
+On non-Unix clients the [interaction port](../../../cli/src/ssh/broker/interaction.rs)
+rejects local confirmation and display. This blocks direct releases, interactive policy
+review and enrollment. A matching policy that needs no prompt has a separate authorization path.
+Session mode, exact allow-list/policy matching, nonce claims and the operation lock stay in
+`BrokerSession`. A successful
 confirmation returns an owning guard that spans subsequent decryption or enrollment persistence;
 dropping it restores termios and resumes SSH on success, error or cancellation. The blocking terminal
 task also retains its restoration guard if its async caller is cancelled before completion (ADR 0128).

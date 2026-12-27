@@ -5,9 +5,9 @@
 ## Decision
 
 Reuse the [installation lock order](0212-proxy-mutation-and-recovery.md).
-Take `proxy-lifecycle.lock` before the existing sibling lock for the selected
-configuration. Execution and user edits select the user file. Project toggles
-select the project file and recheck the user input. Track both lock identities
+Take `proxy-lifecycle.lock` before [`config-write.lock`](0223-runtime-configuration-lock.md)
+in the same runtime. The latter replaced the stage 6 sibling lock. Project toggles
+recheck the user input as well as the project file. Track both lock identities
 and the runtime directory across filesystem waits. Listing takes neither lock.
 
 Dispatch selects the runtime without reading rules. Capture the user configuration,

@@ -21,9 +21,10 @@ order, including a replacement that became visible before synchronization failed
 bytes and modes or remove a newly created file only if the current state still matches this
 installation's expected content/mode states. Preserve concurrent edits and report rollback failure.
 
-Install and uninstall share a config-scope `proxy-lifecycle.lock`, acquired before the target
-configuration lock and shared-state reads. This includes project installs, whose launcher and
-manifest remain global. Uninstall captures all launcher preimages after locking, rechecks the set
+In 2.x, even project installs shared the user's launcher and manifest. In 3.0
+[installation](0218-proxy-publication.md) is user-only. Install and uninstall acquire
+`proxy-lifecycle.lock` before the [runtime configuration lock](0223-runtime-configuration-lock.md).
+Uninstall captures all launcher preimages after locking, rechecks the set
 before rule changes, and verifies each preimage again before deletion. Changed/new paths are
 preserved and reported. This does not promise an atomic compare-and-delete against noncooperating
 writers in the final filesystem interval.
