@@ -19,15 +19,16 @@ If verification fails, preserve the registration for retry. The
 [CLI regression](../../tests/runtime_boundaries.rs) models the loaded job
 independently of the file so deleting the plist cannot hide the failure.
 
-## Drain a local approval without blocking OpenSSH on macOS
+## Drain a local approval without blocking OpenSSH on Linux and macOS
 
 A stopped process polling a PTY can still see readable input after another reader
 consumes the line. A blocking read then waits for the next keystroke while the
-SSH channel has a reply to deliver. Reopen the same terminal for the macOS
+SSH channel has a reply to deliver. Reopen the same terminal for the
 [Broker's SSH child](../../cli/src/ssh/broker/interaction.rs) with independent
 nonblocking input. A duplicated descriptor would share flags with the caller.
-Verify a remote command that needs no further input and check that the next
-interactive command still works.
+On Linux, OpenSSH can block on a copy of stdin. Match the terminal identity
+when diagnosing a stalled read. Test immediate approval without further input,
+then check that the next interactive command still works.
 
 ## Keep the remote SSH cleanup shell alive
 

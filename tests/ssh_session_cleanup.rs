@@ -158,12 +158,78 @@ fn tty_settings(master: &fs::File) -> libc::termios {
     unsafe { settings.assume_init() }
 }
 
+fn pty_pair() -> (fs::File, fs::File) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes both descriptors on success.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: each returned descriptor is now owned by one File.
+    let (master, slave) = unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    (master, slave)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_broker_ssh_gets_nonblocking_terminal_input() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("s");
+    let ssh = fixture.0.join("bin/ssh");
+    // Keep a copy of the child's stdin while the shell reads its Linux descriptor flags.
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+test -t 0 || exit 1
+exec 3<&0
+while read -r key value; do
+    if [ "$key" = flags: ]; then echo "$value"; exit 0; fi
+done < /proc/self/fdinfo/3
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_master, slave) = pty_pair();
+    for broker in [true, false] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shine"))
+            .arg("ssh")
+            .args(broker.then_some("--secret-broker"))
+            .args(["--", "fixture.invalid"])
+            .current_dir(&fixture.0)
+            .env("HOME", &fixture.0)
+            .env("SHINE_CONFIG_DIR", &state)
+            .env_remove("SHINE_PRESETS")
+            .env("PATH", fixture.0.join("bin"))
+            .stdin(slave.try_clone().unwrap())
+            .output()
+            .unwrap();
+        let flags = i32::from_str_radix(success_stdout(output).trim(), 8).unwrap();
+        assert_eq!(flags & libc::O_NONBLOCK != 0, broker);
+        Fixture::assert_no_sessions(&state);
+    }
+}
+
 #[test]
 fn sigint_during_osc_restores_termios_and_stops_the_command() {
     use std::{
         io::Read,
         os::{
-            fd::{AsRawFd, FromRawFd},
+            fd::AsRawFd,
             unix::process::{CommandExt, ExitStatusExt},
         },
     };
@@ -187,28 +253,7 @@ fn sigint_during_osc_restores_termios_and_stops_the_command() {
         fs::write(&ssh, "#!/bin/sh\n: > ssh-started\n").unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let (mut master, mut slave) = (-1, -1);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
-        // SAFETY: each returned descriptor is now owned by one File.
-        let mut master = unsafe { fs::File::from_raw_fd(master) };
-        let slave = unsafe { fs::File::from_raw_fd(slave) };
-        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
-            assert_eq!(
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
-                0
-            );
-        }
+        let (mut master, slave) = pty_pair();
         let mut settings = tty_settings(&master);
         settings.c_lflag |= libc::ECHO | libc::ICANON;
         settings.c_cc[libc::VMIN] = 3;

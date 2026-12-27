@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ssh_read_after_local_approval_does_not_wait_for_another_key() {
     use std::fs::File;
@@ -59,7 +59,7 @@ fn ssh_read_after_local_approval_does_not_wait_for_another_key() {
     assert_eq!(&buf, b"z\n");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ssh_keeps_piped_input() {
     let (input, _output) = std::io::pipe().unwrap();

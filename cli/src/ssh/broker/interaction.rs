@@ -85,10 +85,10 @@ impl BrokerInteraction for TtyInteraction {
     }
 }
 
-/// On macOS, poll can still report terminal input after the broker consumed
-/// the answer while SSH was stopped. Let SSH see EAGAIN on that stale read.
+/// SSH may try to read terminal input the broker consumed while SSH was
+/// stopped. Let SSH see EAGAIN on that stale read.
 /// A dup would share O_NONBLOCK with the caller and possibly stdout/stderr.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::ssh) fn ssh_tty_input(
     input: &impl std::os::fd::AsFd,
 ) -> Result<Option<std::fs::File>> {
