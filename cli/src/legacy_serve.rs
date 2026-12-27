@@ -183,16 +183,27 @@ async fn uninstall_in(
                 .lines()
                 .any(|line| line.split_whitespace().last() == Some(LAUNCHD_LABEL));
             if loaded {
-                if let Some(output) = &output {
+                let stop = if let Some(output) = &output {
                     output.verify()?;
                     run(
                         host,
                         "launchctl",
                         &["unload".into(), "-w".into(), path_arg(&path)?],
                     )
-                    .await?;
+                    .await?
                 } else {
-                    run(host, "launchctl", &["remove".into(), LAUNCHD_LABEL.into()]).await?;
+                    run(host, "launchctl", &["remove".into(), LAUNCHD_LABEL.into()]).await?
+                };
+                // launchctl can report an unload failure on stderr and still exit zero.
+                if has_native_service(host, platform)
+                    .await
+                    .context("could not verify legacy service removal with launchctl")?
+                {
+                    let diagnostic = String::from_utf8_lossy(&stop.stderr);
+                    bail!(
+                        "{LAUNCHD_LABEL} is still loaded. Check the launchd session and retry. {}",
+                        crate::output::escape_controls(diagnostic.trim())
+                    );
                 }
             }
             if let Some(output) = output {
@@ -444,6 +455,7 @@ mod tests {
         host.put_file(&retained, b"user resource".to_vec());
         queue(&host, 0, "-\t0\ttop.biulight.shine.http\n");
         queue(&host, 0, "");
+        queue(&host, 0, "-\t0\ttop.biulight.shine.http.other\n");
         assert!(uninstall(&host, "macos", &home, None).await.unwrap());
         assert!(host.metadata(&path).await.unwrap_err().is_not_found());
         assert_eq!(host.read(&retained).await.unwrap(), b"user resource");
@@ -452,9 +464,10 @@ mod tests {
         assert_eq!(unload_args.len(), 3);
         assert_eq!(unload_args[..2], ["unload", "-w"]);
         assert_eq!(Path::new(&unload_args[2]), path);
+        assert_eq!(commands[2].1, ["list"]);
         queue(&host, 0, "-\t0\ttop.biulight.shine.http.other\n");
         assert!(!uninstall(&host, "macos", &home, None).await.unwrap());
-        assert_eq!(runs(&host).len(), 3);
+        assert_eq!(runs(&host).len(), 4);
     }
 
     #[tokio::test]
@@ -462,12 +475,44 @@ mod tests {
         let host = InMemoryHost::new();
         queue(&host, 0, "-\t0\ttop.biulight.shine.http\n");
         queue(&host, 0, "");
+        queue(&host, 0, "");
         assert!(
             uninstall(&host, "macos", Path::new("unused"), None)
                 .await
                 .unwrap()
         );
         assert_eq!(runs(&host)[1].1, ["remove", LAUNCHD_LABEL]);
+        assert_eq!(runs(&host)[2].1, ["list"]);
+    }
+
+    #[tokio::test]
+    async fn macos_cleanup_requires_confirmed_removal_before_deleting_plist() {
+        let home = std::env::temp_dir().join("shine-legacy-home");
+        let path = home.join("Library/LaunchAgents/top.biulight.shine.http.plist");
+        let loaded = "-\t0\ttop.biulight.shine.http\n";
+        for with_plist in [true, false] {
+            for (code, listing, reason) in [(0, loaded, "still loaded"), (1, "", "verify")] {
+                let host = InMemoryHost::new();
+                if with_plist {
+                    host.put_file(&path, b"legacy registration".to_vec());
+                }
+                queue(&host, 0, loaded);
+                queue(&host, 0, "");
+                queue(&host, code, listing);
+                let error = uninstall(&host, "macos", &home, None).await.unwrap_err();
+                assert!(error.to_string().contains(reason), "{error:#}");
+                let commands = runs(&host);
+                assert_eq!(commands.len(), 3);
+                assert_eq!(
+                    commands[1].1[0],
+                    if with_plist { "unload" } else { "remove" }
+                );
+                assert_eq!(commands[2].1, ["list"]);
+                if with_plist {
+                    assert_eq!(host.read(&path).await.unwrap(), b"legacy registration");
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -28,13 +28,22 @@ fn clear_serve_survives_upgrade_with_invalid_config() {
     let registration = fixture.0.join("fake-root-home").join(relative);
     fs::create_dir_all(registration.parent().unwrap()).unwrap();
     fs::write(&registration, "legacy registration").unwrap();
+    let loaded = fixture.0.join("loaded");
+    fs::write(&loaded, "").unwrap();
     let stub = fixture.0.join("tools").join(program);
     fs::write(
         &stub,
         r#"#!/bin/sh
-if [ "${SHINE_SERVICE_FAIL:-}" = 1 ]; then exit 47; fi
-if [ "$1" = list ] && [ -f "$SHINE_SERVICE_REGISTRATION" ]; then
+if [ "$SHINE_SERVICE_MODE" = fail ]; then exit 47; fi
+if [ "$1" = list ] && [ -f "$SHINE_SERVICE_LOADED" ]; then
     printf '%s\n' '- 0 top.biulight.shine.http'
+fi
+if [ "$1" = unload ]; then
+    if [ "$SHINE_SERVICE_MODE" = stuck ]; then
+        echo 'Unload failed: 5: Input/output error' >&2
+        exit 0
+    fi
+    /bin/rm "$SHINE_SERVICE_LOADED" || exit 1
 fi
 if [ "$2" = show ]; then
     printf '%s\n' 'LoadState=not-found' 'ActiveState=inactive'
@@ -43,25 +52,34 @@ fi
     )
     .unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    let run = |fail: bool| {
+    let run = |mode: &str| {
         fixture
             .shine()
-            .env("SHINE_SERVICE_REGISTRATION", &registration)
-            .env("SHINE_SERVICE_FAIL", if fail { "1" } else { "0" })
+            .env("SHINE_SERVICE_LOADED", &loaded)
+            .env("SHINE_SERVICE_MODE", mode)
             .args(["clear", "serve"])
             .output()
             .unwrap()
     };
-    let failed = run(true);
+    let failed = run("fail");
     assert!(!failed.status.success());
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("legacy service cleanup"),
         "{failed:?}"
     );
     assert!(registration.exists());
-    Fixture::assert_ok(run(false));
+    if cfg!(target_os = "macos") {
+        let stuck = run("stuck");
+        assert!(!stuck.status.success(), "{stuck:?}");
+        let stderr = String::from_utf8_lossy(&stuck.stderr);
+        assert!(stderr.contains("still loaded") && stderr.contains("Unload failed: 5"));
+        assert!(!String::from_utf8_lossy(&stuck.stdout).contains("Uninstalled"));
+        assert_eq!(fs::read(&registration).unwrap(), b"legacy registration");
+        assert!(loaded.exists());
+    }
+    Fixture::assert_ok(run("ok"));
     assert!(!registration.exists());
-    Fixture::assert_ok(run(false));
+    Fixture::assert_ok(run("ok"));
     assert_eq!(fs::read_to_string(&config).unwrap(), "invalid = [");
     assert_eq!(fs::read_to_string(&legacy).unwrap(), "user resource");
     assert!(!fixture.state().join("presets").exists());

@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## Verify launchd removal before deleting the registration
+
+On macOS, `launchctl unload -w` can report a failure on stderr and exit zero
+while the user-domain job remains loaded. After `unload` or `remove`, check the
+exact label again before deleting the plist or clearing maintenance reminders.
+If verification fails, preserve the registration for retry. The
+[CLI regression](../../tests/runtime_boundaries.rs) models the loaded job
+independently of the file so deleting the plist cannot hide the failure.
+
 ## Drain a local approval without blocking OpenSSH on macOS
 
 A stopped process polling a PTY can still see readable input after another reader
