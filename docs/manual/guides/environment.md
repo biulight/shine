@@ -215,13 +215,45 @@ shine env run --no-workspace --with GH_TOKEN -- /verified/path/to/gh pr list
 use Shine 2.14.2 with the same user configuration. It cannot read the new
 rules, so other commands may also fail. Before a planned migration, disable
 affected wrappers and back up the entire Shine runtime and relevant project
-settings. To downgrade, stop writers, resolve interrupted operations and
-restore the matching program, runtime and project settings together.
+settings. To return to 2.x, [restore the complete installation](./upgrading.md#downgrade-to-shine-2).
+
+If an old script uses `shine env proxy install --project`, pause it. Removing
+`--project` would authorize a user-wide wrapper. `--source project` limits where
+values come from. Any project that supplies the full set can qualify.
+
+**Choose the source before installing.** New installations and legacy rebinds default
+to `inherit`. An existing bound rule keeps its policy if you omit `--source`.
+For an enabled, verified wrapper, Shine checks the nearest project's
+`shine.config.toml` and `shine.env.toml` together. A key and its `_SECRET` form
+count as one input.
+
+| Project inputs | `inherit` | `project` |
+| --- | --- | --- |
+| No project found | Use the full user set | Stop |
+| All mapped keys present | Use the project set | Use the project set |
+| Only some keys present | Stop | Stop |
+| Project supplies none of the keys | Use the full user set unless a retired project overlay is declared | Stop |
+| Project discovery fails or authorization is invalid | Stop | Stop |
+
+A project that still declares `presets_overlay_dir` or `presets_overlay_git` blocks
+fallback to user values. Missing values in the selected set or failed decryption
+stop the command.
+
+For example, if a wrapper needs `GH_HOST` and `GH_TOKEN` but the project supplies
+only `GH_HOST`, neither policy adds a personal token. Within the selected scope,
+`GH_TOKEN_SECRET` takes precedence over `GH_TOKEN`. A full project set can use
+project plaintext even when the user has ciphertext. One-time `env run --with`
+still prefers ciphertext across scopes.
+
+Automatic wrappers cannot prompt for [identity path review](#review-identity-paths-after-upgrading).
+Resolve any pending review before retrying. If both hybrid backends are available,
+choose one with `hybrid_decrypt_backend` in your user `config.toml`.
 
 Run `shine env proxy list` in the intended directory. An enabled legacy wrapper
 marked `rebind required` stops before launching the program. To install or
 rebind, verify the executable found on PATH and specify **all** mappings again.
-This example requires the project to supply both values.
+No mapping may target `SHINE_CONFIG_DIR` or `SHINE_PRESETS`, even through an alias.
+Windows also rejects case variants. This example requires both project values.
 
 ```bash
 shine env proxy install gh --with GH_TOKEN --with GH_HOST --source project --expect-target /verified/path/to/gh
@@ -235,24 +267,10 @@ to confirm a rebind in the terminal. Use one `--with KEY` or `--with KEY=ALIAS`
 per variable. Place the runtime's `bin` directory before the real program on PATH.
 
 New wrappers start enabled. Rebinding keeps a disabled user rule disabled.
-Omitting `--source` retains an existing bound policy. Listing shows rules and
-recorded installations without decrypting values or checking that every
-variable is available. Outside a project, a wrapper installed by an older
-version for that project can appear as `pass-through, no user rule`. It
-forwards the command without injecting values.
-
-| Source policy | How the wrapper chooses values |
-| --- | --- |
-| `project` | Requires every mapped key in the nearest project. Outside a project the program will not start. |
-| `inherit` | Uses the complete project set when available. Only when the project supplies none of the keys can it use the complete user set. This is the default for first installation and legacy rebinding. |
-
-If a project supplies only `GH_HOST`, neither policy adds a personal token.
-Both stop before launch. Within the chosen scope, `GH_TOKEN_SECRET` takes
-precedence over `GH_TOKEN`. A complete project set can therefore use a project
-plaintext value even if the user has an encrypted one. One-time `env run --with`
-still prefers ciphertext across scopes. A failed decryption stops the command.
-Resolve any age identity review or ambiguous hybrid backend
-in your user settings first. A retired project overlay prevents user fallback.
+Listing shows rules and recorded installations without decrypting values or
+checking that every variable is available. Outside a project, a wrapper installed
+by an older version for that project can appear as `pass-through, no user rule`.
+It forwards the command without injecting values.
 
 Use `shine env proxy disable gh` for user-wide pass-through and
 `shine env proxy enable gh` to restore a verified rule. The child can still
@@ -335,6 +353,7 @@ same-account processes may read the plaintext. Use the SSH Secret Broker when th
 must stay local and only a selected remote child should receive the value. The remote administrator
 or same-account processes can still inspect that child.
 
+For direct broker requests, check [local terminal support](./ssh-transfer.md#broker-client) first.
 For setup commands, local policies, enrollment, and the complete security boundary, see
 [SSH sessions, secret brokering, and file transfer](./ssh-transfer.md#provide-secrets-to-remote-commands-on-demand).
 
@@ -428,6 +447,21 @@ approval. To run without it, set absolute user paths, verify them with
 `shine env secret identity list`, then remove obsolete `age_identity` and `age_identities`
 from the project's `shine.config.toml`.
 
+### Test a recovery recipient {#test-age-recipients}
+
+In a separate test workspace, set `backend` to `"age"` under `[env.encryption]`
+and list the exact combination you intend to use in `age_recipients`. Put a
+non-sensitive test string under `[secret]` in an environment source file and run
+`shine env secret seal`. A `[plain]` entry alone does not test encryption.
+Verify that the recovery identity alone can read the original value from the
+new ciphertext without the device or its plugin.
+
+For example, `age-keygen` 1.4.0 can generate an `age1pq...` recipient by default.
+Combining it with a classic `age1tag...` recipient can fail with
+`incompatible recipients`. If sealing fails, check the source files for
+plaintext before sharing or committing anything. Keep your existing identities
+and test a compatible combination separately.
+
 ### Use Touch ID on macOS
 
 On macOS, choose a Secure Enclave identity instead when decryption should require local user
@@ -496,8 +530,9 @@ unchanged and can still be decrypted.
 
 ### Add recipients to existing workspace secrets
 
-Changing `age_recipients` alone does not update existing ciphertext. Keep the existing recipients
-and append the new members' public recipients in `shine.workspace.toml`:
+Changing `age_recipients` alone does not update existing ciphertext.
+[Test the new combination](#test-age-recipients) first. Keep the existing recipients
+and append the new members' public recipients in `shine.workspace.toml`.
 
 ```toml
 [env.encryption]
@@ -533,8 +568,9 @@ upstream credentials; rotate exposed credentials at their source when necessary.
 
 :::caution Experimental (Beta)
 The [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone) integration is experimental.
-Use synthetic or disposable data, not real or production secrets. Keep an independently tested
-recovery recipient that does not depend on the same phone, computer, or plugin state.
+Use synthetic or disposable data, not real or production secrets. Keep an
+[independently tested recovery recipient](#test-age-recipients) that does not
+depend on the same phone, computer, or plugin state.
 :::
 
 <details>

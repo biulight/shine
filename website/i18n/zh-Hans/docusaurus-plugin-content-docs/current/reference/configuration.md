@@ -39,6 +39,7 @@ Unix 上，若 `SUDO_USER` 指明发起 sudo 的用户，主目录相对路径�
 
 在 `~/.shine/config.toml` 中只添加所需配置，并替换示例路径与接收者。
 敏感值应先加密，不要直接写入 `[env]`。
+同时使用设备和备用接收者时，请先[验证 age 接收者组合](../guides/environment.md#test-age-recipients)。
 
 ```toml
 presets_dir = "~/dotfiles/shine-presets"

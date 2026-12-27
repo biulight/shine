@@ -242,6 +242,7 @@ shine env proxy uninstall gh
 必须保留在本机，而且只有指定远端子进程应接收明文，请使用 SSH Secret Broker；远端管理员或
 同账号进程仍可能检查该子进程。
 
+通过 Broker 直接请求密钥前，请确认发起端支持[本机 Broker 交互](./ssh-transfer.md#broker-client)。
 设置命令、本机策略、登记流程和完整安全边界见
 [SSH 会话、文件传输与远程密钥授权](./ssh-transfer.md#按需向远端命令提供密钥)。
 
@@ -311,6 +312,18 @@ shine env secret identity list
 替换已有身份需要 `--force`。若仍需用旧身份解密历史数据，请先妥善备份。
 Unix 身份文件仅允许所有者访问。
 
+### 验证恢复接收者 {#test-age-recipients}
+
+在单独的测试工作区中，将 `[env.encryption]` 的 `backend` 设为 `"age"`，并在
+`age_recipients` 中列出准备一起使用的全部接收者。在环境源文件的 `[secret]` 中填入一个
+无敏感信息的测试字符串，运行 `shine env secret seal`。只用 `[plain]` 无法验证加密。
+确认无需原设备及其插件，只用恢复身份就能从新密文中读回原值。
+
+例如，`age-keygen` 1.4.0 默认生成的接收者可能以 `age1pq...` 开头。
+它与经典的 `age1tag...` 接收者一起使用时，可能报 `incompatible recipients`。
+封存失败后，先检查源文件中是否还有明文，确认安全后再共享或提交。
+保留原有身份，另行测试兼容的组合。
+
 ### 在 macOS 上使用 Touch ID
 
 如果希望每次解密都需要本机用户授权，macOS 上可以改用由 Secure Enclave 托管的 identity。
@@ -376,8 +389,8 @@ shine env secret seal --backend age -r age1tag1qexample... -r age1qteammate...
 
 ### 为已有 workspace 密钥添加接收者
 
-仅修改 `age_recipients` 不会更新已有密文。在 `shine.workspace.toml` 中保留原有接收者，
-追加新成员的公开 recipient：
+仅修改 `age_recipients` 不会更新已有密文。先[验证新组合](#test-age-recipients)，
+再把新成员的公开接收者追加到 `shine.workspace.toml` 中，保留原有接收者。
 
 ```toml
 [env.encryption]
@@ -409,8 +422,8 @@ shine env secret seal
 
 :::caution 实验性功能（Beta）
 [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone) 集成仍属实验功能，
-只用于合成或可丢弃数据，不用于真实或生产密钥。请保留独立验证过的恢复接收者，且恢复路径
-不能依赖同一部手机、同一台电脑或同一份插件状态。
+只用于合成或可丢弃数据，不用于真实或生产密钥。请保留[独立验证过的恢复接收者](#test-age-recipients)。
+恢复路径不能依赖同一部手机、同一台电脑或同一份插件状态。
 :::
 
 <details>

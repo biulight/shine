@@ -195,12 +195,37 @@ shine env run --no-workspace --with GH_TOKEN -- /verified/path/to/gh pr list
 
 **先检查版本兼容性。** 如果还要用 Shine 2.14.2 读取同一份用户配置，请暂缓安装或重绑。
 旧版无法读取新规则，其他命令也可能失败。计划迁移时，先停用受影响的包装器，备份整个
-Shine 运行时和相关项目配置。降级时先停止写入、处理未完成的操作，再成套恢复匹配的程序、
-运行时和项目配置。
+Shine 运行时和相关项目配置。退回 2.x 前请[成套恢复安装](./upgrading.md#downgrade-to-shine-2)。
+
+如果旧脚本使用 `shine env proxy install --project`，请先暂停脚本。直接删掉 `--project`
+会改为用户级授权。`--source project` 只限制取值来源，任何能提供全部映射值的项目都可能符合条件。
+
+**安装前先选择来源。** 首次安装或重绑旧规则时默认使用 `inherit`。对已绑定的规则，
+省略 `--source` 会沿用原策略。对于已启用且通过验证的包装器，Shine 会合并检查最近项目的
+`shine.config.toml` 和 `shine.env.toml`。同一个键及其 `_SECRET` 形式算一项输入。
+
+| 项目输入 | `inherit` | `project` |
+| --- | --- | --- |
+| 未发现项目 | 使用完整的一组用户值 | 停止 |
+| 提供全部映射键 | 使用项目值 | 使用项目值 |
+| 只提供部分映射键 | 停止 | 停止 |
+| 项目未提供任何映射键 | 使用完整的一组用户值，仍有旧项目 overlay 声明时停止 | 停止 |
+| 查找项目失败或授权无效 | 停止 | 停止 |
+
+项目仍声明 `presets_overlay_dir` 或 `presets_overlay_git` 时，不能回退到用户值。
+选定来源后，如果值不全或解密失败，命令会停止。
+
+例如，包装器需要 `GH_HOST` 和 `GH_TOKEN`，而项目只提供 `GH_HOST` 时，两种策略都不会补入个人令牌。
+在选定的作用域内，`GH_TOKEN_SECRET` 优先于 `GH_TOKEN`。因此项目提供全部变量时，即使用户
+有同名密文，也可以使用项目明文。单次运行的 `env run --with` 仍会跨作用域优先使用密文。
+
+自动包装器无法提示你[核对身份路径](#升级后核对身份路径)。请先处理待确认的路径，再重试。
+如果两个 hybrid 后端都可用，请在用户 `config.toml` 中用 `hybrid_decrypt_backend` 选定一个。
 
 在准备运行命令的目录中执行 `shine env proxy list`。标为 `rebind required` 的旧包装器即使
 已经启用，也会在启动程序前停止。安装或重绑时，请核对 PATH 找到的真实程序，并重新指定
-**全部映射**。以下示例要求项目同时提供两个变量。
+**全部映射**。映射的目标不能是 `SHINE_CONFIG_DIR` 或 `SHINE_PRESETS`，包括通过别名指定的目标。
+在 Windows 上，大小写不同的同名变量也受此限制。以下示例要求项目同时提供两个变量。
 
 ```bash
 shine env proxy install gh --with GH_TOKEN --with GH_HOST --source project --expect-target /verified/path/to/gh
@@ -212,21 +237,9 @@ shine env proxy list
 每个变量各用一次 `--with KEY` 或 `--with KEY=ALIAS`。在 PATH 中把运行时的 `bin` 目录排在
 真实程序所在目录之前。
 
-新包装器默认启用。重绑会保留用户停用状态，未指定新策略时沿用已绑定的来源策略。
-查询显示规则和安装记录，不解密，也不检查所有变量是否齐全。如果旧版只为某个项目安装了
-包装器，离开该项目后可能会看到 `pass-through, no user rule`，表示包装器只转发命令，
-不注入变量。
-
-| 来源策略 | 包装器如何选择变量 |
-| --- | --- |
-| `project` | 要求最近的项目提供所有映射键。在项目外不会启动程序。 |
-| `inherit` | 项目提供完整的一组值时使用项目值。只有项目未提供任何所需键时，才可使用完整的一组用户值。首次安装或迁移旧规则时默认采用此策略。 |
-
-如果项目只提供 `GH_HOST`，两种策略都会在启动前停止，避免搭配个人令牌。在选定的作用域内，
-`GH_TOKEN_SECRET` 优先于 `GH_TOKEN`。因此项目提供全部变量时，即使用户有同名密文，也可以
-使用项目明文。单次运行的 `env run --with` 仍会跨作用域优先使用密文。
-解密失败会停止执行。如需确认 age 身份或选择 hybrid 解密后端，请先在用户设置中
-处理。项目仍有已废弃的 overlay 声明时，不能回退到用户值。
+新包装器默认启用。重绑会保留用户停用状态。查询显示规则和安装记录，不解密，
+也不检查所有变量是否齐全。如果旧版只为某个项目安装了包装器，离开该项目后可能会看到
+`pass-through, no user rule`，表示包装器只转发命令，不注入变量。
 
 用 `shine env proxy disable gh` 在用户范围内停用注入，用 `shine env proxy enable gh`
 重新启用已经验证的规则。子进程仍可能继承 Shell 中的变量。早期包装器可能没有记录
@@ -294,6 +307,7 @@ Windows 目录联接，请恢复原来的目录，不要移动链接目标中的
 必须保留在本机，而且只有指定远端子进程应接收明文，请使用 SSH Secret Broker；远端管理员或
 同账号进程仍可能检查该子进程。
 
+通过 Broker 直接请求密钥前，请确认发起端支持[本机 Broker 交互](./ssh-transfer.md#broker-client)。
 设置命令、本机策略、登记流程和完整安全边界见
 [SSH 会话、文件传输与远程密钥授权](./ssh-transfer.md#按需向远端命令提供密钥)。
 
@@ -379,6 +393,18 @@ Shine 只使用列出的用户身份，确认仅对本次调用有效。若有�
 用 `shine env secret identity list` 核实身份，再从项目的 `shine.config.toml` 移除过时的
 `age_identity` 和 `age_identities`。
 
+### 验证恢复接收者 {#test-age-recipients}
+
+在单独的测试工作区中，将 `[env.encryption]` 的 `backend` 设为 `"age"`，并在
+`age_recipients` 中列出准备一起使用的全部接收者。在环境源文件的 `[secret]` 中填入一个
+无敏感信息的测试字符串，运行 `shine env secret seal`。只用 `[plain]` 无法验证加密。
+确认无需原设备及其插件，只用恢复身份就能从新密文中读回原值。
+
+例如，`age-keygen` 1.4.0 默认生成的接收者可能以 `age1pq...` 开头。
+它与经典的 `age1tag...` 接收者一起使用时，可能报 `incompatible recipients`。
+封存失败后，先检查源文件中是否还有明文，确认安全后再共享或提交。
+保留原有身份，另行测试兼容的组合。
+
 ### 在 macOS 上使用 Touch ID
 
 如果希望每次解密都需要本机用户授权，macOS 上可以改用由 Secure Enclave 托管的 identity。
@@ -444,8 +470,8 @@ shine env secret seal --backend age -r age1tag1qexample... -r age1qteammate...
 
 ### 为已有 workspace 密钥添加接收者
 
-仅修改 `age_recipients` 不会更新已有密文。在 `shine.workspace.toml` 中保留原有接收者，
-追加新成员的公开 recipient：
+仅修改 `age_recipients` 不会更新已有密文。先[验证新组合](#test-age-recipients)，
+再把新成员的公开接收者追加到 `shine.workspace.toml` 中，保留原有接收者。
 
 ```toml
 [env.encryption]
@@ -477,8 +503,8 @@ shine env secret seal
 
 :::caution 实验性功能（Beta）
 [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone) 集成仍属实验功能，
-只用于合成或可丢弃数据，不用于真实或生产密钥。请保留独立验证过的恢复接收者，且恢复路径
-不能依赖同一部手机、同一台电脑或同一份插件状态。
+只用于合成或可丢弃数据，不用于真实或生产密钥。请保留[独立验证过的恢复接收者](#test-age-recipients)。
+恢复路径不能依赖同一部手机、同一台电脑或同一份插件状态。
 :::
 
 <details>

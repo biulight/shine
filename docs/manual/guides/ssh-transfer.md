@@ -13,7 +13,9 @@ sidebar_position: 6
 
 :::info Prerequisites
 - Ordinary SSH sessions and `--with` / `--with-secret` environment forwarding work with standard `ssh`.
-- **File transfer (`shine local`) and SSH Secret Broker require a compatible version of Shine installed on the remote macOS or Linux host** (Windows can be the local client; Windows remotes use `--remote-shell windows` for environment forwarding only).
+- File transfer (`shine local`) and SSH Secret Broker require compatible Shine on a macOS or Linux remote.
+  For a Windows remote, use `--remote-shell windows` for environment forwarding. File transfer and Broker are unavailable.
+- Windows can be the local client for file transfer but cannot [review or confirm broker requests](#broker-client) interactively.
 :::
 
 See [Manage environment variables and secrets](./environment.md#provide-variables-and-secrets-to-remote-commands)
@@ -33,9 +35,7 @@ Choose one connection example:
 Shine forwards the supplied SSH arguments to the system `ssh`. Run file-transfer commands inside
 the remote shell opened by Shine.
 
-Default `posix` mode requires a macOS or Linux remote capable of running a compatible version of
-`shine local`. Windows can initiate such a session as the local host. For a Windows remote, use
-`--remote-shell windows`; that mode forwards environment values but provides no file transfer.
+The file transfer commands below use the default `posix` mode with a macOS or Linux remote.
 
 Choose a destination outside the receiving machine's managed preset mirror, even with
 `--force`. For downloads, check the local destination. For uploads, check the remote one.
@@ -114,7 +114,10 @@ require checking the SSH session before retrying a transfer.
 
 ## Forward selected environment values
 
-Place forwarding options before the SSH target:
+In the local directory where you will start SSH, use `shine env explain API_URL`
+or `shine env explain API_TOKEN_SECRET` to check the source before forwarding.
+Project settings can override a user value with the same name. Place forwarding
+options before the SSH target.
 
 | Operation | Command |
 | --- | --- |
@@ -159,6 +162,19 @@ The broker supports macOS/Linux (POSIX) remotes only. It cannot protect a remote
 root, or malicious same-account process, and the target program can read plaintext while running.
 Prefer short-lived credentials or workload identity for production services that can support them.
 
+### Check the local broker terminal {#broker-client}
+
+Use an interactive terminal on the local macOS or Linux client for direct
+`--allow-secret` requests, remote request inspection (`--secret-broker-inspect`) and
+enrollment (`--secret-broker-enroll`). A Windows client cannot display the
+broker review or confirm a request. Allocating a remote terminal does not help.
+
+Workspace and file requests also need local confirmation by default. Only an
+exact match to a single local policy can skip that prompt in a session already
+authorized with `--trust-remote-session`. This trusts the entire remote session
+and same-account processes. Keep confirmation enabled if you need to review
+each request. Direct requests always require it.
+
 ### Options
 
 Put Shine options before the SSH target. Use `--secret-broker` for a session that can release
@@ -176,7 +192,8 @@ The examples below cover each workflow. For the complete option list, run `shine
 
 ### Use a local secret for one command
 
-For a temporary command, allow an encrypted local configuration key:
+Before allowing requests for a key, run `shine env explain API_TOKEN_SECRET` in
+the client's launch directory to check which file supplies the ciphertext.
 
 ```bash
 # Local: every request requires local confirmation.
@@ -225,9 +242,10 @@ Workspace values follow source order, just as in local `env run`. A later plain 
 earlier secret; the shadowed secret is not sent to the remote. A later secret declaration hides an
 earlier plain value even when that secret is not released.
 
-Local confirmation remains the default. Add `--trust-remote-session` to the local SSH command only
-after accepting the risk of trusting that remote session and same-account processes. It automatically
-approves only exact workspace-policy matches.
+Local confirmation is the default. `--trust-remote-session` affects both workspace and
+file requests in the same session. Each request must match exactly one policy of its
+own type to skip confirmation. Direct requests still require confirmation every time.
+Review [what trusting the session allows](#broker-client) first.
 
 ### Load or update policies
 
@@ -324,7 +342,7 @@ or changing recipients, review and update the affected policies.
 
 File policies let the local machine decrypt selected files for a macOS/Linux (POSIX) remote.
 Create a separate policy for each SSH target and operation. Environment policies alone
-cannot authorize files.
+cannot authorize files. Check the [local broker terminal requirements](#broker-client) first.
 
 The example below authorizes installation from a trusted local overlay. For upgrades,
 use a different policy name and `--operation upgrade`. If you already have a policy file

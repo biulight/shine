@@ -94,6 +94,8 @@ With the `age` backend, `age_recipients = ["age1..."]` identifies who can decryp
 may live in `~/.shine/config.toml`; a project team's shared recipient list belongs in
 `[env.encryption]` in the commit-ready `shine.workspace.toml`.
 
+Before combining a device and a backup recipient, [test independent recovery](./environment.md#test-age-recipients) with a non-sensitive sample.
+
 The following example belongs in the local `~/.shine/config.toml`:
 
 ```toml
@@ -154,8 +156,10 @@ shine env secret identity init
 shine env secret identity list
 ```
 
-Add its `age1...` recipient alongside macOS Touch ID recipients, then reseal existing workspace
-payloads on a machine that can decrypt them. Editing the list alone does not update ciphertext.
+First [test the combination](./environment.md#test-age-recipients) of the new `age1...`
+recipient and the macOS Touch ID recipients. Once it works, update `age_recipients` in
+the actual workspace and reseal existing payloads on a machine that can decrypt them.
+Editing the list alone does not update ciphertext.
 Follow [Add recipients to existing workspace secrets](./environment.md#add-recipients-to-existing-workspace-secrets)
 before sharing the updated files with the new member.
 

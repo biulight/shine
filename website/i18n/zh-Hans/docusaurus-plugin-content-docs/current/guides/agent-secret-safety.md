@@ -54,6 +54,8 @@ mode 应选用工作区已声明的值，`bun run build` 应替换为项目实�
 
 使用 `age` 后端时，`age_recipients = ["age1..."]` 表示密文要加密给谁。recipient 类似公钥地址：个人默认值可写入 `~/.shine/config.toml`，项目团队共享的名单应写入 `shine.workspace.toml` 的 `[env.encryption]`，后者可以提交到仓库。
 
+如果要把设备和备用接收者一起使用，先用无敏感信息的样本[验证能否独立恢复](./environment.md#test-age-recipients)。
+
 下面的示例属于本机 `~/.shine/config.toml`：
 
 ```toml
@@ -113,8 +115,9 @@ shine env secret identity init
 shine env secret identity list
 ```
 
-把输出中的 `age1...` recipient 与 macOS Touch ID recipient 一起加入 `age_recipients`，
-然后在能解密旧 payload 的设备上重新封存已有 workspace 密钥。仅修改名单不会更新密文。
+将输出的 `age1...` 接收者与 macOS Touch ID 接收者一起使用前，先[验证这组接收者](./environment.md#test-age-recipients)。
+验证通过后，再更新实际工作区的 `age_recipients`，并在能解密旧密文的设备上重新封存。
+仅修改名单不会更新密文。
 按照[为已有 workspace 密钥添加接收者](./environment.md#为已有-workspace-密钥添加接收者)
 完成操作后，再将更新后的文件共享给新成员。
 

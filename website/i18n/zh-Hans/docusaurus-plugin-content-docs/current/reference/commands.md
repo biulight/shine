@@ -389,8 +389,9 @@ shine local upload <LOCAL_SOURCE> [REMOTE_DESTINATION] [--force] [--dry-run] [--
 shine local status
 ```
 
-Shine 的转发与 Broker 选项必须写在 SSH 目标之前。直接转发密钥会让远程会话接触明文。文件传输
-仅适用于 macOS/Linux（POSIX）远端；覆盖现有内容前先使用 `--dry-run`。
+将转发与 Broker 选项写在 SSH 目标之前。直接转发密钥会让远端会话接触明文。
+文件传输和 Broker 仅适用于 macOS/Linux（POSIX）远端，覆盖文件前请用 `--dry-run` 预览。
+Windows 发起端无法进行 [Broker 交互确认和展示](../guides/ssh-transfer.md#broker-client)。
 
 参见 [SSH 会话、文件传输与远程密钥授权](../guides/ssh-transfer.md)。
 

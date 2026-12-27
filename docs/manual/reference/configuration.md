@@ -42,6 +42,7 @@ make the tree appear dirty.
 
 Add only the settings you need to `~/.shine/config.toml`, replacing example paths and recipients.
 Keep secret values encrypted rather than placing them directly in `[env]`.
+If using a device with a backup recipient, [test the age recipient combination](../guides/environment.md#test-age-recipients) first.
 
 ```toml
 presets_dir = "~/dotfiles/shine-presets"
