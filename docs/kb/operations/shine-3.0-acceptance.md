@@ -374,7 +374,10 @@ Unix 另执行 `cargo test --locked --target-dir target --all-features --test pr
 
 ## 升级与恢复交叉复验
 
-10.4.7 以 `174bff80` 复验 macOS 和 Windows，WSL2 仅作预演。**原生 Linux 待验，10.4 暂不放行。**
+10.4.7 以 `174bff80` 复验 macOS 和 Windows，WSL2 仅作预演。原生 Linux 在 `a5f4c281`
+用 Bash 和私有 Zsh 分别从 `v2.14.2` 安装开始，完成升级、多域恢复、搬迁、成套降级及再次升级。
+两套安装均复现旧版忽略已转换的项目停用项，整套还原后恢复透传。
+**10.4 暂不放行。** 候选仍需复核各平台验收基线与最终程序之间的差异。
 两代程序的包版本相同，按提交和程序摘要区分。复用历史代理矩阵前，核对授权、启动器和测试入口的差异。
 Windows 的 [Bun 启动器和 PowerShell 配置](../decisions/0231-windows-shell-unicode-paths.md)
 需用实际 Shell 复验，不能用代理矩阵替代。
@@ -390,6 +393,8 @@ Windows 的 [Bun 启动器和 PowerShell 配置](../decisions/0231-windows-shell
    但新交互终端加载[受管配置](../../../core/src/runtime/profile.rs)后，`complete -p shine` 查不到注册，
    有时还会出现 `Broken pipe`。用同一份补全输出对照普通文件和进程替换两种加载方式。
    `shine completions install` 成功或缺少错误输出都不能证明补全可用。
+   Linux 私有 Zsh 若找不到系统模块或补全函数，先为测试进程指定配套的 `module_path` 和 `FPATH`。
+   核对实际运行的程序和版本，加载受管配置后确认 `compdef` 可用，再核对命令路径和实际执行结果。
 
 ## 外部集成前的隔离检查
 
