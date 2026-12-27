@@ -485,6 +485,86 @@ fn service_owner_requires_traversable_existing_parents() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn f18_private_changes_only_sync_modified_directories() {
+    let (root, provider) = setup().await;
+    let state = root.join(".shine");
+    fs::create_dir_all(&state).unwrap();
+    let target = state.join("nested/secrets/password");
+    let rollback = target.with_file_name("password.shine.secret.rollback");
+    let io = &provider.io;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o100)).unwrap();
+    let result = (|| -> Result<()> {
+        io.prepare_key()?;
+        io.save_state(APP_SECRET_OPERATION_JOURNAL_FILE, Some(b"pending"))?;
+        io.create(
+            &target,
+            b"original",
+            &SecretFilePermissions {
+                uid: None,
+                gid: None,
+                mode: 0o600,
+            },
+        )?;
+        io.rename(&target, &rollback)?;
+        io.rename(&rollback, &target)?;
+        assert_eq!(fs::read(&target)?, b"original");
+        io.remove(&target)?;
+        io.save_state(APP_SECRET_OPERATION_JOURNAL_FILE, None)
+    })();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert!(!target.exists() && !rollback.exists() && provider.journal().is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn f18_unreadable_changed_directory_blocks_before_publication_or_removal() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (root, provider) = setup().await;
+    let state = root.join(".shine");
+    let target = state.join("password");
+    let rollback = state.join("password.shine.secret.rollback");
+    let io = &provider.io;
+    fs::create_dir_all(&state).unwrap();
+    private_replacement(&state.join(APP_SECRET_OPERATION_JOURNAL_FILE), b"pending");
+    fs::write(&target, "original").unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+    let permissions = SecretFilePermissions {
+        uid: None,
+        gid: None,
+        mode: 0o600,
+    };
+    let preflight = io.check_target(&state.join("nested/new"), &permissions);
+    let access = io.check_rollback_access(&target);
+    let publish = write_private(&state.join("new"), b"new", &permissions, false);
+    let nested = write_private(&state.join("nested/new"), b"new", &permissions, false);
+    let rename = io.rename(&target, &rollback);
+    let remove = io.remove(&target);
+    let clear = io.save_state(APP_SECRET_OPERATION_JOURNAL_FILE, None);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(preflight.is_err());
+    for result in [publish, nested, rename, remove, clear, access] {
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    assert!(!state.join("new").exists() && !state.join("nested").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    assert!(!rollback.exists());
+    assert_eq!(provider.journal().unwrap().as_slice(), b"pending");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn secret_install_update_preserve_uninstall_and_redaction() {
     let (root, provider) = setup().await;

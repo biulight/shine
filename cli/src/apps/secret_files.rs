@@ -118,14 +118,27 @@ fn private_read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let _ = metadata;
     Ok(Some(filesystem::read_file(path, 8 * 1024 * 1024)?.1))
 }
+
+// Only the directory containing the changed entry needs syncing. Open it
+// before mutation: an existing ancestor may grant search but not read access.
+fn change_entry(path: &Path, change: impl FnOnce() -> Result<()>) -> Result<()> {
+    #[cfg(unix)]
+    let directory = platform::open_directory(path.parent().context("secret parent missing")?)?;
+    #[cfg(not(unix))]
+    let _ = path;
+    change()?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
+}
+
 fn parents(path: &Path) -> Result<()> {
     let parent = path.parent().context("secret target parent missing")?;
     if parent.try_exists()? {
         return Ok(());
     }
     parents(parent)?;
-    platform::private_directory(parent)?;
-    Ok(())
+    change_entry(parent, || platform::private_directory(parent).map(|_| ()))
 }
 
 fn check_parent_access(path: &Path, permissions: &SecretFilePermissions) -> Result<()> {
@@ -178,7 +191,7 @@ fn write_private(
         permissions.uid.is_none() && permissions.gid.is_none(),
         "Unix ownership is unsupported on this platform"
     );
-    let result = (|| {
+    let result = change_entry(path, || {
         let mut file = platform::create_private(&temp)?;
         file.write_all(bytes)?;
         #[cfg(unix)]
@@ -200,8 +213,8 @@ fn write_private(
         } else {
             platform::publish_new(&temp, path)?;
         }
-        platform::sync_cipher_parents(root_for(path)?, path)
-    })();
+        Ok(())
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -302,10 +315,7 @@ impl SecretFileIo for Provider {
                 },
                 true,
             ),
-            None => {
-                fs::remove_file(&path)?;
-                platform::sync_cipher_parents(root_for(&path)?, &path)
-            }
+            None => self.remove(&path),
         }
     }
     fn prepare_key(&self) -> Result<()> {
@@ -351,9 +361,9 @@ impl SecretFileIo for Provider {
     fn check_rollback_access(&self, path: &Path) -> Result<()> {
         #[cfg(windows)]
         platform::verify_acl(path)?;
-        // Unix can restrict the file in place after journaling its original mode.
-        #[cfg(not(windows))]
-        let _ = path;
+        // Reject an unsyncable rollback move before restricting the old file.
+        #[cfg(unix)]
+        platform::open_directory(path.parent().context("secret parent missing")?)?;
         Ok(())
     }
     fn set_permissions(&self, path: &Path, permissions: &SecretFilePermissions) -> Result<()> {
@@ -389,18 +399,32 @@ impl SecretFileIo for Provider {
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         check(from)?;
         check(to)?;
+        ensure!(
+            from.parent() == to.parent(),
+            "secret rollback must be a sibling"
+        );
         ensure!(!to.try_exists()?, "secret rename destination occupied");
-        fs::rename(from, to)?;
-        platform::sync_cipher_parents(root_for(to)?, to)
+        change_entry(to, || Ok(fs::rename(from, to)?))
     }
     fn remove(&self, path: &Path) -> Result<()> {
         check(path)?;
-        fs::remove_file(path)?;
-        platform::sync_cipher_parents(root_for(path)?, path)
+        change_entry(path, || Ok(fs::remove_file(path)?))
     }
     fn check_target(&self, path: &Path, permissions: &SecretFilePermissions) -> Result<()> {
         filesystem::check_git(root_for(path)?, path)?;
-        check_parent_access(path, permissions)
+        check_parent_access(path, permissions)?;
+        // For a new target, the first existing parent will gain either a
+        // directory or the file itself. Check before decryption and journaling.
+        #[cfg(unix)]
+        if !path.try_exists()? {
+            for parent in path.ancestors().skip(1) {
+                if parent.try_exists()? {
+                    platform::open_directory(parent)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 }
 impl SecretFileProvider for Provider {
