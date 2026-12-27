@@ -9,6 +9,7 @@ import TabItem from '@theme/TabItem';
 # 安装与升级
 
 官方脚本从 GitHub Releases 下载适用于 macOS、Linux 或 Windows 的 Shine，支持 x86_64 和 ARM64。
+已经在用 Shine？替换程序前请先[确认升级方式](#升级-shine)。
 
 ## macOS 与 Linux
 
@@ -89,7 +90,8 @@ $env:SHINE_VERSION = "2.14.2"
 
 ## 安装预览版 {#安装-preview}
 
-如果已安装正式版，预览版会替换同一目录中的正式版。
+预览版会替换同一目录中的稳定版。
+在已有的 2.x 安装上试用 3.0 预览版前，请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)并保留配套的 2.x 程序。
 预览版的稳定性可能低于正式版。如果之前设置过 `SHINE_VERSION`，请先取消设置再运行安装脚本（例如在 PowerShell 中运行 `Remove-Item Env:SHINE_VERSION`）。
 
 macOS 或 Linux：
@@ -138,12 +140,17 @@ cargo install shine-cli
 升级前请阅读[升级与迁移](./guides/upgrading.md)，按当前版本和使用的功能确认必要操作。
 新增功能与修复列表见[版本说明](https://github.com/biulight/shine/releases)。
 
-按需选择一条更新命令：
+从 2.x 升到 3.0（包括预览版）前，请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
+切换渠道会更换程序，之前的配置和安装记录不会自动还原。
+
+**要从 3.0 预览版退回 2.x？** 如果 3.0 已写入变更，或你无法确定，
+请先[成套恢复 2.x 安装](./guides/upgrading.md#downgrade-to-shine-2)，再运行任何 2.x 命令。
+只切回稳定版，可能让已停用代理的项目重新注入凭据。
 
 | 操作 | 命令 |
 | --- | --- |
 | 升级到最新稳定版 | `shine self upgrade` |
-| 重新安装最新稳定版，也可从预览版切回 | `shine self upgrade --channel stable` |
+| 重装最新稳定版，或在同一大版本内切回稳定版 | `shine self upgrade --channel stable` |
 | 更新到滚动预览版 | `shine self upgrade --channel preview` |
 
 ## 安装额外的 Shine 副本

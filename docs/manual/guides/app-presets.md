@@ -218,7 +218,7 @@ Shine 2.8 and later save App installation records that 2.7.x and earlier cannot 
 keep a JSON setting personal, use Shine 2.14 or later to manage or uninstall the App.
 
 If you use Shine 3.0 project disables, bound proxy rules or newer Shell installation records,
-follow the [instructions for restoring a matching backup](./upgrading.md#upgrade-to-shine-3).
+follow the [instructions for restoring a matching backup](./upgrading.md#downgrade-to-shine-2).
 Uninstalling Apps alone leaves those changes in place.
 
 If only App records are incompatible:

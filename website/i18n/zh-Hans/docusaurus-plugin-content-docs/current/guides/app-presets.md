@@ -185,7 +185,7 @@ shine app recover
 Shine 2.8 及更高版本保存的 App 安装记录无法由 2.7.x 及更早版本读取。选择保留个人 JSON 设置后，请用 Shine 2.14 或更高版本管理或卸载 App。
 
 如果已使用 Shine 3.0 的项目停用列表、已绑定的代理规则或新版 Shell 安装记录，
-请按[降级说明成套恢复匹配的备份](./upgrading.md#upgrade-to-shine-3)。仅卸载 App 会保留这些变更。
+请按[降级说明成套恢复匹配的备份](./upgrading.md#downgrade-to-shine-2)。仅卸载 App 会保留这些变更。
 
 如果只有 App 安装记录不兼容，请按以下步骤操作。
 

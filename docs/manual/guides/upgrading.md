@@ -18,22 +18,36 @@ This page covers advance preparation and manual migration. For new features and 
 
 ## Upgrade from 2.x to 3.0 in place {#upgrade-to-shine-3}
 
-**Keep the existing runtime directory for the upgrade.** Stop older writers and pause
-automation that uses Shine wrappers. Keep the matching 2.x program and privately back up
-the entire runtime, affected project settings, environment files and workspace definitions.
-Include startup files, installed files outside the runtime and their original backups.
-Check that you can restore them to their original paths with the same ownership and permissions.
+**Keep the existing runtime directory.** [Move it separately](#move-runtime) after the upgrade.
+Stop old writers and pause automation that uses Shine wrappers. If you still need
+Shine 2.14.2 with this user configuration on any machine, postpone the upgrade.
+It cannot read new wrapper authorizations or newer Shell installation records.
+
+Keep the matching 2.x program and privately back up the entire runtime, affected
+project settings, environment files and workspace definitions. Include startup files,
+installed files outside the runtime and their original backups. Check that you can
+restore them at the original paths with the same ownership, permissions and links.
+If you cannot verify the backup, stop before upgrading.
 If 2.x reports an interrupted operation, resolve it with that version and refresh the backup.
+
+**Check old scripts before running them.** Shine 3.0 no longer accepts
+`shine env proxy install --project`. Simply removing `--project` would authorize
+the wrapper for the user. `--source project` only controls where values come from.
+Any project that supplies the full set can qualify. Keep the script paused until
+you choose how to run the command in step 5.
 
 1. With 3.0, run `shine state check`. For a custom runtime, use the same
    `--config-dir` or `SHINE_CONFIG_DIR` throughout. Read each result even on exit code 0.
    If a check is incomplete or recovery is blocked, keep the files and resolve the issue
    before proceeding. Follow the [recovery instructions](../reference/commands.md#maintenance-reminders)
    and check again after each recovery.
-2. From each affected project, run `shine state migrate --dry-run`, review the changes
-   and run `shine state migrate`. Only the nearest project and workspace are selected
-   alongside the user configuration. For another workspace, pass the same
-   `--workspace <FILE>` to both commands. After an interruption, preview again.
+2. Run `shine state migrate --dry-run` and review the proposed changes and notices
+   before running `shine state migrate`. Repeat in each affected project. Alongside
+   user settings, only the nearest project and workspace are selected. For another
+   workspace, pass the same `--workspace <FILE>` to both commands. Recipient changes
+   leave existing ciphertext untouched. Keep the identities needed to decrypt it.
+   If interrupted, completed changes remain. Preview again from the same directory
+   with the same workspace selection.
    Leave old lock files in place until you have confirmed their origin and stopped old writers.
 3. Check your user preset sources and scripts. Project preset paths, overlays, Shell mode
    and installation destinations are ignored. `shine preset link` and `shine preset unlink` change user
@@ -41,19 +55,37 @@ If 2.x reports an interrupted operation, resolve it with that version and refres
    A same-named replacement cannot take over an old installation.
 4. Check `shine env explain KEY` and, for encrypted values, `shine env explain KEY_SECRET`.
    Supply values formerly provided by a project overlay in that project.
-   Review relative age identity paths against the
-   runtime directory and confirm the intended absolute user paths before retiring project
-   overrides. [Rebind old wrappers](./environment.md#install-a-transparent-wrapper-for-fixed-credential-variables)
-   only after checking the target and all mappings. Keep old project disables while any
-   machine still uses 2.x.
-5. Run `shine update` and review changes before upgrading installed categories.
+   Resolve relative age identity paths against the runtime directory and confirm
+   the absolute paths in user settings before retiring project overrides.
+5. For a one-time operation, check the sources and use
+   `shine env run --no-workspace --with KEY -- /verified/path/to/tool`.
+   Substitute the variable name and the real program's absolute path. An encrypted
+   user value can still take precedence over project plaintext.
+   For automatic injection, verify the exact executable on PATH and every mapping
+   before [installing or rebinding a wrapper](./environment.md#install-a-transparent-wrapper-for-fixed-credential-variables).
+   No mapping may target `SHINE_CONFIG_DIR` or `SHINE_PRESETS`, even through an alias.
+   On Windows, case variants count too.
+
+   After rebinding, run `shine env proxy list` in the original project. An enabled
+   legacy rule or duplicate entries in the [project configuration](../reference/configuration.md#project-configuration)
+   can still block the command even if it works outside the project.
+
+   Rebinding preserves a disabled user rule. Ordinary migration preserves old project
+   restrictions. Keep them while any machine uses 2.x with this project. Once all
+   such readers have stopped, verify the binding and wrappers. If you want to convert
+   project disables, repeat the preview and migration separately with
+   `--convert-project-disables` on both commands.
+6. Run `shine update` and review changes before upgrading installed categories.
    If a Shell launcher still points elsewhere, review an upgrade of its category.
    Reopen your shell and verify the commands, decryption and installed files you use
    before resuming automation.
 
-**Downgrade as a set.** Restoring only the old program and runtime can re-enable
-credential injection in a project. Shine 2.14.2 ignores the new project disable list
-and cannot read new bound user rules or newer Shell installation records.
+## Downgrade to 2.x {#downgrade-to-shine-2}
+
+Shine 2.14.2 ignores the new project disable list. Restoring only the program and
+runtime can re-enable credential injection. Before replacing anything, locate the
+matching program and [complete backup](#upgrade-to-shine-3). If either is missing,
+stop and keep automation paused.
 
 1. Pause automation and stop writers. Finish pending recovery with the newer version.
    Save any data and edits made since the backup separately and privately.
@@ -61,9 +93,9 @@ and cannot read new bound user rules or newer Shell installation records.
    Include the runtime with its launchers and installation records, the backed-up
    project settings, environment files and workspace definitions, and the startup
    files, installed files and original backups outside the runtime.
-   If any part is missing, keep automation paused.
-3. In a fresh shell, verify the program and launcher paths, installed files and
-   project disables before using credentials or resuming automation.
+   Verify ownership, permissions and links before starting Shine.
+3. In a fresh shell, verify the program and launcher paths, installed files,
+   workspace settings and project disables before using credentials or resuming automation.
 
 ## Move a runtime to another directory {#move-runtime}
 

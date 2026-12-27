@@ -9,7 +9,8 @@ import TabItem from '@theme/TabItem';
 # Installation and upgrades
 
 The official scripts download Shine from GitHub Releases for macOS, Linux or Windows
-on x86_64 and ARM64.
+on x86_64 and ARM64. Already using Shine? [Check your upgrade path](#upgrade-shine)
+before replacing the program.
 
 ## macOS and Linux
 
@@ -91,6 +92,8 @@ Once `shine --version` works, continue to the [Quick start](./quick-start.md) to
 ## Install preview
 
 Installing preview replaces any stable release in the same directory.
+Before trying a 3.0 preview on a 2.x installation, [back up the full installation](./guides/upgrading.md#upgrade-to-shine-3)
+and keep the matching 2.x program.
 Preview builds may be less stable. If you previously set `SHINE_VERSION`, unset it before
 running the installer (for example, `Remove-Item Env:SHINE_VERSION` in PowerShell).
 
@@ -143,12 +146,17 @@ Before upgrading, read [Upgrades and migration](./guides/upgrading.md) for actio
 current version and features. See [Release notes](https://github.com/biulight/shine/releases)
 for new features and fixes.
 
-Choose one update command:
+Before moving from 2.x to 3.0, including a preview, [make a full backup](./guides/upgrading.md#upgrade-to-shine-3).
+Switching channels changes the program. It does not restore earlier settings or installation records.
+
+**Returning from a 3.0 preview to 2.x?** If 3.0 has written changes or you're unsure,
+[restore the matching 2.x installation](./guides/upgrading.md#downgrade-to-shine-2)
+before running any 2.x command. Switching to stable alone can re-enable credential injection.
 
 | Operation | Command |
 | --- | --- |
 | Upgrade to the latest stable release | `shine self upgrade` |
-| Reinstall latest stable; also return from preview | `shine self upgrade --channel stable` |
+| Reinstall latest stable or switch back within the same major version | `shine self upgrade --channel stable` |
 | Update to the rolling preview | `shine self upgrade --channel preview` |
 
 ## Install an additional copy of Shine

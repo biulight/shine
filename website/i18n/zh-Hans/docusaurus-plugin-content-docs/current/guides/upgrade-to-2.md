@@ -10,13 +10,18 @@ sidebar_position: 11
 
 ## 安装稳定版
 
-先备份自己的配置与预设，再使用现有 Shine 安装最新稳定版：
+先确认目标版本并备份自己的配置与预设。如果目标是 3.0，还要按所用功能
+[完整备份并检查兼容性](./upgrading.md#upgrade-to-shine-3)。将原来的 1.x 程序和备份一起保留。
+
+用现有 Shine 安装最新稳定版。
 
 ```bash
 shine self upgrade --channel stable
 ```
 
 如果旧版本无法自升级，请按[安装与升级](../installation.md)中的平台步骤安装。
+
+安装 3.0 后，变更前先运行 `shine state check`，按[恢复说明](../reference/commands.md#维护提醒)处理未完成的操作。
 
 ## 在变更前审阅 Plan
 

@@ -323,7 +323,7 @@ H10 实际运行样本中的 Bun 和 Native 脚本。仅对这些临时来源授
      schema 3。另用旧配置单验 [JSON 恢复进度](../decisions/0228-restored-json-progress.md)，
      核对旧版 `app recover` 明确拒绝 `json-restored` 且保留现场。用旧版可恢复的 `applied` 日志对照，
      用新版验证已还原的键无需重写，清理后仍保留个人字段。
-3. 移开升级后的整树，确认原路径不可用。按[降级指南](../../manual/guides/upgrading.md#upgrade-to-shine-3)
+3. 移开升级后的整树，确认原路径不可用。按[降级指南](../../manual/guides/upgrading.md#downgrade-to-shine-2)
    把旧备份恢复到原路径。在首次启动前核对完整清单、权限、链接及副本独立性。重放旧版入口，
    逐项比较项目停用、Workspace、任务、解密、安装目标及备份。再次升级并验证新授权和实际执行，
    确认旧备份、移开的整树和另存的编辑均未改变。
