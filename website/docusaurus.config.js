@@ -47,7 +47,7 @@ const config = {
         docs: {
           path: '../docs/manual',
           routeBasePath: '/',
-          sidebarPath: require.resolve('./sidebars.js'),
+          sidebarPath: './sidebars.js',
           lastVersion: '2.14',
           versions: {
             current: {
@@ -83,7 +83,7 @@ const config = {
         },
         blog: false,
         theme: {
-          customCss: require.resolve('./src/css/custom.css'),
+          customCss: './src/css/custom.css',
         },
       }),
     ],
