@@ -256,11 +256,17 @@ Upgrade both SSH peers before using these presets; see [SSH file authorization](
 
 ### Prepare service access
 
-Unix defaults are the installing user's ownership and `0600`. To use a different service account,
-use the preset's optional `unix_uid`, `unix_gid`, and `unix_mode` (`0400` or `0600`). Install with an
-account allowed to create the target and set that ownership. For a different non-root owner, pre-create all
-parent directories with search (`x`) permission for that UID, selected GID, or others. Supplementary
-groups or ACLs alone are insufficient; Shine does not change existing directory permissions.
+Unix defaults are the installing user's ownership and `0600`. The installing account must be able
+to create the target and set its ownership. It also needs read access to each directory where Shine
+adds, renames, or removes an entry. For example, when updating an existing secret file, Shine needs
+to read its immediate parent directory. Higher directories that Shine only traverses need search
+(`x`) permission.
+
+To use a different service account, set the preset's optional `unix_uid`, `unix_gid`, and
+`unix_mode` (`0400` or `0600`). For a different non-root owner, pre-create all parent directories
+with search (`x`) permission for that UID, selected GID, or others. Supplementary groups or ACLs
+alone are insufficient. Shine does not change existing directory permissions.
+
 On Windows, secret files are private to the current user; omit Unix fields. Review permissions
 before installing.
 

@@ -83,8 +83,11 @@ and runtime can re-enable credential injection in a project.
 - Fish loads the rendered script for sourced Native Live commands. Windows Bun launchers
   and Windows PowerShell 5.1 startup files handle non-ASCII paths. On macOS Bash 3.2,
   rerun `shine completions install` and open a new Bash session to restore completion.
+- On Unix, App secret file updates no longer fail when the installing user can traverse
+  but cannot read an unchanged ancestor directory. The account still needs read access
+  to directories where Shine changes entries.
 - SSH closes its private control connection and cleans up the remote transfer socket.
-  On macOS, an interactive Broker approval no longer needs an extra keystroke to continue.
+  On Linux and macOS, an interactive Broker approval no longer needs an extra keystroke to continue.
 - Declining the administrator prompt stops an App install before it distributes files. Sys
   removal avoids elevation when preserving a modified resource or dropping only a
   missing file's record. On macOS, `shine clear serve` checks that the legacy service
