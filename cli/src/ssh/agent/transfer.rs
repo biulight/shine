@@ -52,21 +52,8 @@ pub(super) async fn handle_transfer(
         None
     };
 
-    // Pick the tool: honor --scp, else prefer rsync but fall back to scp when
-    // rsync is missing locally, when it can't be reached on the remote, or when
-    // the destination is an IPv6 literal, or the ssh options can't be handed
-    // to rsync safely. macOS system rsync splits even bracketed IPv6 operands.
-    let (mut tool, mut fell_back, mut note) = choose_tool(req.use_scp, rsync_available().await);
-    if tool == Tool::Rsync && ipv6_destination(&ctx.host).is_some() {
-        tool = Tool::Scp;
-        fell_back = true;
-        note = Some("using scp for IPv6 compatibility with system rsync".to_string());
-    }
-    if tool == Tool::Rsync && rsync_rsh(ctx).is_err() {
-        tool = Tool::Scp;
-        fell_back = true;
-        note = Some("ssh options can't be passed to rsync safely; using scp".to_string());
-    }
+    let (mut tool, mut fell_back, mut note) =
+        choose_tool(ctx, req.use_scp, rsync_available().await);
     if tool == Tool::Rsync
         && ctx.control_path.is_some()
         && remote_rsync_available(ctx).await == Some(false)

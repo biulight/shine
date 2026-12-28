@@ -2079,9 +2079,10 @@ becomes `128 + signal`. Spawn errors retain their existing context and child str
 The SSH agent listener retains the tracked task set. `agent/connection.rs` performs the unchanged
 Hello/version exchange and checks tokens before status, transfer or broker dispatch. Broker
 authorization and nonce replay protection remain in `ssh/broker.rs`; tokens alone release no
-secret. `agent/transfer.rs` retains path resolution, local/remote tool probing, fallback and
-preview order; `transfer/argv.rs` builds operands only from wire paths and connection options only
-from trusted session context. `transfer/relay.rs` owns child supervision (ADR 0126).
+secret. `agent/transfer.rs` handles path resolution, tool probes and preview.
+`transfer/argv.rs` selects the initial tool and builds operands from wire paths and
+connection options from trusted session context. Only a private Unix master enables
+the remote rsync probe. `transfer/relay.rs` owns child supervision (ADR 0126).
 
 For a real transfer the receiving side checks the destination before probing
 tools (download) or contacting the agent (upload), then again before handing off.

@@ -1910,7 +1910,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   Windows payloads as UTF-16LE Base64. [Windows commands](../decisions/0232-windows-ssh-command-status.md)
   default to no PTY and run once. An explicit control path or master keeps the user's reconnect
   options authoritative. [Shine's private master](../decisions/0011-ssh-local-transfer-rsync-scp.md)
-  pins `ControlPersist=no` before user options. Leave control socket removal to OpenSSH.
+  is Unix-only and pins `ControlPersist=no` before user options. On Windows, replaying
+  SSH options must not turn a protected rsync transfer into an SCP overwrite.
+  Leave control socket removal to OpenSSH.
   Pure builders own no listener, process or broker
   capability. Session setup,
   broker mode/trust/nonce checks and cleanup remain at the original orchestration boundaries

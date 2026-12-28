@@ -9,7 +9,7 @@ pub(super) const VALUE_OPTION_LETTERS: &[char] = &[
 
 pub(super) struct ParsedSshArgs {
     pub options: Vec<String>,
-    pub user_set_control_options: bool,
+    pub use_private_master: bool,
     pub request_tty: bool,
     pub host: String,
     pub remote_command: Vec<String>,
@@ -69,7 +69,9 @@ pub(super) fn split_ssh_args(args: &[String]) -> Result<ParsedSshArgs> {
     let remote_command = args[i + 1..].to_vec();
     Ok(ParsedSshArgs {
         options,
-        user_set_control_options,
+        // Windows OpenSSH can fail streamlocal forwarding with a private
+        // ControlMaster. Leave explicit user options intact on every host.
+        use_private_master: cfg!(unix) && !user_set_control_options,
         request_tty: request_tty.unwrap_or(false),
         host: host.clone(),
         remote_command,
@@ -172,8 +174,9 @@ mod tests {
     }
 
     #[test]
-    fn detects_multiplexing_only_at_ssh_option_boundaries() {
-        for (args, expected) in [
+    fn private_master_is_unix_only_and_respects_explicit_multiplexing() {
+        for (args, user_control) in [
+            (&["dev"][..], false),
             (&["-vS/tmp/x", "dev"][..], true),
             (&["-o", "controlpath /tmp/x", "dev"], true),
             (&["-oControlMaster=auto", "dev"], true),
@@ -184,11 +187,15 @@ mod tests {
             (&["--", "dev", "-S", "/tmp/x"], false),
         ] {
             let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let parsed = split_ssh_args(&args).unwrap();
             assert_eq!(
-                split_ssh_args(&args).unwrap().user_set_control_options,
-                expected,
+                parsed.use_private_master,
+                cfg!(unix) && !user_control,
                 "{args:?}"
             );
+            if user_control {
+                assert_eq!(parsed.options, args[..args.len() - 1]);
+            }
         }
     }
 }

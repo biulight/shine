@@ -312,7 +312,7 @@ pub async fn handle_ssh(
 ) -> Result<()> {
     let ParsedSshArgs {
         options: ssh_options,
-        user_set_control_options,
+        use_private_master,
         request_tty,
         host,
         remote_command,
@@ -392,15 +392,8 @@ pub async fn handle_ssh(
     }
     let session_local_dir = std::env::current_dir().context("reading current directory")?;
 
-    // Reuse the interactive connection as a control master so the rsync/scp
-    // child reconnects over it with no second authentication (ADR 0011). Skip
-    // if the user already configured their own multiplexing, so we don't fight
-    // their settings.
-    let control_options = if user_set_control_options {
-        None
-    } else {
-        Some(session_dir.join("ctl.sock"))
-    };
+    // The initial SSH invocation and transfer children must agree on reuse (ADR 0011).
+    let control_options = use_private_master.then(|| session_dir.join("ctl.sock"));
 
     let context = std::sync::Arc::new(session_context::SessionContext {
         state: config.shine_dir().to_owned(),

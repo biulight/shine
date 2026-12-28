@@ -240,7 +240,7 @@ fn ssh_reconnect_options(ctx: &SessionContext) -> Vec<String> {
 /// The value for rsync's `-e`/`--rsh`, or `None` when the default (`ssh`) needs
 /// no options. rsync splits this string on whitespace with no quote handling,
 /// so an option token containing whitespace can't be represented — that case is
-/// an error, and the caller falls back to scp.
+/// an error.
 pub(super) fn rsync_rsh(ctx: &SessionContext) -> Result<Option<String>> {
     let options = ssh_reconnect_options(ctx);
     if options.is_empty() {
@@ -327,6 +327,7 @@ pub(super) fn resolve_tool_binary(tool: Tool) -> String {
 /// Chooses rsync (default) or scp, reporting whether we fell back and a note to
 /// show the user.
 pub(super) fn choose_tool(
+    ctx: &SessionContext,
     use_scp: bool,
     local_rsync_present: bool,
 ) -> (Tool, bool, Option<String>) {
@@ -338,7 +339,22 @@ pub(super) fn choose_tool(
             true,
             Some("rsync not found locally; using scp".to_string()),
         )
+    } else if ipv6_destination(&ctx.host).is_some() {
+        // macOS system rsync splits even bracketed IPv6 operands.
+        (
+            Tool::Scp,
+            true,
+            Some("using scp for IPv6 compatibility with system rsync".into()),
+        )
+    } else if !cfg!(windows) && rsync_rsh(ctx).is_err() {
+        (
+            Tool::Scp,
+            true,
+            Some("ssh options can't be passed to rsync safely; using scp".into()),
+        )
     } else {
+        // Windows replays options without a private master. Let argv construction
+        // reject unrepresentable options instead of losing --ignore-existing.
         (Tool::Rsync, false, None)
     }
 }

@@ -40,10 +40,16 @@ replacement and late creation.
 
 ## Match SSH connection lifetime to the session directory
 
-The default master can serve transfers while the foreground SSH process runs.
+The default Unix master can serve transfers while the foreground SSH process runs.
 With `ControlPersist=60`, `ctl.sock` outlived Shine's directory cleanup and left an
 empty directory after the minute elapsed. Use [session-scoped reuse](decisions/0011-ssh-local-transfer-rsync-scp.md)
 and preserve any unexpected entry, even one named `ctl.sock`.
+
+Windows OpenSSH can fail reverse socket forwarding with `Bad file descriptor`
+when given a private master. Compare the same forward with and without the master
+using system SSH. Setting only `ControlPersist=no` still selects the master if
+`ControlMaster=auto` and a control path are supplied. Check the
+[rsync overwrite guard](../../cli/src/ssh/agent/transfer/tests.rs) on reconnect.
 
 ## Check Windows SSH exit status at the client
 

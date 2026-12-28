@@ -823,12 +823,34 @@ fn rsync_rsh_none_for_bare_alias() {
 
 #[test]
 fn choose_tool_prefers_rsync_but_falls_back() {
-    assert_eq!(choose_tool(false, true).0, Tool::Rsync);
-    assert_eq!(choose_tool(true, true).0, Tool::Scp);
-    let (tool, fell_back, note) = choose_tool(false, false);
+    let ctx = ctx_with("dev", vec![], None);
+    assert_eq!(choose_tool(&ctx, false, true).0, Tool::Rsync);
+    assert_eq!(choose_tool(&ctx, true, true).0, Tool::Scp);
+    let (tool, fell_back, note) = choose_tool(&ctx, false, false);
     assert_eq!(tool, Tool::Scp);
     assert!(fell_back);
     assert!(note.is_some());
+}
+
+#[test]
+fn reconnect_options_preserve_rsync_overwrite_protection_on_windows() {
+    let plan = plan(Direction::Download, "/file", &["existing"], false);
+    for value in ["ControlPersist=no", "ControlPersist 2"] {
+        let ctx = ctx_with("dev", vec!["-o", value], None);
+        let tool = choose_tool(&ctx, false, true).0;
+        let command = build_transfer_argv(tool, &ctx, &plan);
+        if value.contains(' ') {
+            if cfg!(windows) {
+                assert!(command.is_err());
+            } else {
+                assert_eq!(tool, Tool::Scp);
+            }
+        } else {
+            let args = command.unwrap().args;
+            assert!(args.iter().any(|arg| arg == "--ignore-existing"));
+            assert!(args.iter().any(|arg| arg == "ssh -o ControlPersist=no"));
+        }
+    }
 }
 
 #[test]

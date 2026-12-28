@@ -112,6 +112,11 @@ Use the result to check whether the session is reachable and confirm the local d
 If session variables are missing, reconnect with `shine ssh`. Connection or authentication failures
 require checking the SSH session before retrying a transfer.
 
+When you connect from Windows, a transfer can open a separate SSH connection and ask
+you to authenticate again on the local machine. If Shine cannot pass an SSH option containing
+spaces to rsync, put that setting under a host alias in your SSH config and reconnect using the alias.
+Switching to SCP can overwrite existing files.
+
 ## Forward selected environment values
 
 In the local directory where you will start SSH, use `shine env explain API_URL`
