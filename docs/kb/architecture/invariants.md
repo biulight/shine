@@ -1901,6 +1901,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   reach the account lock or Sys owner records, including redirected parents outside
   the runtime. [Filter sidecar names](../decisions/0224-transfer-locks.md) at every
   depth in rsync and reject file-group lock directories as recursive targets.
+  For Windows downloads, check the original and normalized native paths before
+  handoff. A junction followed by `..` must not change the checked destination
+  when rendering a drive path for rsync.
   Keep SCP nonrecursive, including fallback. Require each uploaded basename
   to match the literal name checked by the receiver. Keep previews available.
   The peer cannot choose the runtime used for local path checks.

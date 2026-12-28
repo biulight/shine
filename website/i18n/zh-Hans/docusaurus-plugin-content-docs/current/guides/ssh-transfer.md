@@ -59,6 +59,11 @@ sidebar_position: 6
 传输目录或在文件名中使用通配符时，请在两端安装 `rsync`。Rsync 默认跳过已有文件，添加 `--force` 可合并写入并覆盖已有文件。
 即使指定 `--force`，Shine 也会排除 `.shine-seal.lock` 等持久锁文件。
 
+从 Windows 发起传输时，请使用同一套 MSYS2 中的 `rsync` 和 `ssh`。在启动 `shine ssh` 的终端里，
+用 `where.exe rsync` 和 `where.exe ssh` 检查查找顺序。如果优先找到 Windows 自带的 OpenSSH，
+可能出现登录成功但 rsync 返回错误码 12 的情况。本机路径请使用 `C:/work/logs` 这样的盘符路径。
+使用 rsync 时不支持 UNC 路径。
+
 指定 `--scp`、自动回退或直接用 IPv6 地址连接时，Shine 会使用 SCP。此时只能传输文件，远端路径要写明具体名称。
 使用 SCP 上传时，即使通配符只匹配一个文件，也要写明本机文件名。
 如需通过 IPv6 使用 rsync，请用 SSH 主机别名连接。

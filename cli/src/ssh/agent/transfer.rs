@@ -44,7 +44,7 @@ pub(super) async fn handle_transfer(
     };
 
     let checked = if req.direction == Direction::Download && !req.dry_run {
-        match transfer_outputs(&ctx.state, &local_paths[0], &req.remote_spec) {
+        match download_outputs(&ctx.state, &local_paths[0], &req.remote_spec) {
             Ok(paths) => Some(paths),
             Err(error) => return send_error(stream, error.to_string()).await,
         }
@@ -145,7 +145,7 @@ pub(super) async fn handle_transfer(
     }
 
     if let Some(expected) = checked {
-        match transfer_outputs(&ctx.state, &plan.local_paths[0], &plan.remote_spec) {
+        match download_outputs(&ctx.state, &plan.local_paths[0], &plan.remote_spec) {
             Ok(paths) if paths == expected => {}
             Ok(_) => return send_error(stream, "download destination changed").await,
             Err(error) => return send_error(stream, error.to_string()).await,
@@ -153,6 +153,23 @@ pub(super) async fn handle_transfer(
     }
     let code = spawn_and_relay(stream, command).await?;
     protocol::write_message(stream, &ServerMessage::Done { code }).await
+}
+
+fn download_outputs(state: &Path, dest: &Path, source: &str) -> Result<Vec<PathBuf>> {
+    let checked = transfer_outputs(state, dest, source)?;
+    // Windows can collapse ".." before following a junction. Check the spelling
+    // used by the tool as well as the original, both here and before spawning.
+    #[cfg(windows)]
+    {
+        let native = std::path::absolute(dest)?;
+        if native.as_os_str() != dest.as_os_str() {
+            anyhow::ensure!(
+                transfer_outputs(state, &native, source)? == checked,
+                "download destination changes under Windows path normalization"
+            );
+        }
+    }
+    Ok(checked)
 }
 
 /// Resolves a download destination: an omitted hint defaults to the session's

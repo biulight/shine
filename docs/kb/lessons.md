@@ -51,6 +51,25 @@ using system SSH. Setting only `ControlPersist=no` still selects the master if
 `ControlMaster=auto` and a control path are supplied. Check the
 [rsync overwrite guard](../../cli/src/ssh/agent/transfer/tests.rs) on reconnect.
 
+## Separate Windows rsync path parsing from SSH reconnection
+
+On Windows, Shine [anchors relative operands](../../cli/src/ssh/agent/transfer.rs)
+to the local session directory. MSYS2 rsync 3.5.2-2 treats the colon in either
+`C:\dir\file` or `C:/dir/file` as a host separator. A local copy test can then
+launch SSH. Use a deliberately unavailable `--rsh` for that check.
+
+Windows can collapse `..` before following a junction. A component-by-component
+check can then resolve a different parent, especially for a new file. [Check both
+spellings](../../cli/src/ssh/agent/transfer.rs) before probing and again before
+writing. Refuse different targets even when both would be writable.
+
+[Render the local drive](../../cli/src/ssh/agent/transfer/argv.rs)
+under `/proc/cygdrive` only for rsync, keeping the trailing slash. Prevent MSYS2
+from translating remote operands when it spawns native SSH. In
+[D1](operations/shine-3.0-acceptance.md#外部集成交叉复验), system SSH still produced
+code 12 after the path fix. Check the same file with matching MSYS2 SSH before
+attributing a failure to authentication. Keep [SCP overwrite behavior](decisions/0011-ssh-local-transfer-rsync-scp.md) separate.
+
 ## Check Windows SSH exit status at the client
 
 A remote process can return 37 while the SSH client reports 1 through PowerShell or 0 with

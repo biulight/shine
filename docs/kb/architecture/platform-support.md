@@ -57,7 +57,10 @@ exit with an incomplete check does not establish that a service is absent.
 
 Windows as an SSH remote does not cover Windows as the initiating client.
 The [Windows client checks](../operations/shine-3.0-acceptance.md#外部集成交叉复验)
-cover SCP and rsync argument handling. Native Windows rsync transfers remain unverified.
+cover SCP and two-way transfers with MSYS2 rsync 3.5.2-2 and matching MSYS2
+OpenSSH 10.6p2. Use ordinary drive paths. UNC and device prefixes are rejected
+for rsync. Keep [mixed SSH clients](../lessons.md#separate-windows-rsync-path-parsing-from-ssh-reconnection)
+separate from this result. System OpenSSH could log in but failed during rsync.
 For [elevation](../operations/shine-3.0-acceptance.md#特权操作与恢复), check each process
 token and configuration owner. Windows UAC and macOS sudo results do not cover Linux sudo.
 

@@ -39,6 +39,9 @@ impl TransferCommand {
             process
                 .env("RSYNC_OLD_ARGS", "1")
                 .env("RSYNC_PROTECT_ARGS", "0");
+            // MSYS2 must not rewrite the remote path when invoking native ssh.exe.
+            #[cfg(windows)]
+            process.env("MSYS2_ARG_CONV_EXCL", "*");
         }
         process
     }
@@ -85,7 +88,7 @@ pub(super) fn build_transfer_argv(
     let local_operands: Vec<String> = plan
         .local_paths
         .iter()
-        .map(|path| safe_local_operand(path))
+        .map(|path| safe_local_operand(tool, path))
         .collect::<Result<_>>()?;
     if local_operands.is_empty() {
         bail!("no local path resolved for the transfer");
@@ -207,11 +210,32 @@ fn escape_rsync_remote_spec(spec: &str, direction: Direction) -> String {
     escaped
 }
 
-/// Renders one resolved local path as a safe operand: absolute paths (the
-/// normal case, since we anchor to the session dir) pass through; a relative
-/// path that could be mistaken for an option is `./`-prefixed. Always used
-/// after a `--` separator as defense in depth.
-fn safe_local_operand(path: &Path) -> Result<String> {
+/// Render only after native path checks. MSYS2 rsync parses a drive colon
+/// as a remote host even after the option separator. Its /proc/cygdrive
+/// prefix addresses drives independently of the configured mount prefix.
+fn safe_local_operand(_tool: Tool, path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    if _tool == Tool::Rsync
+        && let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+    {
+        let std::path::Prefix::Disk(letter) = prefix.kind() else {
+            bail!("rsync requires a local Windows drive path");
+        };
+        if !path.is_absolute() {
+            bail!("rsync requires an absolute Windows drive path");
+        }
+        // Resolve parent components using Windows rules before adding a POSIX prefix.
+        let absolute = std::path::absolute(path)?;
+        let native = absolute
+            .to_str()
+            .context("local transfer path is not valid UTF-8")?;
+        let (drive, tail) = native
+            .split_once(':')
+            .filter(|(drive, _)| drive.as_bytes().eq_ignore_ascii_case(&[letter]))
+            .context("rsync requires an unchanged Windows drive prefix")?;
+        let drive = drive.to_ascii_lowercase();
+        return Ok(format!("/proc/cygdrive/{drive}{}", tail.replace('\\', "/")));
+    }
     let display = path
         .to_str()
         .context("local transfer path is not valid UTF-8")?;

@@ -66,6 +66,12 @@ Install `rsync` on both ends for directories or wildcard filenames. Rsync skips 
 files unless you use `--force` to merge changes. Shine excludes persistent lock files such as
 `.shine-seal.lock` even with `--force`.
 
+On Windows, use `rsync` and `ssh` from the same MSYS2 installation. Check
+`where.exe rsync` and `where.exe ssh` in the terminal where you start `shine ssh`.
+If Windows OpenSSH comes first, login can succeed while rsync fails with code 12.
+Use a local drive path such as `C:/work/logs` for transfers. UNC paths are unsupported
+with rsync.
+
 Shine uses SCP for `--scp`, automatic fallback and literal IPv6 hosts. SCP supports individual
 files with literal remote paths. For SCP uploads, spell out the local filename even if a
 pattern would match only one file. To use rsync over IPv6, connect through an SSH

@@ -800,6 +800,80 @@ fn remote_spec_with_newline_is_rejected() {
     assert!(build_transfer_argv(Tool::Rsync, &ctx, &plan).is_err());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_download_checks_parent_components_after_junctions() {
+    use std::fs;
+    let root = crate::test_support::make_temp_dir("shine-junction-parent").await;
+    let state = root.join("state");
+    let other = root.join("other").join("child");
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(state.join("ordinary")).unwrap();
+    crate::test_support::link_directory(&other, &state.join("alias"));
+
+    let normal = state.join(r"ordinary\..\out");
+    assert_eq!(
+        download_outputs(&state, &normal, "/src").unwrap(),
+        transfer_outputs(&state, &state.join("out"), "/src").unwrap()
+    );
+    let through_link = state.join(r"alias\..");
+    let ordinary = through_link.join("out");
+    assert_ne!(
+        transfer_outputs(&state, &ordinary, "/src").unwrap(),
+        transfer_outputs(&state, &state.join("out"), "/src").unwrap()
+    );
+    assert!(download_outputs(&state, &ordinary, "/src").is_err());
+    let lock = state.join("config-write.lock");
+    for exists in [false, true] {
+        if exists {
+            fs::write(&lock, "keep").unwrap();
+        }
+        let dest = through_link.join("config-write.lock");
+        assert!(download_outputs(&state, &dest, "/src").is_err());
+        assert_eq!(lock.try_exists().unwrap(), exists);
+    }
+    assert_eq!(fs::read(&lock).unwrap(), b"keep");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rsync_converts_only_local_drive_operands() {
+    let mut ctx = ctx_with("dev", vec!["-F", "C:/ssh/config"], None);
+    ctx.local_dir = PathBuf::from(r"C:\work");
+    let mut upload = plan(Direction::Upload, "/dst", &["d:/logs/"], false);
+    upload
+        .local_paths
+        .extend(resolve_local_sources(&ctx, Some(r"sub\中文 a.txt")).unwrap());
+    let cmd = build_transfer_argv(Tool::Rsync, &ctx, &upload).unwrap();
+    assert_eq!(
+        operands(&cmd),
+        [
+            "/proc/cygdrive/d/logs/",
+            "/proc/cygdrive/c/work/sub/中文 a.txt",
+            "dev:/dst"
+        ]
+    );
+    assert!(cmd.args.iter().any(|a| a == "ssh -F C:/ssh/config"));
+    assert!(cmd.args.iter().any(|a| a == "--ignore-existing"));
+    assert!(
+        cmd.process()
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "MSYS2_ARG_CONV_EXCL" && v == Some("*".as_ref()))
+    );
+
+    let download = plan(Direction::Download, "/src", &[r"C:\work\..\out"], true);
+    let cmd = build_transfer_argv(Tool::Rsync, &ctx, &download).unwrap();
+    assert_eq!(operands(&cmd), ["dev:/src", "/proc/cygdrive/c/out"]);
+    let scp = build_transfer_argv(Tool::Scp, &ctx, &download).unwrap();
+    assert_eq!(operands(&scp), ["dev:/src", r"C:\work\..\out"]);
+    for path in [r"C:relative", r"\\host\share\file", r"\\?\C:\file"] {
+        let request = plan(Direction::Upload, "/dst", &[path], false);
+        assert!(build_transfer_argv(Tool::Rsync, &ctx, &request).is_err());
+    }
+}
+
 #[test]
 fn local_operand_leading_dash_is_dot_slashed() {
     let ctx = ctx_with("dev", vec![], Some("/run/ctl.sock"));

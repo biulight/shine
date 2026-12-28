@@ -652,11 +652,31 @@ Windows 发起到原生 Linux 的跨机验收在 `ed8f4ec7` 发现两项 P2。�
    三组各 6/6 次返回预期的 37。系统 SSH 使用原参数仍有 4/6 次失败。
    默认连接下另验环境转发、双向 SCP、本机缺少 rsync 时的回退及下载中断。中断可留下部分文件。
    按 [ADR 0011](../decisions/0011-ssh-local-transfer-rsync-scp.md) 用参数探针核对
-   `--ignore-existing` 和含空格选项拒绝时未覆盖目标。未运行 Windows 原生 rsync。
+   `--ignore-existing` 和含空格选项拒绝时未覆盖目标。C4 未运行 Windows 上的真实 rsync。
 2. Windows 按本机路径规则拒绝 Linux 的绝对路径，影响 Workspace 环境策略的
    [创建](../../../cli/src/env/broker/commands.rs)和[读取](../../../cli/src/env/broker/policy.rs)。
    兼容性修订后另验新旧绑定共存，保留旧原生绝对路径的精确拼写。默认连接下环境请求原路径交付成功，
    仅换目录、保持工作区和密文相同则拒绝，恢复原路径后再次成功。交互审批仍按约拒绝。
+
+D1 用 `0d705664` 的 Windows 客户端连接 L6 的原生 Linux 端点，发现一项路径兼容 P2。
+Windows 11 上的 MSYS2 rsync 3.5.2-2 将[本地绝对路径](../../../cli/src/ssh/agent/transfer.rs)
+的盘符当成远端标识。系统 SSH 登录和 `status` 正常，但双向各八例均报两端都是远端，退出 1。
+改用同源 SSH 后普通上传、下载仍失败。两端跟踪文件内容未变，不能据此判定默认跳过同名文件已通过。
+
+[修订本地盘符参数](../../../cli/src/ssh/agent/transfer/argv.rs)后，移除诊断适配并分组复验。
+
+- 同一套 MSYS2 的 rsync 和 OpenSSH 10.6p2 双向通过。覆盖正反斜杠、中文和空格、预演、
+  同名跳过、强制覆盖、目录合并和通配符。移走 SSH 配置后重连失败，恢复配置后成功。
+  中断正在写入的下载后，既有文件不变，重新下载另一文件成功。未测断点续传。
+- 双向强制写入保留目录、锁槽、配置写锁和封存锁，八次均匹配[保留路径提示](../../../core/src/runtime/file_claims.rs)。
+  仅远端缺 rsync 或 SSH 选项含空格时拒绝传输，未改用 SCP。显式 SCP 与仅本机缺 rsync
+  时的回退均写入新文件，仍有覆盖风险。
+- 复审发现 Windows 目录联接后接 `..` 时，逐段检查与工具使用的路径可能指向不同目标。
+  补上[原路径和规范化路径的两次核对](../../../cli/src/ssh/agent/transfer.rs)后，实测拒绝新建和覆盖
+  指向不同位置的普通文件或配置写锁。普通目录的父路径下载成功。`xf30-again` 的源与目标内容
+  已相同，不加 `--force` 再次下载后内容保持不变。默认跳过同名文件由 `xf20` 的不同内容对照验证。
+- [混用系统 SSH](../lessons.md#separate-windows-rsync-path-parsing-from-ssh-reconnection)的 16 次传输不再报双远端，
+  但均退出 12。工具直接调用也复现协议错误。只计同源组合通过，其他 Windows rsync 发行包未验。
 
 B3 在 `74182c43` 用 macOS 和 Windows 复验软件加密、来源选择、缓存和文件恢复。
 macOS 发起真实 SSH，Windows 接收端核对环境转发与单命令退出码，WSL2 接收端另验双向传输和 Broker。
@@ -724,9 +744,9 @@ Broker 环境策略的远端路径校验。最后一次代码变更为 `c90e189f
 
 - [特权操作](#特权操作与恢复)已用 Intel macOS 和 Windows 指定账户验证。
   Windows 已完成[真实任务清理](#原生服务识别与历史清理)。仍需原生 Linux 普通账户实际提权、拒绝与恢复。
-- Windows 远端默认交互登录已验证。[Windows 发起端](#外部集成交叉复验)两项 P2 已在所测组合复验通过。
-  实际 SCP 与 rsync 参数探针不能替代 Windows 原生 rsync 传输。重评时单列该缺口，
-  按差异复核默认连接、重连覆盖保护和远端路径精确匹配。
+- Windows 远端默认交互登录已验证。[Windows 发起端](#外部集成交叉复验)的 C4 两项 P2 已复验通过。
+  D1 盘符 P2 在同源 MSYS2 组合复验通过。重评时单列混用系统 SSH 的协议错误，
+  按候选差异复核默认连接、重连覆盖保护和远端路径精确匹配。
 - [设备](#touch-id-与手机授权)实测限于 Apple Silicon Touch ID 和 Android RC 1 前台 Wi-Fi 配对的两端。
   Intel 所测插件加载失败，未进入硬件解密。独立恢复不覆盖指纹变更或硬件损坏。
   iPhone、ADB、二维码和整机断网未验。手机授权仍为实验能力，未批准例外。
