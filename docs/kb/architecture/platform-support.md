@@ -64,11 +64,19 @@ separate from this result. System OpenSSH could log in but failed during rsync.
 For [elevation](../operations/shine-3.0-acceptance.md#特权操作与恢复), check each process
 token and configuration owner. Windows UAC and macOS sudo results do not cover Linux sudo.
 
-[Hardware authorization](../operations/shine-3.0-acceptance.md#touch-id-与手机授权)
-depends on the device, plugin build and OS. The tested Intel binary in the
-`age-plugin-se` 0.3.0 release archive requires macOS 26. This does not set a
-minimum macOS version for Shine. Android Wi-Fi checks do not cover iPhone,
-ADB or QR pairing.
+[Touch ID](../operations/shine-3.0-acceptance.md#touch-id-与手机授权) depends
+on the device, plugin build and OS. The tested Intel binary in the
+`age-plugin-se` 0.3.0 archive, its [Swift package](https://github.com/remko/age-plugin-se/blob/v0.3.0/Package.swift)
+and the [Homebrew formula](https://formulae.brew.sh/formula/age-plugin-se)
+for 0.3.0 require macOS 26. The [upstream README](https://github.com/remko/age-plugin-se/blob/v0.3.0/README.md)
+mentions macOS 14. Check the actual artifact before relying on it. Shine has
+its own platform requirements. Encrypting to a tagged recipient with age 1.3+
+does not require this plugin.
+
+Phone authorization remains experimental. Shine owns the [setup handoff](../decisions/0075-phone-identity-setup-handoff.md),
+identity selection and handling of age failures. The plugin owns device and
+transport compatibility. Android foreground Wi-Fi is the observed integration
+example. Shine releases do not require repeating the plugin's device matrix.
 
 When support changes, update the owning manifest or platform implementation and its regression
 coverage. Refresh the generated App/Shell table in both manual locales when availability changes.

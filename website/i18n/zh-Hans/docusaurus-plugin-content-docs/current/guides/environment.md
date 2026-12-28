@@ -407,8 +407,9 @@ Shine 只使用列出的用户身份，确认仅对本次调用有效。若有�
 
 ### 在 macOS 上使用 Touch ID
 
-如果希望每次解密都需要本机用户授权，macOS 上可以改用由 Secure Enclave 托管的 identity。
-这种方式还需要安装 `age-plugin-se`；Homebrew 可以同时安装两个依赖：
+如果希望解密时需要本机用户授权，请使用配备 Secure Enclave 的 Mac，并先核对插件版本的系统要求。
+[Homebrew 提供的 `age-plugin-se`](https://formulae.brew.sh/formula/age-plugin-se)
+0.3.0 要求 macOS 26 或更高版本。在符合条件的 Mac 上安装这两个工具：
 
 ```bash
 brew install age age-plugin-se
@@ -421,14 +422,18 @@ shine env secret identity init --touch-id
 shine env secret identity list
 ```
 
-`--touch-id` 只适用于 macOS。解密需要原来 Mac 的 Secure Enclave，并按所选访问策略授权，
+保存真实密钥前，请[加入恢复接收者并封存测试值](#test-age-recipients)。
+先在日常使用的终端里只用 Touch ID 身份解密，再只用恢复身份解密同一份密文，
+确认不依赖原 Mac 或插件也能恢复。两次都应读回原值。
+
+`--touch-id` 只适用于 macOS。用这个身份解密需要原来 Mac 的 Secure Enclave，并按所选访问策略授权，
 默认使用 Touch ID。即使 identity 文件被复制到另一台机器，通常也不能直接解密。看到意外的授权提示时，
 应取消授权并检查触发它的命令。如果 AI Agent 可以在本机运行命令，请继续阅读
 [在 AI Agent 参与开发时保护环境密钥](./agent-secret-safety.md#touch-id-改善什么)，了解这种方式的安全边界。
 
 新建 Touch ID identity 会输出 `age1tag...` recipient。age 1.3 可以在 macOS、Linux 或
-Windows 上直接向这个公开 recipient 加密，无需在加密端安装 `age-plugin-se`；只有解密端需要
-插件和原来的 Mac。Tagged recipient 以可识别性换取这种跨平台能力：已经知道 recipient 的人
+Windows 上直接向这个公开 recipient 加密，无需在加密端安装 `age-plugin-se`。
+只有使用 Touch ID 身份解密时才需要该插件和原来的 Mac。已经知道这个 tagged recipient 的人
 可以判断某份密文是否发给它。
 
 如需在本机所有项目中使用同一默认后端和 recipient，将它们写入 `~/.shine/config.toml`：

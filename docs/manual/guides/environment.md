@@ -464,8 +464,10 @@ and test a compatible combination separately.
 
 ### Use Touch ID on macOS
 
-On macOS, choose a Secure Enclave identity instead when decryption should require local user
-authorization. It also requires `age-plugin-se`; Homebrew can install both dependencies:
+To require local authorization for decryption, use a Mac with a Secure Enclave
+and check the system requirements for your plugin version.
+[Homebrew's `age-plugin-se`](https://formulae.brew.sh/formula/age-plugin-se)
+0.3.0 requires macOS 26 or later. On a compatible Mac, install both tools:
 
 ```bash
 brew install age age-plugin-se
@@ -479,16 +481,21 @@ shine env secret identity init --touch-id
 shine env secret identity list
 ```
 
-`--touch-id` is macOS-only. Decryption requires the original Mac's Secure Enclave and authorization
-under the selected access policy, using Touch ID by default. Copying the identity file to another
+Before storing real secrets, [seal a test value with a recovery recipient](#test-age-recipients).
+In the terminal you plan to use, decrypt it with the Touch ID identity alone.
+Then decrypt the same ciphertext with just the recovery identity, without relying
+on the original Mac or plugin. Verify the value both times.
+
+`--touch-id` is macOS-only. Decrypting with this identity requires the original Mac's Secure Enclave
+and authorization under the selected access policy, using Touch ID by default. Copying the identity file to another
 machine is normally insufficient to decrypt. Cancel unexpected authorization prompts and inspect the command that caused them. For the
 security boundary when AI agents can run local commands, see
 [Protect environment secrets when using AI agents](./agent-secret-safety.md#what-touch-id-improves).
 
 New Touch ID identities use an `age1tag...` recipient. Age 1.3 can encrypt to that public recipient
-on macOS, Linux, or Windows without installing `age-plugin-se`; only decryption needs the plugin and
-the original Mac. Tagged recipients trade that portability for discoverability: someone who already
-knows the recipient can test whether a ciphertext targets it.
+on macOS, Linux, or Windows without installing `age-plugin-se`. You need the plugin and the original
+Mac only when decrypting with the Touch ID identity. Someone who already knows the tagged
+recipient can test whether a ciphertext targets it.
 
 Configure machine-wide defaults in `~/.shine/config.toml`:
 
