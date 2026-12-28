@@ -1976,7 +1976,8 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   `--trust-remote-session` never suppresses direct-request confirmation.
 - **Workspace authorization binds the whole request.** Matching includes SSH target, workspace
   bytes/hash, every source path and byte hash, mode, complete declared-secret set, exact release
-  mapping, and exact argv. The local agent must reject rather than partially match any difference.
+  mapping, and exact argv. Validate optional remote workspace bindings as peer paths even on
+  Windows. Compare the original strings exactly. The local agent rejects any difference.
 - **All-declared release is expansion, never a wildcard.** `--release-all-declared` resolves the
   current immutable snapshot into a sorted explicit release list before policy creation or update.
   A future declared secret/source change must invalidate the old policy and require review; runtime

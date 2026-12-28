@@ -1791,10 +1791,13 @@ a previously captured function so removing one false blocker cannot hide the oth
 
 - **Symptom**: Windows CI rejected POSIX file-release workspaces as non-absolute paths, breaking
   local authorization of Linux requests before policy matching.
-- **Rule**: validate slash-rooted POSIX paths independently of the broker host's native absolute
-  path rule; retain native Windows paths for local App decryption and reject traversal.
-- **Coverage**: `file_release_workspace_paths_support_posix_peers_on_every_host` and the file broker
-  authorization/inspection tests run in the native Windows CI matrix.
+- **Rule**: recognize slash-rooted POSIX paths even on Windows. File releases reject traversal.
+  Environment bindings compare exact strings. Rejecting a previously valid native binding
+  containing `..` on reload would block the whole policy file, including unrelated entries.
+- **Coverage**: check file release and environment policy creation and reload on Windows.
+  Change only the remote path and require refusal, then restore it and verify delivery.
+  See [file requests](../../core/src/runtime/secret_files.rs) and
+  [environment policies](../../cli/src/env/broker/tests.rs).
 
 ## 2026-10-30 — Secret recovery and ownership must retain filesystem identity
 

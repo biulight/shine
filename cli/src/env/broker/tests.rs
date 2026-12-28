@@ -124,6 +124,70 @@ fn policy_store(snapshot: &WorkspaceSnapshot, name: &str) -> PolicyStore {
     }
 }
 
+#[tokio::test]
+async fn posix_workspace_binding_survives_policy_creation_and_reload_on_every_host() {
+    let dir = crate::test_support::make_temp_dir("shine-broker-path").await;
+    let config = Config::new_for_test(&dir);
+    let workspace = dir.join("shine.workspace.toml");
+    std::fs::write(&workspace, "version = 2\n[env]\nfiles = ['vars.toml']\n").unwrap();
+    std::fs::write(dir.join("vars.toml"), &snapshot().sources[0].contents).unwrap();
+    let remote = "/srv/api/shine.workspace.toml";
+    let argv = ["bun".to_owned(), "test".to_owned()];
+    let create = async |path: &str| {
+        policy_from_workspace(
+            "api",
+            "dev",
+            "api",
+            &workspace,
+            Some(path),
+            "dev",
+            &["API_TOKEN".into()],
+            false,
+            &argv,
+        )
+        .await
+    };
+    let mut store = PolicyStore {
+        policies: vec![create(remote).await.unwrap()],
+        ..PolicyStore::default()
+    };
+    let native = dir.join("old/../shine.workspace.toml");
+    let mut legacy = create(native.to_str().unwrap()).await.unwrap();
+    legacy.name = "legacy".into();
+    legacy.ssh_target = "other".into();
+    store.policies.push(legacy);
+    save_store(&config, &store).await.unwrap();
+    let loaded = load_store(&config).await.unwrap();
+    let mut request = workspace::snapshot_for_broker(Some(&workspace), "dev")
+        .await
+        .unwrap();
+    for path in [remote, "/srv/other/shine.workspace.toml", remote] {
+        request.workspace_path = path.into();
+        assert_eq!(
+            match_workspace_request(&loaded, "dev", &request, &argv).is_ok(),
+            path == remote
+        );
+    }
+    request.workspace_path = native.to_str().unwrap().into();
+    assert!(match_workspace_request(&loaded, "other", &request, &argv).is_ok());
+    request.workspace_path = workspace.to_str().unwrap().into();
+    assert!(match_workspace_request(&loaded, "other", &request, &argv).is_err());
+    for invalid in [
+        "relative/path",
+        "C:relative",
+        "/srv/\napi",
+        #[cfg(windows)]
+        "/srv/../api",
+        #[cfg(windows)]
+        r"/srv\api",
+    ] {
+        assert!(create(invalid).await.is_err(), "{invalid:?}");
+        store.policies[0].remote_workspace = Some(invalid.into());
+        assert!(policy::validate_store(&store).is_err(), "{invalid:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn allow_separates_declared_keys_from_release_subset() {
     let snapshot = snapshot();

@@ -1,7 +1,8 @@
 //! CLI preparation, confirmation and rendering for broker policy commands.
 use super::model::{BrokerAllow, BrokerPolicy, RemoteEnrollmentPlan, WorkspaceSnapshot};
 use super::policy::{
-    allow_from_snapshot, resolve_release, sha256, validate_name, validate_wire_string,
+    allow_from_snapshot, is_absolute_remote_workspace, resolve_release, sha256, validate_name,
+    validate_wire_string,
 };
 use super::store::{apply_remote_enrollment, load_store, lock_store, write_store};
 use crate::output::{colorize_unified_diff, escape_controls, unified_text_diff};
@@ -24,7 +25,7 @@ pub async fn policy_from_workspace(
     validate_name(name, "policy name")?;
     if let Some(remote_workspace) = remote_workspace {
         validate_wire_string(remote_workspace, "remote workspace")?;
-        if !Path::new(remote_workspace).is_absolute() {
+        if !is_absolute_remote_workspace(remote_workspace) {
             bail!("remote workspace must be an absolute path");
         }
     }
