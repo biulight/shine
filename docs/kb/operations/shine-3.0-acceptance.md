@@ -615,10 +615,29 @@ SCP 使用系统 SFTP 子程序。接收端只核对合成内容，不持有发�
 强制终止复用连接时，OpenSSH 的 `ctl.sock` 可能留在本机会话目录。按[连接生命周期](../lessons.md#match-ssh-connection-lifetime-to-the-session-directory)
 分别检查监听状态和文件归属，不能仅凭名称删除。
 
+C4 从 macOS 连接 Windows 专用管理员会话。指定 `--remote-shell windows` 并省略远端命令时，
+PowerShell 7 加载配置并保持交互。核对选定别名、未选值缺席、会话标识及退出后的本地输入。
+显式单命令另验配置函数不可见，退出码 0 和 37 如实返回。
+
+Windows 发起到原生 Linux 的跨机验收在 `ed8f4ec7` 发现两项 P2。分两次构建 Windows 发起端，
+与 L6 的 Linux 接收端复验。接收端使用临时 AsyncSSH 和系统 SFTP 子程序。
+
+1. Windows 系统 OpenSSH（ssh.exe 文件版本 9.5.4.1）使用 Shine 的[原默认复用参数](../../../cli/src/ssh/arguments.rs)
+   时，直接调用和经 Shine 调用各有 4/6 次在远端套接字转发时报 `Bad file descriptor`，退出 255。
+   Windows 停止自动注入私有主连接后，默认、显式关闭复用、仅指定 `ControlPersist=no`
+   三组各 6/6 次返回预期的 37。系统 SSH 使用原参数仍有 4/6 次失败。
+   默认连接下另验环境转发、双向 SCP、本机缺少 rsync 时的回退及下载中断。中断可留下部分文件。
+   按 [ADR 0011](../decisions/0011-ssh-local-transfer-rsync-scp.md) 用参数探针核对
+   `--ignore-existing` 和含空格选项拒绝时未覆盖目标。未运行 Windows 原生 rsync。
+2. Windows 按本机路径规则拒绝 Linux 的绝对路径，影响 Workspace 环境策略的
+   [创建](../../../cli/src/env/broker/commands.rs)和[读取](../../../cli/src/env/broker/policy.rs)。
+   兼容性修订后另验新旧绑定共存，保留旧原生绝对路径的精确拼写。默认连接下环境请求原路径交付成功，
+   仅换目录、保持工作区和密文相同则拒绝，恢复原路径后再次成功。交互审批仍按约拒绝。
+
 B3 在 `74182c43` 用 macOS 和 Windows 复验软件加密、来源选择、缓存和文件恢复。
 macOS 发起真实 SSH，Windows 接收端核对环境转发与单命令退出码，WSL2 接收端另验双向传输和 Broker。
 22 个 Broker 会话包含 44 条完整请求和一次审批前断开。均无需追加按键，断开时未解密或交付文件。
-WSL2 仅作预演，Windows 发起端仍待验。真实提权、Windows 标准账户和真实任务变更仍待验。
+WSL2 仅作预演。真实提权、Windows 标准账户和真实任务变更仍待验。
 后续设备实测见 [Touch ID 与手机授权](#touch-id-与手机授权)。
 App 和 Sys 在写入后被 SIGKILL 中断时，回滚后仍可留下暂存副本，保留 P3。
 **10.5 暂不放行。**
@@ -677,8 +696,8 @@ L6 未覆盖的[跨机交付](#外部集成交叉复验)由 C3 补验，[用户�
 
 - [特权操作](#特权操作与恢复)仍需普通账户实际提权、拒绝与恢复，以及 Windows 标准账户和 UAC。
   Windows [任务清理](#原生服务识别与历史清理)仍需在可恢复的专用系统核实真实变更。
-- [SSH](#ssh-转发与文件传输)仍需验证 Windows 发起端与 Windows 远端的默认交互登录。
-  Windows 本地交互审批应拒绝，符合条件的免确认请求另验。连接两端分别记录，不能以回环或 WSL2 替代。
+- Windows 远端默认交互登录已验证。[Windows 发起端](#外部集成交叉复验)两项 P2 已在所测组合复验通过。
+  候选变化后需复核默认连接、重连覆盖保护和远端路径精确匹配。
 - [设备](#touch-id-与手机授权)结论限于所测组合。Intel 插件加载失败和未测手机组合单列，
   不据此扩大支持范围或自动批准实验能力例外。
 - 保留 SIGKILL 暂存残留 P3。模拟授权时，目标写入后终止 CLI，批准回滚后新增目标和日志均已移除，
