@@ -46,7 +46,8 @@ For a compatibility claim, record the host, operation, build and observed result
 Keep the 2026-10-11 macOS removal observation separate from the later
 [launchd failure case](../lessons.md#verify-launchd-removal-before-deleting-the-registration).
 Check [actual registration state](../operations/shine-3.0-acceptance.md#原生服务识别与历史清理)
-after cleanup. Windows read-only detection and simulated cleanup leave real task changes unverified.
+after cleanup. On Windows, test removal of a running task separately from a
+read-only user's failed cleanup and an administrator's retry on an idle task.
 
 For 3.0, keep WSL2 rehearsals separate from the
 [native Linux checks](../operations/shine-3.0-acceptance.md#原生-linux-交叉复验).
@@ -55,10 +56,16 @@ unverified. If the systemd user bus is unreachable, a successful `state check`
 exit with an incomplete check does not establish that a service is absent.
 
 Windows as an SSH remote does not cover Windows as the initiating client.
-An existing administrator session and a substitute authorization tool leave
-standard-account behavior and real elevation open.
+The [Windows client checks](../operations/shine-3.0-acceptance.md#外部集成交叉复验)
+cover SCP and rsync argument handling. Native Windows rsync transfers remain unverified.
+For [elevation](../operations/shine-3.0-acceptance.md#特权操作与恢复), check each process
+token and configuration owner. Windows UAC and macOS sudo results do not cover Linux sudo.
+
 [Hardware authorization](../operations/shine-3.0-acceptance.md#touch-id-与手机授权)
-requires the actual device, including cancellation and retry.
+depends on the device, plugin build and OS. The tested Intel binary in the
+`age-plugin-se` 0.3.0 release archive requires macOS 26. This does not set a
+minimum macOS version for Shine. Android Wi-Fi checks do not cover iPhone,
+ADB or QR pairing.
 
 When support changes, update the owning manifest or platform implementation and its regression
 coverage. Refresh the generated App/Shell table in both manual locales when availability changes.

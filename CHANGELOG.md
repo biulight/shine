@@ -86,8 +86,13 @@ and runtime can re-enable credential injection in a project.
 - On Unix, App secret file updates no longer fail when the installing user can traverse
   but cannot read an unchanged ancestor directory. The account still needs read access
   to directories where Shine changes entries.
-- SSH closes its private control connection and cleans up the remote transfer socket.
-  On Linux and macOS, an interactive Broker approval no longer needs an extra keystroke to continue.
+- On Windows, `shine ssh` no longer starts a private control connection that could
+  break forwarding. Transfers may ask you to authenticate again. If rsync cannot
+  accept an SSH option containing spaces, use an SSH host alias. Switching to SCP
+  can overwrite files. Windows Broker clients now accept absolute POSIX paths
+  for remote workspace bindings in environment policies. The path must match exactly.
+- On Linux and macOS, SSH closes its private control connection and cleans up the
+  remote transfer socket. Interactive Broker approval no longer needs an extra keystroke.
 - Declining the administrator prompt stops an App install before it distributes files. Sys
   removal avoids elevation when preserving a modified resource or dropping only a
   missing file's record. On macOS, `shine clear serve` checks that the legacy service
