@@ -63,6 +63,10 @@ for rsync. Keep [mixed SSH clients](../lessons.md#separate-windows-rsync-path-pa
 separate from this result. System OpenSSH could log in but failed during rsync.
 For [elevation](../operations/shine-3.0-acceptance.md#特权操作与恢复), check each process
 token and configuration owner. Windows UAC and macOS sudo results do not cover Linux sudo.
+On Unix a privileged program copy requires both group and other read and execute bits
+on the source, since the copy changes ownership. Use a user-writable destination to
+retain a private `0700` program. This restriction applies to self-install and copy
+synchronization, including when a sudo ticket is already valid.
 
 [Touch ID](../operations/shine-3.0-acceptance.md#touch-id-与手机授权) depends
 on the device, plugin build and OS. The tested Intel binary in the

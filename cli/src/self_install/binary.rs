@@ -267,21 +267,36 @@ async fn install_binary_with_elevation(
 }
 
 #[cfg(unix)]
+fn privileged_install_mode(src: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // install(1) changes ownership. The caller must still be able to hash the
+    // copy for its receipt and run it, regardless of the installed file's group.
+    let mode = std::fs::File::open(src)?.metadata()?.permissions().mode() & 0o777;
+    anyhow::ensure!(
+        mode & 0o055 == 0o055,
+        "source mode {mode:04o} cannot be used for a root-owned copy. Group and others both need read and execute permissions. Choose a user-writable destination"
+    );
+    Ok(mode)
+}
+
+#[cfg(unix)]
 fn privileged_install_command(
     src: &std::path::Path,
     dest: &std::path::Path,
-) -> tokio::process::Command {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mode = std::fs::metadata(src)
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0o755);
+    approved_mode: u32,
+) -> Result<tokio::process::Command> {
+    let mode = privileged_install_mode(src)?;
+    anyhow::ensure!(
+        mode == approved_mode,
+        "source permissions changed. Retry the command"
+    );
     let mut command = crate::admin_fs::sudo_command();
     command
         .args(["install", "-m", &format!("{mode:o}"), "--"])
         .arg(src)
         .arg(dest);
-    command
+    Ok(command)
 }
 
 #[cfg(unix)]
@@ -292,6 +307,7 @@ async fn install_binary_privileged(
 ) -> Result<()> {
     use anyhow::Context as _;
 
+    let mode = privileged_install_mode(src)?;
     if !privilege::ensure_admin(1).await? {
         anyhow::bail!("administrator permission was not granted");
     }
@@ -327,7 +343,7 @@ async fn install_binary_privileged(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    let status = privileged_install_command(src, dest)
+    let status = privileged_install_command(src, dest, mode)?
         .status()
         .await
         .context("failed to install shine binary with administrator privileges")?;

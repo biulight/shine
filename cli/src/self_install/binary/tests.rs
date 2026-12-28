@@ -100,8 +100,9 @@ async fn privileged_install_passes_only_access_permissions_to_install() {
     let src = dir.join("source");
     let dest = dir.join("installed shine");
     std::fs::write(&src, b"program").unwrap();
-    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o4751)).unwrap();
-    let command = privileged_install_command(&src, &dest);
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o4555)).unwrap();
+    let mode = privileged_install_mode(&src).unwrap();
+    let command = privileged_install_command(&src, &dest, mode).unwrap();
     let mut args = command
         .as_std()
         .get_args()
@@ -114,8 +115,37 @@ async fn privileged_install_passes_only_access_permissions_to_install() {
     assert!(status.success());
     assert_eq!(
         std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
-        0o751
+        0o555
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn privileged_install_rejects_unusable_or_changed_copy_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = make_temp_dir().await;
+    let src = dir.join("source");
+    let dest = dir.join("shine");
+    std::fs::write(&src, b"program").unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o755);
+    let approved = privileged_install_mode(&src).unwrap();
+    assert_eq!(approved, 0o755);
+    for mode in [0o700, 0o550, 0o751, 0o754, 0o715, 0o745] {
+        set_mode(mode);
+        let err = privileged_install_mode(&src).unwrap_err().to_string();
+        assert!(err.contains(&format!("{mode:04o}")) && err.contains("user-writable"));
+        assert!(privileged_install_command(&src, &dest, approved).is_err());
+    }
+    set_mode(0o555);
+    let error = privileged_install_command(&src, &dest, approved).unwrap_err();
+    assert!(error.to_string().contains("permissions changed"));
+    std::fs::remove_file(&src).unwrap();
+    assert!(privileged_install_command(&src, &dest, approved).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -1714,7 +1714,10 @@ See [ADR 0175](../decisions/0175-stable-self-upgrade-discovery.md).
 `self upgrade` reads that destination for copy synchronization. After acquiring the self-install
 lock it rechecks the user settings before release discovery. Both commands skip project
 discovery and environment sidecars. Check binary destinations and the self-install
-lock before initializing the selected user settings. Recheck the original runtime
+lock before initializing the selected user settings. If a Unix copy needs elevation,
+[check the source access bits](../../../cli/src/self_install/binary.rs) before requesting it.
+Recheck them before invoking `install` and stop if they changed. This also applies to
+copy synchronization after an upgrade. Recheck the original runtime
 and held locks after administrator waits and before publishing the copy. The
 receipt writer checks them before reading ownership and again in its blocking
 publication callback. It retains the self-install lock through publication.

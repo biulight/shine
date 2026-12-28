@@ -1224,8 +1224,10 @@ bugs. Check this list before changing the modules named in each entry.
   Reject a reserved executable or synchronization path before release discovery.
   Recheck the directory after lock waits and version probes. Program copies and
   ownership receipts require the original runtime and self-install lock through
-  publication, including after privilege prompts. Only clean up a staged
-  program or backup while its file identity still matches.
+  publication, including after privilege prompts. A Unix privileged copy must remain
+  readable for receipt creation and executable by the installer after ownership changes.
+  Require group and other read and execute bits without widening source permissions.
+  Only clean up a staged program or backup while its file identity still matches.
 
 - **Self uninstall removes program copies last.** Keep pending recovery evidence and persistent
   domain locks. Verify the self-install receipt, file identity and build digest before unlinking

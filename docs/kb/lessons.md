@@ -1323,7 +1323,12 @@ both directories to resolve successfully to the same path.
 ## 2026-12-06 — Self-installation and release validation
 
 Unix file modes include the file type. Pass only the source access bits to privileged
-`install -m`. Probe the staged release before moving the running binary. Falling back to
+`install -m`. A successful copy of a `0700` or `0550` program can replace a working binary
+with a root-owned file the caller cannot read to [record its receipt](../../cli/src/self_install/receipt.rs).
+Reject unsuitable modes before elevation and recheck before copying. Test with an existing
+destination and compare its contents, ownership, receipt and configuration even on failure.
+
+Probe the staged release before moving the running binary. Falling back to
 the release tag could report success for an unlaunchable program and copy it to the configured destination.
 Keep environment sidecar parsing out of both binary commands so a malformed project or
 global sidecar cannot block program maintenance.
