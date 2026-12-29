@@ -5,7 +5,7 @@ sidebar_position: 3
 
 # 图片工具
 
-`image-tools` 提供 JPEG、PNG、WebP 的批量压缩、缩放和格式转换，保留原图。
+`image-tools` 提供 JPEG、PNG、WebP 的批量压缩、缩放和格式转换，支持 **macOS、Linux 和 Windows**，保留原图。
 压缩后的文件不保证更小。
 
 ## 安装与使用
@@ -30,20 +30,26 @@ Shell 配置，按需选择操作：
 
 更新与卸载（例如 `shine shell uninstall image-tools --dry-run`）见[管理 Shell 预设](../guides/shell-presets.md)。
 
-每个命令都接受多个文件或目录输入。目录只扫描第一层的 JPEG、PNG、WebP，不会递归。未指定
+## 常用参数与默认值
+
+| 参数 / 环境变量 | 适用命令 | 说明 |
+| --- | --- | --- |
+| `--quality <1-100>` / `IMAGE_QUALITY`（默认 `80`） | 全部 | 仅适用于 JPEG/WebP；PNG 使用固定压缩级别。 |
+| `--width`、`--height` / `IMAGE_MAX_WIDTH`（`1920`）、`IMAGE_MAX_HEIGHT`（`1080`） | `img-resize` | 最大输出尺寸；已在尺寸范围内的图片会直接跳过，不生成新文件。 |
+| `--format <jpg\|jpeg\|png\|webp>`（必填） | `img-convert` | 目标格式；已是目标格式的图片会直接跳过。 |
+| `--output-dir <DIR>`、`--force` | 全部 | 将结果平铺输出到 `<DIR>`；`--force` 允许覆盖已有输出文件，但绝不会覆盖原图。 |
+
+可用 `shine env set IMAGE_QUALITY 75 --global` 设置个人默认值，或在已有项目中用 `--project` 覆盖。
+已安装命令在运行时读取这些[环境设置](../guides/environment.md#查看和设置变量)。
+
+## 批处理行为与报错
+
+每个命令都接受多个文件或目录输入。目录只扫描第一层的 JPEG、PNG、WebP，不会递归；空目录和直接传入的符号链接参数会作为失败项被拒绝（目录内的符号链接会被跳过）。未指定
 `--output-dir` 时，结果保存在来源旁边，名称形如 `photo.compressed.jpg`、
-`photo.resized.jpg` 或所选转换格式的扩展名。指定输出目录后，所有结果平铺到该目录；重复目标名会
-明确失败。已有目标也会失败，只有 `--force` 才允许替换；来源图片永远不会被原地修改。
-`--force` 也不允许替换输入图片。
+`photo.resized.jpg` 或所选转换格式的扩展名。指定输出目录后，所有结果平铺到该目录；重复目标名会明确失败。
 
 批处理遇到单项失败后会继续，并在存在任意失败时返回非零状态。前 20 条失败会显示在终端；超过
 20 条时，完整列表还会写入 `--output-dir` 下唯一命名的 `image-tools-errors-*.log`，未指定输出目录
 时则写入当前目录。
 
-`IMAGE_QUALITY`、`IMAGE_MAX_WIDTH`、`IMAGE_MAX_HEIGHT` 默认分别为 `80`、`1920`、`1080`。
-质量设置适用于 JPEG/WebP，PNG 使用固定压缩级别。用 `--quality`、`--width`、`--height`
-覆盖当次运行。用 `shine env set IMAGE_QUALITY 75 --global` 设置本机用户默认值，
-或在已有项目中用 `shine env set IMAGE_QUALITY 85 --project` 仅为该项目设置质量。
-已安装的命令在运行时读取这些值，
-详见[环境设置](../guides/environment.md#查看和设置变量)。默认 snapshot 模式下，修改
-复制或外部来源后仍需执行 `shine upgrade`，已安装命令才会变化。
+如果通过 overlay 或外部来源修改了脚本，需运行 `shine upgrade` 才会更新已安装的命令。

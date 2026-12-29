@@ -1,6 +1,6 @@
 ---
 title: Upgrades and migration
-sidebar_position: 10
+sidebar_position: 13
 slug: /upgrading
 ---
 
@@ -113,7 +113,7 @@ point to the old one. Move only after the original installation works.
    Avoid `shine self uninstall` because it also affects the program and shared startup files.
 2. Privately transfer only reviewed user settings, Env data, tasks and identities.
    Check absolute and relative paths, task working directories, trust and Broker
-   permissions. Keep the old installation records, backups, journals, private App
+   permissions. Keep the old installation records, backups, recovery journals, private App
    records and fingerprint key together. Don't copy locks, rendered caches or launchers.
 3. Before reinstalling Shell commands, check each startup file. Uninstall can leave
    a block between `# >>> shine >>>` and `# <<< shine <<<` that still loads the old
@@ -135,14 +135,14 @@ point to the old one. Move only after the original installation works.
 If you maintain App presets with Bun scripts, use Shine 2.10 to run
 `shine preset lint ./my-presets` before using them in automation. Scripts accepted by 2.9 may now
 be blocked for undeclared access. For each blocking finding, correct the script or declare the
-access it needs, then run lint again. See [App code checks](./custom-presets.md#check-app-code-before-execution).
+access it needs, then run lint again. See [App code checks](./author-presets.md#check-app-code-before-execution).
 
 ## From 2.7.x or earlier: SSH and downgrade planning {#upgrade-to-shine-28}
 
 - **If you use Shine over SSH, coordinate both ends before upgrading.** Upgrade the local and remote
   installations together, then reconnect; updating only one end can interrupt existing workflows.
 - **Before enabling SSH file authorization, back up your policies and review the
-  [file authorization migration](./ssh-transfer.md#file-secret-broker).** Existing environment-variable
+  [file authorization migration](./ssh-secret-broker.md#file-secret-broker).** Existing environment-variable
   policies do not authorize files. Downgrading the binary does not undo a policy migration.
 - **Keep a compatible Shine version for installed Apps.** After the newer version writes App state,
   Shine 2.7.x and earlier cannot read it. Before downgrading, back up configuration and use the newer
@@ -170,7 +170,7 @@ The migrator needs explicit sensitivity from the old declarations; missing or co
 classifications require manual correction. Migrate Git-managed overlays in their upstream
 checkout, then pull again. Migration backs up metadata but does not execute scripts, decrypt
 values, or renew trust. Review changed external snapshots before normal install/upgrade.
-See [runtime environment inputs](./custom-presets.md#declare-runtime-environment-inputs).
+See [runtime environment inputs](./author-presets.md#declare-runtime-environment-inputs).
 
 ## From 2.5.x or earlier: uninstall scripts {#upgrade-to-shine-26}
 
@@ -222,12 +222,3 @@ Downgrading Shine restores old precedence, but not deleted values or updated app
 configuration. Restore private backups where needed, checking for later edits before replacing
 files; there is no dedicated env rollback command. Older versions may write defaults again,
 but this does not recover deleted custom values.
-
-## For Rust library consumers (`shine-core` 2.14) {#upgrading-rust-integrations-to-shine-core-214}
-
-CLI users can skip this section. If your Rust application depends directly on the `shine-core`
-crate, run `cargo check` after Cargo resolves version 2.14:
-
-- Code that builds plan steps directly can use `PlanStepV1::new` when there are no JSON ownership choices.
-- Update direct initializers of managed JSON actions to carry the personal keys from the installation record.
-- If you match every `PlanStepKindV1` variant, handle `AppPersonalReceiptRelocation` for moves that retain personal settings.

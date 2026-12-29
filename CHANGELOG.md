@@ -123,9 +123,9 @@ and runtime can re-enable credential injection in a project.
 
 ### Docs
 
-- The English and Simplified Chinese guides cover [wrapper selection and independent
-  age recovery](docs/manual/guides/environment.md) and
-  [SSH client and Broker requirements](docs/manual/guides/ssh-transfer.md).
+- The English and Simplified Chinese guides cover [wrapper selection](docs/manual/guides/environment.md),
+  [independent age recovery](docs/manual/guides/secrets-and-workspaces.md), and
+  [SSH client and Broker requirements](docs/manual/guides/ssh-secret-broker.md).
 
 ## [2.14.2] — 2026-12-15
 

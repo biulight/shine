@@ -5,7 +5,7 @@ sidebar_position: 7
 
 # Clash Verge Rev
 
-将本地代理、策略组和规则集中保存在一份 `merge.yaml` 中，通过 Clash Verge Rev 的四个订阅
+支持 **macOS、Linux 和 Windows**。将本地代理、策略组和规则集中保存在一份 `merge.yaml` 中，通过 Clash Verge Rev 的四个订阅
 编辑器应用，无需修改远端订阅。本地规则列表也可放在 overlay 中。预设还可通过 mihomo 控制器
 请求刷新规则提供者。
 
@@ -42,7 +42,7 @@ prepend-rules:
 需要规则列表时，从内置 `rule-providers` 示例中选择一种来源：mihomo 的 `HomeDir` 内的
 本地文件、同设备 HTTP，或远程 HTTPS，并启用相应策略组与 `prepend-rules`。只有本地文件方式
 使用 `HomeDir/ruleset/shine-source/`，通过 overlay 定制这些列表。`proxy: DIRECT` 只影响下载，
-服务器需要代理时应调整它。私有域名依赖系统[私有域名解析](./split-dns.md)时，还需配置 mihomo 的 `dns.nameserver-policy`。
+服务器需要代理时应调整它。私有域名依赖系统[私有域名解析](./split-dns.md)时，还需配置 mihomo 的 `dns.nameserver-policy`，并在 Clash Verge Rev 中关闭 **DNS 覆写（DNS Override）** 才能让 Merge 里的 DNS 规则生效。
 
 ## 安装并应用
 
@@ -52,24 +52,28 @@ shine app install clash-verge
 ```
 
 首次使用时，在 Clash Verge Rev 当前订阅中依次打开并保存 **Extend Config**、**Edit Rules**、
-**Edit Proxies**、**Edit Groups** 四个编辑器。Apply 会用 `merge.yaml` 生成的配置替换这四处内容，
-请先备份其中已有的定制配置，再运行：
+**Edit Proxies**、**Edit Groups** 四个编辑器。若 Clash Verge Rev 数据目录位于自定义或便携路径，
+请先在用户设置中将 `CLASH_PROFILES_FILE` 指向对应的 `profiles.yaml`。Apply 会用 `merge.yaml`
+生成的配置替换这四处内容，请先备份其中已有的定制配置，再运行：
 
 ```bash
 shine app artifact apply clash-verge
 ```
 
-升级改动此类别时，也会通过已批准的脚本更新编辑器文件。每次编辑器内容变化后，
-在 Clash Verge Rev 中重新选择订阅。远端订阅和编辑器绑定保持不变。
+只要编辑器文件发生变动（包括首次应用或因升级产生更新），Shine 会先跳过规则提供者刷新，等待
+Clash Verge Rev 重新载入：**在 Clash Verge Rev 中重新选择当前订阅**，如需立即刷新规则提供者，
+再执行一次 `shine app artifact apply clash-verge`。远端订阅和编辑器绑定保持不变。
 
 使用上面的 SOCKS5 示例时，将 Clash Verge Rev 设为规则模式，并在 `LAN PROXY` 中选择
 `LAN-SOCKS`；选择 `DIRECT` 则改为直连。
 
 ## 刷新与移除
 
-需要立即刷新时，在 Shine 环境设置中配置 `CLASH_CONTROLLER_URL` 和 `CLASH_CONTROLLER_TOKEN`，
-再运行 `shine app artifact apply clash-verge`；刷新失败后也用此命令重试。未配置 URL 时，
-规则提供者仍按自身间隔更新。不要将令牌写入 overlay 或文档。
+需要立即刷新时，在当前用户的私密 `shine.env.toml`（默认 `~/.shine/shine.env.toml`）中设置
+`CLASH_CONTROLLER_URL`（例如 `http://127.0.0.1:9097`）和 `CLASH_CONTROLLER_TOKEN`，避免令牌进入命令历史、
+overlay 或文档。注意：该预设直接读取明文用户变量 `CLASH_CONTROLLER_TOKEN`（不会自动解密
+`CLASH_CONTROLLER_TOKEN_SECRET`）。配置完成后再次运行 `shine app artifact apply clash-verge`；
+刷新失败后也用此命令重试。未配置 URL 时，规则提供者仍按自身间隔更新。
 
 立即刷新会处理 `merge.yaml` 声明的全部规则提供者。全部刷新成功后，会关闭当前 mihomo 连接，
 让应用重连并按新规则匹配，可能短暂中断下载或其他长连接。

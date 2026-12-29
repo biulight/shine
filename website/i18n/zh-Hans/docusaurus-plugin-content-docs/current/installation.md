@@ -13,13 +13,14 @@ import TabItem from '@theme/TabItem';
 
 ## 选择版本 {#choose-release}
 
-未设置 `SHINE_VERSION` 时，下方的默认安装脚本会安装最新稳定版。
-如需试用固定版本的候选发布版（RC），请先在 [GitHub Releases](https://github.com/biulight/shine/releases)
-确认已有 `v3.0.0-rc.1` 和对应的安装脚本。若尚未提供，请等发布后再安装。
-[滚动预览版](#安装-preview)可能每天更新。
+当前正在阅读 **Next（Shine 3.0）** 文档。
 
-如果正在使用 2.x，安装 RC 前请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
-打开新终端，只执行对应平台**指定版本**选项卡中的命令。迁移前运行 `shine --version`，
+- **最新稳定版（目前为 2.x）：** 直接运行下方默认的 macOS/Linux 或 Windows 安装脚本（不要设置 `SHINE_VERSION`），并将右上角文档版本切换为对应稳定版。
+- **Shine 3.0 候选发布版（`v3.0.0-rc.1`）：** 先在 [GitHub Releases](https://github.com/biulight/shine/releases) 确认已发布 `v3.0.0-rc.1` 及安装脚本，再使用对应平台的**指定版本**选项卡安装。
+- **滚动预览版：** 参见[安装预览版](#安装-preview)（可能每天更新）。
+
+如果正在从 2.x 升级，安装 3.0 前请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
+打开新终端，使用对应平台的**指定版本**选项卡安装；迁移前运行 `shine --version`，
 确认版本号恰好是 `3.0.0-rc.1`。若不一致，请检查当前终端通过 `PATH` 找到的是哪个程序。
 
 ## macOS 与 Linux
@@ -159,7 +160,7 @@ cargo install shine-cli
 **要从 3.x 退回 2.x？** 即使显式指定渠道，`shine self upgrade` 也会拒绝安装旧主版本。
 预览版和候选发布版（RC）同样适用。如果 3.x 已写入变更，或你无法确定，
 请先[成套恢复 2.x 安装](./guides/upgrading.md#downgrade-to-shine-2)，再运行任何 2.x 命令。
-只替换程序可能让已停用代理的项目重新注入凭据。
+只替换程序可能让已停用命令包装器的项目重新注入凭据。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -170,7 +171,8 @@ cargo install shine-cli
 ## 安装额外的 Shine 副本
 
 使用 `shine self install --dest <PATH>`（`<PATH>` 为目标可执行文件路径，例如 `~/bin/shine`）将 Shine 安装到另一个位置。
-请选择托管预设镜像以外的可写目录，即使镜像已解除链接也一样。如需通过命令名运行该副本，请将其所在目录加入 `PATH`。
+在 Unix 上省略 `--dest` 时默认安装到 `/usr/local/bin/shine`（可能需要 `sudo`），与默认安装到 `~/.local/bin/shine` 的 `install.sh` 不同。
+请选择 Shine 管理的预设镜像以外的可写目录，即使镜像已解除链接也一样。如需通过命令名运行该副本，请将其所在目录加入 `PATH`。
 
 Shine 将目标路径记录在所选用户配置的 `config.toml` 中。从任何目录自升级都会同步这个副本。
 如果旧版只在项目的 `shine.config.toml` 中记录了路径，请从另一份 Shine 可执行文件运行
@@ -181,7 +183,7 @@ Shine 将目标路径记录在所选用户配置的 `config.toml` 中。从任�
 ## 卸载 Shine
 
 在需要清理的账户和配置下，运行 `shine self uninstall --dry-run`，查看将移除哪些内容、哪些 Shine
-程序副本会保留。Shine 会保留个人配置、任务、外部预设、加密身份，以及通过 bootstrap 安装的软件。
+程序副本会保留。Shine 会保留个人配置、任务、外部预设、加密身份，以及通过系统初始化（bootstrap）安装的软件。
 
 运行 `shine self uninstall` 并确认卸载。如需跳过确认，可加 `--yes`。
 清理完成后，按 Shine 的提示处理剩余的可执行文件或启动项。

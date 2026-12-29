@@ -30,9 +30,14 @@ shine sys bootstrap --preset recommended --dry-run
 shine sys bootstrap --preset recommended
 ```
 
-## Post-install notes (all platforms)
+- **Ubuntu note:** `recommended` includes Docker Engine, which removes conflicting distro packages (such as `docker.io`, `podman-docker`, `containerd`, and `runc`). For servers or minimal setups without Docker, use `--preset minimal` (which still uses `sudo` for APT packages) or pass explicit item IDs.
+- **Shell filtering:** Profiles and `shine sys list` filter items to match your current shell (for example, several macOS items target Zsh and Windows items target PowerShell). Run `shine sys list --all` to inspect the full catalog.
+
+## Post-install notes & disabling items {#post-install-notes}
 
 - **Atuin (macOS, Ubuntu, Windows):** open a new shell after installation and run `atuin import auto` to import existing shell history. Run `atuin register` or `atuin login` if you want cross-device history synchronization.
+- **ZeroTier (macOS, Windows):** open ZeroTier after installation and join your network.
+- **Undo or disable:** `shine sys uninstall` applies only to managed OS settings (such as `split-dns`), not bootstrap tools. To turn off a tool's Shine-managed shell integration, run `shine sys profile disable <item>`; remove the software itself with your OS package manager (`brew`, `apt`, `pacman`, or `winget`).
 
 ## Arch Linux preparation {#arch-linux-preparation}
 
@@ -58,12 +63,11 @@ See [Arch system maintenance](https://wiki.archlinux.org/title/System_maintenanc
 
 ## Ubuntu installation notes {#ubuntu-installation-notes}
 
-- **Atuin:** open a new shell after installation and run `atuin import auto` to import existing
-  history. Run `atuin register` or `atuin login` if you want history synchronization.
 - **Yazi:** installs from the official stable APT repository with preview dependencies. It requires
   administrator access, but not Rust or Cargo. Existing installations are skipped without changing
   their installation method.
-- **Docker Engine:** included in `recommended` and `all`. Follows the
+- **Docker Engine:** included in `recommended` and `all` on supported Ubuntu releases (`jammy`,
+  `noble`, `resolute`, `stonking`) and architectures (`amd64`, `armhf`, `arm64`, `s390x`, `ppc64el`). Follows the
   [official Ubuntu APT installation](https://docs.docker.com/engine/install/ubuntu/#install-using-the-apt-repository):
   removes conflicting distribution packages, configures Docker's signed stable repository, and installs
   Engine, CLI, containerd, Buildx and Compose. Requires administrator access. Removing conflicts such as

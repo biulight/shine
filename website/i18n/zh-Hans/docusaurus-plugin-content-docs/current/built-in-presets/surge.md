@@ -39,7 +39,7 @@ SURGE_SUBSCRIPTION_URL = "https://provider.example/subscription?..."
 ```
 
 两个 URL 变量都使用服务商提供的 URI/Base64 订阅地址。Shine 会导入兼容的 `ss://`、`vmess://` 和
-`trojan://` 节点，Trojan 支持 TCP 和 WebSocket。
+`trojan://` 节点（支持 TCP 和 WebSocket，`vless://` 节点会被跳过）。
 
 ### 离线使用 wGetCloud 缓存
 
@@ -62,6 +62,7 @@ overlay，保留要定制的副本，在 overlay 中编辑。
 
 - `local-proxies.conf` 用于添加自己的[代理](https://manual.nssurge.com/policies/overview.html)。
 - `local-proxy-groups.conf` 用于定义自己的[策略组](https://manual.nssurge.com/policy-groups/policy-including.html)。
+  注意：即使未配置可选订阅，内置文件也默认包含 `Subscription` 和 `WgetCloud` 两个策略组。
   配置好两个订阅来源后，可在自己的策略组中用 `include-other-group="Subscription,WgetCloud"` 汇集两组节点。
 - `local-rules.conf` 用于添加[分流规则](https://manual.nssurge.com/rules/overview.html)，
   Surge 会在服务商的规则之前检查这些规则。
@@ -98,11 +99,11 @@ shine app artifact apply surge
 
 ## 刷新订阅
 
-按已配置的来源选择命令。日常 `update` 和 `upgrade` 会跳过这些订阅。
+按已配置订阅在预设中的源路径选择命令（或直接运行 `shine app refresh surge` 刷新全部已安装订阅）。日常 `update` 和 `upgrade` 会跳过这些订阅。
 
 ```bash
 shine app refresh surge subscription-proxies.conf
-shine app refresh surge sub/wget-cloud-proxies.conf
+shine app refresh surge sub/wget-cloud-proxies.conf   # 使用预设内的源路径
 ```
 
 后续添加订阅时，首次刷新前先运行 `shine app install surge`。刷新成功且内容有变化时，Shine 会重新加载 Surge。
@@ -121,8 +122,14 @@ shine app artifact remove surge
 ```
 
 Shine 会移除配置中由它添加的引用、停用 `shine-general` 并重新加载 Surge。请保留模块文件直到移除成功，
-以便 Surge 清除其启用状态。若已删除模块文件，先恢复文件再重试。还想清理已安装的文件时，
-请参阅 [App 卸载](../guides/app-presets.md#卸载与恢复)。
+以便 Surge 清除其启用状态。若已删除模块文件，先恢复文件再重试。如需一并删除已安装的文件，先预览再卸载：
+
+```bash
+shine app uninstall surge --dry-run
+shine app uninstall surge
+```
+
+备份恢复与冲突处理见 [App 卸载](../guides/app-presets.md#卸载与恢复)。
 
 应用或移除失败、中断时，部分更改可能已经生效。修复提示的问题后重试原命令。
 若 Shine 提示旧版策略组标记损坏，请先在目标配置里修复标记。

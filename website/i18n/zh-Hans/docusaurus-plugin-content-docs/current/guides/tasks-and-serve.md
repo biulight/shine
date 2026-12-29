@@ -1,9 +1,9 @@
 ---
-title: 任务与应用构建产物
-sidebar_position: 7
+title: 常用任务
+sidebar_position: 10
 ---
 
-# 任务与应用构建产物
+# 常用任务
 
 ## 保存常用命令
 
@@ -48,4 +48,4 @@ shine task delete logs
 
 预设需要额外设置时，使用 `shine app artifact apply <CATEGORY>`。前置条件、授权及清理方法见
 [管理应用配置](./app-presets.md#构建辅助资源)；编写这些脚本的方法见
-[自定义预设](./custom-presets.md#app-构建脚本运行时)。
+[编写与发布预设](./author-presets.md#app-构建脚本运行时)。

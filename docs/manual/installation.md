@@ -14,15 +14,16 @@ before replacing the program.
 
 ## Choose a release {#choose-release}
 
-With `SHINE_VERSION` unset, the default installers below select the latest stable
-release. For a fixed release candidate (RC), check [GitHub Releases](https://github.com/biulight/shine/releases)
-for `v3.0.0-rc.1` and its installers first. If they're missing, wait. The
-[rolling preview](#install-preview) can change daily.
+You are viewing the **Next (Shine 3.0)** documentation.
 
-If you use 2.x, [back up the complete installation](./guides/upgrading.md#upgrade-to-shine-3)
-before installing the RC. Open a fresh terminal and use only the **Specific version**
-tab for your platform. Run `shine --version` and check for exactly `3.0.0-rc.1`
-before migrating. If it differs, check which executable your shell finds on `PATH`.
+- **Latest stable release (currently 2.x):** run the default macOS/Linux or Windows installer below (with `SHINE_VERSION` unset), and switch the top-right version selector to match your installed release.
+- **Shine 3.0 release candidate (`v3.0.0-rc.1`):** first verify `v3.0.0-rc.1` and its installers are published on [GitHub Releases](https://github.com/biulight/shine/releases), then use the **Specific version** tab for your platform.
+- **Rolling preview:** see [Install preview](#install-preview) (changes frequently).
+
+If you are upgrading from 2.x, [back up the complete installation](./guides/upgrading.md#upgrade-to-shine-3)
+before installing 3.0. Open a fresh terminal, install with the **Specific version** tab, and confirm
+`shine --version` prints exactly `3.0.0-rc.1` before migrating. If it differs, check which executable
+your shell finds on `PATH`.
 
 ## macOS and Linux
 
@@ -178,8 +179,10 @@ before running any 2.x command. Replacing only the program can re-enable credent
 ## Install an additional copy of Shine
 
 Use `shine self install --dest <PATH>` with the target executable path (for example,
-`~/bin/shine`) to install another copy. Choose a writable directory outside the managed
-preset mirror, even if you have unlinked it. Add the directory to `PATH` to run the copy by name.
+`~/bin/shine`) to install another copy. Without `--dest`, Unix defaults to `/usr/local/bin/shine`
+(which may require `sudo`), unlike `install.sh` which defaults to `~/.local/bin/shine`. Choose a
+writable directory outside the managed preset mirror, even if you have unlinked it. Add the directory
+to `PATH` to run the copy by name.
 
 Shine records the destination in the selected user's `config.toml`. Self-upgrades update that
 copy from any working directory. If an older installation recorded the path only in a project's

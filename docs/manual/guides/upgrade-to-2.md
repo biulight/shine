@@ -1,6 +1,6 @@
 ---
 title: Upgrade from Shine 1.x
-sidebar_position: 11
+sidebar_position: 14
 ---
 
 # Upgrade from Shine 1.x
@@ -66,7 +66,7 @@ before this check.
 If you maintain custom hooks or generators, convert old string `env` lists to structured inputs
 with `source`, optional `target`, and `sensitivity`. Scripts receive only declared configuration
 inputs, without inheriting undeclared environment values. Follow
-[Declare runtime environment inputs](./custom-presets.md#declare-runtime-environment-inputs).
+[Declare runtime environment inputs](./author-presets.md#declare-runtime-environment-inputs).
 
 ## Sys profile and state migration
 
@@ -134,7 +134,7 @@ shine preset lint <PATH> --deny-warnings
 ```
 
 Resolve errors, then review and renew external-code trust as described above. Permission
-declarations alone do not authorize code. See [Custom presets](./custom-presets.md) for further
+declarations alone do not authorize code. See [Author and publish presets](./author-presets.md) for further
 authoring and validation steps.
 
 Please report upgrade compatibility problems at the

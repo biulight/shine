@@ -42,7 +42,7 @@ decrypts them only when a chosen program runs. This avoids leaving long-lived pl
 folders or across an entire terminal session.
 
 For programs that must read a file from disk, Shine can provide
-[temporary decrypted copies](./guides/environment.md#workspace-secret-files) without overwriting
+[temporary decrypted copies](./guides/secrets-and-workspaces.md#workspace-secret-files) without overwriting
 existing files and attempts to remove them when the command exits. Because decrypted values are
 plaintext while in use (and interrupted runs may leave temporary files behind to clean up), only
 provide secrets to programs you trust.
@@ -60,16 +60,16 @@ setup steps and permission boundaries.
 
 ## Explore what you need
 
-- **Environment variables and encryption:** use `shine env` to manage variables and encrypted secrets, provide values to one command, or set up a command wrapper (which applies to all subcommands of that program). See [environment variables and secrets](./guides/environment.md).
-- **Project environments:** use `shine.workspace.toml` to define layered environments (such as development and production) and encryption recipients. Commit config and ciphertext; keep private keys, plaintext secrets, and personal overrides out of Git. See [layered project environments](./guides/environment.md#use-layered-project-environments).
-- **Sensitive file groups:** organize signing certificates or service account files by purpose with encrypted storage and temporary decrypted paths. See [temporary secret files](./guides/environment.md#workspace-secret-files).
-- **Custom presets:** package your own scripts and settings for reuse or sharing. External presets require code review and explicit authorization before running. See [custom presets](./guides/custom-presets.md).
-- **Common tasks and remote operations:** [save repeated commands](./guides/tasks-and-serve.md), or use [SSH](./guides/ssh-transfer.md) to transfer files and forward selected environment variables and secrets to remote commands.
+- **Environment variables and command wrappers:** use `shine env` to manage variables, provide values to one command, or set up a command wrapper (which applies to all subcommands of that program). See [environment variables and command wrappers](./guides/environment.md).
+- **Project environments and encryption:** use `shine.workspace.toml` to define layered environments (such as development and production) and GPG/age encryption recipients. Commit config and ciphertext; keep private keys, plaintext secrets, and personal overrides out of Git. See [encrypt secrets and project workspaces](./guides/secrets-and-workspaces.md#use-layered-project-environments).
+- **Sensitive file groups:** organize signing certificates or service account files by purpose with encrypted storage and temporary decrypted paths. See [temporary secret files](./guides/secrets-and-workspaces.md#workspace-secret-files).
+- **Custom presets:** tweak built-in presets with overlays ([customize presets](./guides/custom-presets.md)) or package your own scripts and settings ([author and publish presets](./guides/author-presets.md)). External presets require code review and explicit authorization before running.
+- **Common tasks and remote operations:** [save repeated commands](./guides/tasks-and-serve.md), or use [SSH](./guides/ssh-transfer.md) to transfer files and [broker secrets](./guides/ssh-secret-broker.md) to remote commands.
 - **System setup and appearance:** [initialize selected parts of a system](./guides/system-init.md) or [synchronize terminal themes](./guides/terminal-theme-sync.md). Shine does not manage third-party tool versions.
 
 ## Next steps
 
 - First time here? [Install Shine](./installation.md) and follow the [Quick start](./quick-start.md).
 - Want ready-made tools and configs? Browse the [Built-in presets](./built-in-presets/index.md).
-- Setting up encrypted project secrets? Start with [Environment variables and secrets](./guides/environment.md).
+- Setting up encrypted project secrets? Start with [Encrypt secrets and project workspaces](./guides/secrets-and-workspaces.md).
 - Need help or exact syntax? Check [Troubleshooting](./troubleshooting.md) or the [Command reference](./reference/commands.md).

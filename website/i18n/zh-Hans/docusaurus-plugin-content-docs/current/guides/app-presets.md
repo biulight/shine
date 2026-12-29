@@ -1,6 +1,6 @@
 ---
 title: 管理应用配置
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # 管理应用配置
@@ -108,7 +108,7 @@ shine app artifact apply <CATEGORY>
 重新加载应用；未变化的类别不会触发这些操作。请检查报告的失败。后续操作失败不会阻止其他类别
 的安装或升级；需要查看预设允许显示的成功输出时，使用 `shine upgrade --verbose`。
 
-编写这些脚本的方法见[自定义预设](./custom-presets.md#app-构建脚本运行时)。
+编写这些脚本的方法见[编写与发布预设](./author-presets.md#app-构建脚本运行时)。
 
 ## 授权外部代码 {#生命周期钩子}
 
@@ -122,7 +122,7 @@ shine trust grant app/<CATEGORY>
 
 授权覆盖类别中列出的全部代码，包括辅助文件；类别内容变化后可能需要重新审阅。`--development`
 还会信任所显示本地来源中的未来代码修改，仅在明确接受这一范围时使用。信任不能解决缺失输入、
-元数据不兼容或被阻止的 [App 代码检查](./custom-presets.md#执行前检查-app-代码)。
+元数据不兼容或被阻止的 [App 代码检查](./author-presets.md#执行前检查-app-代码)。
 
 ## 卸载与恢复
 
@@ -176,42 +176,32 @@ shine app recover
 后续修改及无关 JSON 设置会保留，遇到冲突则停止。请先备份并检查指出的路径，再处理冲突。恢复文件
 可能包含敏感配置，不要手动编辑或删除恢复状态。解除冲突后，再次执行恢复并审阅新计划。
 
-若同时存在私有文件和普通文件的事务日志，Shine 会先处理私有文件。若指纹密钥丢失，请从同一运行时
-的备份中恢复原密钥。如果普通文件日志仍在，请沿用同一运行时再次执行 `shine app recover`，
-单独审阅并批准其计划。自动化可在审阅后使用 `--yes`，每次调用只批准一项事务。
+若同时存在密钥文件和普通文件的恢复日志，Shine 会先处理密钥文件。若提示 App 指纹密钥丢失，
+请从同一配置目录的备份中恢复原密钥。如果普通文件日志仍在，请再次执行 `shine app recover`
+并单独审阅批准其计划。自动化可在审阅后使用 `--yes`（每次调用只处理一项事务）。
 
-### 改用旧版 Shine {#upgrade-and-downgrade}
+### 降级或迁移旧版预设 {#upgrade-and-downgrade}
 
-Shine 2.8 及更高版本保存的 App 安装记录无法由 2.7.x 及更早版本读取。选择保留个人 JSON 设置后，请用 Shine 2.14 或更高版本管理或卸载 App。
+<span id="将旧版-app-metadata-迁移到-shine-2" />
 
-如果已使用 Shine 3.0 的项目停用列表、已绑定的代理规则或新版 Shell 安装记录，
-请按[降级说明成套恢复匹配的备份](./upgrading.md#downgrade-to-shine-2)。仅卸载 App 会保留这些变更。
+如需从 Shine 3.0 降级回 2.x，请按[降级说明成套恢复备份](./upgrading.md#downgrade-to-shine-2)。
+如果仅需清理新版 App 安装记录再换回旧版 Shine（例如 2.7.x 及更早版本，或保留过个人 JSON 键后），
+请先备份配置、完成待恢复操作（`shine state check` / `shine app recover`），并用新版程序预览并卸载相关
+App 类别，再替换程序；安装旧程序、重新封存加密源文件或使用 `--replace-managed` 都不能转换记录，
+请勿手动删除记录或修改其版本号来绕过兼容性检查。
 
-如果只有 App 安装记录不兼容，请按以下步骤操作。
-
-1. 备份需要保留的配置，使用新版程序处理受保护文件和待恢复操作，再预览并完成 App 卸载。
-2. 若卸载中断，请继续使用新版程序和同一运行时。在 Shine 3.0 中先执行 `shine state check`。
-   若有 App 事务日志，执行 `shine app recover`，审阅并批准恢复计划。再次检查，若还有 App 日志，逐次审阅并恢复。
-3. 预览并完成余下的卸载操作，再更换程序，使用旧版支持的预设重新安装。
-
-安装旧程序、重新封存加密源文件或使用 `--replace-managed` 都不能转换记录。不要删除记录或修改
-其版本号来绕过检查。
-
-### 迁移旧预设 {#将旧版-app-metadata-迁移到-shine-2}
-
-若 Shine 提示外部预设或 overlay 的元数据不兼容，先执行 `shine preset migrate --dry-run` 预览，
-再审阅并运行 `shine preset migrate`。迁移会备份元数据并保留自定义配置文件。安装前先解决需要手动
-修改的项目，详见[迁移 1.x 来源](./custom-presets.md#迁移-1x-来源)。
+若 Shine 提示外部预设或 overlay 的 1.x 元数据不兼容，请运行 `shine preset migrate --dry-run`
+预览并执行 `shine preset migrate` 转换，详见[迁移 1.x 来源](./author-presets.md#迁移-1x-来源)。
 
 ## 管理密钥文件 {#managed-secret-files}
 
 App 预设可以安装工作区密文，并管理服务所需的解密文件。明文不得进入预设仓库，解密身份应
-留在执行解密的机器上。编写此类预设时，参见[声明受管密钥文件](./custom-presets.md#app-secret-files)。
+留在执行解密的机器上。编写此类预设时，参见[声明受管密钥文件](./author-presets.md#app-secret-files)。
 
 启用 `auto_decrypt` 后，安装与升级会在批准后、修改该类别目标文件前完成所需解密；未变化的文件
-跳过解密。只读命令和 diff 只显示状态，不解密或展示内容。启用 SSH broker 的会话由本机完成解密
-及硬件授权，否则使用安装机器配置的后端。broker 失败不会回退到其他后端。远程使用这些预设前请
-升级 SSH 两端，参见 [SSH 文件授权](ssh-transfer.md#file-secret-broker)。
+跳过解密。只读命令和 diff 只显示状态，不解密或展示内容。启用 SSH Broker 的会话由本机完成解密
+及硬件授权，否则使用安装机器配置的后端。Broker 失败不会回退到其他后端。远程使用这些预设前请
+升级 SSH 两端，参见 [SSH 文件授权](./ssh-secret-broker.md#file-secret-broker)。
 
 ### 准备服务读取权限
 
@@ -236,7 +226,7 @@ Windows 上密钥文件仅供当前用户使用，应省略 Unix 字段。安装
 - 写入中断后，审阅并执行 `shine app recover`。不要删除 Shine 的私有密钥文件状态或密钥；即使
   内容看起来未变，恢复仍可能需要人工检查。
 
-关闭自动解密时，可在安装后的 workspace 中运行 `shine env workspace export --format files`，
+关闭自动解密时，可在安装后的工作区中运行 `shine env workspace export --format files`，
 明确选择模式和文件组。手动导出拒绝已有文件，默认使用私有权限，也不会将其纳入 App 管理。
 请自行设置服务读取权限；后续自动安装可以接管内容相同的文件。
 

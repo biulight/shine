@@ -8,7 +8,7 @@ sidebar_position: 2
 Shine 将全局配置和状态保存在 `~/.shine/`，需要时创建 `config.toml`。
 Unix 上，若 `SUDO_USER` 指明发起 sudo 的用户，主目录相对路径使用该用户的主目录。
 
-配置步骤见[环境变量与密钥](../guides/environment.md)或[自定义预设](../guides/custom-presets.md)，
+配置步骤见[管理环境变量与命令包装器](../guides/environment.md)、[加密密钥与项目工作区](../guides/secrets-and-workspaces.md)或[用 Overlay 自定义预设](../guides/custom-presets.md)，
 类别级 `shine.toml` 字段见[预设编写规范](./preset-configuration.md)。
 
 ## 我该修改哪个配置文件？
@@ -17,29 +17,17 @@ Unix 上，若 `SUDO_USER` 指明发起 sudo 的用户，主目录相对路径�
 | --- | --- | --- | --- |
 | `~/.shine/config.toml` | 全局（本机用户） | 预设来源/overlay、默认加密设置、全局 `[env]` 与 `[[env_proxy]]` | 否 |
 | `~/.shine/shine.env.toml` | 全局（本机用户） | 全局环境覆盖值（无 `[env]` 表头） | 否 |
-| `shine.config.toml` | 项目根目录 | 执行环境值、加密设置和代理停用规则 | 仅限非敏感值 |
+| `shine.config.toml` | 项目根目录 | 执行环境值、加密设置和命令包装器停用规则 | 仅限非敏感值 |
 | `shine.env.toml` | 项目根目录 | 项目环境覆盖值（无 `[env]` 表头） | 仅限非敏感值或密文 |
 | `shine.workspace.toml` + `.env*.shine.toml` | 项目根目录 | 分层环境模式（`development`/`production`）、加密密钥与敏感文件组 | 封存密钥后可以提交 |
 | `shine.config.local.toml` | 项目根目录（仅限本机） | 覆盖工作区旁的个人 `hybrid_decrypt_backend` 偏好 | 绝不提交（加入 `.gitignore`） |
 | `<category>/shine.toml` | 预设作者 | 自定义 App、Shell 或 Sys 预设元数据（见[编写规范](./preset-configuration.md)） | 是 |
 
-### 安全写入配置
-
-即使只运行 `shine init` 或修改项目 Env，Shine 也需要能写入所选运行时目录（默认为
-`~/.shine/`）中的 `config-write.lock`。首次运行 `shine init` 时，Shine 可以创建该目录和锁文件，
-无需创建全局 `config.toml`。命令退出后锁文件仍会保留。如果等待 30 秒后超时，
-请等其他操作结束再重试，不要删除锁文件。
-
-升级或降级前，请先等所有 Shine 写入结束。并发修改同一项目时请使用同一版本和同一个运行时，
-并先完成手动编辑或 Git 操作。Shine 会保留旧版锁文件。如果 Git 报告了
-`.shine.env.toml.shine.lock` 等陌生文件，请先核实来源再决定是否删除。
-将运行时目录放在 Git 工作树内仍可能导致工作树不干净。
-
 ## 常用全局字段
 
 在 `~/.shine/config.toml` 中只添加所需配置，并替换示例路径与接收者。
 敏感值应先加密，不要直接写入 `[env]`。
-同时使用设备和备用接收者时，请先[验证 age 接收者组合](../guides/environment.md#test-age-recipients)。
+同时使用设备和备用接收者时，请先[验证 age 接收者组合](../guides/secrets-and-workspaces.md#test-age-recipients)。
 
 ```toml
 presets_dir = "~/dotfiles/shine-presets"
@@ -75,6 +63,7 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 | `presets_overlay_git` | 由 Shine 管理在 `~/.shine/overlay/` 下的 Git overlay URL；仅用于全局配置 |
 | `presets_overlay_git_branch` | Git overlay 跟踪的分支；省略时使用远端默认分支 |
 | `app_default_dest_root` | 未声明目标路径的旧式 app 预设默认根目录 |
+| `self_install_dest` | `shine self upgrade` 同步更新的额外 Shine 副本路径（通过 `shine self install --dest` 登记） |
 | `sync_terminal_theme` | 受管 Unix Shell 的自动终端主题同步，默认启用；仅用于全局配置 |
 | `gpg_recipients` | `shine env secret encrypt` 默认 GPG 接收者列表 |
 | `secret_backend` | 默认密钥后端，省略时为 `gpg` |
@@ -87,9 +76,20 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 
 旧的 `gpg_key_id`、`[env.encryption].recipient` 或 `age1se...` 接收者可用
 `shine state migrate --dry-run` 预览转换，审阅后运行 `shine state migrate`。普通读取不会改写这些配置。
-重新封存前，请阅读[加密设置](../guides/environment.md#使用-gpg-加密值)和
-[age identity](../guides/environment.md#使用-age-identity)。
-手机接收者需要单独[手动转换](../guides/environment.md#在-windows-上实验手机授权)。
+重新封存前，请阅读[加密设置](../guides/secrets-and-workspaces.md#使用-gpg-加密值)和
+[age 身份](../guides/secrets-and-workspaces.md#使用-age-identity)。
+手机接收者（Windows 与 macOS）需要单独[手动转换](../guides/secrets-and-workspaces.md#在-windows-上实验手机授权)。
+
+## 环境变量
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `SHINE_CONFIG_DIR` | 覆盖默认的 `~/.shine` 配置与状态目录（优先级低于 `--config-dir`） |
+| `SHINE_PRESETS` | 为当前命令覆盖基础预设目录 |
+| `SHINE_SYNC_TERMINAL_THEME` | 覆盖 `--auto` 启动同步的 `sync_terminal_theme`（设为 `0` 禁用，其他任意非 `0` 值均启用） |
+| `SHINE_TERMINAL_THEME` | `shine theme sync` 使用的当前终端外观（`light` 或 `dark`） |
+| `NO_COLOR` | 设置后禁用终端彩色输出 |
+| `SUDO_USER` | 在 Unix 上将 `~` 解析为发起 `sudo` 的用户主目录 |
 
 ## 外部代码信任
 
@@ -111,7 +111,7 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 
 快照授权涵盖整个预设类别及已审阅的目标、来源层和能力，变化后需要重新审阅。`--development`
 允许所显示本地来源中的代码继续修改。目标、能力、来源层或实际目录变化时，请重新审阅授权。
-父目录链接改指其他位置、托管 Git overlay 更换仓库或指定分支时也一样。每次操作前仍需检查计划。
+父目录链接改指其他位置、Shine 管理的 Git overlay 更换仓库或指定分支时也一样。每次操作前仍需检查计划。
 
 `preset` 覆盖当前生效的目标，不包括将来新增的目标。旧授权即使仍可查看和撤销，也可能需要
 重新审阅。已停用的 `allow_app_hooks` 和 `allow_sys_code` 不再授予信任，请使用上面的信任命令。
@@ -144,7 +144,20 @@ DETAILED_VALUE = { value = "example", description = "供构建任务使用的示
 `shine.env.toml` 随即参与项目取值。
 
 将项目环境值写入 `[env]`。将 `secret_backend`、`age_recipients` 和 `gpg_recipients`
-写在 `[env]` 之前的顶层。预设来源、overlay、共享模板以及 `external_shell_mode`、
+写在 `[env]` 之前的顶层：
+
+```toml
+secret_backend = "age"
+age_recipients = ["age1qteammate..."]
+
+[proxy]
+disable = ["gh"]
+
+[env]
+API_URL = "https://staging.example.com"
+```
+
+预设来源、overlay、共享模板以及 `external_shell_mode`、
 `app_default_dest_root`、`self_install_dest` 等安装设置均使用用户配置。运行旧脚本前请先检查，
 即使在项目内，`shine preset link` 和 `shine preset unlink` 也会修改用户配置。
 
@@ -232,7 +245,7 @@ PROXY_HOST = { value = "127.0.0.1", description = "本地代理主机" }
 
 ## 工作区环境 {#workspace-环境}
 
-`shine.workspace.toml` 定义项目可用 mode、环境源文件和项目共享的加密接收者：
+`shine.workspace.toml` 定义项目可用模式（mode）、环境源文件和项目共享的加密接收者：
 
 ```toml
 version = 2
@@ -314,11 +327,23 @@ Shine 会发出警告，并使用本次读取的值运行命令。
 它只接受该字段，格式错误或未知字段会报错。此偏好只影响混合密文的解密选择，不授予密钥访问权限。
 SSH Secret Broker 使用解密机器的选择，不接受远端个人配置。全局 `secret_backend` 只接受 `gpg` 或 `age`。
 
-配置步骤和授权要求见[环境指南](../guides/environment.md)。
+配置步骤和授权要求见[加密密钥与项目工作区](../guides/secrets-and-workspaces.md)。
 
 ## 工作区文件组 {#workspace-文件组}
 
-工作区 version 3 支持 `file_groups.<名称>.files`，version 2 不支持。
+工作区 version 3 支持 `file_groups.<名称>.files`，version 2 不支持：
+
+```toml
+version = 3
+
+[env.encryption]
+backend = "age"
+age_recipients = ["age1qteammate..."]
+
+[[file_groups.signing.files]]
+source = "secrets/{mode}/signing.key.age"
+target = ".secrets/{mode}/signing.key"
+```
 
 | 配置 | 要求 |
 | --- | --- |
@@ -329,7 +354,7 @@ SSH Secret Broker 使用解密机器的选择，不接受远端个人配置。�
 | `env.files` | 声明文件组时可省略 |
 | 加密设置 | 共享 `[env.encryption]`，不提供按组或按环境覆盖 |
 
-封存、运行、导出、路径限制和明文清理步骤见[临时密钥文件](../guides/environment.md#workspace-secret-files)。
+封存、运行、导出、路径限制和明文清理步骤见[临时密钥文件](../guides/secrets-and-workspaces.md#workspace-secret-files)。
 
 ## 受管目录
 
@@ -343,6 +368,13 @@ SSH Secret Broker 使用解密机器的选择，不接受远端个人配置。�
 | `presets/` | 运行时预设，按 `app/`、`shell/`、`sys/` 分类 |
 | `overlay/` | Shine 管理的 Git overlay，应修改上游仓库而非这份副本 |
 
-Shine 还在这里保存安装记录和恢复文件。不要手工删除后再期望 Shine 重新识别旧安装，
+Shine 还在这里保存安装记录、恢复文件和写入锁（`config-write.lock`）。不要手工删除后再期望 Shine 重新识别旧安装，
 请使用对应的 `uninstall --dry-run` 和 `uninstall` 命令。旧服务残留的 `http/` 文件请按
 [HTTP 服务迁移步骤](../guides/upgrading.md#清理旧版本的本地-http-服务)处理。
+
+### 并发写入与锁文件
+
+即使只运行 `shine init` 或修改项目 Env，Shine 也需要获取所选配置目录（默认 `~/.shine/`）中的 `config-write.lock`。
+如果等待 30 秒超时，请等其他操作结束再重试，不要手动删除锁文件。升级或降级前请等待所有写入完成，
+并发修改同一项目时使用同一版本和配置目录。若 Git 提示存在 `.shine.env.toml.shine.lock` 等旧锁文件，
+请先核实来源再决定是否清理。

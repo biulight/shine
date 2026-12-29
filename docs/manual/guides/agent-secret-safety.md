@@ -1,6 +1,6 @@
 ---
 title: Protect environment secrets when using AI agents
-sidebar_position: 5
+sidebar_position: 7
 ---
 
 # Protect environment secrets when using AI agents
@@ -32,12 +32,12 @@ shine env workspace init --from-dotenv --secret DATABASE_URL
 This generates `shine.workspace.toml` and corresponding sources, such as `.env.shine.toml` from
 `.env`. Initialization only imports values: keys selected with `--secret` are still plaintext in
 `[secret]` until sealed, and unselected keys remain plaintext in `[plain]`. Review the classification
-before continuing. See [initialize a workspace from dotenv](./environment.md#initialize-a-workspace-from-dotenv)
+before continuing. See [initialize a workspace from dotenv](./secrets-and-workspaces.md#initialize-a-workspace-from-dotenv)
 for supported inputs and mode selection. If there are no `.env` files, follow
-[layered project environments](./environment.md#use-layered-project-environments) to create the
+[layered project environments](./secrets-and-workspaces.md#use-layered-project-environments) to create the
 workspace and sources manually.
 
-Next, follow [use age identities](./environment.md#use-age-identities) to install the dependencies,
+Next, follow [use age identities](./secrets-and-workspaces.md#use-age-identities) to install the dependencies,
 set up your local identity, and configure the backend and recipients. Then seal the sources and
 verify your project command through Shine:
 
@@ -56,7 +56,7 @@ You can commit `shine.workspace.toml` and shared sources after confirming that s
 sealed and none remain in `[plain]`. Keep identities, unsealed plaintext, and personal override
 files out of commits; ignore `.env.local.shine.toml` and `.env.*.local.shine.toml`. For later changes,
 edit the relevant source and seal it again; initialization does not need to be repeated. If another
-tool requires dotenv, see [export a workspace to dotenv](./environment.md#export-a-workspace-to-dotenv),
+tool requires dotenv, see [export a workspace to dotenv](./secrets-and-workspaces.md#export-a-workspace-to-dotenv),
 including how to handle plaintext produced by `--include-secrets`.
 
 ## What Shine environment protection covers
@@ -85,7 +85,7 @@ With the `age` backend, `age_recipients = ["age1..."]` identifies who can decryp
 may live in `~/.shine/config.toml`; a project team's shared recipient list belongs in
 `[env.encryption]` in the commit-ready `shine.workspace.toml`.
 
-Before combining a device and a backup recipient, [test independent recovery](./environment.md#test-age-recipients) with a non-sensitive sample.
+Before combining a device and a backup recipient, [test independent recovery](./secrets-and-workspaces.md#test-age-recipients) with a non-sensitive sample.
 
 The following example belongs in the local `~/.shine/config.toml`:
 
@@ -147,18 +147,18 @@ shine env secret identity init
 shine env secret identity list
 ```
 
-First [test the combination](./environment.md#test-age-recipients) of the new `age1...`
+First [test the combination](./secrets-and-workspaces.md#test-age-recipients) of the new `age1...`
 recipient and the macOS Touch ID recipients. Once it works, update `age_recipients` in
 the actual workspace and reseal existing payloads on a machine that can decrypt them.
 Editing the list alone does not update ciphertext.
-Follow [Add recipients to existing workspace secrets](./environment.md#add-recipients-to-existing-workspace-secrets)
+Follow [Add recipients to existing workspace secrets](./secrets-and-workspaces.md#add-recipients-to-existing-workspace-secrets)
 before sharing the updated files with the new member.
 
 Windows and macOS users can also experiment with [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone)
 to authorize decryption with biometrics on their phone. The plugin offers a limited technical Beta with Windows/macOS source installation;
 macOS remains experimental. Use only synthetic or disposable data and configure
 an independent recovery key before using it. For supported devices, usage limitations, and setup
-instructions, see [experiment with phone authorization on Windows and macOS](./environment.md#experiment-with-phone-authorization-on-windows).
+instructions, see [experiment with phone authorization on Windows and macOS](./secrets-and-workspaces.md#experiment-with-phone-authorization-on-windows).
 
 When using a normal age identity, protect the identity file and user-directory permissions.
 If your team requires hardware keys, use its approved setup and confirm that each member has a

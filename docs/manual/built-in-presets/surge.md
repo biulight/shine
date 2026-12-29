@@ -43,7 +43,7 @@ SURGE_SUBSCRIPTION_URL = "https://provider.example/subscription?..."
 ```
 
 Use your provider's URI/Base64 link for either URL variable. Shine imports compatible `ss://`,
-`vmess://`, and `trojan://` nodes. Trojan supports TCP and WebSocket.
+`vmess://`, and `trojan://` nodes (TCP and WebSocket; `vless://` nodes are skipped).
 
 ### Use the wGetCloud cache offline
 
@@ -68,8 +68,9 @@ for `app/surge` and keep the copies you want to customize. Edit the files in the
 
 - `local-proxies.conf` adds your own [proxies](https://manual.nssurge.com/policies/overview.html).
 - `local-proxy-groups.conf` defines your own [policy groups](https://manual.nssurge.com/policy-groups/policy-including.html).
-  To combine nodes from the two subscription groups in one group, use
-  `include-other-group="Subscription,WgetCloud"` in that group once both sources are set up.
+  Note that the bundled file defines `Subscription` and `WgetCloud` groups by default even if you skip optional subscriptions.
+  To combine nodes from both subscription groups in one group, use
+  `include-other-group="Subscription,WgetCloud"` once both sources are set up.
 - `local-rules.conf` adds [routing rules](https://manual.nssurge.com/rules/overview.html) that
   Surge checks before the provider's rules.
 - `shine-general.sgmodule` adds [General settings through a Surge module](https://manual.nssurge.com/profile/module.html).
@@ -108,11 +109,12 @@ trying again.
 
 ## Refresh subscriptions
 
-Use the command for the source you configured. Routine `update` and `upgrade` skip these subscriptions.
+Use the preset source path for the subscription you configured (or run `shine app refresh surge`
+to refresh all installed subscriptions). Routine `update` and `upgrade` skip these subscriptions.
 
 ```bash
 shine app refresh surge subscription-proxies.conf
-shine app refresh surge sub/wget-cloud-proxies.conf
+shine app refresh surge sub/wget-cloud-proxies.conf   # source path inside the preset
 ```
 
 Run `shine app install surge` before the first refresh of a source you add later. A successful
@@ -137,7 +139,14 @@ shine app artifact remove surge
 This removes the Shine references from the profile, disables `shine-general`, and reloads Surge.
 Keep the module file in place until removal succeeds so Surge can clear its enabled state. If
 you already deleted the module, restore the file and run remove again. To delete the installed
-files as well, see [App uninstall](../guides/app-presets.md#uninstall-and-restore).
+files as well, preview and uninstall the preset:
+
+```bash
+shine app uninstall surge --dry-run
+shine app uninstall surge
+```
+
+See [App uninstall](../guides/app-presets.md#uninstall-and-restore) for backup and conflict behavior.
 
 If apply or remove fails or is interrupted, some changes may already be in effect. Fix the
 reported issue and retry the same command. If Shine reports broken legacy proxy-group markers,

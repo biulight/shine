@@ -1,6 +1,6 @@
 ---
 title: 从 Shine 1.x 升级
-sidebar_position: 11
+sidebar_position: 14
 ---
 
 # 从 Shine 1.x 升级
@@ -23,9 +23,9 @@ shine self upgrade --channel stable
 
 安装 3.0 后，变更前先运行 `shine state check`，按[恢复说明](../reference/commands.md#维护提醒)处理未完成的操作。
 
-## 在变更前审阅 Plan
+## 在变更前审阅计划
 
-安装、升级、卸载、generator 刷新、artifact 和受管 Sys 操作现在都会在改动前显示 Plan。
+安装、升级、卸载、generator 刷新、artifact 和受管 Sys 操作现在都会在改动前显示计划。
 交互式确认默认为 **No**。审阅其中的操作、权限和阻止执行的问题后再确认，或在有人值守的
 自动化中使用 `--yes`：
 
@@ -34,7 +34,7 @@ shine upgrade app/<CATEGORY>
 shine upgrade app/<CATEGORY> --yes
 ```
 
-`--yes` 只跳过确认提示，Plan 展示、权限检查和执行前的最终校验仍会进行。
+`--yes` 只跳过确认提示，计划展示、权限检查和执行前的最终校验仍会进行。
 
 ## 重新建立外部代码信任
 
@@ -59,7 +59,7 @@ Shell 的 live 模式必须使用这种授权。详见[自定义预设](./custom
 
 如果维护自定义 hook 或生成脚本，请将旧的字符串 `env` 列表转换为结构化输入，声明 `source`、
 可选的 `target` 和 `sensitivity`。脚本只会收到已声明的配置输入，不会继承未声明的环境值。
-转换步骤见[声明运行时环境输入](./custom-presets.md#声明运行时环境输入)。
+转换步骤见[声明运行时环境输入](./author-presets.md#声明运行时环境输入)。
 
 ## Sys profile 与状态迁移
 
@@ -110,7 +110,7 @@ shine preset migrate --yes
 ```
 
 也可以传入仓库、类别目录或 `shine.toml`。确认前请审阅差异。迁移会备份并更新元数据，不修改
-脚本、数据文件、环境值、已安装资源或信任。Git 管理的 overlay 应在上游 checkout 中迁移并验证，
+脚本、数据文件、环境值、已安装资源或信任。Shine 管理的 Git overlay 应在上游工作副本中迁移并验证，
 提交、推送后，再在各设备上运行 `shine preset pull`。
 
 如果报告预设不兼容，请先修复报告中的问题，再升级已安装预设。
@@ -124,7 +124,7 @@ shine preset lint <PATH> --deny-warnings
 ```
 
 处理所有错误后，再按上文审阅并重新授权外部代码。权限声明本身不代表授权。
-更多编写与验证步骤见[自定义预设](./custom-presets.md)。
+更多编写与验证步骤见[编写与发布预设](./author-presets.md)。
 
 请在 [Shine issue tracker](https://github.com/biulight/shine/issues) 反馈升级兼容问题，附上
 操作计划和平台信息，但不要包含密钥或私有文件内容。

@@ -5,7 +5,7 @@ sidebar_position: 2
 
 # Claude Code launcher
 
-The `agent` preset provides `ccenv` to launch Claude Code with a selected provider:
+The `agent` preset provides `ccenv` on **macOS, Linux, and Windows** to launch Claude Code with a selected provider:
 
 - Store credentials encrypted with Shine, then decrypt and pass them to Claude Code at launch, avoiding long-term plaintext keys in shell startup files or provider configuration.
 - Switch the provider's service address and model settings together.
@@ -13,8 +13,8 @@ The `agent` preset provides `ccenv` to launch Claude Code with a selected provid
 
 ## Prepare an encrypted credential
 
-Install Bun, Shine, and Claude Code. Configure a [GPG](../guides/environment.md#encrypt-values-with-gpg)
-or [age](../guides/environment.md#use-age-identities) backend before encrypting credentials.
+Install Bun, Shine, and Claude Code. Configure a [GPG](../guides/secrets-and-workspaces.md#encrypt-values-with-gpg)
+or [age](../guides/secrets-and-workspaces.md#use-age-identities) backend before encrypting credentials.
 The bundled choices use these keys:
 
 | Provider | Credential | Encrypted Shine variable |
@@ -23,16 +23,21 @@ The bundled choices use these keys:
 | DeepSeek | DeepSeek API Key | `DEEPSEEK_API_KEY_SECRET` |
 | Qwen | Qwen API Key | `QWEN_API_KEY_SECRET` |
 
-For a personal key, use `--global` even inside a project. To avoid storing plaintext in Shine,
-pass a new key on stdin. Shine reads raw bytes until EOF and keeps newlines. Avoid trailing
-newlines and keep real keys out of shell history.
+The bundled menu also includes a disabled `glm5` placeholder entry; check or override the bundled
+model names in [`cc.providers.toml`](#customize-providers) if your provider expects different IDs.
+
+For a personal key, use `--global` even inside a project. On macOS or Linux, you can pass a new
+key on stdin without storing plaintext in Shine first. Shine reads raw bytes until EOF and keeps
+newlines—avoid trailing newlines and keep real keys out of shell history:
 
 ```bash
 printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --global --set DEEPSEEK_API_KEY_SECRET
 ```
 
-If you already store `DEEPSEEK_API_KEY` in your user settings, encrypt that entry directly.
-For a key stored in the project, use `--project` in place of `--global` after checking the project recipients.
+On Windows PowerShell (which appends a newline when piping strings to native commands), or if you
+already store `DEEPSEEK_API_KEY` in your private user `shine.env.toml`, encrypt that entry directly
+instead. For a key stored in the project, use `--project` in place of `--global` after checking the
+project recipients:
 
 ```bash
 shine env secret encrypt --global --from DEEPSEEK_API_KEY
@@ -63,7 +68,8 @@ Open a new shell and run:
 ccenv
 ```
 
-Choose the provider whose credential you prepared; pressing Enter selects Codex. `ccenv` decrypts
+Choose the provider whose credential you prepared (enter its menu number or provider ID; pressing
+Enter selects Codex). `ccenv` decrypts
 the selected credential and starts Claude Code without a separate `decrypt` or `export` command.
 Complete any PIN, touch, or other authorization requested by your configured decryption backend.
 
@@ -73,7 +79,7 @@ Claude arguments are forwarded unchanged. For a one-shot prompt, for example:
 ccenv --print "hello"
 ```
 
-The provider prompt still appears. Leading `-r` and `--run` are launcher compatibility options;
+The provider prompt still appears. Leading `-r` and `--run` are consumed by `ccenv` itself;
 to pass one through to Claude instead, insert `--` first:
 
 ```bash
@@ -109,8 +115,8 @@ Store the encrypted credential in `DEEPSEEK_API_KEY_SECRET` as described above; 
 value in this file. To add another provider, add a `[[providers]]` entry with its own `[providers.env]`
 and a unique `id`.
 
-After linking the overlay, install as above for first use. For an existing installation in the
-default snapshot mode, apply the new configuration with:
+After linking the overlay, install as above for first use. For an existing installation, apply the
+updated configuration with:
 
 ```bash
 shine update shell/agent

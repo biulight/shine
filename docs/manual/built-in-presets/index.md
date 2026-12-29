@@ -11,9 +11,10 @@ You can choose or customize them as needed.
 
 | Preset kind | Browse & inspect | Preview & install | Uninstall |
 | --- | --- | --- | --- |
-| Shell | `shine shell list` / `shine info shell/<name>` | `shine shell install <name>` (shows the full plan and defaults to No) | `shine shell uninstall <name> --dry-run` |
+| Shell | `shine shell list` / `shine shell info <name>` | `shine shell install <name>` (shows the full plan before writing; defaults to No) | `shine shell uninstall <name> --dry-run` |
 | Application | `shine app list` / `shine app info <name>` | `shine app install <name> --dry-run`, then remove `--dry-run` | `shine app uninstall <name> --dry-run` |
-| System | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run` (or `shine sys apply <item> --dry-run`) | `shine sys uninstall <item> --dry-run` (managed settings only) |
+| System (tools) | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run`, then remove `--dry-run` | `shine sys profile disable <item>` (disable shell integration; remove software via its package manager) |
+| System (managed settings) | `shine sys list` / `shine sys info <item>` | `shine sys apply <item> --dry-run`, then remove `--dry-run` | `shine sys uninstall <item> --dry-run` |
 
 ## Shell presets
 
@@ -43,15 +44,15 @@ These presets provide application configuration; install the applications separa
 | --- | --- |
 | `archey4` | `~/.config/archey4` (macOS/Linux). Host, CPU, memory, disk, and network summary layout. |
 | [`clash-verge`](./clash-verge.md) | Local proxies, groups, and rules alongside a subscription. Requires Bun; customize the inactive example and connect it to the subscription editors. |
-| `docker-desktop` | `~/AppData/Roaming/Docker/settings-store.json` (Windows only). Uses `PROXY_HOST` and `HTTP_PROXY_PORT`; replaces the `proxy` and `containersProxy` sections while preserving other keys. Restart Docker Desktop. |
-| `docker-engine` | `/etc/docker/daemon.json` (Unix, requires admin) or `~/.docker/daemon.json` (Windows). Uses `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY`; replaces the entire `daemon.json` (review existing settings first; macOS Docker Desktop users should normally configure proxy settings inside Docker Desktop). Restart the daemon. |
-| `fastfetch` | `~/.config/fastfetch`. Hardware, OS, network, and appearance summary layout. |
-| `ghostty` | `~/.config/ghostty` (macOS/Linux). Light/dark appearance (optional `GHOSTTY_BG_LIGHT` / `GHOSTTY_BG_DARK`) and split-navigation bindings (`Ctrl + H/J/K/L`). |
-| `git` | `~/.gitconfig`. Status, branch, and graph-log aliases with portable Git defaults (rebase on pull, push current branch). |
-| `JetBrains` | `~/.ideavimrc`. IdeaVim editing and pane-navigation mappings. Enable the IdeaVim plugin. |
-| `starship` | `~/.config/starship.toml`. Prompt settings for time, Git information, and command outcome. Enable Starship in your shell. |
+| `docker-desktop` | `~/AppData/Roaming/Docker/settings-store.json` (Windows only). Uses `PROXY_HOST` and `HTTP_PROXY_PORT` (defaults to `127.0.0.1:6152`); replaces the `proxy` and `containersProxy` sections while preserving other keys. Restart Docker Desktop. |
+| `docker-engine` | `/etc/docker/daemon.json` (Unix) or `~/.docker/daemon.json` (Windows); requests administrator access on all platforms. Uses `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY` (defaults to `127.0.0.1:6152`); replaces the entire `daemon.json` (review existing settings first; macOS Docker Desktop users should normally configure proxy settings inside Docker Desktop). Restart the daemon. |
+| `fastfetch` | `~/.config/fastfetch`. Hardware, OS, network, and appearance summary layout (requires a Nerd Font for icons). |
+| `ghostty` | `~/.config/ghostty` (macOS/Linux). Light/dark appearance (optional `GHOSTTY_BG_LIGHT` / `GHOSTTY_BG_DARK`), `JetBrains Mono Nerd Font`, global quick-terminal hotkey ``Ctrl+` ``, and split-navigation bindings (`Ctrl + H/J/K/L`; unbinds `Cmd+[` / `Cmd+]` on macOS). |
+| `git` | `~/.gitconfig`. Status, branch, and graph-log aliases with portable Git defaults (`core.editor = vim`, rebase on pull, push current branch). **Backs up and replaces your `~/.gitconfig`**, so restore your `user.name`, `user.email`, and credential settings (or customize via an overlay) before committing. |
+| `JetBrains` | `~/.ideavimrc`. Opinionated IdeaVim editing and pane-navigation mappings with Chinese Which-Key menus (`jk` → `<ESC>`, `H/J/K/L` remaps). Requires IdeaVim plus optional plugins (Which-Key, AceJump, Translation, EasyMotion, Sneak). |
+| `starship` | `~/.config/starship.toml`. Prompt settings for time, Git information, and command outcome (requires a Nerd Font). Enable Starship in your shell. |
 | [`surge`](./surge.md) | Local proxies, policy groups, and rules; optional URI subscriptions. macOS; requires Bun and running Surge with CLI module support. Customize the local configuration before applying. |
-| `vim` | `~/.vim`. Editing, search, indentation, and key mappings, with a machine-specific override file. Run `shine info app/vim` to inspect files and review theme/plugin requirements. |
+| `vim` | `~/.vim`. Opinionated Vim setup (500+ lines; remaps `s`/`Q`/`S`/`J`/`K` and treats `*.md` as `vimwiki`) with a machine-specific override file. Requires `vim-plug` and the `solarized` colorscheme—run `shine info app/vim` to inspect before installing. |
 
 ## System presets
 

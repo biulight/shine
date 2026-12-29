@@ -1,6 +1,6 @@
 ---
 title: 管理 Shell 预设
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # 管理 Shell 预设
@@ -33,7 +33,7 @@ Shell 预设可为 Bash、Zsh 和 PowerShell 等安装命令。有些命令还�
 Shell 命令以你的权限运行，没有沙箱隔离。外部预设与 overlay 中的代码需要审阅和授权：
 交互确认可以只批准本次操作；自动化中使用 `--yes` 前须已有信任授权。
 该选项只跳过提示，不会跳过安全检查，且不能与 `--dry-run` 同用。
-具体授权步骤见[自定义预设](./custom-presets.md#声明权限)。
+具体授权步骤见[授权外部代码](./custom-presets.md#授权外部代码)。
 
 安装后打开新终端。要为 Bash、Zsh 或 PowerShell 注册 Shine 命令补全，请运行以下命令。
 在 Unix 上先检查 `SHELL` 是否指向目标 Shell，尤其是在另一个 Shell 里启动 Bash 时。
@@ -41,24 +41,6 @@ Shell 命令以你的权限运行，没有沙箱隔离。外部预设与 overlay
 ```bash
 shine completions install
 ```
-
-## 更新 Shine 后刷新命令和补全 {#refresh-shell-integration}
-
-仅更新程序不会刷新已安装的启动器或当前会话中的函数。使用自定义运行时时，
-升级命令或安装补全时请在 `shine` 后加上 `--config-dir <DIR>`，指定原安装目录。
-
-- **macOS Bash 3.2**。如果能运行 Shine 但补全失效，重新运行 `shine completions install`，
-  打开加载了 `~/.bashrc` 的新 Bash 会话。用 `complete -p shine` 核对注册，再输入
-  `shine compl` 并按 Tab。
-- **Fish**。如果 Live 命令需要加载到当前会话，确认 `SHELL` 指向 Fish，运行
-  `shine upgrade shell/<CATEGORY>/<COMMAND>`，审阅并确认计划后，在新会话里试用该函数。
-  Fish 不支持自动注册 Shine 补全。
-- **Windows**。如果运行时目录、脚本路径（包括外部 Live 来源）、分类名或命令名
-  包含非 ASCII 字符，请用
-  `shine upgrade shell/<CATEGORY>` 刷新受影响的 Bun 启动器，审阅计划后再确认。
-  旧 PowerShell 启动文件仍无法加载受管脚本时，运行 `shine completions install` 刷新受管加载块。
-  分别在新开的 CMD 和加载了启动文件的 PowerShell 会话中验证命令。
-  如果 Shine 提示加载块已被修改，先核对并保留个人修改。
 
 ## 修复安装
 
@@ -85,7 +67,7 @@ shine shell install proxy --replace-managed
 ## 安装、升级或卸载中断后怎么办 {#恢复中断的-shell-事务}
 
 若另一项 Shell 操作仍在运行，请等待它结束。如果 Shine 提示已审阅的变更发生变化，
-请重新审阅 Plan 后再重试。
+请重新审阅计划后再重试。
 
 如果 Shell 预设操作意外中断，Shine 可能会暂停后续修改操作，并提示先执行恢复：
 
@@ -115,8 +97,20 @@ shine shell recover
 在内部 Shell 缓存中，Shine 仅清理与安装记录和内置预设核对一致且未经修改的脚本。
 修改过的脚本、额外文件和无法核实的副本（包括外部预设快照）会保留。请先用 `shine shell uninstall --dry-run` 核对范围。
 
-卸载和恢复不需要先授权被移除的代码。旧脚本若仍使用 `--purge`，请按
-[升级与迁移](./upgrading.md#upgrade-to-shine-26)移除该选项。
+卸载和恢复不需要先授权被移除的代码。
+
+## 更新 Shine 后刷新命令和补全 {#refresh-shell-integration}
+
+仅更新程序不会刷新已安装的启动器或当前会话中的函数。使用自定义配置目录（`--config-dir <DIR>`）时，
+升级命令或安装补全时请在 `shine` 后紧跟 `--config-dir <DIR>`。
+
+- **macOS Bash 3.2：** 如果能运行 Shine 但补全失效，重新运行 `shine completions install`，
+  打开加载了 `~/.bashrc` 的新 Bash 会话，用 `complete -p shine` 核对并按 Tab 测试 `shine compl`。
+- **Fish：** 如果 `live` 命令需要加载到当前会话，确认 `SHELL` 指向 Fish，运行
+  `shine upgrade shell/<CATEGORY>/<COMMAND>` 并在新会话中验证。Fish 不支持自动注册 Shine 补全。
+- **Windows：** 如果配置目录、脚本路径、类别名或命令名包含非 ASCII 字符，运行
+  `shine upgrade shell/<CATEGORY>` 刷新受影响的 Bun 启动器。若旧 PowerShell 启动文件无法加载受管配置，
+  运行 `shine completions install` 刷新 `# >>> shine >>>` 加载块（若提示已手动修改，请先核对并保留个人修改）。
 
 ## 更新外部预设
 
@@ -144,4 +138,4 @@ live 模式会在下次调用时直接使用修改后的来源，需要 `--devel
 可选命令及其前置条件见[内置 Shell 预设](../built-in-presets/index.md#shell-预设)。
 `shine shell list` 只显示当前平台可用条目。
 
-用 Bun 编写跨平台预设的方法见[可选运行时的 Shell 入口](./custom-presets.md#可选运行时的-shell-入口)。
+用 Bun 编写跨平台预设的方法见[可选运行时的 Shell 入口](./author-presets.md#可选运行时的-shell-入口)。

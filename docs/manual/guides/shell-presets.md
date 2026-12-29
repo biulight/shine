@@ -1,6 +1,6 @@
 ---
 title: Manage shell presets
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # Manage shell presets
@@ -35,7 +35,7 @@ Shell commands run with your permissions without sandbox isolation. Review and a
 or overlay code before using it. Interactive confirmation can approve one operation; automation
 with `--yes` requires an existing trust grant. This option skips only the prompt, keeps safety
 checks, and cannot be combined with `--dry-run`. See
-[Custom presets](./custom-presets.md#declare-permissions) for authorization steps.
+[Authorize external code](./custom-presets.md#authorize-external-code) for authorization steps.
 
 Open a new terminal after installation. To register Shine completions for Bash, Zsh
 or PowerShell, run the command below. On Unix, check that `SHELL` identifies the
@@ -44,26 +44,6 @@ intended shell first, especially if you started Bash inside another shell.
 ```bash
 shine completions install
 ```
-
-## Refresh commands and completions after updating Shine {#refresh-shell-integration}
-
-Updating Shine alone leaves installed launchers and functions in the current session
-unchanged. For a custom runtime, put `--config-dir <DIR>` immediately after `shine`
-when upgrading commands or installing completions.
-
-- **macOS Bash 3.2**. If Shine runs but completion fails, rerun `shine completions install`.
-  Open a new Bash session that loads `~/.bashrc`. Check registration with
-  `complete -p shine`, then type `shine compl` and press Tab.
-- **Fish**. For a Live command that needs to be sourced, check that `SHELL` points to Fish.
-  Run `shine upgrade shell/<CATEGORY>/<COMMAND>` and review the plan before confirming.
-  Try the function in a new session. Automatic Shine completion registration is unavailable in Fish.
-- **Windows**. If the runtime directory, script path (including an external Live source),
-  category name or command name contains non-ASCII characters, run
-  `shine upgrade shell/<CATEGORY>` for affected Bun launchers. Review the plan before
-  confirming. If an older PowerShell startup file still fails to load the managed profile,
-  run `shine completions install` to refresh its loader. Check the command in fresh CMD and
-  PowerShell sessions with the PowerShell profile loaded. If Shine reports an edited
-  startup block, review and preserve your changes first.
 
 ## Repair an installation
 
@@ -130,8 +110,23 @@ managed startup configuration. In the internal Shell cache, Shine removes only u
 scripts it can verify against installation records and the built-in presets. Edited scripts,
 extra files and unverified copies remain, including unverified external snapshots. Check the scope with `shine shell uninstall --dry-run` first.
 
-Uninstall and recovery do not require trust in the code being removed. If an old script still uses
-`--purge`, remove it as described in [Upgrades and migration](./upgrading.md#upgrade-to-shine-26).
+Uninstall and recovery do not require trust in the code being removed.
+
+## Refresh commands and completions after updating Shine {#refresh-shell-integration}
+
+Updating Shine alone leaves installed launchers and functions in the current session
+unchanged. If you use a custom Shine configuration directory (`--config-dir <DIR>`),
+put `--config-dir <DIR>` immediately after `shine` when upgrading commands or installing completions.
+
+- **macOS Bash 3.2:** if Shine runs but completion fails, rerun `shine completions install`,
+  open a new Bash session loading `~/.bashrc`, verify `complete -p shine`, and test `shine compl` + Tab.
+- **Fish:** for a `live` command that needs to be sourced, confirm `SHELL` points to Fish,
+  run `shine upgrade shell/<CATEGORY>/<COMMAND>`, and try the function in a new session.
+  Automatic Shine completion registration is unavailable in Fish.
+- **Windows:** if your Shine configuration directory, script path, category name, or command name
+  contains non-ASCII characters, run `shine upgrade shell/<CATEGORY>` to refresh affected Bun launchers.
+  If an older PowerShell startup file fails to load the managed profile, run `shine completions install`
+  to refresh the `# >>> shine >>>` startup block (review and preserve any personal edits if Shine reports it was edited).
 
 ## Update external presets
 
@@ -163,4 +158,4 @@ Browse the [built-in Shell presets](../built-in-presets/index.md#shell-presets) 
 and their prerequisites. `shine shell list` shows entries available on the current platform.
 
 To write a cross-platform command preset with Bun, see
-[Shell entries with an optional runtime](./custom-presets.md#shell-entries-with-an-optional-runtime).
+[Shell entries with an optional runtime](./author-presets.md#shell-entries-with-an-optional-runtime).

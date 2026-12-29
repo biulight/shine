@@ -30,7 +30,7 @@ shine info shell/utils
 
 ### Shine 副本更新失败 {#copy-update-failed}
 
-如果提示托管镜像只读，请检查当前运行的程序和用户 `config.toml` 中的 `self_install_dest`。
+如果提示 Shine 管理的镜像只读，请检查当前运行的程序和用户 `config.toml` 中的 `self_install_dest`。
 从镜像外运行 Shine。如果记录的目标指向镜像，请用 `shine self install --dest <PATH>`
 登记镜像外的另一个可执行文件路径，再重试 `shine self upgrade`。
 
@@ -42,9 +42,9 @@ shine info shell/utils
 
 本节仅针对**卸载 Shine 程序本体**（`shine self uninstall`）。如果是卸载某个应用或 Shell 预设时因本地修改被拦截，请查看[应用配置显示为用户修改](#应用配置显示为用户修改)，或先运行 `shine <app|shell> uninstall <CATEGORY> --dry-run`。
 
-如果 `shine self uninstall` 需要从另一个副本完成卸载，请手动将可执行文件复制到托管预设镜像外的临时位置。不要用 `shine self install` 创建临时副本。
+如果 `shine self uninstall` 需要从另一个副本完成卸载，请手动将可执行文件复制到 Shine 管理的预设镜像外的临时位置。不要用 `shine self install` 创建临时副本。
 
-- **程序位于托管镜像内。** 用 `shine self uninstall --dry-run` 核对路径。如果目录链接发生了变化，请恢复原来的指向。如果程序本身位于镜像内，只将已核实的程序副本移出镜像后再重试。
+- **程序位于 Shine 管理的镜像内。** 用 `shine self uninstall --dry-run` 核对路径。如果目录链接发生了变化，请恢复原来的指向。如果程序本身位于镜像内，只将已核实的程序副本移出镜像后再重试。
 - **macOS 或 Linux 提示程序受保护。** 保存副本后，请管理员删除提示中列出的可执行文件。
 - **Windows 提示程序正在运行。** 关闭所有使用该可执行文件的实例。
 

@@ -91,7 +91,7 @@ shine env delete DEMO_GREETING
 ```
 
 To encrypt real API keys and secrets so they are decrypted only on demand, see
-[Manage environment variables and secrets](./guides/environment.md).
+[Encrypt secrets and project workspaces](./guides/secrets-and-workspaces.md).
 
 ## 4. Preview a safe uninstall
 
@@ -112,5 +112,5 @@ Choose the workflow that matches what you need:
 - manage [application configuration](./guides/app-presets.md), such as Ghostty, Surge, or Clash Verge Rev;
 - [protect secrets during AI-assisted development](./guides/agent-secret-safety.md);
 - install tools and shell integration with [system initialization](./guides/system-init.md);
-- save [repeatable tasks](./guides/tasks-and-serve.md) or use [SSH file transfer and secret brokering](./guides/ssh-transfer.md); or
-- turn your own scripts or configs into a [custom preset](./guides/custom-presets.md).
+- save [repeatable tasks](./guides/tasks-and-serve.md) or use [SSH file transfer](./guides/ssh-transfer.md) and [SSH Secret Broker](./guides/ssh-secret-broker.md); or
+- customize built-in presets with an [overlay](./guides/custom-presets.md) or [author your own preset](./guides/author-presets.md).

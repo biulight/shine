@@ -1,6 +1,6 @@
 ---
 title: Initialize and manage a system
-sidebar_position: 3
+sidebar_position: 1
 ---
 
 # Initialize and manage a system
@@ -8,6 +8,11 @@ sidebar_position: 3
 Use system presets to install selected development tools on macOS, Ubuntu, Arch Linux, or Windows
 and enable their shell integration. Shine can also manage system settings such as private DNS separately.
 Ongoing software updates remain the responsibility of the package manager or upstream tool.
+
+:::info What this changes & how to undo
+- **What Shine changes:** `sys init` updates your shell startup file (`~/.zshrc`, `~/.bashrc`, or PowerShell profile); `sys bootstrap` installs tools via your OS package manager and enables their shell integration; `sys apply` writes reversible OS settings (such as `split-dns`, requesting admin access when needed).
+- **How to undo:** disable tool integration with `shine sys profile disable <ITEM>` (remove software with its OS package manager), or revert managed OS settings with `shine sys uninstall <ITEM> --dry-run`.
+:::
 
 ## How the `shine sys` commands fit together
 
@@ -40,7 +45,7 @@ On Linux, switching between Bash and Zsh moves Shine's Sys configuration loading
 shell. If you manage multiple Shine configurations, set `SHINE_CONFIG_DIR` consistently for
 `shine sys init` and subsequent `shine sys profile` commands (integrations enabled only in a
 previous configuration drop out of shell startup). For external presets, review the code using the
-[authorization instructions](./custom-presets.md#declare-permissions) before applying.
+[authorization instructions](./custom-presets.md#authorize-external-code) before applying.
 
 ## Inspect before installing {#inspect-before-applying}
 
@@ -107,8 +112,8 @@ shine sys status
 This shows the latest saved result for each item, possibly from different runs. It does not check
 whether software is still installed or whether the current system configuration matches.
 
-Software-specific steps, including Atuin history import, are in
-[Ubuntu installation notes](../built-in-presets/system-bootstrap.md#ubuntu-installation-notes).
+Software-specific steps, including Atuin history import and ZeroTier setup, are in
+[Post-install notes](../built-in-presets/system-bootstrap.md#post-install-notes).
 
 ## Use a download proxy
 

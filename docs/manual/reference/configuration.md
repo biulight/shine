@@ -8,8 +8,9 @@ sidebar_position: 2
 Shine stores global configuration and state under `~/.shine/` and creates `config.toml` when needed.
 On Unix, when `SUDO_USER` identifies the invoking user, home-relative paths use that user's home.
 
-For setup instructions, see [environment variables and secrets](../guides/environment.md) or
-[custom presets](../guides/custom-presets.md). Category-level `shine.toml` fields are in
+For setup instructions, see [Manage environment variables and command wrappers](../guides/environment.md),
+[Encrypt secrets and project workspaces](../guides/secrets-and-workspaces.md), or
+[Customize presets with overlays](../guides/custom-presets.md). Category-level `shine.toml` fields are in
 [Preset authoring schema](./preset-configuration.md).
 
 ## Which configuration file do I edit?
@@ -24,25 +25,11 @@ For setup instructions, see [environment variables and secrets](../guides/enviro
 | `shine.config.local.toml` | Project root (machine-local) | Personal `hybrid_decrypt_backend` override next to a workspace | Never (gitignore) |
 | `<category>/shine.toml` | Preset author | Metadata for a custom App, Shell, or Sys preset ([schema](./preset-configuration.md)) | Yes |
 
-### Writing configuration safely
-
-Even for `shine init` and project Env edits, Shine needs write access to
-`config-write.lock` in the selected runtime directory (default `~/.shine/`).
-On first use, `shine init` can create that directory and lock without creating a global
-`config.toml`. The lock file stays in place after the command exits. If the wait times
-out after 30 seconds, let the other operation finish and retry. Do not delete the lock.
-
-Finish all Shine writes before upgrading or downgrading. Use one version and one runtime
-for concurrent edits to a project. Finish manual edits or Git operations first. If Git reports an
-unexpected file such as `.shine.env.toml.shine.lock`, check its origin before removing it.
-Shine leaves these older locks in place. A runtime inside a Git working tree can still
-make the tree appear dirty.
-
 ## Common global fields
 
 Add only the settings you need to `~/.shine/config.toml`, replacing example paths and recipients.
 Keep secret values encrypted rather than placing them directly in `[env]`.
-If using a device with a backup recipient, [test the age recipient combination](../guides/environment.md#test-age-recipients) first.
+If using a device with a backup recipient, [test the age recipient combination](../guides/secrets-and-workspaces.md#test-age-recipients) first.
 
 ```toml
 presets_dir = "~/dotfiles/shine-presets"
@@ -78,6 +65,7 @@ API_URL = { value = "https://api.example.com", description = "API endpoint" }
 | `presets_overlay_git` | Git overlay URL managed under `~/.shine/overlay/`; global configuration only |
 | `presets_overlay_git_branch` | Tracked overlay branch; omit for the remote default branch |
 | `app_default_dest_root` | Default root for legacy application presets without a destination |
+| `self_install_dest` | Additional Shine executable path kept in sync by `shine self upgrade` (managed via `shine self install --dest`) |
 | `sync_terminal_theme` | Automatic terminal theme synchronization in managed Unix profiles; defaults on and is global-only |
 | `gpg_recipients` | Default GPG recipients for `shine env secret encrypt` |
 | `secret_backend` | Default secret backend; `gpg` when omitted |
@@ -90,9 +78,20 @@ API_URL = { value = "https://api.example.com", description = "API endpoint" }
 
 For legacy `gpg_key_id`, `[env.encryption].recipient`, or `age1se...` recipients, preview changes
 with `shine state migrate --dry-run`, then run `shine state migrate` after review. Ordinary reads
-do not rewrite these settings. See [encryption setup](../guides/environment.md#encrypt-values-with-gpg)
-and [age identities](../guides/environment.md#use-age-identities) before resealing.
-Phone recipients require a separate [manual conversion](../guides/environment.md#experiment-with-phone-authorization-on-windows).
+do not rewrite these settings. See [encryption setup](../guides/secrets-and-workspaces.md#encrypt-values-with-gpg)
+and [age identities](../guides/secrets-and-workspaces.md#use-age-identities) before resealing.
+Phone recipients (Windows and macOS) require a separate [manual conversion](../guides/secrets-and-workspaces.md#experiment-with-phone-authorization-on-windows).
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `SHINE_CONFIG_DIR` | Override the default `~/.shine` configuration and state directory (overridden by `--config-dir`) |
+| `SHINE_PRESETS` | Override the base preset directory for the current command |
+| `SHINE_SYNC_TERMINAL_THEME` | Override `sync_terminal_theme` for `--auto` profile sync (`0` disables; any other value enables) |
+| `SHINE_TERMINAL_THEME` | Current terminal appearance (`light` or `dark`) used by `shine theme sync` |
+| `NO_COLOR` | Disable colored terminal output when set |
+| `SUDO_USER` | On Unix, resolves `~` to the invoking user's home directory |
 
 ## External-code trust
 
@@ -155,7 +154,20 @@ project to create this file with an empty `[env]` table. Any `shine.env.toml` al
 that directory starts supplying project values.
 
 Use `[env]` for project values. Set `secret_backend`, `age_recipients` and `gpg_recipients`
-at the top level, before `[env]`. Preset sources, overlays, shared templates and installation
+at the top level, before `[env]`:
+
+```toml
+secret_backend = "age"
+age_recipients = ["age1qteammate..."]
+
+[proxy]
+disable = ["gh"]
+
+[env]
+API_URL = "https://staging.example.com"
+```
+
+Preset sources, overlays, shared templates and installation
 settings such as `external_shell_mode`, `app_default_dest_root` and `self_install_dest`
 come from user settings. Check old scripts before running them. `shine preset link` and
 `shine preset unlink` change user settings even inside a project.
@@ -355,11 +367,23 @@ preference applies only to hybrid decryption and does not authorize secret acces
 SSH broker uses the decrypting machine's choice, not remote personal configuration.
 Global `secret_backend` accepts only `gpg` or `age`.
 
-See the [environment guide](../guides/environment.md) for setup and authorization requirements.
+See [Encrypt secrets and project workspaces](../guides/secrets-and-workspaces.md) for setup and authorization requirements.
 
 ## Workspace file groups
 
-Workspace version 3 supports `file_groups.<name>.files`; version 2 does not.
+Workspace version 3 supports `file_groups.<name>.files`; version 2 does not:
+
+```toml
+version = 3
+
+[env.encryption]
+backend = "age"
+age_recipients = ["age1qteammate..."]
+
+[[file_groups.signing.files]]
+source = "secrets/{mode}/signing.key.age"
+target = ".secrets/{mode}/signing.key"
+```
 
 | Setting | Requirement |
 | --- | --- |
@@ -370,7 +394,7 @@ Workspace version 3 supports `file_groups.<name>.files`; version 2 does not.
 | `env.files` | Optional when file groups are present |
 | Encryption | Shared `[env.encryption]` settings, without per-group or per-mode overrides |
 
-See [temporary secret files](../guides/environment.md#workspace-secret-files) for sealing,
+See [temporary secret files](../guides/secrets-and-workspaces.md#workspace-secret-files) for sealing,
 execution, export, path restrictions, and plaintext cleanup.
 
 ## Managed directories
@@ -385,7 +409,16 @@ These paths are under the global root, normally `~/.shine/`:
 | `presets/` | Runtime presets, grouped into `app/`, `shell/`, and `sys/` |
 | `overlay/` | Shine-managed Git overlay; edit its upstream repository, not this copy |
 
-Shine also keeps installation records and recovery files here. Do not delete them manually and
-expect Shine to rediscover old installations. Use the corresponding `uninstall --dry-run` and
-`uninstall` commands. For leftover `http/` files from the retired service, follow
-[HTTP service migration](../guides/upgrading.md#retire-an-older-local-http-service).
+Shine also keeps installation records, recovery files, and write locks (`config-write.lock`) here.
+Do not delete them manually and expect Shine to rediscover old installations. Use the corresponding
+`uninstall --dry-run` and `uninstall` commands. For leftover `http/` files from the retired service,
+follow [HTTP service migration](../guides/upgrading.md#retire-an-older-local-http-service).
+
+### Concurrent writes and locks
+
+Even for `shine init` and project Env edits, Shine acquires `config-write.lock` in the selected
+configuration directory (default `~/.shine/`). If waiting times out after 30 seconds, let the other
+operation finish and retry rather than deleting the lock. Finish all Shine writes before upgrading
+or downgrading, and use one version and configuration directory for concurrent project edits.
+If Git reports an unexpected legacy lock file such as `.shine.env.toml.shine.lock`, check its origin
+before removing it.

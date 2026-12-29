@@ -41,25 +41,28 @@ fn built_in_preset_platform_capability_docs_are_current() {
     const START: &str = "<!-- BEGIN GENERATED PRESET PLATFORM CAPABILITIES -->";
     const END: &str = "<!-- END GENERATED PRESET PLATFORM CAPABILITIES -->";
 
-    let mut expected = String::from(START);
-    expected.push_str("\n| Preset capability | macOS | Linux | Windows |\n");
-    expected.push_str("| --- | --- | --- | --- |\n");
-    for (target, platforms) in built_in_platform_availability() {
-        let supported = |platform| {
-            if platforms.contains(&platform) {
-                "✓"
-            } else {
-                "—"
-            }
-        };
-        expected.push_str(&format!(
-            "| `{target}` | {} | {} | {} |\n",
-            supported(OperatingSystem::Macos),
-            supported(OperatingSystem::Linux),
-            supported(OperatingSystem::Windows),
-        ));
-    }
-    expected.push_str(END);
+    let build_expected = |header: &str| {
+        let mut expected = String::from(START);
+        expected.push_str(&format!("\n| {header} | macOS | Linux | Windows |\n"));
+        expected.push_str("| --- | --- | --- | --- |\n");
+        for (target, platforms) in built_in_platform_availability() {
+            let supported = |platform| {
+                if platforms.contains(&platform) {
+                    "✓"
+                } else {
+                    "—"
+                }
+            };
+            expected.push_str(&format!(
+                "| `{target}` | {} | {} | {} |\n",
+                supported(OperatingSystem::Macos),
+                supported(OperatingSystem::Linux),
+                supported(OperatingSystem::Windows),
+            ));
+        }
+        expected.push_str(END);
+        expected
+    };
 
     let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     if !repository_root.join("docs/manual").is_dir() {
@@ -67,10 +70,14 @@ fn built_in_preset_platform_capability_docs_are_current() {
     }
     let update = std::env::var_os("SHINE_UPDATE_PRESET_CAPABILITIES").as_deref()
         == Some(std::ffi::OsStr::new("1"));
-    for relative in [
-        "docs/manual/built-in-presets/index.md",
-        "website/i18n/zh-Hans/docusaurus-plugin-content-docs/current/built-in-presets/index.md",
+    for (relative, header) in [
+        ("docs/manual/built-in-presets/index.md", "Preset capability"),
+        (
+            "website/i18n/zh-Hans/docusaurus-plugin-content-docs/current/built-in-presets/index.md",
+            "预设能力",
+        ),
     ] {
+        let expected = build_expected(header);
         let path = repository_root.join(relative);
         let document = std::fs::read_to_string(&path).unwrap();
         let start = document

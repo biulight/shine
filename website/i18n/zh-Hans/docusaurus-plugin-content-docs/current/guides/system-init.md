@@ -1,12 +1,17 @@
 ---
 title: 初始化与管理系统
-sidebar_position: 3
+sidebar_position: 1
 ---
 
 # 初始化与管理系统
 
 使用系统预设，可以在 macOS、Ubuntu、Arch Linux 或 Windows 上安装选定的开发工具，并启用相应的 Shell
 集成。Shine 也能单独管理私有 DNS 等系统设置，第三方软件的日常更新仍由包管理器或上游工具负责。
+
+:::info 会修改哪些内容与如何撤销
+- **改动范围：** `sys init` 更新你的 Shell 启动文件（`~/.zshrc`、`~/.bashrc` 或 PowerShell profile）；`sys bootstrap` 通过系统包管理器安装所选开发工具并启用 Shell 集成；`sys apply` 写入可撤销的系统设置（如 `split-dns`，需要时会请求管理员权限）。
+- **如何撤销：** 用 `shine sys profile disable <ITEM>` 关闭工具的 Shell 集成（软件本体由系统包管理器卸载）；受管系统设置用 `shine sys uninstall <ITEM> --dry-run` 预览并移除。
+:::
 
 ## `shine sys` 四个核心子命令的区别
 
@@ -35,7 +40,7 @@ shine sys init
 
 在 Linux 上切换 Bash/Zsh 时，此命令会将 Shine 的 Sys 配置加载入口切换到当前 Shell。
 如果你管理多套 Shine 配置目录，请为 `shine sys init` 及后续 `shine sys profile` 保持相同的 `SHINE_CONFIG_DIR`（仅在旧配置中启用的集成会从启动配置中移除）。
-使用外部预设时，按[代码授权说明](./custom-presets.md#声明权限)审阅代码后再应用。
+使用外部预设时，按[外部代码授权说明](./custom-presets.md#授权外部代码)审阅代码后再应用。
 
 ## 先查看，再预览 {#先查看再执行}
 
@@ -98,7 +103,7 @@ shine sys status
 这里展示每个项目最近一次保存的结果，可能来自不同次运行；它不会实时检查软件是否仍然存在，
 或系统配置是否与记录一致。
 
-Atuin 历史导入等软件专属步骤见[Ubuntu 安装说明](../built-in-presets/system-bootstrap.md#ubuntu-installation-notes)。
+Atuin 历史导入、ZeroTier 等软件专属步骤见[安装后说明](../built-in-presets/system-bootstrap.md#post-install-notes)。
 
 ## 下载时使用代理
 
