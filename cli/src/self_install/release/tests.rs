@@ -74,6 +74,16 @@ fn format_self_upgrade_message_handles_preview_transitions() {
             "1.0.1-preview",
             "Updated shine preview from 1.0.0-preview to 1.0.1-preview (preview).",
         ),
+        (
+            "3.0.0-rc.1.preview",
+            "3.0.0-rc.2.preview",
+            "Updated shine preview from 3.0.0-rc.1.preview to 3.0.0-rc.2.preview (preview).",
+        ),
+        (
+            "3.0.0-rc.1",
+            "3.0.0-rc.1.preview",
+            "Installed shine preview 3.0.0-rc.1.preview over 3.0.0-rc.1 (preview).",
+        ),
     ] {
         assert_eq!(
             format_self_upgrade_message(ReleaseChannel::Preview, previous, installed, "preview"),

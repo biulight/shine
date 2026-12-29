@@ -109,13 +109,21 @@ fn format_self_upgrade_message(
             format!("Installed shine {installed_version} over {previous_display}.")
         }
         ReleaseChannel::Preview => {
-            if previous_display.contains("-preview") {
+            let previous = semver::Version::parse(previous_display);
+            if previous
+                .as_ref()
+                .is_ok_and(|v| v.pre.as_str().rsplit('.').next() == Some("preview"))
+            {
                 format!(
                     "Updated shine preview from {previous_display} to {installed_version} ({release_tag})."
                 )
-            } else {
+            } else if previous.is_ok_and(|v| v.pre.is_empty()) {
                 format!(
                     "Installed shine preview {installed_version} over stable {previous_display} ({release_tag})."
+                )
+            } else {
+                format!(
+                    "Installed shine preview {installed_version} over {previous_display} ({release_tag})."
                 )
             }
         }

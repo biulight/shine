@@ -149,9 +149,11 @@ for new features and fixes.
 Before moving from 2.x to 3.0, including a preview, [make a full backup](./guides/upgrading.md#upgrade-to-shine-3).
 Switching channels changes the program. It does not restore earlier settings or installation records.
 
-**Returning from a 3.0 preview to 2.x?** If 3.0 has written changes or you're unsure,
+**Returning from 3.x to 2.x?** `shine self upgrade` refuses to install an older major
+version, even with an explicit channel. This applies to previews and release candidates too.
+If 3.x has written changes or you're unsure,
 [restore the matching 2.x installation](./guides/upgrading.md#downgrade-to-shine-2)
-before running any 2.x command. Switching to stable alone can re-enable credential injection.
+before running any 2.x command. Replacing only the program can re-enable credential injection.
 
 | Operation | Command |
 | --- | --- |

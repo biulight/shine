@@ -46,6 +46,9 @@ and runtime can re-enable credential injection in a project.
   no longer requests a terminal by default, preserving native exit codes. Request a
   terminal with `-t` only when needed. Windows OpenSSH can report success on failure
   with a terminal.
+- **Check channel-switching scripts.** `shine self upgrade` refuses to install an
+  older major version, even when you specify a channel. To return to 2.x, follow
+  “Downgrade to 2.x” in the [upgrade guide](docs/manual/guides/upgrading.md).
 - **Rust clients** need to update exhaustive matches and receipt constructors.
   See [upgrading shine-core](core/README.md) before exchanging plans or actions.
 

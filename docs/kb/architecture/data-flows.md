@@ -1722,9 +1722,10 @@ and held locks after administrator waits and before publishing the copy. The
 receipt writer checks them before reading ownership and again in its blocking
 publication callback. It retains the self-install lock through publication.
 Only the final settings save acquires the configuration lock.
-Stable and preview upgrades run the staged
-program with `--version` before moving the current executable. A successful probe supplies
-the version for the upgrade report. Recheck the original runtime and self-install
+Explicit stable selection rejects a lower major version before downloading the archive.
+Stable and preview upgrades run the staged program with `--version` before moving the
+current executable. Check the reported major against the running CLI even for the
+rolling Preview tag. Use that same version in the report. Recheck the original runtime and self-install
 lock after download and probing, before moving the executable to its unique
 backup and before publishing, restoring or retiring that backup. If ownership
 is lost, preserve the backup for inspection. Never replace an intervening file. Only successful publication proceeds to receipt updates

@@ -9,8 +9,8 @@ All workflows live in `.github/workflows/`.
 | `ci.yml` | push to `release`; PRs to `release`/`main` | calls `test.yml` |
 | `release.yml` | push of a `v*` tag | test + MSRV → six checked and uploaded platform tarballs → crates.io publication → GitHub Release → six-target cargo-binstall verification → stable `release` → `main` sync PR. RC notes are tag-to-tag increments, while stable notes cover the previous stable release through the new stable tag. |
 | `preview.yml` | daily cron (00:00 UTC) + manual dispatch on `release` | test and build when the scheduled preview is incomplete or publication was requested manually. Before moving the tag, compare the run's commit with the remote `release` head. A superseded run leaves the published preview in place. |
-| `package-assets.yml` | `workflow_call` | builds the release tarballs consumed by `release.yml`/`preview.yml` |
-| `docs.yml` | documentation changes pushed to `release`, matching PRs, or manual dispatch | type-checks, checks documentation version retention and resource consistency (including regression tests), checks locale parity, and builds the documentation; non-PR runs deploy to GitHub Pages and, when enabled, the configured documentation server |
+| `package-assets.yml` | reusable by release and preview, or manual RC rehearsal | packages six targets with read-only repository permissions. A direct run ends with Actions artifacts. |
+| `docs.yml` | documentation changes pushed to `release`, matching PRs, or manual dispatch | Checks types, version retention, resources, locale parity and the build. Only matching pushes to `release` and manual runs on `release` with `deploy` enabled deploy to Pages and, if enabled, the documentation server. |
 | `setup-labels.yml` | (repo maintenance) | syncs GitHub issue labels |
 
 Notes:
@@ -29,9 +29,13 @@ Notes:
   checks. x86_64 runs natively; aarch64 runs under QEMU with the Ubuntu 22.04 cross sysroot.
   This gates both stable and preview publication; it is not full native ARM lifecycle coverage.
   `test.yml` also runs the ABI checker's offline regression tests.
-- Every release build explicitly receives the checked-out commit SHA and commit date. Before
+- Packaging checks the event, ref, full checkout SHA, both Cargo versions and the CLI's Core
+  requirement. A [manual RC rehearsal](release-runbook.md#rehearse-an-rc) requires the exact
+  branch commit and numbered RC. Only Preview adds `-preview` or the RC suffix `.preview`.
+  Each archive must contain only the target executable, without macOS metadata sidecars.
+  Every release build explicitly receives the checked-out commit SHA and commit date. Before
   upload, both Linux targets and the native macOS/Windows targets must print a complete
-  `shine <version> (<short SHA> <commit date>)` matching those inputs. The version checker has
+  `shine <version> (<short SHA> <commit date>)` matching the exact expected version and those inputs. The version checker has
   offline regressions for missing, partial and incorrect provenance. Non-native macOS/Windows
   targets receive the same build metadata but are not executed by this gate.
 - Both stable and preview releases include `install.sh` and `install.ps1` alongside platform
@@ -56,8 +60,9 @@ Notes:
 - Stable release-note range selection ignores prerelease tags as section boundaries, consolidates
   their commits into the stable section, and fails when no earlier stable `v*` tag exists.
   `chore(release)` preparation commits are excluded from generated notes.
-- The `Preview` release is overwritten daily and marked prerelease with `make_latest: legacy`,
-  so it never becomes the "latest" release that `shine update` resolves.
+- Preview publication marks the rolling release as a prerelease with `--latest=false`.
+  The schedule runs on the default branch and the workflow requires `refs/heads/release`.
+  A manual Preview run on that branch requests publication even with complete assets.
 - Each Rust matrix job installs the pinned Rust and Bun versions and invokes nextest through
   `mise exec` so subprocesses launched from temporary directories inherit concrete runtime paths.
 

@@ -2057,6 +2057,9 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   commits `605fdd8`, `f033a25`). Network errors are tolerated; rate-limit cooldowns are cached.
 - **`preview` is not a release baseline.** Version comparisons and release notes must use the
   latest stable `v*` tag (see `conventions.md` § Versioning).
+- **Channel selection never authorizes a major downgrade.** `self upgrade` must reject a
+  staged executable from an older major before replacing the running CLI. Switching the
+  program alone cannot restore compatible configuration, receipts or project trust.
 - **A targeted `shine upgrade <TARGET>` must not mutate other targets.** App filtering happens
   before stale-entry handling, shell filtering happens before link/template reconciliation, and
   a Sys selector can only narrow the recorded Managed items available on this OS. Both planning

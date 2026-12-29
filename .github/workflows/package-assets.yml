@@ -1,7 +1,24 @@
-name: package assets
+name: Package assets / rehearse an RC
 
 on:
   workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full commit SHA of the selected branch
+        required: true
+        type: string
+      rc_version:
+        description: Expected X.Y.Z-rc.N version without the v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -45,6 +62,8 @@ jobs:
           apt-get install -y --no-install-recommends build-essential ca-certificates \
             curl git python3 xz-utils zstd pkg-config cmake
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Trust checkout in Linux container
         if: runner.os == 'Linux'
         # Checkout's temporary Git config is not retained by subsequent steps.
@@ -68,7 +87,9 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          REF_TYPE: ${{ github.ref_type }}
+          PACKAGE_CHANNEL: ${{ inputs.channel || 'rehearsal' }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          RC_VERSION: ${{ inputs.rc_version }}
         shell: bash
         run: |
           # Bind every artifact to the checked-out commit, including tagged releases.
@@ -76,28 +97,27 @@ jobs:
           SHINE_GIT_DATE="$(git show -s --format=%cs HEAD)"
           test -n "$SHINE_GIT_SHA" && test -n "$SHINE_GIT_DATE"
           export SHINE_GIT_SHA SHINE_GIT_DATE
+          cargo metadata --locked --offline --no-deps --format-version 1 |
+            python3 scripts/check-release-version.py --plan >> "$GITHUB_ENV"
           printf 'SHINE_GIT_SHA=%s\nSHINE_GIT_DATE=%s\n' "$SHINE_GIT_SHA" "$SHINE_GIT_DATE" >> "$GITHUB_ENV"
-          if [ "$REF_TYPE" = "branch" ]; then
-            export SHINE_VERSION_METADATA="preview"
+          unset SHINE_VERSION_METADATA
+          if [ "$PACKAGE_CHANNEL" = "preview" ]; then
+            export SHINE_VERSION_METADATA=preview
           fi
           cargo build --locked --release -p shine-cli --target ${{ matrix.target }}
       - name: Package archive
         env:
           ASSET_TARGET: ${{ matrix.asset_target }}
           BINARY_NAME: ${{ matrix.binary_name || 'shine' }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${BINARY_NAME}" "dist/${BINARY_NAME}"
-          if [ "$REF_TYPE" = "tag" ]; then
-            VERSION="${REF_NAME#v}"
-            ARCHIVE="shine-v${VERSION}-${ASSET_TARGET}.tar.gz"
-          else
-            ARCHIVE="shine-preview-${ASSET_TARGET}.tar.gz"
-          fi
-          tar -czf "dist/${ARCHIVE}" -C dist "${BINARY_NAME}"
+          ARCHIVE="shine-${ARCHIVE_VERSION}-${ASSET_TARGET}.tar.gz"
+          # Omit macOS AppleDouble sidecars even when the binary has extended attributes.
+          COPYFILE_DISABLE=1 tar -czf "dist/${ARCHIVE}" -C dist "${BINARY_NAME}"
+          members="$(tar -tzf "dist/${ARCHIVE}")"
+          test "${members%$'\r'}" = "$BINARY_NAME"
       - name: Verify Linux archive on Ubuntu 22.04
         if: runner.os == 'Linux'
         env:
@@ -116,7 +136,7 @@ jobs:
           fi
           export SHINE_CONFIG_DIR="$check_root/config"
           timeout 60 "${command[@]}" --version |
-            python3 scripts/check-release-version.py "$SHINE_GIT_SHA" "$SHINE_GIT_DATE"
+            python3 scripts/check-release-version.py "$SHINE_GIT_SHA" "$SHINE_GIT_DATE" "$EXPECTED_VERSION"
           timeout 60 "${command[@]}" --help > /dev/null
           timeout 60 "${command[@]}" preset schema --format json > "$check_root/schema.json"
           python3 -m json.tool "$check_root/schema.json" > /dev/null
@@ -132,7 +152,7 @@ jobs:
           tar -xzf dist/*.tar.gz -C "$check_root"
           export SHINE_CONFIG_DIR="$check_root/config"
           "$check_root/$BINARY_NAME" --version |
-            python3 scripts/check-release-version.py "$SHINE_GIT_SHA" "$SHINE_GIT_DATE"
+            python3 scripts/check-release-version.py "$SHINE_GIT_SHA" "$SHINE_GIT_DATE" "$EXPECTED_VERSION"
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v7
         with:

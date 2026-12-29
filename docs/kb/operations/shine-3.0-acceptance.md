@@ -324,7 +324,7 @@ H10 实际运行样本中的 Bun 和 Native 脚本。仅对这些临时来源授
      schema 3。另用旧配置单验 [JSON 恢复进度](../decisions/0228-restored-json-progress.md)，
      核对旧版 `app recover` 明确拒绝 `json-restored` 且保留现场。用旧版可恢复的 `applied` 日志对照，
      用新版验证已还原的键无需重写，清理后仍保留个人字段。
-3. 移开升级后的整树，确认原路径不可用。按[降级指南](../../manual/guides/upgrading.md#downgrade-to-shine-2)
+3. 移开升级后的整树，确认原路径不可用。按[升级指南](../../manual/guides/upgrading.md)的 “Downgrade to 2.x” 一节
    把旧备份恢复到原路径。在首次启动前核对完整清单、权限、链接及副本独立性。重放旧版入口，
    逐项比较项目停用、Workspace、任务、解密、安装目标及备份。再次升级并验证新授权和实际执行，
    确认旧备份、移开的整树和另存的编辑均未改变。
@@ -799,12 +799,18 @@ D3 修复构建与本次候选的编译输入一致。沿用未受影响的历�
 `serde_derive` 1.0.229。它们已在稳定对照中出现。锁定构建通过仍需单独核实
 发布包的依赖解析和审计结果。若调整依赖，重新核对差异与受影响场景。
 
-以下两项 P2 在相关公开操作前必须解决。
+10.7.2 在本地核验以下两项 P2，公开操作前仍须在实际候选上复核。
 
-- 先核对默认分支、[滚动预览](../../../.github/workflows/preview.yml)的实际触发条件和
-  [网站部署](../../../.github/workflows/docs.yml)范围。候选预演不得移动预览标签或部署网站。
-- 公开提供 3.0 预览前，修正直接切回 stable 的指引。稳定版仍为 2.x 时，
-  显式选择 stable 可能替换程序而保留新版运行时，须按[成套降级指南](../../manual/guides/upgrading.md#downgrade-to-shine-2)恢复。
+- GitHub 默认分支核对为 `release`。每日 UTC 00:00 的[滚动预览](../../../.github/workflows/preview.yml)
+  可公开新提交，匹配路径的推送可触发[网站部署](../../../.github/workflows/docs.yml)。
+  整合前重新确认并取得授权。网站手动检查默认不部署。
+  [六目标 RC 预演](release-runbook.md#rehearse-an-rc)只上传 Actions 归档，
+  核对分支完整 SHA、两个包的版本和依赖、归档名以及可执行目标的精确版本、提交与日期。
+  本地合成样本不计入托管预演或真实候选包验证。
+- 3.x 的 `self upgrade` 显式选择 2.x stable 时在下载归档前拒绝，
+  两个渠道均在替换前核对暂存程序主版本。同主版本重装仍可用。
+  核对 Preview 说明、RC 与 `-rc.N.preview` 的区分。独立安装器仍可覆盖程序，
+  回到旧版须按[升级指南](../../manual/guides/upgrading.md)的 “Downgrade to 2.x” 一节成套恢复。
 
 ## 证据与放行
 

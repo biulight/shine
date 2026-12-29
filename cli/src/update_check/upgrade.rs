@@ -56,7 +56,7 @@ pub(crate) async fn upgrade_to_release_locked(
             let cache_path = config.shine_dir().join(super::UPDATE_CACHE_FILE);
             super::store_cache_if_possible(&cache_path, &latest, now_secs).await;
 
-            if !force_install && latest <= current {
+            if !stable_install_needed(&current, &latest, force_install)? {
                 return Ok(UpgradeResult::AlreadyUpToDate {
                     channel,
                     latest: latest.to_string(),
@@ -95,6 +95,7 @@ pub(crate) async fn upgrade_to_release_locked(
         &program,
         sync.as_ref(),
         platform::current_executable_name(),
+        current.major,
         || installation.verify(),
     )
     .await?;
@@ -116,11 +117,28 @@ pub(crate) async fn upgrade_to_release_locked(
     })
 }
 
+fn stable_install_needed(current: &Version, latest: &Version, force: bool) -> Result<bool> {
+    if !force && latest <= current {
+        return Ok(false);
+    }
+    check_upgrade_major(current.major, latest)?;
+    Ok(true)
+}
+
+fn check_upgrade_major(current_major: u64, target: &Version) -> Result<()> {
+    anyhow::ensure!(
+        target.major >= current_major,
+        "cannot switch from Shine {current_major}.x to {target} with self upgrade. Restore the matching program, runtime and project files together before using an older major version"
+    );
+    Ok(())
+}
+
 async fn install_downloaded_archive(
     archive_bytes: &[u8],
     program: &OutputPath,
     sync: Option<&OutputPath>,
     binary_name: &str,
+    current_major: u64,
     verify_installation: impl Fn() -> Result<()>,
 ) -> Result<String> {
     let extracted = extract_binary_from_archive(archive_bytes, binary_name)?;
@@ -146,8 +164,10 @@ async fn install_downloaded_archive(
     let version = staged_binary_version(stage.path()).await?;
     verify()?;
     stage.verify()?;
+    // The rolling preview tag has no version. Check the actual binary on both channels.
+    check_upgrade_major(current_major, &version)?;
     replace_current_binary(program, &stage, original, verify_installation)?;
-    Ok(version)
+    Ok(version.to_string())
 }
 
 fn replace_current_binary(
@@ -310,7 +330,7 @@ fn asset_file_name(
     }
 }
 
-async fn staged_binary_version(path: &Path) -> Result<String> {
+async fn staged_binary_version(path: &Path) -> Result<Version> {
     let output = tokio::process::Command::new(path)
         .arg("--version")
         .output()
@@ -321,18 +341,16 @@ async fn staged_binary_version(path: &Path) -> Result<String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_binary_version_output(&stdout)
-        .map(str::to_owned)
         .context("staged Shine binary did not report a valid Shine version")
 }
 
-fn parse_binary_version_output(output: &str) -> Option<&str> {
+fn parse_binary_version_output(output: &str) -> Option<Version> {
     let version = output
         .trim()
         .strip_prefix("shine ")?
         .split_whitespace()
         .next()?;
-    Version::parse(version).ok()?;
-    Some(version)
+    Version::parse(version).ok()
 }
 
 fn preview_release_matches_commit(release: &GithubRelease, current_commit: Option<&str>) -> bool {
@@ -362,10 +380,24 @@ mod tests {
     use tar::{Builder, Header};
 
     #[test]
+    fn stable_channel_does_not_force_an_older_major() {
+        let stable = Version::new(2, 14, 2);
+        for from in ["3.0.0-preview", "3.0.0-rc.1", "3.0.0-rc.1.preview", "3.0.0"] {
+            let current = Version::parse(from).unwrap();
+            assert!(!stable_install_needed(&current, &stable, false).unwrap());
+            let error = stable_install_needed(&current, &stable, true).unwrap_err();
+            assert!(error.to_string().contains("Restore the matching program"));
+        }
+        assert!(stable_install_needed(&stable, &stable, true).unwrap());
+        assert!(stable_install_needed(&Version::new(2, 15, 0), &stable, true).unwrap());
+        assert!(stable_install_needed(&stable, &Version::new(3, 0, 0), false).unwrap());
+    }
+
+    #[test]
     fn parse_binary_version_output_reads_shine_version() {
         assert_eq!(
             parse_binary_version_output("shine 1.0.0-preview (30a34c682 2026-05-25)\n"),
-            Some("1.0.0-preview")
+            Some(Version::parse("1.0.0-preview").unwrap())
         );
     }
 
@@ -380,7 +412,7 @@ mod tests {
             current,
         )
         .context("failed to stage upgrade binary")?;
-        install_downloaded_archive(archive, &output, None, name, || Ok(())).await
+        install_downloaded_archive(archive, &output, None, name, 1, || Ok(())).await
     }
     fn archive_with_file(name: &str, content: &[u8]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -427,7 +459,8 @@ echo 'shine 1.2.3'
         );
         let archive = archive_with_file("shine", probe.as_bytes());
         let result =
-            install_downloaded_archive(&archive, &program, None, "shine", || lock.verify()).await;
+            install_downloaded_archive(&archive, &program, None, "shine", 1, || lock.verify())
+                .await;
         assert!(root.join("probed").is_file(), "{result:?}");
         assert!(
             native::path_identity(&current).unwrap() == before,
@@ -490,7 +523,7 @@ ln -s overlay link
 echo 'shine 1.2.3'
 "#,
         );
-        let error = install_downloaded_archive(&archive, &program, None, name, || Ok(()))
+        let error = install_downloaded_archive(&archive, &program, None, name, 1, || Ok(()))
             .await
             .unwrap_err();
         assert!(
@@ -660,6 +693,19 @@ echo 'shine 1.2.3'
             }
         }
         fs::write(&binary, b"previous program").await.unwrap();
+        let output = OutputPath::new(&root.join("state"), &binary).unwrap();
+        let original = native::path_identity(&binary).unwrap();
+        let error = install_downloaded_archive(&archive, &output, None, name, 2, || Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot switch from Shine 2.x to 1.2.3-preview")
+        );
+        assert_eq!(fs::read(&binary).await.unwrap(), b"previous program");
+        assert!(native::path_identity(&binary).unwrap() == original);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         let version = install_fixture(&archive, &binary, name).await.unwrap();
         assert_eq!(version, "1.2.3-preview");
         assert_eq!(fs::read(&binary).await.unwrap(), candidate);

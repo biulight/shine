@@ -5737,3 +5737,12 @@ version decision and hand-written changelog. Generated GitHub RC notes are incre
   apply on the same unchanged filesystem.
 - A missing rollback path can become a directory during the same install. Compare ancestors
   and descendants before the first write, in both declaration orders.
+
+## Channel switches across a major release
+
+- Explicit stable selection bypasses the usual newer-version comparison. Check the stable
+  version before downloading and the staged version on both channels before replacement.
+  Keep a same-major reinstall as the positive control.
+- A Preview built from an RC prints `X.Y.Z-rc.N.preview`. Identify the final prerelease
+  component when displaying the previous channel. Require the exact expected version at
+  packaging time, since the RC and Preview can share a commit and date.
