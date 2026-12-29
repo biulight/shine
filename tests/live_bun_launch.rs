@@ -1241,6 +1241,8 @@ fn windows_powershell_loads_both_unicode_profile_layers_without_reencoding_user_
     });
     let managed = fs::read(f.state.join("shell/profile.ps1")).unwrap();
     assert!(managed.starts_with(b"\xef\xbb\xbf"));
+    let shadow = f.root.join("other/run.ps1");
+    fs::write(&shadow, "exit 92\n").unwrap();
     for (shell, folder, bom) in [
         ("powershell.exe", "WindowsPowerShell", ""),
         ("pwsh.exe", "PowerShell", "\u{feff}"),
@@ -1258,18 +1260,32 @@ fn windows_powershell_loads_both_unicode_profile_layers_without_reencoding_user_
         );
         assert!(text.strip_prefix(bom).unwrap().is_ascii());
         let mut command = f.command(Path::new(shell));
-        let output = command
-            .args([
-                "-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference='Stop'; . $env:TEST_STARTUP; if ((Get-Command run.ps1).Source -ne $env:TEST_SCRIPT) { exit 91 }; & run.ps1 'two words'; exit $LASTEXITCODE",
-            ])
+        // Get-Command expands 8.3 aliases in TEMP. Compare the resolved scripts
+        // without bypassing PATH lookup or accepting a different run.ps1.
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(
+                r#"$ErrorActionPreference = 'Stop'
+. $env:TEST_STARTUP
+if ($env:TEST_SHADOW) { $env:Path = $env:TEST_SHADOW + ';' + $env:Path }
+$actual = Get-Command run.ps1
+$expected = Get-Item -LiteralPath $env:TEST_SCRIPT
+if ($actual.CommandType -ne 'ExternalScript' -or $actual.Source -ne $expected.FullName) { exit 91 }
+& run.ps1 'two words'
+exit $LASTEXITCODE"#,
+            )
             .env("TEST_STARTUP", path)
-            .env("TEST_SCRIPT", f.state.join("bin").join("run.ps1"))
-            .output();
-        match output {
+            .env_remove("TEST_SHADOW")
+            .env("TEST_SCRIPT", f.state.join("bin").join("run.ps1"));
+        match command.output() {
             Err(e) if shell == "pwsh.exe" && e.kind() == std::io::ErrorKind::NotFound => continue,
             other => assert!(f.assert_ok(other.unwrap()).contains("token=override")),
         }
+        let rejected = command
+            .env("TEST_SHADOW", f.root.join("other"))
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(91), "{shell}: {rejected:?}");
     }
 }
 
