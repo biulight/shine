@@ -30,6 +30,52 @@ enum Shell {
     Pwsh,
 }
 
+// Never echo arbitrary child output, arguments or event text on a timeout.
+fn timeout_summary(case: &Case) -> String {
+    let trace = fs::read_to_string(case.0.join("entry.ps1.trace")).unwrap_or_default();
+    let checkpoint = |prefix: &str| {
+        trace
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix)?.parse::<u64>().ok())
+    };
+    let events = fs::read_to_string(case.0.join("events"));
+    let count = |name: &str| {
+        events.as_ref().ok().map(|s| {
+            s.lines()
+                .filter(|l| l.split_whitespace().next() == Some(name))
+                .count()
+        })
+    };
+    let size = |name: &str| fs::metadata(case.0.join(name)).ok().map(|m| m.len());
+    format!(
+        "utc_ms(entry={:?}, invoke={:?}, return={:?}) gpg={:?} target_a={:?} target_b={:?} stdout_bytes={:?} stderr_bytes={:?}",
+        checkpoint("entry "),
+        checkpoint("invoke "),
+        checkpoint("return "),
+        count("gpg"),
+        count("A"),
+        count("B"),
+        size("stdout"),
+        size("stderr"),
+    )
+}
+
+#[test]
+fn timeout_summary_reports_only_known_checkpoints_counts_and_lengths() {
+    let case = Case::new();
+    case.write(
+        "entry.ps1.trace",
+        "entry 123\ninvoke 456\nreturn PRIVATE_CANARY\n",
+    );
+    case.write("events", "gpg\nA user\ngpg\nPRIVATE_CANARY\n");
+    case.write("stdout", "PRIVATE_CANARY");
+    case.write("stderr", "");
+    assert_eq!(
+        timeout_summary(&case),
+        "utc_ms(entry=Some(123), invoke=Some(456), return=None) gpg=Some(2) target_a=Some(1) target_b=Some(0) stdout_bytes=Some(14) stderr_bytes=Some(0)"
+    );
+}
+
 impl Shell {
     fn command(self, case: &Case, project: bool) -> Command {
         let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
@@ -64,13 +110,21 @@ impl Shell {
                     ),
                 };
                 case.write("entry.ps1", r#"$ErrorActionPreference = 'Stop'
+function Write-ShineTestStage($stage) {
+    if ($env:PROXY_TEST_PS -eq '5') {
+        [IO.File]::AppendAllText("$PSCommandPath.trace", "$stage $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`n")
+    }
+}
+Write-ShineTestStage entry
 if ($PSVersionTable.PSVersion.Major -ne [int]$env:PROXY_TEST_PS) { exit 52 }
 if ($env:PROXY_TEST_PS -eq '5' -and $PSVersionTable.PSVersion.Minor -ne 1) { exit 53 }
+Write-ShineTestStage invoke
 if ($env:PROXY_TEST_LEGACY) {
     & $env:PROXY_SHIM 'first' '--target' '--config-dir' 'other' 'a b'
 } else {
     & $env:PROXY_SHIM '--' '--target' '--config-dir' 'other' '' 'a b' 'quote"value' 'trailing\' 'slash\"quote'
 }
+Write-ShineTestStage return
 exit $LASTEXITCODE
 "#);
                 let mut cmd = case.cli(&exe, project);
@@ -119,7 +173,17 @@ exit $LASTEXITCODE
             }
         };
         let stdin = fs::File::open(case.0.join("stdin")).unwrap();
-        let (out, err) = case.capture(&mut cmd, stdin.into(), status);
+        if matches!(self, Self::PowerShell51) {
+            case.write("entry.ps1.trace", "");
+        }
+        let (out, err) = case.capture(&mut cmd, stdin.into(), status, |elapsed| {
+            if matches!(self, Self::PowerShell51) {
+                eprintln!(
+                    "PowerShell51 timeout after {elapsed:?}: {}",
+                    timeout_summary(case)
+                );
+            }
+        });
         case.events(events);
         if let Some(reason) = refusal {
             assert!(out.is_empty());

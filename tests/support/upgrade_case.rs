@@ -129,7 +129,7 @@ impl Case {
     }
 
     pub(super) fn run(&self, cmd: &mut Command, expected: i32) -> (String, String) {
-        let (out, err) = self.capture(cmd, Stdio::null(), expected);
+        let (out, err) = self.capture(cmd, Stdio::null(), expected, |_| {});
         (
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
@@ -141,6 +141,7 @@ impl Case {
         cmd: &mut Command,
         stdin: Stdio,
         expected: i32,
+        on_timeout: impl FnOnce(Duration),
     ) -> (Vec<u8>, Vec<u8>) {
         // Files cannot fill a pipe or keep a reader waiting after a timeout.
         let stdout = self.0.join("stdout");
@@ -153,12 +154,14 @@ impl Case {
             .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
             .expect("start isolated CLI");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
             if Instant::now() >= deadline {
+                let elapsed = started.elapsed();
                 #[cfg(unix)]
                 // SAFETY: the unreaped child leads a private process group created above.
                 unsafe {
@@ -181,6 +184,7 @@ impl Case {
                 }
                 let _ = child.kill();
                 child.wait().unwrap();
+                on_timeout(elapsed);
                 panic!("isolated CLI timed out");
             }
             std::thread::sleep(Duration::from_millis(10));
