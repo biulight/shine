@@ -10151,7 +10151,7 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
             let refused = during_admin_wait(
                 &fixture,
                 domain,
-                fixture.command().args([domain, "recover", "--yes"]),
+                &mut admin_wait_command(&fixture, domain),
                 || {
                     fs::rename(&state, &old).unwrap();
                     fs::rename(&other, &state).unwrap();
@@ -10710,6 +10710,77 @@ fn stage41_unreadable_project_does_not_block_capture_or_lock_recheck() {
     }
 }
 
+fn admin_wait_command(f: &Fixture, operation: &str) -> Command {
+    let mut child = f.configure(Command::new(std::env::current_exe().unwrap()));
+    child
+        .args([
+            "--exact",
+            "stage41_admin_wait_requires_contention",
+            "--nocapture",
+        ])
+        .env("SHINE_TEST_ADMIN_WAIT", operation);
+    child
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage41_admin_wait_requires_contention() {
+    use clap::Parser;
+    use std::future::poll_fn;
+
+    let Ok(operation) = std::env::var("SHINE_TEST_ADMIN_WAIT") else {
+        // The same dispatch without a blocker must never signal a wait.
+        let f = Fixture::new();
+        let output = stage41_install_command(&f).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!f.0.join("tmp/admin-waiting").exists());
+        assert_eq!(
+            fs::read(f.0.join("home/demo/demo.conf")).unwrap(),
+            b"managed"
+        );
+        return;
+    };
+
+    let tmp = std::env::temp_dir();
+    let root = tmp.parent().unwrap();
+    assert_eq!(tmp, root.join("tmp"));
+    assert_eq!(
+        PathBuf::from(std::env::var_os("SHINE_CONFIG_DIR").unwrap()),
+        root.join("state")
+    );
+    let args = match operation.as_str() {
+        "install" => ["install", "app/demo", "--yes"],
+        "app" | "sys" => [&operation, "recover", "--yes"],
+        _ => panic!("unknown lock fixture"),
+    };
+    let cli = cli::commands::Cli::parse_from(std::iter::once("shine").chain(args));
+    let mut dispatch = Box::pin(cli::dispatch::run(cli));
+    // With a cached version, private state and no lifecycle probe racing
+    // dispatch, only wait_for_lock's WouldBlock retries advance paused time.
+    // Require a repeated wake so a single unrelated timer cannot signal readiness.
+    let mut tick = tokio::time::Instant::now();
+    let mut retries = 0;
+    let result = poll_fn(|cx| {
+        if retries < 2 && !tick.elapsed().is_zero() {
+            let lock = fs::File::open(tmp.join("shine-admin.lockfile")).unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            retries += 1;
+            tick = tokio::time::Instant::now();
+            if retries == 2 {
+                tokio::time::resume();
+                fs::write(tmp.join("admin-waiting"), []).unwrap();
+            }
+        }
+        dispatch.as_mut().poll(cx)
+    })
+    .await;
+    if let Err(error) = result {
+        if !error.is::<cli::output::ReportedCommandFailure>() {
+            eprintln!("{}", cli::output::command_error(&error));
+        }
+        std::process::exit(1);
+    }
+}
+
 fn during_admin_wait(
     f: &Fixture,
     domain: &str,
@@ -10726,25 +10797,29 @@ fn during_admin_wait(
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match probe.try_lock() {
-            Err(fs::TryLockError::WouldBlock) => break,
-            Err(error) => panic!("probing lifecycle lock: {error}"),
-            Ok(()) => probe.unlock().unwrap(),
+    let waiting = f.0.join("tmp/admin-waiting");
+    while !waiting.exists() {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!(
+                "missing admin lock wait: {:?}",
+                child.wait_with_output().unwrap()
+            );
         }
-        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(150));
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     assert!(child.try_wait().unwrap().is_none());
     change();
     drop(blocker);
     child.wait_with_output().unwrap()
 }
 
-fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf)) {
-    let f = Fixture::new();
-    let sources = stage41_sources(&f);
+fn stage41_install_command(f: &Fixture) -> Command {
+    let sources = stage41_sources(f);
     let state = f.0.join("state");
     fs::create_dir(sources.join("other")).unwrap();
     fs::create_dir(f.0.join("manual")).unwrap();
@@ -10755,16 +10830,18 @@ fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf))
     .unwrap();
     fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
     fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
-    let changed = sources.join(path);
-    let output = during_admin_wait(
-        &f,
-        "app",
-        f.command()
-            .current_dir(&sources)
-            .env("SHINE_PRESETS", &sources)
-            .args(["install", "app/demo", "--yes"]),
-        || change(changed.clone()),
-    );
+    let mut cmd = admin_wait_command(f, "install");
+    cmd.current_dir(&sources).env("SHINE_PRESETS", &sources);
+    cmd
+}
+
+fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf)) {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let changed = f.0.join("sources").join(path);
+    let output = during_admin_wait(&f, "app", &mut stage41_install_command(&f), || {
+        change(changed.clone())
+    });
     assert_eq!(output.status.success(), allowed, "{path}: {output:?}");
     if !allowed {
         let expected = if let Err(error) = fs::read(changed) {
