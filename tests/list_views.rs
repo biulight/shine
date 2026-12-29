@@ -15,6 +15,7 @@ impl Fixture {
             "home/AppData/Local",
             "state/presets/app",
             "state/presets/shell",
+            "tmp",
         ] {
             fs::create_dir_all(root.join(path)).unwrap();
         }
@@ -92,8 +93,13 @@ impl Fixture {
         self.configure_command(&mut command).output().unwrap()
     }
     fn configure_command<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        // Share the real operation lock across this fixture's commands only.
+        let temp = self.0.join("tmp");
         command
             .current_dir(&self.0)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env("TMPDIR", &temp)
             .env("HOME", self.0.join("home"))
             .env("USERPROFILE", self.0.join("home"))
             .env("APPDATA", self.0.join("home/AppData/Roaming"))
@@ -129,6 +135,25 @@ impl Drop for Fixture {
 fn success(output: &Output) {
     assert!(output.status.success(), "{output:?}");
 }
+
+#[test]
+fn app_operation_lock_is_private_to_each_fixture() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    first.app(false);
+    second.app(false);
+
+    success(&first.run(&["app", "install", "demo", "--yes"]));
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(first.0.join("tmp/shine-admin.lockfile"))
+        .expect("App install must use the fixture's temporary directory");
+    lock.try_lock().unwrap();
+    success(&second.run(&["app", "install", "demo", "--yes"]));
+    assert!(second.0.join("tmp/shine-admin.lockfile").is_file());
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
