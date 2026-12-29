@@ -723,6 +723,30 @@ async fn full_app_cleanup_keeps_schema_guard_for_modified_secret() {
 
 #[tokio::test]
 async fn category_uninstall_rechecks_approval_and_keeps_guard_for_sibling_secret() {
+    // RealHost shares the admin lock by process temp directory, even for
+    // distinct runtime roots. Keep all stages together in one private child.
+    const CHILD: &str = "SHINE_TEST_SIBLING_SECRET_TMP";
+    if let Some(temp) = std::env::var_os(CHILD) {
+        assert_eq!(std::env::temp_dir(), PathBuf::from(temp));
+    } else {
+        let temp = crate::test_support::make_temp_dir("shine-sibling-secret").await;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "apps::secret_files::tests::category_uninstall_rechecks_approval_and_keeps_guard_for_sibling_secret"])
+            .env(CHILD, &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env("TMPDIR", &temp)
+            .output()
+            .unwrap();
+        let used_private_lock = temp.join("shine-admin.lockfile").is_file();
+        fs::remove_dir_all(temp).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            used_private_lock,
+            "child did not exercise the private admin lock"
+        );
+        return;
+    }
     let (root, provider) = setup().await;
     let runtime = runtime(&root, provider.clone(), "original", true);
     install(&runtime, false).await.unwrap();
