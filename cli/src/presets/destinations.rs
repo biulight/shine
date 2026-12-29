@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 pub(super) async fn select(
+    state: &Path,
     target: &Path,
     embedded: Vec<String>,
     overrides: &BTreeSet<String>,
@@ -55,8 +56,20 @@ pub(super) async fn select(
     if candidates.is_empty() {
         return Ok(paths);
     }
-    tokio::fs::create_dir_all(target).await?;
-    let root = tokio::fs::canonicalize(target).await?;
+    let root = crate::persist::check_output_directory(state, target, std::iter::empty())?;
+    let verify = |relative: &Path| -> Result<()> {
+        anyhow::ensure!(
+            crate::persist::check_output_directory(
+                state,
+                &target.join(relative),
+                std::iter::empty()
+            )? == root.join(relative),
+            "export directory changed during name checks"
+        );
+        Ok(())
+    };
+    tokio::fs::create_dir_all(&root).await?;
+    verify(Path::new(""))?;
     let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
     let mut shadowed = Vec::new();
     // A single export may span mounts or per-directory case-sensitivity settings.
@@ -114,6 +127,7 @@ pub(super) async fn select(
         let builder = &mut DirBuilder::new();
         #[cfg(unix)]
         cap_std::fs::DirBuilderExt::mode(builder, 0o700);
+        verify(relative_parent)?;
         if let Err(error) = parent.create_dir_with(&temp, builder) {
             // Non-force exports can skip existing files even in a read-only directory.
             if !overwrite

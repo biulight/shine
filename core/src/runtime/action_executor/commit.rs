@@ -19,13 +19,17 @@ where
         let _guard = if execution.privileged_operation.is_some() {
             None
         } else {
-            Some(self.host().acquire_privileged_operation().await?)
+            Some(self.io().acquire_privileged_operation().await?)
         };
         let (mut journal, _) = load_app_operation_journal(self.host(), &self.context().shine_dir)
             .await?
             .context("no App operation journal is available to commit")?;
         if journal.action_ir.operation_id != execution.operation_id {
             bail!("App operation journal identity changed before commit");
+        }
+        for action in &journal.action_ir.actions {
+            self.check_mirror_paths(&crate::runtime::file_claims::app_action_paths(&action.kind))
+                .await?;
         }
         if journal.actions.iter().any(|action| {
             !matches!(
@@ -61,13 +65,13 @@ where
             for action_id in removal_actions_to_commit {
                 journal.mark_receipt_committed(&action_id)?;
             }
-            save_app_operation_journal(self.host(), &self.context().shine_dir, &journal).await?;
+            save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         }
         for action in &journal.action_ir.actions {
             action::AppCommitAction::from_kind(&action.kind)?
                 .commit(self)
                 .await?;
         }
-        remove_app_operation_journal(self.host(), &self.context().shine_dir).await
+        remove_app_operation_journal(&self.io(), &self.context().shine_dir).await
     }
 }

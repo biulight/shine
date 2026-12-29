@@ -5,6 +5,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_shell_snapshot_removal(
         &self,
         category: &str,
+        manifest: &ShellManifest,
+        legacy_removals: &BTreeSet<String>,
         planning: &mut ShellPlanning,
     ) -> Result<()> {
         let ShellPlanning {
@@ -19,6 +21,34 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .shine_dir
             .join("installed/shell")
             .join(category);
+        let Some(installed) = self.verified_shell_snapshot(category, manifest).await? else {
+            steps.push(
+                PlanStepV1::new(
+                    format!("shell/{category}"),
+                    Some("shared-snapshot"),
+                    PlanActionV1::Preserve,
+                )
+                .with_diagnostic_code("shell_snapshot_unverified"),
+            );
+            return Ok(());
+        };
+        if !installed.is_empty()
+            && self
+                .capture_legacy_snapshot_consumers(category, manifest, &installed, state)
+                .await?
+                .keys()
+                .any(|command| !legacy_removals.contains(&format!("shell/{category}/{command}")))
+        {
+            steps.push(
+                PlanStepV1::new(
+                    format!("shell/{category}"),
+                    Some("shared-snapshot"),
+                    PlanActionV1::Preserve,
+                )
+                .with_diagnostic_code("shell_snapshot_in_use"),
+            );
+            return Ok(());
+        }
         let rollback = shell_snapshot_rollback_path(&snapshot);
         capture_tree_state(
             self.host(),

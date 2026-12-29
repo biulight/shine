@@ -3,19 +3,29 @@ use super::*;
 use crate::commands::EnvWorkspaceExportFormat;
 use anyhow::Context;
 
+async fn execute_proxy(
+    config: &Config,
+    legacy_target: Option<&std::path::Path>,
+    invocation: &[std::ffi::OsString],
+) -> Result<()> {
+    let (name, args) = invocation.split_first().context("missing proxy command")?;
+    let command = name.to_str().context("proxy command name must be UTF-8")?;
+    env::proxy::exec(config, legacy_target, command, args, |loaded| {
+        warn_legacy_hooks(loaded);
+        warn_runtime_schema(loaded);
+    })
+    .await
+}
+
 pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()> {
     match command {
-        EnvCommands::List { reveal } => env::commands::handle_list(config, reveal).await,
-        EnvCommands::Set { key, value, target } => {
-            env::commands::handle_set(config, &key, &value, &target).await
+        EnvCommands::List { .. }
+        | EnvCommands::Set { .. }
+        | EnvCommands::Delete { .. }
+        | EnvCommands::Explain { .. }
+        | EnvCommands::Get { .. } => {
+            unreachable!("env inspection and edits route before config loading")
         }
-        EnvCommands::Delete { key, target } => {
-            env::commands::handle_delete(config, &key, &target).await
-        }
-        EnvCommands::Explain { key, reveal } => {
-            env::commands::handle_explain(config, &key, reveal).await
-        }
-        EnvCommands::Get { key } => env::commands::handle_get(config, &key).await,
         EnvCommands::Run(cmd) => {
             if !cmd.file_groups.is_empty() {
                 return env::workspace::file_groups::handle_run(config, &cmd).await;
@@ -170,8 +180,11 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
             EnvProxySubcommand::Install {
                 command,
                 with,
-                project,
-            } => env::proxy::install(config, &command, &with, project).await,
+                source,
+                expect_target,
+            } => {
+                env::proxy::install(config, &command, &with, source, expect_target.as_deref()).await
+            }
             EnvProxySubcommand::List => env::proxy::list(config).await,
             EnvProxySubcommand::Uninstall { command } => {
                 env::proxy::uninstall(config, &command).await
@@ -183,8 +196,10 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
                 env::proxy::set_enabled(config, &command, false, project).await
             }
             EnvProxySubcommand::Exec(cmd) => {
-                let (command, args) = cmd.invocation()?;
-                env::proxy::exec(config, &cmd.target, command, args).await
+                execute_proxy(config, Some(&cmd.target), &cmd.invocation).await
+            }
+            EnvProxySubcommand::Launch { invocation, .. } => {
+                execute_proxy(config, None, &invocation).await
             }
         },
         EnvCommands::Secret(cmd) => match cmd.command {
@@ -194,16 +209,8 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
             EnvSecretSubcommand::Export { key, alias } => {
                 env::commands::handle_export(config, &key, alias.as_deref()).await
             }
-            EnvSecretSubcommand::Encrypt(cmd) => {
-                env::commands::handle_encrypt(
-                    config,
-                    cmd.backend.as_deref(),
-                    &cmd.recipients,
-                    cmd.set.as_deref(),
-                    cmd.from.as_deref(),
-                    &cmd.target,
-                )
-                .await
+            EnvSecretSubcommand::Encrypt(_) => {
+                unreachable!("encryption loads its selected scope before dispatch")
             }
             EnvSecretSubcommand::Seal(cmd) => {
                 if !cmd.file_groups.is_empty() {

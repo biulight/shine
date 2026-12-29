@@ -23,13 +23,21 @@ shine list
 shine info shell/utils
 ```
 
-If `~/.shine/bin` is missing from `PATH` or shell functions like `setproxy` are still not found, ensure Shine's shell integration is installed (`shine sys init --dry-run` to preview, then `shine sys init`) or add `~/.shine/bin` to your shell `PATH`.
+For standalone commands, check that the installation's `bin` directory (normally
+`~/.shine/bin`) is on `PATH`. For functions such as `setproxy`, check that your shell
+loaded its startup file. If commands or completion still fail after updating Shine,
+[refresh the integration for your shell](./guides/shell-presets.md#refresh-shell-integration).
 
 If a command file is still missing, review local edits before rebuilding the managed files and command entries with `shine shell install <CATEGORY> --replace-managed`.
 
 ### A copy of Shine could not be updated {#copy-update-failed}
 
-Locate all installed copies (`which -a shine` on macOS/Linux or `where.exe shine` on Windows),
+If Shine reports that managed mirrors are read-only, check both the running program and
+`self_install_dest` in your user `config.toml`. Run Shine from outside the mirror. If the
+recorded destination points into it, use `shine self install --dest <PATH>` to register a
+different executable path outside the mirror, then retry `shine self upgrade`.
+
+For other errors, locate all installed copies (`which -a shine` on macOS/Linux or `where.exe shine` on Windows),
 resolve the reported error, and confirm you can write to the target path. Then run
 `shine self install --dest <PATH>` from the upgraded executable using the path shown in the warning.
 
@@ -38,8 +46,11 @@ resolve the reported error, and confirm you can write to the target path. Then r
 This section applies to uninstalling the **Shine program itself** (`shine self uninstall`). If uninstalling a specific App or Shell preset is blocked because a file was modified locally, see [Application configuration is reported as user-modified](#application-configuration-is-reported-as-user-modified) or run `shine <app|shell> uninstall <CATEGORY> --dry-run`.
 
 If `shine self uninstall` needs a separate copy to finish, manually copy the executable to a temporary
-location. Do not use `shine self install` for this copy.
+location outside the managed preset mirror. Do not use `shine self install` for this copy.
 
+- **Program inside the managed mirror.** Check the path with `shine self uninstall --dry-run`.
+  If a directory link changed, restore it. If the executable itself is in the mirror, move only
+  that verified copy out of the mirror before retrying.
 - **Protected executable on macOS or Linux.** After saving the copy, have an administrator
   remove the listed executable.
 - **Running executable on Windows.** Close all instances using the listed executable.
@@ -67,8 +78,12 @@ preview the same command with `--dry-run` first.
 
 ### An interrupted operation blocks later changes
 
-If a previous install, upgrade, or uninstall stopped mid-way, Shine pauses further writes until you
-run the matching recovery command:
+If `shine upgrade` stops, completed changes stay in place. If the plan changed while waiting
+for approval or a lock, check the reported changes and run `shine upgrade` again to review
+the remaining work.
+
+If Shine reports an interrupted installation, upgrade, or removal that requires recovery,
+run the matching command before retrying.
 
 ```bash
 shine app recover      # For Application presets
@@ -78,6 +93,10 @@ shine sys recover      # For managed System settings
 
 Review the recovery plan and confirm. Shine preserves any files modified since the interruption;
 do not manually delete recovery records or `*.shine.bak` backup files to bypass an error.
+
+If `shine shell recover` reports an unverified cache or snapshot directory, check whether you
+selected that directory as a preset source after the interruption. Preserve any local files
+and restore the original source selection before retrying in the same runtime.
 
 ### External preset code is blocked as untrusted
 
@@ -95,8 +114,8 @@ For `live` Shell development mode, grant development trust with `--development`.
 
 ### Shine is using an unexpected preset source
 
-External directories, project configuration, and environment variables can change the active source.
-Inspect what Shine currently sees:
+Preset sources and overlays come from user settings. Check the active selection from any
+directory.
 
 ```bash
 shine list
@@ -106,9 +125,8 @@ shine preset overlay info
 Check `Preset Source` and `Presets Overlay` in the output and compare with the
 [directory and source precedence rules](./reference/configuration.md#directory-and-source-precedence).
 
-To inspect account configuration alone, move outside projects containing `shine.config.toml`
-before checking the source. `SHINE_CONFIG_DIR` changes the account configuration and state directory;
-it does not disable project configuration discovery.
+If two terminals show different sources, compare `SHINE_CONFIG_DIR` and `SHINE_PRESETS` in
+both terminals. A project's `shine.config.toml` cannot select a different preset source.
 
 ### Installed configuration does not change after updating an environment value
 
@@ -119,8 +137,9 @@ it does not disable project configuration discovery.
 | Inspect pending changes | `shine update --verbose` |
 | Apply updates with detailed output | `shine upgrade --verbose` |
 
-If you use a project `shine.config.toml`, project `shine.env.toml`, or overlay, confirm the current
-working directory and check which layer wins with `shine env explain <KEY>`.
+Shared templates use the user environment. Editing a project value alone leaves them unchanged.
+Run `shine env explain <KEY>` outside any project to check the user value's source. Use
+`shine env set <KEY> <VALUE> --global` to change the user setting.
 
 If a private domain or `192.168.x.x` address is still intercepted by a terminal proxy, verify that
 `PROXY_NO_PROXY` includes the domain or CIDR, run `shine upgrade shell/proxy`, and reopen the
@@ -137,17 +156,16 @@ exist, merge the values into `shine.env.toml` and resolve duplicate keys before 
 
 ### Refreshing a generated application file fails
 
-Confirm that the category is installed and check the file's source name in `shine app info <CATEGORY>`
-output before passing it as `SOURCE_FILE`:
+Confirm the category is installed. Find the source filename with `shine app info <CATEGORY>`.
+Prepare the runtime required by the preset. Outside any project, use `shine env explain <KEY>`
+to check which user file supplies each generator input. Retry with the source filename
+in place of `<SOURCE_FILE>`.
 
 ```bash
-shine app info <CATEGORY>
-shine env list
 shine app refresh <CATEGORY> <SOURCE_FILE>
 ```
 
-Prepare the runtime and environment inputs required by that preset. For Surge-specific subscription
-errors, see [Refresh subscriptions](./built-in-presets/surge.md#refresh-subscriptions).
+For Surge subscription errors, see [Refresh subscriptions](./built-in-presets/surge.md#refresh-subscriptions).
 
 If the destination was modified, inspect the difference. Add `--force` only if you intend to replace
 those local changes. A failed refresh preserves the last successfully generated file.

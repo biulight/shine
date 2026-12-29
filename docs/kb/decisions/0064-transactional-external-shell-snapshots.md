@@ -4,7 +4,8 @@
 - **Date**: 2026-09-01
 - **Evidence**: `core/src/action.rs`, `core/src/runtime/{planner,shell,shell_action_executor}.rs`
 - **Extended by**: ADR 0091 requires trust review for every installed command affected by a shared
-  category snapshot replacement.
+  category snapshot replacement. [ADR 0195](0195-preset-cache-write-ownership.md) includes
+  transformed categories alongside their separate rendered-file actions and binds verified siblings.
 
 ## Context
 

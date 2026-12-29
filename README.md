@@ -58,6 +58,10 @@ for that boundary.
 
 ## Installation
 
+Already using Shine? Before replacing 2.x with 3.0, follow the
+[upgrade and backup instructions](https://biulight.github.io/shine/next/upgrading#upgrade-to-shine-3)
+to keep your installation records and project restrictions recoverable.
+
 macOS and Linux:
 
 ```bash
@@ -84,6 +88,11 @@ cargo install shine-cli
 
 ### Preview builds
 
+Preview builds can be less stable and replace the program at the same location. Unset `SHINE_VERSION` first
+if you previously set it. If a preview has changed your settings or installation records,
+switching channels alone will not restore them. Before going back to 2.x, follow the
+[downgrade instructions](https://biulight.github.io/shine/next/upgrading#downgrade-to-shine-2).
+
 macOS and Linux:
 
 ```bash
@@ -96,12 +105,8 @@ Windows PowerShell:
 irm https://github.com/biulight/shine/releases/download/preview/install.ps1 | iex
 ```
 
-Preview builds may be less stable and replace the existing binary at the same installation
-location. An existing `SHINE_VERSION` environment variable overrides either installer's
-preview default. To return to stable, run `shine self upgrade --channel stable`.
-
 See [installation and upgrades](https://biulight.github.io/shine/next/installation) for supported
-prebuilt targets and installation options, including [direct preview installation](https://biulight.github.io/shine/next/installation#install-preview).
+prebuilt targets and [channel switching](https://biulight.github.io/shine/next/installation#upgrade-shine).
 
 ## Development
 

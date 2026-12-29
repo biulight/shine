@@ -47,6 +47,7 @@ fn source_package_keeps_required_files_without_dependency_trees() {
         "tests/builtin_presets.rs",
         "tests/builtin_presets/support.rs",
         "tests/source_package.rs",
+        "tests/support/proxy_probe.rs",
     ];
     let unwanted = [
         "node_modules/demo/README.md",

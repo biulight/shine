@@ -1,12 +1,12 @@
 ---
 title: Migrate system presets to v2
-sidebar_position: 12
+sidebar_position: 15
 ---
 
 # Migrate system presets to v2
 
-This page is for users maintaining **custom v1 system presets**. If you only use the system presets
-built into Shine 2, no manual migration is needed; see [Initialize and manage a system](./system-init.md).
+This page is for users maintaining **custom v1 system presets**. If you only use the built-in
+system presets, no manual migration is needed; see [Initialize and manage a system](./system-init.md).
 
 Migration changes `shine.toml` and scripts in your preset directory, not installed software. Do not
 delete or manually rewrite the run records in `~/.shine/sys-manifest.toml`.
@@ -81,7 +81,7 @@ into `install/<item>.sh` or `install/<item>.ps1`. Change that item's `install` t
 The script handles only that item, reports success or failure with a normal exit code, and still
 needs a corresponding `detect`. The script is not sandboxed. Add optional author
 capability statements only when they help review; keep environment inputs and Administrator
-requirements explicit. See [capability statements](./custom-presets.md#declare-permissions).
+requirements explicit. See [capability statements](./author-presets.md#declare-permissions).
 
 After converting every item, remove the old shared entry point and its old status-output and
 update-check logic. Third-party software updates belong to its package manager or upstream tool;
@@ -95,7 +95,7 @@ Move software-specific PATH entries, environment variables, aliases, or initiali
 into that item's `[[items.shell]]`. Longer scripts can live in `profile/<item>.sh` or `.ps1` and be
 referenced through `fragment`. Keep only OS-wide content in `profile/base.pre.*` and `profile/base.post.*`.
 
-See [Author a system bootstrap item](./custom-presets.md#author-a-system-bootstrap-item) for forms
+See [Author a system bootstrap item](./author-presets.md#author-a-system-bootstrap-item) for forms
 and examples. Check that each software-specific integration belongs to its item and no longer runs
 a second time from a shared file.
 

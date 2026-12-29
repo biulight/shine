@@ -301,3 +301,40 @@ fn descriptions_preserve_current_whitespace_and_annotation_rules() {
         .unwrap();
     assert_eq!(categories[0].files[0].description, ["Declared description"]);
 }
+
+#[test]
+fn stage44_reserved_targets_use_selected_platform_and_final_alias() {
+    for platform in RuntimePlatform::ALL {
+        for key in ["SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+            for (source, target, forbidden) in [
+                (key, key.to_owned(), true),
+                ("TOKEN", key.to_owned(), true),
+                (
+                    "TOKEN",
+                    key.to_ascii_lowercase(),
+                    platform == RuntimePlatform::Windows,
+                ),
+                (key, "ALIAS".to_owned(), false),
+                ("TOKEN", "SHINE_CONFIG_DIR_OTHER".to_owned(), false),
+            ] {
+                let mut context = shell_context();
+                context.platform = platform;
+                let metadata = format!(
+                    "[[files]]\nsource='run.ts'\nruntime='bun'\nenv=[{{source='{source}',target='{target}',sensitivity='plain'}}]\n"
+                );
+                let snapshot = PresetSnapshot::builder(PresetSourceKind::External)
+                    .file("shell/demo/shine.toml", metadata.into_bytes())
+                    .file("shell/demo/run.ts", Vec::new())
+                    .build();
+                let rt = CoreRuntime::new((), context, snapshot);
+                let file = &rt.shell_categories(Some("demo")).unwrap()[0].files[0];
+                let result = rt.shell_bun_runtime_spec("demo", file);
+                assert_eq!(
+                    result.is_err(),
+                    forbidden,
+                    "{platform:?} {source}={target}: {result:?}"
+                );
+            }
+        }
+    }
+}

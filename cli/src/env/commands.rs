@@ -6,7 +6,7 @@ use shine_core::shell_quote::posix_single_quote as posix_shell_quote;
 use shine_core::shell_quote::powershell_single_quote as powershell_string_quote;
 
 use super::{EnvConfig, StoredValue, resolve_stored_value, secret_key};
-use crate::config::{Config, EnvLayerKind, EnvWriteOptions, EnvWritePlan};
+use crate::config::{Config, EnvLayer, EnvLayerKind, EnvWriteOptions, EnvWritePlan};
 use crate::output::escape_controls;
 use crate::secret::{BackendKind, EncryptRecipients};
 use crate::{colors, path_display, secret, shells};
@@ -14,6 +14,20 @@ use crate::{colors, path_display, secret, shells};
 pub async fn handle_list(config: &Config, reveal: bool) -> Result<()> {
     let env = EnvConfig::from_config(config);
     let catalog = super::catalog::load(config).await?;
+    let legacy = &config.legacy_project;
+    // The retired catalog may have classified an arbitrary key as sensitive.
+    // Never open a project-selected source to decide which values to print.
+    let retired_catalog = legacy.source || legacy.overlay;
+    if retired_catalog || legacy.installation {
+        eprintln!(
+            "Warning: project preset and install settings are ignored. Review shine.config.toml; preset link and unlink now edit user settings."
+        );
+    }
+    if retired_catalog && !reveal {
+        eprintln!(
+            "Values hidden because a legacy project catalog may mark them sensitive. Review the source settings or use --reveal in a private terminal."
+        );
+    }
     let terminal_width = usize::from(console::Term::stdout().size().1).max(40);
     let key_width = env
         .iter()
@@ -65,7 +79,9 @@ pub async fn handle_list(config: &Config, reveal: bool) -> Result<()> {
                 .description(k)
                 .or_else(|| metadata.map(|item| item.description.as_str()))
                 .unwrap_or_default();
-            let sensitive = metadata.is_some_and(|item| item.sensitive) || is_sensitive_env_key(k);
+            let sensitive = metadata.is_some_and(|item| item.sensitive)
+                || retired_catalog
+                || is_sensitive_env_key(k);
             let display_value = display_env_value(v, sensitive, reveal);
             let (display_value, description) =
                 fit_env_row(&display_value, description, key_width, terminal_width);
@@ -252,13 +268,15 @@ pub async fn handle_explain(config: &Config, key: &str, reveal: bool) -> Result<
     } else {
         println!("Scope: global (no active project)");
     }
-    print_secret_preference(config, key);
+    print_secret_preference(config, key, &[]);
     Ok(())
 }
 
-fn print_secret_preference(config: &Config, key: &str) {
+fn print_secret_preference(config: &Config, key: &str, project: &[EnvLayer]) {
     let encrypted = secret_key(key);
-    if config.env.contains_key(&encrypted) {
+    if config.env.contains_key(&encrypted)
+        || project.iter().any(|l| l.values.contains_key(&encrypted))
+    {
         if encrypted.chars().any(char::is_control) {
             println!(
                 "Explicit injection prefers {}; inspect it with `shine env explain` using the original key.",
@@ -286,9 +304,13 @@ async fn report_saved(
         escape_controls(&plan.target.path.display().to_string()),
         plan.kind.label()
     );
-    let current = Config::load_read_only()
+    let current = plan
+        .reload()
         .await
         .context("file was saved, but effective state verification failed")?;
+    if plan.user_only() {
+        println!("Global environment");
+    }
     match current.env_value_layer(key) {
         Some(layer) => println!(
             "Current effective source: {} {}{}",
@@ -316,7 +338,27 @@ async fn report_saved(
             "changed"
         }
     );
-    print_secret_preference(&current, key);
+    let project = if plan.user_only() {
+        current.project_env_layers().await.unwrap_or_else(|error| {
+            eprintln!(
+                "Warning: file was saved, but project overrides could not be verified: {}",
+                escape_controls(&format!("{error:#}"))
+            );
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    if let Some(layer) = project.iter().rev().find(|l| l.values.contains_key(key))
+        && let Some(path) = &layer.path
+    {
+        println!(
+            "Project override\nCurrent effective source: {} {}; selected layer remains shadowed",
+            layer.kind.label(),
+            escape_controls(&path_display::format(path)),
+        );
+    }
+    print_secret_preference(&current, key, &project);
     println!(
         "Run `shine update` to review installed presets and `shine upgrade` to apply reviewed changes."
     );
@@ -422,10 +464,16 @@ fn validate_env_export_key(key: &str) -> Result<()> {
         bail!("env secret export key must not be empty");
     };
     if !(first == '_' || first.is_ascii_alphabetic()) {
-        bail!("env secret export key must start with a letter or underscore: {key}");
+        bail!(
+            "env secret export key must start with a letter or underscore: {}",
+            escape_controls(key)
+        );
     }
     if !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric()) {
-        bail!("env secret export key must contain only letters, digits, and underscores: {key}");
+        bail!(
+            "env secret export key must contain only letters, digits, and underscores: {}",
+            escape_controls(key)
+        );
     }
     Ok(())
 }
@@ -525,7 +573,7 @@ fn resolve_encrypt_recipients(
     match backend {
         BackendKind::Hybrid => bail!("hybrid requires workspace access lists; use env secret seal"),
         BackendKind::Gpg => {
-            if config.legacy_gpg_key_id.is_some() {
+            if config.legacy_gpg_key_id.is_some() || config.legacy_project.gpg_key {
                 bail!(
                     "gpg_key_id is retired; run `shine state migrate` to convert it to gpg_recipients"
                 );
@@ -577,10 +625,19 @@ pub async fn handle_encrypt(
     let backend = resolve_encrypt_backend(config, backend)?;
     let recipients = resolve_encrypt_recipients(backend, recipients, config)?;
     let plaintext = if let Some(key) = from_key {
-        let env = EnvConfig::from_config(config);
-        let Some(value) = env.get(key) else {
-            bail!("{key} is not set in the active config [env]");
-        };
+        let kind = plan.as_ref().expect("--from selects a write target").kind;
+        let value = config
+            .env_value_layer(key)
+            .filter(|layer| layer.kind.is_project() == kind.is_project())
+            .and_then(|layer| layer.values.get(key))
+            .with_context(|| {
+                let scope = if kind.is_project() { "project" } else { "user" };
+                format!(
+                    "--from {} is not defined in the {scope} environment for the {} target. Use --set without --from to supply plaintext via stdin",
+                    escape_controls(key),
+                    kind.label()
+                )
+            })?;
         value.as_bytes().to_vec()
     } else {
         let mut input = Vec::new();

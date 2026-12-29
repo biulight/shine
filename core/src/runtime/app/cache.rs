@@ -58,12 +58,27 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let Some(overlay) = &self.context().overlay_dir else {
             return Ok(false);
         };
+        self.overlaps_source(path, overlay).await
+    }
+
+    pub(in crate::runtime) async fn overlaps_preset_source(&self, path: &Path) -> Result<bool> {
+        if self.context().is_external_presets
+            && self
+                .overlaps_source(path, &self.context().presets_dir)
+                .await?
+        {
+            return Ok(true);
+        }
+        self.overlaps_overlay(path).await
+    }
+
+    async fn overlaps_source(&self, path: &Path, source: &Path) -> Result<bool> {
+        if source.starts_with(path) || path.starts_with(source) {
+            return Ok(true);
+        }
         let dir = self.directory_key(path).await?;
-        let source = self.directory_key(overlay).await?;
-        Ok(source.starts_with(&dir)
-            || dir.starts_with(&source)
-            || overlay.starts_with(path)
-            || path.starts_with(overlay))
+        let source = self.directory_key(source).await?;
+        Ok(source.starts_with(&dir) || dir.starts_with(&source))
     }
 
     pub(in crate::runtime) async fn app_cache_cleanup_scopes(

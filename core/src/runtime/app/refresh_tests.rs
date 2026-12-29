@@ -530,6 +530,45 @@ async fn refresh_selection_preserves_declared_order_and_requires_exact_receipt_o
 }
 
 #[tokio::test]
+async fn refresh_rechecks_inputs_after_privileged_wait_before_writing_or_running_more_code() {
+    let inputs = crate::runtime::tests::ChangingInputs::default();
+    let runtime = runtime(true)
+        .await
+        .with_configuration_check(Box::new(inputs.clone()));
+    let plan = runtime.plan_app_refresh(request()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let receipt = runtime.context().shine_dir.join("app-manifest.toml");
+    let before = runtime.host().read(&receipt).await.unwrap();
+    let guard = runtime.host().acquire_privileged_operation().await.unwrap();
+    queue_successful_output(runtime.host(), b"next");
+    let mut interaction = Interaction::new(true);
+    let pending = expect_pending(refresh(&runtime, &approval, &mut interaction)).await;
+    assert_eq!(runtime.host().process_requests().len(), 1);
+    inputs.invalidate();
+    drop(guard);
+    let report = pending.await.unwrap();
+    assert_eq!(report.files.len(), 2);
+    assert!(
+        report
+            .files
+            .iter()
+            .all(|file| file.status == LifecycleStatus::Failed)
+    );
+    assert_eq!(runtime.host().process_requests().len(), 1);
+    assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
+    for file in ["first", "second"] {
+        assert_eq!(
+            runtime
+                .host()
+                .read(&runtime.context().home_dir.join(".config/demo").join(file))
+                .await
+                .unwrap(),
+            b"old"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refresh_revalidates_receipts_after_waiting_for_the_lifecycle_lock() {
     let runtime = runtime(true).await;
     let plan = runtime.plan_app_refresh(request()).await.unwrap();

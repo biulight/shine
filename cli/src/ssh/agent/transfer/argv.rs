@@ -5,6 +5,7 @@ use crate::ssh::{
     session_context::SessionContext,
 };
 use anyhow::{Context, Result, bail};
+use shine_core::runtime::CONFIGURATION_SIDECARS;
 use std::path::{Path, PathBuf};
 
 /// A validated, resolved transfer ready to be turned into an argv.
@@ -38,9 +39,33 @@ impl TransferCommand {
             process
                 .env("RSYNC_OLD_ARGS", "1")
                 .env("RSYNC_PROTECT_ARGS", "0");
+            // MSYS2 must not rewrite the remote path when invoking native ssh.exe.
+            #[cfg(windows)]
+            process.env("MSYS2_ARG_CONV_EXCL", "*");
         }
         process
     }
+}
+
+fn lock_names() -> impl Iterator<Item = &'static str> {
+    CONFIGURATION_SIDECARS
+        .iter()
+        .copied()
+        .chain(["shine-admin.lockfile", "sys-profile.lock"])
+}
+
+// The receiver may be case-insensitive. Match basenames at every depth
+// without treating ordinary files such as bun.lock as control files.
+fn exclude_lock(name: &str) -> String {
+    let mut filter = String::from("--exclude=");
+    for ch in name.chars() {
+        if ch.is_ascii_lowercase() {
+            filter.extend(['[', ch, ch.to_ascii_uppercase(), ']']);
+        } else {
+            filter.push(ch);
+        }
+    }
+    filter
 }
 
 /// Builds the rsync/scp argv (the pure, unit-tested seam). Never lets wire input
@@ -55,7 +80,7 @@ pub(super) fn build_transfer_argv(
         bail!("remote path contains an illegal control character");
     }
     let remote_spec = if tool == Tool::Rsync {
-        escape_rsync_remote_spec(&plan.remote_spec)
+        escape_rsync_remote_spec(&plan.remote_spec, plan.direction)
     } else {
         plan.remote_spec.clone()
     };
@@ -63,7 +88,7 @@ pub(super) fn build_transfer_argv(
     let local_operands: Vec<String> = plan
         .local_paths
         .iter()
-        .map(|path| safe_local_operand(path))
+        .map(|path| safe_local_operand(tool, path))
         .collect::<Result<_>>()?;
     if local_operands.is_empty() {
         bail!("no local path resolved for the transfer");
@@ -73,6 +98,11 @@ pub(super) fn build_transfer_argv(
     match tool {
         Tool::Rsync => {
             args.push("-a".to_string());
+            args.extend(
+                lock_names()
+                    .chain(["shine-file-group-locks-*/"])
+                    .map(exclude_lock),
+            );
             if plan.dry_run {
                 args.push("-n".to_string());
                 args.push("--itemize-changes".to_string());
@@ -90,7 +120,26 @@ pub(super) fn build_transfer_argv(
             args.push("--".to_string());
         }
         Tool::Scp => {
-            args.push("-r".to_string());
+            // SCP cannot filter descendants. Leave recursion disabled even on
+            // automatic fallback. Only the upload side has expanded local globs.
+            if plan.remote_spec.contains(['*', '?', '[', '\\', '{'])
+                || (plan.remote_spec.ends_with('/') && plan.direction == Direction::Download)
+            {
+                bail!(
+                    "SCP needs a literal remote file path; use rsync for patterns or directories"
+                );
+            }
+            if plan.direction == Direction::Upload
+                && plan.local_paths.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            lock_names().any(|reserved| name.eq_ignore_ascii_case(reserved))
+                        })
+                })
+            {
+                bail!("SCP cannot safely transfer a Shine lock file");
+            }
             for opt in scp_connection_options(ctx)? {
                 args.push(opt);
             }
@@ -142,30 +191,17 @@ pub(super) fn transfer_host(host: &str) -> String {
     }
 }
 
-/// Preserve remote glob expansion while keeping whitespace and shell syntax in
-/// the path literal. A local argv separator does not protect the remote shell.
-fn escape_rsync_remote_spec(spec: &str) -> String {
+/// Only a download source is a pattern. The upload destination must remain
+/// the exact path checked on the receiving host.
+fn escape_rsync_remote_spec(spec: &str, direction: Direction) -> String {
     let mut escaped = String::with_capacity(spec.len());
     for ch in spec.chars() {
         if !(ch.is_ascii_alphanumeric()
             || matches!(
                 ch,
-                '/' | '.'
-                    | '_'
-                    | '-'
-                    | ':'
-                    | '@'
-                    | '+'
-                    | ','
-                    | '%'
-                    | '='
-                    | '*'
-                    | '?'
-                    | '['
-                    | ']'
-                    | '!'
-                    | '^'
-            ))
+                '/' | '.' | '_' | '-' | ':' | '@' | '+' | ',' | '%' | '='
+            )
+            || direction == Direction::Download && matches!(ch, '*' | '?' | '[' | ']' | '!' | '^'))
         {
             escaped.push('\\');
         }
@@ -174,11 +210,32 @@ fn escape_rsync_remote_spec(spec: &str) -> String {
     escaped
 }
 
-/// Renders one resolved local path as a safe operand: absolute paths (the
-/// normal case, since we anchor to the session dir) pass through; a relative
-/// path that could be mistaken for an option is `./`-prefixed. Always used
-/// after a `--` separator as defense in depth.
-fn safe_local_operand(path: &Path) -> Result<String> {
+/// Render only after native path checks. MSYS2 rsync parses a drive colon
+/// as a remote host even after the option separator. Its /proc/cygdrive
+/// prefix addresses drives independently of the configured mount prefix.
+fn safe_local_operand(_tool: Tool, path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    if _tool == Tool::Rsync
+        && let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+    {
+        let std::path::Prefix::Disk(letter) = prefix.kind() else {
+            bail!("rsync requires a local Windows drive path");
+        };
+        if !path.is_absolute() {
+            bail!("rsync requires an absolute Windows drive path");
+        }
+        // Resolve parent components using Windows rules before adding a POSIX prefix.
+        let absolute = std::path::absolute(path)?;
+        let native = absolute
+            .to_str()
+            .context("local transfer path is not valid UTF-8")?;
+        let (drive, tail) = native
+            .split_once(':')
+            .filter(|(drive, _)| drive.as_bytes().eq_ignore_ascii_case(&[letter]))
+            .context("rsync requires an unchanged Windows drive prefix")?;
+        let drive = drive.to_ascii_lowercase();
+        return Ok(format!("/proc/cygdrive/{drive}{}", tail.replace('\\', "/")));
+    }
     let display = path
         .to_str()
         .context("local transfer path is not valid UTF-8")?;
@@ -207,7 +264,7 @@ fn ssh_reconnect_options(ctx: &SessionContext) -> Vec<String> {
 /// The value for rsync's `-e`/`--rsh`, or `None` when the default (`ssh`) needs
 /// no options. rsync splits this string on whitespace with no quote handling,
 /// so an option token containing whitespace can't be represented — that case is
-/// an error, and the caller falls back to scp.
+/// an error.
 pub(super) fn rsync_rsh(ctx: &SessionContext) -> Result<Option<String>> {
     let options = ssh_reconnect_options(ctx);
     if options.is_empty() {
@@ -294,6 +351,7 @@ pub(super) fn resolve_tool_binary(tool: Tool) -> String {
 /// Chooses rsync (default) or scp, reporting whether we fell back and a note to
 /// show the user.
 pub(super) fn choose_tool(
+    ctx: &SessionContext,
     use_scp: bool,
     local_rsync_present: bool,
 ) -> (Tool, bool, Option<String>) {
@@ -305,7 +363,22 @@ pub(super) fn choose_tool(
             true,
             Some("rsync not found locally; using scp".to_string()),
         )
+    } else if ipv6_destination(&ctx.host).is_some() {
+        // macOS system rsync splits even bracketed IPv6 operands.
+        (
+            Tool::Scp,
+            true,
+            Some("using scp for IPv6 compatibility with system rsync".into()),
+        )
+    } else if !cfg!(windows) && rsync_rsh(ctx).is_err() {
+        (
+            Tool::Scp,
+            true,
+            Some("ssh options can't be passed to rsync safely; using scp".into()),
+        )
     } else {
+        // Windows replays options without a private master. Let argv construction
+        // reject unrepresentable options instead of losing --ignore-existing.
         (Tool::Rsync, false, None)
     }
 }

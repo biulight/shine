@@ -33,6 +33,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         serde_json::to_vec(&observation)
                             .context("serializing Shell rendered-file recovery observation")?,
                     )?;
+                    review
+                        .reviewed
+                        .files
+                        .insert(path.to_path_buf(), observation);
                 }
                 let assessment = if receipt_conflict {
                     ShellRenderedFileRecoveryAssessment::Blocked
@@ -47,6 +51,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .await?
                 };
+                review
+                    .reviewed
+                    .decisions
+                    .insert(destination.to_path_buf(), ShellDecision::Render(assessment));
                 if restore_receipts {
                     required.insert(PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Write,
@@ -133,6 +141,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             "serializing Shell rendered-file removal recovery observation",
                         )?,
                     )?;
+                    review
+                        .reviewed
+                        .files
+                        .insert(path.to_path_buf(), observation);
                 }
                 let assessment = if receipt_conflict {
                     ShellRenderedFileRemovalRecoveryAssessment::Blocked
@@ -146,6 +158,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .await?
                 };
+                review
+                    .reviewed
+                    .decisions
+                    .insert(destination.to_path_buf(), ShellDecision::Remove(assessment));
                 if restore_receipts {
                     required.insert(PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Write,

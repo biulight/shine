@@ -2,6 +2,13 @@
 use super::*;
 
 pub(super) async fn dispatch(config: &Config, command: PresetCommands) -> Result<()> {
+    if matches!(command, PresetCommands::Pull) {
+        if git_pull::recovery::recover(config).await? {
+            return Ok(());
+        }
+    } else {
+        git_pull::recovery::check_pending(config.shine_dir())?;
+    }
     match command {
         PresetCommands::New { .. } | PresetCommands::Copy(_) => unreachable!(),
         PresetCommands::Schema { .. } => unreachable!(),

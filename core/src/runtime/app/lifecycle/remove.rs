@@ -1,4 +1,4 @@
-//! App removal phases retain teardown, per-file receipt commits and cache cleanup order.
+//! App removal preserves unverified artifacts and commits file receipts before cache cleanup.
 use super::super::*;
 
 struct RemovalState {
@@ -33,8 +33,31 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             || self.context.running_as_admin
             || interaction.authorize_admin(admin_count).await?;
 
-        self.run_app_teardown(&categories, request.dry_run, &mut state.report, observer)
-            .await?;
+        // Unlike an explicit artifact removal, uninstall only has logical file
+        // receipts. Never authorize a same-name replacement's teardown script.
+        for category in categories {
+            self.check_analysis_command()?;
+            if category
+                .artifact
+                .is_some_and(|artifact| artifact.teardown.is_some())
+            {
+                let target = format!("app/{}", category.name);
+                observer.emit(RuntimeEvent::Warning {
+                    code: "app_artifact_teardown_unverified",
+                    target: Some(target.clone()),
+                    detail: "artifact teardown skipped: installed source cannot be verified. Review external state manually.".into(),
+                });
+                state.report.lifecycle.push(
+                    LifecycleOutcomeV1::new(
+                        target,
+                        Some("artifact:teardown"),
+                        LifecycleStatus::Skipped,
+                        [],
+                    )
+                    .with_diagnostic_code("app_artifact_teardown_unverified"),
+                );
+            }
+        }
         let had_selected_entries = !selected.is_empty();
         for entry in selected {
             self.remove_app_file(entry, &request, &mut approved, admin_authorized, &mut state)
@@ -45,9 +68,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 || !request.purge
                 || !self.observed_secret_store().await?.entries.is_empty())
         {
-            save_manifest(&self.host, &self.context.shine_dir, &state.manifest).await?;
+            save_manifest(&self.io(), &self.context.shine_dir, &state.manifest).await?;
         }
-        self.finish_app_removal(&request, plan, state.report).await
+        Ok(self.finish_app_removal(&request, plan, state.report))
     }
 
     async fn prepare_app_removal(
@@ -78,58 +101,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             selected,
             categories,
         })
-    }
-
-    async fn run_app_teardown(
-        &self,
-        categories: &[AppCategory],
-        dry_run: bool,
-        report: &mut AppLifecycleReport,
-        observer: &mut impl RuntimeObserver,
-    ) -> Result<()> {
-        // Teardown belongs to uninstall and always precedes file removal. It is
-        // non-fatal for ordinary script failures, never for command cancellation.
-        for category in categories {
-            self.check_analysis_command()?;
-            if let Some(artifact) = category.artifact.clone()
-                && artifact.teardown.is_some()
-            {
-                let outcome = match self
-                    .run_app_artifact(
-                        AppArtifactRequest {
-                            category: category.name.clone(),
-                            artifact,
-                            action: AppArtifactAction::Remove,
-                            implicit: true,
-                            dry_run,
-                        },
-                        observer,
-                    )
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(error) if error.is::<crate::analysis::TerminalFailure>() => {
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        observer.emit(RuntimeEvent::Warning {
-                            code: "app_artifact_teardown_failed",
-                            target: Some(format!("app/{}", category.name)),
-                            detail: format!("{error:#}"),
-                        });
-                        LifecycleOutcomeV1::new(
-                            format!("app/{}", category.name),
-                            Some("artifact:teardown"),
-                            LifecycleStatus::Failed,
-                            [],
-                        )
-                        .with_diagnostic_code("app_teardown_setup_failed")
-                    }
-                };
-                report.lifecycle.push(outcome);
-            }
-        }
-        Ok(())
     }
 
     async fn remove_app_file(
@@ -215,7 +186,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             journal_execution = Some(execution);
             Ok(outcome)
         } else {
-            self.uninstall_app_entry(&entry, request.dry_run, request.force)
+            self.uninstall_app_entry(self.action_io(), &entry, request.dry_run, request.force)
                 .await
         };
         let (effects, remove_receipt, file_outcome) = match outcome {
@@ -281,8 +252,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         if remove_receipt {
             manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
-                save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                self.commit_app_managed_file_operation(&execution).await?;
+                self.persist_app_operation(manifest, &execution).await?;
             }
         }
         let mut lifecycle = LifecycleOutcomeV1::new(
@@ -310,12 +280,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         Ok(())
     }
 
-    async fn finish_app_removal(
+    fn finish_app_removal(
         &self,
         request: &AppUninstallLifecycleRequest,
         plan: &PlanV1,
         mut report: AppLifecycleReport,
-    ) -> Result<AppLifecycleReport> {
+    ) -> AppLifecycleReport {
         if !self.context.is_external_presets {
             // The initial receipts protect this entire uninstall, including restored originals.
             for step in &plan.steps {
@@ -337,29 +307,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                         )
                         .with_diagnostic_code(code),
                     );
-                    continue;
                 }
-                if step.action != PlanActionV1::Remove
-                    || !matches!(
-                        code.as_str(),
-                        "app_preset_cache_remove" | "app_preset_cache_purge"
-                    )
-                {
-                    continue;
-                }
-                let outcome = self
-                    .reconcile_app_cache(
-                        AppCacheRequest {
-                            prefix: step.target.clone(),
-                            dry_run: request.dry_run,
-                            remove: true,
-                            purge: request.purge,
-                            overwrite: false,
-                        },
-                        None,
-                    )
-                    .await?;
-                report.lifecycle.push(outcome);
             }
         } else if request.purge {
             report.lifecycle.push(
@@ -376,7 +324,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 .with_diagnostic_code("app_external_preset_cache_preserved"),
             );
         }
-        Ok(report)
+        report
     }
 
     /// Called under the lifecycle lock for execution. A failed per-file removal
@@ -415,7 +363,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             {
                 return Ok(());
             }
-            self.host
+            self.io()
                 .remove_file(&self.context.shine_dir.join("app-manifest.toml"))
                 .await
                 .map_err(|error| error.into_anyhow("removing empty App manifest"))?;

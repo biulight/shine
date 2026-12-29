@@ -12,14 +12,16 @@ sidebar_position: 9
 
 此功能需要管理员权限，且不会随默认系统组合自动安装。DNS 服务器必须已能访问，ZeroTier 是实现连通的一种方式。
 
-在 [Shine 环境设置](../guides/environment.md#查看和设置变量)中配置后缀和服务器地址，替换以下示例值：
+在 [Shine 环境设置](../guides/environment.md#查看和设置变量)中配置后缀和服务器地址，替换以下示例值。
+如需使用本机设置，请在所有 Shine 项目之外配置和应用，避免项目值覆盖。
 
 ```bash
-shine env set PRIVATE_DNS_DOMAIN home.example.internal
-shine env set PRIVATE_DNS_SERVERS 10.0.0.53
+shine env set PRIVATE_DNS_DOMAIN home.example.internal --global
+shine env set PRIVATE_DNS_SERVERS 10.0.0.53 --global
 ```
 
-先预览再应用：
+在项目之外用 `shine env explain PRIVATE_DNS_DOMAIN` 和 `shine env explain PRIVATE_DNS_SERVERS`
+核对来源，再预览要应用的规则。
 
 ```bash
 shine sys info split-dns

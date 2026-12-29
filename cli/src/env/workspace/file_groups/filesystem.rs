@@ -1,4 +1,5 @@
 use super::*;
+use crate::persist::OutputPath;
 use std::{fs::File, io::Read, path::Component, process::Command};
 
 pub(crate) fn resolve(root: &Path, pattern: &str, mode: &str) -> Result<PathBuf> {
@@ -228,11 +229,26 @@ pub(crate) fn check_git(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct PathLocks(Vec<File>);
+pub(crate) struct PathLocks {
+    directory: OutputPath,
+    files: Vec<(PathBuf, File)>,
+}
 impl PathLocks {
-    pub fn acquire(root: &Path, workspace: &Path, mappings: &[(PathBuf, PathBuf)]) -> Result<Self> {
-        let base = fs::canonicalize(std::env::temp_dir())?.join(platform::lock_directory()?);
-        platform::private_directory(&base)?;
+    pub fn acquire(
+        state: &Path,
+        root: &Path,
+        workspace: &Path,
+        mappings: &[(PathBuf, PathBuf)],
+    ) -> Result<Self> {
+        // Keep the same declared temp path as readback, including aliases and '..'.
+        let temp = std::env::temp_dir();
+        let directory =
+            crate::persist::external_output(state, &temp.join(platform::lock_directory()?))?;
+        let base = &directory.resolved;
+        ensure!(
+            base.parent() == Some(fs::canonicalize(&temp)?.as_path()),
+            "temporary directory changed; retry"
+        );
         let paths = std::iter::once(workspace).chain(
             mappings
                 .iter()
@@ -244,19 +260,32 @@ impl PathLocks {
             keys.insert(shine_core::digest::sha256_hex(&platform::path_key(path)));
         }
         let mut files = Vec::new();
+        directory.verify()?;
+        platform::private_directory(base)?;
         for key in keys {
             let path = base.join(key);
+            directory.verify()?;
             let file = platform::lock_file(&path)?;
             file.try_lock()
                 .context("another Shine file-group operation is active; retry when it finishes")?;
-            files.push(file);
+            files.push((path, file));
         }
-        Ok(Self(files))
+        Ok(Self { directory, files })
+    }
+    pub fn verify(&self) -> Result<()> {
+        self.directory.verify()?;
+        for (path, file) in &self.files {
+            ensure!(
+                platform::path_identity(path)? == platform::identity(file)?,
+                "file-group lock changed; retry"
+            );
+        }
+        Ok(())
     }
 }
 impl Drop for PathLocks {
     fn drop(&mut self) {
-        for file in &self.0 {
+        for (_, file) in &self.files {
             let _ = file.unlock();
         }
     }
@@ -268,19 +297,22 @@ struct OwnedFile {
     identity: platform::Identity,
 }
 pub(crate) struct Materialized {
+    state: PathBuf,
     root: PathBuf,
     files: Vec<OwnedFile>,
     directories: Vec<(PathBuf, File, platform::Identity)>,
 }
 impl Materialized {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(state: &Path, root: &Path) -> Self {
         Self {
+            state: state.into(),
             root: root.into(),
             files: Vec::new(),
             directories: Vec::new(),
         }
     }
     fn parents(&mut self, path: &Path) -> Result<()> {
+        let output = crate::persist::external_output(&self.state, path)?;
         let mut current = self.root.clone();
         for component in path
             .parent()
@@ -289,6 +321,7 @@ impl Materialized {
             .components()
         {
             current.push(component);
+            output.verify()?;
             if !current.try_exists()? && platform::private_directory(&current)? {
                 let file = platform::open_directory(&current)?;
                 let identity = platform::directory_identity(&file)?;
@@ -306,6 +339,7 @@ impl Materialized {
         check_path(&self.root, path)?;
         self.parents(path)?;
         check_path(&self.root, path)?;
+        crate::persist::external_output(&self.state, path)?;
         let file = platform::create_private(path)?;
         let identity = platform::identity(&file)?;
         self.files.push(OwnedFile {
@@ -321,6 +355,7 @@ impl Materialized {
     /// Transfer the completed files and directories to the caller; Drop no longer removes them.
     pub fn persist(&mut self) -> Result<()> {
         for owned in &self.files {
+            crate::persist::external_output(&self.state, &owned.path)?;
             check_path(&self.root, &owned.path)?;
             ensure!(
                 platform::path_identity(&owned.path)? == owned.identity
@@ -339,6 +374,7 @@ impl Materialized {
         for owned in self.files.drain(..).rev() {
             let remove = (|| {
                 check_path(&self.root, &owned.path)?;
+                crate::persist::external_output(&self.state, &owned.path)?;
                 let current = match platform::path_identity(&owned.path) {
                     Ok(identity) => identity,
                     // A child may consume its credential file (and its parent).
@@ -369,12 +405,14 @@ impl Materialized {
         }
         for (path, file, identity) in self.directories.drain(..).rev() {
             // Recheck ancestors before touching a directory; never follow a substituted link.
-            let same = path.parent().is_some_and(|parent| {
-                let probe = parent.join(".shine-directory-probe");
-                check_path(&self.root, &probe).is_ok()
-            }) && platform::open_directory(&path)
-                .and_then(|f| platform::directory_identity(&f))
-                .is_ok_and(|id| id == identity)
+            let same = crate::persist::external_output(&self.state, &path).is_ok()
+                && path.parent().is_some_and(|parent| {
+                    let probe = parent.join(".shine-directory-probe");
+                    check_path(&self.root, &probe).is_ok()
+                })
+                && platform::open_directory(&path)
+                    .and_then(|f| platform::directory_identity(&f))
+                    .is_ok_and(|id| id == identity)
                 && platform::directory_identity(&file).is_ok_and(|id| id == identity);
             if same
                 && let Err(error) = fs::remove_dir(&path)
@@ -401,40 +439,66 @@ impl Drop for Materialized {
     }
 }
 
-pub(crate) async fn write_cipher(
+pub(crate) fn write_cipher(
+    state: &Path,
     root: &Path,
     path: &Path,
     bytes: &[u8],
     previous: Option<CapturedFile>,
+    verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let mut parents = Materialized::new(root);
+    let output = crate::persist::external_output(state, path)?;
+    let mut parents = Materialized::new(state, root);
     parents.parents(path)?;
     let temp = path
         .parent()
         .context("parent required")?
         .join(format!(".shine-cipher-{}", uuid::Uuid::new_v4()));
-    let result = async {
-        use std::io::Write;
+    let mut staged = None;
+    let result = (|| {
+        use std::io::{Seek, Write};
+        output.verify()?;
         let mut file = platform::create_private(&temp)?;
+        staged = Some(platform::identity(&file)?);
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
+        verify()?;
+        // Git inspection can wait. Identity alone misses an in-place edit.
+        // Compare through the original handle without allocating a second ciphertext.
+        file.rewind()?;
+        let mut buffer = [0; 8192];
+        for expected in bytes.chunks(buffer.len()) {
+            let chunk = &mut buffer[..expected.len()];
+            file.read_exact(chunk)?;
+            ensure!(chunk == expected, "ciphertext staging file changed");
+        }
+        ensure!(
+            file.metadata()?.len() == bytes.len() as u64,
+            "ciphertext staging file changed"
+        );
         verify_optional(root, path, previous.as_ref(), MAX_CIPHER)?;
         let replacing = previous.is_some();
         // MoveFileExW cannot replace an open destination, even when its snapshot handle
         // shares deletion. Consume that handle only after the final snapshot check.
         // Plaintext ownership handles remain open until verification and cleanup finish.
         drop(previous);
-        if replacing {
-            crate::persist::finalize_temp(&temp, path).await?;
-        } else {
-            platform::publish_new(&temp, path)?;
-        }
-        platform::sync_cipher_parents(root, path)?;
+        output.verify()?;
+        ensure!(
+            Some(platform::path_identity(&temp)?) == staged,
+            "ciphertext staging file changed"
+        );
+        drop(file);
+        // No await between verification and publication: cancellation cannot
+        // drop the path locks while a queued replacement is still pending.
+        platform::publish_cipher(&temp, path, replacing)?;
+        platform::sync_cipher_parents(root, path)
+            .context("ciphertext published but directory sync failed")?;
         Ok::<_, anyhow::Error>(())
+    })();
+    if output.verify().is_ok() && staged.is_some() && platform::path_identity(&temp).ok() == staged
+    {
+        let _ = fs::remove_file(&temp);
     }
-    .await;
-    let _ = fs::remove_file(&temp);
     // Keep newly created ciphertext parents; they contain no plaintext.
     parents.directories.clear();
     result

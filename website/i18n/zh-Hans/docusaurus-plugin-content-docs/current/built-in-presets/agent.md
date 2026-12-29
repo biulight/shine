@@ -5,7 +5,7 @@ sidebar_position: 2
 
 # Claude Code 启动器
 
-`agent` 预设提供 `ccenv`，按所选 provider 启动 Claude Code：
+`agent` 预设提供 `ccenv`（支持 **macOS、Linux 和 Windows**），按所选 provider 启动 Claude Code：
 
 - 使用 Shine 加密保存凭据，启动时解密并传入 Claude Code，避免将密钥长期明文写入 Shell 启动文件或 provider 配置。
 - 一并切换 provider 的服务地址和模型设置。
@@ -13,8 +13,8 @@ sidebar_position: 2
 
 ## 准备加密凭据
 
-先安装 Bun、Shine 和 Claude Code，并按 [GPG](../guides/environment.md#使用-gpg-加密值) 或
-[age](../guides/environment.md#使用-age-identity) 指南配置加密后端。内置选项使用以下变量：
+先安装 Bun、Shine 和 Claude Code，并按 [GPG](../guides/secrets-and-workspaces.md#使用-gpg-加密值) 或
+[age](../guides/secrets-and-workspaces.md#使用-age-identity) 指南配置加密后端。内置选项使用以下变量：
 
 | Provider | 凭据用途 | Shine 中的加密变量 |
 | --- | --- | --- |
@@ -22,17 +22,22 @@ sidebar_position: 2
 | DeepSeek | DeepSeek API Key | `DEEPSEEK_API_KEY_SECRET` |
 | Qwen | Qwen API Key | `QWEN_API_KEY_SECRET` |
 
-首次录入密钥时，可直接通过标准输入加密保存，无需先在 Shine 中存明文（不带 `--from` 时
-会读取标准输入的原始字节直到 EOF 且不会去掉换行符，请注意不要带末尾换行，也避免把真实密钥留进 Shell 历史）：
+内置菜单还包含一个未启用的 `glm5` 占位项；如所用服务商的模型 ID 与内置示例不同，请按下方说明在 [`cc.providers.toml`](#customize-providers) 中核对或覆盖。
+
+保存个人密钥时，即使在项目目录内也请使用 `--global`。在 macOS 或 Linux 上，可通过标准输入直接加密，
+无需先在 Shine 中存明文。Shine 读取原始字节直到 EOF 并保留换行符——请避免末尾换行，
+也不要把真实密钥留在 Shell 历史里：
 
 ```bash
-printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --set DEEPSEEK_API_KEY_SECRET
+printf '%s' "$DEEPSEEK_API_KEY" | shine env secret encrypt --global --set DEEPSEEK_API_KEY_SECRET
 ```
 
-若 Shine 中已经以明文保存了 `DEEPSEEK_API_KEY`，也可以直接将其转存为密文：
+在 Windows PowerShell 上（管道向外部程序传字符串会附带换行符），或者如果用户私密 `shine.env.toml`
+中已临时写入 `DEEPSEEK_API_KEY`，建议改用下方的 `--from` 直接加密该条目。如果密钥保存在项目中，
+请先核对项目接收者，再将 `--global` 换成 `--project`：
 
 ```bash
-shine env secret encrypt --from DEEPSEEK_API_KEY --set DEEPSEEK_API_KEY_SECRET
+shine env secret encrypt --global --from DEEPSEEK_API_KEY
 ```
 
 加密不会删除原明文条目。确认下文的加密凭据启动成功后，再从对应的
@@ -58,7 +63,7 @@ shine shell install agent
 ccenv
 ```
 
-选择已准备凭据的 provider，直接回车默认选择 Codex。`ccenv` 会解密所选凭据并启动 Claude Code，
+选择已准备凭据的 provider（可输入序号或 provider ID，直接回车默认选择 Codex）。`ccenv` 会解密所选凭据并启动 Claude Code，
 无需单独运行 `decrypt` 或 `export`。按配置的解密后端要求完成 PIN、触摸或其他授权。
 
 Claude 参数会原样转发。例如，执行单次提示：
@@ -67,7 +72,7 @@ Claude 参数会原样转发。例如，执行单次提示：
 ccenv --print "hello"
 ```
 
-此时仍会出现 provider 选择提示。开头的 `-r`、`--run` 会被当作启动器兼容选项；如需原样传给
+此时仍会出现 provider 选择提示。开头的 `-r`、`--run` 会由 `ccenv` 自身解析；如需原样传给
 Claude，先写 `--`：
 
 ```bash
@@ -101,7 +106,7 @@ CLAUDE_CODE_SUBAGENT_MODEL = "deepseek-flash" # 子代理默认模型
 按上文将加密凭据保存在 `DEEPSEEK_API_KEY_SECRET`，不要把密钥值写入此文件。
 新增 provider 时，添加一组 `[[providers]]` 及其 `[providers.env]`，使用不同的 `id`。
 
-关联 overlay 后，首次使用按上文安装；已有安装在默认 snapshot 模式下，通过以下命令应用新配置：
+关联 overlay 后，首次使用按上文安装；已有安装请运行以下命令应用更新后的配置：
 
 ```bash
 shine update shell/agent

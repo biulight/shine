@@ -21,6 +21,15 @@ mod lint;
 mod managed_json;
 pub use managed_json::AppJsonRelocationContent;
 mod file_claims;
+mod guarded_io;
+pub use file_claims::{
+    CONFIG_WRITE_LOCK, CONFIGURATION_SIDECARS, OVERLAY_STAGE_PREFIX, is_configuration_sidecar,
+    is_overlay_entry,
+};
+pub(crate) use file_claims::{
+    ControlEntry, STATE_RESERVED_MESSAGE, account_control_parents, contains_sidecar_lock,
+    control_entry, is_file_group_lock_directory, maintenance_scope,
+};
 mod memory;
 mod metadata_diagnostic;
 mod operation_lock;
@@ -33,6 +42,7 @@ mod preset_tree;
 mod privileged_files;
 mod process_scope;
 mod profile;
+mod recovery_check;
 mod review_path;
 mod schema;
 pub mod secret_files;
@@ -54,6 +64,7 @@ mod validation;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use crate::action::shell_receipt::LauncherFormat;
 pub use action_executor::{
     APP_OPERATION_JOURNAL_FILE, AppOperationExecutionV1, AppRecoveryReportV1,
 };
@@ -87,6 +98,7 @@ pub use lint::{
     PresetLintSummaryV1, lint_preset_path,
 };
 pub use memory::InMemoryHost;
+pub use operation_lock::{HeldLocks, PublicationLocks};
 pub use pack::{
     PRESET_BUNDLE_SCHEMA_VERSION, PresetPackArtifactV1, PresetPackArtifactV2, PresetPackArtifactV3,
     PresetPackReportV1, PresetPackReportV2, PresetPackReportV3, pack_preset_path,
@@ -114,6 +126,7 @@ pub use profile::{
     ShellConfigUpdate, ShellProfileRemoval, detach_account_shell_loader,
     managed_shell_profile_path, shell_source_command, supports_completion_registration,
 };
+pub use recovery_check::{RecoveryCheck, RecoveryChecks, RecoveryIssue, check_migration_journal};
 pub use schema::{
     PRESET_SCHEMA_REFERENCE_VERSION, PresetSchemaReferenceV1, PresetSchemaReferenceV2,
     preset_schema_reference_v1, preset_schema_reference_v2,
@@ -161,10 +174,31 @@ pub use validation::{
     capture_preset_migration_path, validate_preset_migration_candidate, validate_preset_path,
 };
 
+/// Local execution effects, separate from the historical V1 action lists.
+/// Count actions, not files. A cleared journal alone is not a rollback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecoverySummary {
+    pub rolled_back: usize,
+    pub committed_cleanup: usize,
+    /// A retry may also discard backups for files restored by an earlier attempt.
+    pub restored_cleanup: bool,
+}
+
+/// Development trust must distinguish managed Git sources at a reused path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverlaySource {
+    #[default]
+    Local,
+    Unverified,
+    Managed(crate::plan::SnapshotDigestV1),
+}
+
 /// Fully resolved runtime inputs. Domain code must not rediscover these from
 /// ambient process state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeContext {
+    /// Physical launcher binding when the selected state path traverses a parent.
+    pub launcher_root: Option<PathBuf>,
     pub home_dir: PathBuf,
     pub shine_dir: PathBuf,
     pub presets_dir: PathBuf,
@@ -180,6 +214,13 @@ pub struct RuntimeContext {
     pub self_uninstall_shell_profiles: bool,
     pub external_shell_mode: ExternalShellMode,
     pub is_external_presets: bool,
+    /// Categories with ambiguous source provenance in an implicit state-local base.
+    pub implicit_cache_categories: Option<std::collections::BTreeSet<String>>,
+    /// Local selector evidence, independent of the reviewable code snapshot.
+    pub overlay_source: OverlaySource,
+    /// When supplied, only these captured physical roots can receive development
+    /// grants. Isolated callers may use the category origins of their snapshot.
+    pub development_roots: Option<BTreeMap<PresetSourceKind, PathBuf>>,
     pub trust_grants: Vec<crate::trust::TrustGrantV1>,
     pub linux_split_dns_ready: bool,
     pub running_as_admin: bool,
@@ -200,6 +241,7 @@ impl RuntimeContext {
         platform: RuntimePlatform,
     ) -> Self {
         Self {
+            launcher_root: None,
             cache_dir: shine_dir.join("cache"),
             data_dir: home_dir.join(".local/share"),
             app_default_dest_root: home_dir.join(".config"),
@@ -214,6 +256,9 @@ impl RuntimeContext {
             self_uninstall_shell_profiles: false,
             external_shell_mode: ExternalShellMode::Snapshot,
             is_external_presets: false,
+            implicit_cache_categories: Default::default(),
+            overlay_source: OverlaySource::Local,
+            development_roots: None,
             trust_grants: Vec::new(),
             linux_split_dns_ready: true,
             running_as_admin: false,
@@ -263,6 +308,30 @@ enum SecretFileAccess {
     Provider(std::sync::Arc<dyn secret_files::SecretFileProvider>),
 }
 
+/// Revalidate frontend-owned configuration after waiting for lifecycle locks.
+/// A successful check still requires Core's ordinary plan and permission validation.
+pub trait ConfigurationCheck: Send + Sync {
+    fn verify(&self) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+
+    /// Legacy Shell links and receipt-only changes can precede the first
+    /// transaction. Notify only on actual publication, never on inspection.
+    fn record_unlocked_change(&self) {}
+
+    /// A new action that had to wait for the independent operation lock.
+    fn verify_contended(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        self.verify()
+    }
+
+    /// A new action under an already checked domain lock, with no further lock wait.
+    fn verify_uncontended(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        self.verify()
+    }
+}
+
 /// Recheck the frontend's approved installation inventory under the Shell transaction locks.
 pub trait SelfUninstallCheck<H>: Send + Sync {
     fn check<'a>(
@@ -279,6 +348,8 @@ pub struct CoreRuntime<H> {
     pub(crate) operation_code_grants: Vec<crate::trust::TrustGrantV1>,
     secret_changes: std::sync::Mutex<std::collections::BTreeSet<String>>,
     secret_access: Option<SecretFileAccess>,
+    configuration_check: Option<Box<dyn ConfigurationCheck>>,
+    held_locks: operation_lock::HeldLocks,
     self_uninstall_check: Option<Box<dyn SelfUninstallCheck<H>>>,
     host: H,
     installer_color: bool,
@@ -292,6 +363,8 @@ impl<H> CoreRuntime<H> {
         Self {
             operation_code_grants: Vec::new(),
             secret_access: None,
+            configuration_check: None,
+            held_locks: Default::default(),
             self_uninstall_check: None,
             secret_changes: std::sync::Mutex::new(Default::default()),
             analysis: CodeAnalysisSession::default(),
@@ -304,12 +377,51 @@ impl<H> CoreRuntime<H> {
         }
     }
 
+    /// Share immutable inputs for a batch recheck, without copying action
+    /// callbacks, decryption authority, transaction state or execution grants.
+    pub(crate) fn observation_runtime(&self) -> Self
+    where
+        H: Clone,
+    {
+        let mut runtime = Self::new(
+            self.host.clone(),
+            self.context.clone(),
+            self.presets().clone(),
+        );
+        runtime.secret_access = self.secret_access.as_ref().map(|access| {
+            SecretFileAccess::Observation(match access {
+                SecretFileAccess::Observation(io) => io.clone(),
+                SecretFileAccess::Provider(io) => io.clone(),
+            })
+        });
+        runtime
+    }
+
     pub fn with_secret_file_provider(
         mut self,
         provider: std::sync::Arc<dyn secret_files::SecretFileProvider>,
     ) -> Self {
         self.secret_access = Some(SecretFileAccess::Provider(provider));
         self
+    }
+
+    pub fn with_configuration_check(mut self, check: Box<dyn ConfigurationCheck>) -> Self {
+        self.configuration_check = Some(check);
+        self
+    }
+
+    async fn verify_configuration(&self) -> anyhow::Result<()> {
+        if let Some(check) = &self.configuration_check {
+            check.verify().await?;
+        }
+        self.held_locks.verify()
+    }
+
+    async fn verify_action_inputs(&self) -> anyhow::Result<()> {
+        if let Some(check) = &self.configuration_check {
+            check.verify_uncontended().await?;
+        }
+        self.held_locks.verify()
     }
 
     pub fn with_self_uninstall_check(mut self, check: Box<dyn SelfUninstallCheck<H>>) -> Self {
@@ -411,6 +523,7 @@ pub use app::{
 };
 pub use bootstrap::{
     MissingPresetRoots, PresetSnapshotRequest, PresetSnapshotSource,
-    capture_embedded_preset_snapshot, capture_preset_snapshot, capture_preset_snapshot_with_policy,
+    capture_embedded_preset_snapshot, capture_lifecycle_preset_snapshot, capture_preset_snapshot,
+    capture_preset_snapshot_with_policy,
 };
 pub use preset_tree::{PresetTree, read_preset_file_at};

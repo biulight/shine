@@ -8,6 +8,15 @@ use anyhow::{Context, Result, bail};
 pub use shine_core::digest::sha256_hex as sha256;
 use std::{collections::BTreeSet, path::Path};
 
+pub(super) fn is_absolute_remote_workspace(value: &str) -> bool {
+    // An environment policy compares the peer's string verbatim, never opens it.
+    // Preserve native bindings accepted by earlier releases, including "..".
+    Path::new(value).is_absolute()
+        || (value.starts_with('/')
+            && !value.contains('\\')
+            && !value.split('/').any(|part| part == ".."))
+}
+
 pub(super) fn validate_store(store: &PolicyStore) -> Result<()> {
     if !matches!(store.version, 1 | 2) {
         bail!(
@@ -29,7 +38,7 @@ pub(super) fn validate_store(store: &PolicyStore) -> Result<()> {
         validate_wire_string(&policy.ssh_target, "ssh target")?;
         if let Some(remote_workspace) = &policy.remote_workspace {
             validate_wire_string(remote_workspace, "remote workspace")?;
-            if !Path::new(remote_workspace).is_absolute() {
+            if !is_absolute_remote_workspace(remote_workspace) {
                 bail!(
                     "policy {} remote_workspace must be an absolute path",
                     policy.name

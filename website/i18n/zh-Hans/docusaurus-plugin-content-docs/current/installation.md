@@ -9,6 +9,19 @@ import TabItem from '@theme/TabItem';
 # 安装与升级
 
 官方脚本从 GitHub Releases 下载适用于 macOS、Linux 或 Windows 的 Shine，支持 x86_64 和 ARM64。
+已经在用 Shine？替换程序前请先[确认升级方式](#升级-shine)。
+
+## 选择版本 {#choose-release}
+
+当前正在阅读 **Next（Shine 3.0）** 文档。
+
+- **最新稳定版（目前为 2.x）：** 直接运行下方默认的 macOS/Linux 或 Windows 安装脚本（不要设置 `SHINE_VERSION`），并将右上角文档版本切换为对应稳定版。
+- **Shine 3.0 候选发布版（`v3.0.0-rc.1`）：** 先在 [GitHub Releases](https://github.com/biulight/shine/releases) 确认已发布 `v3.0.0-rc.1` 及安装脚本，再使用对应平台的**指定版本**选项卡安装。
+- **滚动预览版：** 参见[安装预览版](#安装-preview)（可能每天更新）。
+
+如果正在从 2.x 升级，安装 3.0 前请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
+打开新终端，使用对应平台的**指定版本**选项卡安装；迁移前运行 `shine --version`，
+确认版本号恰好是 `3.0.0-rc.1`。若不一致，请检查当前终端通过 `PATH` 找到的是哪个程序。
 
 ## macOS 与 Linux
 
@@ -41,8 +54,8 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 <TabItem value="version" label="指定版本">
 
 ```bash
-curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.2 sh install.sh
+curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.sh &&
+  SHINE_VERSION=3.0.0-rc.1 sh install.sh
 ```
 
 </TabItem>
@@ -73,9 +86,11 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 <TabItem value="version" label="指定版本">
 
 ```powershell
-Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.2"
-.\install.ps1
+& {
+    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+    $env:SHINE_VERSION = "3.0.0-rc.1"
+    .\install.ps1
+}
 ```
 
 </TabItem>
@@ -89,7 +104,8 @@ $env:SHINE_VERSION = "2.14.2"
 
 ## 安装预览版 {#安装-preview}
 
-如果已安装正式版，预览版会替换同一目录中的正式版。
+预览版会替换同一目录中的稳定版。
+在已有的 2.x 安装上试用 3.0 预览版前，请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)并保留配套的 2.x 程序。
 预览版的稳定性可能低于正式版。如果之前设置过 `SHINE_VERSION`，请先取消设置再运行安装脚本（例如在 PowerShell 中运行 `Remove-Item Env:SHINE_VERSION`）。
 
 macOS 或 Linux：
@@ -138,25 +154,36 @@ cargo install shine-cli
 升级前请阅读[升级与迁移](./guides/upgrading.md)，按当前版本和使用的功能确认必要操作。
 新增功能与修复列表见[版本说明](https://github.com/biulight/shine/releases)。
 
-按需选择一条更新命令：
+从 2.x 升到 3.0（包括预览版）前，请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
+切换渠道会更换程序，之前的配置和安装记录不会自动还原。
+
+**要从 3.x 退回 2.x？** 即使显式指定渠道，`shine self upgrade` 也会拒绝安装旧主版本。
+预览版和候选发布版（RC）同样适用。如果 3.x 已写入变更，或你无法确定，
+请先[成套恢复 2.x 安装](./guides/upgrading.md#downgrade-to-shine-2)，再运行任何 2.x 命令。
+只替换程序可能让已停用命令包装器的项目重新注入凭据。
 
 | 操作 | 命令 |
 | --- | --- |
 | 升级到最新稳定版 | `shine self upgrade` |
-| 重新安装最新稳定版，也可从预览版切回 | `shine self upgrade --channel stable` |
+| 重装最新稳定版，或在同一大版本内切回稳定版 | `shine self upgrade --channel stable` |
 | 更新到滚动预览版 | `shine self upgrade --channel preview` |
 
 ## 安装额外的 Shine 副本
 
-使用 `shine self install --dest <PATH>`（`<PATH>` 为目标可执行文件路径，例如 `~/bin/shine`）将 Shine 安装到另一个位置。如果打算从这个副本运行
-`shine self upgrade`，建议选择当前用户可写的目录。如需通过命令名运行该副本，请将其所在目录加入 `PATH`。
+使用 `shine self install --dest <PATH>`（`<PATH>` 为目标可执行文件路径，例如 `~/bin/shine`）将 Shine 安装到另一个位置。
+在 Unix 上省略 `--dest` 时默认安装到 `/usr/local/bin/shine`（可能需要 `sudo`），与默认安装到 `~/.local/bin/shine` 的 `install.sh` 不同。
+请选择 Shine 管理的预设镜像以外的可写目录，即使镜像已解除链接也一样。如需通过命令名运行该副本，请将其所在目录加入 `PATH`。
 
-Shine 自升级时也会更新这个副本。如果提示副本更新失败，请参阅[故障排查](./troubleshooting.md#copy-update-failed)。
+Shine 将目标路径记录在所选用户配置的 `config.toml` 中。从任何目录自升级都会同步这个副本。
+如果旧版只在项目的 `shine.config.toml` 中记录了路径，请从另一份 Shine 可执行文件运行
+`shine self install --dest <PATH>`，将该副本登记为今后的同步目标。卸载时会保留项目里的旧设置。
+
+如果提示副本更新失败，请参阅[故障排查](./troubleshooting.md#copy-update-failed)。
 
 ## 卸载 Shine
 
 在需要清理的账户和配置下，运行 `shine self uninstall --dry-run`，查看将移除哪些内容、哪些 Shine
-程序副本会保留。Shine 会保留个人配置、任务、外部预设、加密身份，以及通过 bootstrap 安装的软件。
+程序副本会保留。Shine 会保留个人配置、任务、外部预设、加密身份，以及通过系统初始化（bootstrap）安装的软件。
 
 运行 `shine self uninstall` 并确认卸载。如需跳过确认，可加 `--yes`。
 清理完成后，按 Shine 的提示处理剩余的可执行文件或启动项。

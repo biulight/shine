@@ -6,7 +6,24 @@ mod resource;
 mod selected;
 mod selection;
 use super::*;
+use crate::plan::{PlanActionV1, PlanStepKindV1, PlanStepV1, PlanV1};
 use selection::ManagedSysSelection;
+
+fn reviewed_step<'a>(plan: Option<&'a PlanV1>, id: &str) -> Option<&'a PlanStepV1> {
+    let target = format!("sys/{id}");
+    plan?.steps.iter().find(|step| step.target == target)
+}
+
+fn preserved_resource(receipt: &SystemReceipt) -> anyhow::Error {
+    let resource = match receipt {
+        SystemReceipt::ManagedFile(file) => format!("managed file {}", file.destination.display()),
+        SystemReceipt::SplitDns(dns) => format!("split DNS resource {}", dns.resource),
+        SystemReceipt::Script { .. } => {
+            return anyhow::anyhow!("script receipt is not a managed system resource");
+        }
+    };
+    ResourceConflict::user_modified(format!("{resource} was modified; keeping user content")).into()
+}
 
 struct ManagedSysState {
     manifest: SysRunManifest,

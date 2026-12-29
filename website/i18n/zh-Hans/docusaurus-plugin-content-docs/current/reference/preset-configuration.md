@@ -5,8 +5,8 @@ sidebar_position: 3
 
 # 预设编写规范（shine.toml）
 
-编写类别的 `shine.toml` 时，可在本页查询字段。创建、关联、授权和验证类别的流程见
-[自定义预设](../guides/custom-presets.md)。全局与项目设置属于[配置参考](./configuration.md)，
+编写类别的 `shine.toml` 时，可在本页查询字段。创建、验证和打包类别的流程见
+[编写与发布预设](../guides/author-presets.md)（overlay 与外部代码授权见[用 Overlay 自定义预设](../guides/custom-presets.md)）。全局与项目设置属于[配置参考](./configuration.md)，
 不应写入本文件。
 
 | 位置 | 配置内容 |
@@ -45,7 +45,7 @@ App 文件级 `dest` 还支持 `{ base = "data-dir", path = "com.example.app" }`
 Sys 安装器没有 `runtime` 字段。Bun Shell 入口不能与 `needs_source = true` 组合。
 
 Bun 的安装与语言行为见 [Bun 官方文档](https://bun.sh/docs)。外部预设使用 registry 包的方法见
-[锁定依赖](../guides/custom-presets.md#在外部-bun-预设中使用锁定依赖)。
+[锁定依赖](../guides/author-presets.md#在外部-bun-预设中使用锁定依赖)。
 
 ### 文件转换 {#transforms}
 
@@ -53,7 +53,7 @@ Bun 的安装与语言行为见 [Bun 官方文档](https://bun.sh/docs)。外部
 
 | 值 | 作用 |
 | --- | --- |
-| `template` | 用 Shine 环境值替换 `@@VARIABLE@@`；缺少变量时失败。不会按目标语言自动添加引号或转义。 |
+| `template` | 用用户层的值替换 `@@VARIABLE@@`；缺少变量时失败。不会按目标语言自动添加引号或转义。 |
 | `jsonc-to-json` | 将 JSONC 输入转换为 JSON。 |
 
 例如，`transforms = ["template", "jsonc-to-json"]` 先替换变量，再转换格式。
@@ -79,12 +79,18 @@ env = [
 
 只填写变量名，不填写值或密文。名称以 ASCII 字母或 `_` 开头，后续可用 ASCII 字母、数字、`_`。
 同一来源的敏感度声明必须一致。这些输入已提供环境权限声明，无需在 `permissions.environment`
-中重复。旧的 `env = ["SOURCE=TARGET"]` 字符串数组需要[迁移](../guides/custom-presets.md#迁移-1x-来源)。
+中重复。旧的 `env = ["SOURCE=TARGET"]` 字符串数组需要[迁移](../guides/author-presets.md#迁移-1x-来源)。
 
-Shell 输入注入要求 `PATH` 中有 `shine`，优先读取 `SOURCE_SECRET`，其次是明文 `SOURCE`，
-不会加入工作区的默认密钥绑定。App 输入按 `source` 的准确名称读取 Shine 配置，不会自动查找
+Shell Bun 入口在调用时解析声明的输入，可以使用调用方项目的值。
+注入要求 `PATH` 中有 `shine`，优先读取 `SOURCE_SECRET`，其次是明文 `SOURCE`，
+不会加入工作区的默认密钥绑定。Shell Bun 入口的 `target` 不能是 `SHINE_CONFIG_DIR` 或
+`SHINE_PRESETS`，省略 `target` 时也会检查默认使用的 `source` 名称。Windows 下的大小写变体同样受限。
+手动使用 `env run --no-workspace` 按启动器的方式调用 `bun --no-install` 或 `bun --install=fallback`
+时也有相同限制。
+
+App 输入按 `source` 的准确名称读取用户设置，不会自动查找
 `SOURCE_SECRET` 或解密其值。artifact 和脚本 hook 省略未配置的可选输入；生成器和命令 hook
-要求其列出的输入均已配置。声明 `env` 不会将进程与继承的环境隔离。实际值的配置和加密见[环境指南](../guides/environment.md)。
+要求其列出的输入均已配置。声明 `env` 不会将进程与继承的环境隔离。实际值的配置见[环境指南](../guides/environment.md)。
 
 ## App 类别 {#app}
 
@@ -109,7 +115,7 @@ transforms = ["template", "jsonc-to-json"]
 | `description` | 无 | 类别的可读说明。 |
 | `dest` | 必填 | 默认目标根目录，见[路径规则](#platforms-and-paths)。 |
 | `list_mode` | 显式声明 `files` 时为 `files`，否则为 `category` | 控制 App 状态和更新输出按文件或类别分组。可用目录始终按类别展示。 |
-| `files` | 自动发现类别文件 | 显式文件列表。省略时发现除 `shine.toml` 外的文件；`secret_files` 列表非空时不再隐式发现。使用显式条目避免把辅助脚本作为安装目标。 |
+| `files` | 自动发现类别文件 | 显式文件列表。省略时发现除 `shine.toml` 与 `shine.test.toml` 外的文件；`secret_files` 列表非空时不再隐式发现。使用显式条目避免把辅助脚本作为安装目标。 |
 | `secret_files` | `[]` | 基于工作区的加密文件组，见[密钥文件](#secret-files)。 |
 | `artifact` | 无 | 显式 apply/remove 操作使用的脚本。 |
 | `post_install`、`post_upgrade` | 无 | 单个 hook 或非空 hook 数组，见[生命周期 hook](#hooks)。 |
@@ -184,19 +190,19 @@ JSON 合并要求转换后的内容为对象，且包含所有受管键。每个
 
 ### 密钥文件：`[[secret_files]]` {#secret-files}
 
-要求 App 元数据版本 `3`，以及 workspace 版本 `3` 的文件组。
+要求 App 元数据版本 `3`，以及工作区版本 `3` 的文件组。
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `workspace` | 必填字符串 | 相对于类别目录的 workspace 文件路径。 |
-| `file_group` | 必填字符串 | 该 workspace 中声明的文件组。 |
-| `mode` | 必填字符串 | 已声明的 workspace mode，例如 `production`；不会隐式选择默认 mode。 |
+| `workspace` | 必填字符串 | 相对于类别目录的工作区文件路径。 |
+| `file_group` | 必填字符串 | 该工作区中声明的文件组。 |
+| `mode` | 必填字符串 | 已声明的工作区模式，例如 `production`；不会隐式选择默认模式。 |
 | `auto_decrypt` | `false` | 安装或升级时释放并管理明文；`false` 只安装加密材料，不自动释放明文。 |
 | `unix_uid`、`unix_gid` | 执行安装的用户/组 | Unix 上明文文件的数字用户/组 ID；更改归属可能需要管理员权限。 |
 | `unix_mode` | `"0600"` | Unix 权限字符串，仅支持 `"0400"` 或 `"0600"`。 |
 
-Windows 上省略全部 Unix 字段。明文目标由 workspace 映射提供。不要在 `files` 中重复声明
-workspace/密文文件，不要把明文放入预设，也不能与其他受管目标重叠。密钥文件不支持生成器、
+Windows 上省略全部 Unix 字段。明文目标由工作区映射提供。不要在 `files` 中重复声明
+工作区/密文文件，不要把明文放入预设，也不能与其他受管目标重叠。密钥文件不支持生成器、
 转换、JSON 合并或自动目标迁移。启用明文释放前先阅读[权限与恢复限制](../guides/app-presets.md#managed-secret-files)。
 
 ### App 脚本路径 {#app-script-paths}
@@ -316,6 +322,7 @@ eval = ["fzf", "--{shell}"]
 | `command` | 必填 `command` 名称；可选 `version_args = []`，用于向该程序请求版本信息。 |
 | `path` | 必填 `path`，检查路径是否存在。 |
 | `any` | 必填非空 `probes` 数组，条目为 `{ kind = "command", command = "..." }` 或 `{ kind = "path", path = "..." }`；任一检查成功即可。 |
+| `dpkg` | 必填非空 `packages` 数组，要求所列 Debian/Ubuntu 软件包全部已安装；可选 `conflicts = []` 指定必须不存在的冲突包（用于 Ubuntu）。 |
 
 `[items.install]` 必须选择一个 `kind`：
 

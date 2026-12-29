@@ -8,11 +8,12 @@ slug: /built-in-presets
 
 Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需选用或定制。
 
-| 预设类型 | 查看与检查 | 预览与安装 | 卸载 |
+| 预设类型 | 查看与检查 | 预览与安装 | 卸载 / 停用 |
 | --- | --- | --- | --- |
-| Shell | `shine shell list` / `shine info shell/<name>` | `shine shell install <name>`（写入前展示完整计划并默认选「否」） | `shine shell uninstall <name> --dry-run` |
+| Shell | `shine shell list` / `shine shell info <name>` | `shine shell install <name>`（写入前展示完整计划并默认选「否」） | `shine shell uninstall <name> --dry-run` |
 | 应用（App） | `shine app list` / `shine app info <name>` | `shine app install <name> --dry-run`，确认后去掉 `--dry-run` | `shine app uninstall <name> --dry-run` |
-| 系统（Sys） | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run`（或 `shine sys apply <item> --dry-run`） | `shine sys uninstall <item> --dry-run`（仅受管系统设置） |
+| 系统（安装工具） | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run`，确认后去掉 `--dry-run` | `shine sys profile disable <item>`（停用 Shell 集成；软件本体由系统包管理器卸载） |
+| 系统（受管设置） | `shine sys list` / `shine sys info <item>` | `shine sys apply <item> --dry-run`，确认后去掉 `--dry-run` | `shine sys uninstall <item> --dry-run` |
 
 ## Shell 预设
 
@@ -42,15 +43,15 @@ Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需�
 | --- | --- |
 | `archey4` | `~/.config/archey4`（macOS/Linux）。主机、CPU、内存、磁盘与网络摘要布局。 |
 | [`clash-verge`](./clash-verge.md) | 订阅之外的本地代理、策略组与规则。需要 Bun；默认示例不生效，需定制后接入订阅编辑器。 |
-| `docker-desktop` | `~/AppData/Roaming/Docker/settings-store.json`（仅 Windows）。读取 `PROXY_HOST` 和 `HTTP_PROXY_PORT`，替换 `proxy` 与 `containersProxy` 配置块并保留块外设置。需重启 Docker Desktop。 |
-| `docker-engine` | `/etc/docker/daemon.json`（Unix，需管理员权限）或 `~/.docker/daemon.json`（Windows）。读取 `PROXY_HOST`、`HTTP_PROXY_PORT`、`PROXY_NO_PROXY`；会替换整份 `daemon.json`，安装前请审阅现有设置（macOS Docker Desktop 用户通常应直接在 Docker Desktop 内配置代理）。需重启 daemon。 |
-| `fastfetch` | `~/.config/fastfetch`。硬件、系统、网络与外观摘要布局。 |
-| `ghostty` | `~/.config/ghostty`（macOS/Linux）。明暗外观（可选 `GHOSTTY_BG_LIGHT` / `GHOSTTY_BG_DARK`）与分屏快捷键（`Ctrl + H/J/K/L`）。 |
-| `git` | `~/.gitconfig`。状态、分支、图形日志别名与常用默认设置（拉取时 rebase、推送当前分支）。 |
-| `JetBrains` | `~/.ideavimrc`。IdeaVim 编辑与分屏导航映射，需要启用 IdeaVim 插件。 |
-| `starship` | `~/.config/starship.toml`。时间、Git 信息和命令结果等提示符设置，需要在 Shell 中启用 Starship。 |
+| `docker-desktop` | `~/AppData/Roaming/Docker/settings-store.json`（仅 Windows）。读取 `PROXY_HOST` 和 `HTTP_PROXY_PORT`（默认 `127.0.0.1:6152`），替换 `proxy` 与 `containersProxy` 配置块并保留块外设置。需重启 Docker Desktop。 |
+| `docker-engine` | `/etc/docker/daemon.json`（Unix）或 `~/.docker/daemon.json`（Windows），各平台均请求管理员权限。读取 `PROXY_HOST`、`HTTP_PROXY_PORT`、`PROXY_NO_PROXY`（默认 `127.0.0.1:6152`）；会替换整份 `daemon.json`，安装前请审阅现有设置（macOS Docker Desktop 用户通常应直接在 Docker Desktop 内配置代理）。需重启 daemon。 |
+| `fastfetch` | `~/.config/fastfetch`。硬件、系统、网络与外观摘要布局（图标需要 Nerd Font）。 |
+| `ghostty` | `~/.config/ghostty`（macOS/Linux）。明暗外观（可选 `GHOSTTY_BG_LIGHT` / `GHOSTTY_BG_DARK`）、默认 `JetBrains Mono Nerd Font`、全局快捷终端 ``Ctrl+` `` 与分屏快捷键（`Ctrl + H/J/K/L`；macOS 上会取消 `Cmd+[` / `Cmd+]` 绑定）。 |
+| `git` | `~/.gitconfig`。状态、分支、图形日志别名与常用默认设置（`core.editor = vim`、拉取时 rebase、推送当前分支）。**会备份并替换原有 `~/.gitconfig`**，提交前请通过 overlay 或编辑恢复 `user.name`、`user.email` 及凭据配置。 |
+| `JetBrains` | `~/.ideavimrc`。个性化 IdeaVim 编辑与分屏导航映射，附带中文 Which-Key 菜单（`jk` → `<ESC>`，重映射 `H/J/K/L`）。需要 IdeaVim，以及可选插件 Which-Key、AceJump、Translation、EasyMotion、Sneak。 |
+| `starship` | `~/.config/starship.toml`。时间、Git 信息和命令结果等提示符设置（需要 Nerd Font），需要在 Shell 中启用 Starship。 |
 | [`surge`](./surge.md) | 本地代理、策略组与规则，可选 URI 订阅。macOS；需要 Bun 和正在运行、CLI 支持模块管理的 Surge，应用前需定制本地配置。 |
-| `vim` | `~/.vim`。编辑、搜索、缩进、按键配置及本机覆盖文件；运行 `shine info app/vim` 查看文件并核对主题与插件要求。 |
+| `vim` | `~/.vim`。深度定制的 Vim 配置（500+ 行，重映射 `s`/`Q`/`S`/`J`/`K` 并将 `*.md` 识别为 `vimwiki`）及本机覆盖文件。依赖 `vim-plug` 与 `solarized` 配色——安装前请运行 `shine info app/vim` 核对。 |
 
 ## 系统预设
 
@@ -82,7 +83,7 @@ Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需�
 系统预设（`shine sys`）支持 **macOS**、**Ubuntu**、**官方 x86_64 Arch Linux** 与 **Windows**（见上文[系统预设](#系统预设)）。以下自动生成的表格列出内置 App 与 Shell 预设的平台支持：
 
 <!-- BEGIN GENERATED PRESET PLATFORM CAPABILITIES -->
-| Preset capability | macOS | Linux | Windows |
+| 预设能力 | macOS | Linux | Windows |
 | --- | --- | --- | --- |
 | `app/JetBrains` | ✓ | ✓ | ✓ |
 | `app/archey4` | ✓ | ✓ | — |

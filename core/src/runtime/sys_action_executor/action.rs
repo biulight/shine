@@ -195,9 +195,13 @@ mod tests {
                 .is_err()
         );
         assert!(
-            super::super::recover_sys_action(&host, &kind)
-                .await
-                .is_err()
+            super::super::recovery_file_changes(
+                &kind,
+                &ReviewedSysFiles::default(),
+                SysRecoveryAssessment::Rollback,
+                false
+            )
+            .is_err()
         );
         assert!(host.operations().is_empty());
     }

@@ -299,17 +299,20 @@ pub(crate) fn lock_directory() -> Result<String> {
 }
 
 pub(crate) fn publish_new(temp: &Path, path: &Path) -> Result<()> {
+    publish_cipher(temp, path, false)
+}
+
+pub(crate) fn publish_cipher(temp: &Path, path: &Path, replace: bool) -> Result<()> {
     let temp = wide(temp)?;
     let path = wide(path)?;
-    // No REPLACE_EXISTING: a concurrent creator is never overwritten. WRITE_THROUGH
-    // waits for durable publication before --remove-plaintext may discard originals.
-    unsafe {
-        checked(MoveFileExW(
-            temp.as_ptr(),
-            path.as_ptr(),
-            MOVEFILE_WRITE_THROUGH,
-        ))
-    }
+    // Never clobber a concurrent creator when the destination was absent.
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    unsafe { checked(MoveFileExW(temp.as_ptr(), path.as_ptr(), flags)) }
 }
 
 pub(crate) fn sync_cipher_parents(_root: &Path, _path: &Path) -> Result<()> {

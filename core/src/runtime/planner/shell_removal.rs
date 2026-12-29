@@ -19,7 +19,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .filter(|entry| shell_entry_selected(entry, selection.as_ref()))
             .collect::<Vec<_>>();
-        self.plan_legacy_shell_removal(selection, manifest, planning)
+        let legacy_removals = self
+            .plan_legacy_shell_removal(selection, manifest, !selected_entries.is_empty(), planning)
             .await?;
         let selected_keys = selected_entries
             .iter()
@@ -40,20 +41,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .await?;
         self.plan_receipted_shell_removal(&selected_entries, planning)
             .await?;
-        let global_cache_purge =
-            !self.context().is_external_presets && request.purge && selection.is_none();
-        self.plan_shell_purge_roots(request, &categories_removed, planning)
-            .await?;
-        if global_cache_purge {
-            self.plan_shell_global_cache_purge(planning).await?;
-        }
+        let mut cache_files = Vec::new();
         for category in categories_removed {
-            if !self.context().is_external_presets && !global_cache_purge {
-                self.plan_shell_category_cache_removal(category, planning)
-                    .await?;
+            if !self.context().is_external_presets {
+                self.plan_shell_category_cache_removal(
+                    category,
+                    manifest,
+                    planning,
+                    &mut cache_files,
+                )
+                .await?;
             }
-            self.plan_shell_snapshot_removal(category, planning).await?;
+            self.plan_shell_snapshot_removal(category, manifest, &legacy_removals, planning)
+                .await?;
         }
-        Ok(())
+        self.plan_shell_purge_roots(request, &cache_files, planning)
+            .await
     }
 }

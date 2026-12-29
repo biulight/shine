@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 pub(crate) mod managed;
 pub use managed::{
-    SecretEntry, SecretFileIo, SecretFileObservation, SecretFileState, SecretObservation,
-    SecretStore,
+    JOURNAL as APP_SECRET_OPERATION_JOURNAL_FILE, SecretEntry, SecretFileIo, SecretFileObservation,
+    SecretFileState, SecretObservation, SecretStore,
 };
 
 pub type SecretFuture<'a> = std::pin::Pin<
@@ -16,6 +16,14 @@ pub type SecretFuture<'a> = std::pin::Pin<
 >;
 
 pub trait SecretFileProvider: SecretFileIo {
+    /// Review the entire selected batch before releasing any individual file.
+    fn preflight_decryption<'a>(
+        &'a self,
+        _requests: &'a [FileReleaseRequest],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn decrypt<'a>(&'a self, request: &'a FileReleaseRequest) -> SecretFuture<'a>;
 }
 

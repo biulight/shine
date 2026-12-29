@@ -21,7 +21,7 @@ fn wide(path: &Path) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn stage_like(template: &Path, temp: &Path) -> Result<File> {
+pub(super) fn stage_like(template: &Path, temp: &Path) -> Result<File> {
     let template = wide(template)?;
     let temp = wide(temp)?;
     let mut descriptor = ptr::null_mut();
@@ -64,26 +64,29 @@ fn stage_like(template: &Path, temp: &Path) -> Result<File> {
 }
 
 pub async fn write_profile_like(path: &Path, bytes: &[u8], template: &Path) -> Result<()> {
-    write_profile_like_inner(path, bytes, template, false).await
+    write_profile_like_inner(path, bytes, template, false, || Ok(())).await
 }
 
 /// Replace a generated artifact while deriving its security from the active profile.
 pub async fn replace_profile_like(path: &Path, bytes: &[u8], template: &Path) -> Result<()> {
-    write_profile_like_inner(path, bytes, template, true).await
+    write_profile_like_inner(path, bytes, template, true, || Ok(())).await
 }
 
-async fn write_profile_like_inner(
+pub(super) async fn write_profile_like_inner(
     path: &Path,
     bytes: &[u8],
     template: &Path,
     replace_existing: bool,
+    verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
+    verify()?;
     let temp = path.with_file_name(format!(".shine-profile-{}", uuid::Uuid::new_v4()));
     let mut file = stage_like(template, &temp)?;
     let result = async {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        verify()?;
         if path == template {
             return replace_profile(path, &temp);
         }
@@ -93,6 +96,7 @@ async fn write_profile_like_inner(
         std::fs::hard_link(template, &link)?;
         let publish = async {
             replace_profile(&link, &temp)?;
+            verify()?;
             if replace_existing {
                 super::finalize_temp(&link, path).await
             } else {
@@ -100,26 +104,35 @@ async fn write_profile_like_inner(
             }
         }
         .await;
-        if publish.is_err() {
+        if publish.is_err() && verify().is_ok() {
             let _ = std::fs::remove_file(&link);
         }
         publish
     }
     .await;
-    if result.is_err() {
+    if result.is_err() && verify().is_ok() {
         let _ = std::fs::remove_file(&temp);
     }
     result.context("preserving Windows profile security")
 }
 
-fn replace_profile(path: &Path, temp: &Path) -> Result<()> {
+pub(super) fn replace_profile(path: &Path, temp: &Path) -> Result<()> {
+    replace(path, temp, None)
+}
+
+pub(super) fn replace_with_backup(path: &Path, temp: &Path, backup: &Path) -> Result<()> {
+    replace(path, temp, Some(backup))
+}
+
+fn replace(path: &Path, temp: &Path, backup: Option<&Path>) -> Result<()> {
     let path = wide(path)?;
     let temp = wide(temp)?;
+    let backup = backup.map(wide).transpose()?;
     if unsafe {
         ReplaceFileW(
             path.as_ptr(),
             temp.as_ptr(),
-            ptr::null(),
+            backup.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
             0,
             ptr::null(),
             ptr::null(),
@@ -132,7 +145,7 @@ fn replace_profile(path: &Path, temp: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -159,7 +172,7 @@ mod tests {
         assert_eq!(std::fs::read(&active).unwrap(), b"active");
         std::fs::remove_dir_all(&root).unwrap();
     }
-    fn acl_script(path: &Path, script: &str) -> String {
+    pub(in crate::persist) fn acl_script(path: &Path, script: &str) -> String {
         let output = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             // A pwsh parent may supply a module path incompatible with Windows PowerShell.
@@ -175,7 +188,7 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    fn protect_profile(path: &Path) -> String {
+    pub(in crate::persist) fn protect_profile(path: &Path) -> String {
         acl_script(
             path,
             r#"$ErrorActionPreference='Stop'; $p=$env:SHINE_ACL_TEST_PATH; $acl=Get-Acl -LiteralPath $p; $acl.SetAccessRuleProtection($true,$false); foreach($r in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($r) }; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'); $acl.AddAccessRule($rule); Set-Acl -LiteralPath $p -AclObject $acl; (Get-Acl -LiteralPath $p).Sddl"#,

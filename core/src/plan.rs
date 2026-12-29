@@ -249,6 +249,7 @@ pub enum PlanStepKindV1 {
     AppStalePrune,
     AppForcedRemoval,
     ShellSharedCodeAffected,
+    SysMissingFileReceiptRemoval,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 
 use super::protocol::{self, ClientMessage, Direction, LogStream, PROTOCOL_VERSION, ServerMessage};
+use super::session_context::transfer_outputs;
 use crate::env::broker::WorkspaceSnapshot;
 use crate::home;
 use crate::output::escape_controls;
@@ -156,8 +157,8 @@ pub async fn describe_workspace(
 /// Anchors a remote path spec to the remote cwd without disturbing glob
 /// metacharacters anywhere in it. `~`/`$VAR` are expanded (the remote trusts its
 /// own environment); a relative result is prefixed with the cwd by a string
-/// join, never component-canonicalized, so `*`, `?`, `[...]` in any component
-/// survive for rsync/scp's remote shell to expand.
+/// join. Only rsync download sources will expand remote patterns. Upload
+/// targets must reach the receiving tool with this exact spelling.
 fn absolutize_remote_spec(raw: &str) -> Result<String> {
     let expanded = home::full_expand(raw).with_context(|| format!("expanding path {raw:?}"))?;
     if Path::new(&expanded).is_absolute() {
@@ -208,7 +209,21 @@ pub async fn handle_upload(
             .display()
             .to_string(),
     };
+    let dest = Path::new(&remote_spec);
+    let checked = if dry_run {
+        None
+    } else {
+        let state = crate::config::early_runtime_dir()?;
+        let paths = transfer_outputs(&state, dest, local_source)?;
+        Some((state, paths))
+    };
     let mut stream = connect_and_handshake(&session.remote_sock).await?;
+    if let Some((state, paths)) = checked {
+        anyhow::ensure!(
+            transfer_outputs(&state, dest, local_source)? == paths,
+            "upload destination changed"
+        );
+    }
     protocol::write_message(
         &mut stream,
         &ClientMessage::Transfer {

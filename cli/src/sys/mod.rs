@@ -17,7 +17,7 @@ use model::{
     SysUpgradeReport,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 pub(crate) use commands::print_list;
 pub use commands::{BootstrapCliOptions, handle_info, handle_init, handle_list, handle_status};
@@ -58,10 +58,8 @@ items = ["my-tool"]
 "#;
 
 pub async fn handle_init_template(force: bool, unrestricted: bool) -> Result<()> {
-    let dir = std::env::current_dir().context("reading current directory")?;
     let template = init_template(unrestricted);
-    let (path, overwritten) =
-        shine_core::init_template::write_shine_toml_template(&dir, force, &template)?;
+    let (path, overwritten) = crate::preset_commands::write_template(force, &template)?;
     if overwritten {
         println!(
             "Updated sys preset template: {}",

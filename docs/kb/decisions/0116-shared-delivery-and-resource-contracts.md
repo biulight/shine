@@ -3,6 +3,9 @@
 - **Date**: 2026-10-17
 - **Status**: Accepted
 
+[ADR 0203](0203-shell-launcher-compatibility.md) extends the shared delivery model with
+the Shine 3.0 format and root combinations, including historical reconstruction.
+
 ## Context
 
 Shell inspection, planning and receipt construction independently described desired delivery.

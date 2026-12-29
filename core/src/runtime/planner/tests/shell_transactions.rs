@@ -244,6 +244,94 @@ async fn transformed_shell_install_transactions_rendered_output_before_receipt()
 }
 
 #[tokio::test]
+async fn stage45_shared_receipt_drift_during_admin_wait_blocks_before_publication() {
+    use crate::runtime::tests::poll_once;
+    let rt = runtime(transformed_shell_snapshot(b"new bytes"));
+    let host = rt.host();
+    let root = &rt.context().shine_dir;
+    let path = root.join("rendered/shell/demo/demo.sh");
+    host.put_file(&path, b"keep me".to_vec());
+    let request = shell_install_request();
+    let plan = rt.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let lock = host.acquire_privileged_operation().await.unwrap();
+    let run = rt.install_shells_approved(request, &approval);
+    tokio::pin!(run);
+    assert!(poll_once(run.as_mut()).await.is_pending());
+    let category = rt.shell_categories(Some("demo")).unwrap().remove(0);
+    let mut peer = rt
+        .desired_shell_manifest_entry(&category, &category.files[0])
+        .unwrap();
+    peer.command = "other".into();
+    peer.source_path = root.join("different/shell/demo/demo.sh");
+    let mut manifest = ShellManifest::default();
+    manifest.entries.push(peer);
+    manifest.save(host, root).await.unwrap();
+    let before = host.operations().len();
+    drop(lock);
+    assert!(run.await.is_err());
+    assert_eq!(host.read(&path).await.unwrap(), b"keep me");
+    assert_eq!(ShellManifest::load(host, root).await.unwrap(), manifest);
+    assert!(
+        host.metadata(&root.join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE))
+            .await
+            .is_err()
+    );
+    assert!(host.operations()[before..].iter().all(|op| matches!(
+        op,
+        HostOperation::AcquirePrivilegedOperation | HostOperation::Read(_)
+    )));
+}
+
+#[tokio::test]
+async fn stage42_shell_transaction_rejects_unreviewed_rendered_file_after_lock_wait() {
+    use crate::runtime::tests::poll_once;
+    // Exercise Core directly, without the CLI batch check.
+    for change in ["create", "edit", "chmod", "remove"] {
+        let runtime = runtime(transformed_shell_snapshot(b"updated"));
+        let host = runtime.host();
+        let root = &runtime.context().shine_dir;
+        let output = root.join("rendered/shell/demo/demo.sh");
+        if change != "create" {
+            host.put_file(&output, b"old".to_vec());
+        }
+        let request = shell_install_request();
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let lock = host.acquire_privileged_operation().await.unwrap();
+        let task = runtime.install_shells_approved(request, &approval);
+        tokio::pin!(task);
+        assert!(poll_once(task.as_mut()).await.is_pending());
+        match change {
+            "remove" => host.remove_file(&output).await.unwrap(),
+            "chmod" => host.put_file_with_mode(&output, b"old".to_vec(), 0o100600),
+            _ => host.put_file(&output, b"mine".to_vec()),
+        }
+        let before = host.operations();
+        drop(lock);
+        let error = task.await.err().expect("stale Shell rendering");
+        assert!(
+            format!("{error:#}").contains("Shell rendered file changed"),
+            "{change}: {error:#}"
+        );
+        assert!(host.operations()[before.len()..].iter().all(|op| matches!(
+            op,
+            HostOperation::AcquirePrivilegedOperation | HostOperation::Read(_)
+        )));
+        assert!(
+            host.metadata(&root.join("shell-manifest.toml"))
+                .await
+                .is_err()
+        );
+        assert!(
+            host.metadata(&root.join(crate::runtime::SHELL_OPERATION_JOURNAL_FILE))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn transformed_shell_uninstall_transactions_rendered_output() {
     let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\necho rendered\n"));
     let install = shell_install_request();
@@ -668,6 +756,8 @@ async fn targeted_shell_uninstall_preserves_shared_category_state_and_creates_mi
     let entries = ["one", "two"]
         .into_iter()
         .map(|command| ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
 
@@ -804,7 +894,13 @@ async fn installed_shell_delivery_agrees_with_inspection_and_repeated_planning()
             assert_eq!(
                 entry.launcher_format.as_deref(),
                 if external && mode == ExternalShellMode::Live && bun && transformed {
-                    Some(crate::runtime::shell::LIVE_BUN_LAUNCHER_FORMAT)
+                    Some(if cfg!(windows) {
+                        "live-bun-v3"
+                    } else {
+                        crate::runtime::shell::LIVE_BUN_LAUNCHER_FORMAT
+                    })
+                } else if bun || (external && mode == ExternalShellMode::Live && transformed) {
+                    Some("runtime-bound-v1")
                 } else {
                     None
                 }

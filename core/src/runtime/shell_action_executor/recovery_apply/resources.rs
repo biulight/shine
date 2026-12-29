@@ -19,10 +19,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     ReceiptState::Missing => {}
                 }
                 for resource in resources.iter().rev() {
-                    match observe_launcher_resource(self.host(), resource).await? {
+                    let current = observe_launcher_resource(self.host(), resource).await?;
+                    recovery.reviewed.launcher(
+                        resource.destination(),
+                        false,
+                        current.identity(),
+                    )?;
+                    match current {
                         LauncherObservation::Missing => {}
                         LauncherObservation::Exact => {
-                            self.host()
+                            self.io()
                                 .remove_file(resource.destination())
                                 .await
                                 .map_err(|error| {
@@ -47,41 +53,51 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     ) -> Result<bool> {
         let RecoveryState { manifest, .. } = recovery;
         let mut changed = false;
-        match &action.kind {
-            ActionKindV1::UpdateShellLauncher {
+        match ShellAction::from_kind(&action.kind)? {
+            ShellAction::UpdateShellLauncher {
                 previous_receipt,
                 desired_receipt,
                 resources,
             } => {
                 let committed = matching_shell_receipt(manifest, &action.target, desired_receipt)
-                    == ReceiptState::Matching;
+                    == ReceiptState::Matching
+                    && (previous_receipt != Some(desired_receipt)
+                        || recovery
+                            .journal
+                            .receipt_committed
+                            .contains(&action.action_id));
                 if !committed
-                    && matching_shell_receipt(manifest, &action.target, previous_receipt)
-                        != ReceiptState::Matching
+                    && !previous_launcher_matches(manifest, &action.target, previous_receipt)
                 {
                     bail!("Shell receipt changed after recovery approval");
                 }
                 for resource in resources.iter().rev() {
-                    match observe_launcher_update_resource(self.host(), resource, committed).await?
-                    {
+                    let current =
+                        observe_launcher_update_resource(self.host(), resource, committed).await?;
+                    recovery.reviewed.launcher(
+                        resource.previous.destination(),
+                        committed,
+                        current.identity(),
+                    )?;
+                    match current {
                         LauncherUpdateObservation::Stable => {}
-                        LauncherUpdateObservation::RestoreMoved => {
-                            self.host()
-                                .rename(&resource.rollback, resource.previous.destination())
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("restoring previous Shell launcher")
-                                })?;
-                            changed = true;
-                        }
-                        LauncherUpdateObservation::RestoreReplaced => {
-                            self.host()
-                                .remove_file(resource.desired.destination())
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("removing replacement Shell launcher")
-                                })?;
-                            self.host()
+                        LauncherUpdateObservation::RestoreMoved
+                        | LauncherUpdateObservation::RestoreReplaced => {
+                            if current == LauncherUpdateObservation::RestoreReplaced {
+                                self.io()
+                                    .remove_file(resource.desired.destination())
+                                    .await
+                                    .map_err(|error| {
+                                        error.into_anyhow("removing replacement Shell launcher")
+                                    })?;
+                            }
+                            anyhow::ensure!(
+                                observe_launcher_update_resource(self.host(), resource, committed)
+                                    .await?
+                                    == LauncherUpdateObservation::RestoreMoved,
+                                crate::plan::PlanApprovalError::PlanChanged
+                            );
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -90,13 +106,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherUpdateObservation::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&resource.rollback)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell launcher rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         LauncherUpdateObservation::Changed => {
                             bail!("Shell launcher update changed after recovery approval")
@@ -130,9 +146,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             &BTreeSet::from([action.target.clone()]),
                             vec![manifest_entry_from_receipt(previous_receipt)?],
                         );
-                        manifest
-                            .save(self.host(), &self.context().shine_dir)
-                            .await?;
+                        manifest.save(&self.io(), &self.context().shine_dir).await?;
                         changed = true;
                     }
                     ReceiptState::Matching if !committed => {}
@@ -141,12 +155,17 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     }
                 }
                 for resource in resources.iter().rev() {
-                    match observe_launcher_removal_resource(self.host(), resource, committed)
-                        .await?
-                    {
+                    let current =
+                        observe_launcher_removal_resource(self.host(), resource, committed).await?;
+                    recovery.reviewed.launcher(
+                        resource.previous.destination(),
+                        committed,
+                        current.identity(),
+                    )?;
+                    match current {
                         LauncherRemovalObservation::Stable => {}
                         LauncherRemovalObservation::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -155,13 +174,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherRemovalObservation::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&resource.rollback)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell launcher rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         LauncherRemovalObservation::Changed => {
                             bail!("Shell launcher removal changed after recovery approval")
@@ -189,12 +208,17 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 let committed = journal.receipt_committed.contains(&action.action_id);
                 for resource in resources.iter().rev() {
-                    match observe_launcher_removal_resource(self.host(), resource, committed)
-                        .await?
-                    {
+                    let current =
+                        observe_launcher_removal_resource(self.host(), resource, committed).await?;
+                    recovery.reviewed.launcher(
+                        resource.previous.destination(),
+                        committed,
+                        current.identity(),
+                    )?;
+                    match current {
                         LauncherRemovalObservation::Stable => {}
                         LauncherRemovalObservation::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&resource.rollback, resource.previous.destination())
                                 .await
                                 .map_err(|error| {
@@ -203,13 +227,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         LauncherRemovalObservation::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&resource.rollback)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning legacy Shell launcher rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         LauncherRemovalObservation::Changed => {
                             bail!("Legacy Shell launcher removal changed after recovery approval")
@@ -227,10 +251,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -250,8 +271,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 if !committed && !shell_receipts_match_previous(manifest, receipts) {
                     bail!("Shell snapshot receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
-                match assess_shell_snapshot_recovery(
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
+                let current = assess_shell_snapshot_recovery(
                     self.host(),
                     destination,
                     stage,
@@ -261,38 +285,43 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     desired_files,
                     committed,
                 )
-                .await?
-                {
+                .await?;
+                recovery
+                    .reviewed
+                    .verify(
+                        self.host(),
+                        &[destination, stage, rollback],
+                        ShellDecision::Snapshot(current),
+                    )
+                    .await?;
+                match current {
                     ShellSnapshotRecoveryAssessment::Stable => {}
                     ShellSnapshotRecoveryAssessment::RemoveStage => {
-                        self.host()
+                        self.io()
                             .remove_dir_all(stage)
                             .await
                             .map_err(|error| error.into_anyhow("removing staged Shell snapshot"))?;
                         changed = true;
                     }
-                    ShellSnapshotRecoveryAssessment::RestoreMoved => {
-                        if self.host().metadata(stage).await.is_ok() {
-                            self.host().remove_dir_all(stage).await.map_err(|error| {
+                    ShellSnapshotRecoveryAssessment::RestoreMoved
+                    | ShellSnapshotRecoveryAssessment::RestoreReplaced => {
+                        if current == ShellSnapshotRecoveryAssessment::RestoreReplaced {
+                            self.io()
+                                .remove_dir_all(destination)
+                                .await
+                                .map_err(|error| {
+                                    error.into_anyhow("removing replacement Shell snapshot")
+                                })?;
+                        } else if recovery.reviewed.tree_present(stage) {
+                            self.io().remove_dir_all(stage).await.map_err(|error| {
                                 error.into_anyhow("removing staged Shell snapshot")
                             })?;
                         }
-                        self.host()
-                            .rename(rollback, destination)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("restoring previous Shell snapshot")
-                            })?;
-                        changed = true;
-                    }
-                    ShellSnapshotRecoveryAssessment::RestoreReplaced => {
-                        self.host()
-                            .remove_dir_all(destination)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("removing replacement Shell snapshot")
-                            })?;
-                        self.host()
+                        recovery
+                            .reviewed
+                            .check_move(self.host(), rollback, destination)
+                            .await?;
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -301,7 +330,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellSnapshotRecoveryAssessment::RemoveCreated => {
-                        self.host()
+                        self.io()
                             .remove_dir_all(destination)
                             .await
                             .map_err(|error| {
@@ -310,13 +339,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellSnapshotRecoveryAssessment::CleanupRollback => {
-                        self.host()
-                            .remove_dir_all(rollback)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("cleaning Shell snapshot rollback")
-                            })?;
-                        changed = true;
+                        self.io().remove_dir_all(rollback).await.map_err(|error| {
+                            error.into_anyhow("cleaning Shell snapshot rollback")
+                        })?;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellSnapshotRecoveryAssessment::Blocked => {
                         bail!("Shell snapshot changed after recovery approval")
@@ -333,10 +359,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -348,9 +371,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 if !committed && !shell_receipts_match_previous(manifest, receipts) {
                     bail!("Shell cache receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
                 for file in files.iter().rev() {
-                    match assess_shell_rendered_file_recovery(
+                    let current = assess_shell_rendered_file_recovery(
                         self.host(),
                         &file.destination,
                         &file.rollback,
@@ -358,26 +384,31 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         &file.desired,
                         committed,
                     )
-                    .await?
-                    {
+                    .await?;
+                    recovery
+                        .reviewed
+                        .verify(
+                            self.host(),
+                            &[&file.destination, &file.rollback],
+                            ShellDecision::Render(current),
+                        )
+                        .await?;
+                    match current {
                         ShellRenderedFileRecoveryAssessment::Stable => {}
-                        ShellRenderedFileRecoveryAssessment::RestoreMoved => {
-                            self.host()
-                                .rename(&file.rollback, &file.destination)
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("restoring previous Shell cache file")
-                                })?;
-                            changed = true;
-                        }
-                        ShellRenderedFileRecoveryAssessment::RestoreReplaced => {
-                            self.host()
-                                .remove_file(&file.destination)
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("removing replacement Shell cache file")
-                                })?;
-                            self.host()
+                        ShellRenderedFileRecoveryAssessment::RestoreMoved
+                        | ShellRenderedFileRecoveryAssessment::RestoreReplaced => {
+                            if current == ShellRenderedFileRecoveryAssessment::RestoreReplaced {
+                                self.io().remove_file(&file.destination).await.map_err(
+                                    |error| {
+                                        error.into_anyhow("removing replacement Shell cache file")
+                                    },
+                                )?;
+                            }
+                            recovery
+                                .reviewed
+                                .check_move(self.host(), &file.rollback, &file.destination)
+                                .await?;
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -386,7 +417,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRecoveryAssessment::RemoveCreated => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.destination)
                                 .await
                                 .map_err(|error| {
@@ -395,13 +426,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRecoveryAssessment::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.rollback)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell cache rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         ShellRenderedFileRecoveryAssessment::Blocked => {
                             bail!("Shell cache changed after recovery approval")
@@ -419,10 +450,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -434,20 +462,31 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 if !committed && !shell_removal_receipts_match_previous(manifest, receipts) {
                     bail!("Shell cache removal receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
                 for file in files.iter().rev() {
-                    match assess_shell_rendered_file_removal_recovery(
+                    let current = assess_shell_rendered_file_removal_recovery(
                         self.host(),
                         &file.destination,
                         &file.rollback,
                         &file.previous,
                         committed,
                     )
-                    .await?
-                    {
+                    .await?;
+                    recovery
+                        .reviewed
+                        .verify(
+                            self.host(),
+                            &[&file.destination, &file.rollback],
+                            ShellDecision::Remove(current),
+                        )
+                        .await?;
+                    match current {
                         ShellRenderedFileRemovalRecoveryAssessment::Stable => {}
                         ShellRenderedFileRemovalRecoveryAssessment::RestoreMoved => {
-                            self.host()
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -456,13 +495,13 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellRenderedFileRemovalRecoveryAssessment::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.rollback)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning removed Shell cache rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = Cleanup::Committed;
                         }
                         ShellRenderedFileRemovalRecoveryAssessment::Blocked => {
                             bail!("Shell cache removal changed after recovery approval")
@@ -480,10 +519,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -500,19 +536,30 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 if !committed && !shell_removal_receipts_match_previous(manifest, receipts) {
                     bail!("Shell snapshot removal receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
-                match assess_shell_tree_removal_recovery(
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
+                let current = assess_shell_tree_removal_recovery(
                     self.host(),
                     destination,
                     rollback,
                     previous_files,
                     committed,
                 )
-                .await?
-                {
+                .await?;
+                recovery
+                    .reviewed
+                    .verify(
+                        self.host(),
+                        &[destination, rollback],
+                        ShellDecision::RemoveTree(current),
+                    )
+                    .await?;
+                match current {
                     ShellTreeRemovalRecoveryAssessment::Stable => {}
                     ShellTreeRemovalRecoveryAssessment::RestoreMoved => {
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -521,13 +568,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellTreeRemovalRecoveryAssessment::CleanupRollback => {
-                        self.host()
-                            .remove_dir_all(rollback)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("cleaning removed Shell snapshot rollback")
-                            })?;
-                        changed = true;
+                        self.io().remove_dir_all(rollback).await.map_err(|error| {
+                            error.into_anyhow("cleaning removed Shell snapshot rollback")
+                        })?;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellTreeRemovalRecoveryAssessment::Blocked => {
                         bail!("Shell snapshot removal changed after recovery approval")
@@ -544,10 +588,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -578,33 +619,44 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 {
                     bail!("Shell profile receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
                 for file in files.iter().rev() {
-                    match assess_shell_profile_file_recovery(
+                    let reviewed = recovery
+                        .reviewed
+                        .profiles
+                        .get(&file.destination)
+                        .context("missing Shell profile review")?;
+                    let current = assess_shell_profile_file_recovery(
                         self.host(),
                         file,
                         journal.profile_phase(action, file),
                     )
-                    .await?
-                    {
+                    .await?;
+                    anyhow::ensure!(
+                        current == reviewed.assessment,
+                        crate::plan::PlanApprovalError::PlanChanged
+                    );
+                    reviewed.recheck(self.host(), file).await?;
+                    match reviewed.assessment {
                         ShellProfileFileRecoveryAssessment::Stable => {}
-                        ShellProfileFileRecoveryAssessment::RestoreWholeMoved => {
-                            self.host()
-                                .rename(&file.rollback, &file.destination)
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("restoring previous Shell profile")
-                                })?;
-                            changed = true;
-                        }
-                        ShellProfileFileRecoveryAssessment::RestoreWholeReplaced => {
-                            self.host()
-                                .remove_file(&file.destination)
-                                .await
-                                .map_err(|error| {
-                                    error.into_anyhow("removing replacement Shell profile")
-                                })?;
-                            self.host()
+                        ShellProfileFileRecoveryAssessment::RestoreWholeMoved
+                        | ShellProfileFileRecoveryAssessment::RestoreWholeReplaced => {
+                            if current == ShellProfileFileRecoveryAssessment::RestoreWholeReplaced {
+                                self.io().remove_file(&file.destination).await.map_err(
+                                    |error| error.into_anyhow("removing replacement Shell profile"),
+                                )?;
+                            }
+                            anyhow::ensure!(
+                                observe_shell_file(self.host(), &file.rollback).await?
+                                    == reviewed.rollback
+                                    && observe_shell_file(self.host(), &file.destination).await?
+                                        == ShellFileObservation::Missing,
+                                crate::plan::PlanApprovalError::PlanChanged
+                            );
+                            self.io()
                                 .rename(&file.rollback, &file.destination)
                                 .await
                                 .map_err(|error| {
@@ -613,7 +665,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::RemoveWholeCreated => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.destination)
                                 .await
                                 .map_err(|error| {
@@ -624,23 +676,27 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         ShellProfileFileRecoveryAssessment::RestoreSentinel => {
                             if journal.restoring_sentinels.insert(file.destination.clone()) {
                                 save_shell_operation_journal(
-                                    self.host(),
+                                    &self.io(),
                                     &self.context().shine_dir,
                                     journal,
                                 )
                                 .await?;
                             }
-                            restore_shell_profile_sentinel(self.host(), file).await?;
+                            restore_shell_profile_sentinel(&self.io(), file, reviewed).await?;
                             changed = true;
                         }
                         ShellProfileFileRecoveryAssessment::CleanupRollback => {
-                            self.host()
+                            self.io()
                                 .remove_file(&file.rollback)
                                 .await
                                 .map_err(|error| {
                                     error.into_anyhow("cleaning Shell profile rollback")
                                 })?;
-                            changed = true;
+                            recovery.cleanup = if committed {
+                                Cleanup::Committed
+                            } else {
+                                Cleanup::Restored
+                            };
                         }
                         ShellProfileFileRecoveryAssessment::Blocked => {
                             bail!("Shell profile changed after recovery approval")
@@ -658,10 +714,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -679,8 +732,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 if !committed && !shell_receipts_match_previous(manifest, receipts) {
                     bail!("Shell rendered-file receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
-                match assess_shell_rendered_file_recovery(
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
+                let current = assess_shell_rendered_file_recovery(
                     self.host(),
                     destination,
                     rollback,
@@ -688,26 +744,29 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     desired,
                     committed,
                 )
-                .await?
-                {
+                .await?;
+                recovery
+                    .reviewed
+                    .verify(
+                        self.host(),
+                        &[destination, rollback],
+                        ShellDecision::Render(current),
+                    )
+                    .await?;
+                match current {
                     ShellRenderedFileRecoveryAssessment::Stable => {}
-                    ShellRenderedFileRecoveryAssessment::RestoreMoved => {
-                        self.host()
-                            .rename(rollback, destination)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("restoring previous Shell rendered file")
-                            })?;
-                        changed = true;
-                    }
-                    ShellRenderedFileRecoveryAssessment::RestoreReplaced => {
-                        self.host()
-                            .remove_file(destination)
-                            .await
-                            .map_err(|error| {
+                    ShellRenderedFileRecoveryAssessment::RestoreMoved
+                    | ShellRenderedFileRecoveryAssessment::RestoreReplaced => {
+                        if current == ShellRenderedFileRecoveryAssessment::RestoreReplaced {
+                            self.io().remove_file(destination).await.map_err(|error| {
                                 error.into_anyhow("removing replacement Shell rendered file")
                             })?;
-                        self.host()
+                        }
+                        recovery
+                            .reviewed
+                            .check_move(self.host(), rollback, destination)
+                            .await?;
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -716,19 +775,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellRenderedFileRecoveryAssessment::RemoveCreated => {
-                        self.host()
-                            .remove_file(destination)
-                            .await
-                            .map_err(|error| {
-                                error.into_anyhow("removing created Shell rendered file")
-                            })?;
+                        self.io().remove_file(destination).await.map_err(|error| {
+                            error.into_anyhow("removing created Shell rendered file")
+                        })?;
                         changed = true;
                     }
                     ShellRenderedFileRecoveryAssessment::CleanupRollback => {
-                        self.host().remove_file(rollback).await.map_err(|error| {
+                        self.io().remove_file(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning Shell rendered-file rollback")
                         })?;
-                        changed = true;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellRenderedFileRecoveryAssessment::Blocked => {
                         bail!("Shell rendered file changed after recovery approval")
@@ -745,10 +801,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         recovery: &mut RecoveryState<'_>,
     ) -> Result<bool> {
         let RecoveryState {
-            manifest,
-            journal,
-            restored_shared_receipts,
-            ..
+            manifest, journal, ..
         } = recovery;
         let mut changed = false;
         match &action.kind {
@@ -765,19 +818,30 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 if !committed && !shell_removal_receipts_match_previous(manifest, receipts) {
                     bail!("Shell rendered-file removal receipts changed after recovery approval");
                 }
-                changed |= restored_shared_receipts.contains(&action.action_id);
-                match assess_shell_rendered_file_removal_recovery(
+                changed |= recovery
+                    .reviewed
+                    .restore_receipts
+                    .contains(&action.action_id);
+                let current = assess_shell_rendered_file_removal_recovery(
                     self.host(),
                     destination,
                     rollback,
                     previous,
                     committed,
                 )
-                .await?
-                {
+                .await?;
+                recovery
+                    .reviewed
+                    .verify(
+                        self.host(),
+                        &[destination, rollback],
+                        ShellDecision::Remove(current),
+                    )
+                    .await?;
+                match current {
                     ShellRenderedFileRemovalRecoveryAssessment::Stable => {}
                     ShellRenderedFileRemovalRecoveryAssessment::RestoreMoved => {
-                        self.host()
+                        self.io()
                             .rename(rollback, destination)
                             .await
                             .map_err(|error| {
@@ -786,10 +850,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         changed = true;
                     }
                     ShellRenderedFileRemovalRecoveryAssessment::CleanupRollback => {
-                        self.host().remove_file(rollback).await.map_err(|error| {
+                        self.io().remove_file(rollback).await.map_err(|error| {
                             error.into_anyhow("cleaning removed Shell rendered-file rollback")
                         })?;
-                        changed = true;
+                        recovery.cleanup = Cleanup::Committed;
                     }
                     ShellRenderedFileRemovalRecoveryAssessment::Blocked => {
                         bail!("Shell rendered-file removal changed after recovery approval")

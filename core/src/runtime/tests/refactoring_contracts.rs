@@ -350,6 +350,19 @@ async fn shared_shell_rendering_keeps_cached_bytes_receipt_consumers_and_recover
         .put_file_with_mode(&cached, cached_bytes.to_vec(), 0o744);
     let rendered = runtime.shell_rendered_path("demo", std::path::Path::new("shared.ts"));
     let receipt = runtime.context().shine_dir.join("shell-manifest.toml");
+    let category = runtime.shell_categories(Some("demo")).unwrap().remove(0);
+    let mut previous = runtime
+        .desired_shell_manifest_entry(&category, &category.files[0])
+        .unwrap();
+    previous.content_hash = hash_content(cached_bytes);
+    let manifest = ShellManifest {
+        entries: vec![previous.clone()],
+        ..Default::default()
+    };
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
     runtime.host().fail_write_after(&receipt, 0);
     let request = ShellPlanRequest {
         operation: LifecycleOperation::Install,
@@ -378,8 +391,13 @@ async fn shared_shell_rendering_keeps_cached_bytes_receipt_consumers_and_recover
         let receipts = match &action.kind {
             ActionKindV1::ReplaceShellCache { receipts, .. } => {
                 cache_at = Some(index);
-                assert!(receipts.iter().all(|r| r.previous.is_none()
-                    && r.desired.content_hash == hash_content(cached_bytes)));
+                assert!(receipts[0].previous.is_some());
+                assert!(receipts[1].previous.is_none());
+                assert!(
+                    receipts
+                        .iter()
+                        .all(|r| r.desired.content_hash == hash_content(cached_bytes))
+                );
                 receipts
             }
             ActionKindV1::ReplaceShellRenderedFile {

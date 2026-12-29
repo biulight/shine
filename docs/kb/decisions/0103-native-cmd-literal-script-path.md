@@ -4,6 +4,9 @@
 - **Date**: 2026-10-09
 - **Evidence**: `core/src/runtime/{launcher,shell,planner}.rs`
 
+Shine 3.0 retains this template for static native PowerShell scripts and existing `native-cmd-v2` receipts.
+Transformed Native Live delivery uses [an explicit installation binding](0204-shell-runtime-binding.md).
+
 ## Context
 
 Legacy native CMD launchers apply PowerShell expression escaping to a double-quoted `-File`

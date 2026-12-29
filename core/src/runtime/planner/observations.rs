@@ -106,6 +106,17 @@ pub(super) fn capture_context(
     context: &crate::runtime::RuntimeContext,
 ) -> Result<()> {
     state.public("platform", context.platform.as_str())?;
+    if let crate::runtime::OverlaySource::Managed(identity) = context.overlay_source {
+        state.public("managed-overlay-source", identity.as_hex())?;
+    }
+    if let Some(roots) = &context.development_roots {
+        for (kind, root) in roots {
+            state.public(
+                format!("development-root:{kind:?}"),
+                sha256_hex(root.as_os_str().as_encoded_bytes()),
+            )?;
+        }
+    }
     state.public("external-presets", context.is_external_presets.to_string())?;
     state.public(
         "external-shell-mode",
@@ -156,6 +167,10 @@ pub(super) fn capture_manifest_selection<T: serde::Serialize>(
     state.bytes(format!("{label}:entries"), Some(&encoded))
 }
 
+pub(super) fn path_observation(kind: FileKind, mode: Option<u32>, fingerprint: &str) -> String {
+    format!("{kind:?}:{}:{fingerprint}", mode.unwrap_or_default())
+}
+
 pub(super) async fn capture_path_state(
     host: &impl FileSystemObservationHost,
     state: &mut StateCapture,
@@ -189,12 +204,7 @@ pub(super) async fn capture_path_state_checked(
                     .unwrap_or_else(|_| "unreadable".to_string()),
                 FileKind::Directory => "none".to_string(),
             };
-            let value = format!(
-                "{:?}:{}:{}",
-                metadata.kind,
-                metadata.unix_mode.unwrap_or_default(),
-                fingerprint
-            );
+            let value = path_observation(metadata.kind, metadata.unix_mode, &fingerprint);
             state.public(label, value)?;
             Ok(Some(metadata.kind))
         }

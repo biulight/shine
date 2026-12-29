@@ -15,10 +15,14 @@ mod tests;
 
 pub(crate) struct Provider {
     config: crate::config::Config,
+    broker: OnceLock<bool>,
 }
 impl Provider {
     pub fn new(config: crate::config::Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            broker: OnceLock::new(),
+        }
     }
 }
 
@@ -28,44 +32,42 @@ impl Provider {
     fn key_path(&self) -> PathBuf {
         self.config.shine_dir().join("app-secret-fingerprint.key")
     }
-    fn key(&self) -> Result<Arc<Zeroizing<Vec<u8>>>> {
+    fn key(&self, require_durable: bool) -> Result<Arc<Zeroizing<Vec<u8>>>> {
         let path = self.key_path();
         let mut keys = KEYS
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| anyhow::anyhow!("fingerprint key lock poisoned"))?;
+        let durable = private_read(&path)?;
+        if durable.is_none() {
+            // The first journal can predate the first receipt. A cached
+            // preview key cannot replace the installation key in that gap.
+            let absent = |name: &str| {
+                matches!(fs::symlink_metadata(self.config.shine_dir().join(name)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            };
+            ensure!(
+                !require_durable
+                    && absent("app-secret-manifest.json")
+                    && absent("app-secret-operation.json"),
+                "App secret fingerprint key missing; preserve state and restore the key"
+            );
+        }
         if let Some(key) = keys.get(&path) {
-            if let Some(bytes) = private_read(&path)? {
+            if let Some(bytes) = durable {
                 ensure!(
                     bytes.as_slice() == key.as_slice(),
                     "App fingerprint key changed; retry with fresh state"
                 );
-            } else {
-                ensure!(
-                    !self
-                        .config
-                        .shine_dir()
-                        .join("app-secret-manifest.json")
-                        .try_exists()?,
-                    "App fingerprint key missing; restore the key before continuing"
-                );
             }
             return Ok(key.clone());
         }
-        let bytes = match private_read(&path)? {
+        let bytes = match durable {
             Some(bytes) => {
                 ensure!(bytes.len() == 32, "invalid App secret fingerprint key");
                 bytes
             }
             None => {
-                ensure!(
-                    !self
-                        .config
-                        .shine_dir()
-                        .join("app-secret-manifest.json")
-                        .try_exists()?,
-                    "App secret fingerprint key missing; preserve state and restore the key"
-                );
                 let mut key = Zeroizing::new(vec![0; 32]);
                 getrandom::fill(&mut key)
                     .map_err(|_| anyhow::anyhow!("cannot generate fingerprint key"))?;
@@ -92,6 +94,10 @@ pub(crate) fn recorded_categories(shine_dir: &Path) -> Result<impl Iterator<Item
     Ok(store.entries.into_iter().map(|entry| entry.category))
 }
 
+pub(crate) fn recovery_journal(root: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    private_read(&root.join(APP_SECRET_OPERATION_JOURNAL_FILE))
+}
+
 fn private_read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -112,14 +118,27 @@ fn private_read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let _ = metadata;
     Ok(Some(filesystem::read_file(path, 8 * 1024 * 1024)?.1))
 }
+
+// Only the directory containing the changed entry needs syncing. Open it
+// before mutation: an existing ancestor may grant search but not read access.
+fn change_entry(path: &Path, change: impl FnOnce() -> Result<()>) -> Result<()> {
+    #[cfg(unix)]
+    let directory = platform::open_directory(path.parent().context("secret parent missing")?)?;
+    #[cfg(not(unix))]
+    let _ = path;
+    change()?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
+}
+
 fn parents(path: &Path) -> Result<()> {
     let parent = path.parent().context("secret target parent missing")?;
     if parent.try_exists()? {
         return Ok(());
     }
     parents(parent)?;
-    platform::private_directory(parent)?;
-    Ok(())
+    change_entry(parent, || platform::private_directory(parent).map(|_| ()))
 }
 
 fn check_parent_access(path: &Path, permissions: &SecretFilePermissions) -> Result<()> {
@@ -172,7 +191,7 @@ fn write_private(
         permissions.uid.is_none() && permissions.gid.is_none(),
         "Unix ownership is unsupported on this platform"
     );
-    let result = (|| {
+    let result = change_entry(path, || {
         let mut file = platform::create_private(&temp)?;
         file.write_all(bytes)?;
         #[cfg(unix)]
@@ -194,14 +213,18 @@ fn write_private(
         } else {
             platform::publish_new(&temp, path)?;
         }
-        platform::sync_cipher_parents(root_for(path)?, path)
-    })();
+        Ok(())
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
 }
 impl SecretFileObservation for Provider {
+    fn verify_recovery_key(&self) -> Result<()> {
+        self.key(true).map(drop)
+    }
+
     fn exists(&self, path: &Path) -> Result<bool> {
         check(path)?;
         match fs::symlink_metadata(path) {
@@ -276,7 +299,7 @@ impl SecretFileIo for Provider {
         }
     }
     fn fingerprint(&self, bytes: &[u8]) -> Result<String> {
-        keyed_fingerprint(&self.key()?, bytes)
+        keyed_fingerprint(&self.key(false)?, bytes)
     }
     fn save_state(&self, name: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.state(name)?;
@@ -292,14 +315,11 @@ impl SecretFileIo for Provider {
                 },
                 true,
             ),
-            None => {
-                fs::remove_file(&path)?;
-                platform::sync_cipher_parents(root_for(&path)?, &path)
-            }
+            None => self.remove(&path),
         }
     }
     fn prepare_key(&self) -> Result<()> {
-        let key = self.key()?;
+        let key = self.key(false)?;
         let path = self.key_path();
         match private_read(&path)? {
             Some(bytes) => ensure!(
@@ -325,6 +345,7 @@ impl SecretFileIo for Provider {
         }
         let root = root_for(&paths[0])?;
         Ok(Box::new(filesystem::PathLocks::acquire(
+            self.config.shine_dir(),
             root,
             &paths[0],
             &paths
@@ -340,9 +361,9 @@ impl SecretFileIo for Provider {
     fn check_rollback_access(&self, path: &Path) -> Result<()> {
         #[cfg(windows)]
         platform::verify_acl(path)?;
-        // Unix can restrict the file in place after journaling its original mode.
-        #[cfg(not(windows))]
-        let _ = path;
+        // Reject an unsyncable rollback move before restricting the old file.
+        #[cfg(unix)]
+        platform::open_directory(path.parent().context("secret parent missing")?)?;
         Ok(())
     }
     fn set_permissions(&self, path: &Path, permissions: &SecretFilePermissions) -> Result<()> {
@@ -378,24 +399,68 @@ impl SecretFileIo for Provider {
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         check(from)?;
         check(to)?;
+        ensure!(
+            from.parent() == to.parent(),
+            "secret rollback must be a sibling"
+        );
         ensure!(!to.try_exists()?, "secret rename destination occupied");
-        fs::rename(from, to)?;
-        platform::sync_cipher_parents(root_for(to)?, to)
+        change_entry(to, || Ok(fs::rename(from, to)?))
     }
     fn remove(&self, path: &Path) -> Result<()> {
         check(path)?;
-        fs::remove_file(path)?;
-        platform::sync_cipher_parents(root_for(path)?, path)
+        change_entry(path, || Ok(fs::remove_file(path)?))
     }
     fn check_target(&self, path: &Path, permissions: &SecretFilePermissions) -> Result<()> {
         filesystem::check_git(root_for(path)?, path)?;
-        check_parent_access(path, permissions)
+        check_parent_access(path, permissions)?;
+        // For a new target, the first existing parent will gain either a
+        // directory or the file itself. Check before decryption and journaling.
+        #[cfg(unix)]
+        if !path.try_exists()? {
+            for parent in path.ancestors().skip(1) {
+                if parent.try_exists()? {
+                    platform::open_directory(parent)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 }
 impl SecretFileProvider for Provider {
+    fn preflight_decryption<'a>(
+        &'a self,
+        requests: &'a [FileReleaseRequest],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let broker = crate::ssh::file_broker::enabled().await?;
+            ensure!(
+                *self.broker.get_or_init(|| broker) == broker,
+                "secret provider changed; retry"
+            );
+            if !broker {
+                crate::secret::review_identities(
+                    &self.config,
+                    requests.iter().flat_map(|request| {
+                        request
+                            .release
+                            .iter()
+                            .map(|source| request.ciphertexts[source].as_str())
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn decrypt<'a>(&'a self, request: &'a FileReleaseRequest) -> SecretFuture<'a> {
         Box::pin(platform::prepare(async move {
-            if crate::ssh::file_broker::enabled().await? {
+            let broker = crate::ssh::file_broker::enabled().await?;
+            ensure!(
+                self.broker.get() == Some(&broker),
+                "secret provider changed after preflight; retry"
+            );
+            if broker {
                 crate::ssh::file_broker::request(request.clone(), false).await
             } else {
                 crate::ssh::file_broker::decrypt(&self.config, request).await

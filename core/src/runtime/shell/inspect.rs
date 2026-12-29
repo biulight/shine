@@ -1,7 +1,6 @@
 //! Read-only Shell inspection: host observations followed by pure report projection.
 use super::delivery::DesiredShellDelivery;
 use super::*;
-use crate::runtime::launcher::link_is_current_with_host;
 use crate::runtime::planner::shell_snapshot_tree_current;
 use crate::runtime::{InspectionChange, InspectionFileStatus, ShellFileInspection};
 use crate::runtime::{PresetSnapshot, RuntimeContext};
@@ -11,6 +10,7 @@ struct ShellInspectionTarget<'a> {
     file: &'a ShellFile,
     entry: Option<&'a ShellManifestEntry>,
     snapshot_current: bool,
+    current_digest: Option<crate::plan::SnapshotDigestV1>,
 }
 
 struct ShellLauncherObservation {
@@ -31,6 +31,7 @@ struct ShellCommandObservation {
     source_exists: bool,
     source_status: InspectionFileStatus,
     live_trust_review_required: bool,
+    stale_snapshot_receipt: bool,
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
@@ -135,10 +136,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn shell_snapshot_current(&self, category: &str) -> Result<bool> {
+        Ok(self.inspected_snapshot(category).await?.0)
+    }
+
+    async fn inspected_snapshot(
+        &self,
+        category: &str,
+    ) -> Result<(bool, Option<crate::plan::SnapshotDigestV1>)> {
         if !self.context().is_external_presets
             || self.context().external_shell_mode != ExternalShellMode::Snapshot
         {
-            return Ok(true);
+            return Ok((true, None));
         }
         let expected = self.shell_snapshot_identities(category);
         let root = self
@@ -146,7 +154,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .shine_dir
             .join("installed/shell")
             .join(category);
-        shell_snapshot_tree_current(self.host(), &root, &expected).await
+        if !shell_snapshot_tree_current(self.host(), &root, &expected).await? {
+            return Ok((false, None));
+        }
+        Ok((
+            true,
+            Some(ShellManifest::inventory_digest_for_sources(expected)?),
+        ))
     }
 
     pub async fn inspect_shells(&self) -> Result<Vec<ShellFileInspection>> {
@@ -163,10 +177,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
         let mut files = Vec::new();
         for category in categories {
-            let snapshot_current = self
-                .shell_snapshot_current(&category.name)
+            let (snapshot_current, current_digest) = self
+                .inspected_snapshot(&category.name)
                 .await
-                .unwrap_or(false);
+                .unwrap_or((false, None));
             for file in &category.files {
                 let canonical = format!("shell/{}/{}", category.name, file.command_name);
                 let target = ShellInspectionTarget {
@@ -174,6 +188,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     file,
                     entry: manifest.find(&canonical),
                     snapshot_current,
+                    current_digest,
                 };
                 let observed = self
                     .observe_shell_command(&target, include_available_content)
@@ -217,7 +232,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .context("missing Shell source")?;
         let layout = self.shell_source_layout(&category.name, file, raw_source);
         let source_path = layout.source.clone();
-        let effective_source = layout.effective_source().to_path_buf();
         let read_content = async |layout: &ShellSourceLayout| -> Result<_> {
             let desired = crate::install::apply_transforms(
                 &layout.transforms,
@@ -254,31 +268,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             None
         };
         let delivery = self.desired_shell_delivery(&category.name, file, layout)?;
-        let bun = delivery.bun;
-        let runtime_env = &delivery.spec.env;
-        let render_target = &delivery.spec.render_target;
-        let live_launch_config = &delivery.spec.live_launch_config;
-        let link_current = if live_launch_config.is_some() {
-            let spec = &delivery.spec;
-            let mut exact = true;
-            for resource in prepare_launcher_resources(&self.context().bin_dir, spec) {
-                exact &= prepared_launcher_resource_is_exact(self.host(), &resource).await?;
+        let mut link_current = link_exists;
+        if link_current {
+            for resource in prepare_launcher_resources(&self.context().bin_dir, &delivery.spec) {
+                link_current &= prepared_launcher_resource_is_exact(self.host(), &resource).await?;
             }
-            exact
-        } else if link_exists {
-            link_is_current_with_host(
-                self.host(),
-                &link_path,
-                &effective_source,
-                file.runtime,
-                bun.dependency_mode,
-                runtime_env,
-                render_target.as_deref(),
-            )
-            .await?
-        } else {
-            false
-        };
+        }
         let entry = target.entry;
         let live_trust_review_required = self.context().is_external_presets
             && entry.is_some_and(|entry| entry.mode == ExternalShellMode::Live)
@@ -328,6 +323,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             source_exists: file_exists,
             source_status,
             live_trust_review_required,
+            stale_snapshot_receipt: entry
+                .zip(target.current_digest)
+                .is_some_and(|(entry, digest)| !entry.snapshot_receipt_current(raw_source, digest)),
         })
     }
 
@@ -462,6 +460,21 @@ impl ShellCommandObservation {
                     .unwrap_or_else(|| "legacy".into()),
                 desired_launcher_format.unwrap_or("legacy").into(),
             );
+            if entry.launcher_config_dir.as_deref() != delivery.spec.format.config_dir() {
+                push_inspection_change(
+                    &mut changes,
+                    "launcher config directory",
+                    entry
+                        .launcher_config_dir
+                        .as_ref()
+                        .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+                    delivery
+                        .spec
+                        .format
+                        .config_dir()
+                        .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+                );
+            }
             if entry.source_path != layout.source {
                 changes.push(InspectionChange::SourceRelocated {
                     from: entry.source_path.clone(),
@@ -553,6 +566,13 @@ impl ShellCommandObservation {
                 to: "development trust".to_string(),
             });
         }
+        if self.stale_snapshot_receipt {
+            changes.push(InspectionChange::DeploymentChanged {
+                field: "snapshot receipt",
+                from: "previous snapshot".into(),
+                to: "installed snapshot".into(),
+            });
+        }
         if !target.snapshot_current
             && self.source_status != InspectionFileStatus::UpdateAvail
             && context.external_shell_mode == ExternalShellMode::Snapshot
@@ -608,6 +628,7 @@ impl ShellCommandObservation {
         } else if (launcher.installed && !launcher.exists)
             || (launcher.exists
                 && (!launcher.current || !manifest_current || !target.snapshot_current))
+            || self.stale_snapshot_receipt
             || self.source_status == InspectionFileStatus::UpdateAvail
         {
             (InspectionFileStatus::UpdateAvail, "update available")

@@ -39,6 +39,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         serde_json::to_vec(&observation)
                             .context("serializing Shell snapshot recovery observation")?,
                     )?;
+                    review
+                        .reviewed
+                        .trees
+                        .insert(path.to_path_buf(), observation);
                 }
                 let assessment = if receipt_conflict {
                     ShellSnapshotRecoveryAssessment::Blocked
@@ -55,6 +59,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .await?
                 };
+                review.reviewed.decisions.insert(
+                    destination.to_path_buf(),
+                    ShellDecision::Snapshot(assessment),
+                );
                 if restore_receipts {
                     required.insert(PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Write,
@@ -64,9 +72,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         ),
                     });
                 }
-                for (access, path) in
-                    snapshot_recovery_permissions(assessment, destination, stage, rollback)
-                {
+                for (access, path) in snapshot_recovery_permissions(
+                    assessment,
+                    destination,
+                    stage,
+                    rollback,
+                    review.reviewed.tree_present(stage),
+                ) {
                     required.insert(PermissionV1::Filesystem {
                         access,
                         path: review_path(self.context(), path),
@@ -141,6 +153,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         serde_json::to_vec(&observation)
                             .context("serializing Shell snapshot removal recovery observation")?,
                     )?;
+                    review
+                        .reviewed
+                        .trees
+                        .insert(path.to_path_buf(), observation);
                 }
                 let assessment = if receipt_conflict {
                     ShellTreeRemovalRecoveryAssessment::Blocked
@@ -154,6 +170,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     )
                     .await?
                 };
+                review.reviewed.decisions.insert(
+                    destination.to_path_buf(),
+                    ShellDecision::RemoveTree(assessment),
+                );
                 if restore_receipts {
                     required.insert(PermissionV1::Filesystem {
                         access: FilesystemAccessV1::Write,

@@ -28,9 +28,14 @@ shine sys bootstrap --preset recommended --dry-run
 shine sys bootstrap --preset recommended
 ```
 
-## 安装后通用说明（各平台）
+- **Ubuntu 提示：** `recommended` 包含 Docker Engine，安装时会移除冲突的发行版包（如 `docker.io`、`podman-docker`、`containerd`、`runc` 等）。若用于服务器或不需要 Docker，可改用 `--preset minimal`（仍需 `sudo` 安装 APT 软件包）或显式指定项目 ID。
+- **按当前 Shell 筛选：** `shine sys list` 与组合安装会按当前 Shell 过滤项目（例如 macOS 多项仅面向 Zsh，Windows 项目面向 PowerShell）。运行 `shine sys list --all` 可查看完整清单。
+
+## 安装后说明与停用方式 {#post-install-notes}
 
 - **Atuin（macOS、Ubuntu、Windows）：** 安装后打开新终端，运行 `atuin import auto` 导入已有历史记录；需要跨设备同步历史时，再运行 `atuin register` 或 `atuin login`。
+- **ZeroTier（macOS、Windows）：** 安装后请手动打开 ZeroTier 并加入网络。
+- **停用或卸载：** `shine sys uninstall` 仅适用于受管系统设置（如 `split-dns`），不能卸载 bootstrap 安装的软件。如需关闭某个工具由 Shine 管理的 Shell 集成，请运行 `shine sys profile disable <item>`；卸载软件本体请使用系统包管理器（`brew`、`apt`、`pacman` 或 `winget`）。
 
 ## Arch Linux 准备工作 {#arch-linux-preparation}
 
@@ -54,11 +59,9 @@ Shine 不会自动升级系统。Arch 不支持部分升级，请勿单独运行
 
 ## Ubuntu 安装说明 {#ubuntu-installation-notes}
 
-- **Atuin：** 安装后打开新的 Shell，运行 `atuin import auto` 导入已有历史；需要同步历史时，
-  再运行 `atuin register` 或 `atuin login`。
 - **Yazi：** 从官方 stable APT 源安装软件及预览所需依赖，需要管理员权限，无需预先安装
   Rust 或 Cargo。已有安装会被跳过，不会自动更换安装方式。
-- **Docker Engine：** 包含在 `recommended` 和 `all` 中，按
+- **Docker Engine：** 包含在 `recommended` 和 `all` 中，支持 Ubuntu `jammy`、`noble`、`resolute`、`stonking` 及 `amd64`/`armhf`/`arm64`/`s390x`/`ppc64el` 架构，按
   [官方 Ubuntu APT 安装步骤](https://docs.docker.com/engine/install/ubuntu/#install-using-the-apt-repository)
   移除发行版冲突包、配置 Docker 签名 stable 源，再安装 Engine、CLI、containerd、Buildx 和 Compose，
   需要管理员权限。移除 `docker.io`、`podman-docker`、`containerd` 或 `runc` 等冲突包可能影响已有工作负载

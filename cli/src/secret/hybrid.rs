@@ -54,10 +54,19 @@ impl Recipients {
         age::preflight_age().await?;
         self.gpg = gpg::resolve_hybrid_recipients(&self.gpg).await?;
         let probe = b"shine hybrid recipient preflight v1";
-        gpg::encrypt_hybrid_key(probe, &self.gpg).await?;
+        self.wrap_gpg(probe).await?;
         age::encrypt_age_secret_to_base64(probe, &self.age).await?;
         self.prepared = true;
         Ok(())
+    }
+
+    async fn wrap_gpg(&self, input: &[u8]) -> Result<Vec<u8>> {
+        let wrapped = gpg::encrypt_hybrid_key(input, &self.gpg).await?;
+        ensure!(
+            !wrapped.is_empty(),
+            "hybrid GPG encryption returned no ciphertext"
+        );
+        Ok(wrapped)
     }
 }
 
@@ -184,15 +193,54 @@ pub async fn encrypt(plain: &[u8], recipients: &Recipients) -> Result<String> {
     let mut wrapped = Zeroizing::new(String::from(KEY_PREFIX));
     // encode_string avoids an unprotected intermediate copy of the key.
     B64.encode_string(material.as_slice(), &mut wrapped);
-    let g = gpg::encrypt_hybrid_key(wrapped.as_bytes(), &recipients.gpg).await?;
+    let g = recipients.wrap_gpg(wrapped.as_bytes()).await?;
     let a = age::encrypt_age_secret_to_base64(wrapped.as_bytes(), &recipients.age).await?;
     let a = B64.decode(a).context("invalid age wrapper output")?;
     encode(&material[24..], nonce, &g, &a, plain)
 }
 
-pub(crate) async fn select(
+pub(crate) fn backend_name(backend: BackendKind) -> &'static str {
+    match backend {
+        BackendKind::Gpg => "gpg",
+        BackendKind::Age => "age",
+        BackendKind::Hybrid => unreachable!("hybrid decryption requires a selected backend"),
+    }
+}
+
+pub(crate) enum Selection {
+    Interactive,
+    // Use the batch's execution check only when no backend was requested.
+    Unattended { gpg_available: fn() -> bool },
+}
+
+/// Freeze one backend for a batch. Automatic selection can run `age --version`
+/// before any individual decrypt has planned its private ciphertext file.
+pub(crate) async fn select_for_batch(config: &mut crate::config::Config) -> Result<BackendKind> {
+    select_batch(config, Selection::Interactive).await
+}
+
+pub(crate) async fn select_batch(
+    config: &mut crate::config::Config,
+    selection: Selection,
+) -> Result<BackendKind> {
+    let identities = config.decryption_identities()?;
+    let preference = config.hybrid_decrypt_backend.as_deref();
+    if preference.is_none() {
+        super::exec::TempFile::plan(config.shine_dir(), "shine-hybrid-key")?;
+    }
+    let selected = select_backend(&identities, preference, selection).await?;
+    config.hybrid_decrypt_backend = Some(backend_name(selected).into());
+    Ok(selected)
+}
+
+async fn select(identities: &[PathBuf], preference: Option<&str>) -> Result<BackendKind> {
+    select_backend(identities, preference, Selection::Interactive).await
+}
+
+async fn select_backend(
     identities: &[PathBuf],
     preference: Option<&str>,
+    selection: Selection,
 ) -> Result<BackendKind> {
     if let Some(preference) = preference {
         return match preference.parse::<BackendKind>()? {
@@ -200,8 +248,11 @@ pub(crate) async fn select(
             selected => Ok(selected),
         };
     }
-    let gpg = crate::proc::ensure_command("gpg").is_ok();
-    let age = age::is_decrypt_candidate(identities).await;
+    let gpg = match selection {
+        Selection::Interactive => crate::proc::ensure_command("gpg").is_ok(),
+        Selection::Unattended { gpg_available } => gpg_available(),
+    };
+    let age = age::is_decrypt_candidate(identities).await?;
     match (gpg, age) {
         (true, false) => Ok(BackendKind::Gpg),
         (false, true) => Ok(BackendKind::Age),
@@ -209,23 +260,37 @@ pub(crate) async fn select(
             "no hybrid decrypt candidate; install gpg or configure an age identity and its plugins"
         ),
         (true, true) => {
-            ensure!(
-                std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            let prompt = terminal_prompt().filter(|_| matches!(selection, Selection::Interactive)).context(
                 "both hybrid backends are available; set hybrid_decrypt_backend = \"gpg\" or \"age\" in local global config.toml"
-            );
-            let choice = dialoguer::Select::new()
-                .with_prompt("Decrypt hybrid secret using")
-                .items(["GPG", "age"])
-                .interact_opt()
-                .context("selecting local hybrid backend")?
-                .context("hybrid decryption cancelled")?;
-            Ok(if choice == 0 {
-                BackendKind::Gpg
-            } else {
-                BackendKind::Age
-            })
+            )?;
+            prompt()
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_TERMINAL_PROMPT: fn() -> Result<BackendKind>;
+}
+
+fn terminal_prompt() -> Option<fn() -> Result<BackendKind>> {
+    #[cfg(test)]
+    if let Ok(prompt) = TEST_TERMINAL_PROMPT.try_with(|prompt| *prompt) {
+        return Some(prompt);
+    }
+    (std::io::stdin().is_terminal() && std::io::stderr().is_terminal()).then_some(|| {
+        let choice = dialoguer::Select::new()
+            .with_prompt("Decrypt hybrid secret using")
+            .items(["GPG", "age"])
+            .interact_opt()
+            .context("selecting local hybrid backend")?
+            .context("hybrid decryption cancelled")?;
+        Ok(if choice == 0 {
+            BackendKind::Gpg
+        } else {
+            BackendKind::Age
+        })
+    })
 }
 
 /// Validate the wire format without selecting a backend or releasing a key.
@@ -233,30 +298,53 @@ pub(crate) fn validate(encoded: &str) -> Result<()> {
     Envelope::parse(encoded).map(|_| ())
 }
 
-pub async fn decrypt(
+#[cfg(test)]
+async fn decrypt(
     encoded: &str,
     identities: &[PathBuf],
     preference: Option<&str>,
 ) -> Result<String> {
-    let plaintext = decrypt_bytes(encoded, identities, preference).await?;
+    decrypt_in(
+        &std::env::temp_dir().join("test-state"),
+        encoded,
+        identities,
+        preference,
+    )
+    .await
+}
+
+pub(super) async fn decrypt_in(
+    state: &std::path::Path,
+    encoded: &str,
+    identities: &[PathBuf],
+    preference: Option<&str>,
+) -> Result<String> {
+    let plaintext = decrypt_bytes(state, encoded, identities, preference).await?;
     Ok(std::str::from_utf8(&plaintext)
         .context("decrypted hybrid secret is not valid UTF-8")?
         .to_owned())
 }
 
 pub(super) async fn decrypt_bytes(
+    state: &std::path::Path,
     encoded: &str,
     identities: &[PathBuf],
     preference: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let envelope = Envelope::parse(encoded)?;
+    let output = super::exec::TempFile::plan(state, "shine-hybrid-key")?;
     let selected = select(identities, preference).await?;
     let wrapped = Zeroizing::new(match selected {
         BackendKind::Gpg => {
-            gpg::decrypt_hybrid_key(&B64.encode(&envelope.bytes[HEADER..envelope.gpg_end])).await?
+            gpg::decrypt_hybrid_key(
+                output,
+                &B64.encode(&envelope.bytes[HEADER..envelope.gpg_end]),
+            )
+            .await?
         }
         BackendKind::Age => {
             age::decrypt_hybrid_key(
+                output,
                 &B64.encode(&envelope.bytes[envelope.gpg_end..envelope.age_end]),
                 identities,
             )

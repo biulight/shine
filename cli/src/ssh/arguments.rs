@@ -9,7 +9,8 @@ pub(super) const VALUE_OPTION_LETTERS: &[char] = &[
 
 pub(super) struct ParsedSshArgs {
     pub options: Vec<String>,
-    pub user_set_control_options: bool,
+    pub use_private_master: bool,
+    pub request_tty: bool,
     pub host: String,
     pub remote_command: Vec<String>,
 }
@@ -20,6 +21,7 @@ pub(super) struct ParsedSshArgs {
 /// forwarded to the real `ssh` invocation.
 pub(super) fn split_ssh_args(args: &[String]) -> Result<ParsedSshArgs> {
     let mut user_set_control_options = false;
+    let mut request_tty = None;
     let mut i = 0;
     while i < args.len() {
         let token = &args[i];
@@ -29,7 +31,15 @@ pub(super) fn split_ssh_args(args: &[String]) -> Result<ParsedSshArgs> {
 
         i += 1;
         let mut letters = token[1..].chars();
-        if let Some(letter) = letters.find(|letter| VALUE_OPTION_LETTERS.contains(letter)) {
+        while let Some(letter) = letters.next() {
+            match letter {
+                't' => request_tty = Some(true),
+                'T' => request_tty = Some(false),
+                _ => {}
+            }
+            if !VALUE_OPTION_LETTERS.contains(&letter) {
+                continue;
+            }
             let value = if letters.as_str().is_empty() {
                 let value = args
                     .get(i)
@@ -41,6 +51,11 @@ pub(super) fn split_ssh_args(args: &[String]) -> Result<ParsedSshArgs> {
             };
             user_set_control_options |=
                 letter == 'S' || (letter == 'o' && is_control_setting(value));
+            if letter == 'o' && request_tty.is_none() {
+                // ssh applies the first -o setting, but a later -t/-T overrides it.
+                request_tty = tty_setting(value);
+            }
+            break;
         }
     }
 
@@ -54,7 +69,10 @@ pub(super) fn split_ssh_args(args: &[String]) -> Result<ParsedSshArgs> {
     let remote_command = args[i + 1..].to_vec();
     Ok(ParsedSshArgs {
         options,
-        user_set_control_options,
+        // Windows OpenSSH can fail streamlocal forwarding with a private
+        // ControlMaster. Leave explicit user options intact on every host.
+        use_private_master: cfg!(unix) && !user_set_control_options,
+        request_tty: request_tty.unwrap_or(false),
         host: host.clone(),
         remote_command,
     })
@@ -69,10 +87,18 @@ fn is_control_setting(value: &str) -> bool {
     key.eq_ignore_ascii_case("ControlMaster") || key.eq_ignore_ascii_case("ControlPath")
 }
 
-/// Assembles the argument list passed to the `ssh` binary: the user's own
-/// options first (untouched, per module docs), then our `-t`/`-R` forward,
-/// the destination, and the wrapped remote command. Kept as a pure function
-/// so the composition can be unit-tested without spawning a real `ssh`.
+fn tty_setting(value: &str) -> Option<bool> {
+    let mut fields = value.split(['=', ' ', '\t']).filter(|s| !s.is_empty());
+    if !fields.next()?.eq_ignore_ascii_case("RequestTTY") {
+        return None;
+    }
+    let mode = fields.next()?.trim_matches(['\'', '"']);
+    Some(mode.eq_ignore_ascii_case("yes") || mode.eq_ignore_ascii_case("force"))
+}
+
+/// Private master settings, when present, precede the user's options.
+/// Keep those options verbatim and in order, followed by `-t`, `-R`,
+/// the destination and the wrapped remote command.
 pub(super) fn build_ssh_invocation_args(
     ssh_options: &[String],
     remote_sock: &str,
@@ -81,18 +107,20 @@ pub(super) fn build_ssh_invocation_args(
     host: &str,
     wrapped_command: &str,
 ) -> Vec<String> {
-    let mut args = ssh_options.to_vec();
-    // Enable connection multiplexing so a later `rsync`/`scp` child can reuse
-    // this authenticated master connection (ADR 0011). Only injected when the
-    // user didn't set their own ControlMaster/ControlPath.
+    let mut args = Vec::new();
+    // OpenSSH takes the first ControlPersist value. A private control path
+    // must expire with the session, even if later options request persistence.
+    // Keep using it for transfers; replaying a space-containing -o value
+    // instead could force rsync to fall back to scp (ADR 0011).
     if let Some(control_path) = control_path {
+        args.push("-o".to_string());
+        args.push("ControlPersist=no".to_string());
         args.push("-o".to_string());
         args.push("ControlMaster=auto".to_string());
         args.push("-o".to_string());
         args.push(format!("ControlPath={}", control_path.display()));
-        args.push("-o".to_string());
-        args.push("ControlPersist=60".to_string());
     }
+    args.extend_from_slice(ssh_options);
     args.push("-t".to_string());
     args.push("-R".to_string());
     args.push(format!("{remote_sock}:{local_forward_target}"));
@@ -101,17 +129,21 @@ pub(super) fn build_ssh_invocation_args(
     args
 }
 
-/// Windows does not receive a transfer listener, so its SSH invocation is a
-/// deliberately small normal TTY session followed by one opaque PowerShell
-/// command. Keeping the encoded payload as a single argv item prevents CMD
-/// from seeing secret values or PowerShell metacharacters.
+/// Windows OpenSSH can report success for failed commands with a PTY.
+/// Request one only for a login. Keep explicit SSH options for single commands.
 pub(super) fn build_windows_ssh_invocation_args(
     ssh_options: &[String],
     host: &str,
     wrapped_command: &str,
+    interactive: bool,
 ) -> Vec<String> {
     let mut args = ssh_options.to_vec();
-    args.push("-t".to_string());
+    if interactive {
+        args.push("-t".to_string());
+    } else {
+        // An earlier -t, -T or RequestTTY takes precedence over this default.
+        args.push("-oRequestTTY=no".to_string());
+    }
     args.push(host.to_string());
     args.push(wrapped_command.to_string());
     args
@@ -122,21 +154,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_multiplexing_only_at_ssh_option_boundaries() {
+    fn tty_requests_follow_ssh_option_boundaries_and_order() {
         for (args, expected) in [
+            (&["-vtt", "dev"][..], true),
+            (&["-tT", "dev"], false),
+            (&["-o", "requesttty 'force'", "dev"], true),
+            (&["-oRequestTTY=yes", "-T", "dev"], false),
+            (&["-oRequestTTY=no", "-oRequestTTY=force", "dev"], false),
+            (&["-oRequestTTY=no", "-t", "dev"], true),
+            (&["-i", "-t", "-Ftest", "--", "dev", "-tt"], false),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            assert_eq!(
+                split_ssh_args(&args).unwrap().request_tty,
+                expected,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_master_is_unix_only_and_respects_explicit_multiplexing() {
+        for (args, user_control) in [
+            (&["dev"][..], false),
             (&["-vS/tmp/x", "dev"][..], true),
             (&["-o", "controlpath /tmp/x", "dev"], true),
             (&["-oControlMaster=auto", "dev"], true),
+            (&["-o", "ControlPersist=60", "dev"], false),
+            (&["-ocontrolpersist yes", "-S/tmp/x", "dev"], true),
             (&["-p", "2222", "-oPort=22", "dev"], false),
             (&["-i", "-S/tmp/x", "-F", "ControlPathFile", "dev"], false),
             (&["--", "dev", "-S", "/tmp/x"], false),
         ] {
             let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let parsed = split_ssh_args(&args).unwrap();
             assert_eq!(
-                split_ssh_args(&args).unwrap().user_set_control_options,
-                expected,
+                parsed.use_private_master,
+                cfg!(unix) && !user_control,
                 "{args:?}"
             );
+            if user_control {
+                assert_eq!(parsed.options, args[..args.len() - 1]);
+            }
         }
     }
 }

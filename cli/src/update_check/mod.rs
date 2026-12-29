@@ -15,6 +15,7 @@ mod upgrade;
 pub(crate) use github::rate_limit_http_status;
 use github::{current_auth_mode, fetch_latest_release_for_version_check};
 pub use upgrade::upgrade_to_release;
+pub(crate) use upgrade::upgrade_to_release_locked;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/biulight/shine/releases/latest";
@@ -96,6 +97,10 @@ pub async fn check_for_update_forced(config: &Config) -> Result<UpdateStatus> {
 }
 
 pub async fn check_for_update(config: &Config) -> Result<UpdateStatus> {
+    check_cached_or_fetch(config, true).await
+}
+
+async fn check_cached_or_fetch(config: &Config, fetch: bool) -> Result<UpdateStatus> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("current package version must be valid semver")?;
     let now_secs = unix_timestamp_now()?;
@@ -103,6 +108,7 @@ pub async fn check_for_update(config: &Config) -> Result<UpdateStatus> {
 
     let latest = match load_cached_version_if_fresh(&cache_path, now_secs).await? {
         Some(version) => version,
+        None if !fetch => return Ok(UpdateStatus::UpToDate),
         None => {
             guard_rate_limit_cooldown(&cache_path, now_secs, current_auth_mode()).await?;
             let release = fetch_latest_release_for_version_check(&cache_path, now_secs).await?;
@@ -128,7 +134,10 @@ pub async fn maybe_notify(config: &Config, command: &Commands) -> Result<()> {
     // and `shine self upgrade` do their own forced fetch below; `shine self install`
     // should remain available even when the current binary is version-gated.
     if !skip_background_update_check(command) {
-        match check_for_update(config).await {
+        // Honor an existing patch gate on reads without fetching or writing state.
+        let fetch = !command.is_inspection()
+            && !matches!(command, Commands::Ssh { .. } | Commands::Local { .. });
+        match check_cached_or_fetch(config, fetch).await {
             Ok(UpdateStatus::UpToDate) => {}
             Ok(UpdateStatus::UpdateAvailable { latest }) => {
                 eprintln!(
@@ -273,14 +282,12 @@ async fn store_rate_limit_cache(
 }
 
 async fn write_cache(cache_path: &Path, cache: &UpdateCache) -> Result<()> {
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create update cache dir {}", parent.display()))?;
-    }
-
+    let state = cache_path.parent().context("missing cache directory")?;
+    let output = crate::persist::OutputPath::new(state, cache_path)
+        .with_context(|| format!("failed to create update cache dir {}", state.display()))?;
     let encoded = serde_json::to_vec_pretty(&cache).context("failed to serialize update cache")?;
-    fs::write(cache_path, encoded)
+    output
+        .write(encoded, true, false)
         .await
         .context("failed to write update cache")?;
     Ok(())
@@ -346,7 +353,10 @@ async fn guard_rate_limit_cooldown(
 /// rather than reading a stale "update required" entry left behind by a failed upgrade.
 pub async fn invalidate_update_cache(config: &Config) {
     let cache_path = config.shine_dir().join(UPDATE_CACHE_FILE);
-    if let Err(e) = fs::remove_file(&cache_path).await
+    let Ok(output) = crate::persist::OutputPath::new(config.shine_dir(), &cache_path) else {
+        return;
+    };
+    if let Err(e) = fs::remove_file(&output.resolved).await
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!(

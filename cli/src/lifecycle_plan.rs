@@ -5,6 +5,9 @@ pub(crate) use prepared::{
     prepare_upgrade_plans,
 };
 mod classification;
+mod configuration;
+use configuration::verified_config;
+pub(crate) use configuration::{RuntimeDirectory, directory_handle, local_config_check};
 mod render;
 use render::*;
 pub(crate) use render::{permission_group, permission_name, styled_action_name};
@@ -154,11 +157,26 @@ impl LifecyclePlanRequest {
     }
 }
 
+fn has_protected_action(plan: &PlanV1) -> bool {
+    plan.steps.iter().any(|step| {
+        matches!(
+            step.action,
+            PlanActionV1::Create
+                | PlanActionV1::Update
+                | PlanActionV1::Remove
+                | PlanActionV1::Execute
+        )
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct ReviewedLifecyclePlan {
+    runtime_identity: configuration::RuntimeIdentity,
     pub(crate) converged_upgrade: bool,
     request: LifecyclePlanRequest,
     approved: shine_core::frontend::ApprovedOperation,
+    has_upgrade_action: bool,
+    pending: Vec<shine_core::frontend::UpgradeObservation<RealHost>>,
 }
 
 impl ReviewedLifecyclePlan {
@@ -263,10 +281,10 @@ pub(crate) async fn finish_converged_upgrade(
     {
         return Ok(false);
     }
+    let config_digest = verified_config(config, Default::default()).await?.display;
     if verbose {
         crate::config::print_presets_note(config);
         if crate::presentation::full_upgrade_plan() {
-            let config_digest = active_config_digest(config).await?;
             for (_, plan) in &planned {
                 for line in render_plan_lines(plan, &config_digest)? {
                     println!("{line}");
@@ -295,7 +313,9 @@ async fn review_plans_with_render_mode(
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     let code_confirmation =
         !yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let config_digest = active_config_digest(config).await?;
+    let verified = verified_config(config, Default::default()).await?;
+    let config_digest = verified.display;
+    let revision = verified.revision;
     let requests: Vec<_> = requests.into_iter().collect();
     let mut runtime = runtime_for_requests(config, &requests).await?;
     let mut planned = Vec::new();
@@ -307,7 +327,7 @@ async fn review_plans_with_render_mode(
     for mut request in requests {
         runtime = request.configure_runtime(runtime);
         let mut trusted = shine_core::frontend::FrontendService::new(runtime)
-            .with_configuration_revision(Some(config_digest.clone()))
+            .with_configuration_revision(Some(revision.clone()))
             .into_trusted();
         let mut human_review = if code_confirmation {
             trusted
@@ -333,7 +353,7 @@ async fn review_plans_with_render_mode(
             && let LifecyclePlanRequest::App(app) = &mut request
         {
             let mut trusted = shine_core::frontend::FrontendService::new(runtime)
-                .with_configuration_revision(Some(config_digest.clone()))
+                .with_configuration_revision(Some(revision.clone()))
                 .into_trusted();
             // Adopting a saved key can add rollback and hook observations to a formerly
             // converged plan. Check the original request against the same inputs first.
@@ -378,15 +398,7 @@ async fn review_plans_with_render_mode(
         needs_confirmation |= plan.code_boundaries.iter().any(|boundary| {
             boundary.trust == shine_core::plan::CodeTrustStateV2::OperationConfirmation
         });
-        needs_confirmation |= plan.steps.iter().any(|step| {
-            matches!(
-                step.action,
-                PlanActionV1::Create
-                    | PlanActionV1::Update
-                    | PlanActionV1::Remove
-                    | PlanActionV1::Execute
-            )
-        });
+        needs_confirmation |= has_protected_action(&plan);
         planned.push((request, plan));
     }
 
@@ -512,7 +524,11 @@ async fn review_plans_with_render_mode(
         .zip(human_reviews)
         .map(|((request, plan), human_review)| {
             Ok(ReviewedLifecyclePlan {
+                runtime_identity: verified.inputs.state.identity.clone(),
                 converged_upgrade: plan.is_converged_upgrade(),
+                pending: Vec::new(),
+                has_upgrade_action: plan.operation == shine_core::plan::PlanOperationV1::Upgrade
+                    && has_protected_action(&plan),
                 request,
                 approved: if yes {
                     human_review.approve_for_automation()
@@ -596,6 +612,15 @@ fn blocked_plan_error(
     if diagnostics.contains("app_relocation_requires_upgrade") {
         reasons.push("an installed App file has moved in the preset; run `shine upgrade app/<category>` to review the relocation".into());
     }
+    if diagnostics.contains("shell_rendering_conflict") {
+        reasons.push("commands sharing a rendered Shell script must use the same transforms in the same order. Use separate source files for different transformations".into());
+    }
+    if diagnostics.contains("shell_shared_render_requires_category") {
+        reasons.push("another command uses this rendered Shell script. Review the installed commands together with `shine upgrade shell/<category>` before retrying".into());
+    }
+    if diagnostics.contains("shell_snapshot_sibling_source_changed") {
+        reasons.push("another installed command's source would change in the shared Shell snapshot. Review the whole category with `shine upgrade shell/<category>` before retrying".into());
+    }
     if diagnostics.contains("shell_snapshot_contains_missing_preset") {
         reasons.push("a shared Shell snapshot still serves an installed command whose Preset is missing; restore its Preset or explicitly uninstall that command before replacing the snapshot".to_string());
     }
@@ -604,6 +629,9 @@ fn blocked_plan_error(
             "external Sys preset code is not trusted; review the trust targets listed in the plan"
                 .to_string(),
         );
+    }
+    if diagnostics.contains("shell_legacy_launcher_requires_replacement") {
+        reasons.push("an existing Shell launcher differs from its installation record or has no record. Inspect it, then review `shine upgrade shell/<category>` or retry installation with `--replace-managed`".into());
     }
     if diagnostics.contains("shell_foreign_launcher_conflict") {
         reasons.push("a Shell launcher has an ownership conflict; inspect the blocked target and resolve the conflict before retrying (existing files were preserved)".to_string());
@@ -768,6 +796,10 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "This path is reserved for Shine state. Choose a different target path."
     } else if diagnostics.contains("shell_output_reserved") {
         "Shine's rendered/shell directory is reserved for Shell. Choose a different target path."
+    } else if diagnostics.contains("shell_snapshot_unverified") {
+        "Shine cannot verify the installed Shell snapshot. Check the original source, then back up and move the affected installed/shell/<category> directory aside before reinstalling."
+    } else if diagnostics.contains("shell_cache_unverified") {
+        "Shine cannot verify ownership of an existing Shell preset. Select the source explicitly with SHINE_PRESETS or move the conflicting files aside before retrying."
     } else if diagnostics.contains("shell_cache_ownership_conflict") {
         "Shell cache changes overlap an App or Sys file or transaction path. Review those installation and recovery records before retrying."
     } else if diagnostics.contains("app_cache_overlay_conflict") {
@@ -827,7 +859,9 @@ pub(crate) async fn prepare_runtime(
     config: &Config,
     reviewed: &ReviewedLifecyclePlan,
 ) -> Result<CoreRuntime<RealHost>> {
-    let revision = active_config_digest(config).await?;
+    let revision = verified_config(config, reviewed.runtime_identity.clone())
+        .await?
+        .revision;
     let runtime = reviewed.request.configure_runtime(
         runtime_for_requests(config, std::slice::from_ref(&reviewed.request)).await?,
     );
@@ -850,18 +884,23 @@ pub(crate) async fn execute_reviewed(
     observer: &mut impl shine_core::runtime::RuntimeObserver,
     interaction: &mut impl shine_core::runtime::RuntimeInteraction,
 ) -> Result<shine_core::frontend::OperationDetails> {
-    if matches!(
+    let verified = verified_config(config, reviewed.runtime_identity.clone()).await?;
+    let check = configuration::apply_inputs(
+        config,
+        &runtime,
         &reviewed.request,
-        LifecyclePlanRequest::App(request)
-            if request.operation == shine_core::lifecycle::LifecycleOperation::Install
-    ) {
-        // The runtime holds the resolved environment, including files outside config.toml.
-        for input in &config.config_inputs {
-            input.verify().await?;
-        }
-    }
+        verified.inputs,
+        reviewed.has_upgrade_action.then(|| {
+            configuration::UpgradeStart::new(
+                reviewed.approved.upgrade_observation(&runtime),
+                reviewed.pending,
+            )
+        }),
+    )
+    .await?;
+    let runtime = runtime.with_configuration_check(check);
     let trusted = shine_core::frontend::FrontendService::new(runtime)
-        .with_configuration_revision(Some(active_config_digest(config).await?))
+        .with_configuration_revision(Some(verified.revision))
         .into_trusted();
     let execution = trusted
         .apply(
@@ -916,14 +955,6 @@ fn confirmation_prompt(planned: &[(LifecyclePlanRequest, PlanV1)]) -> String {
     }
 }
 
-async fn active_config_digest(config: &Config) -> Result<String> {
-    match tokio::fs::read(config.config_path()).await {
-        Ok(bytes) => Ok(format!("present:{}", hex_digest(&bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("missing".to_string()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 pub(crate) fn planning_input_versions(config: &Config) -> PlanningInputVersions {
     let mut versions = PlanningInputVersions::default();
     for (name, value) in &config.env {
@@ -974,6 +1005,70 @@ mod tests {
         NetworkScopeV1, PermissionV1,
     };
     use shine_core::plan::{PermissionSetV1, PlanInputsV1, PlanStepV1, SnapshotDigestV1};
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn user_approval_rechecks_layer_inputs_before_preparation_and_apply() {
+        let guard = crate::test_support::env_lock();
+        let root = crate::test_support::make_temp_dir("shine-layer-review").await;
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("presets")).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        // SAFETY: the shared environment guard is held for the entire test.
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", &state);
+            std::env::remove_var("SHINE_PRESETS");
+        }
+        std::fs::write(state.join("config.toml"), "presets_overlay_git='fixture'\n").unwrap();
+        let env = state.join("shine.env.toml");
+        let overlay = state.join("overlay");
+        let config = Config::load_user_read_only().await.unwrap();
+        let reviewed = review_plans(&config, [shell_upgrade_request(None)], true)
+            .await
+            .unwrap()
+            .remove(0);
+        std::fs::write(root.join("shine.config.toml"), "[broken").unwrap();
+        let runtime = prepare_runtime(&config, &reviewed).await.unwrap();
+        std::fs::write(&env, "TOKEN='PRIVATE_INPUT_CANARY'").unwrap();
+        let error = prepare_runtime(&config, &reviewed)
+            .await
+            .err()
+            .expect("new user Env");
+        assert!(
+            error.to_string().contains("configuration changed"),
+            "{error:#}"
+        );
+        assert!(!format!("{error:#}").contains("PRIVATE_INPUT_CANARY"));
+        let fresh = Config::load_user_read_only().await.unwrap();
+        assert!(prepare_runtime(&fresh, &reviewed).await.is_err());
+        std::fs::remove_file(&env).unwrap();
+        std::fs::create_dir(&overlay).unwrap();
+        let error = execute_reviewed(
+            &config,
+            runtime,
+            reviewed,
+            Default::default(),
+            &mut shine_core::runtime::NullObserver,
+            &mut crate::presentation::TerminalInteraction,
+        )
+        .await
+        .err()
+        .expect("newly active managed overlay");
+        assert!(
+            error.to_string().contains("configuration changed"),
+            "{error:#}"
+        );
+        let config = Config::load_user_read_only().await.unwrap();
+        let reviewed = review_plans(&config, [app_upgrade_request(None)], true)
+            .await
+            .unwrap()
+            .remove(0);
+        std::fs::write(overlay.join("shine.env.toml"), "TOKEN='overlay'").unwrap();
+        assert!(prepare_runtime(&config, &reviewed).await.is_err());
+        assert!(!state.join("shell-lifecycle.lock").exists());
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn approved_app_install_rejects_a_new_subscription_in_an_env_file() {
@@ -2954,6 +3049,15 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
         assert!(rendered.contains("Steps\n      ~ shell/utils · shared-snapshot"));
         assert!(rendered.contains("Shell integration (internal)\n      ~ home:.zshrc"));
         assert!(!rendered.contains("~ shell/profile"));
+    }
+
+    #[test]
+    fn stage36_blocked_sibling_source_explains_category_review() {
+        let diagnostics =
+            std::collections::BTreeSet::from(["shell_snapshot_sibling_source_changed".to_string()]);
+        let error = blocked_plan_error(&[], &diagnostics);
+        assert!(error.contains("shine upgrade shell/<category>"), "{error}");
+        assert!(error.contains("no changes were made"), "{error}");
     }
 
     #[test]

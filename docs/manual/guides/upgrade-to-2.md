@@ -1,6 +1,6 @@
 ---
 title: Upgrade from Shine 1.x
-sidebar_position: 11
+sidebar_position: 14
 ---
 
 # Upgrade from Shine 1.x
@@ -11,8 +11,11 @@ and recovery changes below, plus the applicable configuration and script changes
 
 ## Install the stable release
 
-Back up your configuration and presets, then use the existing installation to install the latest
-stable release:
+Check the target version first. Back up your configuration and presets. If the target
+is 3.0, also follow the [full backup and compatibility checks](./upgrading.md#upgrade-to-shine-3)
+for the features you use. Keep your original 1.x program with the backup.
+
+Run the following command with your existing installation.
 
 ```bash
 shine self upgrade --channel stable
@@ -20,6 +23,9 @@ shine self upgrade --channel stable
 
 If your older version cannot upgrade itself, follow the platform steps in
 [Installation and upgrades](../installation.md).
+
+After installing 3.0, run `shine state check` before making changes. Follow the
+[recovery instructions](../reference/commands.md#maintenance-reminders) for any unfinished operations.
 
 ## Review before mutation
 
@@ -60,7 +66,7 @@ before this check.
 If you maintain custom hooks or generators, convert old string `env` lists to structured inputs
 with `source`, optional `target`, and `sensitivity`. Scripts receive only declared configuration
 inputs, without inheriting undeclared environment values. Follow
-[Declare runtime environment inputs](./custom-presets.md#declare-runtime-environment-inputs).
+[Declare runtime environment inputs](./author-presets.md#declare-runtime-environment-inputs).
 
 ## Sys profile and state migration
 
@@ -128,7 +134,7 @@ shine preset lint <PATH> --deny-warnings
 ```
 
 Resolve errors, then review and renew external-code trust as described above. Permission
-declarations alone do not authorize code. See [Custom presets](./custom-presets.md) for further
+declarations alone do not authorize code. See [Author and publish presets](./author-presets.md) for further
 authoring and validation steps.
 
 Please report upgrade compatibility problems at the

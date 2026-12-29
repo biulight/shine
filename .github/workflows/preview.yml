@@ -38,6 +38,8 @@ jobs:
   build-preview-assets:
     needs: test
     uses: ./.github/workflows/package-assets.yml
+    with:
+      channel: preview
 
   preview-release:
     needs:
@@ -65,6 +67,12 @@ jobs:
           - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
 
           This prerelease is overwritten daily.
+
+          **Before installing:** Back up the complete installation and project files.
+          [Check the upgrade and recovery guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/manual/guides/upgrading.md).
+          Switching channels only replaces the program. To return from 3.x to 2.x,
+          restore the matching program, runtime, project settings and installed files
+          together before running any 2.x command.
           EOF
           cat >> PREVIEW_BODY.md <<'EOF'
 
@@ -81,8 +89,8 @@ jobs:
           ```
 
           These commands replace any Shine binary at the installation destination.
-          Update with `shine self upgrade --channel preview`; return to stable with
-          `shine self upgrade --channel stable`.
+          Update with `shine self upgrade --channel preview`. Use
+          `shine self upgrade --channel stable` only when stable is on the same major version.
           EOF
       - name: Publish verified preview assets
         env:

@@ -7,6 +7,126 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+## [3.0.0-rc.1] — 2026-12-29
+
+This first 3.0 release candidate is a prerelease. The stable updater stays on
+2.x. To try the RC once it appears on GitHub Releases, select **Specific version**
+in the [installation guide](docs/manual/installation.md) and verify that
+`shine --version` reports `3.0.0-rc.1`. The rolling preview can change daily.
+
+### Breaking Changes
+
+**Before upgrading from 2.x**, pause automation and follow the
+[upgrade and downgrade guide](docs/manual/guides/upgrading.md). Keep the matching
+program and a private backup of the full runtime, project and environment files,
+workspace definitions, startup files, installed files and their original backups.
+To downgrade, finish pending recovery with the newer program, save subsequent edits
+separately and restore the whole set at the original paths. Restoring just the program
+and runtime can re-enable credential injection in a project.
+
+- **Installation settings now belong to the user.** Review preset sources, overlays,
+  Shell mode and installation destinations in the top-level fields of your user
+  `config.toml`. Project overrides for these settings are ignored. `shine preset link`
+  and `shine preset unlink` now change user settings even inside a project.
+  For non-sensitive inputs to shared templates, `shine env set KEY VALUE --global`
+  writes to the user's `[env]` table. Projects can still supply declared execution inputs.
+  Without an explicit preset source, the default runtime uses built-ins even when
+  selected explicitly. A custom runtime uses its own `presets/` directory.
+- **Review old command wrappers before using them.** Enabled legacy wrappers require
+  rebinding. Verify the executable on PATH and supply all mappings again. Noninteractive
+  rebinding requires `--expect-target`. Stop scripts using `shine env proxy install --project`.
+  Removing `--project` would create a user-wide rule. Projects can restrict injection but
+  cannot grant it. Shine 2.14.2 cannot read new bound user rules and ignores the new
+  project disable list.
+- **Refresh installed Shell commands.** Run `shine upgrade shell/<CATEGORY>` in the
+  owning runtime for Bun and Live commands. Shared Live scripts render with user
+  settings. Declared Bun inputs can still come from the calling project. New launcher
+  formats can require Shell manifest version 3, which 2.14.2 cannot read. Proxy and
+  Shell Bun mappings cannot target `SHINE_CONFIG_DIR` or `SHINE_PRESETS`, even through aliases.
+- **Review identity paths and encryption scripts.** Configure age identities in user
+  settings. Relative identity paths there resolve from the runtime directory. Confirm
+  the intended paths before removing obsolete project overrides. Automatic proxies
+  stop if review is required. `shine env secret encrypt --from KEY` reads only from
+  the destination's scope. For an intentional transfer, verify the recipients and
+  omit `--from` and supply the value on stdin with `--set KEY_SECRET` and an explicit destination.
+- **Check Windows SSH automation.** A single command with `--remote-shell windows`
+  no longer requests a terminal by default, preserving native exit codes. Request a
+  terminal with `-t` only when needed. Windows OpenSSH can report success on failure
+  with a terminal.
+- **Check channel-switching scripts.** `shine self upgrade` refuses to install an
+  older major version, even when you specify a channel. To return to 2.x, follow
+  “Downgrade to 2.x” in the [upgrade guide](docs/manual/guides/upgrading.md).
+- **Rust clients** need to update exhaustive matches and receipt constructors.
+  See [upgrading shine-core](core/README.md) before exchanging plans or actions.
+
+### Features
+
+- Bind a wrapper to its verified target and mappings. `--source project` requires
+  all inputs from the nearest project. The rule applies to any project that meets
+  this condition. The default `inherit` policy can use the complete user set when
+  the project supplies none and has no retired overlay setting. Both reject partial
+  project values, so a project host cannot silently pick up a personal token.
+- `shine state check` reports interrupted App, Shell and Sys operations separately.
+  Read each result even on exit code 0. Recovery distinguishes rollback from cleanup
+  after a completed operation and rechecks the evidence before acting.
+- `shine state migrate --dry-run` flags settings that need manual review. Ordinary
+  migration keeps legacy project restrictions. Only after every machine using the
+  project has stopped using 2.x, add `--convert-project-disables` to both the preview
+  and the subsequent `shine state migrate` command to move verified restrictions to
+  `[proxy].disable`.
+
+### Bug Fixes
+
+- Preset management works independently of unrelated project configuration.
+  Pulling an implicit source no longer updates a parent repository. A same-named
+  replacement preset cannot run teardown for an unrelated App installation.
+- Installation and bulk upgrades recheck approved inputs after waiting for locks.
+  Configuration writes share a lock in the selected runtime. Migration stops before
+  changing project or workspace files if an App, Shell or Sys operation is unfinished.
+  Keep the journals and backups until recovery finishes.
+- When a workspace omits GPG or age settings, sealing looks for defaults in the
+  selected workspace's project before falling back to user settings.
+  Changing the effective backend or recipients invalidates the ordinary environment cache.
+- If phone pairing succeeds but Shine cannot reload or save your settings, the pairing
+  stays active. Shine shows how to append the new identity path to the current list
+  without replacing other identities. Do not pair again.
+- Fish loads the rendered script for sourced Native Live commands. Windows Bun launchers
+  and Windows PowerShell 5.1 startup files handle non-ASCII paths. On macOS Bash 3.2,
+  rerun `shine completions install` and open a new Bash session to restore completion.
+- On Unix, App secret file updates no longer fail when the installing user can traverse
+  but cannot read an unchanged ancestor directory. The account still needs read access
+  to directories where Shine changes entries.
+- On Unix, `shine self install` and copy updates after `shine self upgrade` now stop
+  before replacing a protected copy if the source lacks read or execute permission
+  for either the group or other users. To keep a private executable, choose a
+  [user-writable destination](docs/manual/installation.md#install-an-additional-copy-of-shine).
+- On Windows, [rsync transfers](docs/manual/guides/ssh-transfer.md) no longer mistake
+  drive letters for remote hosts. Use `rsync` and `ssh` from the same MSYS2 installation.
+  Downloads stop if Windows path normalization changes the destination.
+- On Windows, `shine ssh` no longer starts a private control connection that could
+  break forwarding. Transfers may ask you to authenticate again. If rsync cannot
+  accept an SSH option containing spaces, use an SSH host alias. Switching to SCP
+  can overwrite files. Windows Broker clients now accept absolute POSIX paths
+  for remote workspace bindings in environment policies. The path must match exactly.
+- On Linux and macOS, SSH closes its private control connection and cleans up the
+  remote transfer socket. Interactive Broker approval no longer needs an extra keystroke.
+- Declining the administrator prompt stops an App install before it distributes files. Sys
+  removal avoids elevation when preserving a modified resource or dropping only a
+  missing file's record. On macOS, `shine clear serve` checks that the legacy service
+  is no longer loaded before reporting removal.
+
+### Internal
+
+- `shine-core` adds `PlanStepKindV1::SysMissingFileReceiptRemoval`,
+  `ActionKindV1::MigrateLegacyShellLauncher` and two fields on `ShellLauncherReceiptV1`.
+  Update strict decoders before sending new variants or receipt fields.
+
+### Docs
+
+- The English and Simplified Chinese guides cover [wrapper selection](docs/manual/guides/environment.md),
+  [independent age recovery](docs/manual/guides/secrets-and-workspaces.md), and
+  [SSH client and Broker requirements](docs/manual/guides/ssh-secret-broker.md).
+
 ## [2.14.2] — 2026-12-15
 
 ### Bug Fixes

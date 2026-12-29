@@ -29,7 +29,7 @@ shine info shell/utils
 shine shell install utils
 ```
 
-写入任何文件前，`shine shell install` 会完整展示计划中的文件、命令入口、profile 改动与所需权限，
+写入任何文件前，`shine shell install` 会完整展示计划中的文件、命令入口、Shell 启动文件改动与所需权限，
 默认选「否」，审阅后确认即可安装。
 
 打开新终端，或重新加载当前 shell 配置使新命令生效：
@@ -87,7 +87,7 @@ shine env run --no-workspace --with DEMO_GREETING -- powershell -NoProfile -Comm
 shine env delete DEMO_GREETING
 ```
 
-如果要将真实的 API 密钥加密保存并在运行时按需解密，请继续阅读[管理环境变量与密钥](./guides/environment.md)。
+如果要将真实的 API 密钥加密保存并在运行时按需解密，请继续阅读[加密密钥与项目工作区](./guides/secrets-and-workspaces.md)。
 
 ## 4. 安全预览并卸载
 
@@ -97,7 +97,7 @@ shine env delete DEMO_GREETING
 shine shell uninstall utils --dry-run
 ```
 
-确认无误后去掉 `--dry-run` 即可卸载。Shine 只移除自身管理的脚本、命令入口和相关 profile 片段。
+确认无误后去掉 `--dry-run` 即可卸载。Shine 只移除自身管理的脚本、命令入口和相关 Shell 启动文件片段。
 
 ## 下一步
 
@@ -107,5 +107,5 @@ shine shell uninstall utils --dry-run
 - 管理 Ghostty、Surge 或 Clash Verge Rev 等[应用配置](./guides/app-presets.md)；
 - 了解如何[在 AI 辅助开发中保护密钥](./guides/agent-secret-safety.md)；
 - 使用[初始化与管理系统](./guides/system-init.md)安装常用开发工具并配置 Shell 集成；
-- [保存重复命令](./guides/tasks-and-serve.md)，或使用 [SSH 会话、文件传输与远程密钥授权](./guides/ssh-transfer.md)；
-- 把个人脚本或应用配置整理成[自定义预设](./guides/custom-presets.md)。
+- [保存重复命令](./guides/tasks-and-serve.md)，或使用 [SSH 会话与文件传输](./guides/ssh-transfer.md)和 [SSH 密钥授权](./guides/ssh-secret-broker.md)；
+- 用 [overlay 自定义内置预设](./guides/custom-presets.md)，或[编写并发布自己的预设](./guides/author-presets.md)。

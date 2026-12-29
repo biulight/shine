@@ -63,7 +63,7 @@ pub enum AppCommands {
     },
     /// Uninstall installed app preset files and optionally restore backups
     #[command(
-        after_help = "Internal cleanup is included: with CATEGORY, remove its entire internal cache, including extra files, and retain the App manifest. Without CATEGORY, remove the entire internal App cache tree; remove the App manifest only when no installation records remain. Protected or failed removals retain their records for retry. External preset sources are preserved; their App manifest is retained with updated records."
+        after_help = "Internal cleanup is included: preserve preset files without verified cache ownership. Remove the App manifest only when no installation records remain. Protected or failed removals retain their records for retry. External preset sources are preserved."
     )]
     Uninstall {
         /// Show all security Plan paths, identities, and diagnostics

@@ -5,7 +5,7 @@
 use crate::commands::PhoneRecipientType;
 use anyhow::{Context, Result, bail};
 use bech32::{Hrp, primitives::decode::CheckedHrpstring};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,11 +36,6 @@ struct PhoneSetupResult {
     recipient: String,
 }
 
-#[derive(Serialize)]
-struct ManualAgeIdentities<'a> {
-    age_identities: &'a [String],
-}
-
 pub async fn handle_phone_identity_init(
     config: &Config,
     recipient_type: PhoneRecipientType,
@@ -49,11 +44,11 @@ pub async fn handle_phone_identity_init(
     adb_serial: Option<&str>,
 ) -> Result<()> {
     ensure_phone_supported(std::env::consts::OS)?;
-    if config.project_overrides_age_identities() {
-        bail!(
-            "the active project explicitly overrides age identity configuration; remove or update that project override before pairing a phone-backed identity"
-        );
-    }
+    anyhow::ensure!(
+        !config.is_project_config(),
+        "phone pairing requires user settings"
+    );
+    let settings = config.user_write_target()?;
     if recipient_type == PhoneRecipientType::Tag {
         crate::secret::preflight_age().await?;
     }
@@ -77,22 +72,36 @@ pub async fn handle_phone_identity_init(
     let identity_value = result
         .identity_path
         .to_str()
-        .context("phone identity path is not valid Unicode")?
-        .to_owned();
-    let mut global = Config::load_global_runtime_for_dry_run().await?;
-    add_age_identity_path(&mut global, &result.identity_path, identity_value);
-    if let Err(error) = global.save().await {
-        let manual = toml::to_string(&ManualAgeIdentities {
-            age_identities: &global.age_identities,
-        })
-        .unwrap_or_else(|_| "age_identities = [\"<phone identity path>\"]\n".to_string());
-        eprintln!(
-            "Phone pairing succeeded, but Shine could not update {}. The pairing remains active; do not start another setup. Add this to the global config manually:\n\n{}",
-            escape_controls(&path_display::format(global.config_path())),
-            manual.trim_end()
-        );
-        return Err(error).context("saving the phone identity in global Shine config");
+        .context("phone identity path is not valid Unicode")?;
+    // Even a freshly reloaded list can go stale while waiting for the save lock.
+    // Pairing is complete, so the generic config retry advice is unsafe here.
+    let recovery = |action: &str| {
+        anyhow::anyhow!(
+            "Phone pairing succeeded, but Shine could not {action} {}. \
+             The pairing remains active; do not start another setup. \
+             Check the current config and fix any errors. Keep existing identities. \
+             If you use the implicit default identity, list its absolute path first. \
+             Append this TOML string to the top-level age_identities array if missing:\n\n{}",
+            escape_controls(&path_display::format(config.config_path())),
+            toml::Value::String(identity_value.to_owned()),
+        )
+    };
+    settings.verify().map_err(|_| recovery("save changes to"))?;
+    let mut global = Config::load_global_runtime_for_dry_run()
+        .await
+        .map_err(|_| recovery("reload"))?;
+    add_age_identity_path(
+        &mut global,
+        &result.identity_path,
+        identity_value.to_owned(),
+    );
+    // Merge the fresh identity list only into the originally selected runtime.
+    async {
+        let guard = settings.lock().await?;
+        global.save_locked(&guard).await
     }
+    .await
+    .map_err(|_| recovery("save changes to"))?;
 
     println!(
         "{}",
@@ -143,13 +152,20 @@ pub async fn handle_identity_init(
     let output_path = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_identity_path(config));
+    let target =
+        crate::persist::external_output(config.shine_dir(), &output_path).with_context(|| {
+            format!(
+                "creating identity at {}",
+                escape_controls(&output_path.display().to_string())
+            )
+        })?;
     if output_path.exists() && !force {
         bail!(
             "{} already exists; pass --force to overwrite",
             escape_controls(&output_path.display().to_string())
         );
     }
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = target.resolved.parent() {
         tokio::fs::create_dir_all(parent).await.with_context(|| {
             format!(
                 "creating {}",
@@ -160,7 +176,6 @@ pub async fn handle_identity_init(
 
     // Capture presentation data before keygen can change the working directory's
     // availability. Resolve the parent so `../identity.txt` remains usable too.
-    // Keep the original output_path for generation and publication.
     let identity_hint =
         if config.age_identity.is_none() && output_path != default_identity_path(config) {
             let absolute_output = std::path::absolute(&output_path)
@@ -188,8 +203,7 @@ pub async fn handle_identity_init(
         "age-keygen"
     };
     ensure_command(program)?;
-    let recipient =
-        generate_identity(program, touch_id, access_control, &output_path, force).await?;
+    let recipient = generate_identity(program, touch_id, access_control, target, force).await?;
     println!(
         "{}",
         colors::green(&format!(
@@ -241,7 +255,7 @@ fn touch_id_keygen_args(access_control: &str, output_path: &Path) -> Vec<OsStrin
 }
 
 pub async fn handle_identity_list(config: &Config) -> Result<()> {
-    let identities = config.resolved_age_identities();
+    let identities = config.decryption_identities()?;
     if identities.is_empty() {
         println!(
             "{}",
@@ -522,19 +536,14 @@ fn validate_phone_recipient(recipient: &str, recipient_type: PhoneRecipientType)
 }
 
 fn add_age_identity_path(config: &mut Config, path: &Path, value: String) {
-    if config.age_identity.is_none() && config.age_identities.is_empty() {
-        let implicit = config
-            .resolved_age_identities()
-            .into_iter()
-            .filter_map(|existing| existing.to_str().map(str::to_owned))
-            .collect::<Vec<_>>();
-        config.age_identities.extend(implicit);
-    }
-    if !config
-        .resolved_age_identities()
-        .iter()
-        .any(|item| item == path)
+    let current = config.resolved_age_identities();
+    // Appending the first explicit path would otherwise disable the implicit default.
+    if !config.has_explicit_age_identities()
+        && let Some(default) = current.first().and_then(|path| path.to_str())
     {
+        config.age_identities.push(default.to_owned());
+    }
+    if !current.iter().any(|item| item == path) {
         config.age_identities.push(value);
     }
 }
@@ -566,15 +575,23 @@ fn default_identity_path(config: &Config) -> PathBuf {
 
 /// A private directory gives keygen an absent output path without exposing its
 /// bytes while it writes. Drop also cleans up spawn, validation and replace errors.
-struct IdentityStage(PathBuf);
+struct IdentityStage {
+    path: PathBuf,
+    dir: Option<cap_std::fs::Dir>,
+    target: crate::persist::OutputPath,
+}
 
 impl IdentityStage {
-    fn new(output: &Path) -> Result<Self> {
-        let parent = output
+    fn new(target: crate::persist::OutputPath) -> Result<Self> {
+        let parent = target
+            .resolved
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let path = parent.join(format!(".shine-identity-{}", uuid::Uuid::new_v4()));
+        // Cleanup must remain bound to this physical parent even if the
+        // caller's original alias changes during keygen.
+        let target = target.related(&path)?;
         let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -584,13 +601,41 @@ impl IdentityStage {
         builder
             .create(&path)
             .context("creating private identity staging directory")?;
-        Ok(Self(path))
+        let dir = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
+        Ok(Self {
+            path,
+            dir: Some(dir),
+            target,
+        })
+    }
+
+    fn verify(&self) -> Result<()> {
+        use cap_fs_ext::MetadataExt;
+        self.target.verify()?;
+        let held = self
+            .dir
+            .as_ref()
+            .context("identity staging directory closed")?
+            .dir_metadata()?;
+        let current = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?
+            .dir_metadata()?;
+        anyhow::ensure!(
+            (held.dev(), held.ino()) == (current.dev(), current.ino()),
+            "identity staging directory changed"
+        );
+        Ok(())
     }
 }
 
 impl Drop for IdentityStage {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.verify().is_ok()
+            && let Some(dir) = self.dir.take()
+        {
+            let _ = dir.remove_file("identity.txt");
+            // Windows cannot remove this directory by name with our handle still open.
+            let _ = dir.remove_open_dir();
+        }
     }
 }
 
@@ -598,33 +643,45 @@ async fn generate_identity(
     program: &str,
     touch_id: bool,
     access_control: &str,
-    output: &Path,
+    target: crate::persist::OutputPath,
     force: bool,
 ) -> Result<String> {
-    // Without --force, keygen retains its own exclusive-create semantics.
-    let stage = force.then(|| IdentityStage::new(output)).transpose()?;
-    let generated = stage
-        .as_ref()
-        .map(|stage| stage.0.join("identity.txt"))
-        .unwrap_or_else(|| output.to_owned());
+    let stage = IdentityStage::new(target.clone())?;
+    let generated = stage.path.join("identity.txt");
     let args = if touch_id {
         touch_id_keygen_args(access_control, &generated)
     } else {
         vec!["-o".into(), generated.as_os_str().to_owned()]
     };
+    stage.verify()?;
     run_keygen(program, &args).await?;
+    target.verify()?;
+    stage.verify()?;
+    let metadata = std::fs::symlink_metadata(&generated)?;
+    anyhow::ensure!(metadata.is_file(), "keygen output must be a regular file");
+    #[cfg(unix)]
+    anyhow::ensure!(
+        std::os::unix::fs::MetadataExt::nlink(&metadata) == 1,
+        "keygen output has multiple links"
+    );
+    #[cfg(windows)]
+    anyhow::ensure!(
+        std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 == 0,
+        "keygen output cannot be a reparse point"
+    );
     #[cfg(unix)]
     set_owner_only_permissions(&generated).await?;
     let recipient = extract_recipient(&generated).await?;
-    if stage.is_some() {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&generated)
-            .await?
-            .sync_all()
-            .await?;
-        crate::persist::finalize_temp(&generated, output).await?;
-    }
+    stage.verify()?;
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&generated)
+        .await?
+        .sync_all()
+        .await?;
+    stage.verify()?;
+    target.verify()?;
+    crate::persist::replace_synced(&generated, &target.resolved, force).await?;
     Ok(recipient)
 }
 
@@ -682,6 +739,27 @@ async fn extract_recipient(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use crate::test_support::make_temp_dir;
+
+    #[tokio::test]
+    async fn identity_stage_cleans_partial_file_and_preserves_unrelated_entries() {
+        let root = make_temp_dir("shine-identity-stage").await;
+        for unrelated in [false, true] {
+            let output = crate::persist::OutputPath::new(&root, &root.join("id")).unwrap();
+            let stage = IdentityStage::new(output).unwrap();
+            let path = stage.path.clone();
+            std::fs::write(path.join("identity.txt"), "partial").unwrap();
+            if unrelated {
+                std::fs::write(path.join("unrelated"), "keep").unwrap();
+            }
+            drop(stage);
+            assert!(!path.join("identity.txt").exists());
+            assert_eq!(path.exists(), unrelated);
+            if unrelated {
+                assert_eq!(std::fs::read(path.join("unrelated")).unwrap(), b"keep");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn touch_id_requires_macos() {
@@ -1035,7 +1113,6 @@ printf '%s\n' '{}'
     async fn adding_phone_identity_preserves_implicit_default_identity() {
         let dir =
             std::env::temp_dir().join(format!("shine-phone-identity-{}", uuid::Uuid::new_v4()));
-        let mut config = Config::new_for_test(&dir);
         let default_path = dir.join("age").join("identity.txt");
         let phone_path = dir.join("phone.txt");
         tokio::fs::create_dir_all(default_path.parent().unwrap())
@@ -1045,15 +1122,41 @@ printf '%s\n' '{}'
             .await
             .unwrap();
 
-        add_age_identity_path(
-            &mut config,
-            &phone_path,
-            phone_path.to_string_lossy().into_owned(),
-        );
-        assert_eq!(
-            config.resolved_age_identities(),
-            vec![default_path, phone_path]
-        );
+        let register = |config: &mut Config| {
+            add_age_identity_path(config, &phone_path, phone_path.to_str().unwrap().to_owned());
+        };
+        let default = std::slice::from_ref(&default_path);
+        for (primary, extra, prior) in [
+            (None, vec![], default),
+            (Some("  "), vec![], default),
+            (None, vec!["", "  "], default),
+            (Some(" "), vec!["\t", ""], default),
+            (
+                Some("missing"),
+                vec!["  ", "second"],
+                &[dir.join("missing"), dir.join("second")],
+            ),
+            (
+                Some(" "),
+                vec!["first", "second", "first"],
+                &[dir.join("first"), dir.join("second")],
+            ),
+        ] {
+            let mut config = Config::new_for_test(&dir);
+            config.age_identity = primary.map(str::to_owned);
+            config.age_identities = extra.into_iter().map(str::to_owned).collect();
+            let mut expected = prior.to_vec();
+            expected.push(phone_path.clone());
+            register(&mut config);
+            assert_eq!(config.resolved_age_identities(), expected);
+            let saved = config.age_identities.clone();
+            register(&mut config);
+            assert_eq!(config.age_identities, saved);
+        }
+        tokio::fs::remove_file(default_path).await.unwrap();
+        let mut config = Config::new_for_test(&dir);
+        register(&mut config);
+        assert_eq!(config.resolved_age_identities(), [phone_path]);
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 

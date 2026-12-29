@@ -11,8 +11,11 @@ environment identity contract. It has no filesystem/process Host, ambient enviro
 network client or write API. URL parsing is local. `Session` caches source facts while comparing
 each entry's declarations and environment independently. Cache hits preserve cumulative budgets.
 
-The parser uses pinned Tree-sitter 0.27.2, JavaScript grammar 0.25.0, TypeScript grammar 0.23.2,
+The parser uses pinned Tree-sitter 0.27.3, JavaScript grammar 0.25.0, TypeScript grammar 0.23.2,
 and language bindings 0.1.9. Tree-sitter and the language binding require Rust 1.90.
+These exact versions form `ANALYZER_VERSION` in the report and the
+[analysis binding](../../../core/src/runtime/code_analysis.rs). A parser update changes
+the fingerprint of a Plan carrying that binding even if its diagnostics stay the same.
 The parser progress callback returns `ControlFlow::Break` on cancellation or budget exhaustion;
 node counts are widened to `usize` before cumulative budget accounting.
 Recovered/missing syntax nodes block with safe positions; raw parser text is never exported.
@@ -252,7 +255,7 @@ tests do not replace consumer-boundary tests or native-platform checks.
 
 `runtime/code_analysis.rs` owns a private command session, prepared entry reports and missing-work
 registration. The analyzer accepts borrowed source bytes; Core does not copy an entire category's
-payload bytes per entry. The immutable snapshot digest is computed once per runtime. Frontend human
+payload bytes per entry. The [lifecycle preset digest](../decisions/0201-lifecycle-inputs-after-lock-waits.md) is cached per immutable snapshot. Frontend human
 review and its consumed approval carry the same private session across fresh runtime captures;
 changed source/metadata/contracts still require a different evidence key.
 

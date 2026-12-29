@@ -360,6 +360,22 @@ struct AssessedAppFile {
 }
 
 impl AssessedAppFile {
+    fn unchanged_privileged_copy(&self, plan: &PlanV1) -> bool {
+        if !self.file.requires_admin
+            || self.file.generator.is_some()
+            || !self.file.install_strategy.is_copy()
+        {
+            return false;
+        }
+        let target = format!("app/{}", self.category.name);
+        let resource = self.file.source_rel.display().to_string();
+        plan.steps.iter().any(|step| {
+            step.target == target
+                && step.resource.as_deref() == Some(&resource)
+                && step.action == PlanActionV1::None
+        })
+    }
+
     fn keeps_personal_file(&self, manifest: &AppManifest) -> bool {
         manifest
             .find_by_source(&self.file.logical_source(&self.category.name))
@@ -488,8 +504,8 @@ where
         .await
     }
 
-    /// Execute teardown, owned resource removal, receipt reconciliation and
-    /// embedded-cache cleanup as one Core-owned uninstall lifecycle.
+    /// Reconcile installed resources and receipts while preserving unverified
+    /// teardown scripts and preset files.
     pub(crate) async fn uninstall_apps(
         &self,
         request: AppUninstallLifecycleRequest,
@@ -625,11 +641,14 @@ where
                 bail!("installed App file changed during strategy transition");
             }
         }
+        if !dry_run && !file.requires_admin {
+            self.verify_action_inputs().await?;
+        }
         let is_managed = previous.is_some();
         match &file.install_strategy {
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(
-                    &self.host,
+                    &self.action_io(),
                     content,
                     destination,
                     is_managed,
@@ -640,7 +659,7 @@ where
             }
             AppInstallStrategy::Copy => {
                 install_bytes_with_host(
-                    &self.host,
+                    &self.io(),
                     content,
                     destination,
                     is_managed,
@@ -652,7 +671,7 @@ where
             AppInstallStrategy::JsonMerge { .. } if dry_run => Ok(InstallOutcome::DryRun),
             AppInstallStrategy::JsonMerge { managed_keys, .. } => {
                 install_json_merge(
-                    &self.host,
+                    &self.io(),
                     content,
                     destination,
                     current.as_deref(),
@@ -665,6 +684,7 @@ where
 
     async fn uninstall_app_entry(
         &self,
+        io: super::guarded_io::GuardedIo<'_, H>,
         entry: &AppEntry,
         dry_run: bool,
         force: bool,
@@ -697,13 +717,11 @@ where
         }
         match &entry.install_strategy {
             AppInstallStrategy::Copy if entry.requires_admin => {
-                uninstall_privileged_entry(&self.host, entry, dry_run, force).await
+                uninstall_privileged_entry(&io, entry, dry_run, force).await
             }
-            AppInstallStrategy::Copy => {
-                uninstall_entry_with_host(&self.host, entry, dry_run, force).await
-            }
+            AppInstallStrategy::Copy => uninstall_entry_with_host(&io, entry, dry_run, force).await,
             AppInstallStrategy::JsonMerge { managed_keys, .. } => {
-                uninstall_json_merge(&self.host, entry, dry_run, force, managed_keys).await
+                uninstall_json_merge(&io, entry, dry_run, force, managed_keys).await
             }
         }
     }
@@ -1122,81 +1140,60 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         plan: Option<&PlanV1>,
     ) -> Result<LifecycleOutcomeV1> {
         let target = request.prefix.trim_end_matches('/');
+        anyhow::ensure!(
+            !request.remove && !request.purge,
+            "unverified App cache removal"
+        );
         let mut changed = false;
-        for (logical, bytes) in self.presets.iter_files().filter(|(logical, _)| {
-            !request.purge && (*logical == target || logical.starts_with(&format!("{target}/")))
-        }) {
+        for (logical, bytes) in self
+            .presets
+            .iter_files()
+            .filter(|(logical, _)| *logical == target || logical.starts_with(&format!("{target}/")))
+        {
             let destination = self.context.presets_dir.join(logical);
-            if request.remove {
-                match self.host.metadata(&destination).await {
-                    Ok(_) => {
-                        changed = true;
-                        if !request.dry_run {
-                            self.host
-                                .remove_file(&destination)
-                                .await
-                                .map_err(|error| error.into_anyhow("removing app preset cache"))?;
-                        }
-                    }
-                    Err(error) if error.is_not_found() => {}
-                    Err(error) => return Err(error.into_anyhow("inspecting app preset cache")),
-                }
-            } else {
-                let overwrite = if let Some(plan) = plan {
-                    let relative = logical
-                        .strip_prefix(target)
-                        .unwrap_or(logical)
-                        .trim_start_matches('/');
-                    let resource = format!("preset-cache:{relative}");
-                    let step = plan
-                        .steps
-                        .iter()
-                        .find(|step| {
-                            step.target == target
-                                && step.resource.as_deref() == Some(resource.as_str())
-                        })
-                        .context("missing App cache plan step")?;
-                    match step.action {
-                        PlanActionV1::None => continue,
-                        PlanActionV1::Create => false,
-                        PlanActionV1::Update => true,
-                        _ => bail!("App cache write was not approved"),
-                    }
-                } else {
-                    request.overwrite
-                };
-                let current = self.host.read(&destination).await;
-                let differs = match current {
-                    Ok(_) if !overwrite => false,
-                    Ok(current) => current != *bytes,
-                    Err(error) if error.is_not_found() => true,
-                    Err(error) => return Err(error.into_anyhow("reading app preset cache")),
-                };
-                if differs {
-                    changed = true;
-                    if !request.dry_run {
-                        self.host
-                            .write_atomic(&destination, bytes)
-                            .await
-                            .map_err(|error| error.into_anyhow("writing app preset cache"))?;
-                    }
+            if let Some(plan) = plan {
+                let relative = logical
+                    .strip_prefix(target)
+                    .unwrap_or(logical)
+                    .trim_start_matches('/');
+                let resource = format!("preset-cache:{relative}");
+                let step = plan
+                    .steps
+                    .iter()
+                    .find(|step| {
+                        step.target == target && step.resource.as_deref() == Some(resource.as_str())
+                    })
+                    .context("missing App cache plan step")?;
+                match step.action {
+                    PlanActionV1::None | PlanActionV1::Preserve => continue,
+                    PlanActionV1::Create => {}
+                    _ => bail!("App cache write was not approved"),
                 }
             }
-        }
-        if request.remove && request.purge {
-            let root = self.context.presets_dir.join(target);
-            match self.host.metadata(&root).await {
-                Ok(_) => {
-                    changed = true;
-                    if !request.dry_run {
-                        self.host
-                            .remove_dir_all(&root)
-                            .await
-                            .map_err(|error| error.into_anyhow("purging app preset cache"))?;
-                    }
+            if !crate::runtime::file_claims::cache_parents_safe(
+                self.host(),
+                &self.context.presets_dir,
+                &destination,
+            )
+            .await
+            .context("checking app preset cache directory")?
+            {
+                if plan.is_some() {
+                    bail!("app preset cache directory changed after review");
                 }
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into_anyhow("inspecting app preset cache root")),
+                continue;
+            }
+            match self.host.metadata(&destination).await {
+                Ok(_) if plan.is_none() => continue,
+                Ok(_) => bail!("App cache destination appeared after review"),
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into_anyhow("inspecting App cache")),
+            }
+            changed = true;
+            if !request.dry_run {
+                self.publish_cache_file(&destination, bytes)
+                    .await
+                    .context("writing app preset cache")?;
             }
         }
         let status = match (request.dry_run, changed) {
@@ -1204,22 +1201,14 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             (false, true) => LifecycleStatus::Changed,
             _ => LifecycleStatus::Unchanged,
         };
-        let effects = match (request.purge, request.remove, request.dry_run, changed) {
-            (_, _, _, false) => Vec::new(),
-            (true, true, true, true) => vec![LifecycleEffect::CacheRemovePreviewed],
-            (true, true, false, true) => vec![LifecycleEffect::CachePurged],
-            (false, true, true, true) => vec![LifecycleEffect::CacheRemovePreviewed],
-            (false, true, false, true) => vec![LifecycleEffect::CacheRemoved],
-            (_, false, true, true) => vec![LifecycleEffect::CacheWritePreviewed],
-            (_, false, false, true) => vec![LifecycleEffect::CacheWritten],
+        let effects = match (request.dry_run, changed) {
+            (_, false) => Vec::new(),
+            (true, true) => vec![LifecycleEffect::CacheWritePreviewed],
+            (false, true) => vec![LifecycleEffect::CacheWritten],
         };
         Ok(LifecycleOutcomeV1::new(
             target.to_string(),
-            Some(if request.purge {
-                "purge"
-            } else {
-                "preset-cache"
-            }),
+            Some("preset-cache"),
             status,
             effects,
         ))
@@ -1249,6 +1238,23 @@ async fn load_manifest(
     };
     manifest.normalize_schema_version()?;
     Ok(manifest)
+}
+
+impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
+    pub(super) async fn persist_app_operation(
+        &self,
+        manifest: &AppManifest,
+        execution: &super::AppOperationExecutionV1,
+    ) -> Result<()> {
+        let paths = self.pending_app_file_paths().await?;
+        anyhow::ensure!(
+            !paths.is_empty(),
+            "missing App operation paths before receipt publication"
+        );
+        self.check_mirror_paths(&paths).await?;
+        save_manifest(&self.io(), &self.context.shine_dir, manifest).await?;
+        self.commit_app_managed_file_operation(execution).await
+    }
 }
 
 async fn save_manifest(

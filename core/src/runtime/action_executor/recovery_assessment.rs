@@ -42,6 +42,7 @@ pub(super) fn assess_json_merge_recovery(
     original_mode: Option<u32>,
     desired_managed_hash: u64,
     managed_keys: &[String],
+    action_state: JournalActionStateV1,
 ) -> Result<JsonRecoveryAssessment> {
     let Some(original_hash) = original_hash else {
         if !matches!(rollback, RecoveryFileObservation::Missing) {
@@ -67,44 +68,46 @@ pub(super) fn assess_json_merge_recovery(
             RecoveryFileObservation::Other(_) => Ok(JsonRecoveryAssessment::Blocked),
         };
     };
-    match (destination, rollback) {
-        (RecoveryFileObservation::Regular(current, mode), RecoveryFileObservation::Missing)
-            if hash_content(current) == original_hash
-                && recovery_mode_matches(*mode, original_mode) =>
-        {
-            Ok(JsonRecoveryAssessment::NotStarted)
-        }
-        (RecoveryFileObservation::Missing, RecoveryFileObservation::Regular(original, mode))
-            if hash_content(original) == original_hash
-                && recovery_mode_matches(*mode, original_mode) =>
-        {
-            Ok(JsonRecoveryAssessment::RestoreByMove)
-        }
-        (
-            RecoveryFileObservation::Regular(current, _),
-            RecoveryFileObservation::Regular(original, mode),
-        ) if hash_content(original) == original_hash
-            && recovery_mode_matches(*mode, original_mode) =>
-        {
-            if managed_json_keys_match(current, original, managed_keys)? {
-                Ok(JsonRecoveryAssessment::AlreadyRestored)
-            } else if installed_json_hash(current, managed_keys)? == Some(desired_managed_hash) {
-                Ok(JsonRecoveryAssessment::RestoreKeys)
-            } else {
-                Ok(JsonRecoveryAssessment::Blocked)
-            }
-        }
-        _ => Ok(JsonRecoveryAssessment::Blocked),
-    }
+    assess_existing_json_recovery(
+        destination,
+        rollback,
+        original_hash,
+        original_mode,
+        managed_keys,
+        Some(desired_managed_hash),
+        action_state,
+    )
 }
 
-pub(super) fn assess_json_remove_recovery(
+pub(super) fn assess_existing_json_recovery(
     destination: &RecoveryFileObservation,
     rollback: &RecoveryFileObservation,
     original_hash: u64,
     original_mode: Option<u32>,
     managed_keys: &[String],
+    desired_managed_hash: Option<u64>,
+    action_state: JournalActionStateV1,
 ) -> Result<JsonRecoveryAssessment> {
+    if let JournalActionStateV1::JsonRestored { managed_hash, mode } = action_state {
+        let RecoveryFileObservation::Regular(current, actual_mode) = destination else {
+            return Ok(JsonRecoveryAssessment::Blocked);
+        };
+        if *actual_mode != mode || restored_json_hash(current, managed_keys)? != managed_hash {
+            return Ok(JsonRecoveryAssessment::Blocked);
+        }
+        // Once restoration is recorded, never replay it. Only exact cleanup remains.
+        if let RecoveryFileObservation::Regular(original, _) = rollback
+            && !managed_json_keys_match(current, original, managed_keys)?
+        {
+            return Ok(JsonRecoveryAssessment::Blocked);
+        }
+        return Ok(
+            match json_rollback_is_exact(rollback, Some(original_hash), original_mode) {
+                None | Some(true) => JsonRecoveryAssessment::AlreadyRestored,
+                Some(false) => JsonRecoveryAssessment::Blocked,
+            },
+        );
+    }
     match (destination, rollback) {
         (RecoveryFileObservation::Regular(current, mode), RecoveryFileObservation::Missing)
             if hash_content(current) == original_hash
@@ -126,7 +129,10 @@ pub(super) fn assess_json_remove_recovery(
         {
             if managed_json_keys_match(current, original, managed_keys)? {
                 Ok(JsonRecoveryAssessment::AlreadyRestored)
-            } else if managed_json_keys_absent(current, managed_keys)? {
+            } else if match desired_managed_hash {
+                Some(desired) => installed_json_hash(current, managed_keys)? == Some(desired),
+                None => managed_json_keys_absent(current, managed_keys)?,
+            } {
                 Ok(JsonRecoveryAssessment::RestoreKeys)
             } else {
                 Ok(JsonRecoveryAssessment::Blocked)
@@ -148,6 +154,7 @@ pub(super) fn assess_json_relocation_recovery(
     desired_managed_hash: u64,
     desired_managed_keys: &[String],
     committed: bool,
+    action_state: JournalActionStateV1,
 ) -> Result<JsonRelocationRecoveryAssessment> {
     if committed {
         let desired_matches = desired_managed_keys.is_empty()
@@ -183,6 +190,7 @@ pub(super) fn assess_json_relocation_recovery(
             None,
             desired_managed_hash,
             desired_managed_keys,
+            JournalActionStateV1::Prepared,
         )?
     };
     if desired_assessment == JsonRecoveryAssessment::Blocked {
@@ -192,12 +200,14 @@ pub(super) fn assess_json_relocation_recovery(
         let Some(original_hash) = previous_original_hash else {
             return Ok(JsonRelocationRecoveryAssessment::Blocked);
         };
-        let assessment = assess_json_remove_recovery(
+        let assessment = assess_existing_json_recovery(
             previous,
             rollback,
             original_hash,
             previous_mode,
             previous_managed_keys,
+            None,
+            action_state,
         )?;
         if assessment == JsonRecoveryAssessment::Blocked {
             return Ok(JsonRelocationRecoveryAssessment::Blocked);
@@ -218,7 +228,10 @@ pub(super) fn assess_json_relocation_recovery(
         desired_assessment,
         JsonRecoveryAssessment::RemoveCreatedFile | JsonRecoveryAssessment::RemoveCreatedKeys
     );
-    if previous_assessment == Some(JsonRecoveryAssessment::NotStarted) && desired_created {
+    if desired_created
+        && (previous_assessment == Some(JsonRecoveryAssessment::NotStarted)
+            || matches!(action_state, JournalActionStateV1::JsonRestored { .. }))
+    {
         return Ok(JsonRelocationRecoveryAssessment::Blocked);
     }
     Ok(JsonRelocationRecoveryAssessment::Uncommitted {

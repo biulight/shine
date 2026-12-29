@@ -4,56 +4,60 @@ use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::fs;
 
 use super::discovery::{
-    PresetRoot, ProjectConfig, find_project_config, preliminary_shine_dir_from_env,
-    read_minimal_config, resolve_config_path, resolve_runtime_config_dirs,
+    PresetRoot, find_project_config, preliminary_shine_dir_from_env, read_minimal_config,
+    resolve_config_path, resolve_presets_dir,
 };
-use super::env_layer::{deserialize_env_values, parse_env_descriptions};
+use super::env_layer::{deserialize_env_values, env_descriptions};
 use super::{
-    Config, ConfigSaveState, EnvProxyRule, ExternalShellMode, GLOBAL_CONFIG_FILE,
-    PROJECT_CONFIG_FILE,
+    Config, ConfigSaveState, EnvProxyRule, GLOBAL_CONFIG_FILE, LegacyProject, PROJECT_CONFIG_FILE,
 };
 use crate::home::{default_config_and_presets_dir, effective_home_dir};
 
 #[derive(Default, Deserialize)]
-struct ProjectOverrides {
-    #[serde(default)]
-    presets_dir: Option<PathBuf>,
-    #[serde(default)]
-    external_shell_mode: Option<ExternalShellMode>,
-    #[serde(default)]
-    presets_overlay_dir: Option<PathBuf>,
-    #[serde(default)]
-    app_default_dest_root: Option<PathBuf>,
-    #[serde(default)]
-    self_install_dest: Option<PathBuf>,
-    #[serde(default)]
+#[serde(default)]
+struct ProjectSettings {
     gpg_recipients: Vec<String>,
-    #[serde(rename = "gpg_key_id")]
-    legacy_gpg_key_id: Option<String>,
-    #[serde(default)]
     secret_backend: Option<String>,
-    #[serde(default)]
     age_recipients: Vec<String>,
-    #[serde(default)]
-    age_identity: Option<String>,
-    age_identities: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_env_values")]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
-    env_proxy: Option<Vec<EnvProxyRule>>,
+    // Validate even in settings-only views. Env resolution retains per-key provenance.
+    #[serde(rename = "env", deserialize_with = "deserialize_env_values")]
+    _env: BTreeMap<String, String>,
+    env_proxy: Vec<EnvProxyRule>,
+    proxy: Option<toml::Value>,
+}
+
+impl LegacyProject {
+    pub(crate) fn detect(table: &toml::Table, user: &Config) -> Self {
+        Self {
+            source: table.contains_key("presets_dir"),
+            overlay: table.contains_key("presets_overlay_dir")
+                || table.contains_key("presets_overlay_git"),
+            installation: [
+                "external_shell_mode",
+                "app_default_dest_root",
+                "self_install_dest",
+                "sync_terminal_theme",
+                "presets_overlay_git_branch",
+            ]
+            .iter()
+            .any(|key| table.contains_key(*key)),
+            identity: user.project_identity_needs_review(table),
+            gpg_key: table.contains_key("gpg_key_id"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-enum LoadMode<'a> {
+enum LoadMode {
     Initialize,
     InitializeWithoutEnv,
     ReadOnlyWithoutEnv,
     ReadOnly,
-    ProxyExec(&'a str),
+    UserReadOnly,
 }
 
 enum Initialization {
@@ -62,12 +66,34 @@ enum Initialization {
     Reload,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ProjectCheck {
+    // None means the execution view, which must rediscover from the current cwd.
+    directory: Option<PathBuf>,
+    selected: Option<PathBuf>,
+}
+
+impl ProjectCheck {
+    fn discover(directory: Option<&Path>) -> Result<Option<super::discovery::ProjectConfig>> {
+        let root = match directory {
+            Some(dir) => dir
+                .canonicalize()
+                .context("resolving workspace policy directory")?,
+            None => std::env::current_dir().context("resolving current directory")?,
+        };
+        find_project_config(&root)
+    }
+
+    pub(super) fn unchanged(&self) -> Result<bool> {
+        Ok(Self::discover(self.directory.as_deref())?.map(|p| p.path) == self.selected)
+    }
+}
+
 impl Config {
     pub async fn init_current_dir_config() -> Result<PathBuf> {
         let current_dir = std::env::current_dir().context("resolving current directory")?;
-        let (default_shine_dir, _) = default_config_and_presets_dir()?;
-        let preliminary_shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
-        if let Some(project_config) = find_project_config(&current_dir) {
+        let shine_dir = super::early_runtime_dir()?;
+        if let Some(project_config) = find_project_config(&current_dir)? {
             bail!(
                 "{} already exists; current directory is already under a shine project at {}",
                 escape_controls(&project_config.path.display().to_string()),
@@ -77,28 +103,17 @@ impl Config {
 
         let config_path = current_dir.join(PROJECT_CONFIG_FILE);
 
-        let presets_dir = tokio::fs::canonicalize(&current_dir)
-            .await
-            .unwrap_or_else(|_| current_dir.clone());
-        let shine_dir = preliminary_shine_dir;
-
-        let config = Config {
-            config_path: config_path.clone(),
-            is_project_config: true,
-            save_state: None,
-            shine_dir: shine_dir.clone(),
-            presets_dir: presets_dir.clone(),
-            bin_dir: shine_dir.join("bin"),
-            home_dir: effective_home_dir(),
-            presets_dir_override: Some(PathBuf::from(".")),
-            presets_overlay_dir_override: None,
-            is_external_presets: true,
-            ..Config::default()
-        };
-
-        let _guard = super::env_write::lock_target(&config_path).await?;
-        let initial = toml::to_string_pretty(&config.serialize_table_for_save()?)?;
-        crate::persist::atomic_write_private_new(&config_path, initial.as_bytes())
+        let target = super::ConfigTarget::env_target(&shine_dir, &config_path)?;
+        let guard = target.lock().await?;
+        guard
+            .publish(b"[env]\n".to_vec(), false, move || {
+                anyhow::ensure!(
+                    std::env::current_dir()? == current_dir
+                        && find_project_config(&current_dir)?.is_none(),
+                    "project configuration already exists or the current directory changed; retry"
+                );
+                Ok(())
+            })
             .await
             .with_context(|| {
                 format!(
@@ -109,9 +124,8 @@ impl Config {
         Ok(config_path)
     }
 
-    /// Tasks use only the selected registry and effective home. Keep project and
-    /// preset environment layers out of task dispatch, including the run alias.
-    pub(crate) fn for_personal_tasks() -> Self {
+    /// Registry operations need just the selected runtime and effective home.
+    pub(crate) fn for_user_registry() -> Self {
         let defaults = Self::default();
         let shine_dir = preliminary_shine_dir_from_env(defaults.shine_dir());
         Self {
@@ -123,42 +137,45 @@ impl Config {
         }
     }
 
+    /// Initialize the user runtime for management without consulting cwd projects.
     pub async fn load_or_init() -> Result<Self> {
-        Self::load_current(LoadMode::Initialize).await
+        Self::load_runtime(LoadMode::Initialize).await
     }
 
-    pub(crate) async fn load_or_init_without_env() -> Result<Self> {
-        Self::load_current(LoadMode::InitializeWithoutEnv).await
+    pub(crate) async fn initialize_user_settings(self) -> Result<Self> {
+        self.finish_loading(LoadMode::InitializeWithoutEnv).await
     }
 
     pub(crate) async fn load_read_only_without_env() -> Result<Self> {
-        Self::load_current(LoadMode::ReadOnlyWithoutEnv).await
+        Self::load_runtime(LoadMode::ReadOnlyWithoutEnv).await
     }
 
-    /// Inspect the same layers without initializing runtime files or directories.
+    /// Resolve execution values, including the nearest project, without initializing state.
     pub async fn load_read_only() -> Result<Self> {
-        Self::load_current(LoadMode::ReadOnly).await
+        Self::load_runtime(LoadMode::ReadOnly).await
     }
 
-    pub(crate) async fn load_for_proxy_exec(command: &str) -> Result<Self> {
-        Self::load_current(LoadMode::ProxyExec(command)).await
+    /// Resolve the user's settings, overlay and Env inputs without consulting cwd.
+    pub(crate) async fn load_user_read_only() -> Result<Self> {
+        Self::load_runtime(LoadMode::UserReadOnly).await
     }
 
-    pub(crate) fn enabled_proxy_rule(&self, command: &str) -> Option<&EnvProxyRule> {
-        self.env_proxy
-            .iter()
-            .find(|rule| rule.command == command)
-            .filter(|rule| rule.enabled)
+    async fn load_runtime(mode: LoadMode) -> Result<Self> {
+        Self::load_global_runtime_base()
+            .await?
+            .finish_loading(mode)
+            .await
     }
 
-    async fn load_current(mode: LoadMode<'_>) -> Result<Self> {
-        let current_dir = std::env::current_dir().context("resolving current directory")?;
-        let project = find_project_config(&current_dir);
-        Self::load_runtime(mode, project.as_ref()).await
-    }
-
-    async fn load_runtime(mode: LoadMode<'_>, project: Option<&ProjectConfig>) -> Result<Self> {
-        let mut config = Self::load_runtime_base(project).await?;
+    async fn finish_loading(self, mode: LoadMode) -> Result<Self> {
+        let mut config = self;
+        let needs_project = match mode {
+            LoadMode::Initialize | LoadMode::InitializeWithoutEnv | LoadMode::UserReadOnly => false,
+            LoadMode::ReadOnly | LoadMode::ReadOnlyWithoutEnv => true,
+        };
+        if needs_project {
+            config.apply_project(None).await?;
+        }
         if matches!(mode, LoadMode::Initialize | LoadMode::InitializeWithoutEnv) {
             if matches!(mode, LoadMode::Initialize) {
                 config.reject_removed_global_env_file().await?;
@@ -170,45 +187,111 @@ impl Config {
                     config.config_inputs.push(input);
                 }
                 Initialization::Reload => {
-                    config = Self::load_runtime_base(project).await?;
+                    config = Self::load_global_runtime_base().await?;
                     config.require_published_global()?;
                     config.initialize_runtime_dirs().await?;
                 }
             }
         }
         let resolve_env = match mode {
-            LoadMode::Initialize | LoadMode::ReadOnly => true,
+            LoadMode::Initialize | LoadMode::ReadOnly | LoadMode::UserReadOnly => true,
             LoadMode::InitializeWithoutEnv | LoadMode::ReadOnlyWithoutEnv => false,
-            LoadMode::ProxyExec(command) => config.enabled_proxy_rule(command).is_some(),
         };
         if resolve_env {
             config.resolve_env_layers().await?;
         }
-        let original = config
-            .config_inputs
-            .iter()
-            .find(|input| input.path == config.config_path())
-            .and_then(|input| input.contents.as_deref())
-            .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
-            .transpose()?
-            .unwrap_or_default();
+        // Project writes patch the captured TOML directly. Never construct
+        // a reverse serialization of the merged execution environment.
+        if config.is_project_config {
+            return Ok(config);
+        }
+        // Existing files (including a concurrent winner) already have a raw table.
+        // Only first creation can supply new bytes without a settings reload.
+        let original = match config.save_state.take() {
+            Some(state) => state.original,
+            None => config
+                .config_inputs
+                .iter()
+                .find(|input| input.path == config.config_path())
+                .and_then(|input| input.contents.as_deref())
+                .map(|contents| toml::from_str(contents).map_err(super::config_parse_error))
+                .transpose()?
+                .unwrap_or_default(),
+        };
         let loaded = config.serialize_effective_table()?;
         config.save_state = Some(ConfigSaveState { original, loaded });
         Ok(config)
     }
 
-    async fn load_runtime_base(project: Option<&ProjectConfig>) -> Result<Self> {
-        let mut config = Self::load_global_runtime_base().await?;
-        let Some(project_config) = project else {
-            return Ok(config);
+    /// Start with user defaults even when --with already loaded a caller project.
+    /// Keep both sets of inputs for the single identity confirmation.
+    pub(crate) async fn workspace_settings(&self, selected: &Path) -> Result<Self> {
+        let mut config = if self.is_project_config() {
+            let mut user = self.matching_user_settings().await?;
+            user.config_inputs.clone_from(&self.config_inputs);
+            user.project_checks.clone_from(&self.project_checks);
+            user
+        } else {
+            self.clone()
         };
-        let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
+        let parent = selected
+            .parent()
+            .context("workspace or source has no parent")?;
+        config.apply_project(Some(parent)).await?;
+        config.legacy_project.identity |= self.legacy_project.identity;
+        Ok(config)
+    }
+
+    /// Without --with, only an identity consumer needs the caller's historical
+    /// declaration. Keep it out of Workspace policy and publication inputs.
+    pub(super) fn workspace_caller_input(&self) -> Result<Option<super::ConfigInput>> {
+        if self.project_checks.is_empty()
+            || self.project_checks.iter().any(|p| p.directory.is_none())
+        {
+            // User-only view, or execution view already captured from cwd.
+            return Ok(None);
+        }
+        let Some(project) = ProjectCheck::discover(None)? else {
+            return Ok(None);
+        };
+        super::ConfigInput::capture_sync(&project.path).map(Some)
+    }
+
+    pub(crate) fn verify_loaded_inputs(&self, operation: &str) -> Result<()> {
+        for project in &self.project_checks {
+            anyhow::ensure!(
+                project.unchanged()?,
+                "project changed during {operation}; retry"
+            );
+        }
+        for input in &self.config_inputs {
+            anyhow::ensure!(
+                &super::ConfigInput::capture_sync(&input.path)? == input,
+                "configuration changed during {operation}; retry"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_project(&mut self, directory: Option<&Path>) -> Result<()> {
+        let project = ProjectCheck::discover(directory)?;
+        self.project_checks.push(ProjectCheck {
+            directory: directory.map(Path::to_owned),
+            selected: project.as_ref().map(|p| p.path.clone()),
+        });
+        let Some(project_config) = project else {
+            return Ok(());
+        };
         let project_input = super::ConfigInput::capture(&project_config.path).await?;
         let contents = project_input
             .contents
             .as_deref()
             .context("project config disappeared; retry")?;
-        let overrides: ProjectOverrides = toml::from_str(contents)
+        let (settings, legacy): (ProjectSettings, _) = toml::from_str::<toml::Table>(contents)
+            .and_then(|table| {
+                let legacy = LegacyProject::detect(&table, self);
+                Ok((table.try_into()?, legacy))
+            })
             .map_err(super::config_parse_error)
             .with_context(|| {
                 format!(
@@ -217,88 +300,23 @@ impl Config {
                 )
             })?;
 
-        let project_presets = overrides
-            .presets_dir
-            .map(|path| resolve_config_path(&path, &project_config.root));
-        if let Some(path) = overrides.presets_overlay_dir {
-            config.presets_overlay_dir_override =
-                Some(resolve_config_path(&path, &project_config.root));
+        if !settings.gpg_recipients.is_empty() {
+            self.gpg_recipients = settings.gpg_recipients;
         }
-        if let Some(mode) = overrides.external_shell_mode {
-            config.external_shell_mode = mode;
+        if settings.secret_backend.is_some() {
+            self.secret_backend = settings.secret_backend;
         }
-        if let Some(path) = overrides.app_default_dest_root {
-            config.app_default_dest_root_override =
-                Some(resolve_config_path(&path, &project_config.root));
+        if !settings.age_recipients.is_empty() {
+            self.age_recipients = settings.age_recipients;
         }
-        if let Some(path) = overrides.self_install_dest {
-            config.self_install_dest = Some(resolve_config_path(&path, &project_config.root));
-        }
-        if !overrides.gpg_recipients.is_empty() {
-            config.gpg_recipients = overrides.gpg_recipients;
-        }
-        if overrides.legacy_gpg_key_id.is_some() {
-            config.legacy_gpg_key_id = overrides.legacy_gpg_key_id;
-        }
-        if overrides.secret_backend.is_some() {
-            config.secret_backend = overrides.secret_backend;
-        }
-        if !overrides.age_recipients.is_empty() {
-            config.age_recipients = overrides.age_recipients;
-        }
-        let project_overrides_age_identities =
-            overrides.age_identity.is_some() || overrides.age_identities.is_some();
-        if project_overrides_age_identities {
-            config.age_identity = overrides.age_identity;
-            config.age_identities = overrides.age_identities.unwrap_or_default();
-        }
-        let _ = overrides.env; // Parsed for validation; the shared resolver merges env layers.
-        if let Some(project_rules) = overrides.env_proxy {
-            for rule in project_rules {
-                config
-                    .env_proxy
-                    .retain(|existing| existing.command != rule.command);
-                config.env_proxy.push(rule);
-            }
-        }
-        config
-            .env_descriptions
-            .extend(parse_env_descriptions(contents));
-        config.config_inputs.push(project_input);
-
-        let effective_presets = project_presets.clone().or_else(|| {
-            config
-                .is_external_presets
-                .then(|| config.presets_dir().to_path_buf())
-        });
-        if let Some(path) = &effective_presets {
-            config.presets_dir_override = Some(path.clone());
-        }
-        // SHINE_CONFIG_DIR's presets default outranks an inherited global setting,
-        // while an explicit project setting keeps the established local override behavior.
-        let runtime_presets = if project_presets.is_none()
-            && std::env::var("SHINE_CONFIG_DIR").is_ok_and(|value| !value.trim().is_empty())
-        {
-            None
-        } else {
-            effective_presets.clone()
-        };
-        let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
-            &default_shine_dir,
-            &default_presets_dir,
-            runtime_presets.as_deref(),
-            true,
-        );
-        config.config_path = project_config.path.clone();
-        config.is_project_config = true;
-        config.project_overrides_age_identities = project_overrides_age_identities;
-        config.shine_dir = shine_dir;
-        config.presets_dir = presets_dir;
-        config.bin_dir = config.shine_dir.join("bin");
-        config.is_external_presets = root_selection != PresetRoot::Embedded;
-        config.allow_missing_presets_root = root_selection == PresetRoot::StateDefault;
-
-        Ok(config)
+        self.legacy_project = legacy;
+        self.project_env_proxy = settings.env_proxy;
+        self.project_proxy = settings.proxy;
+        self.config_inputs.push(project_input);
+        self.config_path = project_config.path;
+        self.is_project_config = true;
+        self.save_state = None;
+        Ok(())
     }
 
     fn require_published_global(&self) -> Result<()> {
@@ -320,7 +338,9 @@ impl Config {
             return Ok(Initialization::Ready);
         }
 
-        let _guard = super::env_write::lock_target(&path).await?;
+        self.missing_runtime_dirs()?;
+        let target = self.config_target(&path)?;
+        let guard = target.lock().await?;
         if super::ConfigInput::capture(&path).await?.contents.is_some() {
             if observed.is_some() {
                 return Ok(Initialization::Reload);
@@ -331,7 +351,10 @@ impl Config {
         // A blocked bin or preset directory must fail before publishing defaults.
         self.initialize_runtime_dirs().await?;
         let initial = toml::to_string_pretty(&Self::default().serialize_table_for_save()?)?;
-        match crate::persist::atomic_write_private_new(&path, initial.as_bytes()).await {
+        match guard
+            .publish(initial.as_bytes().to_vec(), false, || Ok(()))
+            .await
+        {
             Ok(()) => Ok(Initialization::Created(super::ConfigInput {
                 path,
                 contents: Some(initial),
@@ -353,19 +376,40 @@ impl Config {
             self.initialize_runtime_files().await?,
             Initialization::Reload
         ) {
-            let published = Self::load_read_only().await?;
+            let published = Self::load_global_runtime_for_dry_run().await?;
             published.require_published_global()?;
             return Ok(Some(published));
         }
         Ok(None)
     }
 
-    async fn initialize_runtime_dirs(&self) -> Result<()> {
-        fs::create_dir_all(self.shine_dir()).await?;
-        if !self.is_external_presets || self.allow_missing_presets_root {
-            fs::create_dir_all(self.presets_dir()).await?;
+    fn missing_runtime_dirs(&self) -> Result<Vec<PathBuf>> {
+        let mut missing = Vec::new();
+        for dir in [
+            Some(self.shine_dir()),
+            (!self.is_external_presets || self.allow_missing_presets_root)
+                .then(|| self.presets_dir()),
+            Some(self.bin_dir()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Existing sources can be read from the mirror without creating anything.
+            if !dir.is_dir() {
+                missing.push(crate::persist::check_output_directory(
+                    self.shine_dir(),
+                    dir,
+                    std::iter::empty(),
+                )?);
+            }
         }
-        fs::create_dir_all(self.bin_dir()).await?;
+        Ok(missing)
+    }
+
+    async fn initialize_runtime_dirs(&self) -> Result<()> {
+        for dir in self.missing_runtime_dirs()? {
+            fs::create_dir_all(dir).await?;
+        }
         Ok(())
     }
 
@@ -374,12 +418,28 @@ impl Config {
         Self::load_global_runtime_base().await
     }
 
+    /// Keep broker policy user-only after reviewing identities in the execution view.
+    pub(crate) async fn matching_user_settings(&self) -> Result<Self> {
+        let mut user = Self::load_global_runtime_base().await?;
+        anyhow::ensure!(
+            user.config_inputs
+                .iter()
+                .all(|input| self.config_inputs.contains(input)),
+            "user settings changed during configuration loading; retry"
+        );
+        user.identity_review = self.identity_review.clone();
+        Ok(user)
+    }
+
     async fn load_global_runtime_base() -> Result<Self> {
         let home_dir = effective_home_dir();
-        let (default_shine_dir, default_presets_dir) = default_config_and_presets_dir()?;
-        let preliminary_shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
-        let config_path = preliminary_shine_dir.join(GLOBAL_CONFIG_FILE);
+        let (default_shine_dir, _) = default_config_and_presets_dir()?;
+        let shine_dir = preliminary_shine_dir_from_env(&default_shine_dir);
+        let config_path = shine_dir.join(GLOBAL_CONFIG_FILE);
+        let runtime =
+            crate::lifecycle_plan::RuntimeDirectory::capture(&shine_dir, Default::default())?;
         let global_input = super::ConfigInput::capture(&config_path).await?;
+        runtime.verify()?;
         let config_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?
@@ -401,12 +461,8 @@ impl Config {
             .as_deref()
             .map(|path| resolve_config_path(path, &config_dir));
 
-        let (shine_dir, presets_dir, root_selection) = resolve_runtime_config_dirs(
-            &default_shine_dir,
-            &default_presets_dir,
-            toml_presets.as_deref(),
-            false,
-        );
+        let (presets_dir, root_selection) =
+            resolve_presets_dir(&shine_dir, &default_shine_dir, toml_presets.as_deref());
         let bin_dir = shine_dir.join("bin");
 
         if let Some(contents) = &global_input.contents {
@@ -431,11 +487,13 @@ impl Config {
                     _ => bail!("hybrid_decrypt_backend must be gpg or age"),
                 }
             }
-            config.env_descriptions = parse_env_descriptions(contents);
-            config.config_inputs.push(global_input.clone());
+            let original = toml::from_str(contents).map_err(super::config_parse_error)?;
+            config.env_descriptions = env_descriptions(&original);
+            config.config_inputs.push(global_input);
             config.config_path = config_path.clone();
             config.is_project_config = false;
             config.shine_dir = shine_dir;
+            config.write_runtime = Some(runtime);
             config.presets_dir = presets_dir;
             config.bin_dir = bin_dir;
             config.home_dir = home_dir;
@@ -452,13 +510,14 @@ impl Config {
             }
             // Recovery/settings-only loaders also preserve raw unrelated fields.
             config.save_state = Some(ConfigSaveState {
-                original: toml::from_str(contents).map_err(super::config_parse_error)?,
+                original,
                 loaded: config.serialize_effective_table()?,
             });
             Ok(config)
         } else {
             let config = Config {
                 config_path: config_path.clone(),
+                write_runtime: Some(runtime),
                 is_project_config: false,
                 save_state: None,
                 shine_dir,
@@ -547,6 +606,7 @@ mod tests {
         );
         let content = fs::read_to_string(dir.join("config.toml")).await.unwrap();
         let parsed: toml::Table = toml::from_str(&content).unwrap();
+        assert_eq!(config.serialize_table_for_save().unwrap(), parsed);
         assert_eq!(
             parsed["schema_version"].as_integer(),
             Some(CURRENT_RUNTIME_SCHEMA_VERSION.into())
@@ -612,7 +672,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let writer = super::super::env_write::lock_target(&path).await.unwrap();
+            let writer = super::super::lock_runtime(&state).await.unwrap();
             let load = Config::load_or_init();
             tokio::pin!(load);
             assert!(
@@ -627,13 +687,26 @@ mod tests {
                 let config = result.unwrap();
                 assert_eq!(config.presets_dir(), state.join("source"));
                 assert_eq!(config.env["FROM_WRITER"], "yes");
-                assert_eq!(config.env.contains_key("PROJECT"), project);
+                assert!(!config.env.contains_key("PROJECT"));
+                assert!(
+                    config
+                        .config_inputs
+                        .iter()
+                        .all(|input| input.path.starts_with(&state))
+                );
+                let execution = Config::load_read_only().await.unwrap();
+                assert_eq!(execution.env.contains_key("PROJECT"), project);
+                assert_eq!(execution.env["FROM_WRITER"], "yes");
                 let snapshot = config
                     .config_inputs
                     .iter()
                     .find(|input| input.path == path)
                     .unwrap();
                 assert_eq!(snapshot.contents.as_deref(), Some(original));
+                assert_eq!(
+                    config.serialize_table_for_save().unwrap(),
+                    toml::from_str::<toml::Table>(original).unwrap()
+                );
                 assert!(!state.join("presets").exists());
             } else {
                 assert!(result.unwrap_err().to_string().contains("Failed to parse"));
@@ -706,7 +779,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn load_or_init_discovers_project_config_from_child_dir() {
+    async fn execution_discovers_project_but_user_initialization_ignores_it() {
         let guard = env_lock();
         let project_dir = make_temp_dir().await;
         let child_dir = project_dir.join("presets/shell/proxy");
@@ -733,12 +806,20 @@ mod tests {
 
         enter_project(&guard, &state_dir, &child_dir);
 
-        let config = Config::load_or_init().await.unwrap();
+        let user = Config::load_or_init().await.unwrap();
+        assert!(!user.is_project_config());
+        assert!(!user.env.contains_key("CONFIG_ONLY"));
+        assert_eq!(user.presets_dir(), state_dir.join("presets"));
+        let config = Config::load_read_only().await.unwrap();
 
         assert_same_path(&config.config_path, project_dir.join("shine.config.toml")).await;
         assert_eq!(config.shine_dir(), state_dir);
         assert_eq!(config.bin_dir(), state_dir.join("bin"));
-        assert_same_path(config.presets_dir(), &project_dir).await;
+        assert_eq!(config.presets_dir(), user.presets_dir());
+        assert_eq!(
+            config.allow_missing_presets_root,
+            user.allow_missing_presets_root
+        );
         assert_eq!(
             config.env.get("HTTP_PROXY_PORT").map(String::as_str),
             Some("2222")
@@ -755,6 +836,89 @@ mod tests {
         drop(guard);
         fs::remove_dir_all(&project_dir).await.unwrap();
         fs::remove_dir_all(&state_dir).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn user_env_and_project_env_keep_independent_inputs_and_descriptions() {
+        use crate::config::{EnvLayerKind, EnvWriteOptions, EnvWritePlan};
+        let guard = env_lock();
+        let root = make_temp_dir().await;
+        let state = root.join("state");
+        let project = root.join("project");
+        fs::create_dir_all(state.join("shared")).await.unwrap();
+        fs::create_dir(&project).await.unwrap();
+        fs::write(
+            state.join("config.toml"),
+            "presets_overlay_dir='shared'\n[env]\nK='config'\n",
+        )
+        .await
+        .unwrap();
+        fs::write(
+            state.join("shared/shine.env.toml"),
+            "K={value='overlay',description='shared'}\n",
+        )
+        .await
+        .unwrap();
+        fs::write(state.join("shine.env.toml"), "K='user'\n")
+            .await
+            .unwrap();
+        let marker = project.join("shine.config.toml");
+        fs::write(&marker, "[env]\nK={value='project',description=''}\n")
+            .await
+            .unwrap();
+        fs::write(project.join("shine.env.toml"), "K='local'\n")
+            .await
+            .unwrap();
+        enter_project(&guard, &state, &project);
+        let options = EnvWriteOptions {
+            global: true,
+            ..Default::default()
+        };
+        let user = options.load_config().await.unwrap();
+        let execution = Config::load_read_only().await.unwrap();
+        assert_eq!(user.env_layers.len(), 4);
+        assert_eq!(user.env["K"], "user");
+        assert_eq!(user.env_descriptions["K"], "shared");
+        assert_eq!(user.env_description_sources["K"], EnvLayerKind::Overlay);
+        assert_eq!(
+            user.serialize_table_for_save().unwrap()["env"]["K"].as_str(),
+            Some("config")
+        );
+        assert_eq!(
+            user.env_value_layer("K").unwrap().kind,
+            EnvLayerKind::GlobalEnv
+        );
+        assert!(
+            user.config_inputs
+                .iter()
+                .all(|i| i.path.starts_with(&state))
+        );
+        assert_eq!(execution.env_layers.len(), 6);
+        assert_eq!(execution.env["K"], "local");
+        assert_eq!(execution.env_descriptions["K"], "");
+        assert_eq!(
+            execution.env_description_sources["K"],
+            EnvLayerKind::ProjectConfig
+        );
+        assert_eq!(
+            execution.env_value_layer("K").unwrap().kind,
+            EnvLayerKind::ProjectEnv
+        );
+        assert_eq!(execution.config_inputs.len(), user.config_inputs.len() + 2);
+        assert!(execution.config_inputs.starts_with(&user.config_inputs));
+        assert!(!state.join("bin").exists());
+        let plan = EnvWritePlan::prepare(&user, "K", &options, false)
+            .await
+            .unwrap();
+        fs::write(&marker, "[broken").await.unwrap();
+        plan.commit(&user, "K", Some("edited")).await.unwrap();
+        let reloaded = plan.reload().await.unwrap();
+        assert_eq!(reloaded.env["K"], "user");
+        assert!(reloaded.project_env_layers().await.is_err());
+        fs::remove_file(state.join("config.toml")).await.unwrap();
+        assert!(plan.reload().await.is_err());
+        drop(guard);
+        fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -780,9 +944,7 @@ mod tests {
         set_config_dir(&guard, &state_dir);
         std::env::set_current_dir(&child_dir).unwrap();
 
-        let config = Config::load_runtime(super::LoadMode::Initialize, None)
-            .await
-            .unwrap();
+        let config = Config::load_or_init().await.unwrap();
 
         assert_same_path(config.config_path(), state_dir.join("config.toml")).await;
         assert_eq!(config.schema_version, 0);
@@ -911,11 +1073,13 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn project_init_preserves_a_config_created_while_waiting_for_its_lock() {
-        let _environment = env_lock();
         let dir = make_temp_dir().await;
+        let _environment = super::super::test_util::isolated_runtime(&dir);
         std::env::set_current_dir(&dir).unwrap();
         let path = dir.join(PROJECT_CONFIG_FILE);
-        let lock = super::super::env_write::lock_target(&path).await.unwrap();
+        let lock = super::super::lock_runtime(&dir.join("state"))
+            .await
+            .unwrap();
         let init = Config::init_current_dir_config();
         tokio::pin!(init);
         assert!(
@@ -933,9 +1097,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn f16_project_init_rechecks_ancestor_after_lock_wait() {
+        let root = make_temp_dir().await;
+        let project = root.join("nested");
+        fs::create_dir(&project).await.unwrap();
+        let environment = super::super::test_util::isolated_runtime(&root);
+        std::env::set_current_dir(&project).unwrap();
+        let path = project.join(PROJECT_CONFIG_FILE);
+        let lock = super::super::lock_runtime(&root.join("state"))
+            .await
+            .unwrap();
+        let mut init = Box::pin(Config::init_current_dir_config());
+        // The first poll has performed discovery and is waiting for the held lock.
+        std::future::poll_fn(|cx| {
+            assert!(init.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        fs::write(root.join(PROJECT_CONFIG_FILE), "[env]\n")
+            .await
+            .unwrap();
+        drop(lock);
+        assert!(format!("{:#}", init.await.unwrap_err()).contains("already exists"));
+        assert!(!path.exists());
+        assert!(!project.join(".shine.config.toml.shine.lock").exists());
+        assert!(!root.join("state/config.toml").exists());
+        drop(environment);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn init_current_dir_config_ignores_generic_config_and_refuses_existing_shine_config() {
-        let guard = env_lock();
         let project_dir = make_temp_dir().await;
+        let guard = super::super::test_util::isolated_runtime(&project_dir);
         fs::write(
             project_dir.join("config.toml"),
             "presets_dir = \"other-tool\"\n",
@@ -953,18 +1147,8 @@ mod tests {
 
         let content = fs::read_to_string(&path).await.unwrap();
         let parsed: toml::Table = toml::from_str(&content).unwrap();
-        assert_eq!(
-            parsed.get("presets_dir").and_then(|value| value.as_str()),
-            Some(".")
-        );
-        assert!(
-            !parsed.contains_key("schema_version"),
-            "project config must not persist runtime schema_version"
-        );
-        assert!(
-            !parsed.contains_key("last_cleared_schema_version"),
-            "project config must not persist runtime clear state"
-        );
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed["env"].as_table().unwrap().is_empty());
 
         let err = Config::init_current_dir_config().await.unwrap_err();
         assert!(
@@ -977,7 +1161,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn project_config_save_removes_runtime_schema_fields() {
+    async fn project_directed_edits_preserve_ignored_runtime_fields() {
         let guard = env_lock();
         let project_dir = make_temp_dir().await;
         let state_dir = make_temp_dir().await;
@@ -991,22 +1175,21 @@ mod tests {
         set_config_dir(&guard, &state_dir);
         std::env::set_current_dir(&project_dir).unwrap();
 
-        let config = Config::load_or_init().await.unwrap();
+        let config = Config::load_read_only().await.unwrap();
         assert_eq!(config.schema_version, CURRENT_RUNTIME_SCHEMA_VERSION);
         assert_eq!(config.last_cleared_schema_version, None);
 
-        config.save().await.unwrap();
-
-        let content = fs::read_to_string(project_dir.join("shine.config.toml"))
-            .await
-            .unwrap();
+        let plan =
+            super::super::EnvWritePlan::prepare(&config, "LOCAL", &Default::default(), false)
+                .await
+                .unwrap();
+        plan.commit(&config, "LOCAL", Some("ok")).await.unwrap();
+        let content = fs::read_to_string(config.config_path()).await.unwrap();
         let parsed: toml::Table = toml::from_str(&content).unwrap();
-        assert_eq!(
-            parsed.get("presets_dir").and_then(|value| value.as_str()),
-            Some(".")
-        );
-        assert!(!parsed.contains_key("schema_version"));
-        assert!(!parsed.contains_key("last_cleared_schema_version"));
+        assert_eq!(parsed["schema_version"].as_integer(), Some(0));
+        assert_eq!(parsed["last_cleared_schema_version"].as_integer(), Some(0));
+        assert_eq!(parsed["presets_dir"].as_str(), Some("."));
+        assert_eq!(parsed["env"]["LOCAL"].as_str(), Some("ok"));
 
         drop(guard);
         fs::remove_dir_all(&project_dir).await.unwrap();
@@ -1043,7 +1226,7 @@ mod tests {
         }
         std::env::set_current_dir(&project_dir).unwrap();
 
-        let config = Config::load_or_init().await.unwrap();
+        let config = Config::load_read_only().await.unwrap();
         assert_same_path(config.presets_dir(), &global_presets).await;
         assert_eq!(config.gpg_recipients, ["global-key"]);
         assert!(config.is_external_presets);
@@ -1088,8 +1271,8 @@ mod tests {
 
         enter_project(&guard, &state_dir, &project_dir);
 
-        let mut config = Config::load_or_init().await.unwrap();
-        assert_same_path(config.presets_dir(), project_dir.join("project-presets")).await;
+        let config = Config::load_read_only().await.unwrap();
+        assert_eq!(config.presets_dir(), state_dir.join("global-presets"));
         assert_eq!(config.env.get("GLOBAL").map(String::as_str), Some("config"));
         assert_eq!(
             config.env.get("PROJECT").map(String::as_str),
@@ -1108,8 +1291,11 @@ mod tests {
             Some("project-env")
         );
 
-        config.env.insert("ADDED".into(), "new".into());
-        config.save().await.unwrap();
+        let plan =
+            super::super::EnvWritePlan::prepare(&config, "ADDED", &Default::default(), false)
+                .await
+                .unwrap();
+        plan.commit(&config, "ADDED", Some("new")).await.unwrap();
         let saved = fs::read_to_string(project_dir.join("shine.config.toml"))
             .await
             .unwrap();
@@ -1150,23 +1336,21 @@ mod tests {
 
         enter_project(&guard, &state_dir, &project_dir);
 
-        let config = Config::load_or_init().await.unwrap();
+        let config = Config::load_read_only().await.unwrap();
 
         assert_eq!(config.secret_backend.as_deref(), Some("age"));
         assert_eq!(config.hybrid_decrypt_backend.as_deref(), Some("gpg"));
-        config.save().await.unwrap();
         let saved = fs::read_to_string(config.config_path()).await.unwrap();
-        assert!(!saved.contains("hybrid_decrypt_backend"));
+        assert!(saved.contains("hybrid_decrypt_backend = \"age\""));
         assert_eq!(
             config.age_recipients,
             vec!["age1project-a".to_string(), "age1project-b".to_string()]
         );
-        // age_identity is absent from the project override, so the global value persists.
         assert_eq!(
             config.age_identity.as_deref(),
             Some("~/.shine/age/global.txt")
         );
-        assert!(!config.project_overrides_age_identities());
+        assert!(!config.legacy_project.identity);
 
         drop(guard);
         fs::remove_dir_all(&project_dir).await.unwrap();
@@ -1174,7 +1358,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn project_age_identities_replace_the_global_identity_set() {
+    async fn project_age_identities_preserve_the_global_identity_set_and_block_decryption() {
         let guard = env_lock();
         let project_dir = make_temp_dir().await;
         let state_dir = make_temp_dir().await;
@@ -1193,19 +1377,121 @@ mod tests {
 
         enter_project(&guard, &state_dir, &project_dir);
 
-        let config = Config::load_or_init().await.unwrap();
-        assert!(config.age_identity.is_none());
-        assert_eq!(
-            config.age_identities,
-            vec![
-                "project-phone.txt".to_string(),
-                "project-recovery.txt".to_string()
-            ]
-        );
-        assert!(config.project_overrides_age_identities());
+        let config = Config::load_read_only().await.unwrap();
+        assert_eq!(config.age_identity.as_deref(), Some("global-primary.txt"));
+        assert_eq!(config.age_identities, ["global-extra.txt"]);
+        assert!(config.decryption_identities().is_err());
+        assert!(config.legacy_project.identity);
 
         drop(guard);
         fs::remove_dir_all(&project_dir).await.unwrap();
         fs::remove_dir_all(&state_dir).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn f13_project_can_supply_env_and_recipients_but_not_runtime_policy() {
+        let guard = env_lock();
+        let root = make_temp_dir().await;
+        let state = root.join("state");
+        let project = root.join("project");
+        fs::create_dir_all(state.join("shared")).await.unwrap();
+        fs::create_dir_all(project.join("child")).await.unwrap();
+        fs::write(state.join("shared/shine.env.toml"), "BASE='user'\n")
+            .await
+            .unwrap();
+        let primary = state.join("user.txt");
+        let extra = state.join("extra.txt");
+        fs::write(
+            state.join("config.toml"),
+            format!(
+                "schema_version=2
+presets_dir='source'
+presets_overlay_dir='shared'
+external_shell_mode='live'
+app_default_dest_root='apps'
+self_install_dest='bin/shine'
+sync_terminal_theme=false
+age_identity={}
+age_identities=[{}]
+hybrid_decrypt_backend='gpg'
+",
+                toml::Value::try_from(&primary).unwrap(),
+                toml::Value::try_from(&extra).unwrap()
+            ),
+        )
+        .await
+        .unwrap();
+        let path = project.join(PROJECT_CONFIG_FILE);
+        enter_project(&guard, &state, &project.join("child"));
+        for identity in [
+            "age_identity='ignored'",
+            "age_identities=[]",
+            "age_identities=['ignored']",
+        ] {
+            let legacy = format!(
+                "# keep
+{identity}
+schema_version=7
+presets_dir='other'
+presets_overlay_dir='retired'
+presets_overlay_git='other'
+external_shell_mode='snapshot'
+app_default_dest_root='other'
+self_install_dest='other'
+sync_terminal_theme=true
+hybrid_decrypt_backend='age'
+secret_backend='age'
+age_recipients=['team']
+gpg_recipients=['group']
+[env]
+LOCAL='project'
+"
+            );
+            fs::write(&path, &legacy).await.unwrap();
+            let config = Config::load_read_only().await.unwrap();
+            assert_eq!(config.presets_dir(), state.join("source"));
+            assert_eq!(
+                config.checked_presets_overlay_dir().unwrap(),
+                Some(state.join("shared").as_path())
+            );
+            assert!(config.active_overlay_git_source().is_none());
+            assert_eq!(
+                config.external_shell_mode,
+                crate::config::ExternalShellMode::Live
+            );
+            assert_eq!(config.app_default_dest_root(), state.join("apps"));
+            assert_eq!(config.self_install_dest, Some(state.join("bin/shine")));
+            assert_eq!(config.schema_version, 2);
+            assert!(!config.sync_terminal_theme);
+            assert_eq!(config.env["BASE"], "user");
+            assert_eq!(config.env["LOCAL"], "project");
+            assert_eq!(config.gpg_recipients, ["group"]);
+            assert_eq!(config.age_recipients, ["team"]);
+            assert_eq!(config.secret_backend.as_deref(), Some("age"));
+            assert_eq!(config.hybrid_decrypt_backend.as_deref(), Some("gpg"));
+            assert_eq!(config.age_identity.as_deref(), primary.to_str());
+            assert_eq!(config.age_identities, [extra.to_str().unwrap()]);
+            for ciphertext in ["age:invalid", "hybrid:invalid"] {
+                assert!(
+                    crate::secret::decrypt_with_config(ciphertext, &config)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("legacy project identity")
+                );
+                assert!(
+                    crate::secret::decrypt_bytes(ciphertext, &config, 64)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("legacy project identity")
+                );
+            }
+            assert!(config.save().await.is_err());
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), legacy);
+            assert!(!project.join(".shine.config.toml.shine.lock").exists());
+        }
+        drop(guard);
+        fs::remove_dir_all(root).await.unwrap();
     }
 }

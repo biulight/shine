@@ -3,6 +3,39 @@
 Reusable, UI-agnostic lifecycle runtime and domain core for the Shine CLI and future Shine
 applications.
 
+## Upgrading from 2.14 to 3.0
+
+Update exhaustive matches and receipt constructors before rebuilding clients.
+
+| Rust contract | Change for callers |
+| --- | --- |
+| `plan::PlanStepKindV1` | Handle `SysMissingFileReceiptRemoval` when a managed Sys file is missing and no backup needs restoring. The step removes the installation record. |
+| `action::ActionKindV1` | Handle `MigrateLegacyShellLauncher { .. }` separately from ordinary launcher updates. The action carries the desired receipt and affected resources. |
+| `action::ShellLauncherReceiptV1` | Supply `cache_helpers` and `snapshot_digest` in struct literals. For a receipt with neither recorded, use `Default::default()` and `None`, respectively. Preserve recorded values when rebuilding receipts. |
+
+Plan and approval schemas remain at 4 and the action IR schema remains at 1.
+Update readers before sending the new `sys-missing-file-receipt-removal` or
+`migrate-legacy-shell-launcher` variants. The new receipt fields default when
+absent and are omitted when empty or unset. The 2.14 receipt decoder rejects
+unknown fields. A matching schema number alone does not establish compatibility.
+
+The hidden `runtime` module is internal to the Shine workspace. If you depend on it
+directly, custom `FileSystemHost` implementations must be `Sync`. Build `LinkSpec`
+with `format: LauncherFormat` in place of `native_cmd_literal_path` and
+`live_launch_config`. If you construct `RuntimeContext` directly, review `launcher_root`,
+`implicit_cache_categories`, `overlay_source` and `development_roots`. Use
+`RuntimeContext::isolated` when its defaults fit. A frontend can supply a
+`ConfigurationCheck` through `CoreRuntime::with_configuration_check` to recheck
+its inputs after lock waits. `ShellManifestEntry` gains the same two fields as
+the launcher receipt.
+
+App, Shell and Sys recovery reports now include `summary`. Check `private_files` on
+App reports and `verify_systemd_resolved` on Sys reports. When the latter is true,
+verify the active Ubuntu DNS rules separately. Restored files alone cannot confirm a
+successful service restart.
+
+## Responsibilities
+
 The crate owns captured runtime inputs, immutable preset snapshots, real/in-memory host ports,
 App/Shell/Sys lifecycle orchestration, manifest models, shared resource-ownership primitives,
 preset validation, persistence helpers, and the versioned frontend-neutral lifecycle result
@@ -38,9 +71,8 @@ Live rendering shares the Shell lifecycle/recovery lock without creating an invo
 Generators and remaining cache/snapshot uninstall, profile, and Sys resources retain their
 existing executors and explicit rollback classifications until narrower contracts land.
 
-Runtime APIs are workspace-internal and hidden from normal documentation. The versioned lifecycle
-result and security Plan contracts retain their documented compatibility guarantees. Protected
-App, Shell, managed Sys, Sys bootstrap, App refresh/artifact, and Sys profile CLI mutations review
-and freshly revalidate Plans; existing dry-run behavior remains a separate preview. Planning does
-not write, execute Preset code, request privilege, or apply system state. Permission declarations,
-durable external-code trust, and one-shot Plan approval remain separate contracts.
+Protected App, Shell, managed Sys, Sys bootstrap, App refresh/artifact, and Sys profile CLI
+mutations review and freshly revalidate Plans. Existing dry-run behavior remains a separate
+preview. Planning does not write, execute Preset code, request privilege, or apply system state.
+Permission declarations, durable external-code trust, and one-shot Plan approval remain
+separate contracts.

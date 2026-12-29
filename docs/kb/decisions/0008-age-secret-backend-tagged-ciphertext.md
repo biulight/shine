@@ -47,10 +47,13 @@ binary cannot use biometry-gated Keychain APIs without Apple entitlements, so sh
   does. `state migrate` converts the Bech32 HRP and checksum of configured legacy `age1se`
   recipients without changing their public-key payload or existing ciphertext. This deliberately
   accepts tagged-recipient target discoverability in exchange for cross-platform sealing.
-- Recipient/backend precedence for `encrypt`/`seal`: CLI flag > workspace `env.encryption` >
-  `config.toml` (`gpg_recipients`/`age_recipients`/`secret_backend`) > default (GPG). Resolution
-  helpers return `Option`, not `Result`, when used for `seal`, so sealing a file with no `[secret]`
-  entries never requires a recipient to be configured.
+- Explicit CLI options take precedence for single-backend encryption. For
+  [`env secret encrypt`](0207-directed-encryption-scope.md), the destination selects project
+  or user settings. Project settings can inherit user defaults. Printing uses user defaults.
+  This command never reads Workspace encryption policy.
+- For single-backend `seal`, Workspace `env.encryption` takes precedence over configuration
+  defaults. Both commands default to GPG when no backend is selected. Sealing a file without
+  secrets requires no recipients.
 
 ## Consequences
 

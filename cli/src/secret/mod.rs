@@ -27,12 +27,12 @@ impl bech32::Checksum for AgeBech32 {
 
 mod age;
 mod exec;
+pub(crate) use age::check_identity_files;
 pub(crate) use exec::write_stdin_and_wait;
 mod gpg;
 pub(crate) mod hybrid;
 
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
 use std::str::FromStr;
 
 const AGE_TAG_PREFIX: &str = "age:";
@@ -54,9 +54,7 @@ impl FromStr for BackendKind {
             "gpg" => Ok(Self::Gpg),
             "age" => Ok(Self::Age),
             "hybrid" => Ok(Self::Hybrid),
-            other => {
-                bail!("unknown secret backend \"{other}\"; expected \"gpg\", \"age\" or \"hybrid\"")
-            }
+            _ => bail!("unknown secret backend; expected \"gpg\", \"age\" or \"hybrid\""),
         }
     }
 }
@@ -92,6 +90,32 @@ pub fn parse_tagged_ciphertext(ciphertext: &str) -> (BackendKind, &str) {
     }
 }
 
+/// Check the encoding accepted by Env decryption, including wrapped base64.
+/// File groups separately require a recognized file header.
+pub(crate) fn validate_value_ciphertext(ciphertext: &str) -> Result<BackendKind> {
+    let (backend, payload) = parse_tagged_ciphertext(ciphertext);
+    if backend == BackendKind::Hybrid {
+        hybrid::validate(payload)?;
+    } else {
+        anyhow::ensure!(
+            !exec::decode_base64(payload)?.is_empty(),
+            "empty Env ciphertext"
+        );
+    }
+    Ok(backend)
+}
+
+/// Check every selected ciphertext before starting the first tool in a batch.
+pub(crate) fn review_identities<'a>(
+    config: &crate::config::Config,
+    mut ciphertexts: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    if ciphertexts.any(|text| parse_tagged_ciphertext(text).0 != BackendKind::Gpg) {
+        config.decryption_identities()?;
+    }
+    Ok(())
+}
+
 /// Encrypt `plaintext` for the given recipients, returning storage-ready
 /// ciphertext (tagged for age, untagged for GPG).
 pub async fn encrypt_secret(plaintext: &[u8], recipients: &EncryptRecipients) -> Result<String> {
@@ -125,14 +149,22 @@ pub async fn decrypt_bytes(
     limit: usize,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let (backend, payload) = parse_tagged_ciphertext(ciphertext);
-    let identities = config.resolved_age_identities();
     let bytes = match backend {
-        BackendKind::Gpg => gpg::decrypt_bytes(payload, limit).await?,
-        BackendKind::Age => age::decrypt_bytes(payload, &identities, limit).await?,
+        BackendKind::Gpg => gpg::decrypt_bytes(config.shine_dir(), payload, limit).await?,
+        BackendKind::Age => {
+            age::decrypt_bytes(
+                config.shine_dir(),
+                payload,
+                &config.decryption_identities()?,
+                limit,
+            )
+            .await?
+        }
         BackendKind::Hybrid => {
             hybrid::decrypt_bytes(
+                config.shine_dir(),
                 payload,
-                &identities,
+                &config.decryption_identities()?,
                 config.hybrid_decrypt_backend.as_deref(),
             )
             .await?
@@ -215,6 +247,12 @@ pub(crate) async fn preflight_age() -> Result<()> {
     age::preflight_age().await
 }
 
+/// A batch probe runs before any individual decrypt plans its temporary file.
+pub(crate) async fn preflight_age_decryption(state: &std::path::Path) -> Result<()> {
+    exec::TempFile::plan(state, "shine-age-secret")?;
+    preflight_age().await
+}
+
 /// Convert a legacy Secure Enclave recipient without changing its public key.
 pub(crate) fn secure_enclave_recipient_to_tag(recipient: &str) -> Result<String> {
     age::secure_enclave_recipient_to_tag(recipient)
@@ -244,6 +282,10 @@ pub(crate) async fn encrypt_local_cache(
             }
             let resolved = gpg::resolve_hybrid_recipients(recipients).await?;
             let encrypted = gpg::encrypt_hybrid_key(plaintext, &resolved).await?;
+            anyhow::ensure!(
+                !encrypted.is_empty(),
+                "hybrid cache GPG encryption returned no ciphertext"
+            );
             Ok(exec::encode_base64_single_line(&encrypted))
         }
         EncryptRecipients::Age(_) => encrypt_secret(plaintext, recipients).await,
@@ -257,7 +299,7 @@ pub(crate) async fn decrypt_local_cache(
     config: &crate::config::Config,
 ) -> Result<String> {
     match parse_tagged_ciphertext(ciphertext) {
-        (BackendKind::Gpg, payload) => gpg::decrypt_cache(payload).await,
+        (BackendKind::Gpg, payload) => gpg::decrypt_cache(config.shine_dir(), payload).await,
         (BackendKind::Age, _) => decrypt_with_config(ciphertext, config).await,
         (BackendKind::Hybrid, _) => bail!("local cache requires one backend"),
     }
@@ -267,24 +309,22 @@ pub async fn decrypt_with_config(
     ciphertext: &str,
     config: &crate::config::Config,
 ) -> Result<String> {
-    decrypt_with_preference(
-        ciphertext,
-        &config.resolved_age_identities(),
-        config.hybrid_decrypt_backend.as_deref(),
-    )
-    .await
-}
-
-async fn decrypt_with_preference(
-    ciphertext: &str,
-    age_identities: &[PathBuf],
-    preference: Option<&str>,
-) -> Result<String> {
+    let state = config.shine_dir();
     let (backend, payload) = parse_tagged_ciphertext(ciphertext);
     match backend {
-        BackendKind::Hybrid => hybrid::decrypt(payload, age_identities, preference).await,
-        BackendKind::Gpg => gpg::decrypt_base64_gpg_secret(payload).await,
-        BackendKind::Age => age::decrypt_base64_age_secret(payload, age_identities).await,
+        BackendKind::Hybrid => {
+            hybrid::decrypt_in(
+                state,
+                payload,
+                &config.decryption_identities()?,
+                config.hybrid_decrypt_backend.as_deref(),
+            )
+            .await
+        }
+        BackendKind::Gpg => gpg::decrypt_base64_gpg_secret(state, payload).await,
+        BackendKind::Age => {
+            age::decrypt_base64_age_secret(state, payload, &config.decryption_identities()?).await
+        }
     }
 }
 

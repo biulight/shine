@@ -681,6 +681,8 @@ mod tests {
 
         ShellManifest {
             entries: vec![ShellManifestEntry {
+                cache_helpers: Default::default(),
+                snapshot_digest: None,
                 launcher_format: None,
                 launcher_config_dir: None,
 

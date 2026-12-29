@@ -10,6 +10,30 @@ use std::pin::Pin;
 
 use crate::output::{SectionPrefix, SectionSeparator};
 
+pub(crate) fn print_recovery(domain: &str, summary: shine_core::runtime::RecoverySummary) {
+    let mut effects = Vec::new();
+    if summary.rolled_back > 0 {
+        effects.push(format!("rolled back {} action(s)", summary.rolled_back));
+    }
+    if summary.committed_cleanup > 0 {
+        effects.push(format!(
+            "completed cleanup for {} committed action(s)",
+            summary.committed_cleanup
+        ));
+    }
+    if summary.restored_cleanup {
+        effects.push("removed leftover rollback files for restored resources".into());
+    }
+    if effects.is_empty() {
+        println!("{domain} recovery complete: cleared only the operation journal.");
+    } else {
+        println!(
+            "{domain} recovery complete: {} and cleared the operation journal.",
+            effects.join(", ")
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PresentationStream {
     Stdout,

@@ -42,12 +42,18 @@ its own.
   Literal IPv6 destinations also use SCP: macOS system rsync splits even bracketed IPv6 operands.
   SCP receives a bracketed address, preserving an optional user and zone identifier. The ordinary
   SCP overwrite warning and metadata-only dry-run semantics still apply.
-- **ControlMaster reuse.** At `shine ssh` time shine injects
-  `-o ControlMaster=auto -o ControlPath=<session_dir>/ctl.sock -o
-  ControlPersist=60` (unless the user set their own multiplexing). The rsync/scp
-  child reconnects over that master, so there is **no second authentication /
-  2FA prompt**, and the ssh reconnection options are our own UUID ControlPath —
-  never anything from the wire.
+- **ControlMaster reuse on Unix clients.** At `shine ssh` time Shine injects
+  `-o ControlPersist=no -o ControlMaster=auto -o ControlPath=<session_dir>/ctl.sock`
+  before user options. OpenSSH uses the first persistence setting, so the private
+  master serves transfers only during the session. A standalone `ControlPersist`
+  does not select a different master. Replaying an option such as `ControlPersist 2`
+  through rsync instead could force SCP fallback and allow an overwrite. Explicit
+  `-S`, `ControlPath` or `ControlMaster` leaves multiplexing and lifetime to the user.
+- **Windows clients** leave multiplexing to the user. A private master can break
+  reverse socket forwarding in Windows OpenSSH. Transfer children reconnect using
+  the session's SSH options. When rsync is selected, reject options that cannot be
+  represented in `-e` instead of switching to SCP and losing overwrite protection.
+  Without a private master Shine skips the remote rsync availability probe.
 - **Wildcards.** Remote-owned globs are expanded by rsync/scp's remote shell
   (the remote spec is anchored to the remote cwd with metacharacters preserved,
   never canonicalized); local-owned (upload-source) globs are expanded with the

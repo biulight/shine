@@ -100,6 +100,8 @@ where
             .values()
             .filter(|assessment| {
                 assessment.file.requires_admin
+                    && assessment.content.bytes().is_some()
+                    && !assessment.unchanged_privileged_copy(approved.plan)
                     && !manifest
                         .find_by_source(&assessment.file.logical_source(&assessment.category.name))
                         .is_some_and(|entry| {
@@ -130,6 +132,9 @@ where
             .lock()
             .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))?
             .clone();
+        // A permission-bearing template still takes the reviewed path on a
+        // byte-identical upgrade. Do not rewrite its unchanged file receipts.
+        let original_manifest = manifest.clone();
         let mut state = UpgradeState {
             approved,
             manifest,
@@ -158,7 +163,9 @@ where
         if !approved.action_irs.is_empty() {
             bail!("approved App update actions were not consumed by lifecycle execution");
         }
-        save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+        if manifest != original_manifest || !changed.is_empty() {
+            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
+        }
         // A changed receipt alone gives no execution authority. Only dispatch
         // a category's hook list if each indexed hook was reviewed for execution.
         let categories = categories
@@ -337,6 +344,7 @@ where
         if assessment
             .file
             .keeps_personal_file(&entry, &assessment.destination)
+            || assessment.unchanged_privileged_copy(approved.plan)
         {
             report.skipped += 1;
             report.lifecycle.push(LifecycleOutcomeV1::new(
@@ -573,7 +581,10 @@ where
             }
         };
         if relocated && !matches!(&completion, FileUpgradeCompletion::JournaledRelocation(_)) {
-            match self.uninstall_app_entry(&entry, false, false).await {
+            match self
+                .uninstall_app_entry(self.io(), &entry, false, false)
+                .await
+            {
                 Ok(UninstallOutcome::Removed)
                 | Ok(UninstallOutcome::RestoredBackup { .. })
                 | Ok(UninstallOutcome::NotFound) => {
@@ -589,7 +600,9 @@ where
                         uses_env: true,
                         requires_admin: assessment.file.requires_admin,
                     };
-                    let _ = self.uninstall_app_entry(&rollback, false, true).await;
+                    let _ = self
+                        .uninstall_app_entry(self.io(), &rollback, false, true)
+                        .await;
                     report.failed += 1;
                     report.lifecycle.push(
                         LifecycleOutcomeV1::new(
@@ -617,8 +630,7 @@ where
             FileUpgradeCompletion::Unjournaled => {}
             FileUpgradeCompletion::JournaledUpdate(execution)
             | FileUpgradeCompletion::JournaledRelocation(execution) => {
-                save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                self.commit_app_managed_file_operation(&execution).await?;
+                self.persist_app_operation(manifest, &execution).await?;
             }
         }
         changed.insert(category_name.to_string());
@@ -830,7 +842,8 @@ where
                 }
             }
         } else {
-            self.uninstall_app_entry(&entry, false, false).await?
+            self.uninstall_app_entry(self.action_io(), &entry, false, false)
+                .await?
         };
         let (effects, remove, file_outcome) = match outcome {
             UninstallOutcome::Removed => (
@@ -868,8 +881,7 @@ where
         if remove {
             manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
-                save_manifest(&self.host, &self.context.shine_dir, manifest).await?;
-                self.commit_app_managed_file_operation(&execution).await?;
+                self.persist_app_operation(manifest, &execution).await?;
             }
             changed.insert(category_name.to_string());
         } else {

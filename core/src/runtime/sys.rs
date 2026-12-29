@@ -313,7 +313,7 @@ fn split_dns_host_request(receipt: &SplitDnsReceipt) -> SplitDnsRequest {
     }
 }
 
-impl<H: SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
+impl<H: FileSystemHost + SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn split_dns_up_to_date(
         &self,
         request: &SplitDnsDomainRequest,
@@ -347,7 +347,7 @@ impl<H: SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 restart_hint: None,
             });
         }
-        let _guard = self.host.acquire_privileged_operation().await?;
+        let _guard = self.action_io().acquire_privileged_operation().await?;
         let host_request = split_dns_host_request(&desired);
         let state = self.host.inspect_split_dns(&host_request).await?;
         if state.exists && !split_dns_owned(&state, &desired) {
@@ -358,7 +358,7 @@ impl<H: SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         }
         let changed = !split_dns_state_matches(&state, &host_request);
         if changed {
-            self.host.apply_split_dns(&host_request).await?;
+            self.io().apply_split_dns(&host_request).await?;
         }
         if let Some(SystemReceipt::SplitDns(previous)) = previous
             && split_dns_resource_key(
@@ -371,7 +371,7 @@ impl<H: SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 Path::new(&desired.resource),
             )
         {
-            remove_split_dns_unlocked(&self.host, previous).await?;
+            remove_split_dns_unlocked(&self.io(), previous).await?;
         }
         desired.content_hash = Some(hash_content(&host_request.content));
         Ok(ResourceOutcome {
@@ -391,7 +391,7 @@ impl<H: SplitDnsHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         receipt: &SplitDnsReceipt,
         dry_run: bool,
     ) -> Result<ResourceOutcome> {
-        remove_split_dns_with_host(&self.host, receipt, dry_run).await
+        remove_split_dns_with_host(&self.action_io(), receipt, dry_run).await
     }
 }
 
@@ -615,7 +615,7 @@ where
         }
         let is_managed = previous.is_some_and(|receipt| receipt.destination == desired.destination);
         let outcome = install_sys_bytes(
-            &self.host,
+            &self.action_io(),
             &desired.content,
             &desired.destination,
             is_managed,
@@ -664,7 +664,7 @@ where
             });
         }
         let outcome = uninstall_sys_entry(
-            &self.host,
+            &self.action_io(),
             &app_entry_from_receipt(receipt),
             receipt.privileged,
         )
@@ -1057,10 +1057,17 @@ pub(crate) async fn load_manifest_with_host(
     host: &impl crate::runtime::FileSystemObservationHost,
     shine_dir: &Path,
 ) -> Result<SysRunManifest> {
+    Ok(load_manifest_snapshot(host, shine_dir).await?.0)
+}
+
+pub(super) async fn load_manifest_snapshot(
+    host: &impl crate::runtime::FileSystemObservationHost,
+    shine_dir: &Path,
+) -> Result<(SysRunManifest, Option<Vec<u8>>)> {
     let path = shine_dir.join(SYS_MANIFEST_FILE);
     match host.read(&path).await {
-        Ok(bytes) => SysRunManifest::parse(&bytes),
-        Err(error) if error.is_not_found() => Ok(SysRunManifest::default()),
+        Ok(bytes) => Ok((SysRunManifest::parse(&bytes)?, Some(bytes))),
+        Err(error) if error.is_not_found() => Ok((SysRunManifest::default(), None)),
         Err(error) => Err(error.into_anyhow("failed to read sys manifest")),
     }
 }

@@ -1,6 +1,6 @@
 ---
 title: Initialize and manage a system
-sidebar_position: 3
+sidebar_position: 1
 ---
 
 # Initialize and manage a system
@@ -8,6 +8,11 @@ sidebar_position: 3
 Use system presets to install selected development tools on macOS, Ubuntu, Arch Linux, or Windows
 and enable their shell integration. Shine can also manage system settings such as private DNS separately.
 Ongoing software updates remain the responsibility of the package manager or upstream tool.
+
+:::info What this changes & how to undo
+- **What Shine changes:** `sys init` updates your shell startup file (`~/.zshrc`, `~/.bashrc`, or PowerShell profile); `sys bootstrap` installs tools via your OS package manager and enables their shell integration; `sys apply` writes reversible OS settings (such as `split-dns`, requesting admin access when needed).
+- **How to undo:** disable tool integration with `shine sys profile disable <ITEM>` (remove software with its OS package manager), or revert managed OS settings with `shine sys uninstall <ITEM> --dry-run`.
+:::
 
 ## How the `shine sys` commands fit together
 
@@ -40,7 +45,7 @@ On Linux, switching between Bash and Zsh moves Shine's Sys configuration loading
 shell. If you manage multiple Shine configurations, set `SHINE_CONFIG_DIR` consistently for
 `shine sys init` and subsequent `shine sys profile` commands (integrations enabled only in a
 previous configuration drop out of shell startup). For external presets, review the code using the
-[authorization instructions](./custom-presets.md#declare-permissions) before applying.
+[authorization instructions](./custom-presets.md#authorize-external-code) before applying.
 
 ## Inspect before installing {#inspect-before-applying}
 
@@ -107,8 +112,8 @@ shine sys status
 This shows the latest saved result for each item, possibly from different runs. It does not check
 whether software is still installed or whether the current system configuration matches.
 
-Software-specific steps, including Atuin history import, are in
-[Ubuntu installation notes](../built-in-presets/system-bootstrap.md#ubuntu-installation-notes).
+Software-specific steps, including Atuin history import and ZeroTier setup, are in
+[Post-install notes](../built-in-presets/system-bootstrap.md#post-install-notes).
 
 ## Use a download proxy
 
@@ -119,8 +124,8 @@ shine sys bootstrap fzf --proxy --dry-run
 shine sys bootstrap fzf --proxy
 ```
 
-Configure `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY` in Shine's
-[environment settings](./environment.md). The default address is `http://127.0.0.1:6152`;
+Set `PROXY_HOST`, `HTTP_PROXY_PORT`, and `PROXY_NO_PROXY` in your
+[user environment settings](./environment.md#inspect-and-set-values). The default address is `http://127.0.0.1:6152`;
 check the effective values in the preview.
 
 On Windows, winget may first require this command in an administrator PowerShell:
@@ -180,6 +185,12 @@ approval. Use `shine sys info split-dns` for details and `shine sys status` for 
 - **A managed operation was interrupted:** when Shine requests recovery, run `shine sys recover`
   and review its plan. Recovery completes or rolls back the interrupted operation only when the
   relevant state has not changed. It preserves modified resources and unrelated shell content.
+- **Ubuntu Split DNS restart failed.** The configuration file may already be restored.
+  If it matches, `shine sys recover` can clear the journal without restarting the service.
+  Check `systemctl status systemd-resolved`. Use `resolvectl status` to compare the active
+  DNS servers and routing domains with the configuration you expect after recovery.
+  If the service is down or the rules differ, resolve the service error with your
+  administrator and check again.
 - **Another system operation is running:** wait for it to finish. If Shine reports that the state
   changed, review the new plan before retrying.
 - **Shell configuration conflicts:** if the result says `needs action`, inspect the reported

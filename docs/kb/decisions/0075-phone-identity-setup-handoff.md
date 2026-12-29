@@ -4,6 +4,8 @@
 - **Evidence**: `cli/src/env/identity.rs`, `cli/src/config/{mod,load}.rs`,
   `age-plugin-phone setup --json`
 
+[ADR 0198](0198-project-execution-fields.md) limits project fields and supersedes project overrides in 3.0.
+
 ## Context
 
 `shine env secret identity init --touch-id` can choose Shine's default identity path because

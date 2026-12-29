@@ -7,6 +7,7 @@ pub(super) fn shell_deployment_report(
     applied: AppliedShellDelivery,
 ) -> ShellLifecycleReport {
     let AppliedShellDelivery {
+        manifest_after,
         targets,
         cache,
         snapshots_updated,
@@ -42,7 +43,8 @@ pub(super) fn shell_deployment_report(
                 .updated
                 .iter()
                 .any(|name| name == &format!("{}/{}", category.name, file.command_name));
-            let receipt_changed = manifest_before.find(&canonical).is_none() || link_changed;
+            let receipt_changed =
+                manifest_before.find(&canonical) != manifest_after.find(&canonical);
             let changed = cache_changed
                 || snapshots_updated > 0
                 || link_changed
@@ -113,11 +115,11 @@ pub(super) fn shell_removal_report(
         cache,
         profile,
         target_states,
-        categories_removed,
+        cache_categories,
     } = applied;
     let mut lifecycle = LifecycleResultV1::new(LifecycleOperation::Uninstall, dry_run);
     for (category, command, managed, foreign) in target_states {
-        let category_removed = categories_removed.contains(&category);
+        let category_removed = cache_categories.contains(&category);
         let mut effects = Vec::new();
         if managed {
             effects.push(if dry_run {

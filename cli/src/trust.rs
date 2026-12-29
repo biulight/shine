@@ -1,15 +1,18 @@
 use crate::{config::Config, core_runtime, output::escape_controls};
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
 use shine_core::persist::atomic_write_private;
 use shine_core::plan::SnapshotDigestV1;
-use shine_core::runtime::{FileSystemHost, RealHost};
+#[cfg(test)]
+use shine_core::runtime::FileSystemHost;
+use shine_core::runtime::RealHost;
 use shine_core::trust::{
     LEGACY_TRUST_SCHEMA_VERSION, TRUST_STORE_SCHEMA_VERSION, TrustCapabilityV1, TrustDecisionV1,
     TrustGrantV1, TrustModeV1, TrustRequirementV1, TrustSourceV1, TrustStoreV1, evaluate_trust,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const TRUST_STORE_FILE: &str = "trust.toml";
 
@@ -53,31 +56,25 @@ pub async fn handle_list(config: &Config, verbose: bool) -> Result<()> {
         .map(|target| (target.clone(), runtime.as_ref().map(|_| Vec::new())))
         .collect::<BTreeMap<_, _>>();
     if let Some(runtime) = &runtime {
-        if let Ok(report) = external_code_requirements(runtime, "preset").await {
+        let batch = external_code_requirements(runtime, "preset").await;
+        let fallback = batch.is_err();
+        if let Ok(report) = batch {
             for requirement in report.requirements {
                 if let Some(Some(requirements)) = current.get_mut(&requirement.target) {
                     requirements.push(requirement);
                 }
             }
-        } else {
-            current.values_mut().for_each(|value| *value = None);
         }
-    }
-
-    // Whole-profile identities name their OS explicitly, including grants for another OS.
-    if let Some(runtime) = &runtime {
-        for target in targets
-            .iter()
-            .filter(|target| target.starts_with("sys/profile/"))
-        {
-            current.insert(
-                target.clone(),
-                runtime
-                    .external_code_requirements(target)
+        // A single ambiguous cache category can block batch enrollment.
+        // Keep inspection of unrelated grants independent. Profile targets
+        // always name their OS explicitly, even on a different host.
+        for (target, requirements) in &mut current {
+            if fallback || target.starts_with("sys/profile/") {
+                *requirements = external_code_requirements(runtime, target)
                     .await
                     .ok()
-                    .map(|report| report.requirements),
-            );
+                    .map(|report| report.requirements);
+            }
         }
     }
     let groups = build_list_groups(&store.grants, &current);
@@ -441,7 +438,9 @@ pub async fn handle_grant(
             .iter()
             .any(|requirement| requirement.development_source.is_none())
     {
-        bail!("development trust requires a concrete local external or overlay Preset source");
+        bail!(
+            "development trust requires a verified source; use the configured Git overlay or a local directory outside the reserved mirror"
+        );
     }
     let decisions = report
         .requirements
@@ -473,9 +472,8 @@ pub async fn handle_grant(
             bail!("external-code trust was not granted");
         }
     }
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("trust.lock"))
-        .await?;
+    let write =
+        crate::persist::RegistryWrite::acquire(config.shine_dir(), TRUST_STORE_FILE).await?;
     let mut store = load_store(config).await?;
     for requirement in report.requirements {
         store.grants.retain(|grant| {
@@ -492,7 +490,7 @@ pub async fn handle_grant(
     store.grants.sort_by(|left, right| {
         (&left.target, left.capability.as_str()).cmp(&(&right.target, right.capability.as_str()))
     });
-    save_store(config, &store).await?;
+    write_store(write.output(), &store).await?;
     if development {
         println!(
             "Established development trust for {}.",
@@ -509,9 +507,8 @@ pub async fn handle_grant(
 
 pub async fn handle_revoke(config: &Config, target: &str) -> Result<()> {
     validate_target(target)?;
-    let _guard = RealHost
-        .acquire_operation_lock(&config.shine_dir().join("trust.lock"))
-        .await?;
+    let write =
+        crate::persist::RegistryWrite::acquire(config.shine_dir(), TRUST_STORE_FILE).await?;
     let mut store = load_store(config).await?;
     let before = store.grants.len();
     if target == "preset" {
@@ -526,7 +523,7 @@ pub async fn handle_revoke(config: &Config, target: &str) -> Result<()> {
         );
         return Ok(());
     }
-    save_store(config, &store).await?;
+    write_store(write.output(), &store).await?;
     println!(
         "Revoked external-code trust for {}.",
         escape_controls(target)
@@ -588,13 +585,19 @@ async fn load_store_path(path: &Path) -> Result<TrustStoreV1> {
     Ok(store)
 }
 
-async fn save_store(config: &Config, store: &TrustStoreV1) -> Result<()> {
+async fn write_store(output: &crate::persist::OutputPath, store: &TrustStoreV1) -> Result<()> {
     let encoded = toml::to_string_pretty(store).context("serializing trust store")?;
-    atomic_write_private(&trust_store_path(config), encoded.as_bytes()).await
+    output.clone().write(encoded.into_bytes(), true, true).await
 }
 
-fn trust_store_path(config: &Config) -> PathBuf {
-    config.shine_dir().join(TRUST_STORE_FILE)
+#[cfg(test)]
+async fn save_store(config: &Config, store: &TrustStoreV1) -> Result<()> {
+    let state = config.shine_dir();
+    write_store(
+        &crate::persist::OutputPath::new(state, &state.join(TRUST_STORE_FILE))?,
+        store,
+    )
+    .await
 }
 
 fn validate_target(target: &str) -> Result<()> {

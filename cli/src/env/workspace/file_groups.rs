@@ -74,11 +74,38 @@ struct Selection {
 }
 
 impl Selection {
-    async fn load(workspace: Option<&Path>, mode: Option<&str>, groups: &[String]) -> Result<Self> {
+    fn lock_outputs(
+        &self,
+        state: &Path,
+        operation: FileGroupOperation,
+        remove_plaintext: bool,
+    ) -> Result<PathLocks> {
+        let mut outputs = Vec::new();
+        for (source, target) in &self.mappings {
+            if matches!(operation, FileGroupOperation::Seal) {
+                outputs.push(crate::persist::external_output(state, source)?);
+            }
+            if !matches!(operation, FileGroupOperation::Seal) || remove_plaintext {
+                outputs.push(crate::persist::external_output(state, target)?);
+            }
+        }
+        let locks = PathLocks::acquire(state, &self.root, &self.workspace_path, &self.mappings)?;
+        for output in outputs {
+            output.verify()?;
+        }
+        Ok(locks)
+    }
+
+    fn resolve_workspace(workspace: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
         let path = find_workspace_optional(workspace)?.context("workspace required")?;
         // Canonicalize only the workspace parent, so linked workspace files remain visible.
         let root = fs::canonicalize(path.parent().context("workspace parent required")?)?;
         let workspace_path = root.join(path.file_name().context("workspace filename required")?);
+        Ok((root, workspace_path))
+    }
+
+    async fn load(workspace: Option<&Path>, mode: Option<&str>, groups: &[String]) -> Result<Self> {
+        let (root, workspace_path) = Self::resolve_workspace(workspace)?;
         check_path(&root, &workspace_path)?;
         let workspace_bytes = fs::read_to_string(&workspace_path)?;
         let workspace = parse_workspace(&workspace_path, &workspace_bytes)?;
@@ -147,11 +174,20 @@ impl Selection {
     }
 
     fn verify(&self) -> Result<()> {
+        self.verify_workspace()?;
+        self.verify_mappings()
+    }
+
+    fn verify_workspace(&self) -> Result<()> {
         check_path(&self.root, &self.workspace_path)?;
         ensure!(
             fs::read_to_string(&self.workspace_path)? == self.workspace_bytes,
             "workspace changed during file-group operation"
         );
+        Ok(())
+    }
+
+    fn verify_mappings(&self) -> Result<()> {
         for (source, target) in &self.mappings {
             check_path(&self.root, source)?;
             check_path(&self.root, target)?;
@@ -225,9 +261,15 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
     if command.dry_run {
         return Ok(());
     }
-    let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
+    let locks = selected.lock_outputs(
+        config.shine_dir(),
+        FileGroupOperation::Seal,
+        command.remove_plaintext,
+    )?;
     selected.preflight(FileGroupOperation::Seal)?;
-    let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
+    let effective = config.workspace_settings(&selected.workspace_path).await?;
+    let (mut config, preference) =
+        local_cache::capture_preference(effective, &selected.workspace_path).await?;
     let mut recipients = resolve_seal_encryption(
         command.backend.as_deref(),
         &command.recipients,
@@ -235,6 +277,21 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         &config,
     )?
     .context("file sealing requires encryption recipients")?;
+    let uses_preference = command.remove_plaintext && recipients.backend() == BackendKind::Hybrid;
+    let verify_policy = |config: &Config| -> Result<()> {
+        ensure!(
+            Selection::resolve_workspace(command.workspace.as_deref())?.1
+                == selected.workspace_path,
+            "workspace selection changed during file-group sealing; retry"
+        );
+        // Git inspection may have blocked since the previous workspace read.
+        selected.verify_workspace()?;
+        config.verify_loaded_inputs("file-group sealing")?;
+        if uses_preference {
+            preference.verify()?;
+        }
+        locks.verify()
+    };
     let mut plain = Vec::new();
     let mut previous = Vec::new();
     let mut cipher_total = 0;
@@ -254,6 +311,10 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
             validate_cipher(&old.bytes)?;
         }
         previous.push(old);
+    }
+    // Removing plaintext requires a local round trip after encryption.
+    if command.remove_plaintext && recipients.backend() != BackendKind::Gpg {
+        config.decryption_identities()?;
     }
     match &mut recipients {
         EncryptRecipients::Hybrid(recipients) => recipients.prepare().await?,
@@ -275,49 +336,47 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         validate_cipher(value.as_bytes())?;
         encrypted.push(value);
     }
-    selected.verify()?;
+    selected.verify_mappings()?;
+    verify_policy(&config)?;
     for file in &plain {
         file.verify(&selected.root)?;
     }
     for (index, (source, _)) in selected.mappings.iter().enumerate() {
-        let result = async {
-            selected.verify()?;
-            plain[index].verify(&selected.root)?;
-            filesystem::verify_optional(
-                &selected.root,
-                source,
-                previous[index].as_ref(),
-                MAX_CIPHER,
-            )?;
-            filesystem::write_cipher(
-                &selected.root,
-                source,
-                encrypted[index].as_bytes(),
-                previous[index].take(),
-            )
-            .await
+        // Give prepare a cancellation point between synchronous publications.
+        if index != 0 {
+            tokio::task::yield_now().await;
         }
-        .await;
-        result.with_context(|| format!("sealing stopped: {index} completed; {} and later files not confirmed; plaintext retained", source.display()))?;
+        let result = filesystem::write_cipher(
+            config.shine_dir(),
+            &selected.root,
+            source,
+            encrypted[index].as_bytes(),
+            previous[index].take(),
+            || {
+                selected.verify_mappings()?;
+                plain[index].verify(&selected.root)?;
+                verify_policy(&config)
+            },
+        );
+        result.with_context(|| format!("sealing stopped: {index} completed; {} and later files not confirmed; plaintext retained", escape_controls(&source.display().to_string())))?;
         println!("Sealed {}", escape_controls(&source.display().to_string()));
     }
     if command.remove_plaintext {
         if encrypted.iter().any(|value| value.starts_with("hybrid:"))
             && config.hybrid_decrypt_backend.is_none()
         {
-            let backend = secret::hybrid::select(&config.resolved_age_identities(), None).await?;
-            config.hybrid_decrypt_backend = Some(
-                if backend == BackendKind::Gpg {
-                    "gpg"
-                } else {
-                    "age"
-                }
-                .into(),
-            );
+            secret::hybrid::select_for_batch(&mut config).await?;
         }
         let mut written = Vec::new();
-        for ((source, _), expected) in selected.mappings.iter().zip(&plain) {
+        for (((source, _), expected), ciphertext) in
+            selected.mappings.iter().zip(&plain).zip(&encrypted)
+        {
+            verify_policy(&config)?;
             let file = CapturedFile::read(&selected.root, source, MAX_CIPHER)?;
+            ensure!(
+                file.bytes.as_slice() == ciphertext.as_bytes(),
+                "published ciphertext changed before verification; plaintext retained"
+            );
             let text = validate_cipher(&file.bytes)?;
             let decoded = secret::decrypt_bytes(text, &config, MAX_FILE)
                 .await
@@ -336,10 +395,12 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
         }
         for (removed, file) in plain.iter().enumerate() {
             let result = (|| {
-                selected.verify()?;
+                selected.verify_mappings()?;
                 for written in &written {
                     written.verify(&selected.root)?;
                 }
+                crate::persist::external_output(config.shine_dir(), &file.path)?;
+                verify_policy(&config)?;
                 file.verify(&selected.root)?;
                 fs::remove_file(&file.path)?;
                 Ok::<_, anyhow::Error>(())
@@ -347,7 +408,7 @@ async fn seal_inner(config: &Config, command: &EnvSealCommand) -> Result<()> {
             result.with_context(|| {
                 format!(
                     "plaintext cleanup stopped: {removed} removed; {} and later files retained",
-                    file.path.display()
+                    escape_controls(&file.path.display().to_string())
                 )
             })?;
             println!(
@@ -388,9 +449,8 @@ async fn export_inner(
     broker: bool,
     groups: &[String],
 ) -> Result<()> {
-    let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
+    let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Export, false)?;
     selected.preflight(FileGroupOperation::Export)?;
-    let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
     let (captured, plain) = if broker {
         let captured = capture_files(selected)?;
         let request = file_release_request(selected, groups, &captured)?;
@@ -412,13 +472,17 @@ async fn export_inner(
             .collect::<Result<Vec<_>>>()?;
         (captured, plain)
     } else {
-        decrypt_files(&mut config, selected).await?
+        let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
+        let captured = prepare_files(&config, selected)?;
+        select_file_backend(&mut config, &captured, None).await?;
+        let plain = decrypt_files(&config, &captured).await?;
+        (captured, plain)
     };
     selected.preflight(FileGroupOperation::Export)?;
     for file in &captured {
         file.verify(&selected.root)?;
     }
-    persist_export(selected, &captured, &plain).await?;
+    persist_export(config.shine_dir(), selected, &captured, &plain).await?;
     for (_, target) in &selected.mappings {
         println!(
             "Exported {}",
@@ -438,11 +502,12 @@ async fn export_inner(
 
 /// Keep rollback armed until every target has been written and all captured inputs rechecked.
 async fn persist_export(
+    state: &Path,
     selected: &Selection,
     captured: &[CapturedFile],
     plain: &[Zeroizing<Vec<u8>>],
 ) -> Result<()> {
-    let mut materialized = Materialized::new(&selected.root);
+    let mut materialized = Materialized::new(state, &selected.root);
     let result = async {
         for ((_, target), bytes) in selected.mappings.iter().zip(plain) {
             selected.verify()?;
@@ -492,7 +557,19 @@ pub async fn handle_run(config: &Config, command: &EnvRunCommand) -> Result<()> 
     if command.dry_run {
         return Ok(());
     }
-    let mut ready = platform::prepare(prepare_run(config, &selected, explicit)).await?;
+    // The synchronous terminal review must remain interruptible. Do it before
+    // prepare intercepts SIGINT or acquires locks, using both projects' inputs.
+    let (local, preference) = local_cache::load_inputs(config, &selected.workspace_path).await?;
+    run::review_explicit_identities(&local, &explicit)?;
+    let mut ready = platform::prepare(prepare_run(
+        config,
+        local,
+        &selected,
+        explicit,
+        command.workspace.as_deref(),
+        preference,
+    ))
+    .await?;
     let result = platform::command_status(
         &command.command,
         &ready.values,
@@ -550,27 +627,32 @@ impl Drop for Ready {
 }
 
 async fn prepare_run(
-    config: &Config,
+    caller: &Config,
+    mut config: Config,
     selected: &Selection,
     explicit: Vec<(String, crate::env::StoredValue<'_>)>,
+    workspace_arg: Option<&Path>,
+    preference: local_cache::Preference,
 ) -> Result<Ready> {
-    let _locks = PathLocks::acquire(&selected.root, &selected.workspace_path, &selected.mappings)?;
+    let _locks = selected.lock_outputs(config.shine_dir(), FileGroupOperation::Run, false)?;
     selected.preflight(FileGroupOperation::Run)?;
-    let mut config = local_cache::load_config(config, &selected.workspace_path).await?;
-    let (captured, plain) = decrypt_files(&mut config, selected).await?;
+    let captured = prepare_files(&config, selected)?;
     let (values, override_process_env) = load_run_values_effective(
-        &config,
+        &mut config,
         &selected.workspace_path,
         Some(&selected.mode),
-        true,
+        &captured,
+        workspace_arg,
+        preference,
     )
     .await?;
-    let explicit = run::materialize_explicit_values(&config, explicit).await?;
+    let plain = decrypt_files(&config, &captured).await?;
+    let explicit = run::materialize_explicit_values(caller, explicit).await?;
     selected.verify()?;
     for file in &captured {
         file.verify(&selected.root)?;
     }
-    let mut materialized = Materialized::new(&selected.root);
+    let mut materialized = Materialized::new(config.shine_dir(), &selected.root);
     for ((_, target), bytes) in selected.mappings.iter().zip(&plain) {
         materialized.create(target, bytes)?;
     }
@@ -591,28 +673,40 @@ fn validate_cipher(bytes: &[u8]) -> Result<&str> {
 }
 
 /// Capture every ciphertext before invoking any backend; retain zeroizing buffers through publication.
-async fn decrypt_files(
-    config: &mut Config,
-    selected: &Selection,
-) -> Result<(Vec<CapturedFile>, Vec<Zeroizing<Vec<u8>>>)> {
+fn prepare_files(config: &Config, selected: &Selection) -> Result<Vec<CapturedFile>> {
     let captured = capture_files(selected)?;
-    // Freeze a hybrid choice across all files and environment sources for this invocation.
-    if captured.iter().any(|f| f.bytes.starts_with(b"hybrid:"))
-        && config.hybrid_decrypt_backend.is_none()
+    secret::review_identities(
+        config,
+        captured.iter().map(|file| {
+            std::str::from_utf8(&file.bytes).expect("capture_files validated ciphertext text")
+        }),
+    )?;
+    Ok(captured)
+}
+
+pub(super) async fn select_file_backend(
+    config: &mut Config,
+    files: &[CapturedFile],
+    ordinary_sources: Option<&CapturedSources>,
+) -> Result<()> {
+    if config.hybrid_decrypt_backend.is_none()
+        && files.iter().any(|f| f.bytes.starts_with(b"hybrid:"))
     {
-        let backend = secret::hybrid::select(&config.resolved_age_identities(), None).await?;
-        config.hybrid_decrypt_backend = Some(
-            if backend == BackendKind::Gpg {
-                "gpg"
-            } else {
-                "age"
-            }
-            .into(),
-        );
+        if let Some(sources) = ordinary_sources {
+            local_cache::validate_sources(sources)?;
+        }
+        secret::hybrid::select_for_batch(config).await?;
     }
+    Ok(())
+}
+
+async fn decrypt_files(
+    config: &Config,
+    captured: &[CapturedFile],
+) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     let mut plain = Vec::new();
     let mut total = 0;
-    for file in &captured {
+    for file in captured {
         let decoded = secret::decrypt_bytes(
             validate_cipher(&file.bytes)?,
             config,
@@ -624,7 +718,7 @@ async fn decrypt_files(
         ensure!(total <= MAX_TOTAL, "selected plaintext exceeds 64 MiB");
         plain.push(decoded);
     }
-    Ok((captured, plain))
+    Ok(plain)
 }
 
 fn capture_files(selected: &Selection) -> Result<Vec<CapturedFile>> {
@@ -721,7 +815,9 @@ mod export_tests {
             .collect();
         let plain = [Zeroizing::new(vec![0, 255]), Zeroizing::new(Vec::new())];
         let mut future =
-            Box::pin(async move { persist_export(&selected, &captured, &plain).await });
+            Box::pin(
+                async move { persist_export(&selected.root, &selected, &captured, &plain).await },
+            );
         assert!(
             future
                 .as_mut()

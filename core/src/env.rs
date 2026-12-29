@@ -80,6 +80,32 @@ impl EnvVarSpec {
     }
 }
 
+/// Automatic mappings cannot reselect Shine's runtime or presets.
+pub fn is_runtime_env_target(target: &str, windows: bool) -> bool {
+    ["SHINE_CONFIG_DIR", "SHINE_PRESETS"]
+        .iter()
+        .any(|key| target == *key || (windows && target.eq_ignore_ascii_case(key)))
+}
+
+/// Shell launchers must not let a declared mapping reselect Shine's runtime or presets.
+pub fn validate_shell_env_targets(
+    specs: &[EnvVarSpec],
+    platform: crate::runtime::RuntimePlatform,
+) -> Result<()> {
+    for spec in specs {
+        if is_runtime_env_target(
+            &spec.target,
+            platform == crate::runtime::RuntimePlatform::Windows,
+        ) {
+            bail!(
+                "{} is reserved for Shine. Choose another Shell Bun env target",
+                spec.target
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_env_specs(specs: &[String]) -> Result<Vec<EnvVarSpec>> {
     let mut parsed = Vec::with_capacity(specs.len());
     let mut targets = BTreeSet::new();

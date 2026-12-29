@@ -30,6 +30,14 @@ pub(super) fn validate(
             {
                 Ok(())
             }
+            (
+                ActionKindV1::MigrateLegacyShellLauncher {desired_receipt, resources, ..},
+                RollbackSupportV1::RestorePreviousLauncherIfUnchanged,
+            ) if desired_receipt.is_valid()
+                && valid_shell_launcher_update_resources(resources) => Ok(()),
+            (ActionKindV1::MigrateLegacyShellLauncher { .. }, _) => Err(ActionIrError::Invalid(
+                "Legacy Shell migration requires a valid receipt and reversible launcher resources".to_string(),
+            )),
             (ActionKindV1::UpdateShellLauncher { .. }, _) => Err(ActionIrError::Invalid(
                 "Shell launcher update requires distinct valid receipts for one command, exact previous/desired resource pairs, canonical rollback paths, and restore-previous-launcher-if-unchanged rollback"
                     .to_string(),
@@ -214,7 +222,8 @@ pub(super) fn permissions(
                 });
             }
         }
-        ActionKindV1::UpdateShellLauncher { resources, .. } => {
+        ActionKindV1::UpdateShellLauncher { resources, .. }
+        | ActionKindV1::MigrateLegacyShellLauncher { resources, .. } => {
             for resource in resources {
                 for (access, path) in [
                     (FilesystemAccessV1::Write, resource.previous.destination()),

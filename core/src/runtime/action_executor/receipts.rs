@@ -135,7 +135,8 @@ pub(super) fn matching_app_receipt(
             ActionKindV1::ForceRemoveManagedFile { .. } => false,
             ActionKindV1::RemoveManagedJson { .. } => false,
             ActionKindV1::CreateShellLauncher { .. } => false,
-            ActionKindV1::UpdateShellLauncher { .. } => false,
+            ActionKindV1::UpdateShellLauncher { .. }
+            | ActionKindV1::MigrateLegacyShellLauncher { .. } => false,
             ActionKindV1::RemoveShellLauncher { .. } => false,
             ActionKindV1::RemoveLegacyShellLauncher { .. } => false,
             ActionKindV1::ReplaceShellSnapshot { .. } => false,
@@ -560,6 +561,7 @@ pub(super) fn conflicting_app_receipt(
         | ActionKindV1::RemoveManagedJson { .. } => true,
         ActionKindV1::CreateShellLauncher { .. }
         | ActionKindV1::UpdateShellLauncher { .. }
+        | ActionKindV1::MigrateLegacyShellLauncher { .. }
         | ActionKindV1::RemoveShellLauncher { .. }
         | ActionKindV1::RemoveLegacyShellLauncher { .. }
         | ActionKindV1::ReplaceShellSnapshot { .. }

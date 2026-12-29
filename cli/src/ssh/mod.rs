@@ -60,6 +60,7 @@ use crate::config::Config;
 use crate::env::{EnvConfig, parse_env_specs, secret_key};
 use crate::secret;
 use crate::theme;
+use crate::{env::workspace::file_groups::platform as native, persist::OutputPath};
 
 /// Grace period given to still-running per-connection transfer tasks to
 /// notice the (by now closed) `ssh` tunnel and finish their own cleanup
@@ -188,22 +189,82 @@ pub async fn handle_local_status() -> Result<()> {
 
 /// Owns session resources from the first setup step, including early errors.
 struct SshSession {
-    directory: PathBuf,
+    directory: OutputPath,
+    held: std::fs::File,
+    context: Option<std::fs::File>,
+    #[cfg(unix)]
+    socket: Option<(u64, u64)>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     connections: agent::ConnectionTasks,
 }
 
 impl SshSession {
-    async fn create(directory: PathBuf) -> Result<Self> {
-        tokio::fs::create_dir_all(directory.parent().context("SSH session has no parent")?).await?;
-        // Establish exclusive ownership before arming cleanup, even if a
-        // pre-existing entry happens to use the generated session identifier.
-        tokio::fs::create_dir(&directory).await?;
-        Ok(Self {
+    async fn create(directory: OutputPath) -> Result<Self> {
+        directory.verify()?;
+        let parent = directory
+            .resolved
+            .parent()
+            .context("SSH session has no parent")?;
+        tokio::fs::create_dir_all(parent).await?;
+        directory.verify()?;
+        // Only arm cleanup after exclusive creation and pin the directory across SSH.
+        std::fs::create_dir(&directory.resolved)?;
+        let held = native::open_directory(&directory.resolved)?;
+        let session = Self {
             directory,
+            held,
+            context: None,
+            #[cfg(unix)]
+            socket: None,
             listener_task: None,
             connections: agent::new_connection_tasks(),
-        })
+        };
+        session.verify()?;
+        Ok(session)
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.directory.verify()?;
+        let current = native::open_directory(&self.directory.resolved)?;
+        anyhow::ensure!(
+            native::directory_identity(&current)? == native::directory_identity(&self.held)?,
+            "SSH session directory changed"
+        );
+        Ok(())
+    }
+
+    fn child(&self, name: &str) -> Result<OutputPath> {
+        self.verify()?;
+        self.directory
+            .related(&self.directory.declared().join(name))
+    }
+
+    #[cfg(unix)]
+    fn socket_id(&self) -> Result<(u64, u64)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(self.child("local.sock")?.resolved)?;
+        anyhow::ensure!(meta.file_type().is_socket(), "SSH session socket changed");
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        self.verify()?;
+        if let Some(held) = self.context.take() {
+            let path = self.child("context.toml")?;
+            anyhow::ensure!(
+                native::path_identity(&path.resolved)? == native::identity(&held)?,
+                "SSH session context changed"
+            );
+            std::fs::remove_file(path.resolved)?;
+        }
+        #[cfg(unix)]
+        if let Some(id) = self.socket {
+            anyhow::ensure!(self.socket_id()? == id, "SSH session socket changed");
+            std::fs::remove_file(self.child("local.sock")?.resolved)?;
+        }
+        self.verify()?;
+        std::fs::remove_dir(&self.directory.resolved)?;
+        Ok(())
     }
 
     async fn shutdown(&mut self) {
@@ -223,12 +284,10 @@ impl Drop for SshSession {
         if let Ok(mut connections) = self.connections.try_lock() {
             connections.abort_all();
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.directory)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(error) = self.cleanup() {
             eprintln!(
                 "Warning: could not clean SSH session {}: {}",
-                crate::output::escape_controls(&self.directory.display().to_string()),
+                crate::output::escape_controls(&self.directory.declared().display().to_string()),
                 crate::output::escape_controls(&error.to_string())
             );
         }
@@ -253,11 +312,16 @@ pub async fn handle_ssh(
 ) -> Result<()> {
     let ParsedSshArgs {
         options: ssh_options,
-        user_set_control_options,
+        use_private_master,
+        request_tty,
         host,
         remote_command,
     } = split_ssh_args(args)?;
-    let forwarded_env = resolve_forwarded_env(config, with, with_secret).await?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let session_dir = config.shine_dir().join("run").join("ssh").join(&session_id);
+    let output = (remote_shell != RemoteShell::Windows)
+        .then(|| OutputPath::new(config.shine_dir(), &session_dir))
+        .transpose()?;
 
     // Windows OpenSSH executes remote commands through cmd.exe by default.
     // Do not create the POSIX-only transfer channel there; the encoded
@@ -273,24 +337,25 @@ pub async fn handle_ssh(
         {
             bail!("SSH secret broker requires the POSIX remote shell mode");
         }
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let forwarded_env = resolve_forwarded_env(config, with, with_secret).await?;
         let local_theme = theme::resolve_local_terminal_theme_for_injection();
         let wrapped_command = build_windows_wrapped_remote_command(
             &session_id,
             local_theme.map(theme::Theme::as_str),
             &forwarded_env,
             &remote_command,
+            request_tty,
         )?;
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.args(build_windows_ssh_invocation_args(
             &ssh_options,
             &host,
             &wrapped_command,
+            remote_command.is_empty(),
         ));
         return finish_ssh_status(run_ssh_with_ctrl_c(&mut cmd).await?);
     }
 
-    let session_id = uuid::Uuid::new_v4().to_string();
     let token = uuid::Uuid::new_v4().to_string();
     let broker_session = broker::BrokerSession::prepare(
         config,
@@ -306,37 +371,41 @@ pub async fn handle_ssh(
     )
     .await?;
 
+    let forwarded_env = resolve_forwarded_env(config, with, with_secret).await?;
     // An interrupt during the local terminal query exits with SIGINT. Query
     // before creating session resources which would otherwise need cleanup.
     let local_theme = theme::resolve_local_terminal_theme_for_injection();
-    let session_dir = config.shine_dir().join("run").join("ssh").join(&session_id);
-    let mut session = SshSession::create(session_dir.clone())
+    let mut session = SshSession::create(output.context("missing SSH session output")?)
         .await
         .with_context(|| format!("creating {}", session_dir.display()))?;
     // The remote host is always assumed Linux/macOS (see module docs), so
     // its socket is always a Unix socket regardless of the local platform.
     let remote_sock = format!("/tmp/.shine-ssh-{session_id}.sock");
 
+    // Preserve the short declared spelling for Unix socket path limits.
+    #[cfg(unix)]
+    session.child("local.sock")?;
     let (listener, local_forward_target) = bind_local_listener(&session_dir).await?;
+    #[cfg(unix)]
+    {
+        session.socket = Some(session.socket_id()?);
+    }
     let session_local_dir = std::env::current_dir().context("reading current directory")?;
 
-    // Reuse the interactive connection as a control master so the rsync/scp
-    // child reconnects over it with no second authentication (ADR 0011). Skip
-    // if the user already configured their own multiplexing, so we don't fight
-    // their settings.
-    let control_options = if user_set_control_options {
-        None
-    } else {
-        Some(session_dir.join("ctl.sock"))
-    };
+    // The initial SSH invocation and transfer children must agree on reuse (ADR 0011).
+    let control_options = use_private_master.then(|| session_dir.join("ctl.sock"));
 
     let context = std::sync::Arc::new(session_context::SessionContext {
+        state: config.shine_dir().to_owned(),
         host: host.clone(),
         ssh_options: ssh_options.clone(),
         local_dir: session_local_dir.clone(),
         control_path: control_options.clone(),
     });
-    context.save(&session_dir).await?;
+    let target = session.child("context.toml")?;
+    context.save(&target).await?;
+    session.verify()?;
+    session.context = Some(native::open_read(&target.resolved)?);
 
     session.listener_task = Some(tokio::spawn(listener.serve(
         token.clone(),
@@ -370,6 +439,10 @@ pub async fn handle_ssh(
     // Ctrl-C no longer kills us before we get a chance to clean up. The ssh
     // child is in the same foreground process group and receives SIGINT
     // independently; we still await its exit so we don't race it.
+    session.verify()?;
+    if control_options.is_some() {
+        session.child("ctl.sock")?;
+    }
     let status = run_ssh_with_ctrl_c_broker(&mut cmd, broker_session.as_deref()).await;
 
     // Stop accepting new connections, then give any still-running transfer
@@ -385,6 +458,13 @@ async fn run_ssh_with_ctrl_c_broker(
     cmd: &mut tokio::process::Command,
     broker: Option<&broker::BrokerSession>,
 ) -> Result<std::process::ExitStatus> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if broker.is_some()
+        && let Some(input) = broker::ssh_tty_input(&std::io::stdin())
+            .context("preparing SSH terminal input for local broker interaction")?
+    {
+        cmd.stdin(input);
+    }
     let mut child = cmd.spawn().context("failed to start ssh")?;
     if let Some(broker) = broker {
         broker.set_ssh_pid(child.id());
@@ -465,6 +545,7 @@ async fn resolve_forwarded_env(
         resolved.insert(spec.target, value.to_string());
     }
 
+    let mut selected = Vec::new();
     for spec in secret_specs {
         validate_forward_target(&spec.target, &mut targets)?;
         if spec.source.ends_with("_SECRET") {
@@ -477,10 +558,14 @@ async fn resolve_forwarded_env(
         let ciphertext = env
             .get(&encrypted)
             .with_context(|| format!("{encrypted} is not set in the active config [env]"))?;
+        selected.push((spec.target, encrypted, ciphertext));
+    }
+    secret::review_identities(config, selected.iter().map(|(_, _, text)| *text))?;
+    for (target, encrypted, ciphertext) in selected {
         let value = secret::decrypt_with_config(ciphertext, config)
             .await
             .with_context(|| format!("decrypting {encrypted}"))?;
-        resolved.insert(spec.target, value);
+        resolved.insert(target, value);
     }
 
     Ok(resolved)
@@ -546,7 +631,11 @@ mod tests {
             } else {
                 "session中文"
             });
-            let session = SshSession::create(directory.clone()).await.unwrap();
+            let session = SshSession::create(
+                OutputPath::new(directory.parent().unwrap(), &directory).unwrap(),
+            )
+            .await
+            .unwrap();
             tokio::fs::remove_dir(&directory).await.unwrap();
             tokio::fs::write(&directory, b"replacement").await.unwrap();
             drop(session);
@@ -576,11 +665,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirror_ssh_cleanup_preserves_replaced_directory_and_unknown_files() {
+        let root = crate::test_support::make_temp_dir("shine-session-identity").await;
+        let dir = root.join("session");
+        let session = SshSession::create(OutputPath::new(&root, &dir).unwrap())
+            .await
+            .unwrap();
+        std::fs::rename(&dir, root.join("saved")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("context.toml"), b"keep").unwrap();
+        assert!(session.verify().is_err());
+        drop(session);
+        assert_eq!(std::fs::read(dir.join("context.toml")).unwrap(), b"keep");
+        let ctx = root.join("context");
+        let mut session = SshSession::create(OutputPath::new(&root, &ctx).unwrap())
+            .await
+            .unwrap();
+        let path = ctx.join("context.toml");
+        std::fs::write(&path, b"owned").unwrap();
+        session.context = Some(native::open_read(&path).unwrap());
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        #[cfg(windows)]
+        std::fs::rename(&path, root.join("previous")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        drop(session);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        let other = root.join("other");
+        let session = SshSession::create(OutputPath::new(&root, &other).unwrap())
+            .await
+            .unwrap();
+        std::fs::write(other.join("extra"), b"user").unwrap();
+        std::fs::write(other.join("ctl.sock"), b"replacement").unwrap();
+        drop(session);
+        assert_eq!(std::fs::read(other.join("extra")).unwrap(), b"user");
+        assert_eq!(
+            std::fs::read(other.join("ctl.sock")).unwrap(),
+            b"replacement"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mirror_ssh_cleanup_rechecks_the_mirror_after_command_exit() {
+        let root = crate::test_support::make_temp_dir("shine-session-rebind").await;
+        let dir = root.join("session");
+        let session = SshSession::create(OutputPath::new(&root, &dir).unwrap())
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&dir, root.join("overlay")).unwrap();
+        drop(session);
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn session_creation_preserves_an_existing_directory() {
         let directory = crate::test_support::make_temp_dir("shine-session-collision").await;
         let keep = directory.join("keep");
         tokio::fs::write(&keep, b"user contents").await.unwrap();
-        assert!(SshSession::create(directory.clone()).await.is_err());
+        assert!(
+            SshSession::create(OutputPath::new(directory.parent().unwrap(), &directory).unwrap())
+                .await
+                .is_err()
+        );
         assert_eq!(tokio::fs::read(keep).await.unwrap(), b"user contents");
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
@@ -620,6 +769,8 @@ mod tests {
     #[cfg(unix)]
     #[track_caller]
     fn wrapped_stdout(wrapped: &str) -> String {
+        // Broker tests temporarily replace PATH with their own probes.
+        let _env = crate::test_support::env_lock();
         let output = std::process::Command::new("sh")
             .args(["-c", wrapped])
             .output()
@@ -637,7 +788,7 @@ mod tests {
         let wrapped = build_wrapped_remote_command(
             "sid",
             "tok",
-            "/tmp/shine-ssh-mod-test-sid.sock",
+            "/dev/null",
             None,
             &BTreeMap::new(),
             &["echo".to_string(), "it's a test".to_string()],
@@ -684,6 +835,7 @@ mod tests {
             &["-p".to_string(), "2222".to_string()],
             "windows-host",
             "powershell.exe -NoProfile -EncodedCommand QQ==",
+            true,
         );
 
         assert_eq!(
@@ -699,6 +851,12 @@ mod tests {
         assert!(!invocation.iter().any(|arg| arg == "-R"));
         assert!(!invocation.iter().any(|arg| arg.contains("env ")));
         assert!(!invocation.iter().any(|arg| arg.contains("sh -c")));
+        for option in ["-t", "-T", "-tt"] {
+            assert_eq!(
+                build_windows_ssh_invocation_args(&[option.into()], "host", "wrapped", false),
+                [option, "-oRequestTTY=no", "host", "wrapped"]
+            );
+        }
     }
 
     #[test]
@@ -721,11 +879,11 @@ mod tests {
             invocation,
             vec![
                 "-o",
+                "ControlPersist=no",
+                "-o",
                 "ControlMaster=auto",
                 "-o",
                 "ControlPath=/tmp/shine-ssh-sid/ctl.sock",
-                "-o",
-                "ControlPersist=60",
                 "-t",
                 "-R",
                 "/tmp/.shine-ssh-sid.sock:/tmp/shine-ssh-sid/local.sock",
@@ -792,8 +950,64 @@ mod tests {
             &[],
         );
         assert!(wrapped.contains(r#"exec "$SHELL" -l"#));
-        assert!(wrapped.contains("trap \"rm -f $SHINE_SSH_REMOTE_SOCK\" EXIT"));
         assert!(!wrapped.contains("SHINE_TERMINAL_THEME"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_shell_removes_only_its_original_socket_and_preserves_status() {
+        use std::fs;
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let _env = crate::test_support::env_lock();
+        let root = PathBuf::from("/tmp").join(format!("ssh-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let socket = root.join("remote.sock");
+        let shell = root.join("login");
+        fs::write(&shell, "#!/bin/sh\n[ \"$1\" = -l ] && exit 37\nexit 1\n").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |args: &[String]| {
+            let wrapped = build_wrapped_remote_command(
+                "sid",
+                "tok",
+                socket.to_str().unwrap(),
+                None,
+                &BTreeMap::new(),
+                args,
+            );
+            std::process::Command::new("sh")
+                .args(["-c", &wrapped])
+                .current_dir(&root)
+                .env("SHELL", &shell)
+                .output()
+                .unwrap()
+        };
+        for args in [vec![], vec!["sh".into(), "-c".into(), "exit 37".into()]] {
+            let _listener = UnixListener::bind(&socket).unwrap();
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(37), "{output:?}");
+            assert!(
+                output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            assert!(!socket.exists());
+        }
+        let _replacement = UnixListener::bind(root.join("other")).unwrap();
+        for replace in [
+            "mv other remote.sock",
+            "mv remote.sock saved && ln -s saved remote.sock",
+            "rm remote.sock && echo keep > remote.sock",
+        ] {
+            let _listener = UnixListener::bind(&socket).unwrap();
+            let output = run(&["sh".into(), "-c".into(), replace.into()]);
+            assert!(output.status.success(), "{output:?}");
+            assert!(socket.exists(), "{replace}");
+            fs::remove_file(&socket).unwrap();
+        }
+        let _late = UnixListener::bind(root.join("late")).unwrap();
+        let output = run(&["mv".into(), "late".into(), "remote.sock".into()]);
+        assert!(output.status.success() && socket.exists(), "{output:?}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -823,7 +1037,7 @@ mod tests {
         let wrapped = build_wrapped_remote_command(
             "sid",
             "tok",
-            "/tmp/shine-ssh-mod-test-theme-sid.sock",
+            "/dev/null",
             Some("dark"),
             &BTreeMap::new(),
             &["printenv".to_string(), "SHINE_TERMINAL_THEME".to_string()],
@@ -842,7 +1056,7 @@ mod tests {
         let wrapped = build_wrapped_remote_command(
             "sid",
             "tok",
-            "/tmp/shine-ssh-mod-test-env-sid.sock",
+            "/dev/null",
             None,
             &forwarded,
             &["printenv".to_string(), "REMOTE_VALUE".to_string()],
@@ -865,13 +1079,13 @@ mod tests {
                 "C:\\Program Files\\tool.exe".to_string(),
                 "one ' $ & % !".to_string(),
             ],
+            false,
         )
         .unwrap();
 
-        assert!(wrapped.starts_with("powershell.exe -NoProfile -EncodedCommand "));
         assert!(!wrapped.contains("REMOTE_VALUE"));
         assert!(!wrapped.contains("$dollar"));
-        let bootstrap = decode_powershell_script(wrapped.rsplit_once(' ').unwrap().1);
+        let bootstrap = decode_windows_bootstrap(&wrapped);
         let encoded = bootstrap
             .split(" -EncodedCommand '")
             .nth(1)
@@ -895,6 +1109,11 @@ mod tests {
         assert!(script.contains("exit $LASTEXITCODE"));
     }
 
+    fn decode_windows_bootstrap(command: &str) -> String {
+        let encoded = command.split_once("FromBase64String('").unwrap().1;
+        decode_powershell_script(encoded.split_once('\'').unwrap().0)
+    }
+
     fn decode_powershell_script(encoded: &str) -> String {
         let bytes = BASE64.decode(encoded).unwrap();
         let units = bytes
@@ -909,7 +1128,8 @@ mod tests {
     #[test]
     fn windows_wrapped_command_uses_no_exit_for_interactive_session() {
         let wrapped =
-            build_windows_wrapped_remote_command("sid", None, &BTreeMap::new(), &[]).unwrap();
+            build_windows_wrapped_remote_command("sid", None, &BTreeMap::new(), &[], false)
+                .unwrap();
         let bootstrap = decode_powershell_script(wrapped.rsplit_once(' ').unwrap().1);
         assert!(bootstrap.contains("& $shell -NoExit -EncodedCommand "));
         assert!(!bootstrap.contains("& $shell -NoProfile"));
@@ -922,11 +1142,12 @@ mod tests {
             None,
             &BTreeMap::new(),
             &["exit".to_string(), "7".to_string()],
+            false,
         )
         .unwrap();
 
-        assert!(wrapped.starts_with("powershell.exe -NoProfile -EncodedCommand "));
-        let bootstrap = decode_powershell_script(wrapped.rsplit_once(' ').unwrap().1);
+        assert!(wrapped.ends_with("; exit $LASTEXITCODE"));
+        let bootstrap = decode_windows_bootstrap(&wrapped);
         assert!(bootstrap.contains("Get-Command pwsh.exe -CommandType Application"));
         assert!(bootstrap.contains("$pwsh.Source"));
         assert!(bootstrap.contains("else { 'powershell.exe' }"));
@@ -936,9 +1157,54 @@ mod tests {
     }
 
     #[test]
+    fn windows_explicit_tty_keeps_the_command_opaque_without_loading_a_profile() {
+        let wrapped = build_windows_wrapped_remote_command(
+            "sid",
+            None,
+            &BTreeMap::new(),
+            &["hostname".into()],
+            true,
+        )
+        .unwrap();
+        let encoded = wrapped
+            .strip_prefix("powershell.exe -NoProfile -EncodedCommand ")
+            .unwrap();
+        let bootstrap = decode_powershell_script(encoded);
+        assert!(bootstrap.contains("& $shell -NoProfile -EncodedCommand "));
+        assert!(!bootstrap.contains("-NoExit"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_remote_command_preserves_native_status_through_each_login_shell() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let wrapped = build_windows_wrapped_remote_command(
+            "sid",
+            None,
+            &BTreeMap::new(),
+            &["cmd.exe", "/d", "/c", "echo ran&&exit /b 37"].map(String::from),
+            false,
+        )
+        .unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/s", "/c"])
+            .raw_arg(format!(r#""{wrapped}""#));
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+        for shell in [&mut cmd, &mut ps] {
+            let output = shell.output().unwrap();
+            assert_eq!(output.status.code(), Some(37), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ran");
+        }
+    }
+
+    #[test]
     fn windows_wrapped_command_rejects_nul_values() {
         let forwarded = BTreeMap::from([("REMOTE_VALUE".to_string(), "bad\0value".to_string())]);
-        let error = build_windows_wrapped_remote_command("sid", None, &forwarded, &[]).unwrap_err();
+        let error =
+            build_windows_wrapped_remote_command("sid", None, &forwarded, &[], false).unwrap_err();
         assert!(error.to_string().contains("NUL"));
     }
 

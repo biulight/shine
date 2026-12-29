@@ -9,7 +9,21 @@ import TabItem from '@theme/TabItem';
 # Installation and upgrades
 
 The official scripts download Shine from GitHub Releases for macOS, Linux or Windows
-on x86_64 and ARM64.
+on x86_64 and ARM64. Already using Shine? [Check your upgrade path](#upgrade-shine)
+before replacing the program.
+
+## Choose a release {#choose-release}
+
+You are viewing the **Next (Shine 3.0)** documentation.
+
+- **Latest stable release (currently 2.x):** run the default macOS/Linux or Windows installer below (with `SHINE_VERSION` unset), and switch the top-right version selector to match your installed release.
+- **Shine 3.0 release candidate (`v3.0.0-rc.1`):** first verify `v3.0.0-rc.1` and its installers are published on [GitHub Releases](https://github.com/biulight/shine/releases), then use the **Specific version** tab for your platform.
+- **Rolling preview:** see [Install preview](#install-preview) (changes frequently).
+
+If you are upgrading from 2.x, [back up the complete installation](./guides/upgrading.md#upgrade-to-shine-3)
+before installing 3.0. Open a fresh terminal, install with the **Specific version** tab, and confirm
+`shine --version` prints exactly `3.0.0-rc.1` before migrating. If it differs, check which executable
+your shell finds on `PATH`.
 
 ## macOS and Linux
 
@@ -42,8 +56,8 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 <TabItem value="version" label="Specific version">
 
 ```bash
-curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.2 sh install.sh
+curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.sh &&
+  SHINE_VERSION=3.0.0-rc.1 sh install.sh
 ```
 
 </TabItem>
@@ -74,9 +88,11 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 <TabItem value="version" label="Specific version">
 
 ```powershell
-Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.2"
-.\install.ps1
+& {
+    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+    $env:SHINE_VERSION = "3.0.0-rc.1"
+    .\install.ps1
+}
 ```
 
 </TabItem>
@@ -91,6 +107,8 @@ Once `shine --version` works, continue to the [Quick start](./quick-start.md) to
 ## Install preview
 
 Installing preview replaces any stable release in the same directory.
+Before trying a 3.0 preview on a 2.x installation, [back up the full installation](./guides/upgrading.md#upgrade-to-shine-3)
+and keep the matching 2.x program.
 Preview builds may be less stable. If you previously set `SHINE_VERSION`, unset it before
 running the installer (for example, `Remove-Item Env:SHINE_VERSION` in PowerShell).
 
@@ -143,22 +161,35 @@ Before upgrading, read [Upgrades and migration](./guides/upgrading.md) for actio
 current version and features. See [Release notes](https://github.com/biulight/shine/releases)
 for new features and fixes.
 
-Choose one update command:
+Before moving from 2.x to 3.0, including a preview, [make a full backup](./guides/upgrading.md#upgrade-to-shine-3).
+Switching channels changes the program. It does not restore earlier settings or installation records.
+
+**Returning from 3.x to 2.x?** `shine self upgrade` refuses to install an older major
+version, even with an explicit channel. This applies to previews and release candidates too.
+If 3.x has written changes or you're unsure,
+[restore the matching 2.x installation](./guides/upgrading.md#downgrade-to-shine-2)
+before running any 2.x command. Replacing only the program can re-enable credential injection.
 
 | Operation | Command |
 | --- | --- |
 | Upgrade to the latest stable release | `shine self upgrade` |
-| Reinstall latest stable; also return from preview | `shine self upgrade --channel stable` |
+| Reinstall latest stable or switch back within the same major version | `shine self upgrade --channel stable` |
 | Update to the rolling preview | `shine self upgrade --channel preview` |
 
 ## Install an additional copy of Shine
 
 Use `shine self install --dest <PATH>` with the target executable path (for example,
-`~/bin/shine`) to install another copy. If you plan to run `shine self upgrade` from this copy,
-choose a directory you can write to. Add its directory to `PATH` if you want to run the copy by
-name.
+`~/bin/shine`) to install another copy. Without `--dest`, Unix defaults to `/usr/local/bin/shine`
+(which may require `sudo`), unlike `install.sh` which defaults to `~/.local/bin/shine`. Choose a
+writable directory outside the managed preset mirror, even if you have unlinked it. Add the directory
+to `PATH` to run the copy by name.
 
-Self-upgrades also update this copy. If Shine reports that the copy could not be updated, see
+Shine records the destination in the selected user's `config.toml`. Self-upgrades update that
+copy from any working directory. If an older installation recorded the path only in a project's
+`shine.config.toml`, run `shine self install --dest <PATH>` from another copy of Shine to
+register it for future upgrades. Uninstall leaves the old project setting untouched.
+
+If Shine reports that the copy could not be updated, see
 [Troubleshooting](./troubleshooting.md#copy-update-failed).
 
 ## Uninstall Shine

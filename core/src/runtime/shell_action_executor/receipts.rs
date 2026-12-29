@@ -5,13 +5,28 @@ pub(super) fn matching_shell_receipt(
     target: &str,
     expected: &ShellLauncherReceiptV1,
 ) -> ReceiptState {
-    let Some(entry) = manifest.find(target) else {
+    let mut entries = manifest
+        .entries
+        .iter()
+        .filter(|entry| crate::runtime::shell::canonical_target(entry) == target);
+    let Some(entry) = entries.next() else {
         return ReceiptState::Missing;
     };
-    if receipt_contract(entry) == *expected {
+    if entries.next().is_none() && receipt_contract(entry) == *expected {
         ReceiptState::Matching
     } else {
         ReceiptState::Conflict
+    }
+}
+
+pub(super) fn previous_launcher_matches(
+    manifest: &ShellManifest,
+    target: &str,
+    previous: Option<&ShellLauncherReceiptV1>,
+) -> bool {
+    match previous {
+        Some(entry) => matching_shell_receipt(manifest, target, entry) == ReceiptState::Matching,
+        None => manifest.find(target).is_none(),
     }
 }
 

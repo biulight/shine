@@ -1085,7 +1085,7 @@ async fn changed_mapping_sensitivity_and_newly_triggered_scope_require_fresh_evi
 }
 
 #[tokio::test]
-async fn hook_artifact_and_teardown_differences_block_lifecycle_approval() {
+async fn analysis_blocks_hooks_and_explicit_artifacts_but_uninstall_preserves_teardown() {
     let base = runtime("", "", true);
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(
@@ -1157,12 +1157,39 @@ source='config'
     .await
     .unwrap();
     let before = runtime.host().operations().len();
-    for operation in [LifecycleOperation::Upgrade, LifecycleOperation::Uninstall] {
-        let plan = runtime.plan_apps(request(operation)).await.unwrap();
-        assert!(!plan.is_ready());
-        assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
-        assert!(plan.code_analysis.iter().any(|b| !b.scope.report.allowed));
-    }
+    let upgrade = runtime
+        .plan_apps(request(LifecycleOperation::Upgrade))
+        .await
+        .unwrap();
+    assert!(!upgrade.is_ready());
+    assert!(PlanApprovalV1::for_reviewed_plan(&upgrade).is_err());
+    assert!(
+        upgrade
+            .code_analysis
+            .iter()
+            .any(|b| !b.scope.report.allowed)
+    );
+
+    let removal = runtime
+        .plan_apps(request(LifecycleOperation::Uninstall))
+        .await
+        .unwrap();
+    PlanApprovalV1::for_reviewed_plan(&removal).unwrap();
+    assert!(removal.code_analysis.is_empty());
+    assert!(
+        removal
+            .steps
+            .iter()
+            .all(|step| step.action != crate::plan::PlanActionV1::Execute)
+    );
+    assert!(
+        removal
+            .steps
+            .iter()
+            .any(|step| step.resource.as_deref() == Some("artifact:teardown")
+                && step.action == crate::plan::PlanActionV1::Preserve
+                && step.diagnostic_codes == ["app_artifact_teardown_unverified"])
+    );
     assert!(only_reads(&runtime.host().operations()[before..]));
 }
 

@@ -123,6 +123,7 @@ where
         approval: &PlanApprovalV1,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<(PreparedAppPlan, Vec<ActionIrV1>)> {
+        self.verify_configuration().await?;
         let prepared = self.plan_apps_with_scope(request.clone()).await?;
         let plan = &prepared.plan;
         approval.validate(plan)?;
@@ -152,6 +153,7 @@ where
         let prepared_secrets = self
             .prepare_secrets(request, plan, &prepared.installed_categories)
             .await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_apps_prepared(request.clone()).await?)?;
         let action_irs = self
             .approved_app_file_action_irs(request, plan, approval)
@@ -161,15 +163,13 @@ where
         if prepared_secrets.as_ref().is_some_and(|p| p.has_changes()) {
             let manifest =
                 crate::install::AppManifest::load(self.host(), &self.context().shine_dir).await?;
-            manifest
-                .save(self.host(), &self.context().shine_dir)
-                .await?;
+            manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
+        let changed = self.apply_secrets(prepared_secrets).await?;
         *self
             .secret_changes
             .lock()
-            .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))? =
-            self.apply_secrets(prepared_secrets)?;
+            .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))? = changed;
         Ok((prepared, action_irs))
     }
 
@@ -183,7 +183,7 @@ where
         if request.operation != LifecycleOperation::Install {
             bail!("approved App install requires an install Plan");
         }
-        let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
         let (PreparedAppPlan { plan, .. }, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
@@ -228,7 +228,7 @@ where
         if request.operation != LifecycleOperation::Uninstall {
             bail!("approved App uninstall requires an uninstall Plan");
         }
-        let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
         let (PreparedAppPlan { plan, .. }, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
@@ -276,7 +276,7 @@ where
         if request.operation != LifecycleOperation::Upgrade {
             bail!("approved App upgrade requires an upgrade Plan");
         }
-        let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
         let (prepared, action_irs) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
@@ -327,7 +327,8 @@ where
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
-        let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_app_refresh_prepared(request.clone()).await?)?;
         let result = self
             .refresh_app_generators(
@@ -355,7 +356,8 @@ where
         approval: &PlanApprovalV1,
         observer: &mut impl RuntimeObserver,
     ) -> Result<crate::lifecycle::LifecycleOutcomeV1> {
-        let _lifecycle_guard = self.acquire_app_lifecycle_operation().await?;
+        let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_app_artifact_prepared(request.clone()).await?)?;
         let category = self
             .app_categories(Some(&request.category))?
@@ -400,7 +402,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             purge: request.purge,
             input_versions: PlanningInputVersions::default(),
         };
-        let (plan, profiles) = self.prepare_shell_plan(&plan_request).await?;
+        let shell_plan::PreparedShellPlan { plan, profiles, .. } =
+            self.prepare_shell_plan(&plan_request).await?;
         if !plan.is_ready() {
             let mut reasons = Vec::new();
             for step in plan
@@ -440,9 +443,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Install {
             bail!("approved Shell install requires an install Plan");
         }
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        approval.validate(&self.plan_shells(request.clone()).await?)?;
+        self.verify_configuration().await?;
+        let mut prepared = self.prepare_shell_plan(&request).await?;
+        approval.validate(&prepared.plan)?;
         self.reconcile_shell_deployment(
             ShellLifecycleRequest {
                 target: request.target,
@@ -451,6 +456,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             },
             LifecycleOperation::Install,
             approval,
+            &mut prepared.deployment_inputs,
         )
         .await
     }
@@ -465,7 +471,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Uninstall {
             bail!("approved Shell uninstall requires an uninstall Plan");
         }
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         // Serialize publication of new copies through the entire approved Shell removal.
         // Self-install can take the privileged operation lock after its receipt lock.
@@ -475,14 +481,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "self uninstall requires a reviewed installation inventory"
             );
             Some(
-                self.host()
+                self.io()
                     .acquire_operation_lock(&self.context().shine_dir.join("self-install.lock"))
                     .await?,
             )
         } else {
             None
         };
-        let (plan, profiles) = self.prepare_shell_plan(&request).await?;
+        self.verify_configuration().await?;
+        let shell_plan::PreparedShellPlan { plan, profiles, .. } =
+            self.prepare_shell_plan(&request).await?;
         approval.validate(&plan)?;
         self.reconcile_shell_removal(request.target, request.purge, Some(approval), profiles)
             .await
@@ -498,14 +506,17 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         if request.operation != LifecycleOperation::Upgrade {
             bail!("approved Shell upgrade requires an upgrade Plan");
         }
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        approval.validate(&self.plan_shells(request.clone()).await?)?;
+        self.verify_configuration().await?;
+        let mut prepared = self.prepare_shell_plan(&request).await?;
+        approval.validate(&prepared.plan)?;
         self.upgrade_shells(
             ShellUpgradeRequest {
                 category: request.target,
             },
             approval,
+            &mut prepared.deployment_inputs,
         )
         .await
     }
@@ -539,8 +550,9 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysManagedReport> {
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
+        self.verify_configuration().await?;
         let plan = self.plan_managed_sys(request.clone()).await?;
         approval.validate(&plan)?;
         let action = if request.operation == LifecycleOperation::Uninstall {
@@ -606,9 +618,10 @@ where
         request: SysProfilePlanRequest,
         approval: &PlanApprovalV1,
     ) -> Result<SysProfileStateReport> {
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let _account_guard = self.lock_account_sys_profile().await?;
+        self.verify_configuration().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;
         self.set_sys_profile_state_with_approval(request, &plan, approval)
@@ -693,9 +706,10 @@ where
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapBatchReport> {
-        let _file_guard = self.acquire_app_lifecycle_operation().await?;
+        let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         let _account_guard = self.lock_account_sys_profile().await?;
+        self.verify_configuration().await?;
         approval.validate(&self.plan_sys_bootstrap(request.clone()).await?)?;
         // Empty exact IDs mean no work. The batch selector interprets an empty
         // request as implicit profile selection, which must never happen after review.

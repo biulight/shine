@@ -2,7 +2,7 @@ use clap::{Args, Subcommand};
 
 #[derive(Subcommand, Debug)]
 pub enum StateCommands {
-    /// Run maintenance checks now and report manual actions without applying them
+    /// Check maintenance and recovery evidence without applying repairs
     Check,
     /// Migrate and clean old shine-owned runtime state after schema changes
     Migrate(StateMigrateCommand),
@@ -16,4 +16,7 @@ pub struct StateMigrateCommand {
     /// Print migration steps without changing files
     #[arg(long)]
     pub dry_run: bool,
+    /// Convert verified project proxy disables. Applying confirms backups and retirement of all 2.x readers
+    #[arg(long)]
+    pub convert_project_disables: bool,
 }

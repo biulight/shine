@@ -10,6 +10,16 @@ enum ProfileRecovery {
     Blocked,
 }
 
+impl ProfileRecovery {
+    fn access(&self) -> Option<FilesystemAccessV1> {
+        match self {
+            Self::Write(..) | Self::RestoreMode(_) => Some(FilesystemAccessV1::Write),
+            Self::Remove => Some(FilesystemAccessV1::Remove),
+            Self::Keep | Self::Blocked => None,
+        }
+    }
+}
+
 fn exact(file: &ObservedFile, identity: Option<&ShellFileIdentityV1>) -> bool {
     match (file, identity) {
         (ObservedFile::Missing, None) => true,
@@ -109,13 +119,12 @@ async fn profile_recovery(
     if owned != file.desired_owned_hash {
         return Ok(Blocked);
     }
-    let can_restore_backup = if file.position_only {
-        file.desired
-            .as_ref()
-            .is_some_and(|desired| desired.content_hash == hash_content(current.as_bytes()))
-    } else {
-        exact(&destination, file.desired.as_ref())
-    };
+    // Exact published bytes allow byte-for-byte rollback. The mode is
+    // handled independently by restore_mode, including permission-only edits.
+    let can_restore_backup = file
+        .desired
+        .as_ref()
+        .is_some_and(|desired| desired.content_hash == hash_content(current.as_bytes()));
     if can_restore_backup && let Some(original) = previous {
         return Ok(Write(original, restore_mode));
     }
@@ -145,18 +154,29 @@ pub(super) async fn assess_sys_profile_blocks(
     kind: &ActionKindV1,
     state: SysJournalStateV1,
 ) -> Result<SysRecoveryAssessment> {
+    Ok(review_profile(host, kind, state).await?.0)
+}
+
+pub(super) async fn review_profile(
+    host: &impl FileSystemObservationHost,
+    kind: &ActionKindV1,
+    state: SysJournalStateV1,
+) -> Result<(SysRecoveryAssessment, Vec<Option<FilesystemAccessV1>>)> {
     let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = kind else {
         bail!("expected Sys profile block action");
     };
     let mut assessment = SysRecoveryAssessment::Unchanged;
+    let mut decisions = Vec::with_capacity(files.len());
     for file in files {
-        match profile_recovery(host, os_id, file, state).await? {
+        let decision = profile_recovery(host, os_id, file, state).await?;
+        decisions.push(decision.access());
+        match decision {
             ProfileRecovery::Keep => {}
-            ProfileRecovery::Blocked => return Ok(SysRecoveryAssessment::Blocked),
+            ProfileRecovery::Blocked => return Ok((SysRecoveryAssessment::Blocked, Vec::new())),
             _ => assessment = SysRecoveryAssessment::Rollback,
         }
     }
-    Ok(assessment)
+    Ok((assessment, decisions))
 }
 
 pub(super) async fn apply_sys_profile_blocks(
@@ -197,42 +217,95 @@ pub(super) async fn apply_sys_profile_blocks(
     Ok(())
 }
 
-pub(super) async fn recover_sys_profile_blocks(
+pub(super) async fn recover_sys_profile_blocks<'a>(
     host: &impl FileSystemHost,
+    os_id: &str,
+    files: &'a [SysProfileBlockFileV1],
+    review: &SysReview,
+) -> Result<Vec<&'a Path>> {
+    let mut restored = Vec::new();
+    anyhow::ensure!(
+        review.profile.len() == files.len(),
+        crate::plan::PlanApprovalError::PlanChanged
+    );
+    for (file, expected) in files.iter().zip(&review.profile).rev() {
+        let decision =
+            profile_recovery(host, os_id, file, SysJournalStateV1::RestoringProfile).await?;
+        anyhow::ensure!(
+            decision.access() == *expected,
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        review.files.recheck_path(host, &file.destination).await?;
+        review.files.recheck_path(host, &file.rollback).await?;
+        match decision {
+            ProfileRecovery::Keep => continue,
+            ProfileRecovery::Blocked => bail!("Sys profile changed during recovery"),
+            ProfileRecovery::Remove => {
+                host.remove_file(&file.destination)
+                    .await
+                    .map_err(|error| error.into_anyhow("removing created Sys profile"))?;
+            }
+            ProfileRecovery::Write(bytes, mode) => {
+                let template = if file.previous.is_some() {
+                    &file.rollback
+                } else {
+                    &file.destination
+                };
+                host.replace_profile_like(&file.destination, &bytes, template)
+                    .await
+                    .map_err(|error| error.into_anyhow("restoring Sys profile"))?;
+                // Publication already applies the restrictive mode.
+                anyhow::ensure!(
+                    matches!(
+                        observe_file(host, &file.destination).await?,
+                        ObservedFile::Regular(current, actual)
+                            if current == bytes && mode_matches(actual, mode)
+                    ),
+                    crate::plan::PlanApprovalError::PlanChanged
+                );
+            }
+            ProfileRecovery::RestoreMode(mode) => {
+                host.set_mode(&file.destination, mode)
+                    .await
+                    .map_err(|error| error.into_anyhow("restoring Sys profile mode"))?;
+            }
+        }
+        restored.push(file.rollback.as_path());
+    }
+    Ok(restored)
+}
+
+pub(super) async fn verify_restored_profiles(
+    host: &impl FileSystemObservationHost,
     kind: &ActionKindV1,
 ) -> Result<()> {
-    let ActionKindV1::ReconcileSysProfileBlocks { os_id, files } = kind else {
-        bail!("expected Sys profile block action");
-    };
-    for file in files.iter().rev() {
-        let mode =
-            match profile_recovery(host, os_id, file, SysJournalStateV1::RestoringProfile).await? {
-                ProfileRecovery::Keep => continue,
-                ProfileRecovery::Blocked => bail!("Sys profile changed during recovery"),
-                ProfileRecovery::Remove => {
-                    host.remove_file(&file.destination)
-                        .await
-                        .map_err(|error| error.into_anyhow("removing created Sys profile"))?;
+    anyhow::ensure!(
+        assess_sys_profile_blocks(host, kind, SysJournalStateV1::ProfileRestored).await?
+            == SysRecoveryAssessment::Unchanged,
+        crate::plan::PlanApprovalError::PlanChanged
+    );
+    Ok(())
+}
+
+/// Count only backups left by earlier attempts as separate cleanup.
+pub(super) async fn cleanup_profile_backups(
+    host: &(impl FileSystemHost + PrivilegedFileSystemHost),
+    files: &[SysProfileBlockFileV1],
+    restored_now: &[&Path],
+    reviewed: Option<&ReviewedSysFiles>,
+) -> Result<bool> {
+    let mut cleaned = false;
+    for file in files {
+        if let Some(previous) = &file.previous {
+            if let Some(reviewed) = reviewed {
+                reviewed.recheck_path(host, &file.rollback).await?;
+                if !reviewed.present(&file.rollback) {
                     continue;
                 }
-                ProfileRecovery::Write(bytes, mode) => {
-                    let template = if file.previous.is_some() {
-                        &file.rollback
-                    } else {
-                        &file.destination
-                    };
-                    host.replace_profile_like(&file.destination, &bytes, template)
-                        .await
-                        .map_err(|error| error.into_anyhow("restoring Sys profile"))?;
-                    mode
-                }
-                ProfileRecovery::RestoreMode(mode) => Some(mode),
-            };
-        if let Some(mode) = mode {
-            host.set_mode(&file.destination, mode)
-                .await
-                .map_err(|error| error.into_anyhow("restoring Sys profile mode"))?;
+            }
+            let removed = remove_exact(host, &file.rollback, previous.content_hash, false).await?;
+            cleaned |= removed && !restored_now.contains(&file.rollback.as_path());
         }
     }
-    Ok(())
+    Ok(cleaned)
 }

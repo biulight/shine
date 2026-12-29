@@ -7,6 +7,7 @@ pub(super) enum ShellAction<'a> {
         resources: &'a [ShellLauncherResourceV1],
     },
     UpdateShellLauncher {
+        previous_receipt: Option<&'a ShellLauncherReceiptV1>,
         desired_receipt: &'a ShellLauncherReceiptV1,
         resources: &'a [ShellLauncherUpdateResourceV1],
     },
@@ -70,8 +71,18 @@ impl<'a> ShellAction<'a> {
             ActionKindV1::UpdateShellLauncher {
                 desired_receipt,
                 resources,
-                ..
+                previous_receipt,
             } => Self::UpdateShellLauncher {
+                previous_receipt: Some(previous_receipt),
+                desired_receipt,
+                resources,
+            },
+            ActionKindV1::MigrateLegacyShellLauncher {
+                desired_receipt,
+                resources,
+                receipt_unchanged,
+            } => Self::UpdateShellLauncher {
+                previous_receipt: receipt_unchanged.then_some(desired_receipt),
                 desired_receipt,
                 resources,
             },
@@ -174,7 +185,12 @@ impl<'a> ShellAction<'a> {
 
     pub(super) fn requires_receipt_commit_marker(&self) -> bool {
         match self {
-            Self::CreateShellLauncher { .. } | Self::UpdateShellLauncher { .. } => false,
+            Self::CreateShellLauncher { .. } => false,
+            Self::UpdateShellLauncher {
+                previous_receipt,
+                desired_receipt,
+                ..
+            } => *previous_receipt == Some(*desired_receipt),
             Self::RemoveShellLauncher { .. }
             | Self::RemoveLegacyShellLauncher { .. }
             | Self::ReplaceShellSnapshot { .. }

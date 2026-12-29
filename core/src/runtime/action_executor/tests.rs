@@ -250,7 +250,7 @@ fn approved_plan(
     let plan = PlanV1::new(
         operation,
         PlanInputsV1 {
-            preset: runtime.presets().digest_v1().unwrap(),
+            preset: runtime.presets().lifecycle_digest_v1().unwrap(),
             state: SnapshotDigestV1::builder(state_label).finish(),
         },
         vec![step],
@@ -486,7 +486,8 @@ async fn remove_matching_receipt(runtime: &CoreRuntime<InMemoryHost>) {
 
 #[tokio::test]
 async fn managed_file_creation_stays_journaled_until_receipt_commit() {
-    let runtime = runtime();
+    let inputs = crate::runtime::tests::ChangingInputs::default();
+    let runtime = runtime().with_configuration_check(Box::new(inputs.clone()));
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
@@ -506,6 +507,34 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
         .unwrap_err();
     assert!(error.to_string().contains("matching manifest receipt"));
     assert!(read_journal(&runtime).await.is_ok());
+    let evidence = read_journal(&runtime).await.unwrap();
+    let mirror = runtime.context().shine_dir.join("overlay");
+    runtime
+        .host()
+        .symlink(&runtime.context().home_dir.join(".config/demo"), &mirror)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .persist_app_operation(&AppManifest::default(), &execution)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .host()
+            .read(&runtime.context().shine_dir.join("app-manifest.toml"))
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(read_journal(&runtime).await.unwrap(), evidence);
+    runtime.host().remove_file(&mirror).await.unwrap();
+    // Reacquiring the operation lock to finish the existing journal must still
+    // succeed after the original inputs stop authorizing new actions.
+    assert!(execution.privileged_operation.is_none());
+    inputs.invalidate();
+    assert!(runtime.verify_configuration().await.is_err());
     save_matching_receipt(&runtime, content).await;
     runtime
         .commit_app_managed_file_operation(&execution)
@@ -578,6 +607,55 @@ async fn privileged_creation_cleanup_after_durable_receipt_needs_no_admin() {
 }
 
 #[tokio::test]
+async fn f18_copy_cleanup_requires_review_when_sync_restores_the_destination() {
+    let runtime = runtime();
+    let content = b"managed-content";
+    let ir = action_ir(&runtime, content);
+    let (plan, approval) = approved_install_plan(&runtime, &ir);
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let journal = runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE);
+    runtime.host().fail_write_after(&destination, 0);
+    assert!(
+        runtime
+            .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
+            .await
+            .is_err()
+    );
+    let cleanup = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(&cleanup, PlanActionV1::None, "app_recovery_resource_absent");
+    let approval = PlanApprovalV1::for_reviewed_plan(&cleanup).unwrap();
+    crate::runtime::tests::assert_save_after_locked_review_stops_recovery(
+        runtime.host(),
+        &destination,
+        content,
+        &journal,
+        runtime.recover_app_operation_approved(&approval),
+    )
+    .await;
+    let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &fresh,
+        PlanActionV1::Remove,
+        "app_recovery_remove_created_file",
+    );
+    assert_eq!(
+        approve_and_recover(&runtime, &fresh)
+            .await
+            .summary
+            .rolled_back,
+        1
+    );
+    assert!(
+        runtime
+            .host()
+            .read(&destination)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[tokio::test]
 async fn interrupted_creation_rolls_back_only_after_a_fresh_recovery_plan() {
     let runtime = runtime();
     let content = b"managed-content";
@@ -629,7 +707,17 @@ async fn recovery_preserves_a_created_file_after_its_receipt_is_durable() {
                 .diagnostic_codes
                 .contains(&"app_recovery_clear_journal".to_string())
     }));
-    let recovered = approve_and_recover(&runtime, &recovery_plan).await;
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
+    crate::runtime::tests::assert_recovery_rechecks_manifest(
+        runtime.host(),
+        &runtime.context().shine_dir.join("app-manifest.toml"),
+        &runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
+        runtime.recover_app_operation_approved(&approval),
+    )
+    .await;
+    let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_ne!(fresh.inputs.state, recovery_plan.inputs.state);
+    let recovered = approve_and_recover(&runtime, &fresh).await;
     assert!(recovered.rolled_back_actions.is_empty());
     assert_eq!(
         runtime
@@ -793,6 +881,32 @@ async fn failed_backup_rename_leaves_original_and_recovery_clears_journal() {
         ORIGINAL_BYTES
     );
     assert!(runtime.host().read(&backup).await.is_err());
+}
+
+#[tokio::test]
+async fn f18_copy_backup_requires_review_when_sync_restores_the_destination() {
+    let runtime = runtime();
+    let (destination, backup, ir) = seed_backup_creation(&runtime);
+    runtime.host().fail_write_after(&destination, 0);
+    assert!(execute_backup_creation(&runtime, ir).await.is_err());
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    crate::runtime::tests::assert_save_after_locked_review_stops_recovery(
+        runtime.host(),
+        &destination,
+        MANAGED_BYTES,
+        &runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE),
+        runtime.recover_app_operation_approved(&approval),
+    )
+    .await;
+    assert_eq!(runtime.host().read(&backup).await.unwrap(), ORIGINAL_BYTES);
+    let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_ne!(fresh.permissions, plan.permissions);
+    approve_and_recover(&runtime, &fresh).await;
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        ORIGINAL_BYTES
+    );
 }
 
 #[tokio::test]
@@ -969,9 +1083,19 @@ async fn backup_recovery_blocks_on_a_mismatched_ownership_receipt() {
 
 #[tokio::test]
 async fn old_app_journal_cannot_authorize_removing_a_shine_lock() {
+    for name in [
+        "app-lifecycle.lock",
+        "config-write.lock",
+        ".config.toml.shine.lock",
+    ] {
+        assert_reserved_lock_survives_recovery(name).await;
+    }
+}
+
+async fn assert_reserved_lock_survives_recovery(name: &str) {
     let runtime = runtime();
     let state = &runtime.context().shine_dir;
-    let lock = state.join("app-lifecycle.lock");
+    let lock = state.join(name);
     let ir = ActionIrV1::new(
         "old-install",
         vec![DeclarativeActionV1::create_managed_file(
@@ -1250,7 +1374,63 @@ async fn recovery_after_update_receipt_commit_cleans_only_rollback_material() {
 }
 
 #[tokio::test]
+async fn f18_committed_json_merge_cleans_only_unchanged_rollback() {
+    let runtime = runtime();
+    let host = runtime.host();
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let rollback = managed_file_rollback_path(&destination);
+    let journal = runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE);
+    let original = br#"{"proxy":"old","containersProxy":"old","theme":"light"}"#;
+    let source = br#"{"proxy":"new","containersProxy":"new"}"#;
+    host.put_file(&destination, original.to_vec());
+    save_json_receipt(&runtime, original).await;
+    let previous = managed_json_hash(original, &json_keys()).unwrap();
+    let ir = json_merge_action_ir(&runtime, Some(original), Some(previous), source);
+    let (plan, approval) = approved_update_plan(&runtime, &ir);
+    runtime
+        .execute_app_managed_json_merge_approved(&plan, &approval, ir, source)
+        .await
+        .unwrap();
+    save_json_receipt(&runtime, source).await;
+    let edited = br#"{"proxy":"new","containersProxy":"new","theme":"dark"}"#;
+    host.put_file(&destination, edited.to_vec());
+    let evidence = host.read(&journal).await.unwrap();
+    assert_eq!(host.read(&rollback).await.unwrap(), original);
+
+    host.put_file(&rollback, b"changed".to_vec());
+    let blocked = runtime.plan_app_operation_recovery().await.unwrap();
+    assert!(!blocked.is_ready());
+    assert_eq!(host.read(&journal).await.unwrap(), evidence);
+    assert_eq!(host.read(&rollback).await.unwrap(), b"changed");
+    host.put_file(&rollback, original.to_vec());
+
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    assert_recovery_step(
+        &plan,
+        PlanActionV1::Remove,
+        "app_recovery_remove_committed_json_rollback",
+    );
+    let report = approve_and_recover(&runtime, &plan).await;
+    assert!(report.rolled_back_actions.is_empty());
+    assert_eq!(report.summary.committed_cleanup, 1);
+    assert_eq!(report.summary.rolled_back, 0);
+    assert!(!report.private_files);
+    assert_eq!(host.read(&destination).await.unwrap(), edited);
+    assert!(host.read(&rollback).await.unwrap_err().is_not_found());
+    assert!(host.read(&journal).await.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
 async fn interrupted_json_update_restores_only_managed_keys() {
+    interrupted_json_update(false).await;
+}
+
+#[tokio::test]
+async fn interrupted_json_update_retries_final_journal_cleanup() {
+    interrupted_json_update(true).await;
+}
+
+async fn interrupted_json_update(fail_journal_cleanup: bool) {
     let runtime = runtime();
     let previous_source = br#"{"proxy":{"mode":"old"},"containersProxy":{"mode":"old"}}"#;
     let next_source = br#"{"proxy":{"mode":"new"},"containersProxy":{"mode":"new"}}"#;
@@ -1284,9 +1464,33 @@ async fn interrupted_json_update_restores_only_managed_keys() {
         step.diagnostic_codes
             .contains(&"app_recovery_restore_json_managed_keys".to_string())
     }));
-    approve_and_recover(&runtime, &recovery_plan).await;
+    if fail_journal_cleanup {
+        crate::runtime::tests::assert_json_journal_cleanup_retry(
+            &runtime,
+            &recovery_plan,
+            &destination,
+        )
+        .await;
+        return;
+    }
+    // A retry after restoring the keys must only clean the remaining backup.
+    runtime.host().fail_remove_after(&rollback, 0);
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
+    assert!(
+        runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    let before_retry = runtime.host().read(&destination).await.unwrap();
+    let retry = runtime.plan_app_operation_recovery().await.unwrap();
+    let report = approve_and_recover(&runtime, &retry).await;
+    assert!(report.summary.restored_cleanup);
+    assert_eq!(report.summary.rolled_back, 0);
+    assert_eq!(report.summary.committed_cleanup, 0);
 
     let restored = runtime.host().read(&destination).await.unwrap();
+    assert_eq!(restored, before_retry);
     assert!(
         std::str::from_utf8(&restored)
             .unwrap()
@@ -1298,6 +1502,103 @@ async fn interrupted_json_update_restores_only_managed_keys() {
     assert_eq!(restored["theme"], "dark");
     assert_eq!(restored["zoom"], 2);
     assert!(runtime.host().read(&rollback).await.is_err());
+}
+
+#[tokio::test]
+async fn f18_json_publication_preserves_later_save_and_mode() {
+    let rt = runtime();
+    let original = br#"{"theme":"light","proxy":null}"#;
+    let source = br#"{"proxy":"new","containersProxy":"new"}"#;
+    let dest = rt.context().home_dir.join(".config/demo/config");
+    let host = rt.host();
+    host.put_file(&dest, original.to_vec());
+    let ir = json_merge_action_ir(&rt, Some(original), None, source);
+    let (plan, approval) = approved_install_plan(&rt, &ir);
+    fail_journal_write_after(&rt, 1);
+    assert!(
+        rt.execute_app_managed_json_merge_approved(&plan, &approval, ir, source)
+            .await
+            .is_err()
+    );
+    host.set_mode(&dest, 0o100600).await.unwrap();
+    let plan = rt.plan_app_operation_recovery().await.unwrap();
+    let journal = read_journal(&rt).await.unwrap();
+    let edit = br#"{"proxy":"local"}"#;
+    host.save_after_write(&dest, &dest, edit);
+    rt.recover_app_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(host.read(&dest).await.unwrap(), edit);
+    assert_eq!(
+        host.metadata(&dest).await.unwrap().unix_mode,
+        Some(0o100644)
+    );
+    assert_eq!(read_journal(&rt).await.unwrap(), journal);
+    assert_eq!(
+        host.read(&managed_file_rollback_path(&dest)).await.unwrap(),
+        original
+    );
+}
+
+#[tokio::test]
+async fn interrupted_json_install_keeps_backup_until_restored_keys_are_recorded() {
+    let runtime = runtime();
+    let original = br#"{"theme":"light","proxy":null}"#;
+    let source = br#"{"proxy":"new","containersProxy":"new"}"#;
+    let destination = runtime.context().home_dir.join(".config/demo/config");
+    let rollback = managed_file_rollback_path(&destination);
+    let host = runtime.host();
+    host.put_file(&destination, original.to_vec());
+    let ir = json_merge_action_ir(&runtime, Some(original), None, source);
+    let (plan, approval) = approved_install_plan(&runtime, &ir);
+    fail_journal_write_after(&runtime, 1);
+    assert!(
+        runtime
+            .execute_app_managed_json_merge_approved(&plan, &approval, ir, source)
+            .await
+            .is_err()
+    );
+    host.put_file(
+        &destination,
+        br#"{"proxy":"new","containersProxy":"new","theme":"dark"}"#.to_vec(),
+    );
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    fail_journal_write_after(&runtime, 0);
+    assert!(
+        runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .is_err()
+    );
+    assert_eq!(host.read(&rollback).await.unwrap(), original);
+    let cleanup = runtime.plan_app_operation_recovery().await.unwrap();
+    assert!(
+        cleanup
+            .steps
+            .iter()
+            .all(|step| step.action == PlanActionV1::Remove)
+    );
+    crate::runtime::tests::assert_json_autosave_requires_review(
+        &runtime,
+        &destination,
+        br#"{"proxy":"new","containersProxy":"new","theme":"dark","zoom":4}"#,
+    )
+    .await;
+    assert_eq!(host.read(&rollback).await.unwrap(), original);
+    let retry = runtime.plan_app_operation_recovery().await.unwrap();
+    assert!(
+        retry
+            .steps
+            .iter()
+            .any(|step| step.action == PlanActionV1::Update)
+    );
+    crate::runtime::tests::assert_json_journal_cleanup_retry(&runtime, &retry, &destination).await;
+    let restored = parse_json_object(&host.read(&destination).await.unwrap(), "test JSON").unwrap();
+    assert_eq!(restored.get("proxy"), Some(&serde_json::Value::Null));
+    assert_eq!(restored["zoom"], 4);
+    assert!(!restored.contains_key("containersProxy"));
+    assert_eq!(restored["theme"], "blue");
 }
 
 #[tokio::test]
@@ -1341,16 +1642,24 @@ async fn interrupted_json_removal_restores_receipt_and_only_managed_keys() {
         .execute_app_managed_json_removal_approved(&plan, &approval, ir)
         .await;
     remove_matching_receipt(&runtime).await;
-    runtime
-        .host()
-        .put_file(&destination, br#"{"theme":"dark","zoom":3}"#.to_vec());
+    crate::runtime::tests::assert_json_autosave_requires_review(
+        &runtime,
+        &destination,
+        br#"{"theme":"dark","zoom":3}"#,
+    )
+    .await;
 
     let recovery_plan = runtime.plan_app_operation_recovery().await.unwrap();
-    approve_and_recover(&runtime, &recovery_plan).await;
+    crate::runtime::tests::assert_json_journal_cleanup_retry(
+        &runtime,
+        &recovery_plan,
+        &destination,
+    )
+    .await;
     let restored = runtime.host().read(&destination).await.unwrap();
     let restored = parse_json_object(&restored, "test JSON").unwrap();
     assert_eq!(restored["proxy"]["mode"], "managed");
-    assert_eq!(restored["theme"], "dark");
+    assert_eq!(restored["theme"], "blue");
     assert_eq!(restored["zoom"], 3);
     let (manifest, _) = load_app_manifest_receipts(runtime.host(), &runtime.context().shine_dir)
         .await
@@ -1819,6 +2128,66 @@ async fn interrupted_managed_removal_restores_file_while_receipt_remains() {
 }
 
 #[tokio::test]
+async fn f18_app_save_during_receipt_repair_preserves_files_and_journal() {
+    for forced in [false, true] {
+        let runtime = runtime();
+        let original = b"previous-managed";
+        let current = if forced {
+            b"user-modified".as_slice()
+        } else {
+            original
+        };
+        let (destination, rollback) = seed_receipted_file(&runtime, current, original).await;
+        let (ir, plan, approval) = if forced {
+            let ir = forced_remove_action_ir(&runtime, original, current, None);
+            let (plan, approval) = approved_forced_remove_plan(&runtime, &ir);
+            (ir, plan, approval)
+        } else {
+            let ir = remove_action_ir(&runtime, original);
+            let (plan, approval) = approved_remove_plan(&runtime, &ir);
+            (ir, plan, approval)
+        };
+        runtime
+            .execute_app_managed_file_removal_approved(&plan, &approval, ir)
+            .await
+            .unwrap();
+        remove_matching_receipt(&runtime).await;
+        let host = runtime.host();
+        let journal = runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE);
+        let evidence = host.read(&journal).await.unwrap();
+        let plan = runtime.plan_app_operation_recovery().await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        host.save_after_write(
+            &runtime.context().shine_dir.join("app-manifest.toml"),
+            &destination,
+            b"new user save",
+        );
+        let error = runtime
+            .recover_app_operation_approved(&approval)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::plan::PlanApprovalError>(),
+            Some(&crate::plan::PlanApprovalError::PlanChanged)
+        );
+        assert_eq!(host.read(&destination).await.unwrap(), b"new user save");
+        assert_eq!(host.read(&rollback).await.unwrap(), current);
+        assert_eq!(host.read(&journal).await.unwrap(), evidence);
+        assert!(
+            !runtime
+                .plan_app_operation_recovery()
+                .await
+                .unwrap()
+                .is_ready()
+        );
+        host.remove_file(&destination).await.unwrap();
+        let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+        approve_and_recover(&runtime, &fresh).await;
+        assert_eq!(host.read(&destination).await.unwrap(), current);
+    }
+}
+
+#[tokio::test]
 async fn removal_receipt_absence_without_marker_rolls_back_file_and_receipt() {
     let runtime = runtime();
     let original = b"previous-managed";
@@ -1965,6 +2334,30 @@ async fn interrupt_backup_removal(
 }
 
 #[tokio::test]
+async fn f18_app_save_between_recovery_moves_preserves_both_copies() {
+    let runtime = runtime();
+    let (dest, backup, rollback) =
+        interrupt_backup_removal(&runtime, b"managed", b"original").await;
+    let host = runtime.host();
+    let plan = runtime.plan_app_operation_recovery().await.unwrap();
+    let journal = runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE);
+    let evidence = host.read(&journal).await.unwrap();
+    host.save_after_remove(&dest, &dest, b"new save");
+    runtime
+        .recover_app_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(host.read(&dest).await.unwrap(), b"new save");
+    assert_eq!(host.read(&backup).await.unwrap(), b"original");
+    assert_eq!(host.read(&rollback).await.unwrap(), b"managed");
+    assert_eq!(host.read(&journal).await.unwrap(), evidence);
+    host.remove_file(&dest).await.unwrap();
+    let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+    approve_and_recover(&runtime, &fresh).await;
+    assert_eq!(host.read(&dest).await.unwrap(), b"managed");
+}
+
+#[tokio::test]
 async fn interruption_after_backup_restoration_recreates_pre_uninstall_state() {
     let runtime = runtime();
     let managed = b"managed";
@@ -2003,7 +2396,30 @@ async fn backup_removal_receipt_gap_restores_file_backup_and_receipt() {
         PlanActionV1::Update,
         "app_recovery_restore_backup_removal_file_and_backup",
     );
-    approve_and_recover(&runtime, &recovery_plan).await;
+    let host = runtime.host();
+    let journal = runtime.context().shine_dir.join(APP_OPERATION_JOURNAL_FILE);
+    let evidence = host.read(&journal).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&recovery_plan).unwrap();
+    host.save_after_write(
+        &runtime.context().shine_dir.join("app-manifest.toml"),
+        &backup,
+        b"new backup",
+    );
+    let error = runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::plan::PlanApprovalError>(),
+        Some(&crate::plan::PlanApprovalError::PlanChanged)
+    );
+    assert_eq!(host.read(&backup).await.unwrap(), b"new backup");
+    assert_eq!(host.read(&destination).await.unwrap(), original);
+    assert_eq!(host.read(&rollback).await.unwrap(), managed);
+    assert_eq!(host.read(&journal).await.unwrap(), evidence);
+    host.remove_file(&backup).await.unwrap();
+    let fresh = runtime.plan_app_operation_recovery().await.unwrap();
+    approve_and_recover(&runtime, &fresh).await;
     assert_eq!(runtime.host().read(&destination).await.unwrap(), managed);
     assert_eq!(runtime.host().read(&backup).await.unwrap(), original);
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -2138,6 +2554,7 @@ fn json_relocation_recovery_preserves_unrelated_values_but_blocks_managed_change
             desired_hash,
             &desired_keys,
             false,
+            JournalActionStateV1::Prepared,
         )
         .unwrap(),
         JsonRelocationRecoveryAssessment::Uncommitted {
@@ -2162,6 +2579,7 @@ fn json_relocation_recovery_preserves_unrelated_values_but_blocks_managed_change
             desired_hash,
             &desired_keys,
             false,
+            JournalActionStateV1::Prepared,
         )
         .unwrap(),
         JsonRelocationRecoveryAssessment::Blocked

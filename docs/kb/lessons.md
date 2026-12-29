@@ -1,5 +1,1050 @@
 # Lessons Learned
 
+## Keep the analyzer identity in sync with the parser
+
+A dependency update can leave the previous parser version in the analysis report
+and the Plan binding. Check the reported identity against all four exact pins in
+the [Core manifest](../../core/Cargo.toml). The [regression](../../core/src/analysis/tests.rs)
+also runs from the packaged crate, where Cargo writes dependencies as tables.
+
+## Count protected App changes after review
+
+An administrator flag on a static Copy file survives even when installation
+has converged or an upgrade preserves a user edit. Exclude those files from
+authorization and keep their destinations out of the write path. Stop on
+denied authorization before dispatching any file. An inactive generator may
+install its fallback directly and save the receipt only at the end of the loop.
+The [App regressions](../../core/src/runtime/planner/tests/app_transactions.rs)
+reject unexpected prompts and check that denial leaves no new receipt or journal.
+
+## Verify launchd removal before deleting the registration
+
+On macOS, `launchctl unload -w` can report a failure on stderr and exit zero
+while the user-domain job remains loaded. After `unload` or `remove`, check the
+exact label again before deleting the plist or clearing maintenance reminders.
+If verification fails, preserve the registration for retry. The
+[CLI regression](../../tests/runtime_boundaries.rs) models the loaded job
+independently of the file so deleting the plist cannot hide the failure.
+
+## Drain a local approval without blocking OpenSSH on Linux and macOS
+
+A stopped process polling a PTY can still see readable input after another reader
+consumes the line. A blocking read then waits for the next keystroke while the
+SSH channel has a reply to deliver. Reopen the same terminal for the
+[Broker's SSH child](../../cli/src/ssh/broker/interaction.rs) with independent
+nonblocking input. A duplicated descriptor would share flags with the caller.
+On Linux, OpenSSH can block on a copy of stdin. Match the terminal identity
+when diagnosing a stalled read. Test immediate approval without further input,
+then check that the next interactive command still works.
+
+## Keep the remote SSH cleanup shell alive
+
+A successful `exec` replaces the shell that installed the exit trap. Run it in a
+foreground subshell and keep the trap in the parent. Check the socket entry again
+after the command ends. A stopped listener can still leave a filesystem entry.
+The [wrapper regression](../../cli/src/ssh/mod.rs) checks login, nonzero exit,
+replacement and late creation.
+
+## Match SSH connection lifetime to the session directory
+
+The default Unix master can serve transfers while the foreground SSH process runs.
+With `ControlPersist=60`, `ctl.sock` outlived Shine's directory cleanup and left an
+empty directory after the minute elapsed. Use [session-scoped reuse](decisions/0011-ssh-local-transfer-rsync-scp.md)
+and preserve any unexpected entry, even one named `ctl.sock`.
+
+Windows OpenSSH can fail reverse socket forwarding with `Bad file descriptor`
+when given a private master. Compare the same forward with and without the master
+using system SSH. Setting only `ControlPersist=no` still selects the master if
+`ControlMaster=auto` and a control path are supplied. Check the
+[rsync overwrite guard](../../cli/src/ssh/agent/transfer/tests.rs) on reconnect.
+
+## Separate Windows rsync path parsing from SSH reconnection
+
+On Windows, Shine [anchors relative operands](../../cli/src/ssh/agent/transfer.rs)
+to the local session directory. MSYS2 rsync 3.5.2-2 treats the colon in either
+`C:\dir\file` or `C:/dir/file` as a host separator. A local copy test can then
+launch SSH. Use a deliberately unavailable `--rsh` for that check.
+
+Windows can collapse `..` before following a junction. A component-by-component
+check can then resolve a different parent, especially for a new file. [Check both
+spellings](../../cli/src/ssh/agent/transfer.rs) before probing and again before
+writing. Refuse different targets even when both would be writable.
+
+[Render the local drive](../../cli/src/ssh/agent/transfer/argv.rs)
+under `/proc/cygdrive` only for rsync, keeping the trailing slash. Prevent MSYS2
+from translating remote operands when it spawns native SSH. In
+[D1](operations/shine-3.0-acceptance.md#外部集成交叉复验), system SSH still produced
+code 12 after the path fix. Check the same file with matching MSYS2 SSH before
+attributing a failure to authentication. Keep [SCP overwrite behavior](decisions/0011-ssh-local-transfer-rsync-scp.md) separate.
+
+## Check Windows SSH exit status at the client
+
+A remote process can return 37 while the SSH client reports 1 through PowerShell or 0 with
+a PTY. Compare the same child command with and without a terminal. Count an output marker
+unique to the remote child. A local prompt or a successful wrapper launch does not prove
+the command ran. See [ADR 0232](decisions/0232-windows-ssh-command-status.md).
+
+## Check the Windows path passed to GnuPG
+
+GnuPG 2.5.18 on Windows reported a missing file for a verbatim path that Rust
+could open. With the same ciphertext and keyring, the ordinary drive path worked.
+Keep the resolved path for [staging and cleanup](../../cli/src/secret/exec.rs).
+Before passing a different spelling to [GPG](../../cli/src/secret/gpg.rs), recheck
+the output location and match the file to the held handle. Reject a replacement.
+
+The [Workspace probe](../../tests/workspace_secret_files.rs) rejects verbatim
+GPG inputs on Windows. Exercise both a cache hit and a binary file group so that
+the string and byte decryption paths both run.
+
+## Check Bash completion in a fresh shell
+
+On macOS Bash 3.2, `source <(COMPLETE=bash shine)` can succeed without registering
+completion. The generator may report a broken pipe. Load only the complete output
+of a successful generator. Keep the exact previous profile recognizable for inline
+migration and self-uninstall.
+
+For an existing Bash installation, run `shine completions install` after updating
+Shine. In a new Bash session check `complete -p shine` and request a candidate for
+`shine compl`. The [CLI regression](../../tests/cli_dispatch.rs) also checks that a
+failed generator cannot apply partial output.
+
+## Windows Shell paths need a full startup test
+
+Run the [installed launchers](../../tests/live_bun_launch.rs) under CMD 936 and 65001,
+both directly and through a batch caller. Check the child's arguments, streams and
+status. Check input and output code pages separately in a private console, including
+initially different pages. The environment proxy uses a different protocol.
+In both PowerShell generations load the user's startup file before resolving the command.
+Windows PowerShell 5.1 can run the command directly even when it misreads the path
+to the managed profile. Include personal lines before and after the loader and test
+both a leading BOM and its absence.
+
+## 2026-12-23 — Verify the Windows junction before testing a runtime switch
+
+CMD can parse the slash in a joined path such as `home/.shine` as a switch to
+`mklink`. Rebuild both [junction operands](../../tests/support/directory_link.rs)
+from native path components and compare the resolved directories. When an open
+descendant prevents a rename, switch the junction while the caller is waiting.
+Recreate it against the original directory as the positive control, then verify
+that a different directory prevents launch.
+
+## 2026-12-22 — Confirm that Windows proxy tests reach the intended checkpoint
+
+Windows refused a directory rename before the [identity check](../../cli/src/env/proxy.rs)
+could run. Move the open files aside, replace the empty directory, then put the
+same files back. Require the directory-change diagnostic. For a
+[waiting child](../../tests/env_configuration.rs) using a renamed copy of CMD,
+put redirection in a batch file. Check the ready signal and both locks while
+stdin is still open. A setup failure proves neither refusal nor lock release.
+
+## 2026-12-22 — Exercise the generated Fish function
+
+A Fish-compatible script passed when loaded directly, but its generated function
+sourced a Bash launcher and failed at `_shine_code=$?`. Run the
+[profile regression](../../tests/live_bun_launch.rs) with Fish on PATH. Check
+arguments, session state and status after changing a user value, then remove the
+source and verify that the last successful output does not run.
+
+## 2026-12-22 — Isolate release checks before timing CLI operations
+
+A [trust grant](../../tests/preset_overlay.rs) can check for releases even when
+its Git source is local. An [installation](../../tests/cli_dispatch.rs) can do
+the same before reaching the lifecycle lock that a test is waiting for.
+Seed a fresh `update-check.json` with a known older stable version in the selected
+test runtime when release policy is unrelated to the assertion. Keep the original
+lock deadline. Leave missing-state and version-gate tests in control of their own cache.
+
+## 2026-12-22 — Check CMD status both directly and through CALL
+
+The bound proxy returned 37 to a batch driver using `call`, but direct
+`cmd /C` reported success for the same failing child. A trailing bare
+`exit /b` lost the process status. Leave the application last and check
+the exit code from outside CMD as well as inside the calling batch file.
+Check a rejected launch too. A diagnostic on stderr alone cannot signal
+failure to a caller that branches on the exit code.
+
+## 2026-12-20 — Separate resolver files from active DNS and check profile bytes
+
+Fail the Ubuntu resolver restart after the file write. A retry can find the correct
+file and clear the journal without knowing whether the service loaded it. Check the
+manual verification hint and the absence of another privileged operation.
+
+For profile rollback, distinguish a missing startup file from a file containing
+one newline. Model Windows file observations without a Unix mode and use an
+original PowerShell profile without a final newline. On Unix, tighten only the
+mode and check both the original bytes and the tighter mode. Check an edited sibling too.
+
+## 2026-12-20 — Verify the result before discarding recovery evidence
+
+A successful write to one resource does not prove the others are unchanged.
+During a resolver move, save the new rule while the old one is being restored.
+For a two-shell profile, save the first file while the second is written and
+again while recording completion. Keep both backups if an owned block changed.
+A personal line outside the blocks must not prevent completion.
+
+Exercise cleanup retries with the backup already absent. A committed Shell
+launcher still needs its exact replacement. Include a duplicate affected
+receipt behind a matching first entry and a separate unrelated duplicate.
+
+## 2026-12-20 — Bound both migration discovery walks in tests
+
+Selecting a temporary runtime still let migration rewrite a parent project or Workspace.
+Each discovery walk needs its own local file or explicit selection. Put legacy files in a
+synthetic parent and check their original bytes after migration and lock-wait tests.
+Include child processes that retry migration after an overlay switch. A malformed parent
+project can also hide the Workspace diagnostic a negative test should exercise.
+Only cases that actually run outside a project require a project-free ancestor chain.
+For in-project migration tests, verify the local project file before launching the CLI.
+
+## 2026-12-20 — Distinguish absent recovery evidence from failed reads
+
+A dangling journal link produced the same read error as a missing journal.
+Check the directory entry first. For private App files, interrupt the first
+installation before its receipt is saved, then move the key aside. Check with
+and without a cached key and with both resource paths absent. Fingerprinting
+the current file alone cannot detect key loss in all three cases.
+
+Interrupt private removal on each side of the receipt write. Moving the
+manifest aside must preserve the only rollback copy in both cases. Also
+redirect an ordinary App destination's parent to a private file with the
+same content after approval. Recheck ownership before using the hash.
+For Sys, change just the nested receipt version while keeping a valid
+journal and matching resource. Container validation alone missed it.
+
+## 2026-12-20 — Check cleanup and approval at recovery boundaries
+
+An App JSON merge with a durable receipt skipped its approved cleanup and
+left the rollback file behind. Interrupt after saving the receipt, change an
+unrelated JSON key and check both the destination and the rollback path.
+Only committed file creation can skip the resource handler entirely.
+
+After a key-only rollback, unrelated edits prevent a whole-file match. Fail removal of
+the journal *after* successful backup cleanup. Fresh review must recognize the restored
+subset while preserving later edits to unrelated keys.
+
+Sys recovery accepted changed evidence after waiting for the privileged
+lock because the receipt and resource still allowed rollback. Edit only a
+comment in the journal or manifest during the wait. The original approval
+must fail, and fresh review must still permit recovery.
+
+App, Shell and Sys could use a different journal or manifest after final review.
+Even with an unchanged journal, rereading receipts could turn a decision to
+keep an installed file into a removal. Change a comment in either file
+during locked review and verify that both survive until fresh approval.
+For managed JSON, an autosave after locked review could turn backup cleanup into a
+destination rewrite. Two later reads could agree with each other while differing from
+the approved observation. Exercise edits both after locked review and after execution
+assessment. For private files, also check changes to the target or rollback copy after
+assessment. Verify that recovery preserves the edit and the journal.
+
+A sync tool can repopulate a missing Copy destination between review and cleanup.
+Exercise this with and without a backup. For a two-file profile, interrupt rollback
+after restoring the first file. On retry, distinguish cleanup of its backup from rollback
+of the second file. Saving an older editor buffer must invalidate that cleanup approval
+even when a different file in the same action still needs a write.
+
+A receipt repair is another interruption point. Simulate a user saving the destination
+or backup during the manifest write. The repaired receipt may remain, but recovery must
+stop before moving files and keep both the new data and rollback evidence. Compare
+recovery permissions with the actual moves and removals. Forward installation and
+uninstall permissions can describe the opposite direction.
+
+Also save a file in the gap between two moves, and restore an already cleaned
+profile backup while its sibling is being removed. Approval must cover each
+individual change. A second, fallible existence probe after checking a staged
+snapshot once allowed cleanup to skip the stage and still discard the journal.
+Use the verified tree inventory to decide whether to remove it. Interrupt the
+next rename to verify that the retry drops only the stage removal permission.
+
+For Shell category removal, combine a rendered command and a plain one.
+Restoring the first receipt before checking the shared snapshot made an empty
+manifest look partially restored. A genuinely partial manifest must still block.
+
+## 2026-12-20 — Check the path the transfer tool receives
+
+A literal upload destination containing brackets passed both path checks, then
+the remote shell expanded it to the held lock. Test the shell boundary with
+local rsync peers. Also merge a directory containing nested locks and an ordinary
+`bun.lock`. Check both transferred bytes and contention on the original lock path.
+Test the lock directory as a receiving root too, since child filters never see it.
+For SCP uploads, a wildcard matching just one file still leaves the receiver
+unable to check the child for links. Assert that the copy tool never starts.
+The POSIX receiver cannot assume a backslash separates Windows path components.
+Suggest forward slashes for Windows sources and keep the same basename check on both sides.
+
+## 2026-12-20 — Recheck both the selected copy and the startup edits
+
+An unchanged program and lock can outlive the setting that selected a second
+copy. Let uninstall clear that setting while upgrade waits, then check that
+upgrade stops before release discovery. For startup cleanup, queue publication
+behind a busy worker. Change the account lock and the original file separately.
+Cancelling the waiter must leave the locks with the worker until it finishes.
+
+## 2026-12-20 — Isolate directory replacement from lock replacement
+
+After Git reset or binary copy, a final configuration check can report failure
+after the wrong mirror was cleaned or another installation received a receipt.
+Check the intermediate artifacts too. To exercise the directory check alone,
+put identical settings at the old path and move the original locked file there.
+On Windows, redirect a junction instead of renaming a parent with open
+descendants. Check that the alias reached the replacement and that the
+operation rejected the intended identity. In a separate case, replace only
+the lock. Queue the receipt behind a busy worker to exercise its own
+publication check.
+
+For self-upgrade, replace the lock during the staged version probe. The
+original program must keep its identity and receipt. Repeat after moving it
+to the backup path. Rollback and cleanup also need the installation lock,
+so preserve the backup for inspection when that lock has changed.
+
+## 2026-12-20 — Exercise both sides of a mirror switch
+
+A blocked configuration lock can stop a rebind before the clone. This does
+not exercise rollback. Introduce the failure after publication, then check
+the original checkout, local edits and journal retirement. Losing the App
+lock at the same point must leave the journal and both checkouts for a new
+owner. Check the same condition after the link has been saved. Separately stop
+the writer there and try proxy edits and self-installation before offline
+recovery. Even a legitimate change to an unrelated user field invalidates
+the switch's original digest.
+
+## 2026-12-20 — Recheck a source before saving its link
+
+An unchanged user file can hide replacement of a manual directory or a changed
+mirror switch record. Checking the record only at retirement reports a conflict
+after the new selection is already on disk. Check source evidence inside the
+guarded save, then assert both the diagnostic and the original user bytes.
+
+## 2026-12-20 — Preflight the lock as an output
+
+An external project can pass destination checks while a dangling `R/overlay`
+link points to the missing `R/config-write.lock`. A regular-file check alone
+accepts that missing path. Apply the runtime output policy to the
+[lock](decisions/0223-runtime-configuration-lock.md) itself before creating it.
+
+## 2026-12-20 — Interrupt migration at each publication
+
+An unchanged schema does not tell which project or Workspace edits reached
+disk. Stop a child process after cache removal and after each file publication.
+Edit a completed file, then retry from a fresh process. Verify that the edit
+survives and the user schema advances only with the final user write.
+For external observations, probe the configuration lock from the service
+fixture and invalidate a Git reference between verification and recovery.
+The [recovery checks](decisions/0222-migration-and-external-observations.md)
+must detect a changed checkout even when its directory identity is unchanged.
+
+Even adding a missing cleanup version can invalidate the configuration digest
+needed to restore a checkout. Run a competing migration after digest capture
+but before journal publication. A journal existence check alone misses this
+interval. Also introduce a switch journal while self-removal waits on the
+final locks. The original selection may still point at a manual overlay.
+
+An external Workspace edit could finish while an App operation held its lock.
+Introduce a recovery journal during each lock wait. The entire batch must stop
+before stale cache removal. With the same runtime and no external edits, check
+that an unrelated journal permits schema migration and one naming the cache
+preserves it.
+
+Validate existing lock files before earlier cleanup actions. On Windows the
+directory entry exposes reparse attributes, but checking the number of hard
+links requires a file handle. Keep the identity check after acquisition too.
+
+## 2026-12-20 — Test lock lifetime with a queued publisher
+
+Cancelling an async save can drop its guard while the blocking writer still
+owns a pending replacement. Occupy the only blocking worker, poll the save
+through submission, then drop the future and its caller's guards. Probe both
+the domain and configuration locks with independent handles before releasing
+the worker. Verify that both become available after the job finishes.
+Also replace the runtime directory under its original name with identical
+configuration bytes. A content comparison alone misses that change.
+See [configuration publication guards](decisions/0221-config-publication-guards.md).
+
+For the same replacement test, load from a search-only directory as a
+non-root user, then restore permissions before swapping directories. This
+catches both an unnecessary directory read requirement and a fallback that
+silently skips identity checks.
+
+On Windows, test the original file's link count before self-uninstall starts
+removing state. The shared replacement code checks it again during backup
+recovery. A test of the replacement alone misses a late failure after cleanup.
+
+## 2026-12-19 — Probe the lock after a rejected replacement
+
+A forced export could replace a locked file while the original handle still held
+its OS lock. Open the destination again and verify that a second acquisition
+fails until the first handle releases it. Also test an absent
+[reserved lock](decisions/0220-reserved-configuration-lock.md) deep in an export
+inventory and verify that no earlier file or directory appeared. Exercise directory
+aliases in both directions. A maintenance writer can reach a lock through a link
+while the competing writer names the physical path directly.
+Also target the directory link itself. Replacing the account's `profile` link
+can hide intact Sys owner records. Resolve the parent and preserve the final
+entry when checking a file replacement.
+Check the same destination through App and managed Sys plans. Their file claims
+matched exact names, so protecting a Sys owner file still allowed a preset to
+occupy its missing parent. Keep a normal Sys initialization as a positive control.
+
+An older Shine version can leave a persistent configuration lock beside a manual
+Overlay Env file. Exporting it as an asset made the destination guard reject an otherwise
+valid export. Test the edit and export together and retain ordinary assets
+such as `bun.lock`.
+
+## 2026-12-19 — Preserve both sides of a renamed TOML field
+
+When [rebinding](decisions/0218-proxy-publication.md) a legacy proxy, moving
+the value from `with` to `mappings` retained its trailing comment but lost
+standalone comments on the key. Carry the key's formatting too. Inside an
+array, `toml_edit` stores a note after a comma on the next value or the array
+ending. Keep the note with its original [source and destination](decisions/0213-proxy-grant-binding.md)
+when the spelling or order changes. Test appending after a commented final
+item with and without a trailing comma.
+
+## 2026-12-19 — Check access as the user running the proxy
+
+An owner can read but cannot execute their own `0645` file even though
+other users have execute permission. Put it before an executable of the
+same name on PATH and check [discovery](decisions/0210-proxy-target-discovery.md)
+as a non-root user. Also remove execute access after installation and check
+that the backend stays idle.
+
+## 2026-12-19 — Interrupt the first visible proxy write
+
+A restart after a complete write misses the gap between creating a hard
+link and removing the staging name. Both names then survive, blocking
+rebind and uninstall. Stop the writer immediately after the first directory
+change that publishes the file. Check [single-link ownership](decisions/0212-proxy-mutation-and-recovery.md)
+before any cleanup can run.
+
+## 2026-12-19 — Put wrappers first when testing proxy dependencies
+
+An inspected target can be safe while Git verification or decryption calls
+the same wrapper again through PATH. Exercise [preparation](decisions/0219-bound-proxy-activation.md)
+with a depth limit and a deadline. Include an age version probe in a cycle
+and check that breaking the cycle restores nested target calls.
+Also put an enabled Git wrapper on PATH for a rejected legacy invocation.
+Checking the overlay just to improve an error once triggered that wrapper's
+own decryption without any recursive dependency.
+
+## 2026-12-19 — Advance a managed branch while the proxy waits to launch
+
+An empty commit moves a branch without changing the symbolic HEAD file,
+local configuration or Env bytes. Hold the configuration lock after discovery,
+wait for the launcher to reacquire the lifecycle lock and advance the branch.
+The old configuration-only comparison let prepared values reach the spawn callback.
+Check the [local reference evidence](decisions/0219-bound-proxy-activation.md)
+without starting Git under either lock. Keep an unchanged control and a second
+branch that differs only by a trailing non-breaking or ideographic space.
+
+## 2026-12-19 — Distinguish literal escapes in a proxy authorization
+
+Escaping controls alone displayed a newline and a literal `\n` identically in
+the [rebind prompt](decisions/0218-proxy-publication.md). Quote the native path
+and escape backslashes there. Compare both names in the same terminal fixture
+and check the recorded paths after confirmation and unchanged files after cancellation.
+
+## 2026-12-19 — Stop the writer between proxy publications
+
+An error return exercises rollback. Killing a writer leaves the last published
+images and releases its locks. Use a fresh reader after each [publication](decisions/0218-proxy-publication.md)
+and include a rebind with unchanged mappings. Check the mixed Windows group
+after each replacement and after the last replacement before the receipt commits.
+A missing old companion cannot authorize claiming a newly appeared historical file.
+
+## 2026-12-19 — Vary the caller of a Windows proxy
+
+For [bound launchers](decisions/0217-proxy-launch-protocol.md), put a different
+`shine.exe` in the project and keep the intended program on PATH. Check a
+Unicode runtime under code pages 437, 936 and 65001, including the caller's
+code page after return. In PowerShell pass a trailing backslash, a trailing
+LF and a backslash immediately before LF as separate arguments.
+
+## 2026-12-19 — Test the old launcher with only the manifest replaced
+
+2.14.2 still used the target embedded in the old launcher and decrypted
+the old user mapping. Check both orders of a partial publication with a
+fresh process. Include a literal `--target` in the caller's arguments and
+count both tool calls and target starts. See the [launcher decision](decisions/0217-proxy-launch-protocol.md).
+
+## 2026-12-18 — Check mixed proxy batches in decryption order
+
+An installed age executable can still be too old. Put GPG first and an age
+value or age-selected hybrid value last. With a valid identity and an old
+age version, expect only the version probe. With an unresolved identity,
+expect an empty tool log. Reverse the order and remove execute permission
+from the only GPG file on PATH. Checking file existence alone let age
+decrypt before the GPG failure. Repeat with a hybrid value and no preference.
+Counting the same file as a candidate hid the sole usable age backend.
+For ambiguous hybrid choices, provide a working
+interactive chooser as a control so test-runner pipes cannot hide a prompt.
+
+## 2026-12-18 — Select the proxy scope before preferring ciphertext
+
+The merged Env can choose a user's encrypted token over the project's plaintext
+token while taking the project's URL. Exercise [proxy selection](decisions/0216-proxy-value-selection.md)
+with a matching grant so the legacy pause cannot mask the result. Keep the
+same inputs as a control for explicit `--with`, which still prefers ciphertext
+across layers.
+
+## 2026-12-18 — Check project-only proxy names on Windows
+
+With no user rule, listing took the spelling from the project restriction.
+A single `DEMO` disable then appeared to collide with the installed `demo` launcher,
+even though the wrapper could pass through. Test both project formats against the
+unique receipt spelling, plus real case duplicates and companion collisions.
+Keep the exact command spelling when repairing a 2.14.2 project disable.
+
+## 2026-12-18 — Observe both proxy locks at the point of use
+
+Loading rules in dispatch could reject a temporary file state before the installer
+released its locks. Hold the configuration lock, wait for an independently observed
+lifecycle lock and finish publishing the fixture before releasing the writer.
+For toggles, change the user rule during the same wait and require a retry.
+Probe both locks during preparation, at spawn and while the child waits on stdin.
+The child can signal before the parent returns from spawn. Retry lock acquisition
+with a deadline and confirm the proxy is still running before closing stdin.
+
+Replacing the target with a FIFO during preparation exposed a blocking path open
+in the final identity comparison. Both locks were already held. Compare the
+handles used to inspect the target and launchers. Run the FIFO test in a separate
+process so the timeout still works if the synchronous open stalls the executor.
+
+## 2026-12-18 — Reject hybrid proxy rules before legacy pass-through
+
+A reader requiring only `with` could ignore a second set of mappings and its grant ID.
+The disabled legacy path then launched the target. Test a single mixed rule separately
+from two valid commands using different formats. Keep a project disable in the
+mismatch tests so a restriction cannot stand in for the user grant.
+Pair an enabled legacy rule with a bound receipt and a broken Env sidecar.
+Checking only the rule format let the sidecar error hide the recovery advice.
+For receipts without a rule, validate the command before listing it. Escaping
+control characters alone still prints arbitrary text from an invalid key.
+Use the Windows launcher check here too. A trailing dot passes the bare name
+check but makes the launcher name ambiguous on Windows.
+
+## 2026-12-18 — Check the state left by a failed proxy write
+
+An error from Windows replacement can leave the original at a different path.
+Exercise both partial failure and a new owner at the destination before recovery.
+After successful publication, a changed backup must survive and the published file
+must still enter rollback. If removing a verified staging file fails, report its
+escaped path alongside the original error so the user can protect the remaining data.
+For directory sync failures, inject the error before recording the member as
+published. A fault after bookkeeping cannot exercise the published-error branch.
+Also switch directories between two self-removal commands. A per-command directory
+capture alone can accept the replacement runtime.
+
+## 2026-12-18 — Test proxy approval waits and errors after publication
+
+Holding the proxy locks through confirmation blocked other commands. Releasing them
+requires rechecking the rule and receipt as well as the launchers. Try taking both
+locks during confirmation and changing one input at a time. Fail each removal step
+before and after it becomes visible. A restored launcher must never replace a file
+that appeared after deletion. A concurrent mode change alone also blocks restoration.
+
+## 2026-12-18 — Check the directory that owns a proxy launcher
+
+Two old installations for the same target produced identical launchers. Redirecting
+one runtime's `bin` to the other before review passed both byte checks and subsequent
+path rechecks. Test redirection both before planning and after capture of the paths.
+Keep a positive control where only the selected runtime root is an alias.
+
+Resolving a launcher can restore the spelling `Bin` while resolving its parent as
+an output leaves the final component `bin` unchanged. Test on the volume's own
+case rules. When both names exist separately, preserve the unrelated directory.
+
+## 2026-12-18 — Preserve proxy edits even when the marker survives
+
+Appending a local setting kept the marker intact, so ordinary uninstall could delete
+a file that self removal preserved. Exercise the same edited member through reinstall,
+both removal paths and preview. Include an exact copy without a receipt and a Windows
+set whose members match different template generations.
+
+## 2026-12-18 — Test proxy discovery and pass-through separately
+
+A second installation could record the first installation's wrapper as its target.
+Even a disabled rule then forwarded into the other runtime. Put a real generated wrapper
+before the executable on PATH, then separately redirect an already installed target to
+that wrapper. Check the recorded path and child output. An executable link to a normal
+dispatcher must still receive the original command name.
+
+On Windows, populate both `probe` and `probe.exe` in one PATH directory. A successful
+check of the former can still launch the latter. Add the sibling during the configuration
+reload as well as before the invocation so both target checks are exercised.
+
+## 2026-12-18 — Check environment sources before selecting a file backend
+
+A valid hybrid file in `env run` triggered `age --version` before a truncated environment
+envelope failed. With both tools available, backend selection also masked an unsealed
+declaration or a missing set of environment files. Check the same captured sources
+used for compilation. A nonempty list needs at least one present layer, which may
+contain only plaintext. File-only Workspaces can omit the list. Count the candidate
+probe separately from the version checks for individual encrypt and decrypt operations.
+
+## 2026-12-18 — Keep unknown backend values out of diagnostics
+
+Trimming and lowercasing a backend name preserved embedded control bytes from both
+CLI and TOML inputs. Report the fixed choices. For an exact stderr comparison,
+clear inherited `FORCE_COLOR` and `CLICOLOR_FORCE` as well as setting `NO_COLOR`
+so the CLI's own styling cannot mask the source of an escape sequence.
+
+## 2026-12-18 — Isolate inherited test probe controls
+
+An isolated Shine home still let the Bun probe overwrite a parent's marker and the age
+probe reject a valid fixture identity. Clear optional controls on the fixture command
+before each test supplies its own. Inject sentinel paths through a child test process
+to avoid changing parallel tests. Use a directory for the ready marker so a leaked
+rename fails before the probe enters its wait loop.
+
+## 2026-12-18 — Keep caller identity history separate from Workspace defaults
+
+Running from a nested project without `--with` skipped confirmation when that project
+had cleared the identity list. Check the caller's historical selection even when the
+parent Workspace supplies all values. The [terminal regression](../../tests/cli_dispatch.rs)
+also changes the nearest project while the prompt is open.
+
+## 2026-12-18 — Check the original temp path before file-group locking
+
+Canonicalizing `R/overlay/../temp` first allowed locking and ciphertext replacement.
+Readback then rejected the original path. Apply the same mirror check before locking
+and keep the [directory binding](../../cli/src/env/workspace/file_groups/filesystem.rs)
+through publication so a redirected alias also stops the write.
+
+## 2026-12-18 — Change inherited recipients without touching sources
+
+An ordinary cache hit survived a change of project recipients because its key covered
+only Workspace and source inputs. A failed hit could also unlock the sources again.
+The [cache regressions](../../tests/workspace_secret_files.rs) hold those inputs fixed,
+inspect backend calls and relabel an old ciphertext under a new outer context. Also
+pause both source decryption and cache encryption to check the old destination survives
+a stale update. Successful child output alone cannot establish which cache was used.
+On a failed hit, a directory link can point elsewhere by the time the backend returns.
+Keep the resolved lookup path for the recovery message.
+
+## 2026-12-18 — Recheck seal inputs after the last external command
+
+A recipient change during encryption left both the Workspace and source bytes intact.
+Even after private staging, Git inspection could delay publication past a Workspace edit.
+The [seal regressions](../../tests/workspace_secret_files.rs) pause both the crypto tool
+and the final Git inspection. A same-length edit of the private stage preserved its file
+identity and overwrote valid ciphertext. A later substitution could even decrypt to
+the same plaintext. Compare the generated bytes at both boundaries. Keep cancellation
+points between publications so an interrupt during one Git check can stop the next file.
+
+## 2026-12-18 — Keep explicit identity review interruptible
+
+Moving the synchronous `--with` prompt into file-group preparation blocked the cancellation
+branch of the same Tokio select. On a Unix PTY the command still held path locks after
+SIGINT. Review the explicit selection before installing the preparation handlers and reuse
+the reviewed configuration. The [PTY regression](../../tests/cli_dispatch.rs) interrupts at
+the prompt, checks that no crypto backend ran and retries the same file group.
+
+## 2026-12-18 — Check the recipient on a Workspace cache miss
+
+Selecting a different Workspace changed the source files and personal preference but
+left the caller project's defaults in place. A successful child process hid the wrong
+cache recipient. The [cross-project tests](../../tests/workspace_secret_files.rs)
+check the actual recipient arguments for ordinary seal, file groups and a fresh cache,
+and the child value for an explicit caller mapping. A directory alias or `..` in the
+definition path can also send a lexical ancestor search back into the caller project.
+
+## 2026-12-18 — Preflight the last old payload before sealing the first source
+
+With the system temp directory inside the mirror, ordinary seal could rewrite a plain
+source and probe recipients before a later decrypt failed. A malformed hybrid envelope
+in the last source caused the same partial write. Validate the stored tag and structure
+independently of the selected output backend. Missing recipients could also trigger an
+unnecessary decrypt. The [seal regressions](../../tests/env_configuration.rs) distinguish
+empty output from a successful hybrid probe and from an actual key wrap. A wrapper length
+check at final encoding alone cannot protect the earlier probe.
+
+## 2026-12-18 — Check age output before adding the tag
+
+A synthetic age process consumed stdin and exited successfully without writing ciphertext.
+Adding the tag turned an empty result into a nonempty `age:` string that replaced an existing
+secret. Reject empty bytes in the adapter. Exercise both saving and printing in the
+[CLI regressions](../../tests/env_configuration.rs), and search both output streams for
+plaintext markers as raw bytes. Debug formatting can render non-UTF-8 output as numbers.
+
+## 2026-12-17 — A merged Env value can reach project recipients
+
+A project write selected the correct output but read a user-only key from the merged map.
+The [directed encryption regressions](../../tests/env_configuration.rs) check the bytes and
+recipients together. Include an implicit project target and an equal-value project override.
+Check for zero version probes on rejection, since a failed tool invocation can mask a bad lookup.
+
+## 2026-12-17 — Recheck a Broker batch after release approval
+
+The implicit default identity can appear or disappear during an SSH session.
+Per-item checks caught the change only after an earlier GPG item had already
+run. Exercise both direct and Workspace requests with GPG first, and verify
+zero backend calls on a changed selection. Keep a GPG-only request as a control.
+
+## 2026-12-17 — Check the temporary path before automatic hybrid selection
+
+The Workspace cache and file Broker can choose a backend before decrypting a
+single item. Checking the path only when staging the wrapped key let the age
+version probe run with a temporary directory inside a managed mirror. Plan the
+temporary destination before the batch probe and check it again for each actual
+decrypt. A regression needs a usable identity and an age probe that records
+version checks as well as decryptions.
+
+## 2026-12-17 — Recover a paired phone without replacing concurrent identity edits
+
+An invalid edit can block reload after pairing. Even a valid reload can go stale
+while Shine waits for the save lock. The snapshot check protects the file, but
+copying a suggested replacement array could still discard another writer's identity.
+Offer only the validated stub path as a TOML string to append if missing. Suppress
+the generic retry advice because pairing already succeeded.
+
+## 2026-12-17 — Preserve the default identity when pairing a phone
+
+Blank entries in either user identity setting still allow the default file during
+decryption. Checking the raw list length before appending a phone stub dropped that
+file from the next selection. Use the same explicit path resolution for both operations.
+Check the saved list with blank entries and with a missing explicit path, which must
+never enable the default.
+
+## 2026-12-17 — Swap the runtime while a second lock is held
+
+Keep the preset source outside two identical runtime directories. Hold the second
+directory's lock and the admin lock, then probe the first directory's lifecycle lock.
+Redirect an alias, exchange directories at the same path, or replace one lock entry.
+Check both installations, the destination and the launch probe. A stale operation
+could write the second manifest even after a file failed. Also swap directories
+while a synthetic decryptor waits. Exercise ordinary Bun separately from transformed
+Live Bun. Snapshot templates still use the ordinary path, and a script in a replacement
+directory could receive the first installation's values. Test both `current/..`
+and `clean/../current`. Redirecting only `current` can leave the resolved
+`--config-dir` unchanged while the script moves to another installation. Recreating
+the equivalent alias and atomically refreshing the script in place must still work.
+See [ADR 0206](decisions/0206-runtime-directory-and-held-locks.md).
+
+## 2026-12-17 — Check both sides of Live publication
+
+Holding the admin lock and observing the Shell lock proves that user inputs were
+loaded. Change a missing sidecar there and check that the invocation stops. A plain
+lock acquisition alone does not recheck the configuration. After publication, block a
+synthetic decryptor and let a second project finish. Fail the first invocation and
+check the second output and timestamp. Include equal bytes with changed permissions
+([ADR 0205](decisions/0205-shared-live-rendering.md)).
+
+A Snapshot launcher kept its original receipt while a new Live command replaced the
+shared script it actually executed. Check consumer compatibility before deployment,
+including before the first write after a lock wait. A raw command with the same
+`rendered_path` does not consume that file. Test actual launch output for both commands.
+Remove the old command from the incoming catalog as well as the receipt file when
+testing a legacy launcher. It can still point at the rendered file.
+
+A replacement list omits consumers whose rendered bytes are current. Compare all
+selected transform lists during planning, even when no write is planned. Otherwise
+two aliases can disagree at launch or take turns replacing the same output on upgrade.
+
+Windows in-memory launcher probes reported a Unix mode absent from both real files
+and reconstructed resources. Compare platform-relevant evidence so a matching
+PowerShell and CMD pair can reach the approved update and recovery checks.
+
+## 2026-12-17 — Vary the PowerShell location and script encoding
+
+Starting PowerShell inside the test project masks a missing child working directory.
+Start in another directory, use `Set-Location`, and check the child's cwd and nested
+project selection. Exercise accented and Chinese installation paths. Check the script
+bytes as well as the command output. Windows PowerShell 5.1 can interpret BOM-less
+UTF-8 as ANSI. Preserve earlier launcher hashes during a format change
+([ADR 0204](decisions/0204-shell-runtime-binding.md)).
+
+## 2026-12-16 — Run launchers with another installation selected
+
+A project override can hide selection of the wrong user store. Run the same Bun launcher
+from a project and a directory with no project value. For empty declarations, have the
+child call `shine env get` and count launches separately. Use a custom directory named
+`.shine` for Native Live and source it under both Bash and Zsh with unset-variable checks
+enabled. A shell-specific variable can be absent in the other shell. See
+[ADR 0204](decisions/0204-shell-runtime-binding.md).
+
+## 2026-12-16 — Check the old command during a blocked upgrade
+
+A receiptless link switched before the snapshot lock wait. Editing user Env during the
+wait correctly stopped the upgrade but left the command dangling. Check the link while
+blocked, after rejection and after recovery. Mix a receiptless link with a new command
+in an ordinary category install. Publishing only the new receipt can strand the snapshot
+and profile between two recoverable states. Repeat with a Live command gaining a transform
+and a Snapshot link redirected after installation. A repair can have the same receipt
+on both sides, so interrupt both marker publication and rollback cleanup.
+
+Change only the second command’s metadata in a shared category. A first command may
+advance its sibling’s inventory digest without changing the sibling source. Check the
+exact committed transition before accepting the new digest.
+
+Also exercise final self removal when changing the manifest schema. Hashing an empty in-memory manifest disagreed with the compatible
+version written by the transaction. See [ADR 0203](decisions/0203-shell-launcher-compatibility.md).
+
+## 2026-12-16 — Vary which upgrade domain writes first
+
+Changing the App destination while Shell waited for its lock let Shell publish before
+App rejected the batch. When only Sys needed work, changing the already checked App
+receipt during the Sys lock wait had the same effect. Exercise both orders and a late
+Sys failure after Shell and App actually changed. Compare outputs and receipts separately
+from the exit status. Also change a second resource of the active domain during
+the privileged lock wait. Checking only other domains let App and Sys commit their first
+file and Shell overwrite an edited output. Then stall a third operation after two commits
+to catch false rejections of the operation's own writes. See [ADR 0202](decisions/0202-first-action-upgrade-batch.md).
+
+## 2026-12-16 — Exercise both lock waits with prepared inputs
+
+Holding the Shell lock exposed a stale helper in the immutable runtime snapshot.
+Holding the privileged lock while App already held its lifecycle lock allowed an
+install after a user Env file appeared. Test these waits separately. Check the
+destination and journal as well as the return value. A refresh can report a failed
+file and continue with the next one.
+
+Also nest the runtime and a project in the external checkout. Hashing every
+checkout file rejected the first lock creation and the App receipt saved by an
+earlier upgrade domain. Test the exit status even if the desired file was written.
+Keep same-named files inside categories in the digest. Deny read access to
+an unrelated project file too. Filtering after opening it still blocks installation.
+See [ADR 0201](decisions/0201-lifecycle-inputs-after-lock-waits.md).
+
+## 2026-12-16 — Resolve both sides of a Shell snapshot dependency
+
+With `SHINE_CONFIG_DIR=../../state`, collapsing parent components in only the
+launcher target hid an installed sibling during code review and cleanup. A lexical
+collapse on both sides can still misidentify an external script when a directory
+alias precedes `..`. Test both directions on a real filesystem. While waiting for
+the lock, retarget an alias without editing the launcher, including a switch
+between scripts in the same snapshot.
+
+## 2026-12-16 — Test the selected command when only a helper changes
+
+A test that pre-grants the selected command can miss a gap in shared code review.
+Start with only old grants, then grant only the unselected sibling. Check the code
+boundaries and try automatic confirmation before testing the positive path.
+
+Keep a valid inventory receipt for A and drop only B's receipt. Leave B's launcher
+in place. Verify B still requires authorization, then remove A and check both the
+tree and the reported effects. On Windows test a lone CMD shim as well as a mixed
+pair. A conflict prevents ownership without ruling out a dependency.
+
+A category can finish publishing its tree before the last command saves its receipt.
+Fail that later write, retry through the CLI and check the resulting receipts and
+summary before removing the first command.
+
+## 2026-12-16 — Test the first visible mode
+
+A post-publication chmod left a rendered file readable under umask 022 and outside
+the recovery journal's expected mode. Inspect the stage and interrupt immediately
+after publication. Verify recovery for both a new file and a replacement.
+
+## 2026-12-16 — Identity selection can fail before a prompt
+
+Windows cache fallback relied on a stored prompt result, which did not exist for
+an invalid drive-relative path. Classify the error itself and check the backend
+and child logs with a matching age cache and a valid GPG source.
+
+## 2026-12-16 — Remove the writer before testing the other consumer
+
+A reviewed helper update for Shell command A left B with only the previous inventory
+digest. Removing A removed the sole current proof of ownership. Test upgrading B after
+removing A, including rollback of the first update. Keep the inventory transition
+separate from any change to B's own command source or trust.
+
+## 2026-12-16 — Review the whole selection before the first backend call
+
+A GPG file in a file group was decrypted before the command encountered a Workspace
+source requiring age identity review. Checking only the individual decrypt call was too
+late. Capture and inspect selections across groups before decryption. Test with different
+backends and assert an empty tool log on refusal, including version probes.
+
+## 2026-12-16 — Retiring a source can also remove a restriction
+
+An old project catalog can mark a key sensitive even when its name and user metadata
+look harmless. Dropping the catalog and displaying the user values can reveal that key.
+Test a custom key with conflicting catalogs and with a missing old directory. Keep
+redaction independent of the old directory's availability. Creating a new project must
+also avoid writing a historical source selector that triggers this protection.
+
+## 2026-12-16 — Recheck sources at the next destructive boundary
+
+A pull that waited behind another lifecycle operation could still clean a deselected
+mirror. Verify the saved input after waiting, staging and fetching. A detached mirror
+reused as an external directory can also carry development trust across repositories.
+Resolve parent aliases and keep reserved paths out of local development enrollment.
+Test recovery after selecting a previous cache or installed tree as an external source.
+The journal can describe the expected bytes without authorizing that new use.
+
+## 2026-12-16 — Kill the switching process between publications
+
+An error-return test runs rollback code that a killed process never reaches. After
+publishing a new mirror with the old link still saved, an offline pull could leave
+the new checkout visible and the previous one stranded. Kill a child at each
+rename and config boundary, take the old remote offline and check local edits
+after restart. A competing directory must survive a failed recovery unchanged.
+
+## 2026-12-16 — A managed checkout keeps its path across source changes
+
+A development grant scoped to the overlay directory could follow a replacement
+repository. Compare the configured selector, Git origin and synchronized commit
+before deriving trust. Test branch changes with byte-identical repositories,
+failed relinks and ordinary edits separately. On Windows, release staging handles
+before directory moves and compare file identities again after publication.
+
+## 2026-12-16 — Check the next operation before adopting an existing script
+
+An ordinary install could turn a byte-identical file from an old checkout into a
+receipted Shell script that uninstall would then delete. Test install through
+uninstall, including equal bytes, partial category removal and an added sibling.
+A helper created by a previous install needs its own proof for upgrade. An equal
+file found on disk must never acquire that proof merely by being present.
+
+## 2026-12-16 — Check where a delegated operation writes
+
+An up-to-date local clone still wrote `FETCH_HEAD` inside the mirror through
+`--separate-git-dir`. Check worktree and shared Git metadata before status and
+pull. Test SSH transfers on the receiving side in both directions, including an
+omitted destination. Confirm that a rejected download never reaches the copy tool.
+
+Switching the mirror link while reading an asset let export replace the old file.
+Recheck after staging, and distinguish a safe entry replacement from an in-place
+write through a hard link. An owned App destination shared with a mirror file
+changed both names on forced overwrite.
+
+## 2026-12-16 — Check program ownership and mirror location independently
+
+A self-installed program kept the same receipt, file identity and digest when an
+inactive mirror became a link to its directory. Uninstall still removed the program.
+Test both directions of redirection and check the config, receipt and domain locks
+after refusal. Move the program out manually and verify that a retry can retire the
+stale receipt without writing to the mirror. Change a directory link from a staged
+version probe to exercise the final upgrade check.
+
+## 2026-12-16 — Inspect transient files before their owners exit
+
+A clean directory after exit can hide writes. Redirect `R/run` or the system temp
+directory into the mirror and assert that the SSH or decryption stub never starts.
+Check the reverse direction too. Pointing `R/overlay` to the parent of `R` once let
+`task save` create both its lock and registry. Check for locks even on a no-op Trust
+revocation or a missing Broker policy. Keep list operations available.
+
+On Linux, unlinking a staged file and immediately recreating it under the same name
+reused the inode and cleanup removed the replacement. Keep a file handle open through
+the identity check. A rename-only test misses this case because the old inode stays live.
+
+## 2026-12-16 — Change the directory binding while keeping recovery bytes intact
+
+A Shell launcher could pass review through a redirected bin directory, and App
+recovery could take a lock before rejecting a redirected backup parent. Test the
+redirect before execution and during a lock wait. Also point the mirror at the
+existing private file directory so all fingerprints still match. Verify that
+refusal preserves the journal and rollback, then restore the binding and recover.
+For in-place writes test a final symlink separately from a parent alias.
+
+## 2026-12-15 — Test the last write destination before any earlier side effect
+
+A workspace with a writable first source and a mirror-resident second source exposed
+partial sealing. Check the complete selection before creating a lock. For file groups,
+point the process temp directory at the mirror as a separate case. For state migration,
+seed an old update cache and a valid global edit alongside the blocked workspace.
+Verify that all three survive and that dry-run remains available.
+
+## 2026-12-15 — Check each output component and keep recovery writes available
+
+Windows path normalization can erase `file/..` before the resolver notices the file.
+Anchor first, then inspect components in order. Test both force modes and report formats.
+On Unix a dangling mirror link must reserve its missing destination while still allowing
+a user to disable a proxy. Test a backup alias independently of the migration source.
+
+## 2026-12-15 — Test writes inside an inactive mirror and preserve pre-existing clone paths
+
+With no Git setting, a project under `R/overlay/sub` accepted an Env edit and gained a lock.
+Check the destination for every scope before starting a backend. Keep a global edit from the
+same cwd as a positive control. A failed first clone also deleted a user's file under the old
+fixed staging name. Seed that directory before testing both successful and failed clones.
+
+## 2026-12-15 — Check mixed completion candidates with a broken source
+
+Receipt-only update completion survived an invalid mirror while uninstall returned early.
+Exercise both top-level and domain uninstall with the same broken source. Keep private App
+receipt permission checks and verify that install offers no fallback source candidates.
+
+## 2026-12-15 — Test directory access and receipt type during completion
+
+An overlay passed metadata checks but denied enumeration, exposing shadowed base commands.
+Test the root and individual subdirectories with a different command in each layer.
+Opening an ordinary installation manifest backed by a FIFO also stalled Tab. Exercise each
+domain without a writer and verify that other readable receipts still contribute candidates.
+
+## 2026-12-15 — Recheck what a command can release or remove after a view change
+
+A project marker alone changed catalog redaction. Test a sensitive key in the user base,
+not only a manual overlay. A Broker session without mappings can still serve file and
+Workspace requests. Check identity overrides before opening it. Test whole-domain uninstall
+in a former external preset directory without receipts. For export, change a destination
+alias while the initializer waits, including when no competing config was published.
+
+## 2026-12-15 — Test optional inputs at the command boundary
+
+A schema warning reopened user settings after registry-only dispatch. An unconditional
+project read stopped disabled proxy passthrough, and Workspace previews read Env files
+they never used. Test each operation with unrelated inputs broken and a positive control
+that still needs those inputs. For discovery, place a valid parent above a directory or
+dangling link at the nearest marker. An `is_file` filter silently selected the parent.
+
+## 2026-12-15 — Check mirror presence and export destinations independently
+
+A dangling checkout link passed an existence check as missing, exposing lower Env values.
+Inspect the entry itself and test checkout creation between load, preflight and commit.
+A separate export test must target the mirror's parent with an `overlay/` file in the source.
+Checking just the destination root missed that write, even though direct writes were blocked.
+
+## 2026-12-15 — Verify source selection independently of cwd
+
+An empty project marker used to select Embedded in tests with explicit state. That
+fixture hid a different catalog outside the project. Use a temporary implicit home
+for Embedded, explicit state for an empty external tree, and exercise both with a
+broken marker. Check `SHINE_PRESETS` across task cwd changes as a separate case.
+
+## 2026-12-15 — Keep duplicate proxy rules visible until authorization
+
+Project merging retained the last mapping while a toggle edited the first. A successful
+disable could therefore leave injection enabled. Check both orders and repeated equal
+entries before merging. During backend waits, a project can introduce a new disable even
+if no project input existed at review. Rediscover the project before launching the child.
+Installation and removal could still replace or delete every match. Test the locked
+editor with a complete launcher set, both TOML representations and Windows case variants.
+After manual repair, replace the mapping and verify the disabled switch survives.
+
+## 2026-12-15 — Recheck configuration after acquiring the domain lock
+
+A new Env file could appear while Shell waited for its lock after CLI prevalidation.
+Hold the Shell or Sys lock and observe the App lock before changing the input. Check
+the failure before any receipt write. For self uninstall, apply the expected proxy
+rule removals to the original snapshot before comparing it with the next review.
+Otherwise legitimate proxy removal can interrupt the remaining Shell cleanup.
+
+## 2026-12-15 — Test encryption inputs separately from the output path
+
+A global destination still let the cwd project select both the plaintext and recipients.
+Use distinct same-name inputs and have a fake backend check stdin and recipients. Also
+assert zero backend calls for a key defined only in the other scope.
+
+## 2026-12-15 — Keep a broken project boundary in place
+
+With a directory named `shine.config.toml` below a valid project, `env get` returned the
+parent's value. `Path::is_file` also hides failed metadata lookups. Continue walking only
+on confirmed absence. Test with a distinct parent value and completion candidate, and
+check that failed writes and migration leave the tree intact.
+
+## 2026-12-15 — Bind overrides before changing cwd and limit implicit Git discovery
+
+Exercise relative overrides with same-name alternatives after a task changes cwd. Trimming
+an absolute path derived from `.` can select a sibling when the cwd ends in whitespace.
+Lossy home expansion and error-tolerant completion parsing can also select other registries.
+Test real completions with native operands and seed the release cache for task save/info.
+
+A clean parent checkout can be fast-forwarded even when it ignores the whole runtime.
+A borrowed gitfile can make Git report the expected root while sharing the parent's index.
+Check the metadata binding and retain a real linked worktree as a positive control.
+
 ## 2026-12-14 — Test upgrade grouping with transformed Shell commands
 
 Changing a template input produced a separate `shell_rendered_replace_transaction` step.
@@ -145,7 +1190,7 @@ Use the pipeline status to distinguish valid empty files from failed or partial 
 ## 2026-12-12 — Serialize first-run configuration creation
 
 Concurrent `shell list` processes treated another process's first save as a stale edit.
-After observing a missing global config, recheck under the target lock. Prepare runtime
+After observing a missing global config, recheck under the runtime configuration lock. Prepare runtime
 directories before publishing defaults so a blocked directory leaves no new config.
 If another writer wins, reload its settings and resolve project overrides, preset paths and
 environment layers again. Ordinary edits still require the original snapshot.
@@ -285,7 +1330,12 @@ both directories to resolve successfully to the same path.
 ## 2026-12-06 — Self-installation and release validation
 
 Unix file modes include the file type. Pass only the source access bits to privileged
-`install -m`. Probe the staged release before moving the running binary. Falling back to
+`install -m`. A successful copy of a `0700` or `0550` program can replace a working binary
+with a root-owned file the caller cannot read to [record its receipt](../../cli/src/self_install/receipt.rs).
+Reject unsuitable modes before elevation and recheck before copying. Test with an existing
+destination and compare its contents, ownership, receipt and configuration even on failure.
+
+Probe the staged release before moving the running binary. Falling back to
 the release tag could report success for an unlaunchable program and copy it to the configured destination.
 Keep environment sidecar parsing out of both binary commands so a malformed project or
 global sidecar cannot block program maintenance.
@@ -339,7 +1389,7 @@ totals, distinguish cache and hook work by its effects. An ordinary source can b
 
 Bash and Zsh generate different completion code at the same managed profile path. Compare
 the complete file against the renderers for that filename using the installed command set.
-Resolve each recorded `self_install_dest` setting relative to its own configuration file.
+Resolve the user `self_install_dest` relative to its configuration file. Leave legacy project settings intact.
 Compare directory entries so a separate symlink to the installed executable keeps its setting.
 
 ## 2026-12-02 — Select the snapshot write path before checking for changes
@@ -452,7 +1502,7 @@ the normalized key, since two Unix names can normalize to one entry before migra
 
 ## 2026-11-30 — Bind create-only writes and overlay reads to their original selection
 
-Project initialization can race another creator after ancestor discovery. Hold the target lock and
+Project initialization can race another creator after ancestor discovery. Hold the runtime configuration lock and
 publish a complete private project file with create-only semantics. Ordinary configuration saves
 use atomic replacement, including the first global save on filesystems without hard links.
 During export, keep the selected overlay directory open through enumeration and reads. An
@@ -772,10 +1822,13 @@ a previously captured function so removing one false blocker cannot hide the oth
 
 - **Symptom**: Windows CI rejected POSIX file-release workspaces as non-absolute paths, breaking
   local authorization of Linux requests before policy matching.
-- **Rule**: validate slash-rooted POSIX paths independently of the broker host's native absolute
-  path rule; retain native Windows paths for local App decryption and reject traversal.
-- **Coverage**: `file_release_workspace_paths_support_posix_peers_on_every_host` and the file broker
-  authorization/inspection tests run in the native Windows CI matrix.
+- **Rule**: recognize slash-rooted POSIX paths even on Windows. File releases reject traversal.
+  Environment bindings compare exact strings. Rejecting a previously valid native binding
+  containing `..` on reload would block the whole policy file, including unrelated entries.
+- **Coverage**: check file release and environment policy creation and reload on Windows.
+  Change only the remote path and require refusal, then restore it and verify delivery.
+  See [file requests](../../core/src/runtime/secret_files.rs) and
+  [environment policies](../../cli/src/env/broker/tests.rs).
 
 ## 2026-10-30 — Secret recovery and ownership must retain filesystem identity
 
@@ -4179,12 +5232,17 @@ local rule files beside the profile rather than into the old publishing director
 - **Fix**: `3f7ac41` — unified shared `crate::test_support::env_lock()` across all modules.
 - **Rule**: one shared lock for one shared resource; per-module locks over the same global
   resource are a race waiting to happen.
+- SSH tests that launch `sh` or rely on `sleep` also need this guard during startup.
+  A concurrent Broker test gives the process a probe-only `PATH`. A missing `sleep`
+  can let the descendant write immediately and mimic a failed cancellation. Check
+  normal completion with the same script and retain the parallel failure log.
 
 ## Release practice — count from the latest stable tag
 
-When cutting a release, always diff against the latest stable `v*` tag
-(`git tag --list 'v*' --sort=-version:refname | head -1`), never `preview` and never
-`git describe --tags --abbrev=0` alone (it can resolve to `preview`).
+Taking the first version-sorted `v*` tag can select an RC and omit changes already in it.
+`git describe --tags --abbrev=0` can also select `preview`. Use the runbook's
+[stable baseline](operations/release-runbook.md#select-the-stable-baseline) for the
+version decision and hand-written changelog. Generated GitHub RC notes are incremental.
 
 ## 2026-09-05 — Shell ownership and missing-source inspection must agree with planning
 
@@ -4683,3 +5741,16 @@ When cutting a release, always diff against the latest stable `v*` tag
   apply on the same unchanged filesystem.
 - A missing rollback path can become a directory during the same install. Compare ancestors
   and descendants before the first write, in both declaration orders.
+
+## Channel switches across a major release
+
+- Explicit stable selection bypasses the usual newer-version comparison. Check the stable
+  version before downloading and the staged version on both channels before replacement.
+  Keep a same-major reinstall as the positive control.
+- A Preview built from an RC prints `X.Y.Z-rc.N.preview`. Identify the final prerelease
+  component when displaying the previous channel. Require the exact expected version at
+  packaging time, since the RC and Preview can share a commit and date.
+- At the 3.0 RC bump, a test expecting a mandatory patch update ran the command instead.
+  The stable update cache ignores prerelease versions. Seed offline fixtures with a known
+  older stable version. For the patch gate, increment the patch and clear the prerelease
+  suffix so the cache still triggers the gate during RC builds.

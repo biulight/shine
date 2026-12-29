@@ -1,25 +1,61 @@
 # Release Runbook
 
-How to cut a stable release. Prerequisite reading:
+How to prepare an RC or stable release. Prerequisite reading:
 [ADR 0001](../decisions/0001-release-branch-model.md) (branch model),
 [ADR 0002](../decisions/0002-hand-written-changelog.md) (changelog policy),
 [`conventions.md`](../conventions.md) § Versioning.
 
+## Select the stable baseline
+
+Before creating a tag on `release`, use the latest stable `vX.Y.Z` for the version
+decision and the hand-written changelog. Recheck it before each RC and the stable release.
+
+```bash
+baseline=$(git tag --list 'v[0-9]*' --sort=-version:refname |
+  grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sed -n '1p')
+git log "${baseline:?No stable version tag found}..HEAD" --oneline
+```
+
+For example, with `v2.14.2` and `v3.0.0-rc.1` present, review changes since
+`v2.14.2`. If no stable tag is available, check the local tag history before continuing.
+
+## Rehearse an RC
+
+Before integrating into `release`, verify GitHub's current default branch and the
+[workflow triggers](ci-pipelines.md). When `release` is the default, the 00:00 UTC Preview
+can publish its new head. Matching pushes can deploy the website immediately. Obtain
+approval covering those effects or stop before integration. Inspect `docs.yml` on the
+selected ref before any manual check. Older versions without a `deploy` input can
+deploy immediately on dispatch. Use local validation in that case. With the new
+workflow, leave `deploy` off. Never use a Preview run or a `v*` tag for a rehearsal.
+
+Confirm the default branch already exposes the manual entry in
+[`package-assets.yml`](../../../.github/workflows/package-assets.yml). If missing, plan a
+separately approved workflow rollout before requesting a hosted rehearsal. Check the
+workflow on the selected branch too. With approval, select the candidate branch and
+enter its full 40-character `candidate_sha` and exact `rc_version` (e.g. `3.0.0-rc.1`).
+Record the run, commit, six archive names and digests, version probes and cross-target
+limitations. Only Actions artifacts are uploaded. Check CI and MSRV separately. A
+synthetic registry retry cannot establish that the candidate CLI resolves its Core RC.
+Repeat affected checks and bind the evidence to the final commit after any integration.
+
 ## Steps
 
-1. **Establish the baseline.** On `release`:
-   ```bash
-   git tag --list 'v*' --sort=-version:refname | head -1   # latest stable tag — NOT `preview`
-   git log <latest-tag>..HEAD --oneline
-   ```
+1. **Review the [stable baseline](#select-the-stable-baseline).** Check the actual changes
+   against that version, including incompatible behavior and required migration steps.
 2. **Decide the bump.** Incompatible public CLI, configuration, automation, or library contracts
    → major; backward-compatible user-facing features → minor; only backward-compatible fixes →
    patch. Ignore `fix(lint|clippy|fmt|typo|build|ci|internal)` commits.
-3. **Bump versions.** Update the workspace version in root `Cargo.toml`, which keeps
-   `shine-cli` and `shine-core` in sync; refresh `Cargo.lock` (`cargo check`).
-4. **Write CHANGELOG.md by hand.** New `## [x.y.z] — YYYY-MM-DD` section, entries grouped under
-   Features / Bug Fixes / Internal / Docs, plain English, user-facing. Do **not** use git-cliff
-   for this file.
+3. **Bump versions.** For stable releases and RCs, set both `workspace.package.version`
+   and `workspace.dependencies.shine-core.version` in the root `Cargo.toml` to the same
+   version, including the `-rc.N` suffix when applicable. Both crates inherit the package
+   version, but the CLI's dependency requirement is separate. Run `cargo check` to
+   refresh `Cargo.lock` and verify both crate versions there.
+4. **Write CHANGELOG.md by hand.** Maintain the English summary under `Unreleased` until
+   preparing the dated `## [x.y.z] — YYYY-MM-DD` entry. Lead with breaking changes and a
+   migration link when applicable, then group entries under Features / Bug Fixes / Internal / Docs.
+   Exclude regressions introduced and fixed within this development cycle. The workflow
+   uses git-cliff only for the GitHub Release body.
 5. **Verify public documentation** when the release changes user-visible behavior: update both the
    English default manual and Simplified Chinese locale. Publish only the latest stable
    documentation within each major, plus `Next` ([ADR 0089](../decisions/0089-documentation-version-retention.md)).
@@ -33,8 +69,10 @@ How to cut a stable release. Prerequisite reading:
    Remove references to retired routes; they return 404 without redirects. Run
    `pnpm check:versions`, `pnpm check:locales`, `pnpm typecheck`, and `pnpm build` from `website/`.
 6. **Commit** as `chore(release): prepare vX.Y.Z` (pre-commit gates must pass).
-7. **Get explicit user approval before pushing anything** (Git Push Policy). Then push the
-   branch, tag `vX.Y.Z`, and push the tag.
+7. **Get explicit user approval before pushing anything** (Git Push Policy). Assess automatic
+   publications before the branch push. For an RC, [rehearse the final commit](#rehearse-an-rc).
+   Confirm separate publication approval for the exact SHA and version before creating and
+   pushing the version tag.
 8. **Follow the tagged workflow.** After tests and MSRV pass, all six platform jobs must build,
    pass their archive checks, and upload their tarballs before crate publication starts.
    The workflow verifies `shine-core` on crates.io before publishing `shine-cli`. Once both
@@ -62,6 +100,11 @@ continue. After an upload attempt it polls the index, including when Cargo repor
   with the original publication. Crate versions are immutable. If the intended package contents
   have changed, prepare a new version and tag through the normal release steps.
 
+If both crates are visible, check the GitHub release and assets before retrying the
+failed step. A binstall failure after publication leaves both crates and assets public.
+Preserve the tag and diagnose the failing target. Verify the previous latest stable
+still resolves after an RC. Never move a published tag to repair a different build.
+
 ## Post-release checks
 
 - GitHub Release exists with tarballs for all platforms plus `install.sh`/`install.ps1`.
@@ -69,10 +112,14 @@ continue. After an upload attempt it polls the index, including when Cargo repor
   version checks on Linux x86_64, macOS arm64, and Windows x86_64. These checks run for stable and RC
   tags and allow only the `crate-meta-data` strategy. A failure leaves publication intact but blocks
   the stable sync PR; inspect the download/version failure before rerunning verification.
-- The `release` → `main` sync PR was opened (the job is `continue-on-error`; if Actions cannot
-  create PRs, open it manually — the workflow log prints the compare URL).
-- `shine update` on an installed binary detects the new version (cache TTL is 24 h; use
-  the force-refresh path when verifying).
+- **RC** — Verify the release is marked prerelease, the latest stable tag is unchanged
+  and the sync job was skipped. From the previous latest stable installation in an
+  isolated environment, confirm `shine update --refresh-release` does not offer the RC.
+  Verify that the lookup succeeded. An unavailable release service is inconclusive.
+- **Stable** — Check that `shine update --refresh-release` on the previous stable
+  installation detects the new stable version. Confirm the `release` → `main` sync PR
+  was opened. If Actions cannot create it, use the compare URL from the workflow log
+  with explicit approval.
 
 ## Sync PR approval and merge checks
 

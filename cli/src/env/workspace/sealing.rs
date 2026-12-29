@@ -6,6 +6,10 @@ use super::{
     decrypt_source_payload, find_workspace_optional, local_cache, parse_source, parse_workspace,
     resolve_sources, secret, value,
 };
+use crate::persist::OutputPath;
+use std::sync::Arc;
+
+const MISSING_RECIPIENTS: &str = "recipients are required; pass --recipient/--backend, set env.encryption in shine.workspace.toml, or set gpg_recipients/age_recipients";
 
 pub async fn handle_seal(
     config: &Config,
@@ -19,12 +23,56 @@ pub async fn handle_seal(
         .as_deref()
         .or(file)
         .context("workspace or source file required")?;
-    let lock = acquire_seal_lock(lock_scope)?;
-    let local_config = match &workspace_path {
-        Some(path) => local_cache::load_config(config, path).await?,
-        None => config.clone(),
+    let state = config.shine_dir();
+    let lock_path = lock_scope
+        .parent()
+        .context("seal lock scope has no parent directory")?
+        .join(".shine-seal.lock");
+    let lock_target = OutputPath::new(state, &lock_path)?;
+    // This first read only selects potential writes. Capture the authoritative policy
+    // and sources under the lock, including any changes before acquisition.
+    let preliminary = if let Some(file) = file {
+        vec![absolute_from_current(file)?]
+    } else {
+        let text = tokio::fs::read_to_string(lock_scope).await?;
+        workspace_sources(lock_scope, &parse_workspace(lock_scope, &text)?)?
     };
-    let config = &local_config;
+    let check_temp =
+        || crate::persist::check_output_directory(state, &std::env::temp_dir(), std::iter::empty());
+    let temp = check_temp();
+    for path in &preliminary {
+        let exists = path.try_exists()?;
+        if file.is_some() || exists {
+            OutputPath::seal_source(state, &config.home_dir, path)?;
+        }
+        if temp.is_err() && exists {
+            validate_seal_source(path)?;
+        }
+    }
+    // Only old payloads need a private decryption file. If temp is unavailable,
+    // determine whether it is a destination before creating the persistent lock.
+    if let Err(error) = temp {
+        for (path, contents) in capture_sources(&preliminary).await? {
+            if let Some(contents) = contents
+                && parse_source(&path, &contents)?.has_payload()
+            {
+                return Err(error);
+            }
+        }
+    }
+    let lock = acquire_seal_lock(lock_scope, &lock_target)?;
+    lock_target.verify()?;
+    let local_config = config
+        .workspace_settings(&absolute_from_current(lock_scope)?)
+        .await?;
+    let (local_config, preference) = match &workspace_path {
+        Some(path) => {
+            let (config, preference) = local_cache::capture_preference(local_config, path).await?;
+            (config, Some(preference))
+        }
+        None => (local_config, None),
+    };
+    let config = Arc::new(local_config);
     let workspace_snapshot = match &workspace_path {
         Some(path) => Some(tokio::fs::read_to_string(path).await?),
         None => None,
@@ -40,7 +88,7 @@ pub async fn handle_seal(
         workspace
             .as_ref()
             .map(|workspace| &workspace.env.encryption),
-        config,
+        &config,
     )?;
 
     let candidates = if let Some(file) = file {
@@ -55,8 +103,9 @@ pub async fn handle_seal(
 
     let mut seen = BTreeSet::new();
     let mut files = Vec::new();
+    let mut targets = Vec::new();
     for path in candidates {
-        if let Err(error) = validate_seal_source(&path).await {
+        if let Err(error) = validate_seal_source(&path) {
             if file.is_none()
                 && error
                     .downcast_ref::<std::io::Error>()
@@ -73,6 +122,19 @@ pub async fn handle_seal(
             );
         }
         if seen.insert(std::fs::canonicalize(&path)?) {
+            let target = OutputPath::seal_source(state, &config.home_dir, &path)?;
+            // A different directory may contain a legitimate same-named source.
+            // Pin it before any file is edited and exclude concurrent seal owners.
+            let source_lock = if shine_core::runtime::is_configuration_sidecar(&target.resolved) {
+                let file = super::file_groups::platform::open_read(&target.resolved)?;
+                file.try_lock_shared().context(
+                    "environment source may be an active seal lock; check the selected sources",
+                )?;
+                Some(same_file::Handle::from_file(file)?)
+            } else {
+                None
+            };
+            targets.push((target, source_lock));
             files.push(path);
         }
     }
@@ -81,6 +143,8 @@ pub async fn handle_seal(
     }
     let captured = capture_sources(&files).await?;
     let mut contains_secrets = false;
+    let mut needs_decryption = false;
+    let mut uses_preference = false;
     for (path, contents) in &captured {
         let source = parse_source(
             path,
@@ -89,6 +153,25 @@ pub async fn handle_seal(
                 .context("source disappeared before sealing")?,
         )?;
         contains_secrets |= !source.secret.is_empty();
+        needs_decryption |= source.has_payload();
+        secret::review_identities(&config, std::iter::once(source.payload.data.as_str()))?;
+        if let (BackendKind::Hybrid, encoded) =
+            secret::parse_tagged_ciphertext(&source.payload.data)
+        {
+            uses_preference = true;
+            secret::hybrid::validate(encoded).with_context(|| {
+                format!(
+                    "checking hybrid payload in {}",
+                    crate::output::escape_controls(&path.display().to_string())
+                )
+            })?;
+        }
+    }
+    if needs_decryption {
+        check_temp()?;
+    }
+    if contains_secrets {
+        encryption.as_ref().context(MISSING_RECIPIENTS)?;
     }
     if let Some(EncryptRecipients::Hybrid(recipients)) = &mut encryption {
         recipients.prepare().await?;
@@ -102,27 +185,67 @@ pub async fn handle_seal(
     if contains_secrets && let Some(EncryptRecipients::Age(recipients)) = &encryption {
         secret::preflight_age_recipients(recipients).await?;
     }
-    for (completed, (path, contents)) in captured.iter().enumerate() {
+    // Keep the held lock alive through the blocking publication task, including
+    // its second check after the private staging file has been synced.
+    let discover = workspace_arg.is_none();
+    let selected = workspace_path.clone();
+    let inputs = Arc::clone(&config);
+    let verify = Arc::new(move || -> Result<()> {
+        if discover {
+            anyhow::ensure!(
+                find_workspace_optional(None)? == selected,
+                "workspace selection changed during sealing; retry"
+            );
+        }
+        inputs.verify_loaded_inputs("sealing")?;
+        if let Some(preference) = preference.as_ref().filter(|_| uses_preference) {
+            preference.verify()?;
+        }
+        lock_target.verify()?;
+        crate::persist::check_lock_file(&lock_target.resolved, "seal")?;
+        anyhow::ensure!(
+            same_file::Handle::from_path(&lock_target.resolved)? == lock,
+            "seal lock changed; source not updated; retry"
+        );
+        Ok(())
+    });
+    for (completed, ((path, contents), (target, source_lock))) in
+        captured.iter().zip(targets).enumerate()
+    {
         let result = async {
+            verify()?;
+            target.verify()?;
             if let Some((path, original)) =
                 workspace_path.as_deref().zip(workspace_snapshot.as_deref())
             {
-                verify_snapshot(path, original).await?;
+                verify_snapshot(path, original)?;
             }
             let contents = contents
                 .as_deref()
                 .context("source disappeared before sealing")?;
-            let updated = prepare_sealed_file(path, contents, config, encryption.as_ref()).await?;
+            let updated = prepare_sealed_file(path, contents, &config, encryption.as_ref()).await?;
+            let verify = Arc::clone(&verify);
+            let source_path = source_lock.map(|held| (target.resolved.clone(), held));
             replace_sealed_file(
-                path,
+                target,
                 updated.as_bytes(),
                 contents,
                 workspace_path.as_deref().zip(workspace_snapshot.as_deref()),
+                move || {
+                    verify()?;
+                    if let Some((path, held)) = &source_path {
+                        anyhow::ensure!(
+                            same_file::Handle::from_path(path)? == *held,
+                            "seal source lock changed; retry"
+                        );
+                    }
+                    Ok(())
+                },
             )
             .await
         }
         .await;
-        result.with_context(|| format!("sealing stopped: {completed} completed, current file {} not updated, {} unprocessed; retry after resolving the error", path.display(), captured.len() - completed - 1))?;
+        result.with_context(|| format!("sealing stopped: {completed} completed, current file {} not confirmed, {} unprocessed; check the current file before retrying", crate::output::escape_controls(&path.display().to_string()), captured.len() - completed - 1))?;
         println!(
             "sealed {}",
             crate::output::escape_controls(&path.display().to_string())
@@ -132,7 +255,7 @@ pub async fn handle_seal(
 }
 
 /// Resolve the backend + recipients to encrypt with for `seal`/`run`, in
-/// CLI > workspace `env.encryption` > config precedence. Returns `None` when
+/// CLI > workspace `env.encryption` > owning project > user precedence. Returns `None` when
 /// nothing is configured anywhere, so sealing secretless files never
 /// requires a recipient.
 pub(super) fn resolve_seal_encryption(
@@ -274,9 +397,7 @@ pub(super) async fn prepare_sealed_file(
     let encoded = if new_values.values.is_empty() {
         String::new()
     } else {
-        let encryption = encryption.context(
-            "recipients are required; pass --recipient/--backend, set env.encryption in shine.workspace.toml, or set gpg_recipients/age_recipients",
-        )?;
+        let encryption = encryption.context(MISSING_RECIPIENTS)?;
         let plaintext = Zeroizing::new(toml::to_string(&new_values)?);
         secret::encrypt_secret(plaintext.as_bytes(), encryption).await?
     };
@@ -299,13 +420,12 @@ pub(super) async fn prepare_sealed_file(
     Ok(document.to_string())
 }
 
-fn acquire_seal_lock(scope: &Path) -> Result<same_file::Handle> {
+fn acquire_seal_lock(scope: &Path, target: &OutputPath) -> Result<same_file::Handle> {
     // A missing explicit FILE must not be created by opening the lock at the same path.
     scope.metadata().context("resolving seal lock scope")?;
-    let path = scope
-        .parent()
-        .context("seal lock scope has no parent directory")?
-        .join(".shine-seal.lock");
+    target.verify()?;
+    let path = &target.resolved;
+    crate::persist::check_lock_file(path, "seal")?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -320,9 +440,8 @@ fn acquire_seal_lock(scope: &Path) -> Result<same_file::Handle> {
     Ok(same_file::Handle::from_file(file)?)
 }
 
-pub(super) async fn validate_seal_source(path: &Path) -> Result<()> {
-    let metadata = tokio::fs::symlink_metadata(path)
-        .await
+fn validate_seal_source(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspecting environment source {}", path.display()))?;
     if !metadata.is_file() {
         bail!(
@@ -343,46 +462,44 @@ pub(super) async fn validate_seal_source(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verify_snapshot(path: &Path, original: &str) -> Result<()> {
-    let current = tokio::fs::read(path)
-        .await
-        .context("cannot recheck seal snapshot; source not updated")?;
-    if current != original.as_bytes() {
+fn verify_snapshot(path: &Path, original: &str) -> Result<()> {
+    let current = Zeroizing::new(
+        std::fs::read(path).context("cannot recheck seal snapshot; source not updated")?,
+    );
+    if current.as_slice() != original.as_bytes() {
         bail!("seal snapshot changed; source not updated; retry");
     }
     Ok(())
 }
 
 pub(super) async fn replace_sealed_file(
-    path: &Path,
+    target: OutputPath,
     contents: &[u8],
     original: &str,
     workspace: Option<(&Path, &str)>,
+    verify: impl Fn() -> Result<()> + Send + 'static,
 ) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    validate_seal_source(path).await?;
-    let temp = path.with_extension(format!("shine-seal-{}", uuid::Uuid::new_v4()));
-    let result = async {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp).await?;
-        file.write_all(contents).await?;
-        file.sync_all().await?;
-        drop(file);
-        if let Some((path, original)) = workspace {
-            verify_snapshot(path, original).await?;
+    let workspace =
+        workspace.map(|(path, bytes)| (path.to_owned(), Zeroizing::new(bytes.to_owned())));
+    let original = Zeroizing::new(original.to_owned());
+    let path = target.resolved.clone();
+    let bytes = Zeroizing::new(contents.to_vec());
+    let recheck = move || {
+        verify()?;
+        target.verify()?;
+        if let Some((path, original)) = &workspace {
+            verify_snapshot(path, original)?;
         }
-        validate_seal_source(path).await?;
-        verify_snapshot(path, original).await?;
-        // std/tokio rename uses replacing MoveFileExW on Windows. Never unlink the destination.
-        tokio::fs::rename(&temp, path).await?;
-        Ok::<_, anyhow::Error>(())
+        validate_seal_source(&target.resolved)?;
+        verify_snapshot(&target.resolved, &original)
+    };
+    #[cfg(windows)]
+    if shine_core::runtime::is_configuration_sidecar(&path) {
+        return crate::persist::replace_locked_seal_source(&path, bytes, recheck)
+            .await
+            .context("replacing sealed source");
     }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
-    }
-    result.context("replacing sealed source")
+    crate::persist::write_checked(&path, bytes, true, true, recheck)
+        .await
+        .context("replacing sealed source")
 }

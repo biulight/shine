@@ -3,6 +3,10 @@
 - **Status**: accepted
 - **Evidence**: `cli/src/config/discovery.rs`, `architecture/data-flows.md` § Config discovery
 
+[ADR 0197](0197-source-selection-and-interrupted-rebinds.md) updates base source precedence for 3.0.
+
+[ADR 0198](0198-project-execution-fields.md) limits project fields and supersedes project overrides in 3.0.
+
 ## Context
 
 Tests, sandboxed agent sessions, external preset checkouts, and normal user installs all need

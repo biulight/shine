@@ -5,8 +5,9 @@ sidebar_position: 3
 
 # Preset authoring schema (shine.toml)
 
-Use this reference when writing a category's `shine.toml`. For creating, linking, authorizing, and
-validating a category, follow [Customize presets](../guides/custom-presets.md). Global and project
+Use this reference when writing a category's `shine.toml`. For creating, validating, and
+packaging a category, follow [Author and publish presets](../guides/author-presets.md) (and
+[Customize presets with overlays](../guides/custom-presets.md) for overlays and authorization). Global and project
 settings belong in [Configuration reference](./configuration.md), not in this file.
 
 | Location | Configuration |
@@ -46,7 +47,7 @@ Applies to Shell `files.runtime` and App script hooks, generators, and artifacts
 have no `runtime` field. Bun Shell entries cannot use `needs_source = true`.
 
 For Bun installation and language behavior, use the [Bun documentation](https://bun.sh/docs).
-For registry packages in external presets, follow [locked dependencies](../guides/custom-presets.md#use-locked-packages-in-external-bun-presets).
+For registry packages in external presets, follow [locked dependencies](../guides/author-presets.md#use-locked-packages-in-external-bun-presets).
 
 ### Transforms {#transforms}
 
@@ -54,7 +55,7 @@ For registry packages in external presets, follow [locked dependencies](../guide
 
 | Value | Effect |
 | --- | --- |
-| `template` | Replace `@@VARIABLE@@` using Shine environment values; missing variables fail the operation. It does not quote or escape values for the target language. |
+| `template` | Replace `@@VARIABLE@@` using user settings; missing variables fail the operation. It does not quote or escape values for the target language. |
 | `jsonc-to-json` | Convert JSONC input to JSON. |
 
 For example, `transforms = ["template", "jsonc-to-json"]` substitutes before converting.
@@ -81,13 +82,19 @@ env = [
 Use variable names, not values or ciphertext. Names start with an ASCII letter or `_`, followed by ASCII letters,
 digits, or `_`. Declarations for the same source must agree on sensitivity. These inputs already
 supply their environment permission declaration; do not duplicate them in `permissions.environment`.
-Old string arrays such as `env = ["SOURCE=TARGET"]` require [migration](../guides/custom-presets.md#migrate-a-1x-source).
+Old string arrays such as `env = ["SOURCE=TARGET"]` require [migration](../guides/author-presets.md#migrate-a-1x-source).
 
-Shell input injection requires `shine` in `PATH`, prefers `SOURCE_SECRET` over plaintext `SOURCE`,
-and does not add workspace default secret bindings. App inputs read the exact `source` name from
-Shine configuration; they do not automatically look up `SOURCE_SECRET` or decrypt its value.
+Shell Bun entries resolve declared inputs at invocation and can use the caller's project values.
+Injection requires `shine` in `PATH`, prefers `SOURCE_SECRET` over plaintext `SOURCE`,
+and does not add workspace default secret bindings. For Shell Bun entries, choose a `target`
+other than `SHINE_CONFIG_DIR` or `SHINE_PRESETS`, including when `target` defaults to `source`.
+Windows also reserves case variants. The same restriction applies to a manual
+`env run --no-workspace` with the launcher's `bun --no-install` or `bun --install=fallback` invocation.
+
+App inputs read the exact `source` name from user settings.
+They do not automatically look up `SOURCE_SECRET` or decrypt its value.
 Artifacts and script hooks omit unconfigured optional inputs; generators and command hooks require
-their listed inputs. Declaring `env` does not isolate a process from its inherited environment. Configure and encrypt actual values through the [environment guide](../guides/environment.md).
+their listed inputs. Declaring `env` does not isolate a process from its inherited environment. Configure values through the [environment guide](../guides/environment.md).
 
 ## App categories {#app}
 
@@ -112,7 +119,7 @@ transforms = ["template", "jsonc-to-json"]
 | `description` | None | Human-readable category description. |
 | `dest` | Required | Default destination root; see [paths](#platforms-and-paths). |
 | `list_mode` | `files` with explicit `files`, otherwise `category` | Group App status and update output by file or category. The available catalog always shows categories. |
-| `files` | Discover category files | Explicit file list. Without it, files other than `shine.toml` are discovered; a nonempty `secret_files` list disables this implicit discovery. Use explicit entries to keep helper scripts out of installation targets. |
+| `files` | Discover category files | Explicit file list. Without it, files other than `shine.toml` and `shine.test.toml` are discovered; a nonempty `secret_files` list disables this implicit discovery. Use explicit entries to keep helper scripts out of installation targets. |
 | `secret_files` | `[]` | Workspace-backed encrypted file groups; see [secret files](#secret-files). |
 | `artifact` | None | Scripts for explicit apply/remove operations. |
 | `post_install`, `post_upgrade` | None | One hook or a nonempty array of hooks. See [hooks](#hooks). |
@@ -324,6 +331,7 @@ Each `[[items]]` entry supports:
 | `command` | Required `command` name; optional `version_args = []` requests version information from that program. |
 | `path` | Required `path`; checks whether the path exists. |
 | `any` | Required nonempty `probes` array of `{ kind = "command", command = "..." }` or `{ kind = "path", path = "..." }`; any successful probe is sufficient. |
+| `dpkg` | Required nonempty `packages` array of Debian/Ubuntu package names that must all be installed; optional `conflicts = []` lists conflicting packages that must be absent (used on Ubuntu). |
 
 `[items.install]` requires one `kind`:
 

@@ -27,6 +27,11 @@ impl std::error::Error for SecretObservationUnavailable {}
 
 /// Read access to private receipts, journals, and keyed target fingerprints.
 pub trait SecretFileObservation: Send + Sync {
+    /// Require the existing installation key even if neither live file exists.
+    fn verify_recovery_key(&self) -> Result<()> {
+        Err(SecretObservationUnavailable.into())
+    }
+
     fn observe(&self, path: &Path) -> Result<Option<SecretObservation>>;
     /// Observe a candidate or rollback path without requiring a fingerprint key.
     fn exists(&self, path: &Path) -> Result<bool> {
@@ -80,6 +85,12 @@ impl SecretStore {
         Self::read_with(|name| io.state(name))
     }
 
+    pub(in crate::runtime) fn into_claim_paths(self) -> impl Iterator<Item = PathBuf> {
+        self.entries
+            .into_iter()
+            .flat_map(|entry| [rollback_path(&entry.target), entry.target])
+    }
+
     /// Read the private receipt without requiring access to installed secret files.
     pub fn read_with(
         read_state: impl FnOnce(&str) -> Result<Option<Zeroizing<Vec<u8>>>>,
@@ -87,8 +98,9 @@ impl SecretStore {
         let Some(bytes) = read_state(STORE)? else {
             return Ok(Self::default());
         };
-        let state: Self =
-            serde_json::from_slice(&bytes).context("invalid private App secret manifest")?;
+        let state: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            anyhow::anyhow!("invalid private App secret manifest (contents omitted)")
+        })?;
         ensure!(
             state.version == 2,
             "unsupported App secret manifest version"
@@ -107,7 +119,7 @@ impl SecretStore {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
     version: u32,
@@ -120,12 +132,63 @@ struct Journal {
     desired: Option<SecretEntry>,
 }
 
+impl Journal {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let journal: Journal = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid secret recovery journal (contents omitted)"))?;
+        ensure!(
+            journal.version == 2
+                && journal.target.is_absolute()
+                && journal.rollback == rollback_path(&journal.target),
+            "invalid secret recovery contract"
+        );
+        // The writer records one target and a receipt transition. Restricting
+        // the preimage for rollback changes only its permissions.
+        fn identity(o: &SecretObservation) -> (&str, &str) {
+            (&o.identity, &o.fingerprint)
+        }
+        ensure!(
+            (journal.previous.is_some() || journal.desired.is_some())
+                && journal
+                    .previous
+                    .iter()
+                    .chain(&journal.desired)
+                    .all(|entry| entry.target == journal.target)
+                && journal.before.as_ref().map(identity)
+                    == journal.protected.as_ref().map(identity)
+                && journal.applied.as_ref().is_none_or(|applied| {
+                    journal
+                        .desired
+                        .as_ref()
+                        .is_some_and(|entry| matches(entry, applied))
+                }),
+            "inconsistent private App recovery evidence"
+        );
+        Ok(journal)
+    }
+}
+
+pub(in crate::runtime) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let journal = Journal::parse(bytes)?;
+    Ok(vec![journal.target, journal.rollback])
+}
+
+#[derive(PartialEq, Eq)]
 struct RecoveryFacts {
     journal: Journal,
     store: SecretStore,
     current: Option<SecretObservation>,
     rollback: Option<SecretObservation>,
     committed: bool,
+}
+
+#[derive(Debug)]
+pub(in crate::runtime) struct ReceiptConflict;
+
+impl std::fmt::Display for ReceiptConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("secret receipt changed; recovery blocked")
+    }
 }
 
 struct Pending {
@@ -437,16 +500,24 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 paths.push(self.secret_destination(category, &file.target)?);
             }
         }
+        let writes = paths
+            .iter()
+            .flat_map(|p| [p.clone(), rollback_path(p)])
+            .collect::<Vec<_>>();
         crate::runtime::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
             .await?
-            .exclude(self.host(), &paths)
+            .exclude(self.host(), &writes)
             .await?;
         let locks = io.lock_paths(&paths)?;
+        self.verify_configuration().await?;
+        self.check_mirror_paths(&writes).await?;
         let mut pending = Vec::new();
         let mut total_plaintext = 0usize;
         let mut total_ciphertext = 0usize;
         let mut active = BTreeSet::new();
         if request.operation != LifecycleOperation::Uninstall {
+            let mut releases = Vec::new();
+            let mut groups = Vec::new();
             for category in &categories {
                 let mut desired = Vec::new();
                 for file in &category.secret_files {
@@ -511,7 +582,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 } else {
                     "install"
                 };
-                let mut released = BTreeMap::new();
+                let start = releases.len();
                 for mut release in self.app_file_release_requests(category, operation)? {
                     let release_root = Path::new(&release.workspace_path)
                         .parent()
@@ -536,7 +607,18 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                         total_ciphertext <= MAX_CIPHER_TOTAL,
                         "selected ciphertext exceeds 128 MiB"
                     );
-                    let bytes = io.decrypt(&release).await?;
+                    release.released_mappings()?;
+                    releases.push(release);
+                }
+                groups.push((category, desired, start..releases.len()));
+            }
+            if !releases.is_empty() {
+                io.preflight_decryption(&releases).await?;
+            }
+            for (category, desired, range) in groups {
+                let mut released = BTreeMap::new();
+                for release in &releases[range] {
+                    let bytes = io.decrypt(release).await?;
                     for file in &bytes {
                         ensure!(
                             file.len() <= MAX_FILE,
@@ -634,7 +716,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         }))
     }
 
-    pub(crate) fn apply_secrets(
+    pub(crate) async fn apply_secrets(
         &self,
         prepared: Option<PreparedSecrets>,
     ) -> Result<BTreeSet<String>> {
@@ -645,10 +727,17 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         if prepared.pending.is_empty() {
             return Ok(BTreeSet::new());
         }
+        let writes = prepared
+            .pending
+            .iter()
+            .flat_map(|item| [item.target.clone(), rollback_path(&item.target)])
+            .collect::<Vec<_>>();
+        self.check_mirror_paths(&writes).await?;
         io.prepare_key()?;
         let mut store = SecretStore::load(io)?;
         let mut changed = BTreeSet::new();
         for item in prepared.pending {
+            self.verify_action_inputs().await?;
             ensure!(
                 io.observe(&item.target)? == item.before,
                 "secret target changed after review"
@@ -674,16 +763,21 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 io.observe(&journal.rollback)?.is_none(),
                 "secret rollback path is occupied"
             );
+            let paths = [&journal.target, &journal.rollback];
+            self.check_mirror_paths(&paths).await?;
             io.save_state(JOURNAL, Some(&serde_json::to_vec(&journal)?))?;
             if let Some(protected) = &journal.protected {
+                self.check_mirror_paths(&paths).await?;
                 io.set_permissions(&journal.target, &protected.permissions)?;
                 ensure!(
                     io.observe(&journal.target)?.as_ref() == Some(protected),
                     "secret changed while securing rollback"
                 );
+                self.check_mirror_paths(&paths).await?;
                 io.rename(&journal.target, &journal.rollback)?;
             }
             if let (Some(bytes), Some(entry)) = (item.bytes.as_ref(), journal.desired.as_ref()) {
+                self.check_mirror_paths(&paths).await?;
                 io.create(&journal.target, bytes, &entry.permissions)?;
             }
             if let Some(entry) = &journal.desired {
@@ -711,6 +805,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                 }
                 store.entries.retain(|e| e.target != journal.target);
             }
+            self.check_mirror_paths(&paths).await?;
             store.save(io)?;
             ensure!(
                 io.observe(&journal.target)? == journal.applied,
@@ -724,8 +819,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     current == *protected,
                     "secret rollback changed; recovery required"
                 );
+                self.check_mirror_paths(&paths).await?;
                 io.remove(&journal.rollback)?;
             }
+            self.check_mirror_paths(&paths).await?;
             io.save_state(JOURNAL, None)?;
         }
         Ok(changed)
@@ -735,15 +832,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let Some(bytes) = self.secret_journal().await? else {
             return Ok(None);
         };
-        let journal: Journal =
-            serde_json::from_slice(&bytes).context("invalid secret recovery journal")?;
-        ensure!(
-            journal.version == 2
-                && journal.target.is_absolute()
-                && journal.rollback == rollback_path(&journal.target),
-            "invalid secret recovery contract"
-        );
-        Ok(Some(journal))
+        Journal::parse(&bytes).map(Some)
     }
 
     pub(in crate::runtime) async fn pending_secret_file_paths(&self) -> Result<Vec<PathBuf>> {
@@ -754,17 +843,35 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             .unwrap_or_default())
     }
 
+    pub(in crate::runtime) fn verify_secret_recovery_key(&self) -> Result<()> {
+        self.secret_observer()
+            .ok_or(SecretObservationUnavailable)?
+            .verify_recovery_key()
+            .context(crate::runtime::RecoveryIssue::FingerprintKey)
+    }
+
     async fn secret_recovery_facts(&self) -> Result<Option<RecoveryFacts>> {
         let Some(journal) = self.pending_secret_journal().await? else {
             return Ok(None);
         };
-        let store = self.observed_secret_store().await?;
+        self.verify_secret_recovery_key()?;
+        let observer = self.secret_observer().ok_or(SecretObservationUnavailable)?;
+        let store = SecretStore::read_with(|name| {
+            let bytes = observer.state(name)?;
+            // Removing the final entry persists an empty store. Losing the
+            // entire store cannot prove that the removal committed.
+            ensure!(
+                journal.previous.is_none() || bytes.is_some(),
+                "missing private App manifest during recovery"
+            );
+            Ok(bytes)
+        })?;
         let receipt = store.entries.iter().find(|e| e.target == journal.target);
         let committed = receipt == journal.desired.as_ref()
             && (journal.previous != journal.desired || journal.applied.is_some());
         ensure!(
             committed || receipt == journal.previous.as_ref(),
-            "secret receipt changed; recovery blocked"
+            ReceiptConflict
         );
         let current = self.secret_observe(&journal.target).await?;
         let rollback = self.secret_observe(&journal.rollback).await?;
@@ -778,25 +885,32 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub(crate) async fn plan_secret_recovery(&self) -> Result<Option<crate::plan::PlanV1>> {
+        let Some(facts) = self.secret_recovery_facts().await? else {
+            return Ok(None);
+        };
+        self.plan_secret_recovery_from_facts(&facts).await.map(Some)
+    }
+
+    async fn plan_secret_recovery_from_facts(
+        &self,
+        facts: &RecoveryFacts,
+    ) -> Result<crate::plan::PlanV1> {
         use crate::plan::*;
-        let Some(RecoveryFacts {
+        let RecoveryFacts {
             journal,
             store,
             current,
             rollback,
             committed,
-        }) = self.secret_recovery_facts().await?
-        else {
-            return Ok(None);
-        };
-        let desired_matches = match (&current, &journal.desired) {
+        } = facts;
+        let desired_matches = match (current, &journal.desired) {
             (None, None) => true,
             (Some(o), Some(e)) => matches(e, o),
             _ => false,
         };
         // A missing observation is not evidence of ownership. A crash (or failed
         // journal write) after creation leaves an indistinguishable replacement.
-        let applied_matches = current == journal.applied;
+        let applied_matches = current == &journal.applied;
         let foreign_owner = self
             .foreign_claims_for_app()
             .await?
@@ -807,22 +921,22 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             .await?
             .is_some();
         let safe = !foreign_owner
-            && if committed {
+            && if *committed {
                 desired_matches
                     && applied_matches
-                    && (rollback.is_none() || rollback == journal.protected)
+                    && (rollback.is_none() || rollback == &journal.protected)
             } else if rollback.is_none() {
-                current == journal.before
-                    || current == journal.protected
+                current == &journal.before
+                    || current == &journal.protected
                     || (journal.before.is_none() && desired_matches && applied_matches)
             } else {
-                rollback == journal.protected
+                rollback == &journal.protected
                     && (current.is_none() || (desired_matches && applied_matches))
             };
         let mut state = SnapshotDigestV1::builder("state:app-secret-recovery-v2");
         state.add_observation(
             "facts",
-            serde_json::to_vec(&(&journal, &store, &current, &rollback))?,
+            serde_json::to_vec(&(journal, store, current, rollback))?,
         )?;
         let mut permissions = PermissionSetV1::default();
         for path in [
@@ -840,10 +954,10 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         if !journal.target.starts_with(&self.context().home_dir) {
             permissions.insert(PermissionV1::Administrator);
         }
-        Ok(Some(PlanV1::new(
+        Ok(PlanV1::new(
             PlanOperationV1::AppRecovery,
             PlanInputsV1 {
-                preset: self.presets().digest_v1()?,
+                preset: self.presets().lifecycle_digest_v1()?,
                 state: state.finish(),
             },
             vec![
@@ -865,7 +979,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             permissions.clone(),
             &permissions,
             std::iter::empty::<String>(),
-        )))
+        ))
     }
 
     pub(crate) async fn recover_secrets(
@@ -876,45 +990,84 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         let Some(RecoveryFacts { journal, .. }) = self.secret_recovery_facts().await? else {
             bail!("no secret recovery journal");
         };
+        self.check_mirror_paths(&[&journal.target, &journal.rollback])
+            .await?;
         let _paths = io.lock_paths(&[journal.target.clone(), journal.rollback.clone()])?;
-        approval.validate(
-            &self
-                .plan_secret_recovery()
-                .await?
-                .context("secret journal disappeared")?,
-        )?;
+        self.verify_configuration().await?;
+        let facts = self
+            .secret_recovery_facts()
+            .await?
+            .context("secret journal disappeared")?;
+        ensure!(
+            journal.target == facts.journal.target,
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        approval.validate(&self.plan_secret_recovery_from_facts(&facts).await?)?;
+        // A later observation may veto the reviewed facts, never replace them.
+        ensure!(
+            self.secret_recovery_facts().await?.as_ref() == Some(&facts),
+            crate::plan::PlanApprovalError::PlanChanged
+        );
         let RecoveryFacts {
             journal,
             current,
             rollback,
             committed,
             ..
-        } = self
-            .secret_recovery_facts()
-            .await?
-            .context("secret journal disappeared")?;
+        } = facts;
+        let paths = [&journal.target, &journal.rollback];
+        self.check_mirror_paths(&paths).await?;
+        let mut summary = crate::runtime::RecoverySummary::default();
+        let verify = |target: Option<&SecretObservation>,
+                      backup: Option<&SecretObservation>|
+         -> Result<()> {
+            ensure!(
+                io.observe(&journal.target)?.as_ref() == target
+                    && io.observe(&journal.rollback)?.as_ref() == backup,
+                crate::plan::PlanApprovalError::PlanChanged
+            );
+            Ok(())
+        };
         if committed {
             if rollback.is_some() {
                 io.remove(&journal.rollback)?;
-            }
-        } else if rollback.is_some() {
-            if current.is_some() {
-                io.remove(&journal.target)?;
-            }
-            io.rename(&journal.rollback, &journal.target)?;
-            if let Some(before) = &journal.before {
-                io.set_permissions(&journal.target, &before.permissions)?;
+                summary.committed_cleanup = 1;
             }
         } else if let Some(before) = &journal.before {
-            if current == journal.protected {
+            if rollback.is_some() {
+                if current.is_some() {
+                    io.remove(&journal.target)?;
+                }
+                self.check_mirror_paths(&paths).await?;
+                verify(None, rollback.as_ref())?;
+                io.rename(&journal.rollback, &journal.target)?;
+                summary.rolled_back = 1;
+            }
+            let restored = rollback.as_ref().or(current.as_ref());
+            if restored != Some(before) {
+                self.check_mirror_paths(&paths).await?;
+                verify(restored, None)?;
                 io.set_permissions(&journal.target, &before.permissions)?;
+                summary.rolled_back = 1;
             }
         } else if current.is_some() {
             io.remove(&journal.target)?;
+            summary.rolled_back = 1;
         }
+        self.check_mirror_paths(&paths).await?;
+        verify(
+            if committed {
+                current.as_ref()
+            } else {
+                journal.before.as_ref()
+            },
+            None,
+        )?;
         io.save_state(JOURNAL, None)?;
         Ok(crate::runtime::AppRecoveryReportV1 {
             operation_id: "app-secret-operation".into(),
+            private_files: true,
+            summary,
             rolled_back_actions: if committed {
                 Vec::new()
             } else {

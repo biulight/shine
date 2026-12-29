@@ -3,6 +3,6 @@
   "position": 4,
   "link": {
     "type": "generated-index",
-    "description": "Use Shine shell, application, system, and environment presets to complete common tasks."
+    "description": "Use Shine shell, application, and system presets, plus environment variables and secrets, to complete common tasks."
   }
 }

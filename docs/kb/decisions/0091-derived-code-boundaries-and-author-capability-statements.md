@@ -60,8 +60,10 @@ requiring code trust.
 
 When ADR 0064's category snapshot changes, planning expands the review set to every installed command
 that depends on that shared tree. The Plan records selected and shared-resource-affected targets.
-Every affected external target needs human operation consent or a matching grant before the first mutation; uninstalled
-siblings are not enrolled or installed.
+Every affected external target needs human operation consent or a matching grant before
+the first mutation. A selected command with unchanged launcher and script still consumes
+the new shared files. Include its code boundary without requesting file writes for that
+command. Uninstalled siblings are neither enrolled nor installed.
 
 ## Consequences
 

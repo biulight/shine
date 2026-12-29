@@ -1,13 +1,14 @@
 //! Only copies actually published by self install have binary removal authority.
-use crate::{config::Config, output::escape_controls};
+use crate::{config::Config, output::escape_controls, persist::OutputPath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use shine_core::runtime::{FileSystemHost, PrivilegedOperationGuard, RealHost};
+use shine_core::runtime::{HeldLocks, PublicationLocks};
 use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const FILE: &str = "self-installed.json";
@@ -28,10 +29,43 @@ struct Copies {
     copies: Vec<CopyReceipt>,
 }
 
-pub(super) async fn lock(config: &Config) -> Result<PrivilegedOperationGuard> {
-    RealHost
-        .acquire_operation_lock(&config.shine_dir().join("self-install.lock"))
-        .await
+pub(super) fn check_paths(config: &Config) -> Result<OutputPath> {
+    let state = config.shine_dir();
+    OutputPath::new(state, &state.join(FILE))?;
+    let lock = OutputPath::new(state, &state.join("self-install.lock"))?;
+    crate::persist::check_lock_file(&lock.resolved, "self-install")?;
+    Ok(lock)
+}
+
+/// Retain the original installation and its native lock even when a blocking
+/// receipt publication outlives the command that submitted it.
+#[derive(Clone)]
+pub(crate) struct InstallLock {
+    runtime: crate::lifecycle_plan::RuntimeDirectory,
+    pub(super) held: HeldLocks,
+    locks: Arc<PublicationLocks>,
+}
+
+impl InstallLock {
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.runtime.verify()?;
+        self.locks.verify()
+    }
+}
+
+pub(crate) async fn lock(config: &Config) -> Result<InstallLock> {
+    let runtime = config.write_runtime()?;
+    let path = check_paths(config)?;
+    let held = HeldLocks::default();
+    let locks = Arc::new(held.acquire_for_publication(&path.resolved).await?);
+    let guard = InstallLock {
+        runtime,
+        held,
+        locks,
+    };
+    guard.verify()?;
+    path.verify()?;
+    Ok(guard)
 }
 
 fn digest(file: &mut File) -> Result<String> {
@@ -240,7 +274,14 @@ pub(super) fn owned_upgrade_path(config: &Config, running: &Path) -> Result<Opti
     Ok(None)
 }
 
-pub(super) async fn record(config: &Config, src: &Path, dest: &Path) -> Result<()> {
+pub(super) async fn record(
+    config: &Config,
+    src: &Path,
+    dest: &Path,
+    installation: &InstallLock,
+) -> Result<()> {
+    installation.verify()?;
+    let destination = crate::persist::external_output(config.shine_dir(), dest)?;
     let mut copies = load(config)?;
     let copy = observe(dest)?.context("installed program disappeared")?;
     ensure!(
@@ -249,9 +290,18 @@ pub(super) async fn record(config: &Config, src: &Path, dest: &Path) -> Result<(
     );
     copies.retain(|c| c.path != copy.path && c.canonical != copy.canonical);
     copies.push(copy);
-    crate::persist::atomic_write_private(
-        &config.shine_dir().join(FILE),
-        &serde_json::to_vec(&Copies { version: 1, copies })?,
+    let output = OutputPath::new(config.shine_dir(), &config.shine_dir().join(FILE))?;
+    let installation = installation.clone();
+    crate::persist::write_checked(
+        &output.resolved.clone(),
+        serde_json::to_vec(&Copies { version: 1, copies })?,
+        true,
+        true,
+        move || {
+            installation.verify()?;
+            destination.verify()?;
+            output.verify()
+        },
     )
     .await
 }
@@ -317,6 +367,22 @@ pub(super) fn verify(copies: &[CopyReceipt]) -> Result<Vec<PathBuf>> {
     Ok(protected)
 }
 
+// A copy removed manually leaves a receipt to retire, but no program to unlink.
+pub(super) fn removal_target(config: &Config, copy: &CopyReceipt) -> Result<Option<OutputPath>> {
+    match std::fs::symlink_metadata(&copy.path) {
+        Ok(_) => crate::persist::external_output(config.shine_dir(), &copy.path)
+            .with_context(|| {
+                format!(
+                    "cannot remove recorded program {}",
+                    escape_controls(&copy.path.display().to_string())
+                )
+            })
+            .map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn remove(config: &Config, copies: &[CopyReceipt]) -> Result<()> {
     ensure!(
         load(config)? == copies,
@@ -325,10 +391,16 @@ pub(super) fn remove(config: &Config, copies: &[CopyReceipt]) -> Result<()> {
     let running = std::env::current_exe()?.canonicalize()?;
     let mut ordered = copies.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|copy| copy.canonical == running);
-    for receipt in ordered {
+    let outputs = ordered
+        .iter()
+        .map(|copy| removal_target(config, copy))
+        .collect::<Result<Vec<_>>>()?;
+    for (receipt, output) in ordered.into_iter().zip(outputs) {
         if let Some(current) = observe(&receipt.path)? {
             ensure!(&current == receipt, "installed program changed; retry");
-            std::fs::remove_file(&receipt.path).with_context(|| {
+            let output = output.context("installed program reappeared; retry")?;
+            output.verify()?;
+            std::fs::remove_file(&output.resolved).with_context(|| {
                 let path = escape_controls(&receipt.path.display().to_string());
                 if cfg!(windows) {
                     format!("could not remove {path}; close running instances and retry from another Shine copy with the same configuration")
@@ -339,7 +411,9 @@ pub(super) fn remove(config: &Config, copies: &[CopyReceipt]) -> Result<()> {
         }
     }
     if !copies.is_empty() {
-        std::fs::remove_file(config.shine_dir().join(FILE))?;
+        std::fs::remove_file(
+            OutputPath::new(config.shine_dir(), &config.shine_dir().join(FILE))?.resolved,
+        )?;
     }
     Ok(())
 }
@@ -409,6 +483,45 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn f16_queued_receipt_rechecks_the_install_lock_before_publication() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = crate::test_support::make_temp_dir("shine-queued-receipt").await;
+                let config = crate::test_support::test_config(&dir);
+                let path = dir.join("program");
+                std::fs::write(&path, b"local copy").unwrap();
+                let installation = lock(&config).await.unwrap();
+                let (release, wait) = std::sync::mpsc::channel();
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = wait.recv();
+                });
+                ready.await.unwrap();
+                let mut pending = Box::pin(record(&config, &path, &path, &installation));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let entry = dir.join("self-install.lock");
+                std::fs::rename(&entry, dir.join("old-lock")).unwrap();
+                std::fs::write(&entry, "").unwrap();
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                let result = pending.await;
+                assert!(!dir.join(FILE).exists(), "{result:?}");
+                assert!(format!("{:#}", result.unwrap_err()).contains("lock changed"));
+                drop(installation);
+                std::fs::remove_dir_all(dir).unwrap();
+            });
+    }
+
     #[tokio::test]
     async fn upgrade_retains_only_proven_program_ownership() {
         let dir = crate::test_support::make_temp_dir("shine-self-upgrade-receipt").await;
@@ -416,7 +529,9 @@ mod tests {
         let path = dir.join("program");
         std::fs::write(&path, b"version one").unwrap();
         assert!(owned_upgrade_path(&config, &path).unwrap().is_none());
-        record(&config, &path, &path).await.unwrap();
+        record(&config, &path, &path, &lock(&config).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             owned_upgrade_path(&config, &path).unwrap(),
             Some(path.clone())

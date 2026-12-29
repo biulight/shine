@@ -41,45 +41,57 @@ impl<'a> PresetAssetReader<'a> {
     }
 
     pub fn read_asset_bytes(&self, path: &str) -> Option<Vec<u8>> {
-        read_preset_asset_bytes(path, None, self.overlay_dir)
+        self.overlay_dir
+            .and_then(|root| read_asset(root, path).ok())
+            .or_else(|| read_embedded_asset_bytes(path))
     }
 }
 
-pub(crate) fn read_preset_asset_bytes(
+fn read_asset(root: &Path, path: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(is_safe_asset_path(path), "invalid preset asset path");
+    Overlay::open(root)?.read(Path::new(path))
+}
+
+pub(crate) fn read_completion_asset_bytes(
     path: &str,
     external_root: Option<&Path>,
     overlay_root: Option<&Path>,
 ) -> Option<Vec<u8>> {
-    if !is_safe_asset_path(path) {
-        return None;
+    if let Some(root) = overlay_root {
+        match read_asset(root, path) {
+            Ok(bytes) => return Some(bytes),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(_) => return None,
+        }
     }
-    let read = |root| Overlay::open(root).ok()?.read(Path::new(path)).ok();
-    overlay_root.and_then(read).or_else(|| match external_root {
-        Some(root) => read(root),
+    match external_root {
+        Some(root) => read_asset(root, path).ok(),
         None => read_embedded_asset_bytes(path),
-    })
+    }
 }
 
 /// Read names and the winning Shell manifests. Tab completion never needs script contents.
 pub(crate) fn shell_completion_commands(
     external_root: Option<&Path>,
     overlay_root: Option<&Path>,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let external = external_root.and_then(|root| Overlay::open(root).ok());
-    let overlay = overlay_root.and_then(|root| Overlay::open(root).ok());
-    let paths_in = |layer: Option<&Overlay<'_>>| {
+    let overlay = overlay_root.map(Overlay::open).transpose()?;
+    let paths_in = |layer: Option<&Overlay<'_>>| -> Result<_> {
         let mut paths = BTreeSet::new();
         if let Some(layer) = layer {
-            let _ = layer.collect_paths("shell", &mut paths, None);
+            layer.collect_paths("shell", &mut paths, None)?;
         }
-        paths
+        Ok(paths)
     };
     let base_paths = if external_root.is_some() {
-        paths_in(external.as_ref())
+        paths_in(external.as_ref())?
     } else {
         embedded_asset_paths("shell").into_iter().collect()
     };
-    let overlay_paths = paths_in(overlay.as_ref());
+    let overlay_paths = paths_in(overlay.as_ref())?;
     let mut categories: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for path in base_paths.union(&overlay_paths) {
         if let Some((category, relative)) =
@@ -93,7 +105,7 @@ pub(crate) fn shell_completion_commands(
     }
     let platform = shine_core::runtime::RuntimePlatform::current();
     let shell = crate::shells::get_shell().unwrap_or_default();
-    categories
+    let names = categories
         .into_iter()
         .filter_map(|(category, sources)| {
             let manifest = if sources.contains("shine.toml") {
@@ -118,7 +130,8 @@ pub(crate) fn shell_completion_commands(
             .ok()?;
             (!commands.is_empty()).then(|| (category.to_owned(), commands))
         })
-        .collect()
+        .collect();
+    Ok(names)
 }
 
 pub struct ExtractReport {
@@ -170,9 +183,11 @@ fn is_safe_asset_path(path: &str) -> bool {
 
 pub(crate) struct PresetExport<'a> {
     target: PathBuf,
+    root: PathBuf,
     overwrite: bool,
     overlay: Option<Overlay<'a>>,
     overrides: BTreeSet<String>,
+    embedded: Vec<String>,
 }
 
 impl<'a> PresetAssetReader<'a> {
@@ -183,8 +198,8 @@ impl<'a> PresetAssetReader<'a> {
     ) -> Result<PresetExport<'a>> {
         let overlay = self.overlay_dir.map(Overlay::open).transpose()?;
         let mut overrides = BTreeSet::new();
+        let directory = resolve_output_directory(&std::path::absolute(target)?)?;
         if let Some(overlay) = &overlay {
-            let directory = resolve_output_directory(&std::env::current_dir()?.join(target))?;
             let output_dir = match cap_std::fs::Dir::open_ambient_dir(
                 &directory,
                 cap_std::ambient_authority(),
@@ -194,35 +209,60 @@ impl<'a> PresetAssetReader<'a> {
                 Err(e) => return Err(e).context("opening preset export destination"),
             };
             overlay.collect_paths("", &mut overrides, output_dir.as_ref())?;
+            overrides
+                .retain(|path| !shine_core::runtime::is_configuration_sidecar(Path::new(path)));
             if overwrite && let Some(output) = &output_dir {
                 overlay.check_export_overwrites(output, &directory, &overrides)?;
             }
         }
         Ok(PresetExport {
             target: target.to_owned(),
+            root: directory,
             overwrite,
             overlay,
             overrides,
+            embedded: embedded_asset_paths(""),
         })
     }
 
     pub async fn extract_all(&self, target_dir: &Path, overwrite: bool) -> Result<ExtractReport> {
-        self.prepare_export(target_dir, overwrite)?.extract().await
+        self.prepare_export(target_dir, overwrite)?
+            .extract(&crate::config::early_runtime_dir()?)
+            .await
     }
 }
 
 impl PresetExport<'_> {
-    pub(crate) async fn extract(&self) -> Result<ExtractReport> {
-        let target_dir = &self.target;
+    pub(crate) fn output_paths(&self) -> impl Iterator<Item = &str> {
+        // Report collisions introduced by the overlay before common embedded
+        // assets (e.g. env.toml when exporting into the runtime itself).
+        self.overrides
+            .iter()
+            .chain(&self.embedded)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn verify_destination(&self) -> Result<&Path> {
+        anyhow::ensure!(
+            resolve_output_directory(&std::path::absolute(&self.target)?)? == self.root,
+            "preset export destination changed after preflight; retry"
+        );
+        Ok(&self.root)
+    }
+
+    pub(crate) async fn extract(self, state: &Path) -> Result<ExtractReport> {
+        self.verify_destination()?;
+        crate::persist::check_output_directory(
+            state,
+            &self.target,
+            self.output_paths().map(Path::new),
+        )?;
+        let target_dir = &self.root;
         let overwrite = self.overwrite;
-        let paths = destinations::select(
-            target_dir,
-            embedded_asset_paths(""),
-            &self.overrides,
-            overwrite,
-        )
-        .await?;
-        extract_files(
+        let paths =
+            destinations::select(state, target_dir, self.embedded, &self.overrides, overwrite)
+                .await?;
+        extract_files_at_root(
             paths.iter().map(String::as_str),
             |path| {
                 if let Some(overlay) = &self.overlay
@@ -233,7 +273,9 @@ impl PresetExport<'_> {
                     embedded_export_file(path)
                 }
             },
+            state,
             target_dir,
+            &self.target,
             overwrite,
         )
         .await
@@ -272,10 +314,31 @@ async fn extract_files<'a>(
     target_dir: &Path,
     overwrite: bool,
 ) -> Result<ExtractReport> {
+    let state = crate::config::early_runtime_dir()?;
+    let root =
+        crate::persist::check_output_directory(&state, target_dir, paths.clone().map(Path::new))?;
+    extract_files_at_root(paths, read, &state, &root, target_dir, overwrite).await
+}
+
+async fn extract_files_at_root<'a>(
+    paths: impl Iterator<Item = &'a str> + Clone,
+    read: impl Fn(&str) -> Result<(Vec<u8>, bool)>,
+    state: &Path,
+    target_dir: &Path,
+    reported_dir: &Path,
+    overwrite: bool,
+) -> Result<ExtractReport> {
+    anyhow::ensure!(
+        crate::persist::check_output_directory(state, reported_dir, paths.clone().map(Path::new))?
+            == target_dir,
+        "preset output directory changed before extraction"
+    );
     fs::create_dir_all(target_dir).await?;
-    // An explicitly selected root may be an alias, but nested paths must stay
-    // inside this resolved root without following links or Windows junctions.
     let root = fs::canonicalize(target_dir).await?;
+    anyhow::ensure!(
+        root == target_dir,
+        "preset output directory changed during extraction"
+    );
     let mut report = ExtractReport {
         created: Vec::new(),
         skipped: Vec::new(),
@@ -293,8 +356,13 @@ async fn extract_files<'a>(
     }
     for relative in paths {
         let dest = root.join(relative);
-        let reported_dest = target_dir.join(relative);
+        let reported_dest = reported_dir.join(relative);
 
+        let output = crate::persist::external_output(state, &reported_dest)?;
+        anyhow::ensure!(
+            output.resolved == dest,
+            "preset output directory changed during extraction"
+        );
         check_extraction_parents(&root, &dest, true).await?;
         let previous = extraction_file_metadata(&dest).await?;
         if previous.is_some() && !overwrite {
@@ -310,16 +378,8 @@ async fn extract_files<'a>(
             source_executable
         };
 
-        if !write_extracted_file(
-            &root,
-            &dest,
-            &file,
-            previous.as_ref(),
-            overwrite,
-            executable,
-        )
-        .await?
-        {
+        check_extraction_parents(&root, &dest, false).await?;
+        if !write_extracted_file(output, file, overwrite, executable).await? {
             report.skipped.push(reported_dest);
             continue;
         }
@@ -349,7 +409,10 @@ fn is_extraction_link(metadata: &std::fs::Metadata) -> bool {
 async fn check_extraction_parents(root: &Path, dest: &Path, create_missing: bool) -> Result<()> {
     let mut current = root.to_path_buf();
     let root_metadata = fs::symlink_metadata(root).await?;
-    if !root_metadata.is_dir() || is_extraction_link(&root_metadata) {
+    if !root_metadata.is_dir()
+        || is_extraction_link(&root_metadata)
+        || fs::canonicalize(root).await? != root
+    {
         bail!(
             "preset output root must remain a regular directory: {}",
             escape_controls(&root.display().to_string())
@@ -404,61 +467,14 @@ async fn extraction_file_metadata(path: &Path) -> Result<Option<std::fs::Metadat
     }
 }
 
-struct ExtractionTemp(PathBuf);
-
-impl Drop for ExtractionTemp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 async fn write_extracted_file(
-    root: &Path,
-    dest: &Path,
-    bytes: &[u8],
-    previous: Option<&std::fs::Metadata>,
+    output: crate::persist::OutputPath,
+    bytes: Vec<u8>,
     overwrite: bool,
     executable: bool,
 ) -> Result<bool> {
-    use tokio::io::AsyncWriteExt;
-    check_extraction_parents(root, dest, true).await?;
-    let temp_path = dest.with_file_name(format!(".shine-extract-{}", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .await?;
-    let temp = ExtractionTemp(temp_path);
-    let permissions = previous
-        .map(std::fs::Metadata::permissions)
-        .unwrap_or(file.metadata().await?.permissions());
-    #[cfg(unix)]
-    let permissions = if executable {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = permissions;
-        permissions.set_mode(permissions.mode() | 0o111);
-        permissions
-    } else {
-        permissions
-    };
-    #[cfg(not(unix))]
-    let _ = executable;
-    file.set_permissions(permissions).await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    // Recheck after staging; publication replaces the directory entry instead
-    // of following a leaf symlink or modifying another name of a hard link.
-    check_extraction_parents(root, dest, true).await?;
-    let current = extraction_file_metadata(dest).await?;
-    if !overwrite && current.is_some() {
-        return Ok(false);
-    }
-    let result = if overwrite {
-        crate::persist::finalize_temp(&temp.0, dest).await
-    } else {
-        crate::persist::finalize_temp_new(&temp.0, dest).await
-    };
+    let dest = output.resolved.clone();
+    let result = crate::persist::publish_asset(output, bytes, overwrite, executable).await;
     match result {
         Ok(()) => Ok(true),
         Err(error)
@@ -883,6 +899,40 @@ mod tests {
         fs::remove_dir_all(root).await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mirror_extraction_rechecks_after_reading_the_asset() {
+        let _guard = crate::test_support::env_lock();
+        let root = make_temp_dir().await;
+        let out = root.join("out");
+        let state = root.join("state");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", &state);
+        }
+        let file = out.join("asset");
+        std::fs::write(&file, b"old").unwrap();
+        let result = extract_files(
+            std::iter::once("asset"),
+            |_| {
+                std::os::unix::fs::symlink(&out, state.join("overlay"))?;
+                Ok((b"changed".to_vec(), false))
+            },
+            &out,
+            true,
+        )
+        .await;
+        let bytes = std::fs::read(&file).unwrap();
+        let count = std::fs::read_dir(&out).unwrap().count();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.is_err() && bytes == b"old" && count == 1,
+            "{bytes:?}"
+        );
+    }
+
     #[tokio::test]
     async fn prepared_export_keeps_the_directory_selected_through_a_root_alias() {
         let root = make_temp_dir().await;
@@ -925,9 +975,8 @@ mod tests {
             fs::remove_dir(&alias).await.unwrap();
             link(&replacement);
         }
-        export.extract().await.unwrap();
+        export.extract(&root).await.unwrap();
         assert_eq!(fs::read(out.join("env.toml")).await.unwrap(), b"selected");
-        drop(export);
         fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -1284,7 +1333,7 @@ mod tests {
             fs::write(out.join(first), b"existing").await.unwrap();
             let aliases = out.join(second).exists();
             let overrides = BTreeSet::from([format!("new/{first}"), format!("new/{second}")]);
-            let plan = destinations::select(&out, vec![], &overrides, true).await;
+            let plan = destinations::select(&dir, &out, vec![], &overrides, true).await;
             if aliases {
                 assert!(plan.unwrap_err().to_string().contains("same destination"));
             } else {
@@ -1300,7 +1349,7 @@ mod tests {
                 fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555))
                     .await
                     .unwrap();
-                let plan = destinations::select(&out, vec![], &existing, false).await;
+                let plan = destinations::select(&dir, &out, vec![], &existing, false).await;
                 fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))
                     .await
                     .unwrap();

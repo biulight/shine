@@ -144,25 +144,35 @@ env = [{ source = "KEY", sensitivity = "plain" }, { source = "SOURCE", target = 
 Each ordered entry requires `source` and `sensitivity`; optional `target` defaults to `source`.
 Core derives environment permissions from these inputs. Legacy string entries are accepted only
 by `preset migrate`, which reads their explicit permission sensitivity. Names are validated and
-duplicate targets are rejected at metadata load. At launch the managed wrapper runs through
-`shine env run --no-workspace --with ... -- bun <script>`; `KEY_SECRET` is decrypted per invocation.
-This requires both `shine` and `bun` on `PATH`. Runtime `env` and static `template` transforms are
+duplicate targets are rejected at metadata load. Avoid `SHINE_CONFIG_DIR` and `SHINE_PRESETS`
+as final targets, including Windows case variants. For declared inputs, ordinary Bun uses
+`shine --config-dir <root> env run --no-workspace --with ... -- bun <policy> <script>`.
+Transformed Live Bun resolves the declarations in the renderer process. Both require
+`shine` and `bun` on `PATH` and decrypt `KEY_SECRET` per invocation. Ordinary Bun without
+inputs starts directly. Runtime `env` and static `template` transforms are
 independent and may be combined. Current input rules follow
 [ADR 0151](decisions/0151-structured-preset-environment-inputs.md); the
 [original launcher design](../bun-shell-preset-env-injection-prd.md) predates structured inputs.
 
 ### Shell verification
 
-For an isolated plan check, copy the category into a temporary external preset tree and use the
-side-effect-free install dry-run:
+For Shell, App and Sys checks, start with a fresh custom runtime and clear inherited
+`SHINE_PRESETS`. An explicit base takes [precedence](decisions/0197-source-selection-and-interrupted-rebinds.md)
+over the temporary tree. Replace angle-bracket placeholders before running these examples.
 
 ```bash
-cargo build --target-dir target
-cargo run --target-dir target -- shell list
-cargo run --target-dir target -- shell info <category>
-mkdir -p .tmp-home/.shine/presets/shell
-cp -R presets/shell/<category> .tmp-home/.shine/presets/shell/
-env SHINE_CONFIG_DIR=$PWD/.tmp-home/.shine cargo run --target-dir target -- shell install <category> --dry-run
+(
+  set -e
+  unset SHINE_PRESETS
+  cargo build --target-dir target
+  preset_check_dir=$(mktemp -d)
+  mkdir -p "$preset_check_dir/shine/presets/shell"
+  cp -R "presets/shell/<category>" "$preset_check_dir/shine/presets/shell/"
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- shell list
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- shell info "<category>"
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- shell install "<category>" --dry-run
+  printf 'Temporary verification directory: %s\n' "$preset_check_dir"
+)
 ```
 
 The dry-run validates deployment inputs and prints intended links without extracting, snapshotting,
@@ -290,12 +300,17 @@ With `SHINE_CONFIG_DIR` set, copy the category under test into the isolated pres
 repository root (replace `<category>` with the category under test):
 
 ```bash
-preset_check_dir=$(mktemp -d)
-mkdir -p "$preset_check_dir/shine/presets/app"
-cp -R "presets/app/<category>" "$preset_check_dir/shine/presets/app/"
-env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- app list
-env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- app info <category>
-env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- app install <category> --dry-run
+(
+  set -e
+  unset SHINE_PRESETS
+  preset_check_dir=$(mktemp -d)
+  mkdir -p "$preset_check_dir/shine/presets/app"
+  cp -R "presets/app/<category>" "$preset_check_dir/shine/presets/app/"
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- app list
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- app info "<category>"
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- app install "<category>" --dry-run
+  printf 'Temporary verification directory: %s\n' "$preset_check_dir"
+)
 ```
 
 Clean up only the temporary directory created above. For pristine embedded metadata, use a
@@ -352,14 +367,22 @@ items = ["neovim"]
   `shine trust grant sys/<item>`;
   static detection/provider metadata and declarative PATH/env/aliases remain inspectable.
 
-Verify with:
+Check a bootstrap item for the current OS in an isolated runtime. Substitute the
+matching preset directory name for `<os_id>` and an actual bootstrap ID for `<item>`.
 
 ```bash
-cargo build --target-dir target
-cargo run --target-dir target -- sys list
-cargo run --target-dir target -- sys info <item>
-cargo run --target-dir target -- sys bootstrap <item> --dry-run
+(
+  set -e
+  unset SHINE_PRESETS
+  cargo build --target-dir target
+  preset_check_dir=$(mktemp -d)
+  mkdir -p "$preset_check_dir/shine/presets/sys"
+  cp -R "presets/sys/<os_id>" "$preset_check_dir/shine/presets/sys/"
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- sys list
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- sys info "<item>"
+  env SHINE_CONFIG_DIR="$preset_check_dir/shine" cargo run --target-dir target -- sys bootstrap "<item>" --dry-run
+  printf 'Temporary verification directory: %s\n' "$preset_check_dir"
+)
 ```
 
-The sys commands may initialize config state. Use an isolated `SHINE_CONFIG_DIR` and copy the OS
-preset into its `presets/sys/<os_id>/` tree when the check must not touch the real Shine directory.
+The temporary directory isolates Shine state. System detection can still observe the host.

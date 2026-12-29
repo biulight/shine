@@ -3,6 +3,7 @@ use crate::env::broker::WorkspaceSnapshot;
 
 fn context() -> SessionContext {
     SessionContext {
+        state: std::env::temp_dir().join("state"),
         host: "dev".into(),
         ssh_options: vec![],
         local_dir: std::env::temp_dir(),

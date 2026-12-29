@@ -18,19 +18,23 @@ pub fn complete_from_env() {
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| words.len().saturating_sub(1));
         let Ok(matches) = crate::commands::Cli::command()
+            // Keep the raw operand. With a String parser, ignore_errors would
+            // silently discard a completed non-UTF-8 override.
+            .mut_arg("config_dir", |arg| {
+                arg.value_parser(clap::value_parser!(std::ffi::OsString))
+            })
             .ignore_errors(true)
             .try_get_matches_from(words.iter().take(cursor))
         else {
-            return command();
+            return crate::commands::Cli::command();
         };
-        if let Some(dir) = matches
-            .get_one::<String>("config_dir")
-            .filter(|dir| !dir.trim().is_empty())
-        {
-            // SAFETY: completion runs before Tokio starts and exits after printing candidates.
-            unsafe {
-                std::env::set_var("SHINE_CONFIG_DIR", dir);
-            }
+        let dir = matches
+            .get_one::<std::ffi::OsString>("config_dir")
+            .map(|v| v.as_os_str());
+        // SAFETY: completion runs before Tokio starts and exits after printing candidates.
+        if unsafe { crate::config::anchor_path_overrides(dir) }.is_err() {
+            // Never offer dynamic candidates from a fallback registry.
+            return crate::commands::Cli::command();
         }
         let mut active = &matches;
         while let Some((_, child)) = active.subcommand() {
@@ -273,18 +277,21 @@ fn shell_info_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<String>> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeMap::new();
-    };
-    let mut names = crate::presets::shell_completion_commands(
-        paths
-            .preset_root
-            .is_external()
-            .then_some(paths.presets_dir.as_path()),
-        paths.presets_overlay_dir.as_deref(),
-    );
+    let mut names = runtime_paths()
+        .and_then(|paths| {
+            crate::presets::shell_completion_commands(
+                paths
+                    .preset_root
+                    .is_external()
+                    .then_some(paths.presets_dir.as_path()),
+                paths.presets_overlay_dir.as_deref(),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
     if matches!(scope, PresetCandidates::AvailableOrInstalled) {
-        for entry in installed_shell_entries(&paths.shine_dir) {
+        let config = crate::config::Config::for_user_registry();
+        for entry in installed_shell_entries(config.shine_dir()) {
             names
                 .entry(entry.category)
                 .or_default()
@@ -295,15 +302,15 @@ fn shell_command_names(scope: PresetCandidates) -> BTreeMap<String, BTreeSet<Str
 }
 
 fn app_category_names(scope: PresetCandidates) -> BTreeSet<String> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeSet::new();
-    };
-    let mut names = category_names(&paths, "app");
+    let mut names = runtime_paths()
+        .map(|paths| category_names(&paths, "app"))
+        .unwrap_or_default();
     if matches!(scope, PresetCandidates::AvailableOrInstalled) {
-        for_each_installed_app_file(&paths.shine_dir, |category, _| {
+        let config = crate::config::Config::for_user_registry();
+        for_each_installed_app_file(config.shine_dir(), |category, _| {
             names.insert(category.to_owned());
         });
-        if let Ok(categories) = crate::apps::secret_files::recorded_categories(&paths.shine_dir) {
+        if let Ok(categories) = crate::apps::secret_files::recorded_categories(config.shine_dir()) {
             names.extend(categories);
         }
     }
@@ -343,10 +350,20 @@ fn app_capability_names(capability: AppCapability) -> BTreeSet<String> {
         .chain(paths.presets_overlay_dir.as_ref())
     {
         let apps = root.join("app");
-        for name in fs_category_names(&apps).unwrap_or_default() {
+        let Some(categories) = fs_category_names(&apps) else {
+            return BTreeSet::new();
+        };
+        for name in categories {
             let manifest = apps.join(&name).join("shine.toml");
-            if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-                manifests.insert(name, manifest);
+            match manifest.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    manifests.insert(name, Some(manifest));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    // An inaccessible override cannot inherit base capabilities.
+                    manifests.insert(name, None);
+                }
+                _ => {}
             }
         }
     }
@@ -373,7 +390,7 @@ fn app_capability_names(capability: AppCapability) -> BTreeSet<String> {
         );
     }
     names.extend(manifests.into_iter().filter_map(|(name, path)| {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = std::fs::read(path?).ok()?;
         let manifest = toml::from_slice::<toml::Value>(&bytes).ok()?;
         app_manifest_has_capability(&manifest, capability).then_some(name)
     }));
@@ -441,17 +458,15 @@ fn upgrade_target_candidates() -> Vec<CompletionCandidate> {
 }
 
 fn installed_target_names() -> BTreeSet<String> {
-    let Some(paths) = runtime_paths() else {
-        return BTreeSet::new();
-    };
+    let config = crate::config::Config::for_user_registry();
     let mut names = BTreeSet::new();
-    for_each_installed_app_file(&paths.shine_dir, |category, file| {
+    for_each_installed_app_file(config.shine_dir(), |category, file| {
         names.insert(category.to_owned());
         names.insert(format!("app/{category}"));
         names.insert(format!("{category}/{file}"));
         names.insert(format!("app/{category}/{file}"));
     });
-    for entry in installed_shell_entries(&paths.shine_dir) {
+    for entry in installed_shell_entries(config.shine_dir()) {
         let category = entry.category;
         let command = entry.command;
         names.insert(category.clone());
@@ -461,6 +476,13 @@ fn installed_target_names() -> BTreeSet<String> {
         names.insert(command);
     }
     names
+}
+
+// Completion runs before Tokio. Use the regular-file, nonblocking reader here too.
+fn receipt_contents(path: &Path) -> Option<String> {
+    crate::config::ConfigInput::capture_sync(path)
+        .ok()?
+        .contents
 }
 
 fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &str)) {
@@ -474,7 +496,7 @@ fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &st
         source: String,
     }
 
-    if let Ok(content) = std::fs::read_to_string(shine_dir.join("app-manifest.toml"))
+    if let Some(content) = receipt_contents(&shine_dir.join("app-manifest.toml"))
         && let Ok(manifest) = toml::from_str::<AppManifest>(&content)
     {
         for entry in manifest.entries {
@@ -490,7 +512,7 @@ fn for_each_installed_app_file(shine_dir: &Path, mut visit: impl FnMut(&str, &st
 
 fn installed_shell_entries(shine_dir: &Path) -> Vec<shine_core::runtime::ShellManifestEntry> {
     use shine_core::runtime::{SHELL_MANIFEST_FILE, SHELL_MANIFEST_SCHEMA_VERSION, ShellManifest};
-    if let Ok(content) = std::fs::read_to_string(shine_dir.join(SHELL_MANIFEST_FILE))
+    if let Some(content) = receipt_contents(&shine_dir.join(SHELL_MANIFEST_FILE))
         && let Ok(manifest) = toml::from_str::<ShellManifest>(&content)
         && manifest.schema_version <= SHELL_MANIFEST_SCHEMA_VERSION
     {
@@ -511,7 +533,7 @@ enum SysCandidates {
 }
 
 fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
-    let (Some(paths), Ok(os)) = (runtime_paths(), crate::sys::completion_os_id()) else {
+    let Ok(os) = crate::sys::completion_os_id() else {
         return BTreeSet::new();
     };
     let mut names = BTreeSet::new();
@@ -521,8 +543,9 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
         SysCandidates::Disable | SysCandidates::Upgrade | SysCandidates::Uninstall
     ) {
         use shine_core::runtime::{SYS_MANIFEST_FILE, SysRunManifest};
-        if let Ok(bytes) = std::fs::read(paths.shine_dir.join(SYS_MANIFEST_FILE))
-            && let Ok(manifest) = SysRunManifest::parse(&bytes)
+        let config = crate::config::Config::for_user_registry();
+        if let Some(content) = receipt_contents(&config.shine_dir().join(SYS_MANIFEST_FILE))
+            && let Ok(manifest) = SysRunManifest::parse(content.as_bytes())
         {
             for entry in manifest.entries.into_iter().filter(|e| e.os_id == os) {
                 if entry.managed {
@@ -536,7 +559,10 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
             return managed_records;
         }
     }
-    let manifest = crate::presets::read_preset_asset_bytes(
+    let Some(paths) = runtime_paths() else {
+        return names;
+    };
+    let manifest = crate::presets::read_completion_asset_bytes(
         &format!("sys/{os}/shine.toml"),
         paths
             .preset_root
@@ -576,7 +602,7 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
 fn task_name_candidates() -> Vec<CompletionCandidate> {
     use crate::task::manifest::{TASKS_FILE, TaskManifest};
 
-    let config = crate::config::Config::for_personal_tasks();
+    let config = crate::config::Config::for_user_registry();
     let names = std::fs::read_to_string(config.shine_dir().join(TASKS_FILE))
         .ok()
         .and_then(|content| toml::from_str::<TaskManifest>(&content).ok())
@@ -595,25 +621,32 @@ fn category_names(paths: &crate::config::ReadOnlyRuntimePaths, kind: &str) -> BT
     } else {
         embedded_category_names(kind)
     };
-    if let Some(overlay_dir) = &paths.presets_overlay_dir
-        && let Some(fs_names) = fs_category_names(&overlay_dir.join(kind))
-    {
+    if let Some(overlay_dir) = &paths.presets_overlay_dir {
+        let Some(fs_names) = fs_category_names(&overlay_dir.join(kind)) else {
+            return BTreeSet::new();
+        };
         names.extend(fs_names);
     }
     names
 }
 
 fn runtime_paths() -> Option<crate::config::ReadOnlyRuntimePaths> {
-    crate::config::discover_runtime_paths_read_only()
+    let paths = crate::config::discover_runtime_paths_read_only().ok()?;
+    if let Some(root) = &paths.presets_overlay_dir {
+        // A searchable directory can still deny enumeration of the active overlay.
+        std::fs::read_dir(root).ok()?;
+    }
+    Some(paths)
 }
 
 fn fs_category_names(root: &Path) -> Option<BTreeSet<String>> {
-    if !root.is_dir() {
-        return None;
-    }
-
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    };
     let mut names = BTreeSet::new();
-    for entry in std::fs::read_dir(root).ok()? {
+    for entry in entries {
         let entry = entry.ok()?;
         if !is_git_metadata_entry(&entry.path())
             && entry.file_type().ok()?.is_dir()
@@ -683,12 +716,15 @@ mod tests {
         let _guard = env_lock();
         let dir = temp_dir("embedded");
         std::fs::create_dir_all(&dir).unwrap();
-        // An empty isolated project selects embedded metadata without consulting user presets.
-        std::fs::write(dir.join("shine.config.toml"), "").unwrap();
+        // Select Embedded with an isolated implicit home, independent of the marker.
+        std::fs::write(dir.join("shine.config.toml"), "broken = [").unwrap();
         let original_dir = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
         unsafe {
-            std::env::set_var("SHINE_CONFIG_DIR", dir.join("state"));
+            std::env::set_var("HOME", &dir);
+            std::env::set_var("USERPROFILE", &dir);
+            std::env::remove_var("SUDO_USER");
+            std::env::remove_var("SHINE_CONFIG_DIR");
             std::env::remove_var("SHINE_PRESETS");
         }
 
@@ -725,10 +761,13 @@ mod tests {
         assert!(preset_copy.contains("sys/macos"));
         assert!(!preset_copy.contains("surge"));
         assert!(
-            !dir.join("state").exists(),
+            !dir.join(".shine").exists(),
             "completion initialized runtime state"
         );
-        assert_eq!(std::fs::read(dir.join("shine.config.toml")).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(dir.join("shine.config.toml")).unwrap(),
+            b"broken = ["
+        );
         std::env::set_current_dir(original_dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

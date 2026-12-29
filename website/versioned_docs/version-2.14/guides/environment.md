@@ -257,6 +257,7 @@ same-account processes may read the plaintext. Use the SSH Secret Broker when th
 must stay local and only a selected remote child should receive the value. The remote administrator
 or same-account processes can still inspect that child.
 
+For direct broker requests, check [local terminal support](./ssh-transfer.md#broker-client) first.
 For setup commands, local policies, enrollment, and the complete security boundary, see
 [SSH sessions, secret brokering, and file transfer](./ssh-transfer.md#provide-secrets-to-remote-commands-on-demand).
 
@@ -330,6 +331,21 @@ Use UTF-8 paths in TOML.
 Replacing an existing identity requires `--force`. Keep a secure backup if you still need it to
 decrypt older data. Unix identity files are accessible only to their owner.
 
+### Test a recovery recipient {#test-age-recipients}
+
+In a separate test workspace, set `backend` to `"age"` under `[env.encryption]`
+and list the exact combination you intend to use in `age_recipients`. Put a
+non-sensitive test string under `[secret]` in an environment source file and run
+`shine env secret seal`. A `[plain]` entry alone does not test encryption.
+Verify that the recovery identity alone can read the original value from the
+new ciphertext without the device or its plugin.
+
+For example, `age-keygen` 1.4.0 can generate an `age1pq...` recipient by default.
+Combining it with a classic `age1tag...` recipient can fail with
+`incompatible recipients`. If sealing fails, check the source files for
+plaintext before sharing or committing anything. Keep your existing identities
+and test a compatible combination separately.
+
 ### Use Touch ID on macOS
 
 On macOS, choose a Secure Enclave identity instead when decryption should require local user
@@ -398,8 +414,9 @@ unchanged and can still be decrypted.
 
 ### Add recipients to existing workspace secrets
 
-Changing `age_recipients` alone does not update existing ciphertext. Keep the existing recipients
-and append the new members' public recipients in `shine.workspace.toml`:
+Changing `age_recipients` alone does not update existing ciphertext.
+[Test the new combination](#test-age-recipients) first. Keep the existing recipients
+and append the new members' public recipients in `shine.workspace.toml`.
 
 ```toml
 [env.encryption]
@@ -435,8 +452,9 @@ upstream credentials; rotate exposed credentials at their source when necessary.
 
 :::caution Experimental (Beta)
 The [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone) integration is experimental.
-Use synthetic or disposable data, not real or production secrets. Keep an independently tested
-recovery recipient that does not depend on the same phone, computer, or plugin state.
+Use synthetic or disposable data, not real or production secrets. Keep an
+[independently tested recovery recipient](#test-age-recipients) that does not
+depend on the same phone, computer, or plugin state.
 :::
 
 <details>

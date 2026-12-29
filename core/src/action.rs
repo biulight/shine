@@ -877,6 +877,13 @@ pub enum ActionKindV1 {
         desired_receipt: Box<ShellLauncherReceiptV1>,
         resources: Vec<ShellLauncherUpdateResourceV1>,
     },
+    MigrateLegacyShellLauncher {
+        /// False for an unrecorded launcher. A repair keeps the matching receipt
+        /// throughout and needs an explicit commit marker.
+        receipt_unchanged: bool,
+        desired_receipt: Box<ShellLauncherReceiptV1>,
+        resources: Vec<ShellLauncherUpdateResourceV1>,
+    },
     RemoveShellLauncher {
         previous_receipt: Box<ShellLauncherReceiptV1>,
         resources: Vec<ShellLauncherRemovalResourceV1>,
@@ -1148,6 +1155,12 @@ pub struct ShellSnapshotRemovalSpecV1 {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShellLauncherReceiptV1 {
+    /// Exact cache helpers written by Shine. No uninstall rights are implied.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cache_helpers: std::collections::BTreeMap<PathBuf, u64>,
+    /// Inventory of a shared installed external snapshot, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_digest: Option<crate::plan::SnapshotDigestV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1174,7 +1187,7 @@ pub struct ShellLauncherReceiptV1 {
 impl ShellLauncherReceiptV1 {
     pub(crate) fn validated_configuration(
         &self,
-    ) -> anyhow::Result<shell_receipt::ValidatedShellConfiguration<'_>> {
+    ) -> anyhow::Result<shell_receipt::ValidatedShellConfiguration> {
         shell_receipt::ShellReceiptConfiguration {
             format: self.launcher_format.as_deref(),
             config_dir: self.launcher_config_dir.as_deref(),
@@ -1548,7 +1561,7 @@ impl fmt::Display for ActionIrError {
                 write!(formatter, "unsupported action IR schema version {version}")
             }
             Self::Invalid(message) => formatter.write_str(message),
-            Self::DuplicateAction(action) => write!(formatter, "duplicate action id `{action}`"),
+            Self::DuplicateAction(_) => formatter.write_str("duplicate action id"),
         }
     }
 }
@@ -1688,6 +1701,8 @@ mod tests {
     #[test]
     fn native_cmd_action_receipt_validates_format_without_widening_legacy_contract() {
         let receipt = ShellLauncherReceiptV1 {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: Some("native-cmd-v2".into()),
             launcher_config_dir: None,
             category: "demo".into(),
@@ -1869,6 +1884,8 @@ mod tests {
 
     fn snapshot_launcher_receipt(source: &[u8]) -> ShellLauncherReceiptV1 {
         ShellLauncherReceiptV1 {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
             category: "demo".to_string(),

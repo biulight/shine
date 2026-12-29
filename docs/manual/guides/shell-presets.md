@@ -1,13 +1,12 @@
 ---
 title: Manage shell presets
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # Manage shell presets
 
-Shell presets install reusable scripts as commands you can call directly in Bash, Zsh, or
-PowerShell. Some commands need an additional runtime such as Bun; check the preset's requirements
-before installing.
+Shell presets install commands for shells including Bash, Zsh and PowerShell. Some require a runtime
+such as Bun. Scripts that change your current session must work in the shell you use.
 
 :::info What this changes & how to undo
 - **What Shine writes:** standalone command shims under `~/.shine/bin/`, internal preset files under `~/.shine/presets/shell/`, and (for commands that modify your current shell session, such as `setproxy`) managed fragments in your shell startup profile.
@@ -36,9 +35,11 @@ Shell commands run with your permissions without sandbox isolation. Review and a
 or overlay code before using it. Interactive confirmation can approve one operation; automation
 with `--yes` requires an existing trust grant. This option skips only the prompt, keeps safety
 checks, and cannot be combined with `--dry-run`. See
-[Custom presets](./custom-presets.md#declare-permissions) for authorization steps.
+[Authorize external code](./custom-presets.md#authorize-external-code) for authorization steps.
 
-Open a new terminal or reload the shell profile after installation. To install completions, run:
+Open a new terminal after installation. To register Shine completions for Bash, Zsh
+or PowerShell, run the command below. On Unix, check that `SHELL` identifies the
+intended shell first, especially if you started Bash inside another shell.
 
 ```bash
 shine completions install
@@ -54,7 +55,15 @@ shine info shell/proxy --diff
 shine shell install proxy --replace-managed
 ```
 
-`--replace-managed` overwrites managed content, including your local edits.
+`--replace-managed` can overwrite managed settings. It cannot take over an edited or
+unverified preset file. If installation or upgrade stops, check which copy you want to use.
+
+- For your own presets, set `SHINE_PRESETS` to the source root containing `shell/` and review the plan.
+- For built-in presets, back up and move conflicting files out of `~/.shine/presets/shell/<CATEGORY>/`.
+- For an unverified external snapshot, check the original source first. Older installations
+  may lack a record of the complete snapshot. Back up and move the affected
+  `~/.shine/installed/shell/<CATEGORY>/` directory aside, then reinstall the commands you use.
+  Commands sharing that snapshot may be unavailable until you finish.
 
 If a command conflicts with an existing file, inspect the reported path before removing or
 replacing it. After switching preset sources or updating Shine, run
@@ -96,20 +105,47 @@ Review and confirm the uninstall plan. Removing one command preserves other inst
 in its category and the shared files they need. External preset sources, `~/.shine/config.toml`,
 and unrelated shell configuration are preserved.
 
-Without a target, `shine shell uninstall` removes all Shell presets, remaining managed startup
-configuration, and the entire internal Shell cache, including extra files you stored there.
-Targeted category or command removal preserves those extra cache files. Check the scope with
-`shine shell uninstall --dry-run` first.
+Without a target, `shine shell uninstall` removes all installed Shell presets and remaining
+managed startup configuration. In the internal Shell cache, Shine removes only unchanged
+scripts it can verify against installation records and the built-in presets. Edited scripts,
+extra files and unverified copies remain, including unverified external snapshots. Check the scope with `shine shell uninstall --dry-run` first.
 
-Uninstall and recovery do not require trust in the code being removed. If an old script still uses
-`--purge`, remove it as described in [Upgrades and migration](./upgrading.md#upgrade-to-shine-26).
+Uninstall and recovery do not require trust in the code being removed.
+
+## Refresh commands and completions after updating Shine {#refresh-shell-integration}
+
+Updating Shine alone leaves installed launchers and functions in the current session
+unchanged. If you use a custom Shine configuration directory (`--config-dir <DIR>`),
+put `--config-dir <DIR>` immediately after `shine` when upgrading commands or installing completions.
+
+- **macOS Bash 3.2:** if Shine runs but completion fails, rerun `shine completions install`,
+  open a new Bash session loading `~/.bashrc`, verify `complete -p shine`, and test `shine compl` + Tab.
+- **Fish:** for a `live` command that needs to be sourced, confirm `SHELL` points to Fish,
+  run `shine upgrade shell/<CATEGORY>/<COMMAND>`, and try the function in a new session.
+  Automatic Shine completion registration is unavailable in Fish.
+- **Windows:** if your Shine configuration directory, script path, category name, or command name
+  contains non-ASCII characters, run `shine upgrade shell/<CATEGORY>` to refresh affected Bun launchers.
+  If an older PowerShell startup file fails to load the managed profile, run `shine completions install`
+  to refresh the `# >>> shine >>>` startup block (review and preserve any personal edits if Shine reports it was edited).
 
 ## Update external presets
 
-In the default **snapshot mode** (where installed commands run from a reviewed copy cached at install/upgrade time), source edits affect installed commands only after you review and
-apply an update. Use `shine update shell/<CATEGORY>` to inspect changes, then
-`shine upgrade shell/<CATEGORY>`. Shared-file changes can affect other installed commands in the
-category; review the entire scope in the plan. Commands not already installed are not added.
+In the default **snapshot mode**, installed commands share a reviewed copy of their
+category. Use `shine update shell/<CATEGORY>` to inspect changes and
+`shine upgrade shell/<CATEGORY>` to update the installed commands together.
+
+Even with a command name, `shine upgrade shell/<CATEGORY>/<COMMAND>` upgrades all
+installed commands in that category. It leaves uninstalled commands out.
+If installing one command would replace another installed command's script,
+Shine stops. Review and upgrade the category first, then retry the install.
+
+Even if only a shared helper changes, review every installed command listed in the
+plan. Each affected external command needs a matching trust grant or your approval
+for this operation. With `--yes`, all required grants must already be in place.
+
+If a category upgrade stops partway through, follow any `shine shell recover` prompt,
+then rerun `shine upgrade shell/<CATEGORY>`. Review pending installation records even
+when the scripts already match. Finish the upgrade before removing individual commands.
 
 Live mode uses edited source on the next invocation and requires `--development` trust.
 Use it only when you trust future code changes from that source; ordinary snapshot grants do not
@@ -122,4 +158,4 @@ Browse the [built-in Shell presets](../built-in-presets/index.md#shell-presets) 
 and their prerequisites. `shine shell list` shows entries available on the current platform.
 
 To write a cross-platform command preset with Bun, see
-[Shell entries with an optional runtime](./custom-presets.md#shell-entries-with-an-optional-runtime).
+[Shell entries with an optional runtime](./author-presets.md#shell-entries-with-an-optional-runtime).

@@ -139,6 +139,7 @@ impl<'a> AppCommitAction<'a> {
             }),
             ActionKindV1::CreateShellLauncher { .. }
             | ActionKindV1::UpdateShellLauncher { .. }
+            | ActionKindV1::MigrateLegacyShellLauncher { .. }
             | ActionKindV1::RemoveShellLauncher { .. }
             | ActionKindV1::RemoveLegacyShellLauncher { .. }
             | ActionKindV1::ReplaceShellSnapshot { .. }

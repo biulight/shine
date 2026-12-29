@@ -258,13 +258,13 @@ mod tests {
         );
         let manifest = load_manifest(&config).await;
         assert!(manifest.entries.is_empty());
-        assert!(!user_file.exists());
+        assert_eq!(fs::read(&user_file).await.unwrap(), b"user-owned content");
 
         // Whole-shell removal can repeat. A selected missing command still errors.
         handle_uninstall_approved(&config, None, false, true)
             .await
             .unwrap();
-        assert!(!user_file.exists());
+        assert_eq!(fs::read(&user_file).await.unwrap(), b"user-owned content");
         assert_eq!(
             fs::read(config.config_path()).await.unwrap(),
             b"# retain configuration\n"
@@ -526,16 +526,8 @@ mod tests {
         handle_uninstall_approved(&config, None, false, true)
             .await
             .unwrap();
-        assert!(
-            !extra.exists(),
-            "whole-shell purge includes extra cache-tree files"
-        );
-
+        assert_eq!(fs::read(&extra).await.unwrap(), b"extra cache-tree file");
         assert!(!config.bin_dir().exists(), "bin_dir should be purged");
-        assert!(
-            !config.presets_dir().join("shell").exists(),
-            "shell presets dir should be purged"
-        );
         // config.toml must never be removed by uninstall
         assert_eq!(
             fs::read(config.config_path()).await.unwrap(),

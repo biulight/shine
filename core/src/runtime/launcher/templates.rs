@@ -17,9 +17,17 @@ pub(super) fn unix_bun_launcher_content(
     name: &str,
     bun_dependencies: BunDependencyMode,
     env: &[String],
+    binding: Option<&Path>,
 ) -> String {
     let target = source.display().to_string();
     let quoted_target = shell_single_quote(&target);
+    let root = binding.map(|dir| shell_single_quote(&dir.display().to_string()));
+    let config_arg = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("--config-dir {dir} "));
+    let prefix = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("SHINE_CONFIG_DIR={dir} "));
     let quoted_name = shell_single_quote(name);
     let install_arg = bun_dependencies.install_arg();
     // Empty `env` reproduces the v1 launcher byte-for-byte (no `shine` dependency);
@@ -28,7 +36,7 @@ pub(super) fn unix_bun_launcher_content(
     let (shine_check, runner) = if env.is_empty() {
         (
             String::new(),
-            format!("exec bun {install_arg} {quoted_target} \"$@\"\n"),
+            format!("{prefix}exec bun {install_arg} {quoted_target} \"$@\"\n"),
         )
     } else {
         let with_args = env
@@ -43,7 +51,7 @@ pub(super) fn unix_bun_launcher_content(
                  exit 127\nfi\n"
             ),
             format!(
-                "exec shine env run --no-workspace {with_args} -- bun {install_arg} {quoted_target} \"$@\"\n"
+                "exec shine {config_arg}env run --no-workspace {with_args} -- bun {install_arg} {quoted_target} \"$@\"\n"
             ),
         )
     };
@@ -67,13 +75,14 @@ pub(super) fn unix_live_launcher_content(
     bun_dependencies: BunDependencyMode,
     env: &[String],
     render_target: &str,
+    binding: Option<&Path>,
 ) -> String {
     let target = source.display().to_string();
     let quoted_source = shell_single_quote(&target);
     let quoted_name = shell_single_quote(name);
     let quoted_render_target = shell_single_quote(render_target);
-    let config_dir = live_config_dir(source);
-    let config_arg = if config_dir.file_name() == Some(OsStr::new(".shine")) {
+    let config_dir = binding.map_or_else(|| live_config_dir(source), Path::to_path_buf);
+    let config_arg = if binding.is_none() && config_dir.file_name() == Some(OsStr::new(".shine")) {
         String::new()
     } else {
         format!(
@@ -88,6 +97,10 @@ pub(super) fn unix_live_launcher_content(
          shine {config_arg}__shell-render {quoted_render_target} || {{ _shine_code=$?; return $_shine_code 2>/dev/null || exit $_shine_code; }}\n"
     );
     let runner = match runtime {
+        LinkRuntime::Native if binding.is_some() => format!(
+            "if [[ \"${{ZSH_EVAL_CONTEXT-}}\" == *:file || \"${{ZSH_EVAL_CONTEXT-}}\" == *:file:* || ( -n \"${{BASH_VERSION-}}\" && \"${{BASH_SOURCE-}}\" != \"$0\" ) ]]; then\n  . {quoted_source} \"$@\"\n  return $?\nfi\n\
+             exec {quoted_source} \"$@\"\n"
+        ),
         LinkRuntime::Native => format!(
             "_shine_sourced=false\n\
              case \"$ZSH_EVAL_CONTEXT\" in *:file|*:file:*) _shine_sourced=true ;; esac\n\
@@ -138,37 +151,93 @@ pub(super) fn powershell_live_bun_launch_content(
     source: &Path,
     config: &Path,
     target: &str,
+    current_location: bool,
 ) -> String {
     let config = powershell_single_quote_contents(&windows_native_path(config));
     let target = powershell_single_quote_contents(target);
-    format!(
-        // PowerShell 5.1's native binder drops empty args and consumes `--`.
-        // Encode the Windows argv explicitly and inherit the caller's stdio.
-        r#"{SHIM_MANAGED_MARKER}
-{SHIM_TARGET_PREFIX}{}
-$shine = Get-Command shine -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $shine) {{ exit 127 }}
-function ConvertTo-ShineArgument([string]$value) {{
-  $escaped = [regex]::Replace($value, '(\\*)"', '$1$1\"')
-  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
-  return '"' + $escaped + '"'
-}}
-$argv = @('--config-dir', '{config}', '__shell-launch', '{target}', '--') + @($args)
-$start = New-Object System.Diagnostics.ProcessStartInfo
-$start.FileName = $shine.Source
-$start.UseShellExecute = $false
-$start.Arguments = ($argv | ForEach-Object {{ ConvertTo-ShineArgument $_ }}) -join ' '
-$process = New-Object System.Diagnostics.Process
-$process.StartInfo = $start
-try {{
-  [void]$process.Start()
-  $process.WaitForExit()
-  $code = $process.ExitCode
-}} finally {{ $process.Dispose() }}
-exit $code
-"#,
-        source.display(),
+    powershell_bun_process(
+        &source.display().to_string(),
+        "shine",
+        &format!("'--config-dir', '{config}', '__shell-launch', '{target}', '--'"),
+        "",
+        "",
+        current_location,
     )
+}
+
+#[cfg(any(not(unix), test))]
+fn powershell_bun_process(
+    source: &str,
+    program: &str,
+    argv: &str,
+    check: &str,
+    child_env: &str,
+    current_location: bool,
+) -> String {
+    let bom = if current_location { "\u{feff}" } else { "" };
+    // Preserve the historical regex anchor for exact Shell receipt reconstruction.
+    let body = crate::shell_quote::powershell_process_body(
+        program,
+        argv,
+        child_env,
+        current_location,
+        "$",
+    );
+    format!("{bom}{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{source}\n{check}{body}")
+}
+
+#[cfg(any(not(unix), test))]
+pub(super) fn cmd_utf8_bun_content(spec: &LinkSpec, config: &Path) -> String {
+    // Read only the installation literals as UTF-8. Restore the original page
+    // before expanding argv or starting any application. Never read caller stdin.
+    let source = windows_native_path(&spec.source);
+    let root = windows_native_path(config).replace('%', "%%");
+    let target = spec
+        .render_target
+        .as_deref()
+        .unwrap_or(&source)
+        .replace('%', "%%");
+    let install = spec.bun_dependencies.install_arg();
+    let launch = if spec.render_target.is_some() {
+        "shine --config-dir \"%_shine_root%\" __shell-launch \"%_shine_target%\" -- %*".to_owned()
+    } else if spec.env.is_empty() {
+        format!("set \"SHINE_CONFIG_DIR=%_shine_root%\" & bun {install} \"%_shine_target%\" %*")
+    } else {
+        let args = spec
+            .env
+            .iter()
+            .map(|s| format!("--with {s}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "shine --config-dir \"%_shine_root%\" env run --no-workspace {args} -- bun {install} \"%_shine_target%\" %*"
+        )
+    };
+    let mut cmd = format!(
+        "@echo off\r\ngoto :shine_launch\r\nREM shine-managed\r\nREM shine-target: {source}\r\n:shine_launch\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+    );
+    if spec.render_target.is_none() {
+        cmd.push_str("where bun >nul 2>nul || (echo shine: Bun was not found on PATH. 1>&2 & exit /b 127)\r\n");
+    }
+    if spec.render_target.is_some() || !spec.env.is_empty() {
+        cmd.push_str("where shine >nul 2>nul || (echo shine: shine was not found on PATH. 1>&2 & exit /b 127)\r\n");
+    }
+    // chcp reports the input page but writes both. CMD decodes the batch
+    // file using the output page, which can differ in an inherited console.
+    cmd.push_str(&format!(
+        "setlocal EnableExtensions\r\nset \"_shine_out=\"\r\n\
+         set \"_shine_ps=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"\r\n\
+         for /f \"tokens=1,2\" %%I in ('\"\"%_shine_ps%\" -NoProfile -NonInteractive -Command \"[string][Console]::InputEncoding.CodePage + [char]32 + [Console]::OutputEncoding.CodePage\" <nul\"') do (set \"_shine_in=%%I\"& set \"_shine_out=%%J\")\r\n\
+         if not defined _shine_out (echo shine: cannot read console code pages. 1>&2 & exit /b 1)\r\n\
+         if not \"%_shine_out%\"==\"65001\" \"%SystemRoot%\\System32\\chcp.com\" 65001 <nul >nul || exit /b 1\r\n\
+         set \"_shine_root={root}\"\r\nset \"_shine_target={target}\"\r\n\
+         if not \"%_shine_out%\"==\"65001\" (\r\n\
+         \"%SystemRoot%\\System32\\chcp.com\" %_shine_in% <nul >nul || exit /b 1\r\n\
+         if not \"%_shine_in%\"==\"%_shine_out%\" \"%_shine_ps%\" -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(%_shine_out%)\" <nul || exit /b 1\r\n\
+         )\r\n\
+         endlocal & {launch}\r\n"
+    ));
+    cmd
 }
 
 #[cfg(any(not(unix), test))]
@@ -200,7 +269,7 @@ pub(super) fn live_config_dir(rendered_source: &Path) -> PathBuf {
         })
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 pub(super) fn powershell_shim_content(
     source: &Path,
     runtime: LinkRuntime,
@@ -208,13 +277,20 @@ pub(super) fn powershell_shim_content(
     bun_dependencies: BunDependencyMode,
     env: &[String],
     render_target: Option<&str>,
+    binding: Option<&Path>,
 ) -> String {
     let target = windows_native_path(source);
     let escaped = powershell_single_quote_contents(&target);
+    let root = binding.map(|dir| powershell_single_quote_contents(&windows_native_path(dir)));
+    let bound_arg = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("--config-dir '{dir}' "));
     let render = render_target.map_or_else(String::new, |render_target| {
         let render_target = powershell_single_quote_contents(render_target);
         let config_dir = powershell_single_quote_contents(&windows_native_path(&live_config_dir(source)));
-        let config_arg = if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
+        let config_arg = if binding.is_some() {
+            bound_arg.clone()
+        } else if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
             String::new()
         } else {
             format!("--config-dir '{config_dir}' ")
@@ -230,6 +306,28 @@ pub(super) fn powershell_shim_content(
             let bun_check = format!(
                 "if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {{\n  [Console]::Error.WriteLine('shine: {name_escaped} requires Bun, which was not found on PATH. Install from https://bun.sh')\n  exit 127\n}}\n"
             );
+            if let Some(root) = root {
+                let bun_args = format!("'{install_arg}', '{escaped}'");
+                if env.is_empty() {
+                    return powershell_bun_process(
+                        &target,
+                        "bun",
+                        &bun_args,
+                        "",
+                        &format!("$start.EnvironmentVariables['SHINE_CONFIG_DIR'] = '{root}'\n"),
+                        true,
+                    );
+                }
+                let mappings = env
+                    .iter()
+                    .map(|token| format!("'--with', '{}'", powershell_single_quote_contents(token)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let argv = format!(
+                    "'--config-dir', '{root}', 'env', 'run', '--no-workspace', {mappings}, '--', 'bun', {bun_args}"
+                );
+                return powershell_bun_process(&target, "shine", &argv, &bun_check, "", true);
+            }
             if env.is_empty() {
                 format!(
                     "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}{bun_check}& bun {install_arg} '{escaped}' @args\nexit $LASTEXITCODE\n"
@@ -248,12 +346,13 @@ pub(super) fn powershell_shim_content(
         LinkRuntime::Native => {
             let bash_target = bash_compatible_path(source);
             let bash_escaped = powershell_single_quote_contents(&bash_target);
+            let bom = if binding.is_some() { "\u{feff}" } else { "" };
             match source.extension().and_then(|e| e.to_str()) {
                 Some("ps1") => format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}if ($MyInvocation.InvocationName -eq '.') {{\n  . '{escaped}' @args\n}} else {{\n  & '{escaped}' @args\n  exit $LASTEXITCODE\n}}\n"
+                    "{bom}{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}if ($MyInvocation.InvocationName -eq '.') {{\n  . '{escaped}' @args\n}} else {{\n  & '{escaped}' @args\n  exit $LASTEXITCODE\n}}\n"
                 ),
                 _ => format!(
-                    "{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}& bash '{bash_escaped}' @args\nexit $LASTEXITCODE\n"
+                    "{bom}{SHIM_MANAGED_MARKER}\n{SHIM_TARGET_PREFIX}{target}\n{render}& bash '{bash_escaped}' @args\nexit $LASTEXITCODE\n"
                 ),
             }
         }
@@ -268,11 +367,34 @@ pub(super) fn cmd_shim_content(
     bun_dependencies: BunDependencyMode,
     env: &[String],
     render_target: Option<&str>,
+    binding: Option<&Path>,
 ) -> String {
-    let target = windows_native_path(source);
+    let marker = windows_native_path(source);
+    let (header, target) = if binding.is_some() {
+        (
+            format!(
+                "@echo off\r\ngoto :shine_launch\r\nREM shine-managed\r\nREM shine-target: {marker}\r\n:shine_launch\r\nsetlocal DisableDelayedExpansion\r\n"
+            ),
+            marker.replace('%', "%%"),
+        )
+    } else {
+        (
+            format!("@echo off\r\nREM shine-managed\r\nREM shine-target: {marker}\r\n"),
+            marker,
+        )
+    };
+    let root = binding.map(|dir| windows_native_path(dir).replace('%', "%%"));
+    let bound_arg = root
+        .as_ref()
+        .map_or_else(String::new, |dir| format!("--config-dir \"{dir}\" "));
+    let prefix = root.as_ref().map_or_else(String::new, |dir| {
+        format!("set \"SHINE_CONFIG_DIR={dir}\"\r\n")
+    });
     let render = render_target.map_or_else(String::new, |render_target| {
         let config_dir = windows_native_path(&live_config_dir(source));
-        let config_arg = if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
+        let config_arg = if binding.is_some() {
+            bound_arg.clone()
+        } else if Path::new(&config_dir).file_name() == Some(OsStr::new(".shine")) {
             String::new()
         } else {
             format!("--config-dir \"{config_dir}\" ")
@@ -288,9 +410,7 @@ pub(super) fn cmd_shim_content(
                 "where bun >nul 2>nul\r\nif errorlevel 1 (\r\n  echo shine: {name} requires Bun, which was not found on PATH. Install from https://bun.sh 1>&2\r\n  exit /b 127\r\n)\r\n"
             );
             if env.is_empty() {
-                format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}{bun_check}bun {install_arg} \"{target}\" %*\r\n"
-                )
+                format!("{header}{render}{bun_check}{prefix}bun {install_arg} \"{target}\" %*\r\n")
             } else {
                 let with_args = env
                     .iter()
@@ -298,20 +418,22 @@ pub(super) fn cmd_shim_content(
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}{bun_check}where shine >nul 2>nul\r\nif errorlevel 1 (\r\n  echo shine: {name} requires the shine command, which was not found on PATH. 1>&2\r\n  exit /b 127\r\n)\r\nshine env run --no-workspace {with_args} -- bun {install_arg} \"{target}\" %*\r\n"
+                    "{header}{render}{bun_check}where shine >nul 2>nul\r\nif errorlevel 1 (\r\n  echo shine: {name} requires the shine command, which was not found on PATH. 1>&2\r\n  exit /b 127\r\n)\r\nshine {bound_arg}env run --no-workspace {with_args} -- bun {install_arg} \"{target}\" %*\r\n"
                 )
             }
         }
         LinkRuntime::Native => {
-            let escaped = powershell_single_quote_contents(&target);
-            let bash_target = bash_compatible_path(source);
+            let escaped = if binding.is_some() {
+                target.clone()
+            } else {
+                powershell_single_quote_contents(&target)
+            };
+            let bash_target = target.replace('\\', "/");
             match source.extension().and_then(|e| e.to_str()) {
                 Some("ps1") => format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{escaped}\" %*\r\n"
+                    "{header}{render}powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{escaped}\" %*\r\n"
                 ),
-                _ => format!(
-                    "@echo off\r\nREM shine-managed\r\nREM shine-target: {target}\r\n{render}bash \"{bash_target}\" %*\r\n"
-                ),
+                _ => format!("{header}{render}bash \"{bash_target}\" %*\r\n"),
             }
         }
     }

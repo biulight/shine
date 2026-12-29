@@ -1,22 +1,22 @@
 ---
-title: SSH sessions, secret brokering, and file transfer
-sidebar_position: 6
+title: SSH sessions and file transfer
+sidebar_position: 8
 ---
 
-# SSH sessions, secret brokering, and file transfer
+# SSH sessions and file transfer
 
-`shine ssh` wraps your system `ssh` client to add three optional capabilities:
+`shine ssh` wraps your system `ssh` client to add:
 
 - **File transfer (`shine local`)** between your local machine and a macOS/Linux remote host.
 - **Selective environment forwarding** (`--with` / `--with-secret`) for a session or single remote command.
-- **SSH Secret Broker** (`--secret-broker`), letting an approved remote command request on-demand local decryption while private keys or YubiKeys stay on your local machine.
+- **On-demand remote decryption** — if you want private keys or YubiKeys to stay on your local machine while approved remote commands request secrets, see [SSH Secret Broker](./ssh-secret-broker.md).
 
 :::info Prerequisites
 - Ordinary SSH sessions and `--with` / `--with-secret` environment forwarding work with standard `ssh`.
-- **File transfer (`shine local`) and SSH Secret Broker require a compatible version of Shine installed on the remote macOS or Linux host** (Windows can be the local client; Windows remotes use `--remote-shell windows` for environment forwarding only).
+- File transfer (`shine local`) requires compatible Shine on a macOS or Linux remote. For a Windows remote, use `--remote-shell windows` for environment forwarding; file transfer is unavailable.
 :::
 
-See [Manage environment variables and secrets](./environment.md#provide-variables-and-secrets-to-remote-commands)
+See [Manage environment variables and command wrappers](./environment.md#provide-variables-and-secrets-to-remote-commands)
 for local value management.
 
 ## Open a session
@@ -33,9 +33,13 @@ Choose one connection example:
 Shine forwards the supplied SSH arguments to the system `ssh`. Run file-transfer commands inside
 the remote shell opened by Shine.
 
-Default `posix` mode requires a macOS or Linux remote capable of running a compatible version of
-`shine local`. Windows can initiate such a session as the local host. For a Windows remote, use
-`--remote-shell windows`; that mode forwards environment values but provides no file transfer.
+The file transfer commands below use the default `posix` mode with a macOS or Linux remote.
+
+Choose a destination outside the receiving machine's managed preset mirror, even with
+`--force`. For downloads, check the local destination. For uploads, check the remote one.
+For wildcard or directory transfers, choose a separate receiving directory such as
+`./downloaded/` if the transfer could reach the mirror or Shine's account files under
+`~/.shine/`. Those files stay protected even when you set `SHINE_CONFIG_DIR` elsewhere.
 
 If a transfer is interrupted, files already copied are not rolled back. Check both locations
 before retrying.
@@ -56,26 +60,37 @@ allowing replacement; SCP may overwrite existing files even without `--force`.
 The remote side resolves the source; the local side resolves the destination. Without a destination,
 the item is placed in the local directory from which `shine ssh` started, using the source name.
 
-Transfers prefer `rsync` and fall back to `scp`. Both ends need SSH and a common transfer tool
-for directories. Rsync skips existing files unless `--force`
-is supplied; for an existing directory, `--force` merges into it. Use `--scp` to skip rsync probing.
-IPv6 literal SSH destinations use SCP for compatibility with system rsync. SCP may overwrite existing
-files even without `--force`, and Shine prints a warning. Its `--dry-run` shows resolved paths without
-copying files.
+Install `rsync` on both ends for directories or wildcard filenames. Rsync skips existing
+files unless you use `--force` to merge changes. Shine excludes persistent lock files such as
+`.shine-seal.lock` even with `--force`.
+
+On Windows, use `rsync` and `ssh` from the same MSYS2 installation. Check
+`where.exe rsync` and `where.exe ssh` in the terminal where you start `shine ssh`.
+If Windows OpenSSH comes first, login can succeed while rsync fails with code 12.
+Use a local drive path such as `C:/work/logs` for transfers. UNC paths are unsupported
+with rsync.
+
+Shine uses SCP for `--scp`, automatic fallback and literal IPv6 hosts. SCP supports individual
+files with literal remote paths. For SCP uploads, spell out the local filename even if a
+pattern would match only one file. To use rsync over IPv6, connect through an SSH
+host alias. SCP may overwrite files even without `--force`. Its
+`--dry-run` only previews paths.
+
 With rsync, quote paths containing spaces and wildcard patterns in the command you enter:
 
 ```bash
-shine local download './build output/*.log'
+shine local download './build output/*.log' ./downloaded/
 shine local upload './release notes.txt' '/tmp/release files'
 ```
 
-Spaces and shell punctuation remain part of the remote path; `*`, `?`, and bracket patterns still
-select matching remote files.
+Use `*`, `?` and bracket patterns in sources. Rsync treats these characters literally in upload
+destinations.
 
 ## Upload from local to remote
 
 Run uploads inside the same remote shell. Preview first, and use `--force` only when replacement
-is intended.
+is intended. When uploading from Windows with SCP, use forward slashes in the local source
+path, for example `logs/report.txt` or `C:/work/report.txt`.
 
 | Operation | Command |
 | --- | --- |
@@ -101,9 +116,17 @@ Use the result to check whether the session is reachable and confirm the local d
 If session variables are missing, reconnect with `shine ssh`. Connection or authentication failures
 require checking the SSH session before retrying a transfer.
 
+When you connect from Windows, a transfer can open a separate SSH connection and ask
+you to authenticate again on the local machine. If Shine cannot pass an SSH option containing
+spaces to rsync, put that setting under a host alias in your SSH config and reconnect using the alias.
+Switching to SCP can overwrite existing files.
+
 ## Forward selected environment values
 
-Place forwarding options before the SSH target:
+In the local directory where you will start SSH, use `shine env explain API_URL`
+or `shine env explain API_TOKEN_SECRET` to check the source before forwarding.
+Project settings can override a user value with the same name. Place forwarding
+options before the SSH target.
 
 | Operation | Command |
 | --- | --- |
@@ -128,241 +151,21 @@ shine ssh --remote-shell windows --with-secret GH_TOKEN windows-host
 shine ssh --remote-shell windows --with API_URL windows-host Get-ChildItem Env:API_URL
 ```
 
-Shine uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. Interactive sessions load
-your normal PowerShell profile; explicit remote commands do not. If a command depends on your
-profile settings, account for that when running it remotely.
+Shine uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. Opening a shell loads
+your normal PowerShell profile. Running a single command skips the profile and requests no
+terminal by default so scripts can check the exit code.
+
+If the command needs a terminal, put `-t` before the host. With a terminal, Windows OpenSSH
+can return zero even when the command fails. Use `-T` for automation that relies on the exit code.
 
 Windows remote mode does not support `shine local download`, `upload`, or `status`. Use system
 `scp`, `sftp`, or another transfer tool.
 
-## Provide secrets to remote commands on demand
+## Need on-demand remote decryption?
 
-Use the SSH Secret Broker when the remote project has sealed workspace ciphertext but the private key or
-YubiKey remains local. Plaintext never enters the login shell: a specifically approved remote child
-requests local decryption and receives it only for that process.
-
-The broker supports macOS/Linux (POSIX) remotes only. It cannot protect a remote controlled by an administrator,
-root, or malicious same-account process, and the target program can read plaintext while running.
-Prefer short-lived credentials or workload identity for production services that can support them.
-
-### Options
-
-Put Shine options before the SSH target. Use `--secret-broker` for a session that can release
-secrets. Inspection (`--secret-broker-inspect`) and enrollment (`--secret-broker-enroll`) use
-separate sessions and cannot be combined with it or with each other. All broker modes require a
-macOS/Linux (POSIX) remote; they cannot be combined with `--remote-shell windows`.
-
-The examples below cover each workflow. For the complete option list, run `shine ssh --help`.
-
-### Use a local secret for one command
-
-For a temporary command, allow an encrypted local configuration key:
-
-```bash
-# Local: every request requires local confirmation.
-shine ssh --secret-broker --allow-secret API_TOKEN dev
-
-# Remote: request API_TOKEN only for this child.
-shine env run --no-workspace --secret-broker --secret API_TOKEN -- bun run build
-```
-
-The two key mappings must match and both accept `KEY=ALIAS`. Direct requests read only local
-`KEY_SECRET`, never fall back to plaintext `KEY`, and always require local confirmation even with
-`--trust-remote-session`. Pass the base key, not the `_SECRET` suffix. Reconnect after changing a
-local secret; existing sessions continue using the value selected when they connected.
-
-### Authorize a project command
-
-For a fixed project, create a policy from a **trusted local checkout**. It authorizes the selected
-secrets for one SSH target, workspace version, mode, and exact command. Policies do not save plaintext:
-
-```bash
-shine env broker policy add \
-  --name dev-api-build \
-  --ssh-target dev \
-  --workspace ~/src/acme-api/shine.workspace.toml \
-  --mode development \
-  --release DEPLOY_TOKEN \
-  -- bun run build
-
-shine ssh --secret-broker dev
-```
-
-`--release DEPLOY_TOKEN` allows that workspace secret to reach the approved command; creating the
-policy does not send it. Repeat `--release` for multiple keys. Unlisted secrets remain unavailable.
-
-Instead of repeated `--release`, use `--release-all-declared` to authorize all secrets declared by
-the current mode. Choose one form; they cannot be combined. This selection covers only the current
-keys, not secrets added later.
-
-Run the exact command from the remote project:
-
-```bash
-shine env run --mode development --secret-broker -- bun run build
-```
-
-Workspace values follow source order, just as in local `env run`. A later plain value overrides an
-earlier secret; the shadowed secret is not sent to the remote. A later secret declaration hides an
-earlier plain value even when that secret is not released.
-
-Local confirmation remains the default. Add `--trust-remote-session` to the local SSH command only
-after accepting the risk of trusting that remote session and same-account processes. It automatically
-approves only exact workspace-policy matches.
-
-### Load or update policies
-
-To use a temporary or team policy file in addition to the default `~/.shine/ssh-secret-broker.toml`:
-
-```bash
-shine ssh --secret-broker \
-  --secret-broker-policy ~/.config/shine/staging-broker.toml \
-  staging
-```
-
-Keep policy files local and private. On Unix they must belong to you and have `0600` permissions;
-symlinks are rejected. You can repeat `--secret-broker-policy` for additional files. A request must
-match exactly one policy across all files; no match or multiple matches are rejected.
-
-Review a policy change before updating it. Arguments are exact, not wildcarded, so changing the
-command, mode, or source requires review:
-
-```bash
-shine env broker policy diff dev-api-build \
-  --workspace ~/src/acme-api/shine.workspace.toml \
-  --mode development --release DEPLOY_TOKEN -- bun run build
-shine env broker policy update \
-  --name dev-api-build --ssh-target dev \
-  --workspace ~/src/acme-api/shine.workspace.toml \
-  --mode development --release DEPLOY_TOKEN -- bun run build
-```
-
-Adding an existing policy name fails without replacing it. To update it, use `--name` and supply
-the policy parameters again, including any project or remote-workspace constraints; see
-`shine env broker policy update --help`. Changed policies still require review and confirmation.
-
-Use `shine env broker policy list` to browse policies and `shine env broker policy info <NAME>`
-to inspect one. If a policy changes while you are reviewing it, inspect the new version and retry.
-
-### Review a project available only remotely
-
-Without a trusted local checkout, inspect the remote project before creating a policy. Open an
-inspect session locally and run `describe` in the remote project. Review its workspace, source
-files, mode, command, and proposed secret access against your local policies:
-
-```bash
-# Local
-shine ssh --secret-broker-inspect dev
-
-# Remote
-cd /srv/acme-api
-shine env broker describe --mode development \
-  --release-all-declared -- bun run build
-```
-
-Inspect does not release secrets or change policies. `--release` on `describe` only identifies
-proposed access. If you have independently verified the remote host and project, reconnect in
-enrollment mode to create the policy:
-
-```bash
-# Local
-shine ssh --secret-broker-enroll --trust-remote-metadata dev
-
-# Remote: sends only a description.
-shine env broker describe --mode development \
-  --release-all-declared -- bun run build
-```
-
-Enroll shows the candidate locally and writes only after local confirmation. It never silently
-overwrites a same-name or overlapping policy; prefer `policy diff` and `policy update` from a trusted
-checkout.
-
-When only the remote copy exists and you accept it as the source, update an existing policy explicitly:
-
-```bash
-# Local
-shine ssh --secret-broker-enroll --trust-remote-metadata \
-  --update-policy dev-api-build dev
-
-# Remote: mode and command must match exactly one allowed rule in the policy.
-shine env broker describe --mode development \
-  --release-all-declared -- bun run build
-```
-
-The policy must match the current SSH target and any constrained workspace path. Review the
-proposed changes locally before confirming. Updating from remote metadata still requires trusting
-that remote; prefer a verified local checkout when available.
-
-### Hybrid secrets through the broker
-
-For hybrid secrets, set `hybrid_decrypt_backend` in the local broker machine's global configuration.
-The remote cannot choose the decryption backend or identity. Local approval is still required
-unless an exact policy match has been authorized for the session; cancellation does not try another
-backend. Only approved plaintext values reach the remote, never decryption keys. After resealing
-or changing recipients, review and update the affected policies.
-
-## Authorize secret files locally {#file-secret-broker}
-
-File policies let the local machine decrypt selected files for a macOS/Linux (POSIX) remote.
-Create a separate policy for each SSH target and operation. Environment policies alone
-cannot authorize files.
-
-The example below authorizes installation from a trusted local overlay. For upgrades,
-use a different policy name and `--operation upgrade`. If you already have a policy file
-(default `~/.shine/ssh-secret-broker.toml`), save a private copy before using
-`--migrate-file-policy`. The option preserves environment policies, but downgrading Shine
-does not restore the earlier format.
-
-On the local machine:
-
-```bash
-shine env broker policy add --name service-install --ssh-target server \
-  --workspace ~/overlay/app/example/shine.workspace.toml \
-  --remote-workspace /srv/example-service/shine.workspace.toml \
-  --mode production --file-group credentials --app example --operation install \
-  --migrate-file-policy
-shine ssh --secret-broker server
-```
-
-In the remote shell:
-
-```bash
-shine app install example
-```
-
-When sources change, review the files, destinations and permissions with
-`shine env broker policy diff` before running `shine env broker policy update`.
-An update cannot change the SSH target.
-
-Without a trusted local checkout, start an inspection session locally.
-
-```bash
-shine ssh --secret-broker-inspect server
-```
-
-In the remote shell, inspect the request without decrypting files:
-
-```bash
-shine env broker describe --app example --operation install \
-  --mode production --file-group credentials
-```
-
-Use `shine ssh --secret-broker-enroll --trust-remote-metadata server` only when you trust the
-remote description. Run the same describe command and confirm locally; reconnect with
-`--secret-broker` afterward. `--update-policy NAME` selects an existing file policy to replace.
-Inspect and enrollment sessions never return plaintext.
-
-For manual file export, omit `--app`, authorize the installed workspace with a separate export
-policy, and run on the remote:
-
-```bash
-shine env workspace export --format files --workspace /srv/example-service/shine.workspace.toml \
-  --mode production --file-group credentials --secret-broker
-```
-
-Local confirmation is the default. `--trust-remote-session` may suppress it only for an exact
-policy match; the private key stays local, but authorized plaintext is transferred to the remote.
-Manual export refuses to overwrite existing targets. It does not make the exported files
-App-managed; you remain responsible for their permissions and cleanup.
+To keep private keys and hardware tokens on your local machine while approved remote commands
+request decrypted values or secret files on demand, continue to
+[SSH Secret Broker](./ssh-secret-broker.md).
 
 ## Version compatibility {#version-compatibility}
 

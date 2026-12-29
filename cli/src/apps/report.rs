@@ -94,6 +94,10 @@ pub(super) fn cache_cleanup_lines(
     let mut lines = Vec::new();
     for code in &outcome.diagnostic_codes {
         let reason = match code.as_str() {
+            "app_cache_retained_for_unknown_ownership" => {
+                lines.push(format!("  ·  Preserved {} preset files because their cache ownership could not be verified.", crate::output::escape_controls(&outcome.target)));
+                continue;
+            }
             "app_cache_retained_for_app" => {
                 "an App receipt covered this location at the start of uninstall"
             }

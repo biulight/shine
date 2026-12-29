@@ -98,7 +98,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             );
         }
         if !changed.is_empty() {
-            save_manifest(&self.host, &self.context.shine_dir, &manifest).await?;
+            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
             let hooks = self
                 .run_app_hooks(
                     AppHookRequest {

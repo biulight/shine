@@ -364,7 +364,7 @@ async fn script_hook_keeps_fixed_environment_and_cleans_only_its_failed_invocati
 }
 
 #[tokio::test]
-async fn interrupted_teardown_stops_uninstall_before_file_and_receipt_removal() {
+async fn logical_receipts_never_authorize_even_trusted_replacement_teardown() {
     use crate::runtime::{AppPlanRequest, FileSystemObservationHost, PlanningInputVersions};
     let runtime = runtime(PresetSourceKind::Embedded).await;
     let destination = runtime.context().home_dir.join(".config/demo/config");
@@ -385,7 +385,7 @@ async fn interrupted_teardown_stops_uninstall_before_file_and_receipt_removal() 
     .await
     .unwrap();
     let manifest_path = runtime.context().shine_dir.join("app-manifest.toml");
-    let before = runtime.host().read(&manifest_path).await.unwrap();
+    assert!(runtime.host().read(&manifest_path).await.is_ok());
     let request = AppPlanRequest {
         operation: LifecycleOperation::Uninstall,
         target: Some("demo".into()),
@@ -401,7 +401,12 @@ async fn interrupted_teardown_stops_uninstall_before_file_and_receipt_removal() 
         interrupted: true,
         ..Default::default()
     }));
-    let error = runtime
+    assert!(
+        serde_json::to_string(&plan)
+            .unwrap()
+            .contains("app_artifact_teardown_unverified")
+    );
+    let report = runtime
         .uninstall_apps_approved(
             request,
             &approval,
@@ -409,11 +414,18 @@ async fn interrupted_teardown_stops_uninstall_before_file_and_receipt_removal() 
             &mut super::lifecycle_tests::Interaction,
         )
         .await
-        .unwrap_err();
-    assert!(error.is::<crate::analysis::TerminalFailure>(), "{error:#}");
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"fallback"
+        .unwrap();
+    assert!(runtime.host().process_requests().is_empty());
+    assert!(
+        report
+            .lifecycle
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.diagnostic_codes == ["app_artifact_teardown_unverified"])
     );
-    assert_eq!(runtime.host().read(&manifest_path).await.unwrap(), before);
+    assert!(runtime.host().read(&destination).await.is_err());
+    let manifest = super::load_manifest(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    assert!(manifest.entries.is_empty());
 }

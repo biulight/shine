@@ -9,6 +9,7 @@ use super::connection::send_error;
 use super::{DuplexStream, SessionContext};
 use crate::home;
 use crate::ssh::protocol::{self, Direction, LogStream, ServerMessage, Tool};
+use crate::ssh::session_context::{transfer_basename, transfer_outputs};
 use anyhow::{Context, Result, bail};
 use argv::*;
 use relay::spawn_and_relay;
@@ -42,21 +43,17 @@ pub(super) async fn handle_transfer(
         Err(error) => return send_error(stream, error.to_string()).await,
     };
 
-    // Pick the tool: honor --scp, else prefer rsync but fall back to scp when
-    // rsync is missing locally, when it can't be reached on the remote, or when
-    // the destination is an IPv6 literal, or the ssh options can't be handed
-    // to rsync safely. macOS system rsync splits even bracketed IPv6 operands.
-    let (mut tool, mut fell_back, mut note) = choose_tool(req.use_scp, rsync_available().await);
-    if tool == Tool::Rsync && ipv6_destination(&ctx.host).is_some() {
-        tool = Tool::Scp;
-        fell_back = true;
-        note = Some("using scp for IPv6 compatibility with system rsync".to_string());
-    }
-    if tool == Tool::Rsync && rsync_rsh(ctx).is_err() {
-        tool = Tool::Scp;
-        fell_back = true;
-        note = Some("ssh options can't be passed to rsync safely; using scp".to_string());
-    }
+    let checked = if req.direction == Direction::Download && !req.dry_run {
+        match download_outputs(&ctx.state, &local_paths[0], &req.remote_spec) {
+            Ok(paths) => Some(paths),
+            Err(error) => return send_error(stream, error.to_string()).await,
+        }
+    } else {
+        None
+    };
+
+    let (mut tool, mut fell_back, mut note) =
+        choose_tool(ctx, req.use_scp, rsync_available().await);
     if tool == Tool::Rsync
         && ctx.control_path.is_some()
         && remote_rsync_available(ctx).await == Some(false)
@@ -87,6 +84,29 @@ pub(super) async fn handle_transfer(
         )
         .await?;
         return protocol::write_message(stream, &ServerMessage::Done { code: 0 }).await;
+    }
+
+    // The peer checked the source spelling before local expansion. SCP may
+    // follow a link at an unchecked destination child, even without --force.
+    if tool == Tool::Scp
+        && req.direction == Direction::Upload
+        && req
+            .local_spec
+            .as_deref()
+            .and_then(transfer_basename)
+            .is_none_or(|name| {
+                local_paths
+                    .iter()
+                    .any(|path| path.file_name() != Some(name))
+            })
+    {
+        let message = match req.local_spec.as_deref() {
+            Some(source) if source.contains('\\') && !has_glob_metacharacters(source) => {
+                "SCP cannot verify a source filename containing a backslash. On Windows, use / as in logs/report.txt."
+            }
+            _ => "SCP uploads require a literal source filename; use rsync for wildcard filenames",
+        };
+        return send_error(stream, message).await;
     }
 
     let plan = TransferPlan {
@@ -124,8 +144,32 @@ pub(super) async fn handle_transfer(
         .await?;
     }
 
+    if let Some(expected) = checked {
+        match download_outputs(&ctx.state, &plan.local_paths[0], &plan.remote_spec) {
+            Ok(paths) if paths == expected => {}
+            Ok(_) => return send_error(stream, "download destination changed").await,
+            Err(error) => return send_error(stream, error.to_string()).await,
+        }
+    }
     let code = spawn_and_relay(stream, command).await?;
     protocol::write_message(stream, &ServerMessage::Done { code }).await
+}
+
+fn download_outputs(state: &Path, dest: &Path, source: &str) -> Result<Vec<PathBuf>> {
+    let checked = transfer_outputs(state, dest, source)?;
+    // Windows can collapse ".." before following a junction. Check the spelling
+    // used by the tool as well as the original, both here and before spawning.
+    #[cfg(windows)]
+    {
+        let native = std::path::absolute(dest)?;
+        if native.as_os_str() != dest.as_os_str() {
+            anyhow::ensure!(
+                transfer_outputs(state, &native, source)? == checked,
+                "download destination changes under Windows path normalization"
+            );
+        }
+    }
+    Ok(checked)
 }
 
 /// Resolves a download destination: an omitted hint defaults to the session's

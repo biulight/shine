@@ -5,23 +5,26 @@ sidebar_position: 9
 
 # Private split DNS
 
-`split-dns` configures a dedicated DNS server for a private domain suffix on macOS, Ubuntu, and
-Windows. Set the suffix and server, then use Shine to preview, apply, or remove the setting.
+`split-dns` configures a dedicated DNS server for a private domain suffix on **macOS, Ubuntu, and
+Windows** (Arch Linux is not included). Set the suffix and server, then use Shine to preview, apply, or remove the setting.
 
 ## Prepare and apply
 
-This item requires administrator access and is not included in default profiles. The DNS server
-must already be reachable; ZeroTier is one way to provide that connection.
+This item requires administrator access and is not included in default profiles. Depending on your OS,
+Shine manages `/etc/resolver/<domain>` (macOS), a `systemd-resolved` drop-in configuration (Ubuntu),
+or an NRPT rule (Windows). The DNS server must already be reachable; ZeroTier is one way to provide that connection.
 
-Set the suffix and server address in [Shine's environment settings](../guides/environment.md#inspect-and-set-values),
-replacing these example values:
+Set the suffix and one or more IPv4/IPv6 server addresses (comma- or space-separated) in
+[Shine's environment settings](../guides/environment.md#inspect-and-set-values), replacing these example values.
+Shine applies the system setting using user values, even when run in a project.
 
 ```bash
-shine env set PRIVATE_DNS_DOMAIN home.example.internal
-shine env set PRIVATE_DNS_SERVERS 10.0.0.53
+shine env set PRIVATE_DNS_DOMAIN home.example.internal --global
+shine env set PRIVATE_DNS_SERVERS "10.0.0.53,10.0.0.54" --global
 ```
 
-Preview before applying or removing:
+Outside any project, check both sources with `shine env explain PRIVATE_DNS_DOMAIN` and
+`shine env explain PRIVATE_DNS_SERVERS`. Preview the rule before applying it.
 
 ```bash
 shine sys info split-dns

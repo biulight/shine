@@ -1,9 +1,9 @@
 ---
-title: Tasks and application artifacts
-sidebar_position: 7
+title: Saved tasks
+sidebar_position: 10
 ---
 
-# Tasks and application artifacts
+# Saved tasks
 
 ## Save common commands
 
@@ -50,4 +50,4 @@ or number.
 For a preset's additional setup step, use `shine app artifact apply <CATEGORY>`.
 Follow [Manage application configuration](./app-presets.md#build-helper-resources) for prerequisites,
 authorization, and cleanup. To write these scripts, see
-[Custom presets](./custom-presets.md#application-artifact-runtimes).
+[Author and publish presets](./author-presets.md#application-artifact-runtimes).

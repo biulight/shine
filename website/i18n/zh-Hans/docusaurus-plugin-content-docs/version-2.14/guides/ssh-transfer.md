@@ -13,7 +13,9 @@ sidebar_position: 6
 
 :::info 前置条件
 - 普通 SSH 连接和 `--with` / `--with-secret` 环境变量转发只需系统自带 `ssh`。
-- **文件传输（`shine local`）和 SSH Secret Broker 需要远端 macOS/Linux 主机也安装兼容版本的 Shine**（Windows 可作为本机客户端；连接 Windows 远端时需使用 `--remote-shell windows`，仅支持环境变量转发）。
+- 文件传输（`shine local`）和 SSH Secret Broker 都要求 macOS/Linux 远端安装兼容版本的 Shine。
+  Windows 作为远端时，请用 `--remote-shell windows` 转发环境变量，无法使用文件传输或 Broker。
+- Windows 可以作为文件传输的本机客户端，但无法进行 [Broker 交互确认和展示](#broker-client)。
 :::
 
 环境变量与密钥的本机管理方式见[管理环境变量与密钥](./environment.md#向远端命令提供变量与密钥)。
@@ -31,9 +33,7 @@ sidebar_position: 6
 
 `shine ssh` 会把你提供的 SSH 参数传给系统 `ssh`。文件传输命令必须在 Shine 打开的远端 Shell 中运行。
 
-默认的 `posix` 模式要求远端是 macOS 或 Linux，并能运行同版本兼容的 `shine local`。
-Windows 可以作为本机端发起这种传输会话。Windows 作为远端时需改用下文的
-`--remote-shell windows` 模式，该模式只转发环境，不提供文件传输。
+以下文件传输命令用于 macOS 或 Linux 远端的默认 `posix` 模式。
 
 传输中断时，已经复制的文件不会自动回滚。重试前请检查两端文件。
 
@@ -93,7 +93,9 @@ shine local status
 
 ## 转发选定的环境变量
 
-只在本次远端会话或命令中提供本机 Shine 环境值时，把选项写在 SSH 目标之前：
+先在准备发起 SSH 的本机目录中，用 `shine env explain API_URL` 或
+`shine env explain API_TOKEN_SECRET` 核对要转发的值来自哪个文件。
+项目设置可能覆盖同名用户设置。将转发选项写在 SSH 目标之前。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -126,6 +128,16 @@ Windows 远端模式不支持 `shine local download`、`upload` 或 `status`。�
 
 这个功能只支持 macOS/Linux（POSIX）远端，且不能保护已被管理员、root 或同账号恶意进程控制的远端。目标程序运行期间仍能读取明文；对可改造的生产服务，优先采用短期凭据或工作负载身份。
 
+### 检查本机 Broker 终端 {#broker-client}
+
+直接请求（`--allow-secret`）、检查远端请求（`--secret-broker-inspect`）和录入策略
+（`--secret-broker-enroll`）需要在发起连接的 macOS 或 Linux 主机上使用交互终端。
+Windows 发起端无法展示 Broker 的审阅内容，也无法确认请求。给远端分配终端不能解决这个问题。
+
+工作区和文件请求默认也需要本机确认。只有已用 `--trust-remote-session` 授权的会话中，
+精确匹配唯一一条本机策略的请求才可免去这次确认。该选项会信任整个远端会话和同账号进程。
+如需逐次审阅，请保留确认。直接请求始终需要确认。
+
 ### 参数一览
 
 Shine 参数都放在 SSH 目标前。需要释放密钥时，使用 `--secret-broker` 开启会话；检查模式
@@ -136,7 +148,7 @@ Shine 参数都放在 SSH 目标前。需要释放密钥时，使用 `--secret-b
 
 ### 为单条命令使用本机密钥
 
-临时执行单一命令时，在本机允许指定的加密配置键：
+在发起端运行 `shine env explain API_TOKEN_SECRET` 核对当前目录选中的密文来源，再允许远端请求这个键。
 
 ```bash
 # 本机：开启一个普通 POSIX SSH 会话；每次请求都需要本机确认。
@@ -183,7 +195,9 @@ shine env run --mode development --secret-broker -- bun run build
 工作区值与本地 `env run` 一样按环境源顺序覆盖。后面的明文值会覆盖前面的密钥，被覆盖的
 密钥不会发送到远端。后面的密钥声明会隐藏前面的明文值，即使该密钥没有获准释放。
 
-默认仍会逐次在本机确认。只有已理解“信任该远端 SSH 会话及同账号进程”这一风险时，才在本机 SSH 命令上添加 `--trust-remote-session`；它只会自动批准精确匹配的工作区策略。
+默认逐次在本机确认。`--trust-remote-session` 影响同一会话中的工作区请求和文件请求，
+两者都必须各自精确匹配唯一一条对应策略才能免确认。直接请求仍需逐次确认。
+请先核对[会话信任范围](#broker-client)。
 
 ### 加载或更新策略
 
@@ -272,7 +286,7 @@ shine env broker describe --mode development \
 ## 在本机授权密钥文件 {#file-secret-broker}
 
 文件策略允许本机为 macOS/Linux（POSIX）远端解密指定文件。每个 SSH 目标的每种操作都需要单独授权，
-环境变量策略不能授权文件访问。
+环境变量策略不能授权文件访问。开始前请核对[本机 Broker 终端要求](#broker-client)。
 
 下面以可信本地 overlay 中的 App 安装为例。授权升级时，请另取策略名并使用 `--operation upgrade`。
 如果已有策略文件（默认为 `~/.shine/ssh-secret-broker.toml`），使用 `--migrate-file-policy` 前请先在本地妥善备份。

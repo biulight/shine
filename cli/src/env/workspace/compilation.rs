@@ -29,6 +29,14 @@ pub(super) async fn compile_source_layers(
     if parsed.is_empty() {
         bail!("none of the configured environment source files exist");
     }
+    if include_secrets {
+        secret::review_identities(
+            config,
+            parsed
+                .iter()
+                .map(|(_, source)| source.payload.data.as_str()),
+        )?;
+    }
     let bindings = effective_bindings(parsed.iter().map(|(_, source)| source));
     let mut values = SensitiveValues::default();
     for (index, (path, source)) in parsed.into_iter().enumerate() {
@@ -85,18 +93,30 @@ pub(super) async fn capture_sources(sources: &[PathBuf]) -> Result<CapturedSourc
     Ok(captured)
 }
 
-pub(super) fn involves_hybrid(policy: &Encryption, sources: &CapturedSources) -> Result<bool> {
+pub(super) fn preflight_sources(
+    config: &Config,
+    policy: &Encryption,
+    sources: &CapturedSources,
+) -> Result<bool> {
+    let mut age = false;
     let mut hybrid = policy
         .backend
         .as_deref()
         .is_some_and(|b| b.trim().eq_ignore_ascii_case("hybrid"));
     for (path, contents) in sources {
         if let Some(contents) = contents {
-            hybrid |= parse_source(path, contents)?
-                .payload
-                .data
-                .starts_with(secret::hybrid::PREFIX);
+            let source = parse_source(path, contents)?;
+            match secret::parse_tagged_ciphertext(&source.payload.data).0 {
+                secret::BackendKind::Age => age = true,
+                secret::BackendKind::Hybrid => hybrid = true,
+                secret::BackendKind::Gpg => (),
+            }
         }
+    }
+    // A matching GPG cache must not skip review of the selected age sources.
+    // Hybrid compilation does its own review after validating the envelopes.
+    if age && !hybrid {
+        config.decryption_identities()?;
     }
     Ok(hybrid)
 }

@@ -13,6 +13,8 @@ use std::sync::Arc;
 mod interaction;
 #[cfg(test)]
 use interaction::confirmation_approved;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use interaction::ssh_tty_input;
 use interaction::{BrokerInteraction, LocalConfirmation, TtyInteraction, raw_tty_safe_log};
 #[cfg(test)]
 mod tests;
@@ -112,6 +114,19 @@ impl BrokerSession {
                 ciphertext_sha256,
             });
         }
+        // Freeze the explicitly named ciphertext from the execution view before
+        // switching to user policy. Never reselect a same-name personal secret.
+        // A later remote request must never start a local stdin prompt.
+        if mode == BrokerMode::Serve {
+            config.decryption_identities()?;
+        }
+        let user;
+        let config = if config.is_project_config() {
+            user = config.matching_user_settings().await?;
+            &user
+        } else {
+            config
+        };
         let policies = broker::load_stores(config, policy_overrides).await?;
         if trust_remote_session {
             eprintln!(
@@ -199,6 +214,10 @@ impl BrokerSession {
             .collect::<Vec<_>>();
         let _confirmation = self.confirm("direct", argv, &refs).await?;
 
+        secret::review_identities(
+            &self.config,
+            selected.iter().map(|item| item.ciphertext.as_str()),
+        )?;
         let mut values = BTreeMap::new();
         for item in selected {
             // The digest is frozen with the ciphertext at session start and is

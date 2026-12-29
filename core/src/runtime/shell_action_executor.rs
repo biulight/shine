@@ -56,9 +56,15 @@ pub(crate) struct ShellLauncherCreation<'a> {
     pub receipt: ShellManifestEntry,
 }
 
+#[derive(Clone)]
+pub(crate) struct PreviousLauncher {
+    pub receipt: Option<ShellManifestEntry>,
+    pub resources: Vec<PreparedLauncherResource>,
+}
+
 pub(crate) struct ShellLauncherUpdate<'a> {
     pub target: String,
-    pub previous_receipt: ShellManifestEntry,
+    pub previous: &'a PreviousLauncher,
     pub desired_spec: &'a LinkSpec,
     pub desired_receipt: ShellManifestEntry,
 }
@@ -81,6 +87,7 @@ pub(crate) struct ShellSnapshotFile {
 }
 
 pub(crate) struct ShellSnapshotReplacement {
+    pub previous: Option<Vec<ShellTreeFileV1>>,
     pub target: String,
     pub destination: PathBuf,
     pub files: Vec<ShellSnapshotFile>,
@@ -88,6 +95,7 @@ pub(crate) struct ShellSnapshotReplacement {
 }
 
 pub(crate) struct ShellRenderedFileReplacement {
+    pub previous: Option<ShellFileIdentityV1>,
     pub target: String,
     pub destination: PathBuf,
     pub bytes: Vec<u8>,
@@ -103,6 +111,7 @@ pub(crate) struct ShellRenderedFileRemoval {
 }
 
 pub(crate) struct ShellCacheReplacementFile {
+    pub previous: Option<ShellFileIdentityV1>,
     pub destination: PathBuf,
     pub bytes: Vec<u8>,
     pub unix_mode: Option<u32>,
@@ -146,7 +155,13 @@ pub(crate) struct ShellProfilePreparedFile {
     pub desired_block_hash: Option<u64>,
 }
 
+pub(crate) struct ShellDeploymentReview<'a> {
+    pub before: &'a ShellManifest,
+    pub categories: &'a [super::ShellCategory],
+}
+
 pub(crate) struct ShellSharedReplacements<'a> {
+    pub deployment: Option<ShellDeploymentReview<'a>>,
     pub caches: &'a [ShellCacheReplacement],
     pub snapshots: &'a [ShellSnapshotReplacement],
     pub rendered_files: &'a [ShellRenderedFileReplacement],
@@ -168,11 +183,7 @@ enum PreparedShellAction {
         files: Vec<ShellSnapshotFile>,
     },
     RenderedFile {
-        destination: PathBuf,
-        rollback: PathBuf,
-        previous_present: bool,
         bytes: Vec<u8>,
-        unix_mode: Option<u32>,
     },
     RemoveRenderedFile {
         destination: PathBuf,
@@ -216,6 +227,7 @@ pub struct ShellOperationExecutionV1 {
 pub struct ShellRecoveryReportV1 {
     pub operation_id: String,
     pub rolled_back_actions: Vec<String>,
+    pub summary: super::RecoverySummary,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -258,6 +270,17 @@ impl ShellOperationJournalV1 {
         }
         for action in &self.action_ir.actions {
             ShellAction::from_kind(&action.kind)?;
+            if let ActionKindV1::MigrateLegacyShellLauncher {
+                desired_receipt, ..
+            } = &action.kind
+                && action.target
+                    != format!(
+                        "shell/{}/{}",
+                        desired_receipt.category, desired_receipt.command
+                    )
+            {
+                bail!("Shell migration target does not match receipt");
+            }
         }
         for path in &self.restoring_sentinels {
             if !self.action_ir.actions.iter().any(|action| {
@@ -296,6 +319,67 @@ impl ShellOperationJournalV1 {
     }
 }
 
+fn shell_action_paths(action: &ActionKindV1) -> Vec<&Path> {
+    use ActionKindV1::*;
+    match action {
+        CreateShellLauncher { resources, .. } => {
+            resources.iter().map(|r| r.destination()).collect()
+        }
+        UpdateShellLauncher { resources, .. } | MigrateLegacyShellLauncher { resources, .. } => {
+            resources
+                .iter()
+                .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
+                .collect()
+        }
+        RemoveShellLauncher { resources, .. } | RemoveLegacyShellLauncher { resources } => {
+            resources
+                .iter()
+                .flat_map(|r| [r.previous.destination(), r.rollback.as_path()])
+                .collect()
+        }
+        ReplaceShellSnapshot {
+            destination,
+            stage,
+            rollback,
+            ..
+        } => vec![destination, stage, rollback],
+        RemoveShellSnapshot {
+            destination,
+            rollback,
+            ..
+        }
+        | ReplaceShellRenderedFile {
+            destination,
+            rollback,
+            ..
+        }
+        | RemoveShellRenderedFile {
+            destination,
+            rollback,
+            ..
+        } => vec![destination, rollback],
+        ReconcileShellProfile { files, .. } => files
+            .iter()
+            .flat_map(|f| [f.destination.as_path(), f.rollback.as_path()])
+            .collect(),
+        _ => shell_cache_paths(action)
+            .into_iter()
+            .map(PathBuf::as_path)
+            .collect(),
+    }
+}
+
+pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let journal = parse_shell_journal(bytes)?;
+    Ok(journal
+        .action_ir
+        .actions
+        .iter()
+        .flat_map(|action| shell_action_paths(&action.kind))
+        .map(Path::to_path_buf)
+        .collect())
+}
+
 fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
     match action {
         ActionKindV1::ReplaceShellCache { files, .. } => files
@@ -311,7 +395,69 @@ fn shell_cache_paths(action: &ActionKindV1) -> Vec<&PathBuf> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    async fn validate_rendered_action(&self, action: &ActionKindV1) -> Result<()> {
+    async fn validate_shell_action_paths(&self, action: &ActionKindV1) -> Result<()> {
+        use ActionKindV1::*;
+        if let MigrateLegacyShellLauncher {
+            desired_receipt,
+            resources,
+            ..
+        } = action
+        {
+            let entry = manifest_entry_from_receipt(desired_receipt)?;
+            let spec = shell_link_spec_from_manifest_entry(&entry)?;
+            let bin = &self.context().bin_dir;
+            let expected = prepare_launcher_resources(bin, &spec);
+            for resource in resources {
+                if resource.desired.destination().parent() != Some(bin.as_path())
+                    || !expected
+                        .iter()
+                        .any(|r| resource_contract(r) == resource.desired)
+                {
+                    bail!("invalid Shell launcher migration destination or content");
+                }
+            }
+        }
+        let paths = shell_action_paths(action);
+        if matches!(action, ReplaceShellCache { .. } | RemoveShellCache { .. }) {
+            let root = if self.context().is_external_presets {
+                self.context().shine_dir.join("presets")
+            } else {
+                self.context().presets_dir.clone()
+            };
+            for path in &paths {
+                if !super::file_claims::cache_parents_safe(self.host(), &root, path).await?
+                    || self.overlaps_preset_source(path).await?
+                {
+                    bail!("unverified Shell cache directory");
+                }
+            }
+        }
+        if matches!(
+            action,
+            ReplaceShellSnapshot { .. } | RemoveShellSnapshot { .. }
+        ) {
+            let reserved =
+                super::file_claims::ReservedPaths::new(self.host(), &self.context().shine_dir)
+                    .await?;
+            for path in &paths {
+                reserved
+                    .check_tree(self.host(), &self.context().home_dir, path)
+                    .await?;
+                let root = self.context().shine_dir.join("installed");
+                if !super::file_claims::cache_parents_safe(
+                    self.host(),
+                    &root,
+                    &path.join("shine.toml"),
+                )
+                .await?
+                    || self.overlaps_preset_source(path).await?
+                {
+                    bail!("unverified Shell snapshot directory");
+                }
+            }
+        } else {
+            self.check_mirror_paths(&paths).await?;
+        }
         if let ActionKindV1::ReplaceShellRenderedFile {
             destination,
             rollback,
@@ -325,6 +471,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         {
             self.validate_shell_output(destination, Some(rollback))
                 .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_pending_shell_outputs(&self) -> Result<()> {
+        if let Some((journal, _)) =
+            load_shell_operation_journal(self.host(), &self.context().shine_dir).await?
+        {
+            for action in &journal.action_ir.actions {
+                self.validate_shell_action_paths(&action.kind).await?;
+            }
         }
         Ok(())
     }
@@ -355,12 +512,36 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn plan_shell_operation_recovery(&self) -> Result<PlanV1> {
+        self.shell_recovery_plan(true).await
+    }
+
+    pub(super) async fn check_shell_without_sources(&self) -> Result<PlanV1> {
+        self.shell_recovery_plan(false).await
+    }
+
+    async fn shell_recovery_plan(&self, sources_known: bool) -> Result<PlanV1> {
         let (journal, journal_bytes) =
             load_shell_operation_journal(self.host(), &self.context().shine_dir)
                 .await?
                 .context("no interrupted Shell operation is available for recovery")?;
-        self.plan_shell_operation_recovery_from_journal(journal, journal_bytes)
+        // Cache and snapshot safety requires overlaps_preset_source, which
+        // cannot be evaluated against an invented default source selection.
+        if !sources_known
+            && journal.action_ir.actions.iter().any(|action| {
+                matches!(
+                    action.kind,
+                    ActionKindV1::ReplaceShellCache { .. }
+                        | ActionKindV1::RemoveShellCache { .. }
+                        | ActionKindV1::ReplaceShellSnapshot { .. }
+                        | ActionKindV1::RemoveShellSnapshot { .. }
+                )
+            })
+        {
+            bail!(super::RecoveryIssue::PresetSource);
+        }
+        self.plan_shell_operation_recovery_from_journal(&journal, &journal_bytes)
             .await
+            .map(|snapshot| snapshot.plan)
     }
 
     pub(crate) async fn inspect_shell_operation_journal(
@@ -389,8 +570,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             applied_actions,
             receipt_committed_actions,
             recovery_plan: self
-                .plan_shell_operation_recovery_from_journal(journal, journal_bytes)
-                .await?,
+                .plan_shell_operation_recovery_from_journal(&journal, &journal_bytes)
+                .await?
+                .plan,
         }))
     }
 }
@@ -418,6 +600,8 @@ fn resource_contract(resource: &PreparedLauncherResource) -> ShellLauncherResour
 
 fn receipt_contract(entry: &ShellManifestEntry) -> ShellLauncherReceiptV1 {
     ShellLauncherReceiptV1 {
+        cache_helpers: entry.cache_helpers.clone(),
+        snapshot_digest: entry.snapshot_digest,
         launcher_format: entry.launcher_format.clone(),
         launcher_config_dir: entry.launcher_config_dir.clone(),
 
@@ -457,14 +641,6 @@ async fn collect_shell_tree(
     host: &impl FileSystemObservationHost,
     root: &Path,
 ) -> Result<Option<Vec<ShellTreeFileV1>>> {
-    collect_shell_tree_with_dirs(host, root, |_| {}).await
-}
-
-pub(in crate::runtime) async fn collect_shell_tree_with_dirs(
-    host: &impl FileSystemObservationHost,
-    root: &Path,
-    mut visit: impl FnMut(&Path),
-) -> Result<Option<Vec<ShellTreeFileV1>>> {
     let metadata = match host.metadata(root).await {
         Ok(metadata) => metadata,
         Err(error) if error.is_not_found() => return Ok(None),
@@ -476,7 +652,6 @@ pub(in crate::runtime) async fn collect_shell_tree_with_dirs(
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        visit(&directory);
         for path in host
             .read_dir(&directory)
             .await
@@ -533,6 +708,8 @@ fn manifest_entry_from_receipt(receipt: &ShellLauncherReceiptV1) -> Result<Shell
         crate::action::shell_receipt::ReceiptMode::Live => super::ExternalShellMode::Live,
     };
     Ok(ShellManifestEntry {
+        cache_helpers: receipt.cache_helpers.clone(),
+        snapshot_digest: receipt.snapshot_digest,
         launcher_format: receipt.launcher_format.clone(),
         launcher_config_dir: receipt.launcher_config_dir.clone(),
 
@@ -574,7 +751,7 @@ impl ShellFileObservation {
     }
 }
 
-fn shell_unix_modes_match(actual: Option<u32>, expected: Option<u32>) -> bool {
+pub(super) fn shell_unix_modes_match(actual: Option<u32>, expected: Option<u32>) -> bool {
     match (actual, expected) {
         (Some(actual), Some(expected)) => actual & 0o7777 == expected & 0o7777,
         (None, None) => true,
@@ -639,6 +816,33 @@ enum ShellProfileFileRecoveryAssessment {
     RestoreSentinel,
     CleanupRollback,
     Blocked,
+}
+
+/// A profile action can mix rollback and cleanup. Retain the decision for each file.
+struct ReviewedProfileFile {
+    destination: ShellFileObservation,
+    rollback: ShellFileObservation,
+    assessment: ShellProfileFileRecoveryAssessment,
+}
+
+type ReviewedProfiles = BTreeMap<PathBuf, ReviewedProfileFile>;
+
+mod reviewed;
+use reviewed::{ReviewedShellResources, ShellDecision};
+
+impl ReviewedProfileFile {
+    async fn recheck(
+        &self,
+        host: &impl FileSystemObservationHost,
+        file: &ShellProfileFileV1,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            observe_shell_file(host, &file.destination).await? == self.destination
+                && observe_shell_file(host, &file.rollback).await? == self.rollback,
+            crate::plan::PlanApprovalError::PlanChanged
+        );
+        Ok(())
+    }
 }
 
 async fn observe_shell_file(
@@ -823,6 +1027,15 @@ async fn assess_shell_profile_file_recovery(
         None => rollback == ShellFileObservation::Missing,
     };
     if rollback_safe && current_block == file.desired_block_hash {
+        // Only an exact first publication owns the separator before the loader.
+        if file.previous.is_none()
+            && file
+                .desired
+                .as_ref()
+                .is_some_and(|desired| destination.matches(desired))
+        {
+            return Ok(ShellProfileFileRecoveryAssessment::RemoveWholeCreated);
+        }
         if file.previous_block_hash.is_some()
             && current_block.is_none()
             && restored_shell_sentinel(host, file).await?.is_none()
@@ -891,30 +1104,33 @@ async fn restored_shell_sentinel(
 async fn restore_shell_profile_sentinel(
     host: &impl FileSystemHost,
     file: &ShellProfileFileV1,
+    reviewed: &ReviewedProfileFile,
 ) -> Result<()> {
-    let observed = observe_shell_file(host, &file.destination).await?;
-    let ShellFileObservation::Regular(identity) = observed else {
+    let ShellFileObservation::Regular(_) = &reviewed.destination else {
         bail!("Shell profile changed before restoring its sentinel");
     };
     let restored = restored_shell_sentinel(host, file)
         .await?
         .context("Shell loader position changed before restoration")?;
-    if file.previous.is_none() && restored.is_empty() {
-        match host.remove_file(&file.destination).await {
-            Ok(()) => {}
-            Err(error) if error.is_not_found() => {}
-            Err(error) => return Err(error.into_anyhow("removing created Shell profile")),
-        }
+    // Saving the retry marker and merging the block both happen after the action check.
+    reviewed.recheck(host, file).await?;
+    host.write_profile_like(&file.destination, restored.as_bytes(), &file.destination)
+        .await
+        .map_err(|error| error.into_anyhow("restoring Shell profile sentinel"))?;
+    // Publication preserves the profile mode. Recheck the owned block and
+    // the exact backup independently before discarding recovery evidence.
+    let expected = if file.previous.is_some() {
+        ShellProfileFileRecoveryAssessment::CleanupRollback
     } else {
-        host.write_profile_like(&file.destination, restored.as_bytes(), &file.destination)
-            .await
-            .map_err(|error| error.into_anyhow("restoring Shell profile sentinel"))?;
-        if let Some(mode) = identity.unix_mode {
-            host.set_mode(&file.destination, mode)
-                .await
-                .map_err(|error| error.into_anyhow("restoring Shell profile mode"))?;
-        }
-    }
+        ShellProfileFileRecoveryAssessment::Stable
+    };
+    anyhow::ensure!(
+        assess_shell_profile_file_recovery(host, file, ShellProfilePhase::RestoringSentinel)
+            .await?
+            == expected
+            && observe_shell_file(host, &file.rollback).await? == reviewed.rollback,
+        crate::plan::PlanApprovalError::PlanChanged
+    );
     if file.previous.is_some() {
         host.remove_file(&file.rollback)
             .await
@@ -1114,11 +1330,13 @@ fn shell_profile_recovery_permissions(
         ShellProfileFileRecoveryAssessment::RemoveWholeCreated => {
             vec![(FilesystemAccessV1::Remove, &file.destination)]
         }
-        ShellProfileFileRecoveryAssessment::RestoreSentinel => vec![
-            (FilesystemAccessV1::Write, &file.destination),
-            (FilesystemAccessV1::Remove, &file.destination),
-            (FilesystemAccessV1::Remove, &file.rollback),
-        ],
+        ShellProfileFileRecoveryAssessment::RestoreSentinel => {
+            let mut permissions = vec![(FilesystemAccessV1::Write, file.destination.as_path())];
+            if file.previous.is_some() {
+                permissions.push((FilesystemAccessV1::Remove, &file.rollback));
+            }
+            permissions
+        }
         ShellProfileFileRecoveryAssessment::CleanupRollback => {
             vec![(FilesystemAccessV1::Remove, &file.rollback)]
         }
@@ -1251,6 +1469,7 @@ fn snapshot_recovery_permissions<'a>(
     destination: &'a Path,
     stage: &'a Path,
     rollback: &'a Path,
+    stage_present: bool,
 ) -> Vec<(FilesystemAccessV1, &'a Path)> {
     match assessment {
         ShellSnapshotRecoveryAssessment::Stable | ShellSnapshotRecoveryAssessment::Blocked => {
@@ -1259,11 +1478,16 @@ fn snapshot_recovery_permissions<'a>(
         ShellSnapshotRecoveryAssessment::RemoveStage => {
             vec![(FilesystemAccessV1::Remove, stage)]
         }
-        ShellSnapshotRecoveryAssessment::RestoreMoved => vec![
-            (FilesystemAccessV1::Remove, stage),
-            (FilesystemAccessV1::Write, destination),
-            (FilesystemAccessV1::Remove, rollback),
-        ],
+        ShellSnapshotRecoveryAssessment::RestoreMoved => {
+            let mut permissions = vec![
+                (FilesystemAccessV1::Write, destination),
+                (FilesystemAccessV1::Remove, rollback),
+            ];
+            if stage_present {
+                permissions.push((FilesystemAccessV1::Remove, stage));
+            }
+            permissions
+        }
         ShellSnapshotRecoveryAssessment::RestoreReplaced => vec![
             (FilesystemAccessV1::Remove, destination),
             (FilesystemAccessV1::Write, destination),
@@ -1398,7 +1622,8 @@ async fn observe_launcher_resource(
                 && host
                     .read_link(resource.destination())
                     .await
-                    .is_ok_and(|current| current == *target)
+                    .map_err(|e| e.into_anyhow("reading Shell launcher link"))?
+                    == *target
         }
         ShellLauncherResourceV1::File {
             desired_hash,
@@ -1406,10 +1631,12 @@ async fn observe_launcher_resource(
             ..
         } => {
             metadata.kind == FileKind::File
-                && host
-                    .read(resource.destination())
-                    .await
-                    .is_ok_and(|bytes| hash_content(&bytes) == *desired_hash)
+                && hash_content(
+                    &host
+                        .read(resource.destination())
+                        .await
+                        .map_err(|e| e.into_anyhow("reading Shell launcher file"))?,
+                ) == *desired_hash
                 && unix_mode.is_none_or(|expected| {
                     metadata
                         .unix_mode
@@ -1457,14 +1684,14 @@ async fn observe_launcher_update_resource(
     let rollback =
         observe_launcher_resource_at(host, &resource.previous, &resource.rollback).await?;
     if committed {
-        return Ok(match rollback {
-            LauncherObservation::Missing => LauncherUpdateObservation::Stable,
-            LauncherObservation::Exact if desired == LauncherObservation::Exact => {
+        return Ok(match (desired, rollback) {
+            (LauncherObservation::Exact, LauncherObservation::Missing) => {
+                LauncherUpdateObservation::Stable
+            }
+            (LauncherObservation::Exact, LauncherObservation::Exact) => {
                 LauncherUpdateObservation::CleanupRollback
             }
-            LauncherObservation::Exact | LauncherObservation::Changed => {
-                LauncherUpdateObservation::Changed
-            }
+            _ => LauncherUpdateObservation::Changed,
         });
     }
     Ok(match (previous, desired, rollback) {
@@ -1522,6 +1749,8 @@ mod tests {
     #[test]
     fn manifest_action_and_recovery_share_receipt_delivery_rules_and_wire_shapes() {
         let base = ShellManifestEntry {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
             category: "demo".into(),
@@ -1561,6 +1790,31 @@ mod tests {
         live.launcher_format = Some("live-bun-v2".into());
         live.launcher_config_dir = Some(std::env::temp_dir().join("shine-receipt-config"));
         cases.push((live.clone(), true));
+        let mut windows = live.clone();
+        windows.launcher_format = Some("live-bun-v3".into());
+        cases.push((windows.clone(), true));
+        windows.launcher_config_dir = None;
+        cases.push((windows, false));
+        let mut bound = live.clone();
+        bound.launcher_format = Some("runtime-bound-v1".into());
+        cases.push((bound.clone(), false)); // single-process Live Bun is still v2
+        bound.transforms.clear();
+        cases.push((bound.clone(), true));
+        bound.mode = super::super::ExternalShellMode::Snapshot;
+        bound.bun_dependencies = Some("locked".into());
+        bound.transforms = vec!["template".into()];
+        cases.push((bound.clone(), true));
+        bound.needs_source = true;
+        cases.push((bound.clone(), false));
+        bound.runtime = "native".into();
+        bound.bun_dependencies = None;
+        cases.push((bound.clone(), false)); // native snapshot has no renderer
+        bound.mode = super::super::ExternalShellMode::Live;
+        cases.push((bound.clone(), true));
+        bound.needs_source = false;
+        cases.push((bound.clone(), true));
+        bound.launcher_config_dir = None;
+        cases.push((bound, false));
         for change in 0..8 {
             let mut invalid = live.clone();
             match change {
@@ -1570,7 +1824,7 @@ mod tests {
                 3 => invalid.needs_source = true,
                 4 => invalid.launcher_config_dir = Some("relative".into()),
                 5 => invalid.launcher_config_dir = Some(std::env::temp_dir().join("../escape")),
-                6 => invalid.launcher_format = Some("live-bun-v3".into()),
+                6 => invalid.launcher_format = Some("live-bun-v4".into()),
                 _ => invalid.bun_dependencies = Some("unknown".into()),
             }
             cases.push((invalid, false));
@@ -1665,17 +1919,22 @@ mod tests {
             previous_block_hash: shell_profile_block_hash(previous).unwrap(),
             desired_block_hash: shell_profile_block_hash(current).unwrap(),
         };
+        let reviewed = ReviewedProfileFile {
+            destination: observe_shell_file(&RealHost, &destination).await.unwrap(),
+            rollback: observe_shell_file(&RealHost, &rollback).await.unwrap(),
+            assessment: ShellProfileFileRecoveryAssessment::RestoreSentinel,
+        };
         let edited = b"new user edit\n# >>> shine >>>\nsource personal\n# <<< shine <<<\n";
         std::fs::write(&destination, edited).unwrap();
         assert!(
-            restore_shell_profile_sentinel(&RealHost, &file)
+            restore_shell_profile_sentinel(&RealHost, &file, &reviewed)
                 .await
                 .is_err()
         );
         assert_eq!(std::fs::read(&destination).unwrap(), edited);
         assert_eq!(std::fs::read(&rollback).unwrap(), previous);
         std::fs::write(&destination, current).unwrap();
-        restore_shell_profile_sentinel(&RealHost, &file)
+        restore_shell_profile_sentinel(&RealHost, &file, &reviewed)
             .await
             .unwrap();
         let restored = std::fs::read_to_string(&destination).unwrap();

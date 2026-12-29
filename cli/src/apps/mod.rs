@@ -30,7 +30,7 @@ pub(crate) use upgrade::{
     handle_upgrade_installed_with_output_with_result_prepared,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 #[cfg(test)]
 use std::path::PathBuf;
 const APP_TEMPLATE: &str = r#"# App preset metadata for shine.
@@ -63,10 +63,8 @@ transforms = []
 "#;
 
 pub async fn handle_init_template(force: bool, unrestricted: bool) -> Result<()> {
-    let dir = std::env::current_dir().context("reading current directory")?;
     let template = init_template(unrestricted);
-    let (path, overwritten) =
-        shine_core::init_template::write_shine_toml_template(&dir, force, &template)?;
+    let (path, overwritten) = crate::preset_commands::write_template(force, &template)?;
     if overwritten {
         println!(
             "Updated app preset template: {}",

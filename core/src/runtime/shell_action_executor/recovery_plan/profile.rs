@@ -30,14 +30,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 let mut any_restore = false;
                 let mut any_cleanup = false;
                 for (index, file) in files.iter().enumerate() {
-                    for (label, path) in [
-                        ("destination", &file.destination),
-                        ("rollback", &file.rollback),
-                    ] {
-                        let observation = observe_shell_file(self.host(), path).await?;
+                    let destination = observe_shell_file(self.host(), &file.destination).await?;
+                    let rollback = observe_shell_file(self.host(), &file.rollback).await?;
+                    for (label, observation) in
+                        [("destination", &destination), ("rollback", &rollback)]
+                    {
                         state.add_observation(
                             format!("profile:{}:{index}:{label}", action.action_id),
-                            serde_json::to_vec(&observation)
+                            serde_json::to_vec(observation)
                                 .context("serializing Shell profile recovery observation")?,
                         )?;
                     }
@@ -51,6 +51,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                         .await?
                     };
+                    let reviewed = ReviewedProfileFile {
+                        destination,
+                        rollback,
+                        assessment,
+                    };
+                    anyhow::ensure!(
+                        review
+                            .reviewed
+                            .profiles
+                            .insert(file.destination.clone(), reviewed)
+                            .is_none(),
+                        "duplicate Shell profile recovery destination"
+                    );
                     if assessment == ShellProfileFileRecoveryAssessment::RestoreSentinel
                         && !journal.restoring_sentinels.contains(&file.destination)
                     {

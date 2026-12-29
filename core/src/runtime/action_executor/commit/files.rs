@@ -26,7 +26,7 @@ impl UpdateManagedFileCommit<'_> {
                     && recovery_mode_matches(mode, *original_mode) =>
             {
                 remove_app_managed_path(
-                    runtime.host(),
+                    &runtime.io(),
                     rollback,
                     *requires_admin,
                     "failed to remove App update rollback material",
@@ -73,7 +73,7 @@ impl RelocateManagedFileCommit<'_> {
                     && recovery_mode_matches(mode, *previous_mode) =>
             {
                 remove_app_managed_path(
-                    runtime.host(),
+                    &runtime.io(),
                     previous_rollback,
                     *previous_requires_admin,
                     "failed to remove App relocation rollback material",
@@ -123,7 +123,7 @@ impl RemoveManagedFileCommit<'_> {
                     && recovery_mode_matches(mode, *original_mode) =>
             {
                 remove_app_removal_path(
-                    runtime.host(),
+                    &runtime.io(),
                     rollback,
                     *requires_admin,
                     "failed to remove App removal rollback material",
@@ -179,7 +179,7 @@ impl RemoveManagedFileWithBackupCommit<'_> {
             CommittedBackupRemoveRecoveryAssessment::Complete => {}
             CommittedBackupRemoveRecoveryAssessment::RemoveRollback => {
                 remove_app_removal_path(
-                    runtime.host(),
+                    &runtime.io(),
                     rollback,
                     *requires_admin,
                     "failed to remove backup-restoring App removal rollback material",
@@ -232,7 +232,7 @@ impl ForceRemoveManagedFileCommit<'_> {
                 CommittedBackupRemoveRecoveryAssessment::Complete => {}
                 CommittedBackupRemoveRecoveryAssessment::RemoveRollback => {
                     remove_app_removal_path(
-                        runtime.host(),
+                        &runtime.io(),
                         rollback,
                         *requires_admin,
                         "failed to remove forced App removal rollback material",
@@ -256,7 +256,7 @@ impl ForceRemoveManagedFileCommit<'_> {
                         && recovery_mode_matches(mode, *current_mode) =>
                 {
                     remove_app_removal_path(
-                        runtime.host(),
+                        &runtime.io(),
                         rollback,
                         *requires_admin,
                         "failed to remove forced App removal rollback material",

@@ -54,7 +54,10 @@ async fn run_command(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    cli::maintenance::maybe_notify(&cli.command).await;
+    let inspect = cli.command.is_inspection();
+    if !inspect {
+        cli::maintenance::maybe_notify(&cli.command).await;
+    }
 
     let pull_before_load = match &cli.command {
         Commands::Update(cmd) if cmd.pull => Some(cmd.verbose),
@@ -62,58 +65,150 @@ async fn run_command(cli: Cli) -> Result<()> {
         _ => None,
     };
     let config = if let Some(verbose) = pull_before_load {
-        let sources = Box::pin(Config::load_or_init_without_env()).await?;
+        let sources = Box::pin(Config::load_global_runtime_for_dry_run()).await?;
         git_pull::handle_pull(&sources, verbose).await?;
-        Box::pin(Config::load_or_init()).await?
-    } else if matches!(cli.command, Commands::Task { .. } | Commands::Run(_)) {
-        Config::for_personal_tasks()
-    } else if matches!(
-        cli.command,
-        Commands::Self_ {
-            command: SelfCommands::Install { .. } | SelfCommands::Upgrade { .. }
-        } | Commands::Preset {
-            command: PresetCommands::Pull
-                | PresetCommands::Overlay {
-                    command: OverlayCommands::Link(_) | OverlayCommands::Unlink
-                }
+        if matches!(cli.command, Commands::Update(_)) {
+            Box::pin(Config::load_user_read_only()).await?
+        } else {
+            Box::pin(Config::load_or_init()).await?
         }
-    ) {
-        Box::pin(Config::load_or_init_without_env()).await?
-    } else if let Commands::Env {
-        command:
-            EnvCommands::Proxy(commands::EnvProxyCommand {
-                command: EnvProxySubcommand::Exec(cmd),
-            }),
-    } = &cli.command
-    {
-        Box::pin(Config::load_for_proxy_exec(cmd.invocation()?.0)).await?
-    } else if matches!(
-        cli.command,
-        Commands::Env { .. }
-            | Commands::Preset {
-                command: PresetCommands::Export(_)
-            }
-    ) {
-        Box::pin(Config::load_read_only()).await?
     } else {
-        Box::pin(Config::load_or_init()).await?
+        match &cli.command {
+            Commands::Task { .. } | Commands::Run(_) | Commands::Local { .. } => {
+                Config::for_user_registry()
+            }
+            Commands::Self_ {
+                command: command @ (SelfCommands::Install { .. } | SelfCommands::Upgrade { .. }),
+            } => Box::pin(cli::self_install::load_settings(command)).await?,
+            Commands::App {
+                command: AppCommands::Recover { .. },
+            }
+            | Commands::Shell {
+                command: ShellCommands::Recover { .. },
+            }
+            | Commands::Sys {
+                command: SysCommands::Recover { .. },
+            }
+            | Commands::Preset { .. }
+            | Commands::Trust { .. }
+            | Commands::Env {
+                command:
+                    EnvCommands::Broker(_)
+                    | EnvCommands::Secret(commands::EnvSecretCommand {
+                        command: EnvSecretSubcommand::Identity(_),
+                    }),
+            } => Box::pin(Config::load_global_runtime_for_dry_run()).await?,
+            Commands::Ssh {
+                with,
+                with_secret,
+                allow_secret,
+                secret_broker,
+                ..
+            } => {
+                if !with.is_empty() || !with_secret.is_empty() || !allow_secret.is_empty() {
+                    Box::pin(Config::load_read_only()).await?
+                } else if *secret_broker {
+                    // Workspace and file requests can use local identities even
+                    // without direct mappings. Keep the historical override signal.
+                    Box::pin(Config::load_read_only_without_env()).await?
+                } else {
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
+                }
+            }
+            Commands::Env {
+                command: EnvCommands::Proxy(proxy),
+            } => match &proxy.command {
+                // Proxy execution reads user settings under the lifecycle and configuration locks.
+                EnvProxySubcommand::Exec(_) => Config::for_user_registry(),
+                EnvProxySubcommand::Launch { .. } => {
+                    let runtime = Config::for_user_registry();
+                    anyhow::ensure!(
+                        cli.startup_config_dir()?.is_some_and(|path| {
+                            let path = std::path::Path::new(path);
+                            path.is_absolute()
+                                && path.as_os_str() == runtime.shine_dir().as_os_str()
+                        }),
+                        "proxy __launch requires the explicit absolute installation --config-dir"
+                    );
+                    runtime
+                }
+                EnvProxySubcommand::Install { .. }
+                | EnvProxySubcommand::Uninstall { .. }
+                | EnvProxySubcommand::Enable { project: false, .. }
+                | EnvProxySubcommand::Disable { project: false, .. } => {
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
+                }
+                _ => Box::pin(Config::load_read_only_without_env()).await?,
+            },
+            // Local handlers discover the project from the selected workspace
+            // or file. Only explicit --with mappings need the cwd Env layers.
+            Commands::Env {
+                command: EnvCommands::Run(cmd),
+            } if cmd.with.is_empty() => {
+                if cmd.no_workspace || cmd.secret_broker || cmd.dry_run {
+                    Config::for_user_registry()
+                } else {
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
+                }
+            }
+            Commands::Env {
+                command:
+                    EnvCommands::Workspace(commands::EnvWorkspaceCommand {
+                        command: EnvWorkspaceSubcommand::Export(cmd),
+                    }),
+            } => {
+                if cmd.dry_run
+                    || cmd.secret_broker
+                    || (cmd.format == commands::EnvWorkspaceExportFormat::Dotenv
+                        && !cmd.include_secrets)
+                {
+                    Config::for_user_registry()
+                } else {
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
+                }
+            }
+            Commands::Env {
+                command:
+                    EnvCommands::Secret(commands::EnvSecretCommand {
+                        command: EnvSecretSubcommand::Seal(cmd),
+                    }),
+            } => {
+                if cmd.dry_run {
+                    Config::for_user_registry()
+                } else {
+                    Box::pin(Config::load_global_runtime_for_dry_run()).await?
+                }
+            }
+            Commands::Env { .. } => Box::pin(Config::load_read_only()).await?,
+            Commands::ShellLaunch { .. } | Commands::ShellRender { .. } | Commands::Update(_) => {
+                Box::pin(Config::load_user_read_only()).await?
+            }
+            _ if inspect => Box::pin(Config::load_user_read_only()).await?,
+            _ => Box::pin(Config::load_or_init()).await?,
+        }
     };
 
-    if config.legacy_allow_app_hooks || config.legacy_allow_sys_code {
-        eprintln!(
-            "Warning: allow_app_hooks/allow_sys_code are retired and ignored; review current external code with `shine trust inspect <TARGET>` and enroll it with `shine trust grant <TARGET>`."
-        );
-    }
+    warn_legacy_hooks(&config);
 
     if let Commands::ShellLaunch { target, args } = &cli.command {
         return shells::handle_launch_live(&config, target, args).await;
     }
 
-    if let Commands::ShellRender { target } = &cli.command {
+    if let Commands::ShellRender {
+        target,
+        source_command,
+    } = &cli.command
+    {
+        if *source_command {
+            return shells::handle_source_live(&config, target).await;
+        }
         return shells::handle_render_live(&config, target).await;
     }
 
-    warn_if_runtime_schema_pending(&cli.command).await;
+    // Registry-only commands have no configuration input to inspect.
+    if should_warn_runtime_schema(&cli.command) {
+        warn_runtime_schema(&config);
+    }
 
     update_check::maybe_notify(&config, &cli.command).await?;
 
@@ -131,14 +226,15 @@ async fn run_command(cli: Cli) -> Result<()> {
         Commands::State { .. } => unreachable!(),
         Commands::Theme { .. } => unreachable!(),
         Commands::Trust { command } => match command {
-            TrustCommands::List { verbose } => cli::trust::handle_list(&config, verbose).await,
+            TrustCommands::List { .. } | TrustCommands::Revoke { .. } => {
+                unreachable!("stored grants route before initialization")
+            }
             TrustCommands::Inspect { target } => cli::trust::handle_inspect(&config, &target).await,
             TrustCommands::Grant {
                 target,
                 yes,
                 development,
             } => cli::trust::handle_grant(&config, &target, yes, development).await,
-            TrustCommands::Revoke { target } => cli::trust::handle_revoke(&config, &target).await,
         },
         Commands::Install {
             target,
@@ -319,14 +415,16 @@ fn system_info_item(target: &str, diff: bool, verbose: bool) -> Result<Option<&s
     Ok(Some(item))
 }
 
-async fn warn_if_runtime_schema_pending(command: &Commands) {
-    if !should_warn_runtime_schema(command) {
-        return;
+fn warn_legacy_hooks(config: &Config) {
+    if config.legacy_allow_app_hooks || config.legacy_allow_sys_code {
+        eprintln!(
+            "Warning: allow_app_hooks/allow_sys_code are retired and ignored; review current external code with `shine trust inspect <TARGET>` and enroll it with `shine trust grant <TARGET>`."
+        );
     }
+}
 
-    if let Ok(schema_version) = Config::read_global_runtime_schema_version().await
-        && let Some(warning) = state::pending_schema_warning(schema_version)
-    {
+fn warn_runtime_schema(config: &Config) {
+    if let Some(warning) = state::pending_schema_warning(config.schema_version) {
         eprintln!("{}", colors::yellow_stderr(&warning));
     }
 }

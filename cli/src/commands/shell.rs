@@ -42,7 +42,7 @@ pub enum ShellCommands {
     /// Uninstall shell presets and remove bin symlinks.
     /// Run 'shine list' to see installed resources.
     #[command(
-        after_help = "Internal cleanup is included: without TARGET, remove the entire internal Shell preset cache tree, including extra files. With TARGET, retain extra cache files and shared files still needed by installed sibling commands. Empty managed directories are removed. External preset sources and config.toml are preserved."
+        after_help = "Internal cleanup is included: remove only verified, unchanged Shell cache files. Preserve extra files and files still needed by installed sibling commands. Empty managed directories are removed. External preset sources and config.toml are preserved."
     )]
     Uninstall {
         /// Show all security Plan paths, identities, and diagnostics

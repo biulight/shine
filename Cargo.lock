@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "shine-cli"
-version = "2.14.2"
+version = "3.0.0-rc.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "shine-core"
-version = "2.14.2"
+version = "3.0.0-rc.1"
 dependencies = [
  "anyhow",
  "cap-fs-ext",

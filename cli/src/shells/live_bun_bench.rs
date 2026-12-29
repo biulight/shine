@@ -140,6 +140,8 @@ fn live_bun_launch_performance_matrix() {
                     std::env::set_var("SHINE_CONFIG_DIR", &state);
                 }
                 let entry = ShellManifestEntry {
+                    cache_helpers: Default::default(),
+                    snapshot_digest: None,
                     launcher_format: Some("live-bun-v2".into()),
                     launcher_config_dir: Some(state.clone()),
                     category: "demo".into(),
@@ -169,14 +171,13 @@ fn live_bun_launch_performance_matrix() {
                     bun_dependencies: BunDependencyMode::Disabled,
                     env: entry.env.clone(),
                     render_target: Some("shell/demo/run".into()),
-                    native_cmd_literal_path: false,
-                    live_launch_config: None,
+                    format: shine_core::runtime::LauncherFormat::Legacy,
                 };
                 link_executables_with_host(&RealHost, &state.join("bin"), &[spec.clone()], false)
                     .await
                     .unwrap();
                 spec.link_name = "new".into();
-                spec.live_launch_config = Some(state.clone());
+                spec.format = shine_core::runtime::LauncherFormat::LiveBunV2 { config_dir: state.clone() };
                 link_executables_with_host(&RealHost, &state.join("bin"), &[spec], false)
                     .await
                     .unwrap();

@@ -1,12 +1,17 @@
 ---
 title: 初始化与管理系统
-sidebar_position: 3
+sidebar_position: 1
 ---
 
 # 初始化与管理系统
 
 使用系统预设，可以在 macOS、Ubuntu、Arch Linux 或 Windows 上安装选定的开发工具，并启用相应的 Shell
 集成。Shine 也能单独管理私有 DNS 等系统设置，第三方软件的日常更新仍由包管理器或上游工具负责。
+
+:::info 会修改哪些内容与如何撤销
+- **改动范围：** `sys init` 更新你的 Shell 启动文件（`~/.zshrc`、`~/.bashrc` 或 PowerShell profile）；`sys bootstrap` 通过系统包管理器安装所选开发工具并启用 Shell 集成；`sys apply` 写入可撤销的系统设置（如 `split-dns`，需要时会请求管理员权限）。
+- **如何撤销：** 用 `shine sys profile disable <ITEM>` 关闭工具的 Shell 集成（软件本体由系统包管理器卸载）；受管系统设置用 `shine sys uninstall <ITEM> --dry-run` 预览并移除。
+:::
 
 ## `shine sys` 四个核心子命令的区别
 
@@ -35,7 +40,7 @@ shine sys init
 
 在 Linux 上切换 Bash/Zsh 时，此命令会将 Shine 的 Sys 配置加载入口切换到当前 Shell。
 如果你管理多套 Shine 配置目录，请为 `shine sys init` 及后续 `shine sys profile` 保持相同的 `SHINE_CONFIG_DIR`（仅在旧配置中启用的集成会从启动配置中移除）。
-使用外部预设时，按[代码授权说明](./custom-presets.md#声明权限)审阅代码后再应用。
+使用外部预设时，按[外部代码授权说明](./custom-presets.md#授权外部代码)审阅代码后再应用。
 
 ## 先查看，再预览 {#先查看再执行}
 
@@ -98,7 +103,7 @@ shine sys status
 这里展示每个项目最近一次保存的结果，可能来自不同次运行；它不会实时检查软件是否仍然存在，
 或系统配置是否与记录一致。
 
-Atuin 历史导入等软件专属步骤见[Ubuntu 安装说明](../built-in-presets/system-bootstrap.md#ubuntu-installation-notes)。
+Atuin 历史导入、ZeroTier 等软件专属步骤见[安装后说明](../built-in-presets/system-bootstrap.md#post-install-notes)。
 
 ## 下载时使用代理
 
@@ -109,7 +114,7 @@ shine sys bootstrap fzf --proxy --dry-run
 shine sys bootstrap fzf --proxy
 ```
 
-在 Shine 的[环境设置](./environment.md)中配置 `PROXY_HOST`、`HTTP_PROXY_PORT` 和
+在 Shine 的[用户环境设置](./environment.md#查看和设置变量)中配置 `PROXY_HOST`、`HTTP_PROXY_PORT` 和
 `PROXY_NO_PROXY`。默认代理地址为 `http://127.0.0.1:6152`，请在预览中确认实际值。
 
 Windows 上，winget 可能需要先在管理员 PowerShell 中启用代理选项：
@@ -164,6 +169,10 @@ Shell 集成用于让终端找到工具，或启用提示符、历史搜索等�
   不能撤销软件安装。
 - **受管操作中断：** Shine 提示需要恢复时，运行 `shine sys recover` 并审阅计划。只有相关状态
   未发生变化时，才会完成或回退原操作；修改过的资源和无关的 Shell 内容会保留。
+- **Ubuntu 上 Split DNS 服务重启失败。** 配置文件可能已经恢复。文件匹配时，
+  `shine sys recover` 可能只清除日志，不会再次重启服务。用 `systemctl status systemd-resolved`
+  查看服务状态，再用 `resolvectl status` 核对生效的 DNS 服务器和路由域是否符合恢复后的预期。
+  如果服务未运行或规则不符，请与管理员一起处理服务故障，然后重新核对。
 - **另一项系统操作仍在运行：** 等待它结束。如果 Shine 提示状态发生变化，请重新审阅计划后重试。
 - **Shell 配置冲突：** 结果显示 `needs action` 时，检查输出指出的文件；当前配置会保留，其他文件
   可能已经更新。只有希望备份并替换冲突配置，而非保留和合并自己的修改时，才使用

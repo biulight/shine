@@ -61,6 +61,7 @@ fn context_in(local_dir: &Path) -> SessionContext {
     // control_path=None keeps the agent from shelling out to a real `ssh` for
     // the remote-rsync probe; ssh_options empty means rsync needs no `-e`.
     SessionContext {
+        state: local_dir.join("state"),
         host: "dev".to_string(),
         ssh_options: vec![],
         local_dir: local_dir.to_path_buf(),
@@ -124,6 +125,42 @@ async fn drain(stream: &mut tokio::net::UnixStream) -> (String, Option<i32>) {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn mirror_download_checks_local_target_before_running_a_tool() {
+    let _env = test_support::env_lock();
+    for scp in [false, true] {
+        let work = TempDir::new();
+        let mirror = work.path().join("state/overlay");
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::os::unix::fs::symlink(&mirror, work.path().join("alias")).unwrap();
+        let stub = write_stub(work.path(), 0);
+        unsafe {
+            std::env::set_var("SHINE_TEST_RSYNC", &stub);
+            std::env::set_var("SHINE_TEST_SCP", &stub);
+        }
+        let mut request = download("tok");
+        let ClientMessage::Transfer {
+            local_spec,
+            use_scp,
+            force,
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *local_spec = Some("alias/missing/file".to_string());
+        *use_scp = scp;
+        *force = true;
+        let mut stream = send_request(&work, "tok", request).await;
+        let (logs, code) = drain(&mut stream).await;
+        assert!(
+            code.is_none() && logs.contains("managed mirrors"),
+            "{logs:?} {code:?}"
+        );
+        assert!(!mirror.join("missing").exists());
     }
 }
 

@@ -1,10 +1,10 @@
 //! Run for workspace environments.
 use super::{
-    BTreeMap, Config, Context, OsString, Path, Result, SensitiveValues, Zeroize, bail, cache_path,
-    capture_sources, command_builder, compile_captured_sources, find_workspace_optional,
-    finish_command_status, involves_hybrid, local_cache, merge_broker_values, parse_workspace,
-    read_valid_cache, resolve_seal_encryption, resolve_sources, secret, snapshot_for_broker,
-    snapshot_input_hash, validate_mode, write_cache,
+    BTreeMap, Config, Context, OsString, Path, Result, SensitiveValues, Zeroize, bail, cache,
+    capture_sources, command_builder, compile_captured_sources, file_groups,
+    find_workspace_optional, finish_command_status, local_cache, merge_broker_values,
+    parse_workspace, preflight_sources, resolve_seal_encryption, resolve_sources, secret,
+    snapshot_for_broker, validate_mode,
 };
 use crate::env::{StoredValue, parse_env_specs, stored_value_from_map};
 
@@ -19,11 +19,33 @@ pub async fn handle_run(
     broker_secrets: &[String],
     command: &[OsString],
 ) -> Result<()> {
-    let explicit = resolve_explicit_values(config, with).await?;
+    // Old ordinary launchers and an identical manual invocation have the same argv.
+    let bun_paths = if no_workspace
+        && !secret_broker
+        && !with.is_empty()
+        && command.len() >= 3
+        && command[0] == "bun"
+        && (command[1] == "--no-install" || command[1] == "--install=fallback")
+    {
+        check_declared_bun(config, with)?;
+        let installation = crate::lifecycle_plan::RuntimeDirectory::capture(
+            config.shine_dir(),
+            Default::default(),
+        )?;
+        Some(crate::env::live_bun::BunLaunchPaths::capture(
+            installation,
+            Path::new(&command[2]),
+        )?)
+    } else {
+        None
+    };
+    let selected = select_explicit_values(config, with)?;
     if !secret_broker && !broker_secrets.is_empty() {
         bail!("--secret requires --secret-broker");
     }
     if secret_broker {
+        review_explicit_identities(config, &selected)?;
+        let explicit = materialize_explicit_values(config, selected).await?;
         let argv = broker_command_argv(command)?;
         if no_workspace {
             if broker_secrets.is_empty() {
@@ -58,9 +80,20 @@ pub async fn handle_run(
         find_workspace_optional(workspace_arg)?
     };
     let (values, override_process_env) = if let Some(workspace_path) = workspace_path {
-        load_run_values(config, &workspace_path, mode_arg, false).await?
+        let (mut local, preference) = local_cache::load_inputs(config, &workspace_path).await?;
+        review_explicit_identities(&local, &selected)?;
+        load_run_values_effective(
+            &mut local,
+            &workspace_path,
+            mode_arg,
+            &[],
+            workspace_arg,
+            preference,
+        )
+        .await?
     } else {
-        if !no_workspace && explicit.is_empty() {
+        review_explicit_identities(config, &selected)?;
+        if !no_workspace && selected.is_empty() {
             bail!("shine.workspace.toml was not found; pass --workspace or --no-workspace");
         }
         if mode_arg.is_some() {
@@ -69,25 +102,22 @@ pub async fn handle_run(
         (SensitiveValues::default(), false)
     };
 
+    let explicit = materialize_explicit_values(config, selected).await?;
+    // Resolving declared values can wait for decryption. The script path
+    // must still belong to the same installation when Bun starts.
+    if let Some(paths) = bun_paths {
+        paths.verify()?;
+    }
     run_command(command, values, override_process_env, explicit).await
 }
 
-pub(super) async fn load_run_values(
-    config: &Config,
-    workspace_path: &Path,
-    mode_arg: Option<&str>,
-    allow_file_only: bool,
-) -> Result<(SensitiveValues, bool)> {
-    let local_config = local_cache::load_config(config, workspace_path).await?;
-    let config = &local_config;
-    load_run_values_effective(config, workspace_path, mode_arg, allow_file_only).await
-}
-
 pub(super) async fn load_run_values_effective(
-    config: &Config,
+    config: &mut Config,
     workspace_path: &Path,
     mode_arg: Option<&str>,
-    allow_file_only: bool,
+    files: &[file_groups::filesystem::CapturedFile],
+    workspace_arg: Option<&Path>,
+    preference: local_cache::Preference,
 ) -> Result<(SensitiveValues, bool)> {
     let workspace_bytes = tokio::fs::read_to_string(workspace_path).await?;
     let workspace = parse_workspace(workspace_path, &workspace_bytes)?;
@@ -96,7 +126,8 @@ pub(super) async fn load_run_values_effective(
         .context("environment mode is required; pass --mode or set env.default_mode")?;
     validate_mode(mode)?;
     if workspace.env.files.is_empty() {
-        if allow_file_only {
+        if !files.is_empty() {
+            file_groups::select_file_backend(config, files, None).await?;
             return Ok((
                 SensitiveValues::default(),
                 workspace.env.override_process_env,
@@ -106,52 +137,29 @@ pub(super) async fn load_run_values_effective(
     }
     let sources = resolve_sources(workspace_path, &workspace.env.files, mode)?;
     let captured = capture_sources(&sources).await?;
-    let input_hash = snapshot_input_hash(workspace_path, &workspace_bytes, mode, &captured);
-    let hybrid = involves_hybrid(&workspace.env.encryption, &captured)?;
-    let values = if hybrid {
-        local_cache::compile(
-            config,
-            workspace_path,
-            mode,
-            &input_hash,
-            &workspace.env.encryption,
-            &captured,
-        )
-        .await?
+    let hybrid = preflight_sources(config, &workspace.env.encryption, &captured)?;
+    let encryption = if hybrid {
+        local_cache::select(config, &workspace.env.encryption, &captured).await?
     } else {
-        let encryption =
-            resolve_seal_encryption(None, &[], Some(&workspace.env.encryption), config)?;
-        let cache_path = cache_path(workspace_path, mode)?;
-        match read_valid_cache(&cache_path, mode, &input_hash, config).await {
-            Ok(Some(values)) => values,
-            Ok(None) => {
-                let values = compile_captured_sources(&captured, config).await?;
-                if let Some(encryption) = &encryption
-                    && let Err(error) = write_cache(
-                        &cache_path,
-                        workspace_path,
-                        mode,
-                        &input_hash,
-                        &values,
-                        encryption,
-                    )
-                    .await
-                {
-                    eprintln!(
-                        "Warning: could not update environment cache: {}",
-                        crate::output::escape_controls(&format!("{error:#}"))
-                    );
-                }
-                values
-            }
-            Err(error) => {
-                eprintln!(
-                    "Warning: ignoring unreadable environment cache: {}",
-                    crate::output::escape_controls(&format!("{error:#}"))
-                );
-                compile_captured_sources(&captured, config).await?
-            }
+        resolve_seal_encryption(None, &[], Some(&workspace.env.encryption), config)?
+    };
+    // Reuse the choice made after validating hybrid sources. Files alone may
+    // still need a choice before any ordinary cache or source decryption.
+    file_groups::select_file_backend(config, files, (!hybrid).then_some(&captured)).await?;
+    let values = if hybrid && encryption.is_none() {
+        compile_captured_sources(&captured, config).await?
+    } else {
+        cache::Inputs {
+            workspace: workspace_path.to_owned(),
+            workspace_arg: workspace_arg.map(Path::to_owned),
+            mode: mode.to_owned(),
+            workspace_bytes,
+            sources: captured,
+            preference: hybrid.then_some(preference),
+            config: config.clone(),
         }
+        .compile(encryption.as_ref())
+        .await?
     };
     Ok((values, workspace.env.override_process_env))
 }
@@ -181,11 +189,48 @@ pub(super) fn merge_explicit(
     Ok(explicit)
 }
 
+pub(in crate::env) fn check_declared_bun(config: &Config, specs: &[String]) -> Result<()> {
+    use crate::config::EnvLayerKind::{ProjectConfig, ProjectEnv};
+    let parsed = parse_env_specs(specs)?;
+    shine_core::env::validate_shell_env_targets(
+        &parsed,
+        shine_core::runtime::RuntimePlatform::current(),
+    )?;
+    if config.legacy_project.overlay {
+        for spec in parsed {
+            let encrypted = crate::env::secret_key(&spec.source);
+            let winner = config
+                .env_value_layer(&encrypted)
+                .or_else(|| config.env_value_layer(&spec.source));
+            anyhow::ensure!(
+                winner.is_some_and(|layer| matches!(layer.kind, ProjectConfig | ProjectEnv)),
+                "legacy project overlay may change the source of a declared Bun value; review the project value and its _SECRET counterpart before migration"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::env) async fn resolve_explicit_values(
     config: &Config,
     specs: &[String],
 ) -> Result<SensitiveValues> {
-    materialize_explicit_values(config, select_explicit_values(config, specs)?).await
+    let selected = select_explicit_values(config, specs)?;
+    review_explicit_identities(config, &selected)?;
+    materialize_explicit_values(config, selected).await
+}
+
+pub(super) fn review_explicit_identities(
+    config: &Config,
+    selected: &[(String, StoredValue<'_>)],
+) -> Result<()> {
+    secret::review_identities(
+        config,
+        selected.iter().filter_map(|(_, stored)| match stored {
+            StoredValue::Secret { value, .. } => Some(*value),
+            StoredValue::Plaintext(_) => None,
+        }),
+    )
 }
 
 pub(super) fn select_explicit_values<'a>(
@@ -203,7 +248,7 @@ pub(super) fn select_explicit_values<'a>(
         .collect()
 }
 
-pub(super) async fn materialize_explicit_values(
+pub(in crate::env) async fn materialize_explicit_values(
     config: &Config,
     selected: Vec<(String, StoredValue<'_>)>,
 ) -> Result<SensitiveValues> {

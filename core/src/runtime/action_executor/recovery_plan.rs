@@ -1,18 +1,21 @@
 //! App recovery plan.
 
 use super::*;
+use crate::runtime::inspection::RecoverySnapshot;
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_operation_recovery_from_journal(
         &self,
-        journal: AppOperationJournalV1,
-        journal_bytes: Vec<u8>,
-    ) -> Result<PlanV1> {
+        journal: &AppOperationJournalV1,
+        journal_bytes: &[u8],
+    ) -> Result<RecoverySnapshot<(AppManifest, ReviewedAppFiles)>> {
         let (manifest, manifest_bytes) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+            load_app_manifest_receipts(self.host(), &self.context().shine_dir)
+                .await
+                .map_err(crate::runtime::inspection::manifest_diagnostic("app"))?;
         let mut state = SnapshotDigestV1::builder("state:app-recovery");
         state.add_observation("operation", PlanOperationV1::AppRecovery.as_str())?;
-        state.add_observation("journal", &journal_bytes)?;
+        state.add_observation("journal", journal_bytes)?;
         state.add_observation(
             "app-manifest",
             manifest_bytes.as_deref().unwrap_or(b"missing"),
@@ -27,26 +30,33 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let mut planning = AppRecoveryPlanning {
             state,
+            reviewed_files: ReviewedAppFiles::default(),
             required,
             steps: Vec::new(),
             blocked: false,
         };
 
         let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
+        let private = crate::runtime::file_claims::FileClaims::from_paths(
+            self.observed_secret_store().await?.into_claim_paths(),
+        );
         let foreign = self.foreign_claims_for_app().await?;
         for action in &journal.action_ir.actions {
             let action_state = journal.action_state(&action.action_id)?;
+            let restored_json = matches!(action_state, JournalActionStateV1::JsonRestored { .. });
             let receipt_conflict = if is_app_removal_action(&action.kind) {
                 removal_receipt_conflict(
                     &manifest,
                     action,
                     action_state == JournalActionStateV1::ReceiptCommitted,
-                )
+                ) || (restored_json && !matching_previous_app_receipt(&manifest, action))
             } else {
                 conflicting_app_receipt(&manifest, action)
+                    || (restored_json && matching_app_receipt(&manifest, action))
             };
             let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
             if receipt_conflict
+                || private.overlaps(self.host(), &paths).await?
                 || claims.conflict(self.host(), &paths).await?.is_some()
                 || foreign.conflict(self.host(), &paths).await?.is_some()
             {
@@ -154,6 +164,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 ActionKindV1::CreateShellLauncher { .. }
                 | ActionKindV1::UpdateShellLauncher { .. }
+                | ActionKindV1::MigrateLegacyShellLauncher { .. }
                 | ActionKindV1::RemoveShellLauncher { .. }
                 | ActionKindV1::RemoveLegacyShellLauncher { .. }
                 | ActionKindV1::ReplaceShellSnapshot { .. }
@@ -181,6 +192,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let AppRecoveryPlanning {
             state,
+            reviewed_files,
             required,
             mut steps,
             blocked,
@@ -203,8 +215,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }),
         );
 
-        let preset = self.presets().digest_v1()?;
-        Ok(PlanV1::new(
+        let preset = self.presets().lifecycle_digest_v1()?;
+        let plan = PlanV1::new(
             PlanOperationV1::AppRecovery,
             PlanInputsV1 {
                 preset,
@@ -214,20 +226,26 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             required.clone(),
             &required,
             std::iter::empty::<String>(),
-        ))
+        );
+        Ok(RecoverySnapshot {
+            plan,
+            manifest: (manifest, reviewed_files),
+            manifest_bytes,
+        })
     }
 }
 
 /// Both reads precede digest registration; preserve error and observation order.
 pub(super) async fn observe_recovery_pair(
+    reviewed: &mut ReviewedAppFiles,
     host: &impl FileSystemObservationHost,
     state: &mut SnapshotDigestBuilderV1,
     action_id: &str,
     destination: &Path,
     rollback: &Path,
 ) -> Result<(RecoveryFileObservation, RecoveryFileObservation)> {
-    let current = observe_recovery_file(host, destination).await?;
-    let rollback_current = observe_recovery_file(host, rollback).await?;
+    let current = reviewed.observe(host, destination).await?;
+    let rollback_current = reviewed.observe(host, rollback).await?;
     state.add_observation(format!("destination:{action_id}"), current.identity())?;
     state.add_observation(format!("rollback:{action_id}"), rollback_current.identity())?;
     Ok((current, rollback_current))

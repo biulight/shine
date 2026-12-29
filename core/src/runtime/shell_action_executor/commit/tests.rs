@@ -44,6 +44,8 @@ async fn fixture(update: bool) -> Fixture {
         .host()
         .put_file(&launcher, b"desired-launcher".to_vec());
     let entry = ShellManifestEntry {
+        cache_helpers: Default::default(),
+        snapshot_digest: None,
         launcher_format: None,
         launcher_config_dir: None,
         category: "demo".into(),

@@ -1,6 +1,6 @@
 ---
 title: Protect environment secrets when using AI agents
-sidebar_position: 5
+sidebar_position: 7
 ---
 
 # Protect environment secrets when using AI agents
@@ -32,12 +32,12 @@ shine env workspace init --from-dotenv --secret DATABASE_URL
 This generates `shine.workspace.toml` and corresponding sources, such as `.env.shine.toml` from
 `.env`. Initialization only imports values: keys selected with `--secret` are still plaintext in
 `[secret]` until sealed, and unselected keys remain plaintext in `[plain]`. Review the classification
-before continuing. See [initialize a workspace from dotenv](./environment.md#initialize-a-workspace-from-dotenv)
+before continuing. See [initialize a workspace from dotenv](./secrets-and-workspaces.md#initialize-a-workspace-from-dotenv)
 for supported inputs and mode selection. If there are no `.env` files, follow
-[layered project environments](./environment.md#use-layered-project-environments) to create the
+[layered project environments](./secrets-and-workspaces.md#use-layered-project-environments) to create the
 workspace and sources manually.
 
-Next, follow [use age identities](./environment.md#use-age-identities) to install the dependencies,
+Next, follow [use age identities](./secrets-and-workspaces.md#use-age-identities) to install the dependencies,
 set up your local identity, and configure the backend and recipients. Then seal the sources and
 verify your project command through Shine:
 
@@ -56,7 +56,7 @@ You can commit `shine.workspace.toml` and shared sources after confirming that s
 sealed and none remain in `[plain]`. Keep identities, unsealed plaintext, and personal override
 files out of commits; ignore `.env.local.shine.toml` and `.env.*.local.shine.toml`. For later changes,
 edit the relevant source and seal it again; initialization does not need to be repeated. If another
-tool requires dotenv, see [export a workspace to dotenv](./environment.md#export-a-workspace-to-dotenv),
+tool requires dotenv, see [export a workspace to dotenv](./secrets-and-workspaces.md#export-a-workspace-to-dotenv),
 including how to handle plaintext produced by `--include-secrets`.
 
 ## What Shine environment protection covers
@@ -74,25 +74,18 @@ This primarily reduces three risks:
 An agent permitted to run a command that reads environment variables can still see secrets visible
 to that command. The boundary is on-demand injection, not protection from an untrusted child.
 
-For an occasional credentialed operation, run the command yourself with one-time `env run --with`
-injection. If a CLI repeatedly needs the same fixed credential variable, a transparent command
-proxy can keep the normal invocation:
-
-```bash
-shine env proxy install gh --with GH_TOKEN
-gh pr list
-```
-
-An agent allowed to run `gh` can still use the injected token and inspect anything the command
-reveals. The proxy reduces persistent plaintext and shell-wide exports; it does not make the target
-command trusted. See [choose one-time injection or a transparent wrapper](./environment.md#choose-one-time-injection-or-a-transparent-wrapper)
-for setup, enable/disable behavior, and the Cargo example.
+Run sensitive commands yourself in a trusted terminal. An agent that can run
+an enabled wrapper can use its credentials. [Disable the wrapper or use a
+verified executable for one run](./environment.md#install-a-transparent-wrapper-for-fixed-credential-variables).
+An agent allowed to run the same `env run --with` command can still use the credential.
 
 ## An age identity is decryption authority
 
 With the `age` backend, `age_recipients = ["age1..."]` identifies who can decrypt. A personal default
 may live in `~/.shine/config.toml`; a project team's shared recipient list belongs in
 `[env.encryption]` in the commit-ready `shine.workspace.toml`.
+
+Before combining a device and a backup recipient, [test independent recovery](./secrets-and-workspaces.md#test-age-recipients) with a non-sensitive sample.
 
 The following example belongs in the local `~/.shine/config.toml`:
 
@@ -154,16 +147,18 @@ shine env secret identity init
 shine env secret identity list
 ```
 
-Add its `age1...` recipient alongside macOS Touch ID recipients, then reseal existing workspace
-payloads on a machine that can decrypt them. Editing the list alone does not update ciphertext.
-Follow [Add recipients to existing workspace secrets](./environment.md#add-recipients-to-existing-workspace-secrets)
+First [test the combination](./secrets-and-workspaces.md#test-age-recipients) of the new `age1...`
+recipient and the macOS Touch ID recipients. Once it works, update `age_recipients` in
+the actual workspace and reseal existing payloads on a machine that can decrypt them.
+Editing the list alone does not update ciphertext.
+Follow [Add recipients to existing workspace secrets](./secrets-and-workspaces.md#add-recipients-to-existing-workspace-secrets)
 before sharing the updated files with the new member.
 
 Windows and macOS users can also experiment with [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone)
 to authorize decryption with biometrics on their phone. The plugin offers a limited technical Beta with Windows/macOS source installation;
 macOS remains experimental. Use only synthetic or disposable data and configure
 an independent recovery key before using it. For supported devices, usage limitations, and setup
-instructions, see [experiment with phone authorization on Windows and macOS](./environment.md#experiment-with-phone-authorization-on-windows).
+instructions, see [experiment with phone authorization on Windows and macOS](./secrets-and-workspaces.md#experiment-with-phone-authorization-on-windows).
 
 When using a normal age identity, protect the identity file and user-directory permissions.
 If your team requires hardware keys, use its approved setup and confirm that each member has a

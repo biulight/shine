@@ -1,6 +1,7 @@
 //! Personal workspace preferences and single-backend hybrid compilation caches.
 //! Deliberately called only by local workspace handlers, never broker snapshots.
 use super::*;
+use secret::hybrid::backend_name;
 
 const LOCAL_CONFIG: &str = "shine.config.local.toml";
 const VERSION: u32 = 2;
@@ -12,17 +13,55 @@ struct LocalConfig {
 }
 
 pub(super) async fn load_config(config: &Config, workspace: &Path) -> Result<Config> {
+    Ok(load_inputs(config, workspace).await?.0)
+}
+
+pub(super) async fn load_inputs(config: &Config, workspace: &Path) -> Result<(Config, Preference)> {
+    capture_preference(config.workspace_settings(workspace).await?, workspace).await
+}
+
+pub(super) async fn with_preference(effective: Config, workspace: &Path) -> Result<Config> {
+    Ok(capture_preference(effective, workspace).await?.0)
+}
+
+pub(super) struct Preference {
+    path: PathBuf,
+    contents: Option<String>,
+}
+
+impl Preference {
+    pub(super) fn verify(&self) -> Result<()> {
+        let current = cache::read_text(&self.path)?;
+        anyhow::ensure!(
+            current.as_deref() == self.contents.as_ref(),
+            "workspace decryption preference changed; retry"
+        );
+        Ok(())
+    }
+}
+
+fn optional_text(result: std::io::Result<String>) -> std::io::Result<Option<String>> {
+    match result {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn capture_preference(
+    mut effective: Config,
+    workspace: &Path,
+) -> Result<(Config, Preference)> {
     let path = workspace
         .parent()
         .context("workspace has no parent")?
         .join(LOCAL_CONFIG);
-    let mut effective = config.clone();
-    let contents = match tokio::fs::read_to_string(&path).await {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(effective),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let contents = optional_text(tokio::fs::read_to_string(&path).await)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let Some(text) = contents.as_deref() else {
+        return Ok((effective, Preference { path, contents }));
     };
-    let local: LocalConfig = toml::from_str(&contents)
+    let local: LocalConfig = toml::from_str(text)
         .map_err(crate::config::config_parse_error)
         .with_context(|| format!("parsing {}", path.display()))?;
     if let Some(preference) = local.hybrid_decrypt_backend {
@@ -35,15 +74,7 @@ pub(super) async fn load_config(config: &Config, workspace: &Path) -> Result<Con
         }
         effective.hybrid_decrypt_backend = Some(backend_name(backend).into());
     }
-    Ok(effective)
-}
-
-fn backend_name(backend: BackendKind) -> &'static str {
-    match backend {
-        BackendKind::Gpg => "gpg",
-        BackendKind::Age => "age",
-        BackendKind::Hybrid => unreachable!("local cache requires a selected backend"),
-    }
+    Ok((effective, Preference { path, contents }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,14 +91,22 @@ struct Payload {
     payload: SecretPayload,
 }
 
-fn cache_context(input_hash: &str, backend: BackendKind, recipients: &[String]) -> String {
+pub(super) fn cache_context(
+    input_hash: &str,
+    backend: BackendKind,
+    recipients: &[String],
+) -> String {
     // Length-delimited serialization binds boundaries as well as values.
     let encoded = serde_json::to_vec(&(VERSION, input_hash, backend_name(backend), recipients))
         .expect("cache context is serializable");
     format!("sha256:{}", shine_core::digest::sha256_hex(&encoded))
 }
 
-fn validate_sources(sources: &CapturedSources) -> Result<bool> {
+pub(super) fn validate_sources(sources: &CapturedSources) -> Result<bool> {
+    // Missing layers are optional only while at least one declared source exists.
+    if !sources.is_empty() && sources.iter().all(|(_, contents)| contents.is_none()) {
+        bail!("none of the configured environment source files exist");
+    }
     let mut has_payload = false;
     for (path, contents) in sources {
         let Some(contents) = contents else { continue };
@@ -85,25 +124,15 @@ fn validate_sources(sources: &CapturedSources) -> Result<bool> {
     Ok(has_payload)
 }
 
-pub(super) async fn compile(
-    config: &Config,
-    workspace: &Path,
-    mode: &str,
-    input_hash: &str,
+pub(super) async fn select(
+    config: &mut Config,
     policy: &Encryption,
     sources: &CapturedSources,
-) -> Result<SensitiveValues> {
-    // Reject malformed hybrid sources before selection or any cache decryption.
+) -> Result<Option<EncryptRecipients>> {
     if !validate_sources(sources)? {
-        return compile_captured_sources(sources, config).await;
+        return Ok(None);
     }
-    let selected = secret::hybrid::select(
-        &config.resolved_age_identities(),
-        config.hybrid_decrypt_backend.as_deref(),
-    )
-    .await?;
-    let mut effective = config.clone();
-    effective.hybrid_decrypt_backend = Some(backend_name(selected).into());
+    let selected = secret::hybrid::select_for_batch(config).await?;
     let recipients = clean_recipients(match selected {
         BackendKind::Gpg => &policy.gpg_recipients,
         BackendKind::Age => &policy.age_recipients,
@@ -111,62 +140,50 @@ pub(super) async fn compile(
     });
     // Never widen a workspace's access list with global recipients.
     if recipients.is_empty() {
-        return compile_captured_sources(sources, &effective).await;
+        return Ok(None);
     }
-    let context = cache_context(input_hash, selected, &recipients);
-    let path = cache_path(workspace, mode)?.with_file_name(format!(
-        "env-{mode}-hybrid-local-{}.toml",
-        backend_name(selected)
-    ));
-    if let Some(values) = read_cache(&path, &context, selected, &effective).await? {
-        return Ok(values);
-    }
-    let values = compile_captured_sources(sources, &effective).await?;
-    let encryption = match selected {
+    Ok(Some(match selected {
         BackendKind::Gpg => EncryptRecipients::Gpg(recipients),
         BackendKind::Age => EncryptRecipients::Age(recipients),
         BackendKind::Hybrid => unreachable!(),
-    };
-    if let Err(error) = write_local_cache(&path, &context, &values, &encryption).await {
-        eprintln!(
-            "Warning: could not update environment cache: {}",
-            crate::output::escape_controls(&format!("{error:#}"))
-        );
-    }
-    Ok(values)
+    }))
 }
 
-async fn read_cache(
-    path: &Path,
+pub(super) fn matching_entry(
+    contents: &str,
     context: &str,
     selected: BackendKind,
-    config: &Config,
-) -> Result<Option<SensitiveValues>> {
-    let contents = match tokio::fs::read_to_string(path).await {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            eprintln!("Warning: ignoring unreadable environment cache: {error}");
-            return Ok(None);
-        }
-    };
-    let entry: Entry = match toml::from_str(&contents) {
-        Ok(entry) => entry,
-        Err(_) => return Ok(None),
-    };
-    if entry.version != VERSION
-        || entry.context != context
-        || secret::parse_tagged_ciphertext(&entry.data).0 != selected
-    {
-        return Ok(None);
-    }
-    // Once decryption starts, errors/cancellation are terminal: no second prompt
-    // from source compilation and no automatic switch to another backend.
-    let plaintext = Zeroizing::new(secret::decrypt_local_cache(&entry.data, config).await?);
-    decode_payload(&plaintext, context).map(Some)
+) -> Option<String> {
+    let entry: Entry = toml::from_str(contents).ok()?;
+    (entry.version == VERSION
+        && entry.context == context
+        && secret::parse_tagged_ciphertext(&entry.data).0 == selected)
+        .then_some(entry.data)
 }
 
-fn decode_payload(plaintext: &str, context: &str) -> Result<SensitiveValues> {
+pub(super) fn encode_entry(context: String, data: String) -> Result<String> {
+    Ok(toml::to_string(&Entry {
+        version: VERSION,
+        context,
+        data,
+    })?)
+}
+
+pub(super) fn encode_payload(
+    context: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<Zeroizing<String>> {
+    Ok(Zeroizing::new(toml::to_string(&Payload {
+        version: VERSION,
+        context: context.into(),
+        payload: SecretPayload {
+            version: SECRET_PAYLOAD_VERSION,
+            values: values.clone().into(),
+        },
+    })?))
+}
+
+pub(super) fn decode_payload(plaintext: &str, context: &str) -> Result<SensitiveValues> {
     let mut payload: Payload = toml::from_str(plaintext)
         .map_err(|_| anyhow::anyhow!("invalid encrypted environment cache payload"))?;
     if payload.version != VERSION
@@ -176,32 +193,6 @@ fn decode_payload(plaintext: &str, context: &str) -> Result<SensitiveValues> {
         bail!("compiled environment cache failed integrity validation");
     }
     Ok(std::mem::take(&mut payload.payload.values))
-}
-
-async fn write_local_cache(
-    path: &Path,
-    context: &str,
-    values: &BTreeMap<String, String>,
-    encryption: &EncryptRecipients,
-) -> Result<()> {
-    let plaintext = Zeroizing::new(toml::to_string(&Payload {
-        version: VERSION,
-        context: context.into(),
-        payload: SecretPayload {
-            version: SECRET_PAYLOAD_VERSION,
-            values: values.clone().into(),
-        },
-    })?);
-    let data = secret::encrypt_local_cache(plaintext.as_bytes(), encryption).await?;
-    let contents = toml::to_string(&Entry {
-        version: VERSION,
-        context: context.into(),
-        data,
-    })?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    atomic_write_private(path, contents.as_bytes()).await
 }
 
 #[cfg(test)]
@@ -219,17 +210,14 @@ mod tests {
             source.clone(),
             Some(Zeroizing::new("[plain]\nVALUE = 'plain'\n".into())),
         )];
+        assert!(
+            select(&mut config, &Encryption::default(), &captured)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
-            compile(
-                &config,
-                &dir.join("shine.workspace.toml"),
-                "test",
-                "input",
-                &Encryption::default(),
-                &captured
-            )
-            .await
-            .unwrap()["VALUE"],
+            compile_captured_sources(&captured, &config).await.unwrap()["VALUE"],
             "plain"
         );
         let unsealed = vec![(
@@ -306,30 +294,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn wrong_backend_cache_is_rejected_before_tool_invocation() {
-        let dir = crate::test_support::make_temp_dir("shine-local-cache").await;
-        let path = dir.join("cache.toml");
-        let config = Config::new_for_test(&dir);
+    #[test]
+    fn wrong_backend_cache_is_rejected_before_tool_invocation() {
         for data in ["age:not-valid", "hybrid:not-valid"] {
-            tokio::fs::write(
-                &path,
-                toml::to_string(&Entry {
-                    version: VERSION,
-                    context: "matching".into(),
-                    data: data.into(),
-                })
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-            assert!(
-                read_cache(&path, "matching", BackendKind::Gpg, &config)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            let contents = encode_entry("matching".into(), data.into()).unwrap();
+            assert!(matching_entry(&contents, "matching", BackendKind::Gpg).is_none());
         }
-        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 }

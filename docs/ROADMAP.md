@@ -11,13 +11,13 @@
 
 > A trusted lifecycle runtime for portable personal capabilities.
 
-CLI 已通过共享 Frontend Service 审查和执行 Preset 生命周期操作。下一步要验证的是：哪些实际任务
-需要本地 CLI 与作者 Skill 之外的入口？后续 AI adapter 和可信人类界面复用同一服务，各阶段按自己的
-exit criteria 独立验收。
+CLI 已通过共享 Frontend Service 审查和执行 Preset 生命周期操作。当前优先交付
+[Shine 3.0](#shine-30)，让用户在不同项目中复用同一套安装，按项目选择执行环境和凭据。
+后续 AI adapter 和可信人类界面继续复用同一服务，根据实际工作流需求分别验收。
 
 ## Current Baseline
 
-本节以 Shine `2.10.0` 的实现为基线。
+以下里程碑截至 Shine `2.14.2`。3.0 目标行为单列在下方。
 
 - Phase 1、Phase 2 的 lifecycle contract 与 Core extraction 已完成；App、Shell、Sys 的领域执行、
   manifest/receipt 和 host ports 由 `shine-core` 持有，CLI 保留参数、交互和展示。
@@ -196,9 +196,29 @@ event projection 与 approval ownership 由 [`ADR 0077`](kb/decisions/0077-front
 本阶段不交付完整 GUI、通用 remote API 或 agent runtime。Read-only prototype 可以先行，mutation
 adapter 只有在 2.0 release gate 和本阶段 conformance gates 同时满足后才能发布。
 
+## Shine 3.0
+
+**当前优先级**　直接迭代 3.0，把已知 2.x 问题随所属模块一起解决，不安排独立的 2.x 功能迭代。
+如有无法等待 3.0 的严重问题，单独评估紧急补丁。产品版本与长期 Phase 分开编号。
+
+**目标**　预设属于用户，环境属于项目，安装属于运行时。切换项目只改变执行环境。
+范围由 [ADR 0187](kb/decisions/0187-user-presets-project-environment.md) 定义。
+具体阶段、待定契约和 F01–F20 回归用例见 [3.0 设计与实施计划](shine-3.0-prd.md)。
+
+**发布验收**
+
+- 固定用户输入和主机状态后，跨项目的预设来源、安装计划和共享渲染一致。相关用户输入改变会使旧审批失效。
+  项目配置损坏不影响用户级管理与恢复。
+- 切换来源不能把用户源码当作缓存清理、拉取无关仓库或转移开发信任。保留历史安装归属、备份和恢复证据。
+- 项目不能更换本机身份或扩大代理授权。加密不能隐式跨作用域复制明文。升级、并发重装或中断后，
+  无法证明目标与授权匹配时停止自动注入。
+- 托管镜像拒绝个人写入。普通配置写入不在项目配置旁新增锁，保留 Workspace 自身的并发保护。
+- 在 macOS、Linux 和 Windows 演练从 2.x 升级、中断恢复和降级。双语迁移说明列出需重新绑定的旧启动器、
+  需手动确认的来源与身份，以及必须恢复备份的版本组合。
+
 ## Phase 7 — Agent Integration and AI Preset Authoring
 
-**Status:** 本地作者 Skill 已交付。受限 MCP 是下一候选：出现本地 shell + Skill 难以满足的具体
+**Status:** 本地作者 Skill 已交付。受限 MCP 保留为后续候选。出现本地 shell + Skill 难以满足的具体
 客户端工作流后，再确定首个切片；下列 MCP 验收条件在立项后适用。见 [ADR 0033](kb/decisions/0033-skill-first-ai-preset-authoring.md)。
 
 **Outcome:** 保留 skill-first workflow。若 MCP 立项，用受限的本地 adapter 将现有起草、验证、
@@ -273,6 +293,7 @@ DONE       Declarative actions, recovery, Preset DX            Phase 4–5
 DONE       Shine 2.0 real-state stabilization                 Release gate
 DONE       Frontend Service and conformance contract          Phase 6
 SHIPPED    Local preset authoring Skill                       Phase 7
+NEXT       User presets, project env, runtime ownership       Shine 3.0
 CANDIDATE  Local MCP adapter, pending client need             Phase 7
 PLANNED    Trusted shine-ui and consumer UX                   Phase 8
 PLANNED    Registry and sharing                               Phase 9

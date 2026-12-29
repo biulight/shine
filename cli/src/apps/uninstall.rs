@@ -349,7 +349,13 @@ impl shine_core::runtime::RuntimeObserver for UninstallObserver<'_> {
                 .as_deref()
                 .and_then(|value| value.strip_prefix("app/"))
                 .unwrap_or("app");
-            if code == "app_artifact_permission_required" && category.chars().any(char::is_control)
+            if code == "app_artifact_teardown_unverified" {
+                self.reporter
+                    .emit(PresentationEvent::stderr(report::warning_text(
+                        category, detail,
+                    )));
+            } else if code == "app_artifact_permission_required"
+                && category.chars().any(char::is_control)
             {
                 self.reporter.emit(PresentationEvent::stdout(format!(
                     "  {} {}: artifact teardown skipped; review trust and use `shine app artifact remove` with the original category argument (copyable command omitted)",
@@ -616,7 +622,7 @@ mod tests {
                 .find(|outcome| outcome.resource.as_deref() == Some("purge"))
                 .unwrap()
                 .effects,
-            vec![LifecycleEffect::CacheRemovePreviewed]
+            vec![LifecycleEffect::UserResourcePreserved]
         );
         assert_eq!(
             result
@@ -962,7 +968,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedded_category_and_global_purge_record_cache_and_manifest_effects() {
+    async fn embedded_app_removal_preserves_unverified_files_and_clears_empty_manifest() {
         let dir = make_temp_dir().await;
         let config = Config::new_for_test(&dir);
         let category_cache = config.presets_dir().join("app/git");
@@ -993,10 +999,14 @@ mod tests {
             .find(|outcome| outcome.resource.as_deref() == Some("purge"))
             .unwrap();
         assert_eq!(category_purge.target, "app/git");
+        assert_eq!(
+            fs::read(category_cache.join("orphan")).await.unwrap(),
+            b"cache"
+        );
         assert!(
             category_purge
                 .effects
-                .contains(&LifecycleEffect::CachePurged)
+                .contains(&LifecycleEffect::UserResourcePreserved)
         );
 
         assert!(!config.shine_dir().join("app-manifest.toml").exists());
@@ -1018,7 +1028,15 @@ mod tests {
             .iter()
             .find(|outcome| outcome.target == "app" && outcome.resource.as_deref() == Some("purge"))
             .unwrap();
-        assert!(global_purge.effects.contains(&LifecycleEffect::CachePurged));
+        assert_eq!(
+            fs::read(global_cache.join("orphan")).await.unwrap(),
+            b"cache"
+        );
+        assert!(
+            global_purge
+                .effects
+                .contains(&LifecycleEffect::UserResourcePreserved)
+        );
         assert!(
             global
                 .outcomes

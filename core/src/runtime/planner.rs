@@ -9,10 +9,7 @@ use super::app::{
 };
 use super::app_change::{StaticAppRelocation, static_app_relocation, strategy_conflict};
 use super::command_detection::{command_candidates, observe_command_candidate};
-use super::launcher::{
-    prepare_launcher_resources, prepared_launcher_resource_is_exact,
-    probe_managed_command_with_host,
-};
+use super::launcher::{prepare_launcher_resources, prepared_launcher_resource_is_exact};
 use super::managed_json::installed_json_hash;
 use super::review_path::{logical_path, review_path};
 use super::shell::shell_link_spec_from_manifest_entry;
@@ -369,6 +366,8 @@ impl PermissionAccumulator {
 }
 
 struct ShellPlanning {
+    renderings: BTreeMap<PathBuf, super::ShellScriptTemplate>,
+    deployment_inputs: super::shell::ShellDeploymentInputs,
     claims: super::shell::ShellClaims,
     state: StateCapture,
     permissions: PermissionAccumulator,

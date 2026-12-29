@@ -541,6 +541,13 @@ async fn shell_overlay_launcher_ownership_matches_inspection_and_plan() {
         let (mut manifest, _) = load_shell_manifest(original.host(), &context.shine_dir)
             .await
             .unwrap();
+        // Only the recorded overlay source exists. A leftover unreceipted
+        // Embedded script would be an independent cache conflict.
+        original
+            .host()
+            .remove_file(&manifest.entries[0].source_path)
+            .await
+            .unwrap();
         manifest.entries[0].source_path = source.clone();
         original.host().put_file(
             context.shine_dir.join("shell-manifest.toml"),
@@ -814,6 +821,33 @@ async fn completion_checks_all_startup_markers_before_refreshing_managed_profile
 }
 
 #[tokio::test]
+async fn completion_recognizes_only_the_exact_previous_bash_profile() {
+    use crate::runtime::profile::{is_legacy_inline_loader, managed_profile_snippet};
+
+    let runtime = runtime(shell_launcher_snapshot());
+    let ctx = runtime.context();
+    let current = managed_profile_snippet(ctx.shell, &ctx.bin_dir, &ctx.home_dir, &[]);
+    let (prefix, _) = current.split_once("if command -v shine").unwrap();
+    let old = format!(
+        "{prefix}if command -v shine >/dev/null 2>&1; then\n  source <(COMPLETE=bash shine)\nfi\n"
+    );
+    let profiles = runtime.managed_shell_profiles().await.unwrap();
+    let profile = profiles
+        .iter()
+        .find(|p| p.path.ends_with("profile.sh"))
+        .unwrap();
+    assert!(profile.matches(current.as_bytes()));
+    for (body, owned) in [(&old, true), (&format!("{old}# personal edit\n"), false)] {
+        assert_eq!(profile.matches(body.as_bytes()), owned);
+        let block = format!("# >>> shine >>>\n{body}# <<< shine <<<").replace('\n', "\r\n");
+        assert_eq!(
+            is_legacy_inline_loader(&block, ctx.shell, &ctx.bin_dir, &ctx.home_dir, &[]),
+            owned
+        );
+    }
+}
+
+#[tokio::test]
 async fn completion_and_profile_reconciliation_keep_an_equivalent_crlf_loader_in_place() {
     let runtime = runtime(shell_launcher_snapshot());
     runtime.install_shell_completion(false).await.unwrap();
@@ -829,7 +863,7 @@ async fn completion_and_profile_reconciliation_keep_an_equivalent_crlf_loader_in
     let changes = crate::runtime::shell::prepare_shell_profile_files(
         runtime.host(),
         runtime.context(),
-        &[],
+        &Default::default(),
         crate::runtime::shell::ShellProfileEdit::Refresh,
     )
     .await
@@ -1277,6 +1311,38 @@ async fn shell_uninstall_reviews_only_the_profile_it_will_change() {
 }
 
 #[tokio::test]
+async fn shell_cache_cleanup_preserves_modified_sources_and_extras() {
+    for whole in [true, false] {
+        let runtime = installed_shell_runtime().await;
+        let root = runtime.context().presets_dir.join("shell/demo");
+        let script = root.join("demo.sh");
+        let extra = root.join("notes");
+        runtime.host().put_file(&script, b"edited".to_vec());
+        runtime.host().put_file(&extra, b"notes".to_vec());
+        let mut remove = shell_uninstall_request();
+        remove.purge = true;
+        if whole {
+            remove.target = None;
+        }
+        let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.resource.as_deref() == Some("preset-cache")
+                    && s.action == PlanActionV1::Remove)
+        );
+        let report = runtime
+            .uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap();
+        assert!(report.cache.removed.is_empty());
+        assert_eq!(runtime.host().read(&script).await.unwrap(), b"edited");
+        assert_eq!(runtime.host().read(&extra).await.unwrap(), b"notes");
+    }
+}
+
+#[tokio::test]
 async fn targeted_cache_pruning_leaves_unrelated_directories_alone() {
     let runtime = installed_shell_runtime().await;
     let root = runtime.context().presets_dir.join("shell");
@@ -1290,7 +1356,20 @@ async fn targeted_cache_pruning_leaves_unrelated_directories_alone() {
         .await
         .unwrap();
     assert!(runtime.host().metadata(&sibling).await.is_ok());
-    assert!(runtime.host().metadata(&root.join("demo")).await.is_err());
+    assert!(
+        runtime
+            .host()
+            .metadata(&root.join("demo/demo.sh"))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .host()
+            .metadata(&root.join("demo/shine.toml"))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1323,4 +1402,122 @@ async fn completion_and_install_preserve_another_configurations_loader() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn historical_shell_source_never_becomes_a_cache_by_name_or_equal_bytes() {
+    for bytes in [b"old checkout".as_slice(), b"#!/bin/sh\necho demo\n"] {
+        let runtime = runtime(shell_launcher_snapshot());
+        let source = runtime.context().presets_dir.join("shell/demo/demo.sh");
+        runtime.host().put_file(&source, bytes.to_vec());
+        for force in [false, true] {
+            let request = ShellPlanRequest {
+                force,
+                ..shell_install_request()
+            };
+            let plan = runtime.plan_shells(request).await.unwrap();
+            assert!(
+                !plan.is_ready(),
+                "unexpected cache adoption for force={force}"
+            );
+            assert_plan_diagnostic(&plan, "shell_cache_unverified");
+        }
+        assert_eq!(runtime.host().read(&source).await.unwrap(), bytes);
+        assert!(
+            runtime
+                .host()
+                .metadata(&runtime.context().shine_dir.join("shell-manifest.toml"))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn historical_shell_upgrade_preserves_a_changed_cache_and_receipt() {
+    let runtime = installed_shell_runtime().await;
+    let script = runtime.context().presets_dir.join("shell/demo/demo.sh");
+    let receipt = runtime.context().shine_dir.join("shell-manifest.toml");
+    let before = runtime.host().read(&receipt).await.unwrap();
+    let request = ShellPlanRequest {
+        operation: LifecycleOperation::Upgrade,
+        ..shell_install_request()
+    };
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime.host().put_file(&script, b"user source".to_vec());
+    assert!(
+        runtime
+            .upgrade_shells_approved(request.clone(), &approval)
+            .await
+            .is_err()
+    );
+    let plan = runtime.plan_shells(request).await.unwrap();
+    assert!(!plan.is_ready());
+    assert_plan_diagnostic(&plan, "shell_cache_unverified");
+    assert_eq!(runtime.host().read(&script).await.unwrap(), b"user source");
+    assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn historical_shell_uninstall_leaves_an_unrelated_snapshot_tree() {
+    let runtime = installed_shell_runtime().await;
+    let unrelated = runtime
+        .context()
+        .shine_dir
+        .join("installed/shell/demo/notes");
+    runtime.host().put_file(&unrelated, b"keep".to_vec());
+    let request = shell_uninstall_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .uninstall_shells_approved(request, &approval)
+        .await
+        .unwrap();
+    assert_eq!(runtime.host().read(&unrelated).await.unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn historical_shell_checkout_is_not_a_cache_even_with_an_exact_receipt() {
+    let outside = installed_shell_runtime().await;
+    outside.host().put_file(
+        outside.context().home_dir.join(".git/HEAD"),
+        b"unrelated".to_vec(),
+    );
+    assert!(
+        outside
+            .plan_shells(shell_install_request())
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    for git in [".git/HEAD", "presets/.git/HEAD", "presets/shell/demo/.git"] {
+        let runtime = installed_shell_runtime().await;
+        let root = &runtime.context().presets_dir;
+        runtime
+            .host()
+            .put_file(runtime.context().shine_dir.join(git), b"checkout".to_vec());
+        let plan = runtime
+            .plan_shells(ShellPlanRequest {
+                force: true,
+                ..shell_install_request()
+            })
+            .await
+            .unwrap();
+        assert!(!plan.is_ready());
+        assert_plan_diagnostic(&plan, "shell_cache_unverified");
+        let request = shell_uninstall_request();
+        let plan = runtime.plan_shells(request.clone()).await.unwrap();
+        runtime
+            .uninstall_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .host()
+                .metadata(&root.join("shell/demo/demo.sh"))
+                .await
+                .is_ok()
+        );
+    }
 }

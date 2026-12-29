@@ -6,32 +6,46 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use tokio::fs;
 
-use super::{Config, ExternalShellMode};
+use super::{Config, ConfigWriteGuard, ExternalShellMode};
 
 impl Config {
     pub async fn save(&self) -> Result<()> {
-        self.write_table(self.serialize_table_for_save()?).await
+        self.write_table(self.serialize_table_for_save()?, || Ok(()))
+            .await
     }
 
-    /// A project link owns both the source and its mode, even if either matches an inherited value.
+    pub(crate) async fn save_locked(&self, guard: &ConfigWriteGuard) -> Result<()> {
+        self.save_locked_checked(guard, || Ok(())).await
+    }
+
+    pub(crate) async fn save_locked_checked(
+        &self,
+        guard: &ConfigWriteGuard,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.write_table_locked(guard, self.serialize_table_for_save()?, verify)
+            .await
+    }
+
     pub(crate) async fn save_preset_link(
         &self,
         link: Option<(&Path, ExternalShellMode)>,
     ) -> Result<bool> {
+        anyhow::ensure!(
+            !self.is_project_config,
+            "preset links require user settings"
+        );
         let mut table = self.serialize_table_for_save()?;
         if let Some((path, mode)) = link {
             let same_source = table.contains_key("presets_dir")
                 && self.presets_dir_override.as_deref() == Some(path);
-            if same_source
-                && self.external_shell_mode == mode
-                && (!self.is_project_config || table.contains_key("external_shell_mode"))
-            {
+            if same_source && self.external_shell_mode == mode {
                 return Ok(false);
             }
             if !same_source {
                 table.insert("presets_dir".into(), toml::Value::try_from(path)?);
             }
-            if self.is_project_config || mode == ExternalShellMode::Live {
+            if mode == ExternalShellMode::Live {
                 table.insert("external_shell_mode".into(), toml::Value::try_from(mode)?);
             } else {
                 table.remove("external_shell_mode");
@@ -43,18 +57,26 @@ impl Config {
                 return Ok(false);
             }
         }
-        self.write_table(table).await?;
+        self.write_link(table, link.map(|(path, _)| path), None)
+            .await?;
         Ok(true)
     }
 
     /// Set a manual overlay, or remove the active file's overlay selection.
     pub(crate) async fn save_overlay_link(&self, directory: Option<&Path>) -> Result<bool> {
+        anyhow::ensure!(
+            !self.is_project_config,
+            "preset links require user settings"
+        );
         let mut table = self.serialize_table_for_save()?;
-        let mut changed = false;
-        if !self.is_project_config {
-            changed |= table.remove("presets_overlay_git").is_some();
-            changed |= table.remove("presets_overlay_git_branch").is_some();
-        }
+        let env = match directory {
+            Some(path) => Some(
+                super::env_layer::validated_override(&path.join(super::PROJECT_ENV_FILE)).await?,
+            ),
+            None => None,
+        };
+        let mut changed = table.remove("presets_overlay_git").is_some();
+        changed |= table.remove("presets_overlay_git_branch").is_some();
         if let Some(directory) = directory {
             let same_directory = match self.presets_overlay_dir_override.as_deref() {
                 Some(current) if table.contains_key("presets_overlay_dir") => {
@@ -76,14 +98,57 @@ impl Config {
             changed |= table.remove("presets_overlay_dir").is_some();
         }
         if changed {
-            self.write_table(table).await?;
+            self.write_link(table, directory, env).await?;
         }
         Ok(changed)
     }
 
-    async fn write_table(&self, new_table: toml::Table) -> Result<()> {
-        let config_path = self.resolve_config_path_for_save().await?;
-        let _guard = super::env_write::lock_target(&config_path).await?;
+    async fn write_link(
+        &self,
+        table: toml::Table,
+        source: Option<&Path>,
+        env: Option<super::ConfigInput>,
+    ) -> Result<()> {
+        use crate::lifecycle_plan::directory_handle;
+        let state = self.shine_dir().to_owned();
+        let source = source
+            .map(|path| directory_handle(path).map(|handle| (path.to_owned(), handle)))
+            .transpose()?;
+        self.write_table(table, move || {
+            if let Some((path, handle)) = &source {
+                anyhow::ensure!(
+                    crate::persist::check_output_directory(&state, path, std::iter::empty())?
+                        == *path
+                        && directory_handle(path)? == *handle,
+                    "preset source changed; retry the command"
+                );
+            }
+            if let Some(input) = &env {
+                input.verify_sync()?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn write_table(
+        &self,
+        new_table: toml::Table,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let config_path = self.resolve_config_path_for_save()?;
+        let guard = self.config_target(&config_path)?.lock().await?;
+        self.write_table_locked(&guard, new_table, verify).await
+    }
+
+    async fn write_table_locked(
+        &self,
+        guard: &ConfigWriteGuard,
+        new_table: toml::Table,
+        verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let config_path = self.resolve_config_path_for_save()?;
+        guard.verify_for(self, &config_path)?;
         // Validate and parse the same regular-file preimage under the shared lock.
         let current = super::ConfigInput::capture(&config_path).await?;
         if let Some(input) = self
@@ -97,18 +162,20 @@ impl Config {
                 escape_controls(&config_path.display().to_string())
             );
         }
-        let toml_str = if let Some(existing) = current.contents.filter(|text| !text.is_empty()) {
-            let mut doc: toml_edit::DocumentMut = existing
-                .parse()
-                .map_err(super::config_parse_error)
-                .context("Failed to parse existing config for comment preservation")?;
-            shine_core::migration::sync_table(doc.as_table_mut(), &new_table);
-            doc.to_string()
-        } else {
-            toml::to_string_pretty(&new_table).context("Failed to serialize config")?
-        };
+        let toml_str =
+            if let Some(existing) = current.contents.as_deref().filter(|text| !text.is_empty()) {
+                let mut doc: toml_edit::DocumentMut = existing
+                    .parse()
+                    .map_err(super::config_parse_error)
+                    .context("Failed to parse existing config for comment preservation")?;
+                shine_core::migration::sync_table(doc.as_table_mut(), &new_table);
+                doc.to_string()
+            } else {
+                toml::to_string_pretty(&new_table).context("Failed to serialize config")?
+            };
 
-        crate::persist::atomic_write_private(&config_path, toml_str.as_bytes())
+        guard
+            .replace_checked(current, toml_str.into_bytes(), verify)
             .await
             .with_context(|| format!("Failed to write config to {config_path:?}"))?;
 
@@ -116,6 +183,10 @@ impl Config {
     }
 
     pub(super) fn serialize_table_for_save(&self) -> Result<toml::Table> {
+        anyhow::ensure!(
+            !self.is_project_config(),
+            "project settings require a directed edit; use shine env set or shine env delete"
+        );
         let table = self.serialize_effective_table()?;
         let mut sparse = if let Some(state) = &self.save_state {
             let mut sparse = state.original.clone();
@@ -138,17 +209,6 @@ impl Config {
                 }
             }
         }
-        if self.is_project_config {
-            sparse.remove("schema_version");
-            sparse.remove("last_cleared_schema_version");
-            // Executable sys-code permission is intentionally global-only. Never preserve or
-            // materialize it in a project configuration that could authorize its own presets.
-            sparse.remove("allow_app_hooks");
-            sparse.remove("allow_sys_code");
-            sparse.remove("hybrid_decrypt_backend");
-            return Ok(sparse);
-        }
-
         Ok(sparse)
     }
 
@@ -159,7 +219,7 @@ impl Config {
             .context("Failed to round-trip serialize config")
     }
 
-    async fn resolve_config_path_for_save(&self) -> Result<PathBuf> {
+    fn resolve_config_path_for_save(&self) -> Result<PathBuf> {
         if self
             .config_path
             .parent()
@@ -220,8 +280,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inactive_mirror_rejects_normal_config_save_before_lock() {
+        let dir = make_temp_dir().await;
+        let mut config = config_in(&dir);
+        config.config_path = dir.join("overlay/sub/shine.config.toml");
+        let error = config.save().await.unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error:#}");
+        assert!(!dir.join("overlay").exists());
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn config_writers_discard_source_bearing_parse_error_chains() {
         let dir = make_temp_dir().await;
+        let _environment = super::super::test_util::isolated_runtime(&dir);
         let config = config_in(&dir);
         let path = config.config_path();
         for contents in [

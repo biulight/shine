@@ -1,11 +1,11 @@
 ---
 title: 将系统预设迁移到 v2
-sidebar_position: 12
+sidebar_position: 15
 ---
 
 # 将系统预设迁移到 v2
 
-本页面向维护 **v1 自定义系统预设** 的用户。如果你只使用 Shine 2 内置的系统预设，无需手动迁移，请直接阅读[初始化与管理系统](./system-init.md)。
+本页面向维护 **v1 自定义系统预设** 的用户。如果你只使用 Shine 内置的系统预设，无需手动迁移，请直接阅读[初始化与管理系统](./system-init.md)。
 
 迁移修改的是预设目录里的 `shine.toml` 和相关脚本，不是已安装的软件。不要删除或手动改写 `~/.shine/sys-manifest.toml` 中的执行记录。
 
@@ -65,7 +65,7 @@ Ubuntu 和 Windows 应使用对应的 `apt` 或 `winget` provider，并核对该
 如果一个安装项无法用包管理器完成，把旧脚本中属于它的逻辑移到 `install/<item>.sh` 或 `install/<item>.ps1`，并将该项的 `install` 改为 `kind = "script"`、`path = "install/<item>.sh"`（Windows 使用 `.ps1`）。
 
 脚本只负责这一个安装项，用普通退出码报告成功或失败，并保留对应的 `detect`。脚本没有沙箱隔离。只有在有助于审阅时才添加可选作者能力说明；环境输入和管理员权限要求仍须显式配置。
-具体字段见[能力说明](./custom-presets.md#声明权限)。
+具体字段见[能力说明](./author-presets.md#声明权限)。
 
 全部安装项迁移完成后，移除旧的统一入口及旧状态输出、更新检查逻辑。第三方软件的更新交给其包管理器或上游工具，`shine sys bootstrap` 只负责确保软件已安装。
 
@@ -75,7 +75,7 @@ Ubuntu 和 Windows 应使用对应的 `apt` 或 `winget` provider，并核对该
 
 把某个软件专属的 PATH、环境变量、别名或初始化命令放到该安装项的 `[[items.shell]]` 中。较长的脚本可放在 `profile/<item>.sh` 或 `.ps1`，再用 `fragment` 引用。`profile/base.pre.*` 和 `profile/base.post.*` 只保留操作系统通用内容。
 
-配置形式与示例见[编写系统初始化项](./custom-presets.md#编写系统-bootstrap-item)。迁移后检查每份软件专属配置都归属于对应安装项，避免仍在公共文件中重复执行。
+配置形式与示例见[编写系统初始化项](./author-presets.md#编写系统-bootstrap-item)。迁移后检查每份软件专属配置都归属于对应安装项，避免仍在公共文件中重复执行。
 
 ## 4. 验证本地文件
 

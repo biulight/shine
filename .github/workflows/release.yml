@@ -24,6 +24,8 @@ jobs:
       - test
       - msrv
     uses: ./.github/workflows/package-assets.yml
+    with:
+      channel: release
 
   publish-crates:
     needs: build-release-assets

@@ -107,10 +107,12 @@ pnpm build
   `preset new` and `preset copy` scaffold files in the working directory before config loading.
   `preset validate`, `lint`, `plan`, `test`, and `schema` also run before config initialization
   and do not execute presets.
-- `SHINE_CONFIG_DIR` overrides both Shine state and presets; runtime presets live under
-  `$SHINE_CONFIG_DIR/presets/`. `SHINE_PRESETS` overrides only presets. Copy the category under test
-  into the isolated tree before runtime list/info/dry-run checks. For pristine embedded metadata,
-  use a snapshot-based test; do not drop isolation to recover built-in discovery.
+- `SHINE_CONFIG_DIR` selects the runtime unless `--config-dir` is given. For the base preset
+  source, `SHINE_PRESETS` takes precedence over the selected user's `presets_dir`. With neither
+  set, the default runtime (including aliases) uses embedded presets and a custom runtime uses
+  its own `presets/`. Clear inherited `SHINE_PRESETS` and copy the category under test into the
+  fresh runtime's `presets/` before list/info/dry-run checks. For pristine embedded metadata,
+  use a snapshot-based test without dropping isolation.
 - Metadata-driven App changes need a targeted metadata/destination test plus isolated `app list`,
   `app info <category>`, and `app install <category> --dry-run`. See the
   [authoring guide](docs/kb/preset-authoring.md#app-verification) for setup.

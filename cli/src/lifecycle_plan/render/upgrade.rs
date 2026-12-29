@@ -84,6 +84,9 @@ fn step_line(step: &PlanStepV1) -> Option<String> {
     }
     Some(match (command, step.resource.as_deref()) {
         (Some(name), None) => format!("{action} command: {}", escape_controls(name)),
+        (Some(name), Some("snapshot-receipt")) => {
+            format!("{action} installation record for {}", escape_controls(name))
+        }
         (Some(name), Some(resource)) => format!(
             "{action} {} · {}",
             escape_controls(name),
@@ -141,6 +144,17 @@ pub(super) fn render(visible: &[&(LifecyclePlanRequest, PlanV1)]) -> Option<Vec<
         for step in plan.steps.iter().filter(|step| {
             upgrade_step_has_review_content(step) && !is_routine_cache_maintenance(step)
         }) {
+            if step.action == PlanActionV1::Preserve
+                && step.resource.as_deref() == Some("shared-category-code")
+                && step.diagnostic_codes.is_empty()
+                && plan.code_boundaries.iter().any(|entry| {
+                    entry.target == step.target && entry.target_role == CodeTargetRoleV2::Selected
+                })
+            {
+                // The category step describes the file change. The code line below
+                // names each selected command and its authorization.
+                continue;
+            }
             if step.kind == Some(PlanStepKindV1::ShellSharedCodeAffected)
                 && step.action == PlanActionV1::Preserve
                 && step.diagnostic_codes == ["shell_shared_code_target_affected"]

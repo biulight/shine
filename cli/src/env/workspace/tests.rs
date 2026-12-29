@@ -109,29 +109,18 @@ fn malformed_decrypted_cache_diagnostics_do_not_expose_plaintext() {
         .unwrap();
     executor.block_on(async {
         let config = Config::new_for_test(&root);
-        let path = root.join("cache.toml");
         for plaintext in [
             "version = 1\n[values]\nTOKEN = \"CACHE_PLAINTEXT_SENTINEL\" unexpected\n",
             "version = 1\n[values]\nTOKEN = [\"CACHE_PLAINTEXT_SENTINEL\"]\n",
         ] {
-            let cache = CacheFile {
-                version: CACHE_FORMAT_VERSION,
-                project_root: root.to_string_lossy().into_owned(),
-                modes: BTreeMap::from([(
-                    "test".into(),
-                    CachedMode {
-                        input_hash: "matching".into(),
-                        keys: vec!["TOKEN".into()],
-                        data: STANDARD.encode(plaintext),
-                    },
-                )]),
-            };
-            tokio::fs::write(&path, toml::to_string(&cache).unwrap())
-                .await
-                .unwrap();
-            let error = read_valid_cache(&path, "test", "matching", &config)
-                .await
-                .unwrap_err();
+            let error = cache::Hit::Ordinary(CachedMode {
+                input_hash: "matching".into(),
+                keys: vec!["TOKEN".into()],
+                data: STANDARD.encode(plaintext),
+            })
+            .decrypt("matching", &config)
+            .await
+            .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "invalid encrypted environment cache payload"
@@ -171,11 +160,10 @@ async fn export_errors_wipe_owned_values_before_returning_without_publication() 
         let error = dotenv::finish_export(
             values,
             "test",
-            &output,
+            Some(crate::persist::OutputPath::new(&root, &output).unwrap()),
             &output,
             false,
             !render_error,
-            false,
         )
         .await
         .unwrap_err();
@@ -937,7 +925,7 @@ async fn plain_only_source_can_be_sealed_without_recipient() {
     tokio::fs::write(&workspace, "version = 2\n[env]\nfiles = ['env.toml']\n")
         .await
         .unwrap();
-    let config = Config::new_for_test(&directory);
+    let config = Config::new_for_test(&directory.join("state"));
     handle_seal(&config, Some(&workspace), Some(&path), None, &[])
         .await
         .unwrap();
@@ -952,7 +940,8 @@ async fn plain_only_source_can_be_sealed_without_recipient() {
 
 #[cfg(unix)]
 fn shell_command(script: &str) -> [OsString; 3] {
-    ["sh", "-c", script].map(OsString::from)
+    // Concurrent backend fixtures temporarily replace PATH with their own tool directory.
+    ["/bin/sh", "-c", script].map(OsString::from)
 }
 
 #[tokio::test]

@@ -1,12 +1,12 @@
 ---
 title: 管理 Shell 预设
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # 管理 Shell 预设
 
-Shell 预设把常用脚本安装为可以直接调用的命令，支持 Bash、Zsh 和 PowerShell。
-部分命令需要 Bun 等额外运行环境，请先确认预设的要求。
+Shell 预设可为 Bash、Zsh 和 PowerShell 等安装命令。有些命令还需要 Bun 等运行环境。
+要在当前会话中修改环境，脚本必须兼容你使用的 Shell。
 
 :::info 会修改哪些内容与如何撤销
 - **写入位置：** 在 `~/.shine/bin/` 创建命令入口、在 `~/.shine/presets/shell/` 保存内部预设文件，并对需要修改当前终端会话的命令（如 `setproxy`）在 Shell 启动文件中加入受管片段。
@@ -33,9 +33,10 @@ Shell 预设把常用脚本安装为可以直接调用的命令，支持 Bash、
 Shell 命令以你的权限运行，没有沙箱隔离。外部预设与 overlay 中的代码需要审阅和授权：
 交互确认可以只批准本次操作；自动化中使用 `--yes` 前须已有信任授权。
 该选项只跳过提示，不会跳过安全检查，且不能与 `--dry-run` 同用。
-具体授权步骤见[自定义预设](./custom-presets.md#声明权限)。
+具体授权步骤见[授权外部代码](./custom-presets.md#授权外部代码)。
 
-安装后需打开新终端或重新加载 shell profile。需要补全时运行：
+安装后打开新终端。要为 Bash、Zsh 或 PowerShell 注册 Shine 命令补全，请运行以下命令。
+在 Unix 上先检查 `SHELL` 是否指向目标 Shell，尤其是在另一个 Shell 里启动 Bash 时。
 
 ```bash
 shine completions install
@@ -50,7 +51,14 @@ shine info shell/proxy --diff
 shine shell install proxy --replace-managed
 ```
 
-`--replace-managed` 会覆盖受管内容，包括你的本地修改。
+`--replace-managed` 可以覆盖受管设置。预设文件经过修改或归属不明时，Shine 不会接管。
+如果安装或升级因此停止，请先确认要使用哪份预设。
+
+- 使用自己的预设时，将 `SHINE_PRESETS` 指向包含 `shell/` 的来源根目录，再审阅计划。
+- 使用内置预设时，先备份冲突文件，再将它们移出 `~/.shine/presets/shell/<CATEGORY>/`。
+- 如果无法核实外部预设的快照，请先确认原始来源可用。旧版安装记录可能不包含完整的快照信息。
+  备份并移走对应的 `~/.shine/installed/shell/<CATEGORY>/` 目录，再重新安装需要的命令。
+  完成前，共用该快照的命令可能暂时无法使用。
 
 命令与已有文件冲突时，请先检查提示中的路径，再决定是否删除或替换。
 切换预设来源或更新 Shine 后，可运行 `shine upgrade shell/<CATEGORY>` 更新已安装命令。
@@ -59,7 +67,7 @@ shine shell install proxy --replace-managed
 ## 安装、升级或卸载中断后怎么办 {#恢复中断的-shell-事务}
 
 若另一项 Shell 操作仍在运行，请等待它结束。如果 Shine 提示已审阅的变更发生变化，
-请重新审阅 Plan 后再重试。
+请重新审阅计划后再重试。
 
 如果 Shell 预设操作意外中断，Shine 可能会暂停后续修改操作，并提示先执行恢复：
 
@@ -85,19 +93,40 @@ shine shell recover
 卸载前同样需要审阅并确认计划。按命令卸载会保留同类别中其他已安装命令及它们需要的共享文件。
 外部预设源目录和 `~/.shine/config.toml` 始终保留；Shell 配置中的其他内容也会保留。
 
-不指定目标的 `shine shell uninstall` 会卸载全部 Shell 预设，并清理剩余的受管启动配置和整个
-内部 Shell 缓存，包括你额外放入缓存的文件。指定类别或命令时，额外缓存文件会保留。
-请先用 `shine shell uninstall --dry-run` 核对范围。
+不指定目标的 `shine shell uninstall` 会卸载全部已安装的 Shell 预设，并清理剩余的受管启动配置。
+在内部 Shell 缓存中，Shine 仅清理与安装记录和内置预设核对一致且未经修改的脚本。
+修改过的脚本、额外文件和无法核实的副本（包括外部预设快照）会保留。请先用 `shine shell uninstall --dry-run` 核对范围。
 
-卸载和恢复不需要先授权被移除的代码。旧脚本若仍使用 `--purge`，请按
-[升级与迁移](./upgrading.md#upgrade-to-shine-26)移除该选项。
+卸载和恢复不需要先授权被移除的代码。
+
+## 更新 Shine 后刷新命令和补全 {#refresh-shell-integration}
+
+仅更新程序不会刷新已安装的启动器或当前会话中的函数。使用自定义配置目录（`--config-dir <DIR>`）时，
+升级命令或安装补全时请在 `shine` 后紧跟 `--config-dir <DIR>`。
+
+- **macOS Bash 3.2：** 如果能运行 Shine 但补全失效，重新运行 `shine completions install`，
+  打开加载了 `~/.bashrc` 的新 Bash 会话，用 `complete -p shine` 核对并按 Tab 测试 `shine compl`。
+- **Fish：** 如果 `live` 命令需要加载到当前会话，确认 `SHELL` 指向 Fish，运行
+  `shine upgrade shell/<CATEGORY>/<COMMAND>` 并在新会话中验证。Fish 不支持自动注册 Shine 补全。
+- **Windows：** 如果配置目录、脚本路径、类别名或命令名包含非 ASCII 字符，运行
+  `shine upgrade shell/<CATEGORY>` 刷新受影响的 Bun 启动器。若旧 PowerShell 启动文件无法加载受管配置，
+  运行 `shine completions install` 刷新 `# >>> shine >>>` 加载块（若提示已手动修改，请先核对并保留个人修改）。
 
 ## 更新外部预设
 
-默认的 **snapshot（快照）模式**会运行安装或升级时审阅并缓存好的副本，因此编辑预设源文件后，
-需要你再次审阅并执行更新才会生效。
-使用 `shine update shell/<CATEGORY>` 查看变化，再运行 `shine upgrade shell/<CATEGORY>`。
-共享文件的变化可能影响同类别其他已安装命令，请检查计划列出的完整范围；未安装命令不会被自动安装。
+默认的 **snapshot（快照）模式**下，同一类别的已安装命令共用一份审阅过的副本。
+用 `shine update shell/<CATEGORY>` 查看变化，再用 `shine upgrade shell/<CATEGORY>` 一起更新已安装的命令。
+
+即使写了命令名，`shine upgrade shell/<CATEGORY>/<COMMAND>` 仍会升级整个类别中所有已安装的命令，
+不会添加未安装的命令。如果单独安装一个命令会替换另一个已安装命令的脚本，Shine 会停止。
+请先审阅并升级整个类别，再重试安装。
+
+即使只改了共享辅助文件，也请核对计划列出的每个已安装命令。每个受影响的外部命令
+都需要匹配的信任授权，或由你交互确认本次操作。使用 `--yes` 前，必须已具备所有必要授权。
+
+如果类别升级中断，且 Shine 提示需要恢复，请先运行 `shine shell recover`。
+随后重新运行 `shine upgrade shell/<CATEGORY>`。即使脚本内容已经一致，也请核对待更新的安装记录。
+完成升级后再卸载单个命令。
 
 live 模式会在下次调用时直接使用修改后的来源，需要 `--development` 授权。
 只有确实信任该来源的未来代码修改时才使用它；普通快照授权不能用于 live 模式。
@@ -109,4 +138,4 @@ live 模式会在下次调用时直接使用修改后的来源，需要 `--devel
 可选命令及其前置条件见[内置 Shell 预设](../built-in-presets/index.md#shell-预设)。
 `shine shell list` 只显示当前平台可用条目。
 
-用 Bun 编写跨平台预设的方法见[可选运行时的 Shell 入口](./custom-presets.md#可选运行时的-shell-入口)。
+用 Bun 编写跨平台预设的方法见[可选运行时的 Shell 入口](./author-presets.md#可选运行时的-shell-入口)。

@@ -5,7 +5,6 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-use tokio::fs;
 
 use super::{Config, EnvOverrideKind, EnvOverrideSource, default_env_map};
 
@@ -33,6 +32,9 @@ impl EnvLayerKind {
     pub fn is_config(self) -> bool {
         matches!(self, Self::GlobalConfig | Self::ProjectConfig)
     }
+    pub(crate) fn is_project(self) -> bool {
+        matches!(self, Self::ProjectConfig | Self::ProjectEnv)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,23 +53,29 @@ pub struct ConfigInput {
 }
 
 impl ConfigInput {
-    pub async fn capture(path: &Path) -> Result<Self> {
-        // Reject special files before opening, including dangling symlinks.
-        match fs::symlink_metadata(path).await {
+    /// Only an absent entry permits discovery to continue to a lower-priority layer.
+    pub(crate) fn is_present(path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
             Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => bail!(
                 "{} must be a regular file, not a symlink or special file",
                 escape_controls(&path.display().to_string())
             ),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("checking {}", escape_controls(&path.display().to_string()))
-                });
-            }
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| {
+                format!("checking {}", escape_controls(&path.display().to_string()))
+            }),
         }
-        let read_path = path.to_path_buf();
-        let contents = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+    }
+
+    pub async fn capture(path: &Path) -> Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::capture_sync(&path)).await?
+    }
+
+    // Dynamic completion runs before Tokio starts.
+    pub(crate) fn capture_sync(read_path: &Path) -> Result<Self> {
+        let contents = if Self::is_present(read_path)? {
             use std::io::Read;
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
@@ -82,18 +90,12 @@ impl ConfigInput {
                 // Inspect the link itself if an editor swaps it after metadata checking.
                 options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
             }
-            let mut file = match options.open(&read_path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!(
-                            "opening {}",
-                            escape_controls(&read_path.display().to_string())
-                        )
-                    });
-                }
-            };
+            let mut file = options.open(read_path).with_context(|| {
+                format!(
+                    "opening {}",
+                    escape_controls(&read_path.display().to_string())
+                )
+            })?;
             let metadata = file.metadata()?;
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 bail!(
@@ -108,17 +110,26 @@ impl ConfigInput {
                     escape_controls(&read_path.display().to_string())
                 )
             })?;
-            Ok(Some(contents))
-        })
-        .await??;
+            Some(contents)
+        } else {
+            None
+        };
         Ok(Self {
-            path: path.to_path_buf(),
+            path: read_path.to_path_buf(),
             contents,
         })
     }
 
     pub async fn verify(&self) -> Result<()> {
-        if Self::capture(&self.path).await? != *self {
+        self.compare(Self::capture(&self.path).await?)
+    }
+
+    pub(crate) fn verify_sync(&self) -> Result<()> {
+        self.compare(Self::capture_sync(&self.path)?)
+    }
+
+    fn compare(&self, current: Self) -> Result<()> {
+        if current != *self {
             bail!(
                 "configuration changed at {}; retry the command",
                 escape_controls(&self.path.display().to_string())
@@ -128,8 +139,48 @@ impl ConfigInput {
     }
 }
 
+fn project_paths(config: &Path) -> [(EnvLayerKind, PathBuf); 2] {
+    [
+        (EnvLayerKind::ProjectConfig, config.to_owned()),
+        (
+            EnvLayerKind::ProjectEnv,
+            config.with_file_name(super::PROJECT_ENV_FILE),
+        ),
+    ]
+}
+
 impl Config {
-    pub(super) async fn resolve_env_layers(&mut self) -> Result<()> {
+    pub(crate) async fn resolve_env_layers(&mut self) -> Result<()> {
+        let project = self.is_project_config().then(|| self.config_path());
+        let (layers, inputs) = self.capture_env_layers(project).await?;
+        self.env_layers = layers;
+        self.config_inputs = inputs;
+        self.merge_env_layers();
+        Ok(())
+    }
+
+    pub(crate) async fn capture_user_env(&self) -> Result<(Vec<EnvLayer>, Vec<ConfigInput>)> {
+        self.capture_env_layers(None).await
+    }
+
+    /// Compare local origin and selector/commit evidence without spawning Git
+    /// under launch locks. Only a present managed Env file needs a binding.
+    pub(crate) fn managed_env_binding(&self) -> Result<Option<shine_core::plan::SnapshotDigestV1>> {
+        let Some((_, _, dir)) = self.active_overlay_git_source() else {
+            return Ok(None);
+        };
+        if self.checked_presets_overlay_dir()?.is_none()
+            || !ConfigInput::is_present(&dir.join(super::PROJECT_ENV_FILE))?
+        {
+            return Ok(None);
+        }
+        crate::git_pull::local_source_evidence(dir).map(Some)
+    }
+
+    async fn capture_env_layers(
+        &self,
+        project: Option<&Path>,
+    ) -> Result<(Vec<EnvLayer>, Vec<ConfigInput>)> {
         self.reject_removed_global_env_file().await?;
         let mut layers = vec![EnvLayer {
             kind: EnvLayerKind::Builtin,
@@ -139,87 +190,131 @@ impl Config {
         }];
         let mut inputs = vec![ConfigInput::capture(&self.shine_dir().join("env.toml")).await?];
         let mut paths = Vec::new();
-        if let Some(overlay) = self.active_presets_overlay_dir() {
-            paths.push((EnvLayerKind::Overlay, overlay.join(super::PROJECT_ENV_FILE)));
+        if let Some(overlay) = self.checked_presets_overlay_dir()? {
+            let env = overlay.join(super::PROJECT_ENV_FILE);
+            paths.push((EnvLayerKind::Overlay, env));
         }
         paths.push((EnvLayerKind::GlobalConfig, self.global_config_path()));
         paths.push((
             EnvLayerKind::GlobalEnv,
             self.shine_dir().join(super::PROJECT_ENV_FILE),
         ));
-        if self.is_project_config() {
-            paths.push((
-                EnvLayerKind::ProjectConfig,
-                self.config_path().to_path_buf(),
-            ));
-            paths.push((
-                EnvLayerKind::ProjectEnv,
-                self.config_path().with_file_name(super::PROJECT_ENV_FILE),
-            ));
+        if let Some(project) = project {
+            paths.extend(project_paths(project));
         }
         for (kind, path) in paths {
-            let input = ConfigInput::capture(&path).await?;
-            if let Some(before) = self.config_inputs.iter().find(|i| i.path == path)
-                && before != &input
-            {
-                bail!(
-                    "configuration changed at {}; retry the command",
-                    escape_controls(&path.display().to_string())
-                );
+            let (layer, input) = self.capture_env_layer(kind, path).await?;
+            layers.push(layer);
+            inputs.push(input);
+        }
+        Ok((layers, inputs))
+    }
+
+    /// Inspect project values separately after a user write. Never follow project
+    /// preset links or import its policies into the user's saved configuration.
+    pub(crate) async fn project_env_layers(&self) -> Result<Vec<EnvLayer>> {
+        let Some(project) = super::find_project_config(&std::env::current_dir()?)? else {
+            return Ok(Vec::new());
+        };
+        Ok(self.capture_project_env(&project.path).await?.0)
+    }
+
+    pub(crate) async fn capture_project_env(
+        &self,
+        project: &Path,
+    ) -> Result<(Vec<EnvLayer>, Vec<ConfigInput>)> {
+        let mut layers = Vec::new();
+        let mut inputs = Vec::new();
+        for (kind, path) in project_paths(project) {
+            let (layer, input) = self.capture_env_layer(kind, path).await?;
+            if kind == EnvLayerKind::ProjectConfig && input.contents.is_none() {
+                bail!("project config disappeared; retry");
             }
-            let mut values = BTreeMap::new();
-            let mut descriptions = BTreeMap::new();
-            if let Some(contents) = &input.contents {
-                let table: toml::Table = toml::from_str(contents)
+            layers.push(layer);
+            inputs.push(input);
+        }
+        Ok((layers, inputs))
+    }
+
+    async fn capture_env_layer(
+        &self,
+        kind: EnvLayerKind,
+        path: PathBuf,
+    ) -> Result<(EnvLayer, ConfigInput)> {
+        let input = ConfigInput::capture(&path).await?;
+        if let Some(before) = self.config_inputs.iter().find(|i| i.path == path)
+            && before != &input
+        {
+            bail!(
+                "configuration changed at {}; retry the command",
+                escape_controls(&path.display().to_string())
+            );
+        }
+        if kind == EnvLayerKind::Overlay
+            && input.contents.is_some()
+            && let Some((url, branch, dir)) = self.active_overlay_git_source()
+        {
+            crate::git_pull::verified_source(url, branch, dir).await?;
+            crate::git_pull::recovery::check_pending(self.shine_dir())?;
+            input.verify().await?;
+        }
+        let mut values = BTreeMap::new();
+        let mut descriptions = BTreeMap::new();
+        if let Some(contents) = &input.contents {
+            let table: toml::Table = toml::from_str(contents)
+                .map_err(super::config_parse_error)
+                .with_context(|| {
+                    format!("parsing {}", escape_controls(&path.display().to_string()))
+                })?;
+            let entries = if kind.is_config() {
+                match table.get("env") {
+                    Some(value) => value.as_table().context("[env] must be a table")?.clone(),
+                    None => toml::Table::new(),
+                }
+            } else {
+                table
+            };
+            for (key, value) in entries {
+                let parsed: super::env_layer::EnvValue = value
+                    .try_into()
                     .map_err(super::config_parse_error)
                     .with_context(|| {
-                        format!("parsing {}", escape_controls(&path.display().to_string()))
+                        format!(
+                            "invalid env variable `{}` in {}",
+                            escape_controls(&key),
+                            escape_controls(&path.display().to_string())
+                        )
                     })?;
-                let entries = if kind.is_config() {
-                    match table.get("env") {
-                        Some(value) => value.as_table().context("[env] must be a table")?.clone(),
-                        None => toml::Table::new(),
+                match parsed {
+                    super::env_layer::EnvValue::Plain(value) => {
+                        values.insert(key, value);
                     }
-                } else {
-                    table
-                };
-                for (key, value) in entries {
-                    let parsed: super::env_layer::EnvValue = value
-                        .try_into()
-                        .map_err(super::config_parse_error)
-                        .with_context(|| {
-                            format!(
-                                "invalid env variable `{}` in {}",
-                                escape_controls(&key),
-                                escape_controls(&path.display().to_string())
-                            )
-                        })?;
-                    match parsed {
-                        super::env_layer::EnvValue::Plain(value) => {
-                            values.insert(key, value);
-                        }
-                        super::env_layer::EnvValue::Detailed { value, description } => {
-                            values.insert(key.clone(), value);
-                            if let Some(description) = description {
-                                descriptions.insert(key, description);
-                            }
+                    super::env_layer::EnvValue::Detailed { value, description } => {
+                        values.insert(key.clone(), value);
+                        if let Some(description) = description {
+                            descriptions.insert(key, description);
                         }
                     }
                 }
             }
-            inputs.push(input);
-            layers.push(EnvLayer {
+        }
+        Ok((
+            EnvLayer {
                 kind,
                 path: Some(path),
                 values,
                 descriptions,
-            });
-        }
+            },
+            input,
+        ))
+    }
+
+    fn merge_env_layers(&mut self) {
         self.env.clear();
         self.env_descriptions.clear();
         self.env_override_sources.clear();
         self.env_description_sources.clear();
-        for layer in &layers {
+        for layer in &self.env_layers {
             let kind = match layer.kind {
                 EnvLayerKind::Builtin => EnvOverrideKind::Builtin,
                 EnvLayerKind::Overlay => EnvOverrideKind::Overlay,
@@ -245,9 +340,6 @@ impl Config {
             self.env.extend(layer.values.clone());
             self.env_descriptions.extend(layer.descriptions.clone());
         }
-        self.env_layers = layers;
-        self.config_inputs = inputs;
-        Ok(())
     }
 
     pub fn env_value_layer(&self, key: &str) -> Option<&EnvLayer> {
@@ -265,6 +357,7 @@ mod tests {
         config::{ConfigSaveState, EnvWriteOptions, EnvWritePlan},
         env::EnvConfig,
     };
+    use tokio::fs;
 
     async fn loaded_config(dir: &Path) -> Config {
         let mut config = Config::new_for_test(dir);
@@ -354,7 +447,129 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn env_write_rejects_a_nearer_project_before_preflight_or_commit() {
+        let guard = crate::test_support::env_lock();
+        let root = crate::test_support::make_temp_dir("env-project-change").await;
+        let child = root.join("child");
+        fs::create_dir(&child).await.unwrap();
+        let parent = root.join("shine.config.toml");
+        let nearer = child.join("shine.config.toml");
+        fs::write(&parent, "[env]\n").await.unwrap();
+        // SAFETY: the shared guard restores the environment and cwd on drop.
+        unsafe {
+            std::env::set_var("SHINE_CONFIG_DIR", root.join("state"));
+            std::env::remove_var("SHINE_PRESETS");
+        }
+        std::env::set_current_dir(&child).unwrap();
+        let config = Config::load_read_only().await.unwrap();
+        let options = EnvWriteOptions::default();
+        let prepare = || EnvWritePlan::prepare(&config, "KEY", &options, false);
+        let pending = prepare().await.unwrap();
+        fs::write(&nearer, "[env]\n").await.unwrap();
+        assert!(
+            prepare()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("context changed")
+        );
+        assert!(!root.join(".shine.config.toml.shine.lock").exists());
+        let err = pending
+            .commit(&config, "KEY", Some("new"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("context changed"));
+        for path in [parent, nearer] {
+            assert_eq!(fs::read(path).await.unwrap(), b"[env]\n");
+        }
+        drop(guard);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    #[cfg(unix)]
+    async fn env_write_rechecks_the_physical_target_after_waiting_for_a_lock() {
+        use std::os::unix::fs::symlink;
+        let _guard = crate::test_support::env_lock();
+        let root = crate::test_support::make_temp_dir("env-lock-alias").await;
+        let state = root.join("state");
+        let mirror = state.join("overlay");
+        let manual = root.join("manual");
+        let alias = root.join("alias");
+        fs::create_dir_all(&mirror).await.unwrap();
+        fs::create_dir(&manual).await.unwrap();
+        symlink(&manual, &alias).unwrap();
+        let mut config = Config::new_for_test(&state);
+        config.presets_overlay_dir_override = Some(alias.clone());
+        config.resolve_env_layers().await.unwrap();
+        let options = EnvWriteOptions {
+            overlay: true,
+            ..Default::default()
+        };
+        let plan = EnvWritePlan::prepare(&config, "KEY", &options, false)
+            .await
+            .unwrap();
+        let lock = crate::config::lock_runtime(&state).await.unwrap();
+        let commit = plan.commit(&config, "KEY", Some("new"));
+        tokio::pin!(commit);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut commit)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&alias).await.unwrap();
+        symlink(&mirror, &alias).unwrap();
+        drop(lock);
+        assert!(commit.await.unwrap_err().to_string().contains("read-only"));
+        assert_eq!(std::fs::read_dir(mirror).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(manual).unwrap().count(), 0);
+        assert!(state.join("config-write.lock").is_file());
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn env_write_rejects_a_mirror_that_appeared_between_load_and_preflight() {
+        let _guard = crate::test_support::env_lock();
+        let dir = crate::test_support::make_temp_dir("env-mirror-appearance").await;
+        let mut config = Config::new_for_test(&dir);
+        let mirror = dir.join("overlay");
+        config.managed_overlay_dir = Some(mirror.clone());
+        config.presets_overlay_git = Some("fixture".into());
+        config.resolve_env_layers().await.unwrap();
+        let options = EnvWriteOptions {
+            global: true,
+            ..Default::default()
+        };
+        let pending = EnvWritePlan::prepare(&config, "KEY", &options, false)
+            .await
+            .unwrap();
+        fs::create_dir(&mirror).await.unwrap();
+        fs::write(mirror.join("shine.env.toml"), "KEY='changed'")
+            .await
+            .unwrap();
+        assert!(
+            EnvWritePlan::prepare(&config, "KEY", &options, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("context changed")
+        );
+        let error = pending
+            .commit(&config, "KEY", Some("old"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("context changed"));
+        assert!(!config.config_path().exists());
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn config_save_and_env_commit_share_snapshot_rejection() {
+        let _guard = crate::test_support::env_lock();
         let dir = crate::test_support::make_temp_dir(if cfg!(unix) {
             "env-race\nFORGED\r\t\u{1b}"
         } else {

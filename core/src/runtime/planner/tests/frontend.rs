@@ -14,8 +14,7 @@ async fn assert_user_edit_blocks_recovery(
     assert_eq!(runtime.host().read(&destination).await.unwrap(), contents);
 }
 
-#[tokio::test]
-async fn frontend_app_operation_state_preserves_post_interruption_user_changes() {
+pub(super) async fn interrupted_app_install() -> CoreRuntime<InMemoryHost> {
     let runtime = runtime(static_copy_app_snapshot(b"managed"));
     let request = app_request(LifecycleOperation::Install, Some("demo"));
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
@@ -34,8 +33,97 @@ async fn frontend_app_operation_state_preserves_post_interruption_user_changes()
             .await
             .is_err()
     );
+    runtime
+}
+
+#[tokio::test]
+async fn f18_recovery_manifest_errors_omit_source_lines() {
+    use crate::frontend::{FrontendService, ReviewRequest};
+    let (sys, _) = super::sys::interrupted_split_dns_install().await;
+    for (runtime, request, manifest) in [
+        (
+            interrupted_app_install().await,
+            ReviewRequest::AppRecovery,
+            "app-manifest.toml",
+        ),
+        (
+            interrupted_app_install().await,
+            ReviewRequest::AppRecovery,
+            "sys-manifest.toml",
+        ),
+        (
+            super::shell_recovery::interrupted_shell_install().await,
+            ReviewRequest::ShellRecovery,
+            "shell-manifest.toml",
+        ),
+        (sys, ReviewRequest::SysRecovery, "sys-manifest.toml"),
+    ] {
+        let path = runtime.context().shine_dir.join(manifest);
+        let service = FrontendService::new(runtime);
+        assert!(service.review(&request).await.unwrap().plan.is_ready());
+        let damaged = b"PRIVATE_CANARY = [bad]";
+        service.runtime().host().put_file(&path, damaged.to_vec());
+        let error = service.review(&request).await.unwrap_err().into_source();
+        assert!(
+            error
+                .to_string()
+                .contains(&manifest.replace("-manifest.toml", " manifest"))
+        );
+        assert!(
+            !format!("{error:?}").contains("PRIVATE_CANARY"),
+            "{manifest}"
+        );
+        assert_eq!(service.runtime().host().read(&path).await.unwrap(), damaged);
+    }
+}
+
+#[tokio::test]
+async fn f18_recovery_duplicate_action_omits_the_identifier() {
+    let runtime = interrupted_app_install().await;
+    let path = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::APP_OPERATION_JOURNAL_FILE);
+    let mut journal: serde_json::Value =
+        toml::from_slice(&runtime.host().read(&path).await.unwrap()).unwrap();
+    let actions = journal["action_ir"]["actions"].as_array_mut().unwrap();
+    actions[0]["action_id"] = "PRIVATE_CANARY".into();
+    actions.push(actions[0].clone());
+    let bytes = toml::to_string(&journal).unwrap().into_bytes();
+    runtime.host().put_file(&path, bytes.clone());
+    let error = runtime.plan_app_operation_recovery().await.unwrap_err();
+    assert!(error.to_string().contains("duplicate action"));
+    assert!(!format!("{error:?}").contains("PRIVATE_CANARY"));
+    assert_eq!(runtime.host().read(&path).await.unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn frontend_app_operation_state_preserves_post_interruption_user_changes() {
+    let runtime = interrupted_app_install().await;
+    let checks = recovery_checks(&runtime).await;
+    assert_eq!(checks.app_files, RecoveryCheck::Ready);
+    assert_eq!(checks.app_private, RecoveryCheck::NoJournal);
     assert_user_edit_blocks_recovery(&runtime, CapabilityKindV1::App, ".config/demo/config.toml")
         .await;
+    assert_eq!(
+        recovery_checks(&runtime).await.app_files,
+        RecoveryCheck::Blocked
+    );
+    let host = runtime.host();
+    let state = &runtime.context().shine_dir;
+    host.put_file(
+        state.join("app-secret-operation.json"),
+        b"unavailable".to_vec(),
+    );
+    let checks = recovery_checks(&runtime).await;
+    assert_eq!(checks.app_files, RecoveryCheck::AfterPrivate);
+    assert_eq!(
+        checks.app_private,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::Evidence,
+        }
+    );
 }
 
 #[tokio::test]
@@ -89,7 +177,27 @@ target = "~/.config/managed.txt"
         .unwrap()
         .unwrap();
     assert_eq!(observation.receipt_committed_actions, 1);
+    assert_eq!(recovery_checks(&runtime).await.sys, RecoveryCheck::Ready);
     assert_user_edit_blocks_recovery(&runtime, CapabilityKindV1::Sys, ".config/managed.txt").await;
+    assert_eq!(recovery_checks(&runtime).await.sys, RecoveryCheck::Blocked);
+    // This resource needs App claims. Missing evidence must not be treated as no claim.
+    runtime.host().put_file(
+        runtime
+            .context()
+            .shine_dir
+            .join(crate::runtime::APP_OPERATION_JOURNAL_FILE),
+        b"[broken".to_vec(),
+    );
+    let checks = recovery_checks(&runtime).await;
+    assert_eq!(
+        checks.sys,
+        RecoveryCheck::Incomplete {
+            journal_seen: true,
+            reason: RecoveryIssue::Evidence
+        }
+    );
+    assert_eq!(checks.app_files, checks.sys);
+    assert_eq!(checks.shell, RecoveryCheck::NoJournal);
 }
 
 #[tokio::test]

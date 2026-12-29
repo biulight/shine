@@ -1,6 +1,6 @@
 ---
 title: 在 AI Agent 参与开发时保护环境密钥
-sidebar_position: 5
+sidebar_position: 7
 ---
 
 # 在 AI Agent 参与开发时保护环境密钥
@@ -9,9 +9,9 @@ Claude Code、Codex 等 AI Agent 参与开发后，密钥安全不再只是“�
 
 Shine 的 `env secret seal`、`env run` 和 `age` 后端用于降低这种扩散风险：把仓库中的 secret 保存为密文，只在需要运行命令时解密并注入子进程。但它们不是沙箱，也不能替代系统权限隔离。使用前应先明确密钥身份文件、硬件授权和 Agent 权限之间的边界。
 
-## 先准备 Shine workspace
+## 先准备 Shine 工作区
 
-Shine workspace 由项目根目录的 `shine.workspace.toml` 和它引用的 `*.shine.toml` 环境源文件组成。前者声明 `development` 等 mode、环境源的合并顺序和共享的加密 recipient，后者保存普通配置和密钥。这些文件用于管理项目环境，创建它们不会隔离 Agent 的访问权限。
+Shine 工作区由项目根目录的 `shine.workspace.toml` 和它引用的 `*.shine.toml` 环境源文件组成。前者声明 `development` 等模式（mode）、环境源的合并顺序和共享的加密接收者，后者保存普通配置和密钥。这些文件用于管理项目环境，创建它们不会隔离 Agent 的访问权限。
 
 如果项目已有 `.env` 文件，请在可信终端进入项目根目录，先预览再导入。将 `DATABASE_URL` 替换为项目实际的敏感键；有多个敏感键时，重复指定 `--secret`：
 
@@ -20,18 +20,18 @@ shine env workspace init --from-dotenv --secret DATABASE_URL --dry-run
 shine env workspace init --from-dotenv --secret DATABASE_URL
 ```
 
-这会生成 `shine.workspace.toml` 和对应环境源，例如由 `.env` 生成 `.env.shine.toml`。初始化只导入值，不会自动加密：用 `--secret` 选中的键在封存前仍以明文保存在 `[secret]`，未选中的键则以明文保存在 `[plain]`。继续操作前应检查分类。支持的输入格式和 mode 选择见[从 dotenv 初始化工作区](./environment.md#从-dotenv-初始化工作区)。没有 `.env` 文件时，按[使用分层项目环境](./environment.md#使用分层项目环境)手动创建 workspace 和环境源。
+这会生成 `shine.workspace.toml` 和对应环境源，例如由 `.env` 生成 `.env.shine.toml`。初始化只导入值，不会自动加密：用 `--secret` 选中的键在封存前仍以明文保存在 `[secret]`，未选中的键则以明文保存在 `[plain]`。继续操作前应检查分类。支持的输入格式和模式选择见[从 dotenv 初始化工作区](./secrets-and-workspaces.md#从-dotenv-初始化工作区)。没有 `.env` 文件时，按[使用分层项目环境](./secrets-and-workspaces.md#使用分层项目环境)手动创建工作区和环境源。
 
-接着按[使用 age identity](./environment.md#使用-age-identity)安装依赖、设置本机 identity，并配置后端与 recipient。完成后封存环境源，再通过 Shine 验证项目命令：
+接着按[使用 age 身份](./secrets-and-workspaces.md#使用-age-identity)安装依赖、设置本机身份，并配置后端与接收者。完成后封存环境源，再通过 Shine 验证项目命令：
 
 ```bash
 shine env secret seal
 shine env run --mode development -- bun run build
 ```
 
-mode 应选用工作区已声明的值，`bun run build` 应替换为项目实际命令。初始化和封存都不会修改原 `.env` 文件。确认项目通过 Shine 正常运行后，请自行移除项目中的原始密钥明文，或将其迁移到 Agent 无权读取的位置。将文件加入 `.gitignore` 只能避免误提交，不能阻止 Agent 读取。
+`--mode` 应选用工作区已声明的模式，`bun run build` 应替换为项目实际命令。初始化和封存都不会修改原 `.env` 文件。确认项目通过 Shine 正常运行后，请自行移除项目中的原始密钥明文，或将其迁移到 Agent 无权读取的位置。将文件加入 `.gitignore` 只能避免误提交，不能阻止 Agent 读取。
 
-确认敏感值已封存、且没有遗漏在 `[plain]` 中后，可以提交 `shine.workspace.toml` 和共享环境源。身份文件、未封存明文及个人覆盖文件不能提交；将 `.env.local.shine.toml` 和 `.env.*.local.shine.toml` 加入忽略列表。后续修改对应环境源并重新封存即可，无需重复初始化。其他工具需要 dotenv 时，参见[将工作区导出为 dotenv](./environment.md#将-workspace-导出为-dotenv)，并按其中说明处理 `--include-secrets` 产生的明文。
+确认敏感值已封存、且没有遗漏在 `[plain]` 中后，可以提交 `shine.workspace.toml` 和共享环境源。身份文件、未封存明文及个人覆盖文件不能提交；将 `.env.local.shine.toml` 和 `.env.*.local.shine.toml` 加入忽略列表。后续修改对应环境源并重新封存即可，无需重复初始化。其他工具需要 dotenv 时，参见[将工作区导出为 dotenv](./secrets-and-workspaces.md#将-workspace-导出为-dotenv)，并按其中说明处理 `--include-secrets` 产生的明文。
 
 ## Shine env 保护什么
 
@@ -46,21 +46,15 @@ mode 应选用工作区已声明的值，`bun run build` 应替换为项目实�
 
 但只要某个 Agent 被允许运行会读取环境变量的命令，它仍可能看到目标命令可见的 secret。`env run` 的安全边界是“按需注入”，不是“让不可信命令无法读取变量”。
 
-偶尔执行一次需要凭据的操作时，建议你在可信终端通过单次 `env run --with` 注入。若某个
-CLI 每次调用都需要同一个固定凭据变量，则可以安装透明命令包装（`shine env proxy`），继续使用原来的调用方式：
+请在可信终端亲自执行敏感命令。Agent 只要能运行已启用的包装器，就能使用对应凭据。
+可以[停用包装器，或向已验证的程序单次注入](./environment.md#为固定凭据变量安装透明代理)。
+如果 Agent 获准运行相同的 `env run --with` 命令，它仍能使用该凭据。
 
-```bash
-shine env proxy install gh --with GH_TOKEN
-gh pr list
-```
+## age 身份文件即解密权限
 
-如果 Agent 获准运行 `gh`，它仍然可以使用注入的 token，也能查看命令暴露的信息。透明命令包装
-减少的是持久明文和整个 Shell 会话范围的导出，并不会让目标命令变成可信程序。设置方式、
-启停语义和 Cargo 示例见[选择单次注入还是透明命令包装](./environment.md#选择单次注入还是透明代理)。
+使用 `age` 后端时，`age_recipients = ["age1..."]` 表示密文要加密给谁。接收者（recipient）类似公钥地址：个人默认值可写入 `~/.shine/config.toml`，项目团队共享的名单应写入 `shine.workspace.toml` 的 `[env.encryption]`，后者可以提交到仓库。
 
-## age identity 是解密能力
-
-使用 `age` 后端时，`age_recipients = ["age1..."]` 表示密文要加密给谁。recipient 类似公钥地址：个人默认值可写入 `~/.shine/config.toml`，项目团队共享的名单应写入 `shine.workspace.toml` 的 `[env.encryption]`，后者可以提交到仓库。
+如果要把设备和备用接收者一起使用，先用无敏感信息的样本[验证能否独立恢复](./secrets-and-workspaces.md#test-age-recipients)。
 
 下面的示例属于本机 `~/.shine/config.toml`：
 
@@ -70,7 +64,7 @@ age_recipients = ["age1tag1qexample...", "age1qteammate..."]
 age_identity = "~/.shine/age/identity.txt"
 ```
 
-项目共享配置则在 `shine.workspace.toml` 中使用下面的独立配置段，将示例 recipient 替换为成员的实际值；identity 路径仍留在本机配置中：
+项目共享配置则在 `shine.workspace.toml` 中使用下面的独立配置段，将示例接收者替换为成员的实际值；身份文件路径仍留在本机配置中：
 
 ```toml
 [env.encryption]
@@ -78,20 +72,20 @@ backend = "age"
 age_recipients = ["age1tag1qexample...", "age1qteammate..."]
 ```
 
-`~/.shine/age/identity.txt` 则是解密 identity，等同于私钥身份，不能提交、不能共享，也不应放进 Agent 可随意读取的工作区。
+`~/.shine/age/identity.txt` 则是解密身份文件，等同于私钥，不能提交、不能共享，也不应放进 Agent 可随意读取的工作区。
 
 ```bash
 shine env secret identity init
 shine env secret identity list
 ```
 
-Shine 在 Unix/macOS 上会把自己生成的 identity 文件权限设置为 `0600`，也就是仅当前用户可读写。这可以避免其他本机用户直接读取 identity 文件。
+Shine 在 Unix/macOS 上会把自己生成的身份文件权限设置为 `0600`，也就是仅当前用户可读写。这可以避免其他本机用户直接读取该文件。
 
-这个权限限制仍然挡不住已经以当前用户身份运行、并被授权读取该路径的 Agent、脚本或进程。普通 age identity 保护的是仓库和传输中的密文，不是完整保护本机运行环境。
+这个权限限制仍然挡不住已经以当前用户身份运行、并被授权读取该路径的 Agent、脚本或进程。普通 age 身份保护的是仓库和传输中的密文，不是完整保护本机运行环境。
 
-## Touch ID 改善什么
+## Touch ID 能提升哪些安全性
 
-macOS 上可以生成 Secure Enclave / Touch ID identity：
+macOS 上可以生成 Secure Enclave / Touch ID 身份：
 
 ```bash
 shine env secret identity init --touch-id
@@ -100,35 +94,36 @@ shine env secret identity init --touch-id
 这种身份由 `age-plugin-se` 生成。解密需要原 Mac 的 Secure Enclave，并按所选访问策略授权，
 默认使用 Touch ID。即使身份文件被复制到另一台机器，通常也不能直接解密。
 
-新建 Touch ID identity 使用 `age1tag...` 公开 recipient，因此 age 1.3 或更高版本可在其它平台
-加密，而不需要 Secure Enclave 插件。Tagged recipient 更容易被识别：知道它的人可以判断密文
+新建 Touch ID 身份使用 `age1tag...` 公开接收者，因此 age 1.3 或更高版本可在其它平台
+加密，而不需要 Secure Enclave 插件。Tagged 接收者更容易被识别：知道它的人可以判断密文
 是否发给它。
 
 它带来的主要改进是：
 
-- identity 不容易被复制后离线滥用。
+- 身份文件不容易被复制后离线滥用。
 - 解密需要用户在本机授权。
-- Agent 即使能读到 identity 文件，也不能仅靠文件在别处解密。
+- Agent 即使能读到身份文件，也不能仅靠文件在别处解密。
 
 它不是绝对隔离。若 Agent 能在本机运行解密命令，仍可能触发系统授权提示。看到意外的 Touch ID/PIN 提示时，应取消授权并检查刚才运行的命令。
 
 ## Windows 成员如何协作
 
-Windows 成员可以使用普通 age identity 参与多 recipient 协作：
+Windows 成员可以使用普通 age 身份参与多接收者协作：
 
 ```bash
 shine env secret identity init
 shine env secret identity list
 ```
 
-把输出中的 `age1...` recipient 与 macOS Touch ID recipient 一起加入 `age_recipients`，
-然后在能解密旧 payload 的设备上重新封存已有 workspace 密钥。仅修改名单不会更新密文。
-按照[为已有 workspace 密钥添加接收者](./environment.md#为已有-workspace-密钥添加接收者)
+将输出的 `age1...` 接收者与 macOS Touch ID 接收者一起使用前，先[验证这组接收者](./secrets-and-workspaces.md#test-age-recipients)。
+验证通过后，再更新实际工作区的 `age_recipients`，并在能解密旧密文的设备上重新封存。
+仅修改名单不会更新密文。
+按照[为已有工作区密钥添加接收者](./secrets-and-workspaces.md#为已有-workspace-密钥添加接收者)
 完成操作后，再将更新后的文件共享给新成员。
 
-Windows 和 macOS 用户也可以试用 [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone)，通过手机生物验证授权解密。插件已提供有限技术 Beta，支持 Windows/macOS 源码安装，macOS 仍属实验性支持。仅使用合成或可丢弃数据，使用前请配置独立的恢复密钥。支持的设备、使用限制和配置步骤见[在 Windows 和 macOS 上实验手机授权](./environment.md#在-windows-上实验手机授权)。
+Windows 和 macOS 用户也可以试用 [`age-plugin-phone`](https://github.com/biulight/age-plugin-phone)，通过手机生物验证授权解密。插件已提供有限技术 Beta，支持 Windows/macOS 源码安装，macOS 仍属实验性支持。仅使用合成或可丢弃数据，使用前请配置独立的恢复密钥。支持的设备、使用限制和配置步骤见[在 Windows 和 macOS 上实验手机授权](./secrets-and-workspaces.md#在-windows-上实验手机授权)。
 
-使用普通 age identity 时，需保护好身份文件和用户目录权限。团队要求硬件密钥时，
+使用普通 age 身份时，需保护好身份文件和用户目录权限。团队要求硬件密钥时，
 请使用组织认可的方案，并确认每位成员都有可用的解密设备和恢复方式。
 
 ## 如何选择密钥后端
@@ -155,7 +150,7 @@ Windows 和 macOS 用户也可以试用 [`age-plugin-phone`](https://github.com/
 - 根据上述设备与权限条件选择身份；`age-plugin-phone` 仅限其文档规定的实验范围。
 - 看到非预期的 Touch ID、手机生物验证、PIN 或 YubiKey 触摸提示时取消授权。
 
-如果 identity 文件泄露、设备不再可信，或成员离开团队，仅从 `age_recipients` 删除 recipient 不会撤销它对历史密文的访问。需要重新封存或重新加密，并在必要时轮换上游服务中的真实 token。
+如果身份文件泄露、设备不再可信，或成员离开团队，仅从 `age_recipients` 删除接收者不会撤销它对历史密文的访问。需要重新封存或重新加密，并在必要时轮换上游服务中的真实 token。
 
 ```bash
 shine env secret seal

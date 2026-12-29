@@ -8,7 +8,7 @@ use crate::colors;
 use crate::config::Config;
 use crate::output;
 use crate::presentation::{LifecycleReporter, PresentationEvent, TerminalRenderer};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use shine_core::lifecycle::{
     LifecycleEffect, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
 };
@@ -46,10 +46,8 @@ needs_source = false
 "#;
 
 pub async fn handle_init_template(force: bool, unrestricted: bool) -> Result<()> {
-    let dir = std::env::current_dir().context("reading current directory")?;
     let template = init_template(unrestricted);
-    let (path, overwritten) =
-        shine_core::init_template::write_shine_toml_template(&dir, force, &template)?;
+    let (path, overwritten) = crate::preset_commands::write_template(force, &template)?;
     if overwritten {
         println!(
             "Updated shell preset template: {}",
@@ -984,7 +982,7 @@ mod tests {
         let config = Config::new_for_test(&dir);
         fs::write(
             config.shine_dir().join("shell-manifest.toml"),
-            "schema_version = 3\nentries = []\n",
+            "schema_version = 4\nentries = []\n",
         )
         .await
         .unwrap();
@@ -2034,6 +2032,21 @@ ANTHROPIC_MODEL = "first-model"
             .unwrap();
         make_executable(&source).await;
 
+        let mut manifest =
+            crate::shells::deployment::ShellManifest::load(&shine_core::runtime::RealHost, &config)
+                .await
+                .unwrap();
+        let old = manifest
+            .entries
+            .iter_mut()
+            .find(|e| e.source_path == source)
+            .unwrap();
+        old.content_hash = shine_core::install::hash_content(&fs::read(&source).await.unwrap());
+        manifest
+            .save(&shine_core::runtime::RealHost, &config)
+            .await
+            .unwrap();
+
         let stale_source = dir.join("stale-copyfile.sh");
         fs::write(&stale_source, b"#!/bin/sh\necho stale link\n")
             .await
@@ -2195,8 +2208,12 @@ environment = [{ name = "API_URL", sensitivity = "plain" }, { name = "SERVICE_TO
             .await
             .unwrap();
         assert!(launcher.contains("command -v shine"));
+        assert!(launcher.contains(&format!(
+            "exec shine --config-dir '{}' env run",
+            config.shine_dir().display()
+        )));
         assert!(launcher.contains(
-            "exec shine env run --no-workspace --with 'API_URL' --with 'SERVICE_TOKEN=API_TOKEN' -- bun --no-install "
+            "env run --no-workspace --with 'API_URL' --with 'SERVICE_TOKEN=API_TOKEN' -- bun --no-install "
         ));
 
         fs::remove_dir_all(&dir).await.unwrap();

@@ -22,13 +22,19 @@ shine list
 shine info shell/utils
 ```
 
-如果 `PATH` 中缺少 `~/.shine/bin`，或 `setproxy` 这类 Shell 函数依然找不到，请确认已启用 Shine 的 Shell 集成（运行 `shine sys init --dry-run` 预览后执行 `shine sys init`），或手动将 `~/.shine/bin` 加入 `PATH`。
+如果是独立命令，请检查安装目录下的 `bin`（默认为 `~/.shine/bin`）是否在 `PATH` 中。
+如果缺少 `setproxy` 等函数，请检查当前 Shell 是否加载了对应的启动文件。
+更新 Shine 后命令或补全仍异常时，请[按 Shell 刷新命令和补全](./guides/shell-presets.md#refresh-shell-integration)。
 
 如果依然缺少命令文件，先检查本地修改，再用 `shine shell install <CATEGORY> --replace-managed` 重建受管文件和命令入口。
 
 ### Shine 副本更新失败 {#copy-update-failed}
 
-先查找本机所有 Shine 程序副本（macOS/Linux 运行 `which -a shine`，Windows 运行 `where.exe shine`），
+如果提示 Shine 管理的镜像只读，请检查当前运行的程序和用户 `config.toml` 中的 `self_install_dest`。
+从镜像外运行 Shine。如果记录的目标指向镜像，请用 `shine self install --dest <PATH>`
+登记镜像外的另一个可执行文件路径，再重试 `shine self upgrade`。
+
+其他错误请先查找本机所有 Shine 程序副本（macOS/Linux 运行 `which -a shine`，Windows 运行 `where.exe shine`），
 解决报错并确认有权写入目标位置后，用已升级的 Shine 运行 `shine self install --dest <PATH>`，
 将 `<PATH>` 替换为提示中的副本路径。
 
@@ -36,8 +42,9 @@ shine info shell/utils
 
 本节仅针对**卸载 Shine 程序本体**（`shine self uninstall`）。如果是卸载某个应用或 Shell 预设时因本地修改被拦截，请查看[应用配置显示为用户修改](#应用配置显示为用户修改)，或先运行 `shine <app|shell> uninstall <CATEGORY> --dry-run`。
 
-如果 `shine self uninstall` 需要从另一个副本完成卸载，请手动将可执行文件复制到临时位置。不要用 `shine self install` 创建临时副本。
+如果 `shine self uninstall` 需要从另一个副本完成卸载，请手动将可执行文件复制到 Shine 管理的预设镜像外的临时位置。不要用 `shine self install` 创建临时副本。
 
+- **程序位于 Shine 管理的镜像内。** 用 `shine self uninstall --dry-run` 核对路径。如果目录链接发生了变化，请恢复原来的指向。如果程序本身位于镜像内，只将已核实的程序副本移出镜像后再重试。
 - **macOS 或 Linux 提示程序受保护。** 保存副本后，请管理员删除提示中列出的可执行文件。
 - **Windows 提示程序正在运行。** 关闭所有使用该可执行文件的实例。
 
@@ -60,7 +67,10 @@ shine info app/starship --diff
 
 ### 操作中断后阻塞后续修改
 
-如果此前的安装、升级或卸载中途停止，Shine 会暂停后续写入，直到运行对应的恢复命令：
+如果 `shine upgrade` 中途停止，已完成的改动会保留。如果计划在等待批准或获取锁时发生变化，
+请先核对提示中的改动，再次运行 `shine upgrade` 审阅剩余工作。
+
+如果 Shine 提示上次安装、升级或卸载中断且需要恢复，请先运行对应的命令，再重试。
 
 ```bash
 shine app recover      # 应用预设
@@ -69,6 +79,9 @@ shine sys recover      # 受管系统设置
 ```
 
 审阅恢复计划后确认即可。中断后被修改过的文件会被保留；不要手动删除恢复记录或 `*.shine.bak` 备份文件来绕过报错。
+
+如果 `shine shell recover` 提示无法核实缓存或快照目录，请检查中断后是否将该目录选作预设来源。
+保留本地文件，恢复原先的来源选择，再在同一运行时重试。
 
 ### 外部预设代码因未受信任被拦截
 
@@ -84,7 +97,7 @@ shine trust list                # 查看当前授权
 
 ### 使用的不是预期预设
 
-外部目录、项目配置和环境变量都可能改变当前预设来源。先查看当前生效状态：
+预设来源和 overlay 由用户设置决定。可以在任意目录查看当前选择。
 
 ```bash
 shine list
@@ -93,8 +106,8 @@ shine preset overlay info
 
 核对输出中的 `Preset Source` 与 `Presets Overlay`，并与[目录与来源优先级](./reference/configuration.md#目录与来源优先级)对照。
 
-如果只想检查账户配置，请先切换到没有 `shine.config.toml` 的项目之外，再查看来源。
-`SHINE_CONFIG_DIR` 只切换账户配置与状态目录，不会关闭当前项目配置的查找。
+如果两个终端显示的来源不同，请对比两边的 `SHINE_CONFIG_DIR` 和 `SHINE_PRESETS`。
+项目的 `shine.config.toml` 无法另选预设来源。
 
 ### 修改 env 后配置没有变化
 
@@ -105,7 +118,8 @@ shine preset overlay info
 | 详细检查待更新内容 | `shine update --verbose` |
 | 更新配置并显示详细输出 | `shine upgrade --verbose` |
 
-如果使用项目 `shine.config.toml`、项目 `shine.env.toml` 或 overlay，请确认当前工作目录，并用 `shine env explain <KEY>` 查看实际生效层。
+共享模板使用用户环境，只改项目变量不会改变模板内容。请在项目之外运行 `shine env explain <KEY>`
+核对用户值的来源。要修改用户设置，可使用 `shine env set <KEY> <VALUE> --global`。
 
 如果问题表现为私有域名或 `192.168.x.x` 地址仍然被终端代理接管，请确认 `PROXY_NO_PROXY` 包含对应域名或网段，运行 `shine upgrade shell/proxy` 并重新打开终端；完整排查见知识库中的[终端代理误拦截 ZeroTier 私有域名的排查与修复](https://blog.biulight.top/timeline/knowledge/terminal-proxy-no-proxy-zerotier)。
 
@@ -118,15 +132,15 @@ shine preset overlay info
 
 ### 生成式 App 文件刷新失败
 
-先确认类别已经安装，并从 `shine app info <CATEGORY>` 输出中查看对应的源文件名作为 `SOURCE_FILE`：
+先确认类别已安装。用 `shine app info <CATEGORY>` 找到对应的源文件名。
+按预设要求准备运行时，在项目之外用 `shine env explain <KEY>` 逐项核对生成器输入的用户来源。
+再用源文件名替换 `<SOURCE_FILE>` 重试。
 
 ```bash
-shine app info <CATEGORY>
-shine env list
 shine app refresh <CATEGORY> <SOURCE_FILE>
 ```
 
-按该预设的要求准备运行时和环境输入。Surge 特有的订阅错误见[刷新订阅](./built-in-presets/surge.md#刷新订阅)。
+Surge 特有的订阅错误见[刷新订阅](./built-in-presets/surge.md#刷新订阅)。
 
 如果目标文件已被修改，先查看差异；只有确定要覆盖本地修改时才加 `--force`。
 刷新失败会保留上次成功生成的文件。

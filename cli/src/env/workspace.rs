@@ -10,16 +10,13 @@ pub(crate) use broker_snapshot::declared_secrets_from_source;
 pub use broker_snapshot::decrypt_broker_snapshot;
 use broker_snapshot::merge_broker_values;
 pub use broker_snapshot::snapshot_for_broker;
-use cache::cache_path;
-use cache::read_valid_cache;
-use cache::write_cache;
 use compilation::CapturedSources;
 use compilation::capture_sources;
 use compilation::compile_captured_sources;
 use compilation::compile_export_sources;
 #[cfg(test)]
 use compilation::compile_source_layers;
-use compilation::involves_hybrid;
+use compilation::preflight_sources;
 use compilation::snapshot_input_hash;
 #[cfg(test)]
 use dotenv::dotenv_modes;
@@ -49,9 +46,9 @@ pub use run::handle_run;
 use run::load_run_values_effective;
 #[cfg(test)]
 use run::merge_explicit;
-pub(super) use run::resolve_explicit_values;
 #[cfg(test)]
 use run::run_command;
+pub(super) use run::{check_declared_bun, materialize_explicit_values, resolve_explicit_values};
 pub use sealing::handle_seal;
 #[cfg(test)]
 use sealing::replace_sealed_file;
@@ -67,9 +64,6 @@ pub(super) use values::SensitiveValues;
 
 use super::broker::{SourceSnapshot, WorkspaceSnapshot};
 use crate::commands::EnvWorkspaceExportFormat;
-use crate::persist::{
-    atomic_write, atomic_write_new, atomic_write_private, atomic_write_private_new,
-};
 use crate::secret::{BackendKind, EncryptRecipients};
 use crate::{config::Config, secret};
 use anyhow::{Context, Result, bail};
@@ -97,10 +91,22 @@ pub(crate) fn find_workspace_optional(explicit: Option<&Path>) -> Result<Option<
         return Ok(Some(absolute_from_current(path)?));
     }
     let current = std::env::current_dir().context("reading current directory")?;
-    Ok(current
-        .ancestors()
-        .map(|directory| directory.join(WORKSPACE_FILE))
-        .find(|path| path.is_file()))
+    for directory in current.ancestors() {
+        let path = directory.join(WORKSPACE_FILE);
+        // Do not select an ancestor on a broken link or inspection error.
+        // Existing links to regular files retain each consumer's link policy.
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting workspace {path:?}"));
+            }
+            Ok(meta) if meta.is_file() || (meta.is_symlink() && path.is_file()) => {
+                return Ok(Some(path));
+            }
+            Ok(_) => bail!("expected a workspace file at {path:?}"),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn file_group_names(explicit: Option<&Path>) -> Result<Vec<String>> {

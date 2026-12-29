@@ -410,9 +410,10 @@ shine local upload <LOCAL_SOURCE> [REMOTE_DESTINATION] [--force] [--dry-run] [--
 shine local status
 ```
 
-Place Shine forwarding and broker options before the SSH destination. Direct secret forwarding
-makes plaintext available to the remote session. File transfer is available only in macOS/Linux (POSIX) remote
-mode; preview overwrites with `--dry-run`.
+Place forwarding and broker options before the SSH destination. Direct secret forwarding
+exposes plaintext to the remote session. File transfer and Broker require a macOS/Linux
+(POSIX) remote. Preview file overwrites with `--dry-run`. Windows clients cannot
+[review or confirm broker requests](../guides/ssh-transfer.md#broker-client) interactively.
 
 See [SSH sessions, secret brokering, and file transfer](../guides/ssh-transfer.md).
 

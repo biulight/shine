@@ -88,31 +88,88 @@ pub(super) async fn recover_split_dns_transition(
     host: &impl SplitDnsHost,
     previous: Option<&SysSplitDnsStateV1>,
     desired: Option<&SysSplitDnsStateV1>,
+    reviewed: SysRecoveryAssessment,
 ) -> Result<()> {
+    use SysRecoveryAssessment::{BothDnsFilesPresent, Rollback, Unchanged};
+    anyhow::ensure!(
+        matches!(reviewed, Rollback | BothDnsFilesPresent)
+            && assess_split_dns(host, previous, desired, false).await? == reviewed,
+        crate::plan::PlanApprovalError::PlanChanged
+    );
     if let (Some(old), Some(new)) = (previous, desired)
         && file_dns_move(old, new)
     {
-        // Restore the old rule first so an interruption leaves at least one exact rule.
-        match assess_split_dns(host, previous, desired, false).await? {
-            SysRecoveryAssessment::Unchanged => return Ok(()),
-            SysRecoveryAssessment::Rollback => {
-                host.apply_split_dns(&split_dns_request(old)).await?
-            }
-            SysRecoveryAssessment::BothDnsFilesPresent => {}
-            SysRecoveryAssessment::Blocked => bail!("split DNS files changed during recovery"),
+        // Keep at least one exact rule throughout the move.
+        if reviewed == Rollback {
+            host.apply_split_dns(&split_dns_request(old)).await?;
+            anyhow::ensure!(
+                assess_split_dns(host, previous, desired, false).await? == BothDnsFilesPresent,
+                crate::plan::PlanApprovalError::PlanChanged
+            );
         }
-        return host.remove_split_dns(&split_dns_request(new)).await;
+        host.remove_split_dns(&split_dns_request(new)).await?;
+    } else {
+        if let Some(new) = desired
+            && previous.is_none_or(|old| !same_resource(old, new))
+        {
+            host.remove_split_dns(&split_dns_request(new)).await?;
+        }
+        if let Some(old) = previous {
+            if desired.is_some_and(|new| !same_resource(old, new)) {
+                anyhow::ensure!(
+                    observe_dns_match(host, old).await?.is_none(),
+                    crate::plan::PlanApprovalError::PlanChanged
+                );
+            }
+            host.apply_split_dns(&split_dns_request(old)).await?;
+        }
     }
-    if let Some(desired) = desired
-        && observe_dns_match(host, desired).await? == Some(true)
-        && previous.is_none_or(|previous| !same_resource(previous, desired))
-    {
-        host.remove_split_dns(&split_dns_request(desired)).await?;
-    }
-    if let Some(previous) = previous {
-        host.apply_split_dns(&split_dns_request(previous)).await?;
-    }
+    anyhow::ensure!(
+        assess_split_dns(host, previous, desired, false).await? == Unchanged,
+        crate::plan::PlanApprovalError::PlanChanged
+    );
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn f18_dns_last_check_stops_changed_install_and_update() {
+    let host = crate::runtime::InMemoryHost::new();
+    let state = |server: &str| {
+        let mut dns = SysSplitDnsStateV1 {
+            os_id: "macos".into(),
+            item_id: "split-dns".into(),
+            domain: "corp.test".into(),
+            resource: "/etc/resolver/corp.test".into(),
+            servers: vec![server.into()],
+            content_hash: 0,
+        };
+        dns.content_hash = hash_content(&split_dns_request(&dns).content);
+        dns
+    };
+    let old = state("10.0.0.1");
+    let new = state("10.0.0.2");
+    for previous in [None, Some(&old)] {
+        host.put_file(&new.resource, split_dns_request(&new).content);
+        assert_eq!(
+            assess_split_dns(&host, previous, Some(&new), false)
+                .await
+                .unwrap(),
+            SysRecoveryAssessment::Rollback
+        );
+        host.put_file(&new.resource, b"local edit".to_vec());
+        assert!(
+            recover_split_dns_transition(
+                &host,
+                previous,
+                Some(&new),
+                SysRecoveryAssessment::Rollback
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(host.read(&new.resource).await.unwrap(), b"local edit");
+    }
 }
 
 pub(super) fn split_dns_request(state: &SysSplitDnsStateV1) -> SplitDnsRequest {

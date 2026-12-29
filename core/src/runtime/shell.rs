@@ -3,6 +3,7 @@ pub use metadata::shell_catalog_command_names;
 use metadata::{ShellCategoryToml, normalize_shell_metadata_source, shell_logical_path};
 pub(super) use metadata::{is_native_shell_script, validate_declared_shell_sources};
 mod cache;
+pub(super) use cache::CacheDecision;
 mod delivery;
 mod inspect;
 mod lifecycle;
@@ -15,8 +16,8 @@ use super::launcher::{
 };
 use super::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
 use super::shell_action_executor::{
-    ShellCacheRemoval, ShellCacheReplacement, ShellCacheReplacementFile, ShellLauncherCreation,
-    ShellLauncherRemoval, ShellLauncherUpdate, ShellLegacyLauncherRemoval,
+    PreviousLauncher, ShellCacheRemoval, ShellCacheReplacement, ShellCacheReplacementFile,
+    ShellLauncherCreation, ShellLauncherRemoval, ShellLauncherUpdate, ShellLegacyLauncherRemoval,
     ShellProfilePreparedFile, ShellProfileReconciliation, ShellReceiptRemoval,
     ShellReceiptTransition, ShellRenderedFileRemoval, ShellRenderedFileReplacement,
     ShellSharedReplacements, ShellSnapshotFile, ShellSnapshotRemoval, ShellSnapshotReplacement,
@@ -43,8 +44,19 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+#[derive(Default)]
+pub(crate) struct ShellDeploymentInputs {
+    pub(super) rendered: BTreeMap<PathBuf, Option<ShellFileIdentityV1>>,
+    pub(super) launchers: BTreeMap<String, PreviousLauncher>,
+    // Only selected commands tied by a common rendering share an upgrade transaction.
+    pub(super) render_groups: Vec<BTreeSet<String>>,
+    pub(super) unrecorded: super::launcher::UnrecordedLaunchers,
+}
+
 pub const SHELL_MANIFEST_FILE: &str = "shell-manifest.toml";
-pub const SHELL_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub const SHELL_MANIFEST_SCHEMA_VERSION: u32 = 3;
+const HISTORICAL_SHELL_SCHEMA: u32 = 2;
+#[cfg(test)]
 pub use crate::action::shell_receipt::{LIVE_BUN_LAUNCHER_FORMAT, NATIVE_CMD_LAUNCHER_FORMAT};
 use crate::action::shell_receipt::{
     LauncherFormat, ReceiptDependencies, ReceiptRuntime, ShellReceiptConfiguration,
@@ -94,8 +106,10 @@ pub struct BunRuntimeSpec {
     pub dependency_hash: Option<u64>,
 }
 
-pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) -> Result<LinkSpec> {
-    let delivery = ShellReceiptConfiguration {
+fn receipt_configuration(
+    entry: &ShellManifestEntry,
+) -> Result<crate::action::shell_receipt::ValidatedShellConfiguration> {
+    ShellReceiptConfiguration {
         format: entry.launcher_format.as_deref(),
         config_dir: entry.launcher_config_dir.as_deref(),
         mode: match entry.mode {
@@ -108,11 +122,11 @@ pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) ->
         needs_source: entry.needs_source,
         dependencies: entry.bun_dependencies.as_deref(),
     }
-    .validate()?;
-    let live_launch_config = match delivery.format {
-        LauncherFormat::LiveBunV2 { config_dir } => Some(config_dir.to_path_buf()),
-        LauncherFormat::Legacy | LauncherFormat::NativeCmdV2 => None,
-    };
+    .validate()
+}
+
+pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) -> Result<LinkSpec> {
+    let delivery = receipt_configuration(entry)?;
     let runtime = match delivery.runtime {
         ReceiptRuntime::Native => LinkRuntime::Native,
         ReceiptRuntime::Bun => LinkRuntime::Bun,
@@ -129,9 +143,7 @@ pub(crate) fn shell_link_spec_from_manifest_entry(entry: &ShellManifestEntry) ->
     let render_target = (entry.mode == ExternalShellMode::Live && !entry.transforms.is_empty())
         .then(|| format!("shell/{}/{}", entry.category, entry.command));
     Ok(LinkSpec {
-        native_cmd_literal_path: delivery.format == LauncherFormat::NativeCmdV2,
-        live_launch_config,
-
+        format: delivery.format,
         source,
         link_name: OsString::from(&entry.command),
         runtime,
@@ -370,19 +382,13 @@ fn embedded_shell_cache_mode(logical: &str) -> Option<u32> {
     }
 }
 
-impl<H> CoreRuntime<H> {
-    pub(crate) fn live_bun_launcher_config(
-        &self,
-        runtime: LinkRuntime,
-        transforms: bool,
-        needs_source: bool,
-    ) -> Option<PathBuf> {
-        (self.context().is_external_presets
-            && self.context().external_shell_mode == ExternalShellMode::Live
-            && runtime == LinkRuntime::Bun
-            && transforms
-            && !needs_source)
-            .then(|| self.context().shine_dir.clone())
+/// Command name to the canonical target when sourcing requires a fresh Live render.
+pub(super) type ProfileCommands = BTreeMap<String, Option<String>>;
+
+impl ShellManifestEntry {
+    pub(super) fn profile_live_target(&self) -> Option<String> {
+        (self.mode == ExternalShellMode::Live && !self.transforms.is_empty())
+            .then(|| canonical_target(self))
     }
 }
 
@@ -391,9 +397,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         category: Option<&str>,
     ) -> Result<Vec<String>> {
+        Ok(self
+            .installed_profile_commands(category)
+            .await?
+            .into_keys()
+            .collect())
+    }
+
+    pub(super) async fn installed_profile_commands(
+        &self,
+        category: Option<&str>,
+    ) -> Result<ProfileCommands> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let mut commands = BTreeSet::new();
+        let mut commands = ProfileCommands::new();
         for entry in manifest.entries {
             if !entry.needs_source || category.is_some_and(|value| value != entry.category) {
                 continue;
@@ -404,7 +421,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             );
             match self.host().metadata(&launcher).await {
                 Ok(_) => {
-                    commands.insert(entry.command);
+                    commands.insert(entry.command.clone(), entry.profile_live_target());
                 }
                 Err(error) if error.is_not_found() => {}
                 Err(error) => {
@@ -412,12 +429,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
             }
         }
-        Ok(commands.into_iter().collect())
+        Ok(commands)
     }
 }
 
 impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
     pub async fn install_shell_completion(&self, force: bool) -> Result<ShellCompletionReport> {
+        let mut outputs = self.context().shell_config_paths.clone();
+        outputs.push(super::managed_shell_profile_path(
+            &self.context().shine_dir,
+            self.context().shell,
+        ));
+        self.check_mirror_paths(&outputs).await?;
         let _file_guard = self.acquire_app_lifecycle_operation().await?;
         let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
         if self.shell_operation_journal_bytes().await?.is_some() {
@@ -425,10 +448,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 "an interrupted Shell operation must be recovered with 'shine shell recover' before installing completions"
             );
         }
-        let source_commands = self.installed_shell_source_commands(None).await?;
+        let source_commands = self.installed_profile_commands(None).await?;
         let profile = self.install_shell_profile(force, &source_commands).await?;
         Ok(ShellCompletionReport {
-            source_commands,
+            source_commands: source_commands.into_keys().collect(),
             profile,
         })
     }
@@ -466,6 +489,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         &self,
         request: ShellUpgradeRequest,
         approval: &PlanApprovalV1,
+        deployment_inputs: &mut ShellDeploymentInputs,
     ) -> Result<ShellUpgradeLifecycleReport> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
@@ -511,7 +535,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                 }
                 let roots = self.shell_managed_roots(&category.name, None);
                 let probe = unlink_managed_command_with_host(
-                    self.host(),
+                    &self.io(),
                     &self.context().bin_dir,
                     std::ffi::OsStr::new(&file.command_name),
                     &roots,
@@ -535,7 +559,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
             lifecycle: LifecycleResultV1::new(LifecycleOperation::Upgrade, false),
         };
         let mut updated_categories = BTreeSet::new();
-        for (category, command) in std::mem::take(&mut targets) {
+        while let Some((category, command)) = targets.pop_first() {
             let target = format!("{category}/{command}");
             if !available.contains(&(category.clone(), command.clone())) {
                 report.lifecycle.push(
@@ -558,14 +582,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     },
                     LifecycleOperation::Upgrade,
                     approval,
+                    deployment_inputs,
                 )
                 .await?;
-            let canonical = format!("shell/{target}");
-            if run.lifecycle.outcomes.iter().any(|outcome| {
-                outcome.target == canonical && outcome.status == LifecycleStatus::Changed
-            }) {
-                report.updated_targets.push(target);
-                updated_categories.insert(category);
+            for file in run.categories.iter().flat_map(|c| &c.files) {
+                targets.remove(&(category.clone(), file.command_name.clone()));
+                let name = format!("{category}/{}", file.command_name);
+                let canonical = format!("shell/{name}");
+                if run.lifecycle.outcomes.iter().any(|outcome| {
+                    outcome.target == canonical && outcome.status == LifecycleStatus::Changed
+                }) {
+                    report.updated_targets.push(name);
+                    updated_categories.insert(category.clone());
+                }
             }
             report
                 .lifecycle
@@ -699,23 +728,6 @@ impl<H> CoreRuntime<H> {
             .collect()
     }
 
-    pub(in crate::runtime) fn shell_category_requires_rendering(
-        &self,
-        category: &ShellCategory,
-    ) -> bool {
-        category.files.iter().any(|file| {
-            !file.transforms.is_empty()
-                || self
-                    .presets()
-                    .get(&format!(
-                        "shell/{}/{}",
-                        category.name,
-                        shell_logical_path(&file.source_rel)
-                    ))
-                    .is_some_and(has_template_annotation)
-        })
-    }
-
     pub(in crate::runtime) fn validate_shell_snapshot(
         &self,
         categories: &[ShellCategory],
@@ -799,6 +811,8 @@ impl<H> CoreRuntime<H> {
         category: &str,
         file: &ShellFile,
     ) -> Result<BunRuntimeSpec> {
+        // Validate for authoring and delivery, leaving historical receipts readable for removal.
+        crate::env::validate_shell_env_targets(&file.env, self.context().platform)?;
         self.shell_bun_runtime_spec_inner(category, file)
             .map_err(|error| {
                 MetadataDiagnosticError::wrap(MetadataDiagnosticKind::BunDependencyPolicy, error)
@@ -879,6 +893,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn prepare_shell_snapshots(
         &self,
         categories: &[ShellCategory],
+        manifest: &ShellManifest,
     ) -> Result<(BTreeSet<String>, usize)> {
         let mut transactional = BTreeSet::new();
         if !self.context().is_external_presets
@@ -886,108 +901,60 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         {
             return Ok((transactional, 0));
         }
-        // Only transformed categories need their sources materialized before rendering.
-        // A current untransformed tree must never fall through to direct replacement.
-        let mut transformed = Vec::new();
+        // Render from the captured source. All snapshot swaps and consumer
+        // receipt changes must share the same recovery journal.
         for category in categories {
-            if self.shell_category_requires_rendering(category) {
-                transformed.push(category);
-            } else if !self.shell_snapshot_current(&category.name).await? {
+            let current = self.shell_snapshot_current(&category.name).await?;
+            anyhow::ensure!(
+                self.verified_shell_snapshot(&category.name, manifest)
+                    .await?
+                    .is_some(),
+                "unverified Shell snapshot"
+            );
+            if !current {
                 transactional.insert(category.name.clone());
             }
         }
-        let mut changed = transactional.len();
-        for category in transformed {
-            let destination = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(&category.name);
-            if self.shell_snapshot_current(&category.name).await? {
-                continue;
-            }
-            let stage = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(format!(".{}-{}", category.name, uuid::Uuid::new_v4()));
-            for file in self.shell_snapshot_files(&category.name) {
-                let path = stage.join(&file.relative_path);
-                self.host()
-                    .write_atomic(&path, &file.bytes)
-                    .await
-                    .map_err(|error| error.into_anyhow("staging Shell snapshot"))?;
-                if file.executable {
-                    self.host().set_executable(&path).await.map_err(|error| {
-                        error.into_anyhow("setting Shell snapshot executable mode")
-                    })?;
-                }
-            }
-            let backup = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(format!(
-                    ".{}-backup-{}",
-                    category.name,
-                    uuid::Uuid::new_v4()
-                ));
-            let had_destination = match self.host().metadata(&destination).await {
-                Ok(_) => {
-                    self.host()
-                        .rename(&destination, &backup)
-                        .await
-                        .map_err(|error| error.into_anyhow("backing up prior Shell snapshot"))?;
-                    true
-                }
-                Err(error) if error.is_not_found() => false,
-                Err(error) => return Err(error.into_anyhow("inspecting Shell snapshot")),
-            };
-            if let Err(error) = self.host().rename(&stage, &destination).await {
-                if had_destination {
-                    let _ = self.host().rename(&backup, &destination).await;
-                }
-                return Err(error.into_anyhow("installing Shell snapshot"));
-            }
-            if had_destination {
-                self.host()
-                    .remove_dir_all(&backup)
-                    .await
-                    .map_err(|error| error.into_anyhow("removing prior Shell snapshot backup"))?;
-            }
-            changed += 1;
-        }
+        let changed = transactional.len();
         Ok((transactional, changed))
     }
 
     async fn update_shell_manifest_unlocked(
         &self,
         categories: &[ShellCategory],
-        scope: ShellManifestUpdateScope,
-    ) -> Result<()> {
-        let mut manifest =
+        before: &ShellManifest,
+        planned: ShellManifest,
+    ) -> Result<ShellManifest> {
+        let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let previous = manifest.clone();
-        let mut entries = Vec::new();
+        anyhow::ensure!(
+            &manifest == before,
+            "Shell receipts changed before publication"
+        );
         for category in categories {
             for file in &category.files {
-                let entry = self.shell_manifest_entry(category, file).await?;
+                let mut entry = self.shell_manifest_entry(category, file).await?;
+                let reviewed = planned
+                    .find(&canonical_target(&entry))
+                    .context("missing planned Shell receipt")?;
+                entry.cache_helpers.clone_from(&reviewed.cache_helpers);
+                anyhow::ensure!(
+                    &entry == reviewed,
+                    "Shell source changed before receipt publication"
+                );
                 let spec = shell_link_spec_from_manifest_entry(&entry)?;
                 let mut current = true;
                 for resource in prepare_launcher_resources(&self.context().bin_dir, &spec) {
                     current &= prepared_launcher_resource_is_exact(self.host(), &resource).await?;
                 }
-                if !current {
-                    continue;
-                }
-                entries.push(entry);
+                anyhow::ensure!(current, "Shell launcher changed before receipt publication");
             }
         }
-        manifest.replace_selection(scope, categories, entries);
-        if manifest == previous {
-            return Ok(());
+        if &planned != before {
+            self.check_pending_shell_outputs().await?;
+            save_shell_manifest_with_host(&self.io(), &self.context().shine_dir, &planned).await?;
         }
-        save_shell_manifest_with_host(self.host(), &self.context().shine_dir, &manifest).await
+        Ok(planned)
     }
 
     async fn shell_manifest_entry(
@@ -1045,96 +1012,34 @@ impl<H> CoreRuntime<H> {
         } else {
             ExternalShellMode::Snapshot
         };
-        Ok(delivery.into_receipt(&category.name, &file.command_name, mode, bytes))
+        let mut entry = delivery.into_receipt(&category.name, &file.command_name, mode, bytes);
+        if self.context().is_external_presets && mode == ExternalShellMode::Snapshot {
+            entry.snapshot_digest = Some(self.shell_snapshot_digest(&category.name)?);
+        }
+        Ok(entry)
     }
 }
 
 impl<H: FileSystemHost> CoreRuntime<H> {
-    pub async fn render_live_shell(&self, target: &str) -> Result<()>
-    where
-        H: PrivilegedFileSystemHost,
-    {
-        let _lifecycle_guard = self.acquire_shell_lifecycle_operation().await?;
-        let _guard = self.host().acquire_privileged_operation().await?;
-        if self.shell_operation_journal_bytes().await?.is_some() {
-            bail!("an interrupted Shell operation requires explicit recovery");
-        }
+    pub(super) async fn check_live_shell_output(&self, target: &str) -> Result<()> {
         let manifest =
             load_shell_manifest_with_host(self.host(), &self.context().shine_dir).await?;
-        let entry = manifest
-            .find(target)
-            .with_context(|| format!("live shell command is not installed: {target}"))?;
-        self.render_live_shell_entry(entry, target).await
-    }
-
-    pub(super) async fn render_live_shell_entry(
-        &self,
-        entry: &ShellManifestEntry,
-        target: &str,
-    ) -> Result<()> {
-        if entry.mode != ExternalShellMode::Live {
-            bail!("shell command is not installed in live mode: {target}");
+        for entry in &manifest.entries {
+            if canonical_target(entry) == target && !entry.transforms.is_empty() {
+                self.check_mirror_paths(&[&entry.rendered_path]).await?;
+            }
         }
-        if entry.transforms.is_empty() {
-            return Ok(());
-        }
-        self.validate_shell_output(&entry.rendered_path, None)
-            .await?;
-        let source = self
-            .host()
-            .read(&entry.source_path)
-            .await
-            .map_err(|error| error.into_anyhow("reading live source"))?;
-        let rendered =
-            crate::install::apply_transforms(&entry.transforms, &source, &self.context().env)
-                .with_context(|| format!("live transform failed for {target}"))?;
-        if self
-            .host()
-            .read(&entry.rendered_path)
-            .await
-            .is_ok_and(|current| current == rendered)
-        {
-            return Ok(());
-        }
-        self.host()
-            .write_atomic(&entry.rendered_path, &rendered)
-            .await
-            .map_err(|error| error.into_anyhow("writing live rendered shell source"))?;
-        let mode = self
-            .host()
-            .metadata(&entry.source_path)
-            .await
-            .ok()
-            .and_then(|metadata| metadata.unix_mode)
-            .unwrap_or(0o755);
-        self.host()
-            .set_mode(&entry.rendered_path, mode)
-            .await
-            .map_err(|error| error.into_anyhow("setting live rendered shell mode"))?;
         Ok(())
     }
 
     pub(in crate::runtime) async fn remove_empty_shell_roots(
         &self,
-        categories: &BTreeSet<String>,
-        mut directories: BTreeSet<PathBuf>,
         removed: &[PathBuf],
     ) -> Result<()> {
-        let root = self.context().presets_dir.join("shell");
-        directories.extend(categories.iter().map(|name| root.join(name)));
-        for file in removed {
-            directories.extend(
-                file.ancestors()
-                    .skip(1)
-                    .take_while(|dir| dir.starts_with(&root))
-                    .map(Path::to_owned),
-            );
-        }
-        directories.insert(root);
-        directories.insert(self.context().bin_dir.clone());
+        let directories = self.shell_cleanup_dirs(removed);
         // Children sort after their ancestors. A concurrent insertion makes removal a no-op.
         for dir in directories.into_iter().rev() {
-            self.host()
+            self.io()
                 .remove_dir_if_empty(&dir)
                 .await
                 .map_err(|error| error.into_anyhow("removing empty Shell directory"))?;
@@ -1144,6 +1049,20 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 }
 
 impl<H> CoreRuntime<H> {
+    pub(in crate::runtime) fn shell_cleanup_dirs(&self, removed: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let root = self.context().presets_dir.join("shell");
+        let mut directories = BTreeSet::from([self.context().bin_dir.clone()]);
+        for file in removed {
+            directories.extend(
+                file.ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.starts_with(&root))
+                    .map(Path::to_owned),
+            );
+        }
+        directories
+    }
+
     pub(crate) fn effective_shell_cache_logicals(
         &self,
         category: &ShellCategory,
@@ -1243,13 +1162,13 @@ async fn read_shell_profile_file(
 pub(super) async fn prepare_shell_profile_files(
     host: &impl FileSystemObservationHost,
     context: &super::RuntimeContext,
-    source_commands: &[String],
+    source_commands: &ProfileCommands,
     edit: ShellProfileEdit,
 ) -> Result<Vec<ShellProfilePreparedFile>> {
     let mut files = Vec::new();
     let managed_profile = super::managed_shell_profile_path(&context.shine_dir, context.shell);
     let desired_profile = (edit != ShellProfileEdit::Remove).then(|| {
-        super::profile::managed_profile_snippet(
+        super::profile::profile_for_commands(
             context.shell,
             &context.bin_dir,
             &context.home_dir,
@@ -1277,6 +1196,8 @@ pub(super) async fn prepare_shell_profile_files(
         let profile = managed_profile.clone();
         let snippet =
             super::profile::shell_config_snippet(context.shell, &profile, &context.home_dir);
+        let original =
+            super::profile::original_shell_loader(context.shell, &profile, &context.home_dir);
         for path in &context.shell_config_paths {
             let (bytes, mode) =
                 read_shell_profile_file(host, path, edit == ShellProfileEdit::Remove)
@@ -1284,16 +1205,34 @@ pub(super) async fn prepare_shell_profile_files(
                     .unwrap_or_default();
             let existing = String::from_utf8(bytes)
                 .with_context(|| format!("Shell configuration {} is not UTF-8", path.display()))?;
-            let previous_block = super::profile::shell_sentinel_block(&existing)?;
+            let range = super::profile::shell_sentinel_range(&existing)?;
+            let previous_block = range.clone().map(|r| &existing[r]);
             let previous_block_hash =
                 previous_block.map(|block| crate::install::hash_content(block.as_bytes()));
+            let literal_range = range.filter(|r| {
+                original != snippet
+                    && crate::install::eol_eq(
+                        existing[r.clone()].as_bytes(),
+                        original.trim_end_matches('\n').as_bytes(),
+                    )
+            });
             let desired = if edit == ShellProfileEdit::Remove {
-                let Some(cleaned) = super::profile::detach_shell_loader(&existing, &snippet)
+                let expected = if literal_range.is_some() {
+                    &original
+                } else {
+                    &snippet
+                };
+                let Some(cleaned) = super::profile::detach_shell_loader(&existing, expected)
                     .with_context(|| format!("checking Shell loader in {path:?}"))?
                 else {
                     continue;
                 };
                 cleaned
+            } else if let Some(range) = literal_range {
+                // Keep personal commands on the same side of the old loader.
+                let mut updated = existing;
+                updated.replace_range(range, snippet.trim_end_matches('\n'));
+                updated
             } else {
                 if let Some(block) = previous_block {
                     if crate::install::eol_eq(
@@ -1308,7 +1247,7 @@ pub(super) async fn prepare_shell_profile_files(
                         context.shell,
                         &context.bin_dir,
                         &context.home_dir,
-                        source_commands,
+                        &source_commands.keys().cloned().collect::<Vec<_>>(),
                     ) {
                         bail!(
                             "Shell loader in {} differs from this configuration; inspect the startup file before retrying",
@@ -1341,6 +1280,7 @@ pub(super) async fn prepare_shell_profile_files(
 
 #[derive(Debug)]
 pub(in crate::runtime) enum ShellFileOwner {
+    Mirror,
     App,
     Sys,
 }
@@ -1348,6 +1288,7 @@ pub(in crate::runtime) enum ShellFileOwner {
 impl ShellFileOwner {
     pub(in crate::runtime) fn diagnostic(&self) -> &'static str {
         match self {
+            Self::Mirror => super::file_claims::STATE_RESERVED,
             Self::App => "app_shell_profile_ownership_conflict",
             Self::Sys => "sys_shell_profile_ownership_conflict",
         }
@@ -1369,6 +1310,9 @@ impl ShellClaims {
     ) -> Result<Option<ShellFileOwner>> {
         if paths.is_empty() {
             return Ok(None);
+        }
+        if runtime.check_mirror_paths(paths).await.is_err() {
+            return Ok(Some(ShellFileOwner::Mirror));
         }
         let app = match &self.app {
             Some(claims) => claims,
@@ -1442,10 +1386,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .entries
             .iter()
             .filter(|entry| entry.needs_source)
-            .map(|entry| entry.command.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+            .map(|entry| (entry.command.clone(), entry.profile_live_target()))
+            .collect();
         prepare_shell_profile_files(
             self.host(),
             self.context(),
@@ -1554,14 +1496,29 @@ pub(crate) async fn load_shell_manifest_with_host(
     host: &impl super::FileSystemObservationHost,
     shine_dir: &Path,
 ) -> Result<ShellManifest> {
+    load_shell_manifest_receipts(host, shine_dir)
+        .await
+        .map(|(manifest, _)| manifest)
+}
+
+pub(super) async fn load_shell_manifest_receipts(
+    host: &impl super::FileSystemObservationHost,
+    shine_dir: &Path,
+) -> Result<(ShellManifest, Option<Vec<u8>>)> {
     let path = shine_dir.join(SHELL_MANIFEST_FILE);
-    let mut manifest = match host.read(&path).await {
-        Ok(bytes) => toml::from_slice(&bytes).context("failed to parse shell manifest")?,
-        Err(error) if error.is_not_found() => ShellManifest::default(),
+    let bytes = match host.read(&path).await {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.is_not_found() => None,
         Err(error) => return Err(error.into_anyhow("failed to read shell manifest")),
     };
+    let mut manifest = bytes
+        .as_deref()
+        .map(toml::from_slice)
+        .transpose()
+        .context("failed to parse shell manifest")?
+        .unwrap_or_default();
     normalize_shell_manifest(&mut manifest)?;
-    Ok(manifest)
+    Ok((manifest, bytes))
 }
 
 pub(crate) fn normalize_shell_manifest(manifest: &mut ShellManifest) -> Result<()> {
@@ -1574,13 +1531,16 @@ pub(crate) fn normalize_shell_manifest(manifest: &mut ShellManifest) -> Result<(
             {
                 bail!("new Shell launcher format requires manifest schema version 2");
             }
-            manifest.schema_version = SHELL_MANIFEST_SCHEMA_VERSION;
         }
-        SHELL_MANIFEST_SCHEMA_VERSION => {}
+        HISTORICAL_SHELL_SCHEMA | SHELL_MANIFEST_SCHEMA_VERSION => {}
         version => bail!(
             "shell manifest schema version {version} is newer than this Shine supports ({SHELL_MANIFEST_SCHEMA_VERSION})"
         ),
     }
+    if manifest.required_schema()? > manifest.schema_version.max(HISTORICAL_SHELL_SCHEMA) {
+        bail!("runtime-bound Shell launcher format requires manifest schema version 3");
+    }
+    manifest.schema_version = SHELL_MANIFEST_SCHEMA_VERSION;
     Ok(())
 }
 
@@ -1589,13 +1549,7 @@ async fn save_shell_manifest_with_host(
     shine_dir: &Path,
     manifest: &ShellManifest,
 ) -> Result<()> {
-    if manifest.schema_version != SHELL_MANIFEST_SCHEMA_VERSION {
-        bail!(
-            "cannot write shell manifest schema version {}; expected {SHELL_MANIFEST_SCHEMA_VERSION}",
-            manifest.schema_version
-        );
-    }
-    let bytes = toml::to_string_pretty(manifest).context("failed to serialize shell manifest")?;
+    let bytes = manifest.encode()?;
     host.write_atomic(&shine_dir.join(SHELL_MANIFEST_FILE), bytes.as_bytes())
         .await
         .map_err(|error| error.into_anyhow("failed to write shell manifest"))
@@ -1624,6 +1578,12 @@ pub fn parse_shell_lifecycle_target(target: &str) -> Result<ShellTarget<'_>> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShellManifestEntry {
+    /// Exact cache helpers written by Shine. No uninstall rights are implied.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cache_helpers: std::collections::BTreeMap<PathBuf, u64>,
+    /// Inventory of a shared installed external snapshot, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_digest: Option<crate::plan::SnapshotDigestV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1669,6 +1629,42 @@ impl Default for ShellManifest {
 }
 
 impl ShellManifest {
+    /// Exact persisted bytes, including the version used for an empty self-removal receipt.
+    pub fn encode(&self) -> Result<String> {
+        if self.schema_version != SHELL_MANIFEST_SCHEMA_VERSION {
+            bail!(
+                "cannot write shell manifest schema version {}; expected {SHELL_MANIFEST_SCHEMA_VERSION}",
+                self.schema_version
+            );
+        }
+        // Keep 2.x readers compatible until the first explicit runtime-bound delivery.
+        #[derive(Serialize)]
+        struct WireManifest<'a> {
+            schema_version: u32,
+            entries: &'a [ShellManifestEntry],
+        }
+        toml::to_string_pretty(&WireManifest {
+            schema_version: self.required_schema()?,
+            entries: &self.entries,
+        })
+        .context("failed to serialize shell manifest")
+    }
+
+    fn required_schema(&self) -> Result<u32> {
+        let mut version = HISTORICAL_SHELL_SCHEMA;
+        for entry in &self.entries {
+            if matches!(
+                receipt_configuration(entry)?.format,
+                LauncherFormat::RuntimeBoundV1 { .. }
+                    | LauncherFormat::LiveBunV3 { .. }
+                    | LauncherFormat::WindowsUtf8Bun { .. }
+            ) {
+                version = SHELL_MANIFEST_SCHEMA_VERSION;
+            }
+        }
+        Ok(version)
+    }
+
     pub async fn load(
         host: &impl super::FileSystemObservationHost,
         shine_dir: &(impl AsRef<Path> + ?Sized),
@@ -1834,9 +1830,7 @@ content_hash = 1
         )
         .unwrap();
         assert!(
-            !shell_link_spec_from_manifest_entry(&entry)
-                .unwrap()
-                .native_cmd_literal_path
+            shell_link_spec_from_manifest_entry(&entry).unwrap().format == LauncherFormat::Legacy
         );
         entry.launcher_format = Some(NATIVE_CMD_LAUNCHER_FORMAT.into());
         let round_trip: ShellManifestEntry =
@@ -1844,7 +1838,8 @@ content_hash = 1
         assert!(
             shell_link_spec_from_manifest_entry(&round_trip)
                 .unwrap()
-                .native_cmd_literal_path
+                .format
+                == LauncherFormat::NativeCmdV2
         );
         entry.runtime = "bun".into();
         assert!(shell_link_spec_from_manifest_entry(&entry).is_err());
@@ -2181,7 +2176,7 @@ content_hash = 1
                 .contains("schema_version = 2")
         );
 
-        tokio::fs::write(&path, "schema_version = 3\nentries = []\n")
+        tokio::fs::write(&path, "schema_version = 4\nentries = []\n")
             .await
             .unwrap();
         assert!(

@@ -53,33 +53,69 @@ pub async fn capture_preset_snapshot_with_policy(
     request: PresetSnapshotRequest,
     missing: MissingPresetRoots,
 ) -> Result<PresetSnapshot> {
+    capture_with_reader(host, request, missing, |root: PathBuf| async move {
+        Ok((host.read_preset_tree(&root).await?, Vec::new()))
+    })
+    .await
+}
+
+/// Native runtime capture reads only category content. Authoring and migration
+/// continue to use the complete host tree.
+pub async fn capture_lifecycle_preset_snapshot(
+    request: PresetSnapshotRequest,
+    missing: MissingPresetRoots,
+) -> Result<PresetSnapshot> {
+    capture_with_reader(
+        &super::RealHost,
+        request,
+        missing,
+        super::RealHost::read_lifecycle_tree,
+    )
+    .await
+}
+
+type Layer = Result<(super::PresetTree, Vec<String>), super::HostError>;
+
+async fn capture_with_reader<F: Future<Output = Layer>>(
+    host: &impl PresetTreeHost,
+    request: PresetSnapshotRequest,
+    missing: MissingPresetRoots,
+    read: impl Fn(PathBuf) -> F,
+) -> Result<PresetSnapshot> {
+    let mut ancestors = std::collections::BTreeSet::new();
     let mut builder = match request.source {
         PresetSnapshotSource::Embedded(files) => embedded_snapshot_builder(files),
         PresetSnapshotSource::External(root) => {
             let mut builder = PresetSnapshot::builder(PresetSourceKind::External);
-            capture_preset_tree(
-                host,
-                &root,
-                missing != MissingPresetRoots::Reject,
-                PresetSourceKind::External,
-                &mut builder,
-            )
-            .await?;
+            ancestors.extend(
+                capture_preset_tree(
+                    host,
+                    &read,
+                    &root,
+                    missing != MissingPresetRoots::Reject,
+                    PresetSourceKind::External,
+                    &mut builder,
+                )
+                .await?,
+            );
             builder
         }
     };
     if let Some(root) = request.overlay_root {
-        capture_preset_tree(
-            host,
-            &root,
-            missing == MissingPresetRoots::Allow,
-            PresetSourceKind::Overlay,
-            &mut builder,
-        )
-        .await?;
+        ancestors.extend(
+            capture_preset_tree(
+                host,
+                &read,
+                &root,
+                missing == MissingPresetRoots::Allow,
+                PresetSourceKind::Overlay,
+                &mut builder,
+            )
+            .await?,
+        );
     }
     let snapshot = builder.build();
-    snapshot.check_tree_paths()?;
+    snapshot.check_tree_paths_with_ancestors(&ancestors)?;
     Ok(snapshot)
 }
 
@@ -115,27 +151,27 @@ async fn resolve_preset_root(
     Ok(Some(resolved))
 }
 
-async fn capture_preset_tree(
+async fn capture_preset_tree<F: Future<Output = Layer>>(
     host: &impl PresetTreeHost,
+    read: &impl Fn(PathBuf) -> F,
     root: &Path,
     optional: bool,
     layer: PresetSourceKind,
     builder: &mut PresetSnapshotBuilder,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let Some(root) = resolve_preset_root(host, root, optional)
         .await
         .with_context(|| format!("selecting preset root {root:?}"))?
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let tree = host
-        .read_preset_tree(&root)
+    let (tree, ancestors) = read(root.clone())
         .await
         .map_err(|e| e.into_anyhow("capturing preset tree"))?;
     for (path, bytes, executable) in tree.files {
         builder.capture_file(layer, &root, &path, bytes, executable)?;
     }
-    Ok(())
+    Ok(ancestors)
 }
 
 #[cfg(test)]

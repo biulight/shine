@@ -25,6 +25,7 @@ It complements — and never duplicates — the existing docs:
 - [`decisions/`](decisions/) — ADR-lite records (one decision per file, numbered)
 - [`conventions.md`](conventions.md) — commit, versioning, and testing conventions
 - [`operations/release-runbook.md`](operations/release-runbook.md) — how to cut a release
+- [Shine 3.0 acceptance](operations/shine-3.0-acceptance.md) — F01–F20 regression entry points, evidence gaps and release gates. See the [2.14.2 baseline](operations/shine-3.0-baseline.md) for historical observations.
 - [`operations/ci-pipelines.md`](operations/ci-pipelines.md) — what each GitHub Actions workflow does
 - [`operations/troubleshooting.md`](operations/troubleshooting.md) — common failures and diagnosis
 - [`operations/maintainability-audit-2026-10-27.md`](operations/maintainability-audit-2026-10-27.md) — closed Rust maintenance audit; baseline evidence and frozen historical batches

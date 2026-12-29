@@ -289,7 +289,7 @@ cp "$TEST_ARCHIVE" "$2"
 
     def test_versions_and_overrides(self):
         for version, custom in product(
-            (None, "latest", "2.7.0", "preview"), (False, True)
+            (None, "latest", "2.7.0", "3.0.0-rc.1", "preview"), (False, True)
         ):
             with self.subTest(installer="stable", version=version, custom=custom):
                 self.run_installer(version, custom=custom)

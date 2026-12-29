@@ -7,6 +7,13 @@ use crate::output::escape_controls;
 use crate::preset_report::count_phrase;
 use crate::{colors, presets};
 
+pub(crate) fn write_template(force: bool, template: &str) -> Result<(PathBuf, bool)> {
+    let dir = std::env::current_dir()?;
+    let output =
+        crate::persist::external_output(&config::early_runtime_dir()?, &dir.join("shine.toml"))?;
+    shine_core::init_template::write_checked_template(&dir, force, template, || output.verify())
+}
+
 pub async fn handle_preset_copy(target: &str, force: bool) -> Result<()> {
     use anyhow::Context as _;
 
@@ -35,7 +42,8 @@ async fn copy_embedded_preset(
     force: bool,
 ) -> Result<presets::ExtractReport> {
     crate::commands::parse_copy_target(target).map_err(anyhow::Error::msg)?;
-    if presets::embedded_asset_paths(target).is_empty() {
+    let paths = presets::embedded_asset_paths(target);
+    if paths.is_empty() {
         bail!("built-in preset not found: {}", escape_controls(target));
     }
     presets::extract_embedded_prefix(target, target_dir, force).await
@@ -83,20 +91,25 @@ pub async fn handle_preset_export(
     let (config, target, overlay, export) = loop {
         let config = refreshed.as_ref().unwrap_or(config);
         let target = dir.as_deref().unwrap_or_else(|| config.presets_dir());
+        config.check_manual_directory(target).with_context(|| {
+            format!(
+                "creating export directory: {}",
+                escape_controls(&target.display().to_string())
+            )
+        })?;
         let overlay = config.checked_presets_overlay_dir()?;
         let export = presets::PresetAssetReader::new(overlay).prepare_export(target, force)?;
-        if let Some(updated) = config.initialize_after_export_preflight().await? {
+        config.check_manual_outputs(export.verify_destination()?, export.output_paths())?;
+        let updated = config.initialize_after_export_preflight().await?;
+        // Initialization can wait on a different writer even when it returns
+        // no new configuration. Never follow an alias retargeted during that wait.
+        config.check_manual_outputs(export.verify_destination()?, export.output_paths())?;
+        if let Some(updated) = updated {
             refreshed = Some(updated);
             continue;
         }
         break (config, target, overlay, export);
     };
-    tokio::fs::create_dir_all(target).await.with_context(|| {
-        format!(
-            "creating export directory: {}",
-            escape_controls(&target.display().to_string())
-        )
-    })?;
 
     println!(
         "Exporting {} to {} ...",
@@ -108,7 +121,7 @@ pub async fn handle_preset_export(
         crate::output::escape_controls(&target.display().to_string())
     );
 
-    let report = export.extract().await?;
+    let report = export.extract(config.shine_dir()).await?;
 
     let created = report.created.len();
     let overwritten = report.overwritten.len();
@@ -157,6 +170,13 @@ async fn handle_link(
     let expanded = PathBuf::from(expanded);
 
     if create {
+        config.user_write_target()?;
+        config.check_manual_directory(&expanded).with_context(|| {
+            format!(
+                "creating directory: {}",
+                escape_controls(&expanded.display().to_string())
+            )
+        })?;
         tokio::fs::create_dir_all(&expanded)
             .await
             .with_context(|| {
@@ -188,14 +208,16 @@ async fn handle_link(
         );
     }
 
-    let absolute = tokio::fs::canonicalize(&expanded).await.unwrap_or(expanded);
+    let absolute = tokio::fs::canonicalize(&expanded).await.with_context(|| {
+        format!(
+            "resolving directory: {}",
+            escape_controls(&expanded.display().to_string())
+        )
+    })?;
+    config.check_manual_directory(&absolute)?;
     absolute
         .to_str()
         .context("resolved preset source path is not valid UTF-8")?;
-
-    if matches!(kind, LinkKind::Overlay) {
-        config::validate_env_override_file(&absolute.join("shine.env.toml")).await?;
-    }
 
     let wanted_mode = if live {
         config::ExternalShellMode::Live
@@ -217,20 +239,15 @@ async fn handle_link(
                 );
                 return Ok(());
             }
-            // An explicit project source survives SHINE_CONFIG_DIR's presets default.
-            if (!config.is_project_config()
-                && std::env::var("SHINE_CONFIG_DIR")
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false))
-                || std::env::var("SHINE_PRESETS")
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false)
+            if std::env::var("SHINE_PRESETS")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
             {
                 println!(
                     "{}",
                     colors::yellow(
-                        "Warning: SHINE_CONFIG_DIR or SHINE_PRESETS is set and takes priority over \
-                         the active config at runtime. Unset the env var for this setting to take effect."
+                        "Warning: SHINE_PRESETS is set and takes priority over \
+                         the user config at runtime. Unset the env var for this setting to take effect."
                     )
                 );
             }
@@ -289,18 +306,18 @@ pub async fn handle_preset_unlink(config: &Config) -> Result<()> {
     if !config.save_preset_link(None).await? {
         println!(
             "{}",
-            colors::dim("No preset link is configured in the active config.")
+            colors::dim("No preset link is configured in the user config.")
         );
         return Ok(());
     }
 
     println!(
         "{}",
-        colors::green("Preset link settings removed from the active config.")
+        colors::green("Preset link settings removed from the user config.")
     );
     println!(
         "{}",
-        colors::dim("Environment overrides and inherited settings still apply on the next run.")
+        colors::dim("SHINE_PRESETS and SHINE_CONFIG_DIR still apply on the next run.")
     );
 
     Ok(())
@@ -323,22 +340,52 @@ async fn handle_overlay_link_git(
     url: String,
     branch: Option<String>,
 ) -> Result<()> {
-    if config.is_project_config() {
-        bail!(
-            "Git-managed overlays are global-only; run `shine preset overlay link --git <URL>` outside any Shine project. For a project-specific overlay, use `shine preset overlay link <PATH>`"
-        );
-    }
+    anyhow::ensure!(
+        !config.is_project_config(),
+        "preset links require user settings"
+    );
     let url = resolve_overlay_git_source(&url)?;
     let branch = branch
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty());
 
+    let settings = config.user_write_target()?;
+    let mirror = config.shine_dir().join("overlay");
+    let existing = !std::fs::symlink_metadata(&mirror)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let updated = config.clone().with_presets_overlay_git(Some(url), branch);
-    updated.save().await?;
-
     let (url, branch, dir) = updated
         .overlay_git_source()
         .expect("overlay Git source was just set");
+    use anyhow::Context as _;
+    let first = !existing
+        && config
+            .active_overlay_git_source()
+            .is_none_or(|(previous, selected, _)| previous == url && selected == branch)
+        && config.presets_overlay_dir_override.is_none();
+    if !first {
+        crate::git_pull::sync_overlay_selection(
+            url,
+            branch,
+            dir,
+            false,
+            crate::git_pull::Selection::Link(&updated),
+        )
+        .await
+        .context("managed overlay switch failed; check the previous checkout and settings")?;
+    } else {
+        // Preserve the first-clone retry contract when no previous source exists.
+        let guard = settings.lock().await?;
+        updated
+            .save_locked_checked(&guard, move || {
+                anyhow::ensure!(
+                    !Config::managed_overlay_present(&mirror)?,
+                    "overlay appeared before saving; retry the command"
+                );
+                Ok(())
+            })
+            .await?;
+    }
     println!(
         "{}",
         colors::green(&format!(
@@ -359,9 +406,16 @@ async fn handle_overlay_link_git(
         crate::output::escape_controls(&dir.display().to_string())
     );
 
-    // Clone (or mirror, if already present) now so the overlay is usable right
-    // away instead of waiting for the next `shine preset pull`.
-    crate::git_pull::sync_managed_overlay(url, branch, dir, false).await?;
+    if first {
+        let saved = Config::load_global_runtime_for_dry_run().await?;
+        anyhow::ensure!(
+            saved.active_overlay_git_source() == Some((url, branch, dir)),
+            "overlay selection changed before first clone; retry"
+        );
+        crate::git_pull::sync_overlay_selection(url, branch, dir, false, crate::git_pull::Selection::Pull(&saved))
+            .await
+            .context("overlay settings were saved, but synchronization failed; retry with 'shine preset pull'")?;
+    }
     Ok(())
 }
 
@@ -398,31 +452,19 @@ fn resolve_overlay_git_source(source: &str) -> Result<String> {
 
 pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
     if !config.save_overlay_link(None).await? {
-        println!(
-            "{}",
-            colors::dim(if config.is_project_config() {
-                "No project overlay is configured. Global overlay settings still apply."
-            } else {
-                "No presets overlay is configured."
-            })
-        );
+        println!("{}", colors::dim("No presets overlay is configured."));
         return Ok(());
     }
 
     println!(
         "{}",
-        colors::green("Presets overlay removed from the active config.")
+        colors::green("Presets overlay removed from the user config.")
     );
     println!(
         "{}",
-        colors::dim(if config.is_project_config() {
-            "Global overlay settings may still be inherited. Run `shine preset overlay info` to inspect the effective overlay."
-        } else {
-            "The base presets source will be used without this overlay on the next run."
-        })
+        colors::dim("The base presets source will be used without this overlay on the next run.")
     );
-    if !config.is_project_config()
-        && let Some((_, _, dir)) = config.overlay_git_source()
+    if let Some((_, _, dir)) = config.overlay_git_source()
         && dir.exists()
     {
         println!(
@@ -439,6 +481,7 @@ pub async fn handle_overlay_unlink(config: &Config) -> Result<()> {
 
 pub fn handle_overlay_info(config: &Config) -> Result<()> {
     if let Some((url, branch, dir)) = config.active_overlay_git_source() {
+        let present = Config::managed_overlay_present(dir)?;
         println!(
             "{}",
             colors::green(&format!(
@@ -458,7 +501,7 @@ pub fn handle_overlay_info(config: &Config) -> Result<()> {
             colors::dim("managed dir:"),
             crate::output::escape_controls(&dir.display().to_string())
         );
-        if dir.exists() {
+        if present {
             println!("{}", colors::green("Managed directory exists"));
         } else {
             println!(
@@ -538,6 +581,44 @@ mod tests {
         );
         drop(guard);
         fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage2_export_rejects_output_alias_changed_during_initialization() {
+        let root = make_temp_dir().await;
+        let config = config_in(&root);
+        let mirror = config.shine_dir().join("overlay");
+        let safe = root.join("safe");
+        let alias = root.join("alias");
+        fs::create_dir_all(&mirror).await.unwrap();
+        fs::create_dir_all(&safe).await.unwrap();
+        fs::write(mirror.join("env.toml"), "protected")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&safe, &alias).unwrap();
+        let lock = crate::config::lock_runtime(config.shine_dir())
+            .await
+            .unwrap();
+        let export = handle_preset_export(&config, Some(alias.clone()), true);
+        tokio::pin!(export);
+        // Preflight is synchronous. Poll through its first await with the lock held.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut export)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&alias).await.unwrap();
+        std::os::unix::fs::symlink(&mirror, &alias).unwrap();
+        drop(lock);
+        assert!(export.await.is_err());
+        assert_eq!(
+            fs::read(mirror.join("env.toml")).await.unwrap(),
+            b"protected"
+        );
+        assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&safe).unwrap().count(), 0);
+        fs::remove_dir_all(&root).await.unwrap();
     }
 
     #[tokio::test]
@@ -741,6 +822,60 @@ mod tests {
     }
 
     #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn f16_source_link_rechecks_inputs_after_configuration_contention() {
+        for change in ["directory", "env", "journal", "checkout"] {
+            let root = make_temp_dir().await;
+            let state = root.join("state");
+            let source = root.join("manual");
+            fs::create_dir(&source).await.unwrap();
+            let config = config_in(&state);
+            let blocker = crate::config::lock_runtime(&state).await.unwrap();
+            let link = async {
+                match change {
+                    "checkout" => {
+                        handle_overlay_link_git(
+                            &config,
+                            source.to_string_lossy().into_owned(),
+                            None,
+                        )
+                        .await
+                    }
+                    "env" => {
+                        handle_link(&config, source.clone(), false, LinkKind::Overlay, false).await
+                    }
+                    _ => handle_preset_link(&config, source.clone(), false, false).await,
+                }
+            };
+            tokio::pin!(link);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(150), &mut link)
+                    .await
+                    .is_err()
+            );
+            match change {
+                "directory" => {
+                    fs::rename(&source, root.join("previous")).await.unwrap();
+                    fs::create_dir(&source).await.unwrap();
+                }
+                "env" => fs::write(source.join("shine.env.toml"), "KEY='new'")
+                    .await
+                    .unwrap(),
+                "journal" => fs::write(state.join(".shine-overlay-clone-switch.json"), "pending")
+                    .await
+                    .unwrap(),
+                _ => fs::create_dir(state.join("overlay")).await.unwrap(),
+            }
+            drop(blocker);
+            let result = link.await;
+            assert!(
+                result.is_err() && !config.config_path().exists(),
+                "{change}: {result:?}"
+            );
+            fs::remove_dir_all(&root).await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn overlay_link_rejects_invalid_env_without_saving_link() {
         let _guard = env_lock();

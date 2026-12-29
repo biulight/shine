@@ -162,11 +162,11 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .join(os_id)
             .join(uuid::Uuid::new_v4().to_string());
         let result = async {
-            self.host()
+            self.io()
                 .create_dir_all(&root)
                 .await
                 .map_err(|error| error.into_anyhow("creating Sys execution snapshot"))?;
-            self.host()
+            self.io()
                 .set_mode(&root, 0o700)
                 .await
                 .map_err(|error| error.into_anyhow("protecting Sys execution snapshot"))?;
@@ -179,7 +179,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     .strip_prefix(&prefix)
                     .expect("filtered Sys snapshot path");
                 let path = safe_snapshot_path(&root, relative)?;
-                self.host()
+                self.io()
                     .write_atomic(&path, bytes)
                     .await
                     .map_err(|error| error.into_anyhow("materializing Sys execution snapshot"))?;
@@ -188,7 +188,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     .file(logical)
                     .is_some_and(|file| file.executable)
                 {
-                    self.host().set_executable(&path).await.map_err(|error| {
+                    self.io().set_executable(&path).await.map_err(|error| {
                         error.into_anyhow("making Sys snapshot helper executable")
                     })?;
                 }
@@ -197,7 +197,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         }
         .await;
         if let Err(error) = result {
-            let _ = self.host().remove_dir_all(&root).await;
+            let _ = self.io().remove_dir_all(&root).await;
             return Err(error);
         }
         Ok(root)

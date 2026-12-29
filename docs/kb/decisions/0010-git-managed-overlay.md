@@ -1,6 +1,6 @@
 # 0010 — shine-managed Git overlay is a depth-1 force-mirror
 
-- **Status**: accepted
+- **Status** Accepted. [ADR 0196](0196-implicit-code-and-managed-overlay-trust.md) supersedes the relinking sequence.
 - **Evidence**: `cli/src/config/mod.rs` (`presets_overlay_git`, `managed_overlay_dir`,
   `overlay_git_source`, `active_presets_overlay_dir`), `cli/src/git_pull.rs`
   (`sync_managed_overlay`), `cli/src/preset_commands.rs` (`shine preset overlay link --git`)
@@ -24,14 +24,13 @@ fetch, then `git reset --hard FETCH_HEAD` and `git clean -ffdx`. Before fetch an
 synchronization, require a standalone, non-linked checkout with worktree and metadata roots exactly
 at the managed directory and its `.git` directory; inherited repository selectors cannot redirect
 Git. Cleaning includes untracked/ignored files and nested repositories even for an unchanged HEAD.
-This also handles relinking an existing mirror. `shine preset overlay link --git <url>` writes the
-config and clones immediately; a manual `overlay link <path>` and a Git URL are mutually exclusive
-(setting one clears the other).
+Manual and Git links are mutually exclusive. For a changed mirror binding, follow the
+[replacement protocol](0196-implicit-code-and-managed-overlay-trust.md) and
+[interrupted switch recovery](0197-source-selection-and-interrupted-rebinds.md).
 
-Git source keys are global-only: `overlay link --git` must reject an active project before config
-saving or mirror synchronization. Project loaders do not accept these keys, and the shared
-`<shine_dir>/overlay` is not a project-specific mirror. For a project overlay, clone separately and
-link the local directory; projects may still consume and pull the inherited global Git overlay.
+In 2.x, Git links required leaving the project first. In 3.0,
+[source management](0198-project-execution-fields.md) edits the user's selection even
+inside a project. A project can neither select a manual overlay nor redirect the mirror.
 
 Force-mirror (not fast-forward) was chosen deliberately: the managed checkout is a read-only mirror
 of an overlay maintained elsewhere, so it should always equal the remote — even when the maintainer
@@ -48,9 +47,8 @@ reject writes to this mirror. The force-mirror synchronization decision remains 
   `git clone`, and `--depth 1` keeps storage minimal.
 - Local edits to the managed checkout are discarded on the next pull. Users who want to *edit* the
   overlay use the manual `overlay link <path>` mode against their own working clone instead.
-- The old checkout stays usable when a sync fails: the fetch runs before the reset (an unreachable
-  remote never touches the working tree), and a first clone lands via a temp dir + atomic rename (a
-  failed clone leaves no half-populated overlay). Overlay *consumption* depends only on the checkout
-  existing on disk, so a failed `shine preset pull` leaves the last-good overlay in place.
+- A failed fetch leaves the working tree intact. A failed first clone does not publish
+  a partial checkout. In 3.0, consuming managed Env or code also requires a verified
+  binding. A failed switch cannot authorize the old checkout under a new selector.
 - The managed overlay is excluded from the fast-forward pull path (`configured_targets`); only
   manual `presets_overlay_dir` checkouts go through `git pull --ff-only` (ADR 0007).

@@ -68,18 +68,30 @@ impl ManagedShellProfile {
 impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
     pub async fn managed_shell_profiles(&self) -> Result<Vec<ManagedShellProfile>> {
         let ctx = self.context();
-        let commands = self.installed_shell_source_commands(None).await?;
+        let commands = self.installed_profile_commands(None).await?;
         let mut profiles = BTreeMap::<_, Vec<_>>::new();
         for shell in ShellType::ALL {
-            profiles
+            let versions = profiles
                 .entry(managed_shell_profile_path(&ctx.shine_dir, shell))
-                .or_default()
-                .push(managed_profile_snippet(
+                .or_default();
+            let profile = profile_for_commands(shell, &ctx.bin_dir, &ctx.home_dir, &commands);
+            if let Some(previous) = previous_bash_profile(&profile) {
+                versions.push(previous);
+            }
+            if let Some(previous) = profile.strip_prefix('\u{feff}') {
+                versions.push(previous.to_owned());
+            }
+            versions.push(profile);
+            if shell == ShellType::Fish && commands.values().any(Option::is_some) {
+                // Older Fish profiles sourced the launcher even for transformed Live scripts.
+                let names = commands.keys().cloned().collect::<Vec<_>>();
+                versions.push(managed_profile_snippet(
                     shell,
                     &ctx.bin_dir,
                     &ctx.home_dir,
-                    &commands,
+                    &names,
                 ));
+            }
         }
         Ok(profiles
             .into_iter()
@@ -94,6 +106,20 @@ pub(super) fn managed_profile_snippet(
     home_dir: &Path,
     source_commands: &[String],
 ) -> String {
+    let commands = source_commands
+        .iter()
+        .cloned()
+        .map(|name| (name, None))
+        .collect();
+    profile_for_commands(shell, bin_dir, home_dir, &commands)
+}
+
+pub(super) fn profile_for_commands(
+    shell: ShellType,
+    bin_dir: &Path,
+    home_dir: &Path,
+    source_commands: &super::shell::ProfileCommands,
+) -> String {
     let bin = home_relative_path(bin_dir, home_dir);
     let quoted_bin = escape_shell_path_double_quoted(&bin, shell);
     let mut body = match shell {
@@ -103,11 +129,26 @@ pub(super) fn managed_profile_snippet(
             "if [[ \":$PATH:\" != *\":{quoted_bin}:\"* ]]; then\n  export PATH=\"{quoted_bin}:$PATH\"\nfi"
         ),
     };
-    for command in source_commands {
+    for (command, live_target) in source_commands {
         match shell {
-            ShellType::Fish => body.push_str(&format!(
-                "\nfunction {command}\n  source \"{quoted_bin}/{command}\" $argv\nend"
-            )),
+            ShellType::Fish => {
+                if let Some(target) = live_target {
+                    let root = home_relative_path(bin_dir.parent().unwrap_or(bin_dir), home_dir);
+                    let root = escape_shell_path_double_quoted(&root, shell);
+                    let target = escape_shell_path_double_quoted(target, shell);
+                    body.push_str(&format!(r#"
+function {command}
+  set -l __shine_source (command shine --config-dir "{root}" __shell-render --source-command -- "{target}")
+  or return $status
+  builtin test (builtin count $__shine_source) -eq 1; or return 1
+  builtin source "$__shine_source" $argv
+end"#));
+                } else {
+                    body.push_str(&format!(
+                        "\nfunction {command}\n  source \"{quoted_bin}/{command}\" $argv\nend"
+                    ));
+                }
+            }
             ShellType::PowerShell => {
                 let script = if cfg!(windows) {
                     format!("{command}.ps1")
@@ -126,6 +167,11 @@ pub(super) fn managed_profile_snippet(
     }
     if let Some(completion) = completion_registration_snippet(shell) {
         body.push_str(completion);
+    }
+    // Windows PowerShell 5.1 reads a BOM-less script in the system code page.
+    // This file belongs entirely to Shine, unlike the user's startup file.
+    if shell == ShellType::PowerShell && !body.is_ascii() {
+        body.insert(0, '\u{feff}');
     }
     format!("{body}\n")
 }
@@ -148,7 +194,14 @@ pub(super) fn is_legacy_inline_loader(
     [bin_dir, &default_bin].into_iter().any(|bin| {
         [commands, &[]].into_iter().any(|commands| {
             let generated = managed_profile_snippet(shell, bin, home, commands);
-            let generated = generated.trim_end_matches('\n');
+            if previous_bash_profile(&generated)
+                .is_some_and(|previous| body == previous.trim_end_matches('\n'))
+            {
+                return true;
+            }
+            let generated = generated
+                .trim_start_matches('\u{feff}')
+                .trim_end_matches('\n');
             body == generated
                 || completion_registration_snippet(shell)
                     .and_then(|suffix| generated.strip_suffix(suffix))
@@ -157,11 +210,26 @@ pub(super) fn is_legacy_inline_loader(
     })
 }
 
+// Bash 3.2 can silently skip a process substitution passed to source. Capture
+// only successful output, keeping the scratch variable in the subshell.
+const BASH_COMPLETION: &str = r#"
+if command -v shine >/dev/null 2>&1; then
+  builtin eval -- "$(
+    __shine_completion=$(COMPLETE=bash shine) && builtin printf '%s' "$__shine_completion"
+  )"
+fi"#;
+
+// Self-uninstall and inline migration must still recognize the exact old body.
+fn previous_bash_profile(profile: &str) -> Option<String> {
+    let prefix = profile.strip_suffix('\n')?.strip_suffix(BASH_COMPLETION)?;
+    Some(format!(
+        "{prefix}\nif command -v shine >/dev/null 2>&1; then\n  source <(COMPLETE=bash shine)\nfi\n"
+    ))
+}
+
 fn completion_registration_snippet(shell: ShellType) -> Option<&'static str> {
     match shell {
-        ShellType::Bash => {
-            Some("\nif command -v shine >/dev/null 2>&1; then\n  source <(COMPLETE=bash shine)\nfi")
-        }
+        ShellType::Bash => Some(BASH_COMPLETION),
         ShellType::Zsh => Some(
             "\nif command -v shine >/dev/null 2>&1; then\n  if (( ! $+functions[compdef] )); then\n    autoload -Uz compinit\n    compinit -i\n  fi\n  source <(COMPLETE=zsh shine)\nfi",
         ),
@@ -177,6 +245,34 @@ pub fn supports_completion_registration(shell: ShellType) -> bool {
 }
 
 pub(super) fn shell_config_snippet(
+    shell: ShellType,
+    profile_path: &Path,
+    home_dir: &Path,
+) -> String {
+    let original = original_shell_loader(shell, profile_path, home_dir);
+    if shell != ShellType::PowerShell || original.is_ascii() {
+        return original;
+    }
+    // Keep the user's encoding and all bytes outside our block. Use UTF-16
+    // code units, including surrogate pairs, without evaluating path text.
+    let path = home_relative_path(profile_path, home_dir);
+    let path = strip_windows_verbatim_prefix(&path);
+    let (prefix, path, suffix) = if let Some(relative) = path.strip_prefix("$HOME/") {
+        ("(Join-Path $HOME ", relative, ")")
+    } else {
+        ("", path.as_str(), "")
+    };
+    let units = path
+        .encode_utf16()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{SHELL_SENTINEL_START}\n. {prefix}(-join [char[]]({units})){suffix}\n{SHELL_SENTINEL_END}\n"
+    )
+}
+
+pub(super) fn original_shell_loader(
     shell: ShellType,
     profile_path: &Path,
     home_dir: &Path,
@@ -336,14 +432,29 @@ pub(super) fn detach_shell_loader(content: &str, expected: &str) -> Result<Optio
 /// Parsing only supplies a candidate. The entire block must round-trip through the renderer.
 fn account_loader_path(line: &str, shell: ShellType, home: &Path) -> Option<PathBuf> {
     let path = if shell == ShellType::PowerShell {
-        if let Some(relative) = line.strip_prefix(". (Join-Path $HOME '") {
-            home.join(relative.strip_suffix("')")?.replace("''", "'"))
+        let relative = line.strip_prefix(". (Join-Path $HOME ");
+        let expr = if let Some(relative) = relative {
+            relative.strip_suffix(')')?
         } else {
-            PathBuf::from(
-                line.strip_prefix(". '")?
-                    .strip_suffix('\'')?
-                    .replace("''", "'"),
-            )
+            line.strip_prefix(". ")?
+        };
+        let value = if let Some(units) = expr.strip_prefix("(-join [char[]](") {
+            let units = units
+                .strip_suffix("))")?
+                .split(',')
+                .map(str::parse::<u16>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            String::from_utf16(&units).ok()?
+        } else {
+            expr.strip_prefix('\'')?
+                .strip_suffix('\'')?
+                .replace("''", "'")
+        };
+        if relative.is_some() {
+            home.join(value)
+        } else {
+            PathBuf::from(value)
         }
     } else if let Some(relative) = line.strip_prefix("source \"$HOME/") {
         let mut chars = relative.strip_suffix('"')?.chars();
@@ -383,6 +494,7 @@ pub fn detach_account_shell_loader(
         .and_then(|line| account_loader_path(line, shell, home))
         .is_some_and(|path| {
             shell_config_snippet(shell, &path, home).trim_end_matches('\n') == block
+                || original_shell_loader(shell, &path, home).trim_end_matches('\n') == block
         });
     anyhow::ensure!(
         recognized || is_legacy_inline_loader(&block, shell, bin, home, &[]),
@@ -437,7 +549,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
     pub(in crate::runtime) async fn install_shell_profile(
         &self,
         force: bool,
-        source_commands: &[String],
+        source_commands: &super::shell::ProfileCommands,
     ) -> Result<ShellConfigUpdate> {
         use super::shell::{ShellProfileEdit, prepare_shell_profile_files};
         let edit = if force {
@@ -462,7 +574,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             let bytes = file
                 .desired
                 .context("Shell profile refresh requires desired content")?;
-            self.host
+            self.io()
                 .write_atomic(&file.destination, &bytes)
                 .await
                 .map_err(|error| error.into_anyhow("writing Shell profile"))?;
@@ -479,6 +591,32 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_unicode_loader_recognizes_only_exact_current_and_previous_blocks() {
+        let shell = ShellType::PowerShell;
+        let home = std::env::temp_dir().join("home");
+        for base in [home.clone(), std::env::temp_dir()] {
+            let root = base.join("新 🌙 ' $dir");
+            let path = managed_shell_profile_path(&root, shell);
+            let current = shell_config_snippet(shell, &path, &home);
+            let old = original_shell_loader(shell, &path, &home);
+            assert!(current.is_ascii() && !old.is_ascii());
+            let detach = |s: &str| detach_account_shell_loader(s, shell, &home, &root.join("bin"));
+            for block in [&current, &old] {
+                assert_eq!(
+                    detach(&format!("\u{feff}{block}personal\r\n"))
+                        .unwrap()
+                        .unwrap(),
+                    "\u{feff}personal\r\n"
+                );
+                assert!(detach(&block.replace("\n. ", "\n. extra ")).is_err());
+            }
+            assert!(detach(&current.replace("[char[]](", "[char[]](0+")).is_err());
+            let profile = managed_profile_snippet(shell, &root.join("bin"), &home, &[]);
+            assert!(profile.starts_with('\u{feff}'));
+        }
+    }
 
     #[test]
     fn account_detach_requires_a_round_trip_of_the_entire_shell_block() {

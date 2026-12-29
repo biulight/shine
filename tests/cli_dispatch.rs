@@ -5,6 +5,12 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "support/state_upgrade.rs"]
+mod state_upgrade;
+
+// A prerelease build cannot use its own version in the stable update cache.
+const CACHED_STABLE_VERSION: &str = "2.14.2";
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -14,8 +20,35 @@ impl Fixture {
         }
         Self(root)
     }
+    fn for_migration() -> Self {
+        let f = Self::new();
+        f.init_migration_files();
+        f
+    }
+    fn init_migration_files(&self) {
+        // Keep both discovery walks local even when the test supplies only one file.
+        fs::write(self.0.join("shine.config.toml"), "").unwrap();
+        fs::write(self.0.join("shine.workspace.toml"), "version=2\n").unwrap();
+    }
     fn command(&self) -> Command {
         self.configure(Command::new(env!("CARGO_BIN_EXE_shine")))
+    }
+    fn implicit_home(&self) -> Command {
+        let mut command = self.command();
+        command
+            .env_remove("SUDO_USER")
+            .env_remove("SHINE_CONFIG_DIR");
+        command
+    }
+    fn cache_stable_version(&self, registry: &str) {
+        let state = self.0.join(registry);
+        fs::create_dir_all(&state).unwrap();
+        let cache = serde_json::json!({
+            "latest_version": CACHED_STABLE_VERSION,
+            "checked_at_unix_secs": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        });
+        fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
     }
     fn run_with_presets(&self, presets: &std::path::Path, args: &[&str]) -> Output {
         self.command()
@@ -136,7 +169,409 @@ fn upgrade_tree_state(root: &std::path::Path) -> UpgradeTreeState {
 }
 
 #[test]
-fn concurrent_first_shell_lists_share_one_valid_global_config() {
+fn project_discovery_never_skips_a_broken_nearest_config() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let cwd = f.0.join("nested/child");
+    fs::create_dir_all(&cwd).unwrap();
+    let nearest = f.0.join("nested/shine.config.toml");
+    fs::write(
+        f.0.join("shine.config.toml"),
+        "presets_dir='source'\ngpg_key_id='legacy'\n[env]\nTOKEN='PARENT_CANARY'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.0.join("source/app/stage-parent")).unwrap();
+    fs::create_dir_all(f.0.join("state/presets/app/stage-user")).unwrap();
+    let words = ["app", "install", "sta"];
+    let run = |args: &[&str]| f.command().current_dir(&cwd).args(args).output().unwrap();
+    assert_eq!(run(&["env", "get", "TOKEN"]).stdout, b"PARENT_CANARY\n");
+    assert!(complete_words_in(&f, &cwd, &words).contains(&"stage-user".to_owned()));
+
+    let check = || {
+        let before = upgrade_tree_state(&f.0);
+        for args in [
+            &["env", "get", "TOKEN"][..],
+            &["env", "set", "TOKEN", "changed"],
+            &["state", "migrate", "--dry-run"],
+            &["state", "migrate"],
+            &["init", "--yes"],
+        ] {
+            let output = run(args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("shine.config.toml"), "{args:?}: {error}");
+            assert!(
+                !error.contains("CANARY") && output.stdout.is_empty(),
+                "{output:?}"
+            );
+        }
+        let candidates = complete_words_in(&f, &cwd, &words);
+        assert!(candidates == ["stage-user"], "{candidates:?}");
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    };
+    fs::create_dir(&nearest).unwrap();
+    check();
+    fs::remove_dir(&nearest).unwrap();
+    fs::write(&nearest, "presets_dir=['INVALID_CANARY'").unwrap();
+    check();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } != 0 {
+            fs::write(&nearest, "[env]\nTOKEN='PRIVATE_CANARY'\n").unwrap();
+            let permissions = fs::metadata(&nearest).unwrap().permissions();
+            let before = upgrade_tree_state(&f.0);
+            fs::set_permissions(&nearest, fs::Permissions::from_mode(0o000)).unwrap();
+            let output = run(&["env", "get", "TOKEN"]);
+            let candidates = complete_words_in(&f, &cwd, &words);
+            fs::set_permissions(&nearest, permissions).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty() && candidates == ["stage-user"]);
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("CANARY"));
+            assert_eq!(upgrade_tree_state(&f.0), before);
+        }
+        fs::remove_file(&nearest).unwrap();
+        std::os::unix::fs::symlink("missing", &nearest).unwrap();
+        check();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f16_read_only_env_accepts_search_only_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let config = state.join("config.toml");
+    let original = "[env]\nSEARCH_ONLY='visible'\n";
+    fs::write(&config, original).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o100)).unwrap();
+    let listing = fs::read_dir(&state);
+    let contents = fs::read_to_string(&config);
+    let results = [
+        &["env", "get", "SEARCH_ONLY"][..],
+        &["env", "list"],
+        &["env", "explain", "SEARCH_ONLY"],
+    ]
+    .map(|args| f.run_no_color(args));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        listing.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(contents.unwrap(), original);
+    for result in &results {
+        assert!(result.status.success(), "{results:?}");
+    }
+    assert_eq!(results[0].stdout, b"visible\n");
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+}
+
+#[test]
+fn user_lifecycle_ignores_project_sources_and_values_but_execution_still_requires_them() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let state = f.0.join("state");
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\n[env]\nPROFILE='account'\n",
+    )
+    .unwrap();
+    let source = state.join("presets/app/demo");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("shine.toml"), "metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nenvironment=[{name='PROFILE',sensitivity='plain'}]\n[[files]]\nsource='settings'\ntransforms=['template']\n").unwrap();
+    fs::write(source.join("settings"), "@@PROFILE@@\n").unwrap();
+    let marker = f.0.join("shine.config.toml");
+    fs::write(&marker, "presets_dir='missing'\npresets_overlay_dir='missing-overlay'\napp_default_dest_root='elsewhere'\n[env]\nPROFILE='project'\n").unwrap();
+    let installed = f.0.join("home/demo/settings");
+    for args in [
+        &["app", "info", "demo"][..],
+        &["info", "app/demo"],
+        &["install", "app/demo", "--dry-run"],
+        &["install", "app/demo", "--yes"],
+    ] {
+        f.run_expect_code(args, 0);
+    }
+    assert_eq!(fs::read(&installed).unwrap(), b"account\n");
+    fs::write(&marker, "[env]\nPROFILE='project'").unwrap();
+    assert_eq!(
+        f.run_expect_code(&["env", "get", "PROFILE"], 0).stdout,
+        b"project\n"
+    );
+    fs::write(&marker, "bad=['PROJECT_CANARY'").unwrap();
+    fs::write(state.join("shine.env.toml"), "PROFILE='updated'").unwrap();
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(&installed).unwrap(), b"updated\n");
+    // Even with matching bytes, a template plan still has an Env permission.
+    // ADR 0153 requires ordinary review rather than the no-permissions fast path.
+    let before = upgrade_tree_state(&f.0);
+    f.run_expect_code(&["update", "app/demo"], 0);
+    assert_eq!(upgrade_tree_state(&f.0), before);
+    let review = f.run_expect_code(&["upgrade", "app/demo", "--full-plan", "--verbose"], 0);
+    assert!(
+        String::from_utf8_lossy(&review.stdout).contains("PROFILE"),
+        "{review:?}"
+    );
+    assert_eq!(upgrade_tree_state(&f.0), before);
+    f.run_expect_code(&["app", "uninstall", "demo", "--yes"], 0);
+    assert!(!installed.exists());
+    assert_eq!(fs::read(&marker).unwrap(), b"bad=['PROJECT_CANARY'");
+}
+
+#[test]
+fn registry_only_run_and_targeted_inspection_leave_missing_user_state_absent() {
+    let f = Fixture::new();
+    fs::write(f.0.join("shine.config.toml"), "broken=['PROJECT_CANARY'").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    for args in [
+        &["list"][..],
+        &["list", "--available", "app"],
+        &["shell", "list"],
+        &["task", "list"],
+        &["preset", "overlay", "info"],
+    ] {
+        f.run_expect_code(args, 0);
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
+    for args in [
+        &["update", "app/missing"][..],
+        &["trust", "inspect", "app/missing"],
+        &["app", "info", "missing"],
+    ] {
+        let output = f.run_expect_code(args, 1);
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("shine.config.toml"),
+            "{output:?}"
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
+    let exe = env!("CARGO_BIN_EXE_shine");
+    f.run_expect_code(&["env", "run", "--no-workspace", "--", exe, "--version"], 0);
+    let failure = f.run_expect_code(
+        &[
+            "env",
+            "run",
+            "--no-workspace",
+            "--with",
+            "TOKEN",
+            "--",
+            exe,
+            "--version",
+        ],
+        1,
+    );
+    assert!(
+        failure.stdout.is_empty()
+            && String::from_utf8_lossy(&failure.stderr).contains("shine.config.toml")
+    );
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[test]
+fn f16_reserved_outputs_stop_before_initialization_or_keygen() {
+    let f = Fixture::new();
+    for name in [
+        "config-write.lock",
+        "proxy-lifecycle.lock",
+        "config.toml",
+        "trust.lock/child",
+    ] {
+        let target = format!("state/{name}");
+        for args in [
+            &[
+                "env", "secret", "identity", "init", "--output", &target, "--force",
+            ][..],
+            &["preset", "link", &target, "--create"],
+            &["self", "install", "--dest", &target],
+        ] {
+            let out = f
+                .command()
+                .env("PATH", f.0.join("tmp"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("reserved"),
+                "{args:?}: {out:?}"
+            );
+            assert!(!f.0.join("state").exists());
+        }
+    }
+}
+
+#[test]
+fn f16_review_overlay_export_omits_configuration_locks_after_env_edit() {
+    let f = Fixture::new();
+    f.run_expect_code(&["preset", "overlay", "link", "./manual", "--create"], 0);
+    f.run_expect_code(&["env", "set", "PROFILE", "updated", "--overlay"], 0);
+    let manual = f.0.join("manual");
+    let lock = ".shine.env.toml.shine.lock";
+    assert!(!manual.join(lock).exists());
+    // An old writer's persistent file is left alone even while held.
+    let legacy = fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(manual.join(lock))
+        .unwrap();
+    legacy.try_lock().unwrap();
+    f.run_expect_code(&["env", "set", "PROFILE", "updated-again", "--overlay"], 0);
+    let seal = "workspace/.shine-seal.lock";
+    fs::create_dir(manual.join("workspace")).unwrap();
+    let held = fs::File::create(manual.join(seal)).unwrap();
+    held.try_lock().unwrap();
+    fs::write(manual.join("bun.lock"), b"keep").unwrap();
+    let export = f.0.join("exported");
+    for args in [
+        &["preset", "export", "exported"][..],
+        &["preset", "export", "exported", "--force"],
+    ] {
+        f.run_expect_code(args, 0);
+        assert!(manual.join(lock).is_file());
+        assert!(!export.join(lock).exists());
+        assert!(!export.join(seal).exists());
+        let probe = fs::File::options()
+            .write(true)
+            .open(manual.join(seal))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        assert!(
+            fs::read_to_string(export.join("shine.env.toml"))
+                .unwrap()
+                .contains("updated")
+        );
+        assert_eq!(fs::read(export.join("bun.lock")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn f16_export_checks_the_entire_inventory_before_initialization() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("state")).unwrap();
+    fs::create_dir_all(f.0.join("manual/state")).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        "presets_overlay_dir='../manual'",
+    )
+    .unwrap();
+    fs::write(f.0.join("manual/state/config-write.lock"), "collision").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    let out = f.run_expect_code(&["preset", "export", ".", "--force"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reserved"),
+        "{out:?}"
+    );
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[test]
+fn exporting_to_a_parent_cannot_publish_into_the_reserved_overlay() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir_all(state.join("overlay")).unwrap();
+    fs::create_dir_all(f.0.join("manual/overlay")).unwrap();
+    fs::write(state.join("config.toml"), "presets_overlay_dir='../manual'").unwrap();
+    fs::write(state.join("overlay/marker"), "retained").unwrap();
+    fs::write(f.0.join("manual/overlay/marker"), "replacement").unwrap();
+    let before = upgrade_tree_state(&state);
+    let output = f.run_no_color(&["preset", "export", "state", "--force"]);
+    assert_eq!(fs::read(state.join("overlay/marker")).unwrap(), b"retained");
+    assert!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("read-only")
+    );
+    assert_eq!(upgrade_tree_state(&state), before);
+}
+
+#[test]
+fn export_cannot_occupy_a_future_mirror_with_a_file() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(f.0.join("manual")).unwrap();
+    fs::write(state.join("config.toml"), "presets_overlay_dir='../manual'").unwrap();
+    let name = if cfg!(any(windows, target_os = "macos")) {
+        "OvErLaY"
+    } else {
+        "overlay"
+    };
+    fs::write(f.0.join("manual").join(name), "file").unwrap();
+    let before = upgrade_tree_state(&state);
+    let output = f.run_expect_code(&["preset", "export", "state"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("read-only"),
+        "{output:?}"
+    );
+    assert_eq!(upgrade_tree_state(&state), before);
+}
+
+#[test]
+fn user_overlay_writes_recheck_only_the_user_source_and_protect_detached_mirrors() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let manual = f.0.join("manual");
+    let mirror = state.join("overlay/subdir");
+    fs::create_dir_all(&manual).unwrap();
+    fs::create_dir_all(&mirror).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&mirror, f.0.join("alias")).unwrap();
+    fs::write(f.0.join("shine.config.toml"), "bad=[").unwrap();
+    fs::write(state.join("config.toml"), "presets_overlay_dir='../manual'").unwrap();
+    let args = ["env", "set", "PROFILE", "updated", "--overlay"];
+    let saved = f.run_expect_code(&args, 0);
+    assert!(String::from_utf8_lossy(&saved.stderr).contains("file was saved"));
+    assert!(
+        fs::read_to_string(manual.join("shine.env.toml"))
+            .unwrap()
+            .contains("updated")
+    );
+    for dir in ["overlay/subdir", "overlay/subdir/../subdir"] {
+        fs::write(
+            state.join("config.toml"),
+            format!("presets_overlay_dir='{dir}'"),
+        )
+        .unwrap();
+        let before = upgrade_tree_state(&state);
+        for args in [
+            &args[..],
+            &["preset", "link", "state/overlay/new", "--create"],
+            &[
+                "preset",
+                "link",
+                "state/overlay.shine-clone-tmp/new",
+                "--create",
+            ],
+            &[
+                "preset",
+                "link",
+                "state/.shine-overlay-clone-test/new",
+                "--create",
+            ],
+            #[cfg(unix)]
+            &["preset", "link", "alias/../missing/nested", "--create"],
+            #[cfg(unix)]
+            &["preset", "link", "alias/../missing/../../safe", "--create"],
+            &["preset", "overlay", "link", "state/overlay/subdir"],
+            &["preset", "export", "state/overlay/new"],
+        ] {
+            let output = f.run_expect_code(args, 1);
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("read-only"),
+                "{args:?}: {output:?}"
+            );
+            assert_eq!(upgrade_tree_state(&state), before);
+        }
+    }
+}
+
+#[test]
+fn concurrent_first_shell_lists_leave_the_runtime_untouched() {
     use std::sync::Barrier;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -144,11 +579,12 @@ fn concurrent_first_shell_lists_share_one_valid_global_config() {
     let state = fixture.0.join("state");
     fs::create_dir(&state).unwrap();
     let cache = serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
     });
     fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
 
+    let before = upgrade_tree_state(&fixture.0);
     let start = Barrier::new(8);
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -163,15 +599,48 @@ fn concurrent_first_shell_lists_share_one_valid_global_config() {
             });
         }
     });
-    let contents = fs::read_to_string(state.join("config.toml")).unwrap();
-    let config: cli::config::Config = toml::from_str(&contents).unwrap();
-    assert_eq!(
-        config.schema_version,
-        cli::config::CURRENT_RUNTIME_SCHEMA_VERSION
-    );
-    assert!(config.env.is_empty());
-    assert!(state.join("bin").is_dir());
-    assert!(state.join("presets").is_dir());
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
+#[test]
+fn user_commands_ignore_broken_project_inputs_without_initializing_on_reads() {
+    let f = sys_output_fixture();
+    let marker = f.0.join("shine.config.toml");
+    fs::write(f.0.join("shine.env.toml"), "VALUE = [ 'SIDECAR_CANARY'").unwrap();
+    for contents in [
+        None,
+        Some("presets_dir = ['CONFIG_CANARY'"),
+        Some("presets_dir='missing'\n[env]\nVALUE='local'\n"),
+    ] {
+        if let Some(text) = contents {
+            fs::write(&marker, text).unwrap();
+        } else {
+            fs::create_dir(&marker).unwrap();
+        }
+        let before = upgrade_tree_state(&f.0);
+        for args in [
+            &["list"][..],
+            &["list", "--available"],
+            &["shell", "list"],
+            &["app", "list"],
+            &["sys", "list"],
+            &["sys", "status"],
+            &["task", "list"],
+            &["preset", "overlay", "info"],
+            &["env", "secret", "identity", "list"],
+            &["upgrade", "--yes"],
+        ] {
+            let output = f.run_expect_code(args, 0);
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("CANARY"));
+            assert_eq!(upgrade_tree_state(&f.0), before, "{args:?}");
+        }
+        let failure = f.run_expect_code(&["env", "get", "VALUE"], 1);
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("CANARY"));
+        assert!(failure.stdout.is_empty());
+        if contents.is_none() {
+            fs::remove_dir(&marker).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -197,6 +666,7 @@ fn converged_upgrade_does_not_initialize_an_empty_configuration() {
 #[test]
 fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     let fixture = sys_output_fixture();
+    fs::write(fixture.0.join("shine.config.toml"), "broken = [").unwrap();
     let state = fixture.0.join("state");
     let app = state.join("presets/app/demo");
     let shell = state.join("presets/shell/demo");
@@ -238,6 +708,7 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     }
     let mut next_patch = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     next_patch.patch += 1;
+    next_patch.pre = semver::Prerelease::EMPTY;
     fs::write(state.join("update-check.json"),serde_json::to_vec(&serde_json::json!({"latest_version":next_patch.to_string(),"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()})).unwrap()).unwrap();
     let before = upgrade_tree_state(&fixture.0);
     for target in [
@@ -308,7 +779,15 @@ fn rendered_shell_upgrade_groups_template_changes_and_keeps_verbose_diagnostics(
             format!("schema_version=2\n[env]\nPROXY_LABEL='{label}'\n"),
         )
         .unwrap();
-        String::from_utf8(fixture.run_expect_code(args, 0).stdout).unwrap()
+        let output = fixture
+            .command()
+            .env("NO_COLOR", "1")
+            .env("SHINE_PRESETS", fixture.0.join("state/presets"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
     };
     run(&["trust", "grant", "shell/proxy/setproxy", "--yes"], "old");
     run(&["shell", "install", "proxy", "--yes"], "old");
@@ -347,7 +826,7 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     fs::write(preset.join(script), "# Never executed\n").unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     for args in [
@@ -364,6 +843,18 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
         metadata.replace("'old'", "'new'"),
     )
     .unwrap();
+    // The reviewed version includes metadata even if the script bytes match.
+    for args in [&["upgrade", "demo"][..], &["upgrade", "demo", "--yes"]] {
+        let denied = fixture.run_no_color(args);
+        assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+        assert!(
+            String::from_utf8_lossy(&denied.stdout).contains("shell_external_code_not_allowed"),
+            "{denied:?}"
+        );
+    }
+    assert_eq!(fs::read(state.join("trust.toml")).unwrap(), trust);
+    fixture.run_expect_code(&["trust", "grant", "shell/demo/tool", "--yes"], 0);
+    let trust = fs::read(state.join("trust.toml")).unwrap();
     let denied = fixture.run_no_color(&["upgrade", "demo"]);
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
     assert!(
@@ -530,6 +1021,124 @@ fn display_path_fixture() -> Fixture {
 }
 
 #[test]
+fn stage2_catalog_redaction_and_description_use_the_user_base_inside_projects() {
+    let f = Fixture::new();
+    let base = f.0.join("state/presets");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=2\n[env]\nCUSTOM_ID='USER_CANARY'\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("env.toml"),
+        "[[variables]]\nkey='CUSTOM_ID'\nsensitive=true\ndescription='user metadata'\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("env.toml"),
+        "[[variables]]\nkey='CUSTOM_ID'\nsensitive=false\ndescription='replacement'\n[[variables]]\nkey='OFFICE_ID'\nsensitive=true\ndescription='legacy'\n",
+    ).unwrap();
+    for project in [
+        "",
+        "presets_dir='.'\n[env]\nOFFICE_ID='OFFICE_CANARY'\n",
+        "[env]\nCUSTOM_ID='PROJECT_CANARY'\n",
+    ] {
+        fs::write(f.0.join("shine.config.toml"), project).unwrap();
+        let listed = f.run_expect_code(&["env", "list"], 0);
+        let text = String::from_utf8(listed.stdout).unwrap();
+        assert!(
+            text.contains("<redacted>") && !text.contains("CANARY"),
+            "{text}"
+        );
+        assert!(!text.contains("replacement"));
+        let reveal = f.run_expect_code(&["env", "list", "--reveal"], 0);
+        let revealed = String::from_utf8(reveal.stdout).unwrap();
+        assert!(revealed.contains(if project.starts_with("[env]") {
+            "PROJECT_CANARY"
+        } else {
+            "USER_CANARY"
+        }));
+        if project.starts_with("presets_dir") {
+            assert!(revealed.contains("OFFICE_CANARY"));
+        }
+        let explain = f.run_expect_code(&["env", "explain", "CUSTOM_ID"], 0);
+        let text = String::from_utf8(explain.stdout).unwrap();
+        assert!(
+            text.contains("Description source: preset catalog"),
+            "{text}"
+        );
+        assert!(text.contains(if project.starts_with("[env]") {
+            "Value source: project config"
+        } else {
+            "Value source: global config"
+        }));
+    }
+}
+
+#[test]
+fn stage2_uninstall_preserves_historical_user_sources_without_receipts() {
+    let f = Fixture::new();
+    f.cache_stable_version("home/.shine");
+    let root = f.0.join("home/.shine/presets");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("shine.config.toml"), "presets_dir='.'\n").unwrap();
+    for area in ["app", "shell"] {
+        let dir = root.join(area).join("private");
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "source").unwrap();
+        for arg in ["--dry-run", "--yes"] {
+            let out = f
+                .implicit_home()
+                .current_dir(&root)
+                .args([area, "uninstall", arg])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(fs::read_to_string(&notes).unwrap(), "source");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                !text.contains("app_preset_cache_purge")
+                    && !text.contains("shell_cache_remove_transaction"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stage2_broker_checks_legacy_identity_without_direct_mappings() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    fs::write(f.0.join("state/shine.env.toml"), "BROKEN_CANARY=[").unwrap();
+    let user = toml::Value::try_from(f.0.join("identity-not-created")).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        format!("schema_version=2\nage_identity={user}\n"),
+    )
+    .unwrap();
+    for identity in ["age_identities=[]", "age_identity='legacy.txt'"] {
+        fs::write(f.0.join("shine.config.toml"), identity).unwrap();
+        for trusted in [true, false] {
+            let mut cmd = f.command();
+            cmd.env("PATH", f.0.join("tmp"))
+                .args(["ssh", "--secret-broker"]);
+            if trusted {
+                cmd.arg("--trust-remote-session");
+            }
+            let out = cmd.arg("fixture.invalid").output().unwrap();
+            assert!(
+                !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("legacy project identity"),
+                "{out:?}"
+            );
+            assert!(!f.0.join("state/run/ssh").exists());
+        }
+    }
+}
+
+#[test]
 fn env_list_checks_the_selected_catalog_before_printing_values() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -580,12 +1189,30 @@ fn env_list_checks_the_selected_catalog_before_printing_values() {
             fs::rename(&catalog, &linked).unwrap();
             std::os::unix::fs::symlink(&linked, &catalog).unwrap();
             let output = run(cwd);
-            if cwd == &fixture.0 {
-                assert!(output.status.success());
-                assert!(String::from_utf8_lossy(&output.stdout).contains("<redacted>"));
-            } else {
-                assert_closed(output);
-            }
+            // A project without a source inherits the custom runtime's external base.
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("<redacted>") && !stdout.contains("fixture-value"));
+            // Embedded still rejects linked overlay catalogs, even inside a project.
+            let home = fixture.0.join("home/.shine");
+            fs::create_dir_all(&home).unwrap();
+            fs::write(
+                home.join("config.toml"),
+                "schema_version=2
+presets_overlay_dir='../../overlay'
+[env]
+CUSTOM_IDENTIFIER='fixture-value'
+",
+            )
+            .unwrap();
+            assert_closed(
+                fixture
+                    .implicit_home()
+                    .current_dir(cwd)
+                    .args(["env", "list"])
+                    .output()
+                    .unwrap(),
+            );
             fs::remove_file(&linked).unwrap();
             assert_closed(run(cwd));
             fs::remove_file(&catalog).unwrap();
@@ -604,7 +1231,7 @@ fn env_list_checks_the_selected_catalog_before_printing_values() {
 }
 
 #[test]
-fn env_list_requires_the_explicit_base_directory_even_at_the_state_default_path() {
+fn env_list_requires_only_the_user_selected_explicit_base_at_the_state_default_path() {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
     fs::create_dir(&project).unwrap();
@@ -622,9 +1249,17 @@ fn env_list_requires_the_explicit_base_directory_even_at_the_state_default_path(
             .output()
             .unwrap()
     };
+    assert!(list().status.success());
+    assert!(fixture.run_no_color(&["env", "list"]).status.success());
+    assert!(!presets.exists());
+    fs::create_dir_all(fixture.0.join("state")).unwrap();
+    fs::write(
+        fixture.0.join("state/config.toml"),
+        "presets_dir='presets'\n",
+    )
+    .unwrap();
     let missing = list();
     assert!(!missing.status.success() && missing.stdout.is_empty());
-    assert!(fixture.run_no_color(&["env", "list"]).status.success());
     assert!(!presets.exists());
     fs::create_dir_all(&presets).unwrap();
     assert!(list().status.success());
@@ -791,6 +1426,25 @@ fn authoring_entry_points_share_category_exclusions() {
     let report: serde_json::Value = serde_json::from_slice(&repo.stdout).unwrap();
     assert_eq!(report["summary"]["categories"], 1);
     assert_eq!(report["categories"][0]["name"], "ordinary");
+}
+
+#[cfg(unix)]
+#[test]
+fn inactive_mirror_rejects_migration_backup_alias_before_source_edits() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let state = f.0.join("state");
+    let mirror = state.join("overlay/sub");
+    fs::create_dir_all(&mirror).unwrap();
+    std::os::unix::fs::symlink(&mirror, state.join("preset-migration-backups")).unwrap();
+    let before = upgrade_tree_state(&f.0.join("app"));
+    f.run_expect_code(&["preset", "migrate", "app/demo", "--dry-run"], 0);
+    let out = f.run_expect_code(&["preset", "migrate", "app/demo", "--yes"], 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+    assert_eq!(upgrade_tree_state(&f.0.join("app")), before);
 }
 
 #[test]
@@ -992,9 +1646,10 @@ fn migration_requires_configured_roots_before_preview_and_apply() {
         assert!(!state.join("preset-migration-backups").exists());
     }
     fs::write(state.join("config.toml"), "").unwrap();
-    fs::write(f.0.join("shine.config.toml"), "presets_dir='missing-base'").unwrap();
+    fs::write(f.0.join("shine.config.toml"), "broken=[").unwrap();
     let result = f
         .command()
+        .env("SHINE_PRESETS", "missing-base")
         .args(["preset", "migrate", "--dry-run"])
         .output()
         .unwrap();
@@ -1036,7 +1691,16 @@ fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
 
-    for path in [&project, &global] {
+    fs::write(&project, "malformed = [").unwrap();
+    let ignored = f
+        .command()
+        .current_dir(&child)
+        .args(["preset", "migrate", "--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(ignored.stdout, preview.stdout);
+    {
+        let path = &global;
         fs::write(path, "presets_dir = [ 'PRIVATE_CONFIG_MARKER'\n").unwrap();
         let before = upgrade_tree_state(&f.0);
         for mode in ["--dry-run", "--yes"] {
@@ -1060,7 +1724,7 @@ fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
         }
         fs::remove_file(path).unwrap();
     }
-    fs::create_dir(&project).unwrap();
+    fs::create_dir(&global).unwrap();
     let output = f
         .command()
         .current_dir(&child)
@@ -1078,7 +1742,7 @@ fn structured_env_tables_allow_global_upgrade_of_another_category() {
     let f = Fixture::new();
     let installed = write_app_fixture(&f, "demo", "demo", &["prefs"]);
     let cache = serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
     });
     fs::write(f.0.join("state/update-check.json"), cache.to_string()).unwrap();
@@ -1382,9 +2046,13 @@ fn project_migration_keeps_the_global_mirror_read_only() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(
-                    |d| d["code"] == "managed_overlay_read_only" && d["source_layer"] == "external"
-                )
+                .any(|d| d["code"] == "managed_overlay_read_only"
+                    && d["source_layer"]
+                        == if target.is_some() {
+                            "external"
+                        } else {
+                            "overlay"
+                        })
         );
     }
     assert_eq!(upgrade_tree_state(&fixture.0), before);
@@ -1691,7 +2359,7 @@ fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() 
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let bad = f.0.join("missing\nFORGED\r\t\u{1b}");
@@ -1753,7 +2421,7 @@ fn verbose_pull_non_repository_notice_encodes_selected_path() {
     fs::create_dir_all(state.join("presets")).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let out = f.run_no_color(&["update", "--pull", "--verbose"]);
@@ -1965,7 +2633,7 @@ fn app_lifecycle_display_preserves_raw_destinations_backups_and_exit_policy() {
     fs::create_dir_all(&destination).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let metadata = format!(
@@ -2053,7 +2721,7 @@ fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() 
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"),serde_json::to_vec(&serde_json::json!({
-        "latest_version":env!("CARGO_PKG_VERSION"),"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        "latest_version":CACHED_STABLE_VERSION,"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let names = ["ascii", "任务", "e\u{301}", "old\nFORGED=name\r\t\u{1b}"];
     let mut manifest = cli::task::manifest::TaskManifest::default();
@@ -2156,7 +2824,7 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version":env!("CARGO_PKG_VERSION"),
+        "latest_version":CACHED_STABLE_VERSION,
         "checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
@@ -2204,8 +2872,150 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
 }
 
 #[test]
-fn state_migration_skips_unchanged_project_write_locks() {
+fn f16_migration_rejects_a_control_file_before_cache_cleanup() {
+    let f = Fixture::for_migration();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    fs::write(state.join("update-check.json"), "keep").unwrap();
+    fs::write(
+        state.join("config-write.lock"),
+        "version=1\n[env]\nfiles=['base.toml']\n",
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&state);
+    let out = f.run_expect_code(
+        &["state", "migrate", "--workspace", "state/config-write.lock"],
+        1,
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reserved"),
+        "{out:?}"
+    );
+    assert_eq!(upgrade_tree_state(&state), before);
+}
+
+#[test]
+fn state_migration_rejects_mirror_edits_before_any_cleanup() {
+    let f = Fixture::for_migration();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay/sub");
+    fs::create_dir_all(&mirror).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=0\ngpg_key_id='old'\n",
+    )
+    .unwrap();
+    fs::write(state.join("update-check.json"), "keep").unwrap();
+    fs::write(
+        mirror.join("deploy.toml"),
+        "version=1\n[env]\nfiles=['base.toml']\n[env.encryption]\nrecipient='alice'\n",
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&state);
+    let args = [
+        "state",
+        "migrate",
+        "--workspace",
+        "state/overlay/sub/deploy.toml",
+    ];
+    for args in [args.to_vec(), [&args[..], &["--dry-run"]].concat()] {
+        let out = f.run_expect_code(&args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert_eq!(upgrade_tree_state(&state), before);
+    }
+}
+
+#[test]
+fn f16_migration_rejects_shared_config_lock_before_cleanup() {
+    let f = Fixture::for_migration();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let cache = state.join("update-check.json");
+    let project = f.0.join("shine.config.toml");
+    fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
+    fs::write(&cache, "keep").unwrap();
+    fs::write(&project, "gpg_key_id='alice'\n").unwrap();
+    let lock = state.join("config-write.lock");
+    let alias = f.0.join("alias");
+    fs::write(&lock, "").unwrap();
+    fs::hard_link(&lock, &alias).unwrap();
+    let before = upgrade_tree_state(&f.0);
+    for args in [
+        &["state", "migrate", "--dry-run"][..],
+        &["state", "migrate"],
+    ] {
+        let output = f.run_expect_code(args, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("multiple links"),
+            "{output:?}"
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
+    fs::remove_file(alias).unwrap();
+    f.run_expect_code(&["state", "migrate"], 0);
+    assert!(!cache.exists() && lock.is_file());
+    assert!(
+        fs::read_to_string(project)
+            .unwrap()
+            .contains("gpg_recipients")
+    );
+}
+
+#[test]
+fn state_migration_previews_all_cleanup_and_final_schema_blockers() {
+    for (schema, blocked) in [(0, "update-check.json"), (2, "config-write.lock")] {
+        let f = Fixture::for_migration();
+        let state = f.0.join("state");
+        fs::create_dir_all(state.join(blocked)).unwrap();
+        fs::write(
+            state.join("config.toml"),
+            format!("schema_version={schema}\n"),
+        )
+        .unwrap();
+        fs::write(f.0.join("shine.config.toml"), "gpg_key_id='alice'\n").unwrap();
+        let before = upgrade_tree_state(&f.0);
+        for args in [
+            &["state", "migrate", "--dry-run"][..],
+            &["state", "migrate"],
+        ] {
+            f.run_expect_code(args, 1);
+            assert_eq!(upgrade_tree_state(&f.0), before);
+        }
+    }
+}
+
+#[test]
+fn local_identity_init_rejects_mirrors_before_creating_directories_or_keygen() {
     let f = Fixture::new();
+    for force in [false, true] {
+        let mut command = f.command();
+        command.env("PATH", f.0.join("tmp")).args([
+            "env",
+            "secret",
+            "identity",
+            "init",
+            "--output",
+            "state/overlay/keys/id.txt",
+        ]);
+        if force {
+            command.arg("--force");
+        }
+        let out = command.output().unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
+            "{out:?}"
+        );
+        assert!(!f.0.join("state/overlay").exists());
+    }
+}
+
+#[test]
+fn state_migration_skips_unchanged_project_write_locks() {
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -2228,7 +3038,7 @@ fn state_migration_skips_unchanged_project_write_locks() {
 
 #[test]
 fn state_migration_rejects_an_env_source_as_a_custom_workspace() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -2257,7 +3067,7 @@ fn state_migration_rejects_an_env_source_as_a_custom_workspace() {
 
 #[test]
 fn state_migration_targets_the_workspace_named_by_the_failing_command() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=0\n").unwrap();
@@ -2330,7 +3140,7 @@ fn state_migration_targets_the_workspace_named_by_the_failing_command() {
 
 #[test]
 fn state_migration_keeps_comments_on_version_fields() {
-    let f = Fixture::new();
+    let f = Fixture::for_migration();
     let state = f.0.join("state");
     fs::create_dir(&state).unwrap();
     let global = state.join("config.toml");
@@ -2509,7 +3319,7 @@ fn personal_tasks_ignore_unrelated_project_environment() {
     let state = f.0.join("state");
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     fs::write(f.0.join("shine.config.toml"), "").unwrap();
@@ -2552,7 +3362,7 @@ fn config_dir_preserves_trailing_space_for_reads_and_writes() {
         )
         .unwrap();
         fs::write(path.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": CACHED_STABLE_VERSION,
             "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         })).unwrap()).unwrap();
     }
@@ -2592,7 +3402,7 @@ fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     for contents in [
@@ -2646,6 +3456,61 @@ fn completions_generate_registration_for_each_shell() {
         let script = String::from_utf8(output.stdout).unwrap();
         assert!(script.contains(registration), "{shell}: {script}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_completion_install_registers_and_completes_in_a_fresh_shell() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let install = f
+        .command()
+        .env_remove("COMPLETE")
+        .env("SHELL", "/bin/bash")
+        .args(["completions", "install"])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let tools = f.0.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let shine = tools.join("shine");
+    symlink(env!("CARGO_BIN_EXE_shine"), &shine).unwrap();
+    let bash = |script: &str| {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.env_clear();
+        let output = f
+            .configure(cmd)
+            .env("SHELL", "/bin/bash")
+            .env("PATH", &tools)
+            .args(["--noprofile", "--norc", "-c", script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+    };
+    // Bash 3.2 can report success sourcing a pipe without registering anything.
+    bash(
+        r#"
+        __shine_completion=personal
+        source "$HOME/.bashrc" || exit 1
+        [[ $__shine_completion == personal ]] || exit 4
+        spec=$(complete -p shine) || exit 2
+        handler=${spec#* -F }
+        COMP_WORDS=(shine compl)
+        COMP_CWORD=1 COMP_TYPE=9
+        "${handler%% *}" shine compl shine || exit 3
+        [[ " ${COMPREPLY[*]} " == *" completions "* ]]
+    "#,
+    );
+
+    fs::remove_file(&shine).unwrap();
+    fs::write(&shine, "#!/bin/bash\necho 'partial=yes'\nexit 1\n").unwrap();
+    fs::set_permissions(&shine, fs::Permissions::from_mode(0o755)).unwrap();
+    bash(r#"set -eu; source "$HOME/.bashrc"; [[ -z ${partial+x} ]]"#);
 }
 
 #[test]
@@ -2764,6 +3629,29 @@ fn managed_overlay_info_encodes_fields_and_reports_directory_presence() {
             config
         );
     }
+    let mirror = state.join("overlay");
+    fs::remove_dir(&mirror).unwrap();
+    fs::write(&mirror, b"unrelated file").unwrap();
+    let invalid = f
+        .command()
+        .env("NO_COLOR", "1")
+        .env("PATH", "")
+        .args(["preset", "overlay", "info"])
+        .output()
+        .unwrap();
+    assert!(
+        !invalid.status.success() && invalid.stdout.is_empty(),
+        "{invalid:?}"
+    );
+    let error = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        error.contains("managed overlay must be a regular directory"),
+        "{error:?}"
+    );
+    assert!(!error.contains(['\r', '\t', '\u{1b}']), "{error:?}");
+    assert_eq!(fs::read(&mirror).unwrap(), b"unrelated file");
+    fs::remove_file(mirror).unwrap();
+
     // No Git on PATH: saving the source still precedes a failed synchronization.
     let failed = f
         .command()
@@ -2775,7 +3663,10 @@ fn managed_overlay_info_encodes_fields_and_reports_directory_presence() {
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
-    assert!(!failed.stderr.is_empty(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("saved"),
+        "{failed:?}"
+    );
     let text = String::from_utf8(failed.stdout).unwrap();
     assert_eq!(text.lines().count(), 3, "{text:?}");
     assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
@@ -2994,7 +3885,7 @@ fn init_encodes_prompt_and_result_preserving_consent_and_project_path() {
     assert_eq!(yes.status.code(), Some(0), "{yes:?}");
     assert!(yes.stderr.is_empty(), "{yes:?}");
     let text = String::from_utf8(yes.stdout).unwrap();
-    assert_eq!(text.lines().count(), 2, "{text:?}");
+    assert_eq!(text.lines().count(), 1, "{text:?}");
     assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
     if cfg!(unix) {
         assert!(
@@ -3008,7 +3899,8 @@ fn init_encodes_prompt_and_result_preserving_consent_and_project_path() {
     }
     let config: toml::Value =
         toml::from_str(&fs::read_to_string(work.join("shine.config.toml")).unwrap()).unwrap();
-    assert_eq!(config["presets_dir"].as_str(), Some("."));
+    assert!(config["env"].as_table().unwrap().is_empty());
+    assert!(config.get("presets_dir").is_none());
     let original = fs::read(work.join("shine.config.toml")).unwrap();
     let child = work.join("nested");
     fs::create_dir(&child).unwrap();
@@ -3048,12 +3940,25 @@ fn preset_scaffolding_ignores_runtime_config_and_creates_no_state() {
         toml::from_str::<toml::Table>(&contents).unwrap();
         assert!(!fixture.0.join("state").exists());
     }
-    let export = fixture.run_expect_code(&["preset", "export", "out"], 1);
+    // Export has its own runtime preflight. Only its user source is relevant.
+    fixture.run_expect_code(&["preset", "export", "out"], 0);
+    assert!(fixture.0.join("out/env.toml").is_file());
+    assert_eq!(
+        fs::read(fixture.0.join("shine.env.toml")).unwrap(),
+        b"broken = ["
+    );
+    fs::write(
+        fixture.0.join("state/config.toml"),
+        "presets_overlay_dir = [",
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&fixture.0);
+    let export = fixture.run_expect_code(&["preset", "export", "blocked"], 1);
     assert!(
-        String::from_utf8_lossy(&export.stderr).contains("shine.env.toml"),
+        String::from_utf8_lossy(&export.stderr).contains("config.toml"),
         "{export:?}"
     );
-    assert!(!fixture.0.join("out").exists());
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
 }
 
 #[cfg(unix)]
@@ -3257,12 +4162,38 @@ fn task_run_rejects_missing_or_empty_saved_program_before_appending_arguments() 
 }
 
 #[test]
+fn f02_proxy_relative_runtime_keeps_first_global_schema() {
+    let fixture = Fixture::new();
+    fixture.run_expect_code(
+        &[
+            "--config-dir",
+            "relative",
+            "env",
+            "proxy",
+            "install",
+            "rustc",
+            "--with",
+            "RUST_LOG",
+        ],
+        0,
+    );
+    let text = fs::read_to_string(fixture.0.join("relative/config.toml")).unwrap();
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(i64::from(cli::config::CURRENT_RUNTIME_SCHEMA_VERSION))
+    );
+    assert!(!fixture.0.join("state/config.toml").exists());
+}
+
+#[test]
 fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change() {
     let fixture = Fixture::new();
     let work = fixture.0.join("work");
     fs::create_dir(&work).unwrap();
 
     for (state, marker) in [("state", "outer"), ("work/state", "work")] {
+        fixture.cache_stable_version(state);
         #[cfg(windows)]
         let probe = ["cmd.exe", "/d", "/c", &format!("echo {marker}& cd")];
         #[cfg(not(windows))]
@@ -3297,14 +4228,232 @@ fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change(
         ],
         0,
     );
-    let nested = fixture.run_expect_code(&["--config-dir", "state", "run", "wrapper"], 0);
-    let mut lines = std::str::from_utf8(&nested.stdout).unwrap().lines();
-    assert_eq!(lines.next(), Some("outer"));
+    for (env, flags) in [
+        ("work/state", &["--config-dir", "state"][..]),
+        ("state", &[]),
+    ] {
+        let nested = fixture
+            .command()
+            .env("SHINE_CONFIG_DIR", env)
+            .args(flags)
+            .args(["run", "wrapper"])
+            .output()
+            .unwrap();
+        assert!(nested.status.success(), "{nested:?}");
+        let mut lines = std::str::from_utf8(&nested.stdout).unwrap().lines();
+        assert_eq!(lines.next(), Some("outer"));
+        assert_eq!(
+            fs::canonicalize(lines.next().unwrap()).unwrap(),
+            fs::canonicalize(&work).unwrap()
+        );
+        assert_eq!(lines.next(), None);
+    }
+}
+
+#[test]
+fn nested_task_keeps_preset_override_but_discovers_project_in_task_cwd() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    for (dir, name) in [("", "outer"), ("work", "inner")] {
+        let root = f.0.join(dir);
+        let category = root.join("source/app").join(name);
+        fs::create_dir_all(&category).unwrap();
+        fs::write(category.join("config"), name).unwrap();
+        fs::write(
+            root.join("shine.config.toml"),
+            format!("[env]\nWHERE='{name}'\n"),
+        )
+        .unwrap();
+    }
+    let run = |name: &str, args: &[&str]| {
+        let saved = f
+            .command()
+            .args([
+                "task",
+                "save",
+                name,
+                "--cwd",
+                "work",
+                "--",
+                env!("CARGO_BIN_EXE_shine"),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(saved.status.success(), "{saved:?}");
+        let output = f
+            .command()
+            .env("SHINE_PRESETS", "source")
+            .env("NO_COLOR", "1")
+            .args(["run", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let list = run("list-source", &["app", "list"]);
+    let mut categories = list.lines().map(str::trim);
+    assert!(categories.clone().any(|s| s == "outer"), "{list}");
+    assert!(!categories.any(|s| s == "inner"), "{list}");
     assert_eq!(
-        fs::canonicalize(lines.next().unwrap()).unwrap(),
-        fs::canonicalize(work).unwrap()
+        run("read-project", &["env", "get", "WHERE"]).trim(),
+        "inner"
     );
-    assert_eq!(lines.next(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn dot_preset_override_preserves_whitespace_in_the_calling_directory() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let cwd = f.0.join("project ");
+    for (dir, name) in [("project ", "selected"), ("project", "neighbor")] {
+        let category = f.0.join(dir).join("app").join(name);
+        fs::create_dir_all(&category).unwrap();
+        fs::write(category.join("config"), name).unwrap();
+    }
+    fs::write(cwd.join("shine.config.toml"), "").unwrap();
+    fs::create_dir(cwd.join("child")).unwrap();
+    let saved = f
+        .command()
+        .current_dir(&cwd)
+        .args([
+            "task",
+            "save",
+            "nested",
+            "--cwd",
+            "child",
+            "--",
+            env!("CARGO_BIN_EXE_shine"),
+            "app",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    for value in [".", "./", " . "] {
+        let command = || {
+            let mut cmd = f.command();
+            cmd.current_dir(&cwd)
+                .env("SHINE_PRESETS", value)
+                .env("NO_COLOR", "1");
+            cmd
+        };
+        for args in [["app", "list"], ["run", "nested"]] {
+            let out = command().args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let list = String::from_utf8(out.stdout).unwrap();
+            assert!(list.lines().any(|line| line.trim() == "selected"), "{list}");
+            assert!(!list.contains("neighbor"), "{list}");
+        }
+        let names = complete_command(&mut command(), &["app", "info", ""]);
+        assert!(names.iter().any(|n| n == "selected"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "neighbor"), "{names:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tilde_overrides_reject_lossy_home_only_when_expanded() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    let home = f.0.join(std::ffi::OsStr::from_bytes(b"home-\xff"));
+    for registry in ["state", "home-\u{fffd}/selected"] {
+        f.cache_stable_version(registry);
+        fs::write(
+            f.0.join(registry).join("tasks.toml"),
+            "[tasks.demo]\ncommand=['echo']\n",
+        )
+        .unwrap();
+    }
+    let command = || {
+        let mut cmd = f.command();
+        cmd.env_remove("SUDO_USER").env("HOME", &home);
+        cmd
+    };
+    for key in ["--config-dir", "SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+        let mut cmd = command();
+        let mut words = Vec::new();
+        if key == "--config-dir" {
+            words.extend([key, "~/selected"]);
+        } else {
+            cmd.env(key, "~/selected");
+        }
+        words.extend(["task", "info", ""]);
+        let names = complete_command(&mut cmd, &words);
+        assert!(!names.iter().any(|n| n == "demo"), "{key}: {names:?}");
+        let mut cmd = command();
+        if key != "--config-dir" {
+            cmd.env(key, "~/selected");
+        }
+        *words.last_mut().unwrap() = "demo";
+        let out = cmd.args(&words).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{key}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(key),
+            "{out:?}"
+        );
+    }
+    for value in ["state", f.0.join("state").to_str().unwrap()] {
+        let out = command()
+            .env("SHINE_CONFIG_DIR", value)
+            .args(["task", "info", "demo"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_path_overrides_never_fall_back_to_another_registry_or_source() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    for key in ["SHINE_CONFIG_DIR", "SHINE_PRESETS"] {
+        let out = f
+            .command()
+            .env(key, std::ffi::OsStr::from_bytes(b"bad-\xff"))
+            .args(["app", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(key),
+            "{out:?}"
+        );
+        assert!(!f.0.join("home/.shine").exists());
+        assert!(!f.0.join("state").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn default_registry_aliases_preserve_task_identity_without_initializing_presets() {
+    let f = Fixture::new();
+    let state = f.0.join("home/.shine");
+    f.cache_stable_version("home/.shine");
+    std::os::unix::fs::symlink(&state, f.0.join("alias")).unwrap();
+    fs::write(state.join("tasks.toml"), "[tasks.demo]\ncommand=['echo']\n").unwrap();
+    for (env, args) in [
+        (None, &[][..]),
+        (Some("alias"), &[]),
+        (Some("other"), &["--config-dir", "~/.shine"]),
+    ] {
+        let mut cmd = f.command();
+        cmd.env_remove("SUDO_USER").env_remove("SHINE_CONFIG_DIR");
+        if let Some(env) = env {
+            cmd.env("SHINE_CONFIG_DIR", env);
+        }
+        let out = cmd
+            .args(args)
+            .args(["task", "info", "demo"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(!state.join("presets").exists());
+    assert!(!state.join("config.toml").exists());
+    assert!(!f.0.join("other").exists());
 }
 
 #[test]
@@ -3389,6 +4538,7 @@ fn state_migration_rejects_invalid_documents_before_cleanup_or_writes() {
         ] {
             for dry_run in [false, true] {
                 let fixture = display_path_fixture();
+                fixture.init_migration_files();
                 let state = fixture.0.join("state");
                 fs::create_dir(&state).unwrap();
                 let config = state.join("config.toml");
@@ -3437,7 +4587,7 @@ fn state_migration_accepts_workspace_without_encryption_settings() {
         "version=2\n[env.encryption]\n",
         "version=2\nenv={ encryption={} }\n",
     ] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::for_migration();
         let state = fixture.0.join("state");
         fs::create_dir(&state).unwrap();
         let original = b"schema_version=2\nlast_cleared_schema_version=2\n";
@@ -4444,6 +5594,15 @@ async fn preset_trust_requires_complete_current_os_requirements_before_granting(
 }
 
 #[test]
+fn trust_list_is_read_only_even_under_a_broken_project() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("shine.config.toml")).unwrap();
+    let output = f.run_expect_code(&["trust", "list"], 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No external-code trust grants"));
+    assert!(!f.0.join("state").exists());
+}
+
+#[test]
 fn trust_list_and_revoke_escape_display_without_changing_stored_target_identity() {
     use shine_core::plan::{PermissionSetV1, SnapshotDigestV1};
     use shine_core::trust::{
@@ -4453,6 +5612,8 @@ fn trust_list_and_revoke_escape_display_without_changing_stored_target_identity(
     let state = fixture.0.join("state");
     fs::create_dir_all(state.join("presets")).unwrap();
     fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
+    fs::write(state.join("shine.env.toml"), "INVALID = [").unwrap();
+    fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
     let target = "app/demo\x1b[31m\nFORGED";
     let requirement = TrustRequirementV1 {
         target: target.into(),
@@ -4888,6 +6049,315 @@ fn pack_fixture_with_app_source(source: &str) -> Fixture {
 }
 
 #[test]
+fn inactive_mirror_rejects_early_scaffolds_without_loading_configuration() {
+    let mut escaped = Vec::new();
+    for args in [
+        &["init", "--yes"][..],
+        &["preset", "new", "app"],
+        &["preset", "new", "sys", "--force"],
+        &["preset", "new", "shell"],
+        &["preset", "copy", "shell/proxy", "--force"],
+    ] {
+        let f = Fixture::new();
+        let state = f.0.join("selected");
+        let project = state.join("overlay/sub");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(state.join("config.toml"), "bad=[").unwrap();
+        let before = upgrade_tree_state(&state);
+        let output = f
+            .command()
+            .current_dir(&project)
+            .arg("--config-dir")
+            .arg(&state)
+            .args(args)
+            .output()
+            .unwrap();
+        if output.status.success()
+            || upgrade_tree_state(&state) != before
+            || !String::from_utf8_lossy(&output.stderr).contains("read-only")
+        {
+            escaped.push((args, output));
+        }
+        assert!(!f.0.join("state").exists());
+    }
+    assert!(escaped.is_empty(), "{escaped:?}");
+}
+
+fn assert_pack_preserves_lock(f: &Fixture, declared: &str, physical: &str, relative: &str) {
+    let path = f.0.join(physical).join(relative);
+    let held = fs::File::create_new(&path).unwrap();
+    held.try_lock().unwrap();
+    for parent in [declared, physical] {
+        let target = format!("{parent}/{relative}");
+        let out = f
+            .run_without_sudo_user(&["preset", "pack", "app/demo", "--output", &target, "--force"]);
+        let probe = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "{target} replaced the held lock"
+        );
+        assert!(!out.status.success(), "{out:?}");
+    }
+    drop(held);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}
+
+#[test]
+fn f16_review_maintenance_alias_keeps_the_held_lock_identity() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let state = f.0.join("state");
+    let physical = f.0.join("outside");
+    let scope = "a".repeat(64);
+    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(physical.join(&scope)).unwrap();
+    mirror_directory_link(&physical, &state.join("maintenance"));
+    for name in ["state.lock", "worker.lock"] {
+        assert_pack_preserves_lock(
+            &f,
+            "state/maintenance",
+            "outside",
+            &format!("{scope}/{name}"),
+        );
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "outside/custom.lock",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn f16_account_lock_survives_force_pack_through_its_physical_parent() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let account = f.0.join("account-state");
+    fs::create_dir(&account).unwrap();
+    mirror_directory_link(&account, &f.0.join("home/.shine"));
+    assert_pack_preserves_lock(&f, "home/.shine", "account-state", "sys-profile.lock");
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "other/sys-profile.lock",
+        ],
+        0,
+    );
+    assert!(f.0.join("other/sys-profile.lock").is_file());
+}
+
+#[test]
+fn f16_account_missing_directories_cannot_be_claimed_as_files() {
+    let f = pack_fixture_with_app_source("config.toml");
+    for path in ["home/.shine/profile", "home/.shine"] {
+        let out = f.run_without_sudo_user(&["preset", "pack", "app/demo", "--output", path]);
+        assert!(!out.status.success(), "{path} claimed as a file");
+        assert!(!f.0.join("home/.shine").exists());
+    }
+}
+
+#[test]
+fn f16_account_directory_links_cannot_be_replaced_by_force_pack() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let account = f.0.join("account-state");
+    let profile = f.0.join("profile-store");
+    fs::create_dir(&account).unwrap();
+    fs::create_dir(&profile).unwrap();
+    mirror_directory_link(&account, &f.0.join("home/.shine"));
+    mirror_directory_link(&profile, &account.join("profile"));
+    let owner = "ubuntu-sys.owner.json";
+    fs::write(profile.join(owner), b"keep").unwrap();
+    for path in [
+        "home/.shine/profile",
+        "account-state/profile",
+        "home/.shine",
+    ] {
+        let out =
+            f.run_without_sudo_user(&["preset", "pack", "app/demo", "--output", path, "--force"]);
+        assert!(!out.status.success(), "{path} link replaced");
+        assert_eq!(
+            fs::read(f.0.join("home/.shine/profile").join(owner)).unwrap(),
+            b"keep"
+        );
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "home/.shine/profile/custom.json",
+        ],
+        0,
+    );
+    assert!(profile.join("custom.json").is_file());
+}
+
+#[test]
+fn f16_review_account_profile_owners_are_reserved_across_runtimes() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let home = f.0.join("home/.shine");
+    let profile = f.0.join("profile-store");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&profile).unwrap();
+    mirror_directory_link(&profile, &home.join("profile"));
+    for os in ["macos", "ubuntu", "arch", "windows"] {
+        let name = format!("{os}-sys.owner.json");
+        let path = profile.join(&name);
+        for existing in [false, true] {
+            if existing {
+                fs::write(&path, b"owner").unwrap();
+            }
+            for (mut command, parent) in [
+                (f.command(), "home/.shine/profile"),
+                (f.implicit_home(), "profile-store"),
+                (f.command(), "profile-store"),
+            ] {
+                let target = format!("{parent}/{name}");
+                let out = command
+                    .env_remove("SUDO_USER")
+                    .args(["preset", "pack", "app/demo", "--output", &target, "--force"])
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success(), "{target} was writable");
+                assert_eq!(fs::read(&path).ok(), existing.then(|| b"owner".to_vec()));
+            }
+        }
+        f.run_expect_code(&["preset", "pack", "app/demo", "--output", &name], 0);
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "app/demo",
+            "--output",
+            "profile-store/custom.json",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn f16_pack_checks_resolved_control_paths_without_loading_settings() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "bad=[").unwrap();
+    mirror_directory_link(&state, &f.0.join("alias"));
+    let before = upgrade_tree_state(&state);
+    for target in [
+        "alias/missing/../config-write.lock",
+        "state/config-write.lock/../other",
+        "alias/trust.lock",
+        "alias/maintenance/test/state.lock",
+        ".shine.config.toml.shine.lock",
+        "project/.shine.env.toml.shine.lock",
+        ".shine-seal.lock",
+        "shine-admin.lockfile",
+        ".shine/sys-profile.lock",
+        &format!("shine-file-group-locks-123/{}", "a".repeat(64)),
+        #[cfg(any(windows, target_os = "macos"))]
+        "alias/CONFIG-WRITE.LOCK",
+        #[cfg(windows)]
+        "alias/config-write.lock.",
+        #[cfg(windows)]
+        "alias/config-write.lock:stream",
+    ] {
+        let out = f.run_expect_code(
+            &[
+                "preset", "pack", "app/demo", "--output", target, "--force", "--format", "json",
+            ],
+            1,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["diagnostics"][0], "output_write_failed");
+        assert_eq!(upgrade_tree_state(&state), before);
+    }
+    for target in ["alias/custom.lock", "config-write.lock"] {
+        f.run_expect_code(&["preset", "pack", "app/demo", "--output", target], 0);
+        assert!(f.0.join(target).is_file());
+    }
+}
+
+#[test]
+fn inactive_mirror_rejects_pack_destinations_and_allows_reading_sources() {
+    let f = pack_fixture_with_app_source("config.toml");
+    let state = f.0.join("state");
+    fs::create_dir_all(state.join("overlay")).unwrap();
+    fs::write(state.join("config.toml"), "bad=[").unwrap();
+    fs::rename(f.0.join("app"), state.join("overlay/app")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(state.join("overlay"), f.0.join("alias")).unwrap();
+    let before = upgrade_tree_state(&state);
+    for output in [
+        "state/overlay/missing/demo.tar.gz",
+        "state/.shine-overlay-clone-pending/demo.tar.gz",
+        #[cfg(unix)]
+        "alias/app/../missing/demo.tar.gz",
+    ] {
+        let out = f.run_expect_code(
+            &[
+                "preset",
+                "pack",
+                "state/overlay/app/demo",
+                "--output",
+                output,
+                "--force",
+                "--format",
+                "json",
+            ],
+            1,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["diagnostics"][0], "managed_overlay_read_only");
+        assert_eq!(upgrade_tree_state(&state), before);
+    }
+    f.run_expect_code(
+        &[
+            "preset",
+            "pack",
+            "state/overlay/app/demo",
+            "--output",
+            "demo.tar.gz",
+        ],
+        0,
+    );
+    assert!(f.0.join("demo.tar.gz").is_file());
+    assert_eq!(upgrade_tree_state(&state), before);
+    #[cfg(unix)]
+    {
+        fs::rename(state.join("overlay"), f.0.join("source")).unwrap();
+        std::os::unix::fs::symlink("missing", state.join("overlay")).unwrap();
+        let output = f.run_expect_code(
+            &[
+                "preset",
+                "pack",
+                "source/app/demo",
+                "--output",
+                "state/missing/out.tar.gz",
+            ],
+            1,
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("managed_overlay_read_only"));
+        assert!(!state.join("missing").exists());
+    }
+}
+
+#[test]
 fn preset_pack_refuses_manifest_referencing_excluded_fixture() {
     let fixture = pack_fixture_with_app_source("shine.test.toml");
     fixture.run_expect_code(&["preset", "validate", "app/demo"], 0);
@@ -5228,10 +6698,10 @@ fn preset_pull_preserves_selected_path_and_exit_contract() {
             ),
         )
         .unwrap();
-        // SHINE_CONFIG_DIR selects state/presets before SHINE_PRESETS in global mode.
+        // The implicit base aliases the selected manual overlay.
         std::os::unix::fs::symlink(&selected, state.join("presets")).unwrap();
         fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
         let pull = || fixture.run_no_color(&["preset", "pull"]);
@@ -5286,7 +6756,7 @@ fn shell_query_fixture() -> Fixture {
     fs::write(category.join("hello.sh"), "# Hello from good\n").unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     fixture
@@ -5332,17 +6802,21 @@ fn complete_words(fixture: &Fixture, words: &[&str]) -> Vec<String> {
 }
 
 fn complete_words_in(fixture: &Fixture, cwd: &std::path::Path, words: &[&str]) -> Vec<String> {
-    let output = fixture
-        .command()
-        .current_dir(cwd)
-        .env("SHELL", "zsh")
+    complete_command(fixture.command().current_dir(cwd), words)
+}
+
+fn prepare_completion(cmd: &mut Command, words: &[impl AsRef<std::ffi::OsStr>]) {
+    cmd.env("SHELL", "zsh")
         .env("COMPLETE", "bash")
         .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
         .env("_CLAP_IFS", "\n")
         .args(["--", "shine"])
-        .args(words)
-        .output()
-        .unwrap();
+        .args(words);
+}
+
+fn complete_command(cmd: &mut Command, words: &[impl AsRef<std::ffi::OsStr>]) -> Vec<String> {
+    prepare_completion(cmd, words);
+    let output = cmd.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout)
         .unwrap()
@@ -5391,6 +6865,345 @@ fn file_group_completion_discovers_nearest_workspace_from_subdirectory() {
     fs::create_dir(&child).unwrap();
     let words = ["env", "run", "--file-group", ""];
     assert_eq!(complete_words_in(&fixture, &child, &words), ["localonly"]);
+}
+
+#[test]
+fn invalid_nearest_workspace_never_selects_parent_for_completion_or_migration() {
+    let f = workspace_completion_fixture();
+    let child = f.0.join("subdir");
+    fs::create_dir(&child).unwrap();
+    let nearest = child.join("shine.workspace.toml");
+    let check = || {
+        let before = upgrade_tree_state(&f.0);
+        let words = ["env", "run", "--file-group", ""];
+        assert!(complete_words_in(&f, &child, &words).is_empty());
+        let result = f
+            .command()
+            .current_dir(&child)
+            .args(["state", "migrate", "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("shine.workspace.toml"));
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    };
+    fs::create_dir(&nearest).unwrap();
+    check();
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&nearest).unwrap();
+        std::os::unix::fs::symlink("missing", &nearest).unwrap();
+        check();
+    }
+}
+
+#[test]
+fn registry_only_commands_do_not_consult_runtime_schema() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    fs::write(f.0.join("state/config.toml"), "schema_version=0").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    let warning = "Runtime config schema is behind";
+    let list = f.run_expect_code(&["list"], 0);
+    assert!(String::from_utf8_lossy(&list.stderr).contains(warning));
+    for args in [
+        &["task", "list"][..],
+        &[
+            "env",
+            "run",
+            "--no-workspace",
+            "--",
+            env!("CARGO_BIN_EXE_shine"),
+            "--version",
+        ],
+    ] {
+        let out = f.run_expect_code(args, 0);
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains(warning),
+            "{out:?}"
+        );
+    }
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[test]
+fn workspace_previews_and_plain_exports_do_not_consume_project_env() {
+    let f = Fixture::new();
+    fs::write(f.0.join("shine.config.toml"), "PRIVATE_CANARY=[").unwrap();
+    fs::write(f.0.join("shine.env.toml"), "SIDECAR_CANARY=[").unwrap();
+    fs::write(f.0.join("shine.workspace.toml"), "version=3\n[env]\ndefault_mode='dev'\nfiles=['source.toml']\n[[file_groups.demo.files]]\nsource='file.enc'\ntarget='file'\n").unwrap();
+    fs::write(
+        f.0.join("source.toml"),
+        "version=1\n[plain]\nPUBLIC='from_workspace'\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("file.enc"), "fake").unwrap();
+    let export = [
+        "env",
+        "workspace",
+        "export",
+        "--format",
+        "dotenv",
+        "--mode",
+        "dev",
+        "--output",
+        "out.env",
+    ];
+    let before = upgrade_tree_state(&f.0);
+    for args in [
+        &[&export[..], &["--dry-run", "--include-secrets"]].concat()[..],
+        &[
+            "env",
+            "workspace",
+            "export",
+            "--format",
+            "files",
+            "--file-group",
+            "demo",
+            "--mode",
+            "dev",
+            "--dry-run",
+        ],
+        &[
+            "env",
+            "run",
+            "--file-group",
+            "demo",
+            "--dry-run",
+            "--",
+            "never-run",
+        ],
+    ] {
+        let out = f.run_expect_code(args, 0);
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
+    let out = f.run_expect_code(&[&export[..], &["--include-secrets"]].concat(), 1);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("CANARY"));
+    assert_eq!(upgrade_tree_state(&f.0), before);
+    f.run_expect_code(&export, 0);
+    assert!(
+        fs::read_to_string(f.0.join("out.env"))
+            .unwrap()
+            .contains("from_workspace")
+    );
+    fs::remove_file(f.0.join("file.enc")).unwrap();
+    fs::write(f.0.join("file"), "private").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    f.run_expect_code(
+        &["env", "secret", "seal", "--file-group", "demo", "--dry-run"],
+        0,
+    );
+    assert_eq!(upgrade_tree_state(&f.0), before);
+    fs::write(f.0.join("shine.config.toml"), "[env]\n").unwrap();
+    let exe = env!("CARGO_BIN_EXE_shine");
+    f.run_expect_code(&["env", "run", "--", exe, "--version"], 0);
+    let out = f.run_expect_code(
+        &["env", "run", "--with", "PUBLIC", "--", exe, "--version"],
+        1,
+    );
+    assert!(out.stdout.is_empty() && !String::from_utf8_lossy(&out.stderr).contains("CANARY"));
+    assert!(!f.0.join("state").exists());
+}
+
+#[test]
+fn invalid_managed_overlay_stops_source_discovery_but_not_receipt_completion() {
+    let f = shell_query_fixture();
+    let state = f.0.join("state");
+    fs::create_dir_all(state.join("presets/app/base")).unwrap();
+    write_shell_query_receipts(&f, &[("retired", "old")]);
+    fs::write(
+        state.join("app-manifest.toml"),
+        "[[entries]]\nsource='app/old-app/config.txt'\n",
+    )
+    .unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_git='fixture'\n",
+    )
+    .unwrap();
+    let words = ["app", "install", "b"];
+    assert_eq!(complete_words(&f, &words), ["base"]);
+    let mirror = state.join("overlay");
+    let check = || {
+        let before = upgrade_tree_state(&f.0);
+        assert!(complete_words(&f, &words).is_empty());
+        assert!(complete_words(&f, &["app", "install", "fore"]).is_empty());
+        let output = f.run_expect_code(&["preset", "migrate", "--dry-run"], 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("managed overlay"),
+            "{output:?}"
+        );
+        for verb in ["update", "upgrade", "uninstall"] {
+            assert_eq!(
+                complete_words(&f, &[verb, "shell/"]),
+                ["shell/retired", "shell/retired/old"]
+            );
+        }
+        assert_eq!(
+            complete_words(&f, &["shell", "uninstall", "ret"]),
+            ["retired", "retired/old"]
+        );
+        assert_eq!(complete_words(&f, &["uninstall", "app/"]), ["app/old-app"]);
+        assert_eq!(
+            complete_words(&f, &["app", "uninstall", "old"]),
+            ["old-app"]
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    };
+    fs::write(&mirror, "unrelated").unwrap();
+    check();
+    #[cfg(unix)]
+    {
+        fs::remove_file(&mirror).unwrap();
+        fs::create_dir_all(f.0.join("other/app/foreign")).unwrap();
+        std::os::unix::fs::symlink("../other", &mirror).unwrap();
+        check();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn completion_keeps_receipts_without_falling_back_through_an_unreadable_overlay() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = shell_query_fixture();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    fs::create_dir_all(state.join("presets/app/base")).unwrap();
+    fs::create_dir_all(mirror.join("app/new")).unwrap();
+    fs::create_dir_all(mirror.join("shell/good")).unwrap();
+    fs::write(
+        mirror.join("shell/good/shine.toml"),
+        "[[files]]\nsource='hello.sh'\ntarget='replacement'\n",
+    )
+    .unwrap();
+    fs::write(state.join("config.toml"), "presets_overlay_git='fixture'\n").unwrap();
+    fs::write(
+        state.join("app-manifest.toml"),
+        "[[entries]]\nsource='app/old/config.txt'\n",
+    )
+    .unwrap();
+    write_shell_query_receipts(&f, &[("old", "tool")]);
+    let before = upgrade_tree_state(&f.0);
+    assert_eq!(
+        complete_words(&f, &["install", "app/"]),
+        ["app/base", "app/new"]
+    );
+    assert_eq!(
+        complete_words(&f, &["install", "shell/good/"]),
+        ["shell/good/replacement"]
+    );
+    for (domain, expected) in [("app", &["old"][..]), ("shell", &["old", "old/tool"][..])] {
+        let prefix = format!("{domain}/");
+        for (path, mode) in [
+            (mirror.clone(), 0o000),
+            (mirror.clone(), 0o111),
+            (mirror.join(domain), 0o000),
+        ] {
+            let permissions = fs::metadata(&path).unwrap().permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let [install, uninstall, available, mixed] = [
+                &["install", &prefix][..],
+                &["uninstall", &prefix][..],
+                &[domain, "install", ""],
+                &[domain, "uninstall", ""],
+            ]
+            .map(|words| {
+                let mut names = complete_words(&f, words);
+                names.retain(|name| !name.starts_with('-'));
+                names
+            });
+            fs::set_permissions(&path, permissions).unwrap();
+            assert!(install.is_empty(), "{path:?} {mode:o}: {install:?}");
+            assert!(available.is_empty(), "{path:?} {mode:o}: {available:?}");
+            assert_eq!(
+                uninstall,
+                expected
+                    .iter()
+                    .map(|s| format!("{prefix}{s}"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(mixed, expected);
+        }
+    }
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_omits_shadowed_metadata_when_overlay_lookup_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let app = app_capability_completion_fixture();
+    let (sys, os) = sys_shell_selection_fixture().await;
+    let state = sys.0.join("state");
+    fs::write(state.join("config.toml"), "presets_overlay_git='fixture'\n").unwrap();
+    let sys_dir = state.join("overlay/sys").join(os);
+    fs::create_dir_all(&sys_dir).unwrap();
+    for (f, path, words, base) in [
+        (&sys, sys_dir, ["sys", "apply", "man"], "managed"),
+        (
+            &app,
+            app.0.join("state/overlay/app/demo"),
+            ["app", "refresh", "de"],
+            "demo",
+        ),
+    ] {
+        assert_eq!(complete_words(f, &words), [base]);
+        fs::write(path.join("shine.toml"), "metadata_schema_version=2\n").unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let names = complete_words(f, &words);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(names.is_empty(), "{words:?}: {names:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_skips_fifo_receipts_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    for (domain, words, expected) in [
+        ("app", &["uninstall", "old"][..], "old-shell"),
+        ("shell", &["uninstall", "old"][..], "old-app"),
+        ("sys", &["sys", "uninstall", "old"][..], ""),
+    ] {
+        let f = shell_query_fixture();
+        let state = f.0.join("state");
+        if domain == "app" {
+            write_shell_query_receipts(&f, &[("old-shell", "tool")]);
+        } else if domain == "shell" {
+            fs::write(
+                state.join("app-manifest.toml"),
+                "[[entries]]\nsource='app/old-app/config.txt'\n",
+            )
+            .unwrap();
+        }
+        let path = state.join(format!("{domain}-manifest.toml"));
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the fixture owns the NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let before = upgrade_tree_state(&f.0);
+        let mut cmd = f.command();
+        prepare_completion(&mut cmd, words);
+        let mut cmd = tokio::process::Command::from(cmd);
+        cmd.kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .unwrap_or_else(|_| panic!("completion waited for a writer on {path:?}"))
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
 }
 
 #[test]
@@ -5555,6 +7368,34 @@ fn shell_query_resolves_unique_available_shorthand() {
 }
 
 #[test]
+#[cfg(unix)]
+fn completion_never_uses_the_environment_for_an_invalid_config_dir_operand() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("state")).unwrap();
+    fs::write(
+        f.0.join("state/tasks.toml"),
+        "[tasks.fallback]\ncommand=['echo']\n",
+    )
+    .unwrap();
+    let bad = OsStr::from_bytes(b"bad-\xff");
+    for mut words in [
+        vec![OsStr::new("--config-dir"), bad],
+        vec![OsStr::from_bytes(b"--config-dir=bad-\xff")],
+    ] {
+        words.extend(["task", "info", ""].map(OsStr::new));
+        let names = complete_command(&mut f.command(), &words);
+        assert!(!names.iter().any(|n| n == "fallback"), "{names:?}");
+    }
+    let names = complete_command(
+        f.command().env("SHINE_CONFIG_DIR", bad),
+        &["--config-dir=state", "task", "info", ""],
+    );
+    assert!(names.iter().any(|n| n == "fallback"), "{names:?}");
+}
+
+#[test]
 fn shell_query_completion_honors_explicit_config_dir() {
     let fixture = Fixture::new();
     for dir in ["state", "other state"] {
@@ -5688,6 +7529,12 @@ fn uninstall_completion_includes_categories_owned_only_by_private_app_receipts()
     assert!(complete(&["app", "install", "retired"]).is_empty());
     assert!(!state.join("app-secret-fingerprint.key").exists());
 
+    fs::write(state.join("config.toml"), "presets_overlay_git='fixture'\n").unwrap();
+    fs::write(state.join("overlay"), "not a checkout").unwrap();
+    assert_eq!(
+        complete(&["app", "uninstall", "retired"]),
+        ["retired-secrets"]
+    );
     fs::set_permissions(&receipt, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(complete(&["app", "uninstall", "retired"]).is_empty());
 }
@@ -5777,7 +7624,7 @@ fn external_overlay_completion_matches_catalog_without_loading_trust_or_writing_
     // Keep the catalog comparison offline; completion itself must not recreate this cache.
     let cache = state.join("update-check.json");
     fs::write(&cache, serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let catalog = fixture.run_no_color(&["shell", "list"]);
@@ -6143,6 +7990,7 @@ fn preset_lint_summarizes_only_advisory_analysis_without_changing_json_or_exits(
 
 fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
     let f = Fixture::new();
+    f.cache_stable_version("state");
     for os in ["macos", "windows", "ubuntu"] {
         let dir = f.0.join("state/presets/sys").join(os);
         fs::create_dir_all(&dir).unwrap();
@@ -6426,7 +8274,7 @@ target = "~/.config/plain.txt"
     }
     fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     fixture
@@ -8070,7 +9918,7 @@ fn dotenv_import_ignores_unrelated_project_config() {
         );
         assert!(!fixture.0.join("state").exists());
     }
-    let export = fixture.run_expect_code(
+    fixture.run_expect_code(
         &[
             "env",
             "workspace",
@@ -8082,13 +9930,21 @@ fn dotenv_import_ignores_unrelated_project_config() {
             "--output",
             "out.env",
         ],
-        1,
+        0,
     );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("out.env")).unwrap(),
+        "SERVICE=\"imported\"\n"
+    );
+    // Workspace export only consumes the imported sources. A direct Env read
+    // still needs the damaged project sidecar and must not return a value.
+    let lookup = fixture.run_expect_code(&["env", "get", "SERVICE"], 1);
+    assert!(lookup.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&export.stderr).contains("shine.env.toml"),
-        "{export:?}"
+        String::from_utf8_lossy(&lookup.stderr).contains("shine.env.toml"),
+        "{lookup:?}"
     );
-    assert!(!fixture.0.join("out.env").exists());
+    assert!(!fixture.0.join("state").exists());
 }
 
 #[cfg(unix)]
@@ -8174,6 +10030,166 @@ fn dotenv_import_force_reports_writes_and_preserves_preview_and_conflict_boundar
     assert!(!fixture.0.join("state").exists());
 }
 
+#[test]
+fn f18_recovery_does_not_echo_damaged_journal_contents() {
+    for (command, journal, bytes) in [
+        (
+            "app",
+            "app-operation-journal.toml",
+            "PRIVATE_CANARY = [bad]",
+        ),
+        (
+            "shell",
+            "shell-operation-journal.toml",
+            "PRIVATE_CANARY = [bad]",
+        ),
+        (
+            "sys",
+            "sys-operation-journal.toml",
+            "PRIVATE_CANARY = [bad]",
+        ),
+    ] {
+        let f = Fixture::new();
+        let root = f.0.join("state");
+        fs::create_dir(&root).unwrap();
+        let path = root.join(journal);
+        fs::write(&path, bytes).unwrap();
+        let output = f.run_expect_code(&[command, "recover", "--yes"], 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("operation journal") && !error.contains("PRIVATE_CANARY"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn recovery_requires_the_selected_journal_even_in_a_broken_project() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("shine.config.toml")).unwrap();
+    for (command, domain) in [("app", "App"), ("shell", "Shell"), ("sys", "Sys")] {
+        let output = fixture.run_expect_code(&[command, "recover", "--yes"], 1);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            text.contains(&format!("no interrupted {domain} operation")),
+            "{output:?}"
+        );
+        assert!(!fixture.0.join("state").exists());
+    }
+}
+
+#[test]
+fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_project() {
+    use shine_core::action::{
+        ActionIrV1, DeclarativeActionV1, ManagedFileCreationWithBackupSpecV1,
+    };
+    use shine_core::install::{backup_path, hash_content};
+
+    for domain in ["app", "sys"] {
+        let fixture = Fixture::new();
+        let state = fixture.0.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
+        fs::write(fixture.0.join("shine.env.toml"), "[broken").unwrap();
+        let destination = fixture.0.join("home/managed");
+        let backup = backup_path(&destination);
+        let original = b"original user file";
+        let published = b"new content\n";
+        fs::write(&destination, published).unwrap();
+        fs::write(&backup, original).unwrap();
+        let ir = ActionIrV1::new(
+            "restore-backup",
+            vec![DeclarativeActionV1::create_managed_file_with_backup(
+                "copy",
+                format!("{domain}/demo"),
+                "file",
+                ManagedFileCreationWithBackupSpecV1 {
+                    destination: destination.clone(),
+                    backup: backup.clone(),
+                    original_hash: hash_content(original),
+                    desired_hash: hash_content(published),
+                    requires_admin: false,
+                },
+            )],
+        );
+        ir.validate().unwrap();
+        let mut journal = serde_json::json!({
+            "schema_version": 1, "action_ir": ir,
+            "approval": { "schema_version": shine_core::plan::PLAN_APPROVAL_SCHEMA_VERSION,
+                "plan_fingerprint": "0".repeat(64), "approved_permissions": [] },
+        });
+        if domain == "app" {
+            journal["schema_version"] = 2.into();
+            journal["actions"] = serde_json::json!([{"action_id":"copy","state":"applied"}]);
+        } else {
+            journal["state"] = "applied".into();
+            journal["receipt"] = serde_json::json!({"desired": {
+                "os_id":"test", "item_id":"demo", "label":"demo", "status":"installed",
+                "updated_at":"test", "managed":true,
+                "receipt":{"driver":"managed-file","version":1,"destination":destination,
+                    "backup":backup,"content_hash":hash_content(published),"privileged":false}
+            }});
+        }
+        let path = state.join(format!("{domain}-operation-journal.toml"));
+        let bytes = toml::to_string(&journal).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let denied = fixture.run_no_color(&[domain, "recover"]);
+        assert!(
+            !denied.status.success()
+                && String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
+            "{domain}: {denied:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&destination).unwrap(), published);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            let other = fixture.0.join("other");
+            let old = fixture.0.join("old");
+            let held = runtime_swap::duplicate(&state, &other, domain);
+            let refused = during_admin_wait(
+                &fixture,
+                domain,
+                &mut admin_wait_command(&fixture, domain),
+                || {
+                    fs::rename(&state, &old).unwrap();
+                    fs::rename(&other, &state).unwrap();
+                },
+            );
+            assert!(
+                !refused.status.success()
+                    && String::from_utf8_lossy(&refused.stderr).contains("retry"),
+                "{refused:?}"
+            );
+            assert_eq!(runtime_swap::files(&old), runtime_swap::files(&state));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+            assert_eq!(fs::read(&destination).unwrap(), published);
+            assert_eq!(fs::read(&backup).unwrap(), original);
+            drop(held);
+            fs::rename(&state, &other).unwrap();
+            fs::rename(&old, &state).unwrap();
+        }
+        let restored = fixture.run_no_color(&[domain, "recover", "--yes"]);
+        assert!(restored.status.success(), "{domain}: {restored:?}");
+        assert!(
+            String::from_utf8_lossy(&restored.stdout).contains("rolled back 1"),
+            "{restored:?}"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), original);
+        assert!(!path.exists() && !backup.exists());
+        // Replaying the original evidence now finds the already restored state.
+        fs::write(&path, &bytes).unwrap();
+        let retry = fixture.run_expect_code(&[domain, "recover", "--yes"], 0);
+        assert!(
+            String::from_utf8_lossy(&retry.stdout).contains("only the operation journal"),
+            "{retry:?}"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), original);
+        assert!(!path.exists() && !backup.exists());
+    }
+}
+
 #[tokio::test]
 async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing_committed_content()
 {
@@ -8198,6 +10214,8 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         let previous_mode = RealHost.metadata(&rollback).await.unwrap().unix_mode;
         let desired_mode = RealHost.metadata(&destination).await.unwrap().unix_mode;
         let previous = ShellLauncherReceiptV1 {
+            cache_helpers: Default::default(),
+            snapshot_digest: None,
             launcher_format: None,
             launcher_config_dir: None,
             category: "demo".into(),
@@ -8257,6 +10275,9 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         .unwrap();
         let journal_path = state.join("shell-operation-journal.toml");
         fs::write(&journal_path, &journal).unwrap();
+        fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
+        fs::write(state.join("shine.env.toml"), "INVALID = [").unwrap();
+        fs::remove_dir(&presets).unwrap();
         let run = |args: &[&str]| {
             fixture
                 .command()
@@ -8275,6 +10296,7 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         assert_eq!(fs::read_to_string(&journal_path).unwrap(), journal);
         assert_eq!(fs::read(&destination).unwrap(), b"new content\n");
         assert_eq!(fs::read(&rollback).unwrap(), b"old content\n");
+        assert!(!state.join("bin").exists() && !presets.exists());
         let output = run(&["shell", "recover", "--yes"]);
         assert!(output.status.success(), "{output:?}");
         assert!(
@@ -8282,11 +10304,12 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
             "recovery must use the fixture's private operation lock"
         );
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            text.contains("recovered 1 Shell resource action(s), including rollback or cleanup"),
+        assert_eq!(text.contains("rolled back 1"), !committed, "{output:?}");
+        assert_eq!(
+            text.contains("cleanup for 1 committed"),
+            committed,
             "{output:?}"
         );
-        assert!(!text.contains("rolled back"), "{output:?}");
         assert_eq!(
             fs::read(&destination).unwrap(),
             if committed {
@@ -8305,8 +10328,7 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
             let output = run(&["shell", "recover", "--yes"]);
             assert!(output.status.success(), "{output:?}");
             assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .contains("no Shell resource action needed recovery"),
+                String::from_utf8_lossy(&output.stdout).contains("only the operation journal"),
                 "{output:?}"
             );
             assert_eq!(fs::read(&destination).unwrap(), b"new content\n");
@@ -8419,6 +10441,428 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
     let path = preset.join("shine.toml");
     fs::write(&path, metadata).unwrap();
     path
+}
+
+fn stage41_sources(f: &Fixture) -> PathBuf {
+    f.cache_stable_version("state");
+    write_app_fixture(f, "demo", "demo", &["demo.conf"]);
+    let sources = f.0.join("sources");
+    fs::rename(f.0.join("state/presets"), &sources).unwrap();
+    sources
+}
+
+#[test]
+fn stage41_capture_preserves_conflicting_paths_before_opening_payloads() {
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    let overlay = f.0.join("manual");
+    fs::create_dir_all(overlay.join("app")).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=2\npresets_overlay_dir='../manual'\n",
+    )
+    .unwrap();
+    fs::write(overlay.join("app/demo"), "not a directory").unwrap();
+    let install = || f.run_with_presets(&sources, &["install", "app/demo", "--yes"]);
+    let output = install();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("also a directory"),
+        "{output:?}"
+    );
+    #[cfg(unix)]
+    {
+        fs::remove_file(overlay.join("app/demo")).unwrap();
+        fs::write(sources.join(r"app\demo\demo.conf"), "alias").unwrap();
+        let output = install();
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("same logical path"),
+            "{output:?}"
+        );
+    }
+    assert!(!f.0.join("home/demo/demo.conf").exists());
+    assert!(!f.0.join("state/app-manifest.toml").exists());
+}
+
+#[test]
+fn stage41_first_install_does_not_hash_its_own_lifecycle_lock() {
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    let state = sources.join(".state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    let output = f
+        .command()
+        .env("SHINE_PRESETS", &sources)
+        .env("SHINE_CONFIG_DIR", &state)
+        .args(["install", "app/demo", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(state.join("app-lifecycle.lock").exists());
+    assert!(state.join("app-manifest.toml").exists());
+    assert_eq!(
+        fs::read(f.0.join("home/demo/demo.conf")).unwrap(),
+        b"managed"
+    );
+}
+
+#[test]
+fn stage41_batch_accepts_earlier_receipt_updates_inside_the_source_root() {
+    for nested in [false, true] {
+        let f = Fixture::new();
+        let sources = stage41_sources(&f);
+        let state = if nested {
+            sources.join(".state")
+        } else {
+            f.0.join("state")
+        };
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+        for domain in ["app", "shell", "sys"] {
+            fs::write(state.join(format!("{domain}-lifecycle.lock")), "").unwrap();
+        }
+        let run = |args: &[&str]| {
+            f.command()
+                .env("SHINE_PRESETS", &sources)
+                .env("SHINE_CONFIG_DIR", &state)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let install = run(&["install", "app/demo", "--yes"]);
+        assert!(install.status.success(), "{install:?}");
+        let before = fs::read(state.join("app-manifest.toml")).unwrap();
+        fs::write(sources.join("app/demo/demo.conf"), "v2").unwrap();
+        let upgraded = run(&["upgrade", "--yes"]);
+        assert_eq!(fs::read(f.0.join("home/demo/demo.conf")).unwrap(), b"v2");
+        assert_ne!(before, fs::read(state.join("app-manifest.toml")).unwrap());
+        assert!(upgraded.status.success(), "nested={nested}: {upgraded:?}");
+    }
+}
+
+#[test]
+fn stage41_admin_wait_distinguishes_project_files_from_preset_and_overlay_inputs() {
+    for (path, allowed) in [
+        ("shine.config.toml", true),
+        ("shine.env.toml", true),
+        ("other/shine.env.toml", true),
+        ("app/demo/demo.conf", false),
+        ("app/demo/shine.env.toml", false),
+        ("../manual/shine.env.toml", false),
+    ] {
+        stage41_admin_change(path, allowed, |file| {
+            fs::write(
+                file,
+                if path == "shine.config.toml" {
+                    "[broken"
+                } else {
+                    "KEY='PROJECT_VALUE_CANARY'"
+                },
+            )
+            .unwrap();
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage41_unreadable_project_does_not_block_upgrade_compatibility_or_pull() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let upstream = stage41_sources(&f);
+    let git = |args: &[&str]| {
+        let output = f
+            .configure(Command::new("git"))
+            .current_dir(&upstream)
+            .args([
+                "-c",
+                "user.name=Shine Tests",
+                "-c",
+                "user.email=shine@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+    };
+    git(&["init"]);
+    git(&["add", "app"]);
+    git(&["commit", "-m", "initial"]);
+    let sources = f.0.join("checkout");
+    git(&["clone", ".", sources.to_str().unwrap()]);
+    let state = f.0.join("state");
+    fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+    let project = sources.join("shine.config.toml");
+    fs::write(&project, "[broken").unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::read(&project).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let run = |args: &[&str]| {
+        let output = f
+            .command()
+            .current_dir(&sources)
+            .env("SHINE_PRESETS", &sources)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        output
+    };
+    run(&["install", "app/demo", "--yes"]);
+    let before = upgrade_tree_state(&state);
+    let noop = run(&["upgrade", "--yes"]);
+    assert!(String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."));
+    assert_eq!(before, upgrade_tree_state(&state));
+    let file = "app/demo/demo.conf";
+    let dest = f.0.join("home/demo/demo.conf");
+    fs::write(sources.join(file), "targeted").unwrap();
+    run(&["upgrade", "app/demo", "--yes"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"targeted");
+    fs::write(sources.join(file), "managed").unwrap();
+    run(&["upgrade", "--yes"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"managed");
+    fs::write(upstream.join(file), "pulled").unwrap();
+    git(&["commit", "-am", "next"]);
+    // Git still owns the clean-worktree precondition. The synthetic project
+    // is local to this checkout and must stay outside the upstream change.
+    let dirty = f.run_with_presets(&sources, &["upgrade", "--pull", "--yes"]);
+    assert!(
+        !dirty.status.success()
+            && String::from_utf8_lossy(&dirty.stderr).contains("uncommitted changes"),
+        "{dirty:?}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"managed");
+    fs::write(sources.join(".git/info/exclude"), "/shine.config.toml\n").unwrap();
+    run(&["upgrade", "--pull", "--yes"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"pulled");
+    fs::write(
+        sources.join("app/demo/shine.toml"),
+        "dest='~/demo'\n[[files]]\nsource='demo.conf'\n",
+    )
+    .unwrap();
+    let legacy = f.run_with_presets(&sources, &["upgrade", "app/demo", "--yes"]);
+    assert!(
+        !legacy.status.success()
+            && String::from_utf8_lossy(&legacy.stderr).contains("shine preset migrate"),
+        "{legacy:?}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"pulled");
+    let migration = f.run_with_presets(&sources, &["preset", "migrate", "--dry-run"]);
+    assert!(
+        !migration.status.success()
+            && String::from_utf8_lossy(&migration.stderr).contains("shine.config.toml"),
+        "{migration:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stage41_unreadable_project_does_not_block_capture_or_lock_recheck() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let deny_read = |path: PathBuf| {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    };
+    let f = Fixture::new();
+    let sources = stage41_sources(&f);
+    fs::write(f.0.join("state/config.toml"), "schema_version=2\n").unwrap();
+    let project = sources.join("shine.config.toml");
+    fs::write(&project, "[broken").unwrap();
+    deny_read(project);
+    let output = f
+        .command()
+        .current_dir(&sources)
+        .env("SHINE_PRESETS", &sources)
+        .args(["install", "app/demo", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(f.0.join("home/demo/demo.conf")).unwrap(),
+        b"managed"
+    );
+    for (path, allowed) in [
+        ("shine.config.toml", true),
+        ("shine.env.toml", true),
+        ("other/shine.env.toml", true),
+        ("app/demo/demo.conf", false),
+        ("../manual/shine.env.toml", false),
+    ] {
+        stage41_admin_change(path, allowed, |file| {
+            if !file.exists() {
+                fs::write(&file, "KEY='PROJECT_VALUE_CANARY'").unwrap();
+            }
+            deny_read(file);
+        });
+    }
+}
+
+fn admin_wait_command(f: &Fixture, operation: &str) -> Command {
+    let mut child = f.configure(Command::new(std::env::current_exe().unwrap()));
+    child
+        .args([
+            "--exact",
+            "stage41_admin_wait_requires_contention",
+            "--nocapture",
+        ])
+        .env("SHINE_TEST_ADMIN_WAIT", operation);
+    child
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage41_admin_wait_requires_contention() {
+    use clap::Parser;
+    use std::future::poll_fn;
+
+    let Ok(operation) = std::env::var("SHINE_TEST_ADMIN_WAIT") else {
+        // The same dispatch without a blocker must never signal a wait.
+        let f = Fixture::new();
+        let output = stage41_install_command(&f).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!f.0.join("tmp/admin-waiting").exists());
+        assert_eq!(
+            fs::read(f.0.join("home/demo/demo.conf")).unwrap(),
+            b"managed"
+        );
+        return;
+    };
+
+    let tmp = std::env::temp_dir();
+    let root = tmp.parent().unwrap();
+    assert_eq!(tmp, root.join("tmp"));
+    assert_eq!(
+        PathBuf::from(std::env::var_os("SHINE_CONFIG_DIR").unwrap()),
+        root.join("state")
+    );
+    let args = match operation.as_str() {
+        "install" => ["install", "app/demo", "--yes"],
+        "app" | "sys" => [&operation, "recover", "--yes"],
+        _ => panic!("unknown lock fixture"),
+    };
+    let cli = cli::commands::Cli::parse_from(std::iter::once("shine").chain(args));
+    let mut dispatch = Box::pin(cli::dispatch::run(cli));
+    // With a cached version, private state and no lifecycle probe racing
+    // dispatch, only wait_for_lock's WouldBlock retries advance paused time.
+    // Require a repeated wake so a single unrelated timer cannot signal readiness.
+    let mut tick = tokio::time::Instant::now();
+    let mut retries = 0;
+    let result = poll_fn(|cx| {
+        if retries < 2 && !tick.elapsed().is_zero() {
+            let lock = fs::File::open(tmp.join("shine-admin.lockfile")).unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            retries += 1;
+            tick = tokio::time::Instant::now();
+            if retries == 2 {
+                tokio::time::resume();
+                fs::write(tmp.join("admin-waiting"), []).unwrap();
+            }
+        }
+        dispatch.as_mut().poll(cx)
+    })
+    .await;
+    if let Err(error) = result {
+        if !error.is::<cli::output::ReportedCommandFailure>() {
+            eprintln!("{}", cli::output::command_error(&error));
+        }
+        std::process::exit(1);
+    }
+}
+
+fn during_admin_wait(
+    f: &Fixture,
+    domain: &str,
+    command: &mut Command,
+    change: impl FnOnce(),
+) -> Output {
+    use std::time::{Duration, Instant};
+    let blocker = fs::File::create(f.0.join("tmp/shine-admin.lockfile")).unwrap();
+    blocker.try_lock().unwrap();
+    let probe = fs::File::create(f.0.join(format!("state/{domain}-lifecycle.lock"))).unwrap();
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let waiting = f.0.join("tmp/admin-waiting");
+    while !waiting.exists() {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!(
+                "missing admin lock wait: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    assert!(child.try_wait().unwrap().is_none());
+    change();
+    drop(blocker);
+    child.wait_with_output().unwrap()
+}
+
+fn stage41_install_command(f: &Fixture) -> Command {
+    let sources = stage41_sources(f);
+    let state = f.0.join("state");
+    fs::create_dir(sources.join("other")).unwrap();
+    fs::create_dir(f.0.join("manual")).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\npresets_overlay_dir='../manual'\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
+    fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
+    let mut cmd = admin_wait_command(f, "install");
+    cmd.current_dir(&sources).env("SHINE_PRESETS", &sources);
+    cmd
+}
+
+fn stage41_admin_change(path: &str, allowed: bool, change: impl FnOnce(PathBuf)) {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let changed = f.0.join("sources").join(path);
+    let output = during_admin_wait(&f, "app", &mut stage41_install_command(&f), || {
+        change(changed.clone())
+    });
+    assert_eq!(output.status.success(), allowed, "{path}: {output:?}");
+    if !allowed {
+        let expected = if let Err(error) = fs::read(changed) {
+            error.to_string()
+        } else if path.starts_with("app/") {
+            "preset source changed".to_owned()
+        } else {
+            "configuration changed".to_owned()
+        };
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&expected),
+            "{path}: {output:?}"
+        );
+    }
+    assert!(!format!("{output:?}").contains("PROJECT_VALUE_CANARY"));
+    assert_eq!(state.join("app-manifest.toml").exists(), allowed);
+    assert!(!state.join("app-operation-journal.toml").exists());
+    assert_eq!(
+        fs::read(f.0.join("home/demo/demo.conf")).ok(),
+        allowed.then(|| b"managed".to_vec())
+    );
 }
 
 #[tokio::test]
@@ -8856,15 +11300,33 @@ fn run_json_review(
     fixture: &Fixture,
     args: &[&str],
     confirm_plan: bool,
+    answer: impl FnMut(&str) -> Option<&'static [u8]>,
+) -> (std::process::ExitStatus, String, bool) {
+    let mut cmd = fixture.command();
+    cmd.args(args);
+    run_terminal_review(cmd, confirm_plan, answer)
+}
+
+#[cfg(unix)]
+fn run_terminal_review(
+    cmd: Command,
+    confirm_plan: bool,
     mut answer: impl FnMut(&str) -> Option<&'static [u8]>,
+) -> (std::process::ExitStatus, String, bool) {
+    run_terminal_review_with_pid(cmd, confirm_plan, |text, _| answer(text))
+}
+
+#[cfg(unix)]
+fn run_terminal_review_with_pid(
+    mut cmd: Command,
+    confirm_plan: bool,
+    mut answer: impl FnMut(&str, u32) -> Option<&'static [u8]>,
 ) -> (std::process::ExitStatus, String, bool) {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     let (mut master, slave) = test_pty();
-    let mut cmd = fixture.command();
-    cmd.args(args);
     // Dialoguer reads from terminal stdin. Leave the PTY unassigned to the
     // child's session, and keep the slave open to drain final output on macOS.
     cmd.env("TERM", "xterm")
@@ -8892,7 +11354,7 @@ fn run_json_review(
             break status;
         }
         let output = String::from_utf8_lossy(&transcript);
-        if let Some(input) = answer(&output) {
+        if let Some(input) = answer(&output, child.id()) {
             master.write_all(input).unwrap();
         } else if !approved && output.contains("Apply this upgrade?") {
             master
@@ -8903,7 +11365,7 @@ fn run_json_review(
         if Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("JSON key prompt timed out: {output}");
+            panic!("terminal prompt timed out: {output}");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -10162,6 +12624,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
 fn top_level_uninstall_uses_receipts_after_app_source_removal() {
     for target in ["app/retired", "retired"] {
         let fixture = Fixture::new();
+        fixture.cache_stable_version("state");
         let state = fixture.0.join("state");
         let preset = state.join("presets/app/retired");
         let destination = fixture.0.join("destination");
@@ -10224,6 +12687,73 @@ fn top_level_uninstall_uses_receipts_after_app_source_removal() {
         );
         assert!(!state.join("app-manifest.toml").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn f17_proxy_terminal_rebind_distinguishes_newline_from_literal_escape() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let state = f.0.join("state");
+    let receipt = state.join("proxy-manifest.toml");
+    fs::write(
+        state.join("config.toml"),
+        "[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled=false\n",
+    )
+    .unwrap();
+    let paths = ["a\nb", r"a\nb"].map(|name| {
+        let dir = f.0.join(name);
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("demo");
+        fs::write(&target, b"fixture, never executed").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        target
+    });
+    let review = |index: usize, accept: bool| {
+        let mut cmd = f.command();
+        cmd.env("PATH", paths[index].parent().unwrap())
+            .env_remove("SUDO_USER")
+            .args(["env", "proxy", "install", "demo", "--with", "TOKEN"]);
+        let mut shown = None;
+        let (status, text, _) = run_terminal_review(cmd, false, |output| {
+            if shown.is_none() && output.contains("Rebind this proxy?") {
+                shown = Some(
+                    output
+                        .lines()
+                        .find(|s| s.starts_with("Proxy demo -> "))
+                        .unwrap()
+                        .to_owned(),
+                );
+                return Some(if accept { b"y" } else { b"n" });
+            }
+            None
+        });
+        assert_eq!(status.success(), accept, "{text:?}");
+        if accept {
+            let manifest: toml::Table =
+                toml::from_str(&fs::read_to_string(&receipt).unwrap()).unwrap();
+            assert_eq!(
+                manifest["entries"]["demo"]["target"].as_str(),
+                paths[index].to_str()
+            );
+        } else {
+            assert!(text.contains("rebind cancelled"), "{text:?}");
+        }
+        shown.unwrap()
+    };
+    let newline = review(0, true);
+    let read = || {
+        ["config.toml", "proxy-manifest.toml", "bin/demo"]
+            .map(|file| fs::read(state.join(file)).unwrap())
+    };
+    let before = read();
+    let literal = review(1, false);
+    assert_eq!(read(), before);
+    assert_eq!(review(1, true), literal);
+    assert_ne!(newline, literal);
+    assert!(newline.contains(r"/a\nb/demo") && literal.contains(r"/a\\nb/demo"));
+    assert!(!newline.chars().chain(literal.chars()).any(char::is_control));
 }
 
 #[cfg(windows)]
@@ -10434,6 +12964,7 @@ fn app_install_preview_and_apply_reject_the_same_blocked_files() {
         ("shell-manifest.toml", "reserved for Shine state"),
         ("app-operation-journal.toml", "reserved for Shine state"),
         ("app-lifecycle.lock", "reserved for Shine state"),
+        ("config-write.lock", "reserved for Shine state"),
         ("trust.toml/child", "reserved for Shine state"),
         ("rendered", "reserved for Shell"),
         ("personal/directory", "regular file"),
@@ -10448,7 +12979,7 @@ fn app_install_preview_and_apply_reject_the_same_blocked_files() {
         fs::create_dir_all(&preset).unwrap();
         fs::create_dir_all(state.join("bin")).unwrap();
         fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": CACHED_STABLE_VERSION,
             "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         })).unwrap()).unwrap();
         fs::create_dir_all(state.join("personal")).unwrap();
@@ -10794,7 +13325,7 @@ fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_stat
     // Save/list/info run version checks; keep this regression independent of GitHub releases.
     let update_cache = state.join("update-check.json");
     let cached_version = serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
     }))
     .unwrap();
@@ -11063,14 +13594,16 @@ fn theme_quiet_exports_to_stdout_without_initializing_state() {
 }
 
 #[test]
-fn self_install_saves_project_destination_with_invalid_env_sidecar() {
+fn self_install_saves_user_destination_with_invalid_env_sidecar() {
     let fixture = Fixture::new();
     let project = fixture.0.join("shine.config.toml");
     let state = fixture.0.join("state");
     let global = "schema_version = 2\nself_install_dest = 'other/shine'\n";
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), global).unwrap();
-    fs::write(&project, "# project settings\n").unwrap();
+    let legacy = "self_install_dest = 'legacy/shine'\n# project settings\n";
+    fs::write(&project, legacy).unwrap();
+    fs::write(state.join("shine.env.toml"), "INVALID = [").unwrap();
     fs::write(fixture.0.join("shine.env.toml"), "INVALID = [").unwrap();
     let work = fixture.0.join("child");
     fs::create_dir(&work).unwrap();
@@ -11083,27 +13616,32 @@ fn self_install_saves_project_destination_with_invalid_env_sidecar() {
     assert!(output.status.success(), "{output:?}");
     let dest = work.join("installed-shine");
     assert!(dest.is_file());
-    let config: toml::Table = toml::from_str(&fs::read_to_string(project).unwrap()).unwrap();
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(state.join("config.toml")).unwrap()).unwrap();
     assert_eq!(
         fs::canonicalize(config["self_install_dest"].as_str().unwrap()).unwrap(),
         fs::canonicalize(dest).unwrap()
     );
     assert!(state.join("self-installed.json").is_file());
-    assert_eq!(
-        fs::read_to_string(state.join("config.toml")).unwrap(),
-        global
-    );
+    assert_eq!(fs::read_to_string(project).unwrap(), legacy);
 }
 
 #[test]
 fn self_upgrade_preserves_error_chain_without_printing_credentials() {
     let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
     fs::create_dir_all(fixture.0.join("state")).unwrap();
     fs::write(fixture.0.join("state/config.toml"), "schema_version = 2\n").unwrap();
     fs::write(fixture.0.join("state/shine.env.toml"), "INVALID = [").unwrap();
+    // Cargo can hard-link the test executable. Use a standalone program
+    // so upgrade reaches the release check after validating its destination.
+    let binary = fixture
+        .0
+        .join(if cfg!(windows) { "shine.exe" } else { "shine" });
+    fs::copy(env!("CARGO_BIN_EXE_shine"), &binary).unwrap();
     // Preview goes directly to the API, so invalid header bytes fail before a request.
     let output = fixture
-        .command()
+        .configure(Command::new(&binary))
         .args(["self", "upgrade", "--channel", "preview"])
         .env("GITHUB_TOKEN", "fixture-secret\ninvalid")
         .env_remove("GH_TOKEN")
@@ -11131,7 +13669,7 @@ fn self_upgrade_preserves_error_chain_without_printing_credentials() {
 #[test]
 fn preset_link_warning_matches_project_and_environment_source_selection() {
     for (project, env_presets, warns, selected) in [
-        (false, None, true, "state-source"),
+        (false, None, false, "linked-source"),
         (true, None, false, "linked-source"),
         (true, Some(""), false, "linked-source"),
         (true, Some("env"), true, "env-source"),
@@ -11193,11 +13731,7 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(stdout.contains("Warning:"), warns, "{output:?}");
         assert!(stdout.contains("Shell mode: live"), "{output:?}");
-        let config_path = if project {
-            project_dir.join("shine.config.toml")
-        } else {
-            state.join("config.toml")
-        };
+        let config_path = state.join("config.toml");
         let saved = fs::read(&config_path).unwrap();
         let config: toml::Table = toml::from_str(std::str::from_utf8(&saved).unwrap()).unwrap();
         assert_eq!(
@@ -11216,8 +13750,8 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
         assert_eq!(fs::read(config_path).unwrap(), saved);
         if project {
             assert_eq!(
-                fs::read(state.join("config.toml")).unwrap(),
-                global_config.as_bytes()
+                fs::read(project_dir.join("shine.config.toml")).unwrap(),
+                b"# retain project settings\ncustom = 'keep'\npresets_dir = 'old-source'\n"
             );
         }
         for (source, category) in [
@@ -11237,7 +13771,7 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
 }
 
 #[test]
-fn project_preset_link_persists_snapshot_across_reload() {
+fn user_preset_link_persists_snapshot_across_reload_in_a_project() {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
     let state = fixture.0.join("state");
@@ -11262,21 +13796,23 @@ fn project_preset_link_persists_snapshot_across_reload() {
     assert!(run(&["shell", "list"]).contains("snapshot ·"));
     assert!(run(&["preset", "link", "source"]).contains("already linked"));
     run(&["preset", "unlink"]);
-    let saved: toml::Table = toml::from_str(&fs::read_to_string(project_config).unwrap()).unwrap();
+    assert_eq!(
+        fs::read_to_string(project_config).unwrap(),
+        "presets_dir = 'source'\n"
+    );
+    let saved: toml::Table =
+        toml::from_str(&fs::read_to_string(state.join("config.toml")).unwrap()).unwrap();
     assert!(!saved.contains_key("presets_dir"));
     assert!(!saved.contains_key("external_shell_mode"));
-    assert_eq!(
-        fs::read_to_string(state.join("config.toml")).unwrap(),
-        global_config
-    );
 }
 
 #[test]
-fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
+fn user_tilde_prefixed_overlay_resolves_from_config_even_in_legacy_projects() {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
     let child = project.join("child");
-    for (dir, value) in [(&project, "project"), (&child, "child")] {
+    let state = fixture.0.join("state");
+    for (dir, value) in [(&project, "project"), (&child, "child"), (&state, "user")] {
         let overlay = dir.join("~shared");
         fs::create_dir_all(&overlay).unwrap();
         fs::write(
@@ -11290,6 +13826,7 @@ fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
         "presets_overlay_dir = '~shared'\n",
     )
     .unwrap();
+    fs::write(state.join("config.toml"), "presets_overlay_dir='~shared'\n").unwrap();
     for dir in [&project, &child] {
         let output = fixture
             .command()
@@ -11298,10 +13835,7 @@ fn project_tilde_prefixed_overlay_resolves_from_config_in_subdirectories() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim_end(),
-            "project"
-        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "user");
     }
 }
 
@@ -11341,7 +13875,7 @@ fn preset_unlink_preserves_unrelated_proxy_tables_byte_for_byte() {
 }
 
 #[test]
-fn preset_unlink_writes_only_when_the_project_has_local_link_settings() {
+fn preset_unlink_writes_only_when_the_user_has_link_settings() {
     use cap_fs_ext::MetadataExt;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -11349,7 +13883,9 @@ fn preset_unlink_writes_only_when_the_project_has_local_link_settings() {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
     fs::create_dir_all(project.join("source")).unwrap();
-    let path = project.join("shine.config.toml");
+    fs::write(project.join("shine.config.toml"), "bad=[").unwrap();
+    fs::create_dir_all(fixture.0.join("state")).unwrap();
+    let path = fixture.0.join("state/config.toml");
     let snapshot = || {
         let file = fs::File::open(&path).unwrap();
         let id = cap_std::fs::Metadata::from_file(&file).unwrap();
@@ -11386,7 +13922,7 @@ fn preset_unlink_writes_only_when_the_project_has_local_link_settings() {
         if !keys.is_empty() {
             let message = unlink();
             assert!(
-                message.contains("removed from the active config"),
+                message.contains("removed from the user config"),
                 "{message}"
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), retained, "{keys}");
@@ -11396,7 +13932,7 @@ fn preset_unlink_writes_only_when_the_project_has_local_link_settings() {
         assert_eq!(snapshot(), before, "{keys:?}");
         assert_eq!(
             message.trim(),
-            "No preset link is configured in the active config."
+            "No preset link is configured in the user config."
         );
     }
 }
@@ -11406,7 +13942,7 @@ fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
     for (project, config_env, presets_env, selected) in [
         (false, true, false, Some("state-source")),
         (true, true, true, Some("env-source")),
-        (true, false, false, Some("global-source")),
+        (true, false, false, None),
         (false, false, false, None),
     ] {
         let fixture = Fixture::new();
@@ -11458,24 +13994,18 @@ fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("removed from the active config"),
+            stdout.contains("removed from the user config"),
             "{output:?}"
         );
         assert!(
-            stdout.contains(
-                "Environment overrides and inherited settings still apply on the next run."
-            ),
+            stdout.contains("SHINE_PRESETS and SHINE_CONFIG_DIR still apply on the next run."),
             "{output:?}"
         );
         assert!(
             !stdout.contains("Built-in embedded presets will be used"),
             "{output:?}"
         );
-        let config_path = if project {
-            project_dir.join("shine.config.toml")
-        } else {
-            state.join("config.toml")
-        };
+        let config_path = state.join("config.toml");
         let saved = fs::read_to_string(&config_path).unwrap();
         let config: toml::Table = toml::from_str(&saved).unwrap();
         assert!(!config.contains_key("presets_dir"));
@@ -11500,8 +14030,8 @@ fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
         assert_eq!(fs::read_to_string(config_path).unwrap(), saved);
         if project {
             assert_eq!(
-                fs::read_to_string(state.join("config.toml")).unwrap(),
-                global_config
+                fs::read_to_string(project_dir.join("shine.config.toml")).unwrap(),
+                "# retained\ncustom = 'keep'\npresets_dir = 'local-source'\nexternal_shell_mode = 'live'\n"
             );
         }
         for (source, category) in [
@@ -11521,7 +14051,7 @@ fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
 }
 
 #[test]
-fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() {
+fn overlay_unlink_preserves_project_and_source_files() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
     let global = fixture.0.join("global-overlay");
@@ -11552,25 +14082,19 @@ fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() 
     assert!(output.stderr.is_empty(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("removed from the active config"),
+        stdout.contains("removed from the user config"),
         "{output:?}"
     );
+    assert!(stdout.contains("base presets source"));
     assert!(
-        stdout.contains("Global overlay settings may still be inherited"),
-        "{output:?}"
-    );
-    assert!(
-        !stdout.contains("without overlay on the next run"),
-        "{output:?}"
-    );
-    assert_eq!(
-        fs::read_to_string(state.join("config.toml")).unwrap(),
-        global_config
+        !fs::read_to_string(state.join("config.toml"))
+            .unwrap()
+            .contains("presets_overlay_dir")
     );
     let project_config = fs::read_to_string(project.join("shine.config.toml")).unwrap();
     assert!(project_config.contains("# retained"));
     assert!(project_config.contains("custom = 'keep'"));
-    assert!(!project_config.contains("presets_overlay_dir"));
+    assert!(project_config.contains("presets_overlay_dir"));
     let info = fixture
         .command()
         .current_dir(&project)
@@ -11579,7 +14103,7 @@ fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() 
         .unwrap();
     assert!(info.status.success(), "{info:?}");
     assert!(
-        String::from_utf8_lossy(&info.stdout).contains("global-overlay"),
+        String::from_utf8_lossy(&info.stdout).contains("No presets overlay"),
         "{info:?}"
     );
     assert_eq!(fs::read(global.join("marker")).unwrap(), b"global");
@@ -11591,7 +14115,7 @@ fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() 
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("base presets source"),
+        String::from_utf8_lossy(&output.stdout).contains("No presets overlay"),
         "{output:?}"
     );
     assert_eq!(fs::read(global.join("marker")).unwrap(), b"global");
@@ -11600,16 +14124,13 @@ fn overlay_unlink_reports_inheritance_without_removing_global_or_source_files() 
 #[test]
 fn export_initialization_preserves_a_missing_explicit_preset_source() {
     let f = Fixture::new();
-    fs::write(
-        f.0.join("shine.config.toml"),
-        "presets_dir='selected-source'",
-    )
-    .unwrap();
-    let result = f.run_no_color(&["preset", "export", "output"]);
+    let source = f.0.join("selected-source");
+    let result = f.run_with_presets(&source, &["preset", "export", "output"]);
     assert!(result.status.success(), "{result:?}");
     assert!(f.0.join("output/env.toml").is_file());
-    assert!(!f.0.join("selected-source").exists());
-    let result = f.run_no_color(&["env", "list"]);
+    assert!(f.0.join("state/config.toml").is_file());
+    assert!(!source.exists());
+    let result = f.run_with_presets(&source, &["env", "list"]);
     assert!(
         !result.status.success() && result.stdout.is_empty(),
         "{result:?}"
@@ -11625,9 +14146,10 @@ fn forced_export_checks_ancestor_output_before_overwriting_an_input() {
     fs::create_dir_all(overlay.join("layer")).unwrap();
     fs::write(overlay.join("settings.txt"), "first").unwrap();
     fs::write(overlay.join("layer/settings.txt"), "second").unwrap();
+    fs::create_dir_all(f.0.join("state")).unwrap();
     fs::write(
-        f.0.join("shine.config.toml"),
-        "presets_overlay_dir='out/layer'",
+        f.0.join("state/config.toml"),
+        "presets_overlay_dir='../out/layer'",
     )
     .unwrap();
     #[cfg(unix)]
@@ -11643,7 +14165,7 @@ fn forced_export_checks_ancestor_output_before_overwriting_an_input() {
         String::from_utf8_lossy(&failed.stderr).contains("would overwrite overlay input"),
         "{failed:?}"
     );
-    assert!(!f.0.join("state/config.toml").exists());
+    assert!(!f.0.join("state/bin").exists());
     assert!(!out.join("env.toml").exists());
     assert_eq!(fs::read(overlay.join("settings.txt")).unwrap(), b"first");
     assert_eq!(
@@ -11666,9 +14188,10 @@ fn export_skips_its_nested_destination_on_subsequent_runs() {
     let overlay = f.0.join("overlay");
     fs::create_dir_all(&overlay).unwrap();
     fs::write(overlay.join("marker"), "first").unwrap();
+    fs::create_dir_all(f.0.join("state")).unwrap();
     fs::write(
-        f.0.join("shine.config.toml"),
-        "presets_overlay_dir='overlay'",
+        f.0.join("state/config.toml"),
+        "presets_overlay_dir='../overlay'",
     )
     .unwrap();
 
@@ -11892,14 +14415,16 @@ fn age_preflight_diagnostics_encode_fields_without_running_tools_or_exposing_pla
 fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
     use std::os::unix::fs::PermissionsExt;
     let recipient = "age1phone1qypkk9737tsjcsj8lz7wdetr53q0yacr0kqjm6en5r62zw29mzvv99sa27n9c";
-    for save_fails in [false, true] {
+    for failure in [None, Some("reload"), Some("save")] {
         let fixture = display_path_fixture();
         let state = fixture.0.join("state");
         fs::create_dir(&state).unwrap();
         let config =
             "schema_version=2\nsecret_backend='gpg'\nage_recipients=['recovery-placeholder']\n";
         fs::write(state.join("config.toml"), config).unwrap();
-        let stub = fixture.0.join("phone\nSTUB\r\t\u{1b}\\literal.txt");
+        let stub = fixture
+            .0
+            .join("phone\nSTUB\r\t\u{1b}\\literal \"quote\" '中文'.txt");
         let contents = format!("# recipient: {recipient}\nAGE-PLUGIN-PHONE-1EXAMPLE\n");
         fs::write(&stub, &contents).unwrap();
         let bin = fixture.0.join("test-bin");
@@ -11910,24 +14435,34 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
             "recipient": recipient,
         });
         let program = bin.join("age-plugin-phone");
+        let invalid = "bad = ['PRIVATE_CANARY'";
+        let edit = if failure == Some("reload") {
+            format!(
+                "printf '%s' {} > \"$SHINE_CONFIG_DIR/config.toml\" || exit 12",
+                shine_core::shell_quote::posix_single_quote(invalid)
+            )
+        } else if failure == Some("save") {
+            // The lock becomes unusable after preflight, during pairing.
+            "/bin/mkdir \"$SHINE_CONFIG_DIR/config-write.lock\" || exit 13".to_owned()
+        } else {
+            String::new()
+        };
         fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf 'called\\n' >> \"$SHINE_TEST_CALLS\"\nprintf '%s\\n' {}\n",
+                "#!/bin/sh\nprintf 'called\\n' >> \"$SHINE_TEST_CALLS\"\n{edit}\nprintf '%s\\n' {}\n",
                 shine_core::shell_quote::posix_single_quote(&payload.to_string())
             ),
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        if save_fails {
-            // Fail the config lock without touching plugin-owned state or depending on UID.
-            fs::create_dir(state.join(".config.toml.shine.lock")).unwrap();
-        }
         let calls = fixture.0.join("calls");
         let output = fixture
             .command()
             .env("PATH", &bin)
             .env("NO_COLOR", "1")
+            .env("RUST_BACKTRACE", "0")
+            .env("RUST_LIB_BACKTRACE", "0")
             .env("SHINE_TEST_CALLS", &calls)
             .args([
                 "env",
@@ -11944,32 +14479,53 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
             .unwrap();
         assert_eq!(
             output.status.code(),
-            Some(if save_fails { 1 } else { 0 }),
+            Some(if failure.is_some() { 1 } else { 0 }),
             "{output:?}"
         );
         assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
         assert_eq!(fs::read_to_string(&stub).unwrap(), contents);
         let saved = fs::read_to_string(state.join("config.toml")).unwrap();
-        let identities = if save_fails {
+        let identities = if let Some(action) = failure {
             assert!(output.stdout.is_empty());
-            assert_eq!(saved, config);
+            assert_eq!(saved, if action == "reload" { invalid } else { config });
             let stderr = String::from_utf8(output.stderr).unwrap();
-            let (notice, remaining) = stderr.split_once("\n\n").unwrap();
+            let (notice, value) = stderr.split_once("\n\n").unwrap();
+            assert!(notice.contains(&format!("could not {action}")), "{notice}");
             assert!(notice.contains("pairing remains active; do not start another setup"));
+            assert!(!stderr.contains("PRIVATE_CANARY") && !stderr.contains("retry the command"));
             assert!(
                 !notice.contains(['\r', '\t', '\u{1b}']) && !notice.contains("\nFORGED"),
                 "{notice:?}"
             );
-            let (manual, error) = remaining.split_once("\nError:").unwrap();
-            assert!(error.contains("saving the phone identity in global Shine config"));
-            manual.parse::<toml::Table>().unwrap()
+            // Use the exact printed value in a repaired config and reopen the stub in a new CLI.
+            let repaired = format!("{config}age_identities = [{value}]\n");
+            fs::write(state.join("config.toml"), &repaired).unwrap();
+            let listed = fixture
+                .command()
+                .env("PATH", &bin)
+                .env("NO_COLOR", "1")
+                .env("SHINE_TEST_CALLS", &calls)
+                .args(["env", "secret", "identity", "list"])
+                .output()
+                .unwrap();
+            assert!(
+                listed.status.success() && listed.stderr.is_empty(),
+                "{listed:?}"
+            );
+            assert!(
+                String::from_utf8(listed.stdout)
+                    .unwrap()
+                    .ends_with(&format!("  {recipient}\n"))
+            );
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
+            repaired.parse::<toml::Table>().unwrap()
         } else {
             assert!(output.stderr.is_empty());
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(!stdout.contains(['\r', '\t', '\u{1b}']), "{stdout:?}");
             assert!(!stdout.contains("\nFORGED") && !stdout.contains("\nSTUB"));
             assert!(
-                stdout.contains(r"phone\nSTUB\r\t\u{1b}\literal.txt"),
+                stdout.contains(r#"phone\nSTUB\r\t\u{1b}\literal "quote" '中文'.txt"#),
                 "{stdout}"
             );
             assert!(stdout.contains(&format!("  recipient: {recipient}\n")));
@@ -12038,16 +14594,8 @@ fn creation_preflight_errors_encode_paths_without_replacing_files_or_configurati
             fs::read_to_string(state.join("config.toml")).unwrap(),
             config
         );
-        let initializes_state = args[0] == "preset";
-        assert_eq!(
-            fs::read_dir(&state).unwrap().count(),
-            if initializes_state { 3 } else { 1 }
-        );
-        if initializes_state {
-            for initialized in ["bin", "presets"] {
-                assert_eq!(fs::read_dir(state.join(initialized)).unwrap().count(), 0);
-            }
-        }
+        assert!(text.contains("blocked"), "{text}");
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
     }
     let output = fixture.run_no_color(&[
         "env",
@@ -12078,6 +14626,581 @@ fn creation_preflight_errors_encode_paths_without_replacing_files_or_configurati
         config
     );
     assert!(!state.join("age").exists());
+}
+
+#[path = "support/directory_link.rs"]
+mod directory_link;
+use directory_link::link_directory as mirror_directory_link;
+
+#[cfg(unix)]
+#[test]
+fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
+    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let caller = f.0.join("caller");
+    let owner = f.0.join("owner");
+    fs::create_dir(&caller).unwrap();
+    fs::create_dir(&owner).unwrap();
+    fs::write(f.0.join("state/config.toml"), "schema_version=2\n").unwrap();
+    // Only the caller supplies the age mapping. Only the owner requires review.
+    fs::write(
+        caller.join("shine.config.toml"),
+        "[env]\nTOKEN_SECRET='age:YQ=='\n",
+    )
+    .unwrap();
+    fs::write(owner.join("shine.config.toml"), "age_identity='legacy'").unwrap();
+    fs::write(owner.join("shine.workspace.toml"),"version=3\n[env]\ndefault_mode='dev'\n[[file_groups.keys.files]]\nsource='key.enc'\ntarget='key'\n").unwrap();
+    // Structural GPG packet for the file, age only for the explicit mapping.
+    fs::write(owner.join("key.enc"), "wQoDAAAAAAAAAAAB0gEB").unwrap();
+    let tools = f.0.join("tmp");
+    let log = f.0.join("calls");
+    for (name, body) in [
+        ("age", "exit 9"),
+        ("gpg", "printf file"),
+        ("target", "test -s ../owner/key"),
+    ] {
+        let path = tools.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {name} >> \"$LOG\"\n{body}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let run = |with: bool| {
+        let mut cmd = f.command();
+        cmd.current_dir(&caller);
+        cmd.env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(tools.clone())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap(),
+        )
+        .env("LOG", &log)
+        .args([
+            "env",
+            "run",
+            "--workspace",
+            "../owner/shine.workspace.toml",
+            "--file-group",
+            "keys",
+        ]);
+        if with {
+            cmd.args(["--with", "TOKEN"]);
+        }
+        cmd.args(["--", "target"]);
+        cmd
+    };
+    let mut sent = None;
+    let mut stalled = None;
+    let (status, text, _) = run_terminal_review_with_pid(run(true), false, |text, pid| {
+        if !text.contains("Use these identities for this invocation?") {
+            return None;
+        }
+        if let Some(start) = sent {
+            if stalled.is_none() && Instant::now().duration_since(start) > Duration::from_secs(3) {
+                stalled = Some(run(false).output().unwrap());
+                return Some(b"n\n"); // Unblock a regressed process before reporting the failure.
+            }
+        } else {
+            // The PTY is not the child's controlling terminal. Signal only this CLI.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGINT) }, 0);
+            sent = Some(Instant::now());
+        }
+        None
+    });
+    assert!(
+        sent.is_some() && stalled.is_none(),
+        "SIGINT stalled, concurrent retry: {stalled:?}, {text}"
+    );
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{text}");
+    assert!(text.contains("legacy project identity settings"), "{text}");
+    assert!(!log.exists() && !owner.join("key").exists());
+    let retry = run(false).output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(fs::read_to_string(log).unwrap(), "gpg\ntarget\n");
+    assert!(!owner.join("key").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn f14_workspace_without_with_rechecks_caller_after_one_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let caller = f.0.join("sub");
+    fs::create_dir(&caller).unwrap();
+    let project = caller.join("shine.config.toml");
+    let owner = f.0.join("shine.config.toml");
+    let key = f.0.join("state/user.key");
+    fs::write(&key, "user").unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        format!(
+            "schema_version=2\nage_identity={}\n",
+            toml::Value::try_from(&key).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("shine.workspace.toml"),
+        "version=2\n[env]\ndefault_mode='dev'\nfiles=['one.toml','two.toml']\n",
+    )
+    .unwrap();
+    for name in ["one.toml", "two.toml"] {
+        fs::write(
+            f.0.join(name),
+            "version=1\n[secret]\nKEY=true\n[payload]\ndata='age:YQ=='\n",
+        )
+        .unwrap();
+    }
+    let log = f.0.join("calls");
+    let age = f.0.join("tmp/age");
+    fs::write(
+        &age,
+        r#"#!/bin/sh
+echo "$1" >> "$LOG"
+if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+[ "$1" = -d ] && [ "$2" = -i ] && [ "$3" = "$SHINE_CONFIG_DIR/user.key" ] || exit 1
+printf 'version=1\n[values]\nKEY="synthetic"\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&age, fs::Permissions::from_mode(0o700)).unwrap();
+    for case in ["deny", "edit", "nearer", "approve"] {
+        if case == "nearer" {
+            fs::remove_file(&project).unwrap();
+            fs::write(&owner, "age_identities=[]").unwrap();
+        } else {
+            fs::write(&project, "age_identities=[]").unwrap();
+        }
+        let mut cmd = f.command();
+        cmd.current_dir(&caller)
+            .env_remove("KEY")
+            .env("LOG", &log)
+            .env("PATH", f.0.join("tmp"))
+            .args([
+                "env",
+                "run",
+                "--",
+                "/bin/sh",
+                "-c",
+                "test \"$KEY\" = synthetic",
+            ]);
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(cmd, false, |text| {
+            if answered || !text.contains("Use these identities") {
+                return None;
+            }
+            answered = true;
+            assert!(!log.exists());
+            match case {
+                "deny" => return Some(b"no\n"),
+                "edit" | "nearer" => fs::write(&project, "[env]").unwrap(),
+                _ => (),
+            }
+            Some(b"yes\n")
+        });
+        assert_eq!(
+            text.matches("Use these identities").count(),
+            1,
+            "{case}: {text}"
+        );
+        assert_eq!(status.success(), case == "approve", "{case}: {text}");
+        match case {
+            "nearer" => {
+                assert!(
+                    text.contains("project changed during identity confirmation"),
+                    "{text}"
+                );
+                fs::remove_file(&owner).unwrap();
+            }
+            "edit" => assert!(
+                text.contains("calling project changed during identity confirmation"),
+                "{text}"
+            ),
+            "approve" => assert_eq!(
+                fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .filter(|s| *s == "-d")
+                    .count(),
+                2
+            ),
+            _ => assert!(text.contains("confirmation cancelled"), "{text}"),
+        }
+        assert_eq!(log.exists(), case == "approve");
+    }
+}
+
+#[test]
+fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=2\n[env]\nTOKEN_SECRET='age:YQ=='\n",
+    )
+    .unwrap();
+    let nested = f.0.join("owner").join("nested");
+    let caller = f.0.join("caller");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&caller).unwrap();
+    mirror_directory_link(&nested, &caller.join("alias"));
+    fs::write(f.0.join("owner/shine.config.toml"), "age_identity='old'").unwrap();
+    fs::write(
+        nested.join("custom.toml"),
+        "version=2\n[env]\ndefault_mode='dev'\nfiles=['values.toml']\n",
+    )
+    .unwrap();
+    fs::write(
+        nested.join("values.toml"),
+        "version=1\n[plain]\nPUBLIC='ok'\n",
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = f.command();
+        cmd.current_dir(&caller).env("PATH", f.0.join("tmp")).args([
+            "env",
+            "run",
+            "--workspace",
+            "alias/custom.toml",
+            "--with",
+            "TOKEN",
+            "--",
+            "never-run",
+        ]);
+        cmd
+    };
+    let out = command().output().unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("legacy project identity settings"),
+        "{out:?}"
+    );
+    // Both initially absent project files must be rediscovered after the one prompt.
+    #[cfg(unix)]
+    for dir in [&caller, &nested] {
+        let file = dir.join("shine.config.toml");
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(command(), false, |text| {
+            if !answered && text.contains("Use these identities") {
+                answered = true;
+                fs::write(&file, "[env]\n").unwrap();
+                return Some(b"yes\n");
+            }
+            None
+        });
+        assert!(
+            answered
+                && !status.success()
+                && text.contains("project changed during identity confirmation"),
+            "{text}"
+        );
+        fs::remove_file(file).unwrap();
+    }
+    fs::create_dir(nested.join("shine.config.toml")).unwrap();
+    let out = command().output().unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("must be a regular file"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn mirror_registries_reject_before_any_lock_and_allow_readers() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    let tasks = "[tasks.keep]\ncommand = ['echo', 'kept']\n";
+    fs::write(state.join("tasks.toml"), tasks).unwrap();
+    mirror_directory_link(&f.0, &mirror);
+    let mut failures = Vec::new();
+    for args in [
+        &["task", "save", "demo", "--", "echo", "hello"][..],
+        &["task", "delete", "keep"],
+        &["trust", "revoke", "preset"],
+        &["env", "broker", "policy", "remove", "absent"],
+    ] {
+        let out = f.run_no_color(args);
+        if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains("managed mirrors")
+        {
+            failures.push(format!("{args:?} {out:?}"));
+        }
+    }
+    for args in [
+        &["task", "list"][..],
+        &["trust", "list"],
+        &["env", "broker", "policy", "list"],
+    ] {
+        f.run_expect_code(args, 0);
+    }
+    #[cfg(windows)]
+    fs::remove_dir(&mirror).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&mirror).unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(fs::read_to_string(state.join("tasks.toml")).unwrap(), tasks);
+    for name in ["tasks.lock", "trust.lock", "ssh-secret-broker.lock"] {
+        assert!(!state.join(name).exists(), "{name}");
+    }
+    f.run_expect_code(&["task", "delete", "keep"], 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn mirror_ssh_refuses_redirected_session_before_listener_or_command() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    fs::create_dir_all(&mirror).unwrap();
+    mirror_directory_link(&mirror, &state.join("run"));
+    let out = f
+        .command()
+        .env("PATH", f.0.join("tmp"))
+        .args(["ssh", "fixture.invalid"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn mirror_decryption_rejects_redirected_windows_temp_before_backend() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    fs::create_dir_all(&mirror).unwrap();
+    let alias = f.0.join("alias");
+    mirror_directory_link(&mirror, &alias);
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\n[env]\nGPG='dGVzdA=='\n",
+    )
+    .unwrap();
+    let out = f
+        .command()
+        .env("PATH", f.0.join("tmp"))
+        .env("TMP", &alias)
+        .env("TEMP", &alias)
+        .args(["env", "secret", "decrypt", "GPG"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn mirror_decryption_rejects_redirected_tmp_before_backend_and_cleans_safe_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let mirror = state.join("overlay");
+    let tools = f.0.join("tools");
+    fs::create_dir_all(&mirror).unwrap();
+    fs::create_dir(&tools).unwrap();
+    let alias = f.0.join("alias");
+    mirror_directory_link(&mirror, &alias);
+    fs::write(
+        state.join("config.toml"),
+        format!(
+            "schema_version=2\nage_identity={}\n[env]\nGPG='dGVzdA=='\nAGE='age:dGVzdA=='\n",
+            toml::Value::try_from(f.0.join("id")).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(f.0.join("id"), "# synthetic\n").unwrap();
+    let marker = f.0.join("called");
+    for tool in ["age", "gpg"] {
+        let path = tools.join(tool);
+        fs::write(&path,"#!/bin/sh\necho called > \"$MARKER\"\nif [ \"$1\" = --version ]; then echo v1.3.0; exit; fi\nfor last do :; done\n[ -s \"$last\" ] || exit 4\nprintf ok\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |tmp: &std::path::Path, key: &str| {
+        f.command()
+            .env("PATH", &tools)
+            .env("MARKER", &marker)
+            .env("TMPDIR", tmp)
+            .args(["env", "secret", "decrypt", key])
+            .output()
+            .unwrap()
+    };
+    for key in ["AGE", "GPG"] {
+        let out = run(&alias, key);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
+            "{out:?}"
+        );
+        assert!(!marker.exists());
+        assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+    }
+    let tmp = f.0.join("tmp");
+    let out = run(&tmp, "GPG");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"ok");
+    assert_eq!(fs::read_dir(tmp).unwrap().count(), 0);
+}
+
+#[test]
+fn self_mirror_install_rejects_before_initialization_or_lock() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    for path in [
+        "overlay/bin/shine",
+        "overlay.shine-clone-tmp/program",
+        ".shine-overlay-clone-test/bin/shine",
+    ] {
+        let out = f
+            .command()
+            .args(["self", "install", "--dest"])
+            .arg(state.join(path))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
+            "{out:?}"
+        );
+        assert!(!state.exists());
+    }
+    let mirror = state.join("overlay").join("sub");
+    fs::create_dir_all(&mirror).unwrap();
+    let alias = f.0.join("bin");
+    mirror_directory_link(&mirror, &alias);
+    let out = f
+        .command()
+        .args(["self", "install", "--dest"])
+        .arg(alias.join("missing/../shine"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(fs::read_dir(mirror).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(state).unwrap().count(), 1);
+}
+
+#[test]
+fn self_mirror_upgrade_rejects_sync_and_running_paths_before_discovery() {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let config = state.join("config.toml");
+    let cache = state.join("update-check.json");
+    fs::write(&cache, b"keep").unwrap();
+    let contents = "schema_version=2\nself_install_dest='overlay/second/shine'\n";
+    fs::write(&config, contents).unwrap();
+    let run = |mut cmd: Command| {
+        let out = cmd
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "")
+            .args(["self", "upgrade"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Checking for"));
+        assert!(!state.join("self-install.lock").exists());
+        assert_eq!(fs::read(&cache).unwrap(), b"keep");
+    };
+    run(f.command());
+    assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+    assert!(!state.join("overlay").exists());
+    fs::remove_file(&config).unwrap();
+    let bin = state
+        .join("overlay/bin")
+        .join(if cfg!(windows) { "shine.exe" } else { "shine" });
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_shine"), &bin).unwrap();
+    run(f.configure(Command::new(&bin)));
+    assert!(!config.exists());
+    assert_eq!(fs::read_dir(bin.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn self_mirror_uninstall_protects_a_previously_owned_program() {
+    let f = Fixture::new();
+    let tools = uninstall_manager_path(&f);
+    let state = f.0.join("state");
+    let copy = f.0.join("bin/shine");
+    let run = |args: &[&str]| {
+        f.command()
+            .env_remove("SUDO_USER")
+            .env("PATH", &tools)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let install = run(&["self", "install", "--dest", copy.to_str().unwrap()]);
+    assert!(install.status.success(), "{install:?}");
+    let receipt = fs::read(state.join("self-installed.json")).unwrap();
+    let config = fs::read(state.join("config.toml")).unwrap();
+    let mirror = state.join("overlay");
+    std::os::unix::fs::symlink(copy.parent().unwrap(), &mirror).unwrap();
+    let out = run(&["self", "uninstall", "--yes"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
+        "{out:?}"
+    );
+    assert!(copy.is_file());
+    assert_eq!(
+        fs::read(state.join("self-installed.json")).unwrap(),
+        receipt
+    );
+    assert_eq!(fs::read(state.join("config.toml")).unwrap(), config);
+    assert!(!state.join("app-lifecycle.lock").exists());
+    let dry = run(&["self", "uninstall", "--dry-run"]);
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("Cleanup blocked"));
+    assert!(copy.exists());
+    fs::remove_file(mirror).unwrap();
+    let out = run(&["self", "uninstall", "--yes"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!copy.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn self_mirror_uninstall_can_retire_an_absent_program_without_touching_the_mirror() {
+    let f = Fixture::new();
+    let tools = uninstall_manager_path(&f);
+    let state = f.0.join("state");
+    let copy = f.0.join("bin/shine");
+    let run = |args: &[&str]| {
+        f.command()
+            .env_remove("SUDO_USER")
+            .env("PATH", &tools)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let install = run(&["self", "install", "--dest", copy.to_str().unwrap()]);
+    assert!(install.status.success(), "{install:?}");
+    fs::remove_file(&copy).unwrap();
+    std::os::unix::fs::symlink(copy.parent().unwrap(), state.join("overlay")).unwrap();
+    let out = run(&["self", "uninstall", "--yes"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!state.join("self-installed.json").exists());
+    assert!(state.join("overlay").is_symlink());
+    assert_eq!(fs::read_dir(copy.parent().unwrap()).unwrap().count(), 0);
 }
 
 #[test]
@@ -13212,14 +16335,11 @@ fi
                 } else {
                     let generated =
                         PathBuf::from(std::ffi::OsString::from_vec(fs::read(log).unwrap()));
-                    if mode == "create" {
-                        assert_eq!(generated, raw);
-                    } else {
-                        assert_eq!(
-                            generated.parent().unwrap().parent().unwrap(),
-                            raw.parent().unwrap()
-                        );
-                    }
+                    assert_ne!(generated, raw);
+                    assert_eq!(
+                        generated.parent().unwrap().parent().unwrap(),
+                        raw.parent().unwrap()
+                    );
                 }
                 if alias_exists {
                     assert_eq!(fs::read(&alias).unwrap(), b"unrelated sibling");
@@ -13283,11 +16403,12 @@ fn identity_generation_passes_native_path_to_failing_backend() {
             String::from_utf8_lossy(&result.stderr).contains("failed"),
             "{result:?}"
         );
+        let staged = PathBuf::from(std::ffi::OsString::from_vec(fs::read(log).unwrap()));
         assert_eq!(
-            std::ffi::OsString::from_vec(fs::read(log).unwrap()),
-            raw.as_os_str()
+            staged.parent().unwrap().parent().unwrap(),
+            fixture.0.canonicalize().unwrap()
         );
-        assert!(!raw.exists());
+        assert!(!staged.exists() && !raw.exists());
         assert_eq!(fs::read(alias).unwrap(), b"unrelated sibling");
         assert!(!fixture.0.join("state/config.toml").exists());
     }
@@ -13311,8 +16432,12 @@ fn identity_list_derives_every_native_recipient_independently_of_comments() {
     };
     let first = keygen(&[]);
     let second = keygen(&[]);
-    let config = "schema_version=2\nage_identity='native.txt'\n";
-    fs::write(state.join("config.toml"), config).unwrap();
+    let config = format!(
+        "schema_version=2\nage_identity={}\n",
+        toml::Value::try_from(&identity).unwrap()
+    );
+    let source = identity.to_str().unwrap().replace('\\', "/");
+    fs::write(state.join("config.toml"), &config).unwrap();
     fs::write(&identity, &second).unwrap();
     let stale = keygen(&["-y", "native.txt"]);
     let bare = first
@@ -13329,7 +16454,7 @@ fn identity_list_derives_every_native_recipient_independently_of_comments() {
         assert_eq!(expected.lines().count(), count);
         let rows: String = expected
             .lines()
-            .map(|key| format!("native.txt  {key}\n"))
+            .map(|key| format!("{source}  {key}\n"))
             .collect();
         let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
         assert!(output.status.success() && output.stderr.is_empty());
@@ -13346,7 +16471,7 @@ fn identity_list_derives_every_native_recipient_independently_of_comments() {
     assert!(output.status.success() && output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("native.txt  {first_recipient}native.txt  {phone}\nnative.txt  {stale}")
+        format!("{source}  {first_recipient}{source}  {phone}\n{source}  {stale}")
     );
     assert!(fs::read_to_string(&identity).unwrap() == mixed);
     assert_eq!(
@@ -13375,6 +16500,24 @@ fn identity_list_reads_phone_and_secure_enclave_metadata_without_external_tools(
         format!("# public key: {se}\nAGE-PLUGIN-SE-1EXAMPLE\n"),
     )
     .unwrap();
+    let blocked = fixture
+        .command()
+        .env("PATH", &empty_path)
+        .args(["env", "secret", "identity", "list"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success() && blocked.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("absolute user path"));
+    fs::write(fixture.0.join("shine.config.toml"), "bad=[").unwrap();
+    let paths = [fixture.0.join("phone.txt"), fixture.0.join("se.txt")];
+    fs::write(
+        state.join("config.toml"),
+        format!(
+            "schema_version=2\nage_identities={}\n",
+            toml::Value::try_from(&paths).unwrap()
+        ),
+    )
+    .unwrap();
     let output = fixture
         .command()
         .env("PATH", empty_path)
@@ -13387,7 +16530,11 @@ fn identity_list_reads_phone_and_secure_enclave_metadata_without_external_tools(
     );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("phone.txt  {phone}\nse.txt  {se}\n")
+        format!(
+            "{}  {phone}\n{}  {se}\n",
+            paths[0].display().to_string().replace('\\', "/"),
+            paths[1].display().to_string().replace('\\', "/")
+        )
     );
 }
 
@@ -13444,7 +16591,7 @@ fn proxy_list_encodes_stored_fields_without_revalidating_or_mutating_rules() {
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "probe\\nFORGED=command\\r\\t\\u{1b}\\literal中文: TOKEN\\nFORGED=with\\u{1b}, ALIAS=OTHER (disabled)\nnormal: TOKEN (enabled)\n"
+        "probe\\nFORGED=command\\r\\t\\u{1b}\\literal中文: TOKEN\\nFORGED=with\\u{1b}, ALIAS=OTHER (disabled)\nnormal: TOKEN (enabled, rebind required)\n"
     );
     assert_eq!(
         fs::read_to_string(state.join("config.toml")).unwrap(),
@@ -13572,10 +16719,13 @@ fn identity_init_encodes_result_rows_preserving_argv_and_multiline_toml_hint() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+    let staged = PathBuf::from(fs::read_to_string(argv).unwrap());
+    assert_ne!(staged, identity);
     assert_eq!(
-        fs::read_to_string(argv).unwrap(),
-        identity.to_str().unwrap()
+        staged.parent().unwrap().parent().unwrap(),
+        identity.parent().unwrap().canonicalize().unwrap()
     );
+    assert!(!staged.exists());
     assert_eq!(
         fs::read_to_string(&identity).unwrap(),
         "# recipient: age1review\u{1b}\\literal中文\n"
@@ -13627,7 +16777,7 @@ if [ "$1" = -y ]; then
     exit 0
 fi
 [ "$1" = -o ] && [ "$#" = 2 ] || exit 91
-[ "$2" = ../identity.txt ] || exit 91
+case "$2" in /*/.shine-identity-*/identity.txt) ;; *) exit 91 ;; esac
 printf '%s\n' '# recipient: age1reviewplaceholder' 'AGE-SECRET-KEY-1FIXTURE' > "$2"
 printf 'called\n' >> "$SHINE_TEST_KEYGEN_LOG"
 /bin/rmdir "$SHINE_TEST_CWD"
@@ -13729,15 +16879,15 @@ fn uninstall_help_describes_default_cleanup_and_rejects_removed_purge() {
     for (args, expected) in [
         (
             vec!["uninstall"],
-            "App targets remove the entire selected category cache, including extra files",
+            "App targets preserve preset files without verified cache ownership",
         ),
         (
             vec!["app", "uninstall"],
-            "Without CATEGORY, remove the entire internal App cache tree; remove the App manifest only when no installation records remain",
+            "Remove the App manifest only when no installation records remain",
         ),
         (
             vec!["shell", "uninstall"],
-            "With TARGET, retain extra cache files and shared files still needed by installed sibling commands",
+            "Preserve extra files and files still needed by installed sibling commands",
         ),
     ] {
         for flag in ["--help", "-h"] {
@@ -13774,10 +16924,9 @@ fn app_uninstall_defaults_to_reviewed_internal_cleanup() {
     ] {
         for external in [false, true] {
             let fixture = Fixture::new();
-            // A project config without presets_dir selects embedded presets while keeping
-            // SHINE_CONFIG_DIR isolated; SHINE_PRESETS below selects the external variant.
+            fixture.cache_stable_version("home/.shine");
             fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
-            let state = fixture.0.join("state");
+            let state = fixture.0.join("home/.shine");
             let cache = state.join("presets/app/git");
             let sibling = state.join("presets/app/sibling");
             fs::create_dir_all(&cache).unwrap();
@@ -13800,7 +16949,7 @@ fn app_uninstall_defaults_to_reviewed_internal_cleanup() {
             let receipt = toml::to_string(&manifest).unwrap();
             fs::write(state.join("app-manifest.toml"), &receipt).unwrap();
             let run = |flags: &[&str]| {
-                let mut command = fixture.command();
+                let mut command = fixture.implicit_home();
                 if external {
                     command.env("SHINE_PRESETS", state.join("presets"));
                 }
@@ -13819,7 +16968,7 @@ fn app_uninstall_defaults_to_reviewed_internal_cleanup() {
                 "{preview_text}"
             );
             assert_eq!(
-                preview_text.contains("would remove app"),
+                preview_text.contains("cache ownership could not be verified"),
                 !external,
                 "{preview_text}"
             );
@@ -13842,11 +16991,10 @@ fn app_uninstall_defaults_to_reviewed_internal_cleanup() {
                 Some(0),
                 "{args:?} external={external}: {removed:?}"
             );
-            let whole = args.len() == 2 && args[0] == "app";
             let removed_text = String::from_utf8_lossy(&removed.stdout);
             assert!(!removed_text.contains("would remove"), "{removed_text}");
             assert_eq!(
-                removed_text.contains("preset cache removed"),
+                removed_text.contains("cache ownership could not be verified"),
                 !external,
                 "{removed_text}"
             );
@@ -13854,19 +17002,11 @@ fn app_uninstall_defaults_to_reviewed_internal_cleanup() {
                 removed_text.contains("empty App manifest removed"),
                 "{removed_text}"
             );
-            if external {
-                assert_eq!(fs::read(cache.join("extra.txt")).unwrap(), b"extra cache");
-            } else {
-                assert!(!cache.exists());
-            }
-            if external || !whole {
-                assert_eq!(
-                    fs::read(sibling.join("extra.txt")).unwrap(),
-                    b"sibling cache"
-                );
-            } else {
-                assert!(!state.join("presets/app").exists());
-            }
+            assert_eq!(fs::read(cache.join("extra.txt")).unwrap(), b"extra cache");
+            assert_eq!(
+                fs::read(sibling.join("extra.txt")).unwrap(),
+                b"sibling cache"
+            );
             assert!(!state.join("app-manifest.toml").exists());
             assert_eq!(
                 fs::read(state.join("config.toml")).unwrap(),
@@ -13951,7 +17091,8 @@ fn app_uninstall_review_uses_the_installed_strategy_after_a_preset_edit() {
 #[test]
 fn app_uninstall_category_retry_reviews_only_the_empty_manifest() {
     let fixture = Fixture::new();
-    let state = fixture.0.join("state");
+    fixture.cache_stable_version("home/.shine");
+    let state = fixture.0.join("home/.shine");
     fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
     let sibling = state.join("presets/app/sibling/extra");
     fs::create_dir_all(sibling.parent().unwrap()).unwrap();
@@ -13964,7 +17105,7 @@ fn app_uninstall_category_retry_reviews_only_the_empty_manifest() {
     fs::write(&guard, empty).unwrap();
     let run = |flags: &[&str]| {
         fixture
-            .command()
+            .implicit_home()
             .args(["app", "uninstall", "git"])
             .args(flags)
             .output()
@@ -14048,7 +17189,8 @@ fn whole_app_cleanup_keeps_protected_receipts_for_forced_retry() {
     use shine_core::install::{AppEntry, AppInstallStrategy, AppManifest, hash_content};
     for mixed in [false, true] {
         let fixture = Fixture::new();
-        let state = fixture.0.join("state");
+        fixture.cache_stable_version("home/.shine");
+        let state = fixture.0.join("home/.shine");
         let cache = state.join("presets/app/git");
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("extra.txt"), "extra cache").unwrap();
@@ -14086,7 +17228,7 @@ fn whole_app_cleanup_keeps_protected_receipts_for_forced_retry() {
         fs::write(&manifest_path, &original_manifest).unwrap();
         let run = |flags: &[&str]| {
             fixture
-                .command()
+                .implicit_home()
                 .args(["app", "uninstall"])
                 .args(flags)
                 .output()
@@ -14095,7 +17237,10 @@ fn whole_app_cleanup_keeps_protected_receipts_for_forced_retry() {
         let preview = run(&["--dry-run"]);
         assert_eq!(preview.status.code(), Some(0), "{preview:?}");
         let text = String::from_utf8_lossy(&preview.stdout);
-        assert!(text.contains("would remove app preset cache"), "{text}");
+        assert!(
+            text.contains("cache ownership could not be verified"),
+            "{text}"
+        );
         assert!(!text.contains("empty App manifest"), "{text}");
         assert!(!text.contains("purged"), "{text}");
         assert_eq!(
@@ -14108,7 +17253,10 @@ fn whole_app_cleanup_keeps_protected_receipts_for_forced_retry() {
         let text = String::from_utf8_lossy(&removed.stdout);
         assert!(text.contains("Uninstall incomplete"), "{text}");
         assert!(text.contains("installation receipts retained"), "{text}");
-        assert!(text.contains("app preset cache removed"), "{text}");
+        assert!(
+            text.contains("cache ownership could not be verified"),
+            "{text}"
+        );
         assert!(!text.contains("empty App manifest removed"), "{text}");
         let remaining: AppManifest =
             toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
@@ -14116,7 +17264,7 @@ fn whole_app_cleanup_keeps_protected_receipts_for_forced_retry() {
         assert_eq!(fs::read(&protected).unwrap(), b"user edit");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
         assert!(!normal.exists());
-        assert!(!state.join("presets/app").exists());
+        assert_eq!(fs::read(cache.join("extra.txt")).unwrap(), b"extra cache");
         let repeated = run(&["--yes"]);
         assert_eq!(repeated.status.code(), Some(1), "{repeated:?}");
         assert!(!String::from_utf8_lossy(&repeated.stdout).contains("preset cache removed"));
@@ -14156,21 +17304,22 @@ fn shell_category_then_whole_uninstall_cleans_remaining_profile_with_approval() 
         vec!["uninstall", "shell/proxy"],
     ] {
         let fixture = Fixture::new();
+        fixture.cache_stable_version("home/.shine");
         fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
         let installed = fixture
-            .command()
+            .implicit_home()
             .args(["shell", "install", "proxy", "--yes"])
             .output()
             .unwrap();
         assert_eq!(installed.status.code(), Some(0), "{installed:?}");
         let removed = fixture
-            .command()
+            .implicit_home()
             .args(&category_args)
             .arg("--yes")
             .output()
             .unwrap();
         assert_eq!(removed.status.code(), Some(0), "{removed:?}");
-        let state = fixture.0.join("state");
+        let state = fixture.0.join("home/.shine");
         let manifest = state.join("shell-manifest.toml");
         let manifest_before = fs::read(&manifest).unwrap();
         let profile = fs::read_dir(state.join("shell"))
@@ -14198,7 +17347,7 @@ fn shell_category_then_whole_uninstall_cleans_remaining_profile_with_approval() 
             .collect::<Vec<_>>();
         for flags in [vec!["--dry-run"], vec![]] {
             let output = fixture
-                .command()
+                .implicit_home()
                 .args(["shell", "uninstall"])
                 .args(&flags)
                 .output()
@@ -14218,7 +17367,7 @@ fn shell_category_then_whole_uninstall_cleans_remaining_profile_with_approval() 
             }
         }
         let removed = fixture
-            .command()
+            .implicit_home()
             .args(["shell", "uninstall", "--yes"])
             .output()
             .unwrap();
@@ -14232,7 +17381,7 @@ fn shell_category_then_whole_uninstall_cleans_remaining_profile_with_approval() 
             assert!(!content.contains("# >>> shine >>>"));
         }
         let repeated = fixture
-            .command()
+            .implicit_home()
             .args(["shell", "uninstall", "--yes"])
             .output()
             .unwrap();
@@ -14248,16 +17397,17 @@ fn shell_uninstall_defaults_to_cleanup_without_widening_target_scope() {
         vec!["shell", "uninstall"],
     ] {
         let fixture = Fixture::new();
+        fixture.cache_stable_version("home/.shine");
         fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
         for target in ["utils/shine-env-export", "utils/shine-theme-sync"] {
             let installed = fixture
-                .command()
+                .implicit_home()
                 .args(["shell", "install", target, "--yes"])
                 .output()
                 .unwrap();
             assert_eq!(installed.status.code(), Some(0), "{installed:?}");
         }
-        let state = fixture.0.join("state");
+        let state = fixture.0.join("home/.shine");
         let extra = state.join("presets/shell/utils/extra.txt");
         fs::write(&extra, "extra cache").unwrap();
         let selected = cli::bin_links::command_path_for_name(
@@ -14269,7 +17419,7 @@ fn shell_uninstall_defaults_to_cleanup_without_widening_target_scope() {
             std::ffi::OsStr::new("shine-theme-sync"),
         );
         let preview = fixture
-            .command()
+            .implicit_home()
             .args(&args)
             .arg("--dry-run")
             .output()
@@ -14278,19 +17428,24 @@ fn shell_uninstall_defaults_to_cleanup_without_widening_target_scope() {
         assert!(selected.exists());
         assert!(sibling.exists());
         assert_eq!(fs::read(&extra).unwrap(), b"extra cache");
-        let denied = fixture.command().args(&args).output().unwrap();
+        let denied = fixture.implicit_home().args(&args).output().unwrap();
         assert_eq!(denied.status.code(), Some(1), "{denied:?}");
         assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
         assert!(selected.exists());
         assert_eq!(fs::read(&extra).unwrap(), b"extra cache");
-        let removed = fixture.command().args(&args).arg("--yes").output().unwrap();
+        let removed = fixture
+            .implicit_home()
+            .args(&args)
+            .arg("--yes")
+            .output()
+            .unwrap();
         assert_eq!(removed.status.code(), Some(0), "{removed:?}");
         assert!(
             fs::symlink_metadata(&selected)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         );
         if args.len() == 2 && args[0] == "shell" {
-            assert!(!state.join("presets/shell").exists());
+            assert_eq!(fs::read(&extra).unwrap(), b"extra cache");
             assert!(!state.join("bin").exists());
         } else {
             assert!(sibling.exists());
@@ -14328,8 +17483,8 @@ fn shell_uninstall_help_describes_inventory_and_cleanup_scope() {
                 "{help}"
             );
             for text in [
-                "without TARGET, remove the entire internal Shell preset cache tree, including extra files",
-                "With TARGET, retain extra cache files and shared files still needed by installed sibling commands",
+                "remove only verified, unchanged Shell cache files",
+                "Preserve extra files and files still needed by installed sibling commands",
                 "External preset sources and config.toml are preserved",
             ] {
                 assert!(help.contains(text), "{help}");
@@ -14389,6 +17544,7 @@ fn invalid_trust_store_notices_encode_paths_without_repairing_state() {
 #[test]
 fn self_uninstall_pending_recovery_never_approves_or_removes_state() {
     let fixture = Fixture::new();
+    fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
     let state = fixture.0.join("state");
     fs::create_dir_all(&state).unwrap();
     let journal = state.join("app-operation-journal.toml");
@@ -14460,6 +17616,111 @@ fn uninstall_manager_path(fixture: &Fixture) -> std::ffi::OsString {
         std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let path = uninstall_manager_path(&f);
+    let state = f.0.join("state");
+    let copy = f.0.join("program/shine");
+    let user = state.join("config.toml");
+    let receipt = state.join("self-installed.json");
+    let marker = state.join("app-secret-fingerprint.key");
+    let journal = state.join(".shine-overlay-clone-switch.json");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(f.0.join("manual")).unwrap();
+    fs::write(&user, "schema_version=2\npresets_overlay_dir='../manual'\n").unwrap();
+    f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
+    fs::write(&marker, [9; 32]).unwrap();
+    let original = fs::read(&user).unwrap();
+    let recorded = fs::read(&receipt).unwrap();
+    let uninstall = || {
+        f.command()
+            .env("PATH", &path)
+            .args(["self", "uninstall", "--yes"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let blocker = fs::File::create(state.join("trust.lock")).unwrap();
+    blocker.try_lock().unwrap();
+    let probe = fs::File::create(state.join("sys-lifecycle.lock")).unwrap();
+    let mut child = uninstall();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(error) => panic!("{error}"),
+            Ok(()) => probe.unlock().unwrap(),
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&journal, "interrupted").unwrap();
+    drop(blocker);
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        !result.status.success()
+            && String::from_utf8_lossy(&result.stderr).contains("shine preset pull"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&user).unwrap(), original);
+    assert_eq!(fs::read(&receipt).unwrap(), recorded);
+    assert_eq!(fs::read(&marker).unwrap(), [9; 32]);
+    assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+    assert!(copy.is_file());
+    fs::remove_file(journal).unwrap();
+    let retry = uninstall().wait_with_output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!copy.exists() && !receipt.exists() && !marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn f16_self_uninstall_queries_the_service_outside_final_locks() {
+    if let Some(state) = std::env::var_os("SHINE_TEST_SERVICE_LOCKS") {
+        let state = PathBuf::from(state);
+        for name in ["config-write.lock", "app-lifecycle.lock"] {
+            let probe = fs::File::options()
+                .create(true)
+                .append(true)
+                .open(state.join(name))
+                .unwrap();
+            probe
+                .try_lock()
+                .expect("service queried under a final cleanup lock");
+        }
+        fs::write(state.join("observed"), "ok").unwrap();
+        return;
+    }
+    let f = Fixture::new();
+    let path = uninstall_manager_path(&f);
+    let state = f.0.join("state");
+    let copy = f.0.join("program/shine");
+    f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
+    let manager = fs::read_dir(f.0.join("tools"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let script = fs::read_to_string(&manager).unwrap().replacen(
+        "#!/bin/sh\n", "#!/bin/sh\n\"$SHINE_TEST_PROBE\" --exact f16_self_uninstall_queries_the_service_outside_final_locks >&2 || exit 1\n", 1);
+    fs::write(manager, script).unwrap();
+    let result = f
+        .command()
+        .env("PATH", path)
+        .env("SHINE_TEST_PROBE", std::env::current_exe().unwrap())
+        .env("SHINE_TEST_SERVICE_LOCKS", &state)
+        .args(["self", "uninstall", "--yes"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(state.join("observed").exists() && !copy.exists());
 }
 
 #[cfg(unix)]
@@ -14538,6 +17799,7 @@ mod self_uninstall_profiles {
 
         fn with_source_command() -> Self {
             let install = Self::new();
+            install.fixture.cache_stable_version("state");
             let preset = install.state.join("presets/shell/demo");
             fs::create_dir_all(&preset).unwrap();
             fs::write(preset.join("demo.sh"), "# fixture; never executed\n").unwrap();
@@ -14618,6 +17880,57 @@ mod self_uninstall_profiles {
     }
 
     #[test]
+    fn old_fish_source_profile_is_owned_only_while_exact() {
+        for edited in [false, true] {
+            let install = Installation::new();
+            install.fixture.cache_stable_version("state");
+            let config = install.state.join("config.toml");
+            let mut settings: toml::Table =
+                toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+            settings.insert("external_shell_mode".into(), "live".into());
+            fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
+            let preset = install.state.join("presets/shell/demo");
+            fs::create_dir_all(&preset).unwrap();
+            fs::write(preset.join("demo.sh"), "# fixture\n").unwrap();
+            fs::write(preset.join("shine.toml"),
+                "[[files]]\nsource='demo.sh'\ntarget='demo-run'\nneeds_source=true\ntransforms=['template']\n").unwrap();
+            install.run(
+                ZSH.0,
+                &[
+                    "trust",
+                    "grant",
+                    "shell/demo/demo-run",
+                    "--development",
+                    "--yes",
+                ],
+            );
+            install.run(ZSH.0, &["shell", "install", "demo/demo-run", "--yes"]);
+            install.completions(&[FISH]);
+            let path = install.state.join("shell/config.fish");
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("__shell-render")
+            );
+            let bin = install.state.join("bin");
+            let mut old = format!(
+                "fish_add_path \"{0}\"\nfunction demo-run\n  source \"{0}/demo-run\" $argv\nend\n",
+                bin.display()
+            );
+            if edited {
+                old.push_str("# personal\n");
+            }
+            fs::write(&path, old).unwrap();
+            if edited {
+                check_preserved(&install, Some("Retain modified Shell script"));
+            } else {
+                install.uninstall(ZSH.0, &[ZSH, FISH], None);
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
     fn bash_recognizes_only_unmodified_zsh_script_at_shared_path() {
         check_removal(&[ZSH], "/bin/bash");
         let install = Installation::new();
@@ -14627,6 +17940,22 @@ mod self_uninstall_profiles {
         fs::write(&path, &edited).unwrap();
         install.uninstall("/bin/bash", &[], Some("Retain modified Shell script"));
         assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn shell_removal_reviews_the_config_after_removing_a_proxy() {
+        let install = Installation::with_source_command();
+        install.run(
+            ZSH.0,
+            &["env", "proxy", "install", "echo", "--with", "TEST_KEY"],
+        );
+        install.run(ZSH.0, &["self", "uninstall", "--yes"]);
+        for path in ["bin/echo", "shell-manifest.toml", "proxy-manifest.toml"] {
+            assert!(!install.state.join(path).exists(), "{path}");
+        }
+        assert!(!install.copy.exists());
+        let text = fs::read_to_string(install.state.join("config.toml")).unwrap();
+        assert!(!text.contains("self_install_dest") && !text.contains("TEST_KEY"));
     }
 
     #[test]
@@ -14705,6 +18034,54 @@ mod self_uninstall_profiles {
     }
 
     #[test]
+    fn stage46_final_uninstall_rechecks_earlier_domain_locks() {
+        for (blocked, earlier) in [
+            ("trust.lock", "sys-lifecycle.lock"),
+            ("config-write.lock", "trust.lock"),
+        ] {
+            let install = Installation::new();
+            let state = &install.state;
+            if blocked == "config-write.lock" {
+                // The receipt still owns the copy, but no settings rewrite is needed.
+                fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
+            }
+            let blocker = fs::File::create(state.join(blocked)).unwrap();
+            blocker.try_lock().unwrap();
+            let probe = fs::File::create(state.join(earlier)).unwrap();
+            let before = runtime_swap::files(state);
+            let mut child = install
+                .command(&install.copy, ZSH.0)
+                .args(["self", "uninstall", "--yes"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match probe.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Err(error) => panic!("{error}"),
+                    Ok(()) => probe.unlock().unwrap(),
+                }
+                assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let path = state.join("app-lifecycle.lock");
+            fs::remove_file(&path).unwrap();
+            let replacement = fs::File::create(&path).unwrap();
+            replacement.try_lock().unwrap();
+            drop(blocker);
+            let out = child.wait_with_output().unwrap();
+            assert!(!out.status.success() && install.copy.is_file(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("retry"),
+                "{out:?}"
+            );
+            assert_eq!(runtime_swap::files(state), before);
+        }
+    }
+
+    #[test]
     fn rechecks_scripts_and_programs_after_waiting_for_locks() {
         enum Change {
             EditScript,
@@ -14772,7 +18149,8 @@ mod self_uninstall_profiles {
             assert!(!out.status.success(), "{out:?}");
             let expected = match change {
                 Change::EditScript => "differs from the generated script",
-                _ => "shared Shell installation changed during review",
+                Change::RecordedCopy => "configuration changed",
+                Change::PathCopy => "shared Shell installation changed during review",
             };
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains(expected),
@@ -14795,9 +18173,102 @@ mod self_uninstall_profiles {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_security() {
+    let f = Fixture::new();
+    // Only the uninstall subprocesses need a predictable account-wide task query.
+    let tools = f.0.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let build = Command::new("rustc")
+        .args([
+            "--edition",
+            "2024",
+            "tests/support/windows_service_query.rs",
+            "-o",
+        ])
+        .arg(tools.join("powershell.exe"))
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let observed = f.0.join("queried");
+    let uninstall = |flag: &str, query_error: bool, code| {
+        let mut cmd = f.command();
+        cmd.env("PATH", &tools)
+            .env("SHINE_TEST_SERVICE_QUERY", &observed)
+            .env_remove("SHINE_TEST_SERVICE_ERROR");
+        if query_error {
+            cmd.env("SHINE_TEST_SERVICE_ERROR", "1");
+        }
+        let output = cmd.args(["self", "uninstall", flag]).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        fs::remove_file(&observed).expect("uninstall must query the fixture service manager");
+        output
+    };
+    let state = f.0.join("state");
+    let copy = f.0.join("program/shine.exe");
+    f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
+    let config = state.join("config.toml");
+    let alias = state.join("alias");
+    let marker = state.join("app-secret-fingerprint.key");
+    fs::write(&marker, [7; 32]).unwrap();
+    let original = fs::read_to_string(&config).unwrap() + "\n# personal\n";
+    assert!(original.contains("self_install_dest"));
+    fs::write(&config, &original).unwrap();
+    fs::hard_link(&config, &alias).unwrap();
+    let preview = uninstall("--dry-run", false, 0);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Cleanup blocked"));
+    let failed = uninstall("--yes", false, 1);
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("hard link"),
+        "{failed:?}"
+    );
+    assert_eq!(fs::read_to_string(&alias).unwrap(), original);
+    assert_eq!(fs::read(&marker).unwrap(), [7; 32]);
+    assert!(copy.exists() && state.join("self-installed.json").exists());
+
+    fs::remove_file(alias).unwrap();
+    let unavailable = uninstall("--yes", true, 1);
+    assert!(
+        String::from_utf8_lossy(&unavailable.stderr)
+            .contains("could not verify the legacy HTTP service"),
+        "{unavailable:?}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(fs::read(&marker).unwrap(), [7; 32]);
+    assert!(copy.exists() && state.join("self-installed.json").exists());
+
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let security = |script: &str| {
+        let output = Command::new(&powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env_remove("PSModulePath")
+            .env("SHINE_TEST_CONFIG", &config)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    security(
+        "$ErrorActionPreference='Stop'; $a=Get-Acl -LiteralPath $env:SHINE_TEST_CONFIG; $a.SetAccessRuleProtection($true,$true); Set-Acl -LiteralPath $env:SHINE_TEST_CONFIG -AclObject $a",
+    );
+    let query = "(Get-Acl -LiteralPath $env:SHINE_TEST_CONFIG).Sddl";
+    let before = security(query);
+    assert!(!before.is_empty());
+    let stream = state.join("config.toml:personal");
+    fs::write(&stream, b"stream").unwrap();
+    uninstall("--yes", false, 0);
+    let edited = fs::read_to_string(&config).unwrap();
+    assert!(!edited.contains("self_install_dest") && edited.contains("# personal"));
+    assert_eq!(security(query), before);
+    assert_eq!(fs::read(stream).unwrap(), b"stream");
+    assert!(!copy.exists() && !marker.exists() && !state.join("self-installed.json").exists());
+}
+
 #[cfg(unix)]
 #[test]
-fn self_uninstall_resolves_relative_destinations_in_each_config() {
+fn self_uninstall_clears_only_the_user_destination_even_when_project_matches() {
     let fixture = Fixture::new();
     let path = uninstall_manager_path(&fixture);
     let state = fixture.0.join("state");
@@ -14805,10 +18276,18 @@ fn self_uninstall_resolves_relative_destinations_in_each_config() {
     let project = fixture.0.join("project");
     let cwd = project.join("subdir");
     fs::create_dir_all(&cwd).unwrap();
+    let initial = fixture.0.join("initial/subdir");
+    fs::create_dir_all(&initial).unwrap();
+    fs::write(
+        fixture.0.join("initial/shine.config.toml"),
+        "self_install_dest='elsewhere'\n",
+    )
+    .unwrap();
+    let project_dir = std::cell::Cell::new(&initial);
     let run = |args: &[&str]| {
         let output = fixture
             .command()
-            .current_dir(&cwd)
+            .current_dir(project_dir.get())
             .env("PATH", &path)
             .env("SHINE_CONFIG_DIR", "../../state")
             .args(args)
@@ -14818,6 +18297,7 @@ fn self_uninstall_resolves_relative_destinations_in_each_config() {
         String::from_utf8(output.stdout).unwrap()
     };
     run(&["self", "install", "--dest", copy.to_str().unwrap()]);
+    project_dir.set(&cwd);
     let global = state.join("config.toml");
     let local = project.join("shine.config.toml");
     let global_config = "# global\nschema_version=2\nself_install_dest='program/shine'\n";
@@ -14832,22 +18312,31 @@ fn self_uninstall_resolves_relative_destinations_in_each_config() {
         .lines()
         .filter_map(|line| line.strip_prefix("Clear the recorded self_install_dest in "))
         .collect();
-    assert_eq!(edits, ["../../state/config.toml"], "{preview}");
+    let expected = cwd.canonicalize().unwrap().join("../../state/config.toml");
+    assert_eq!(edits, [expected.to_str().unwrap()], "{preview}");
     assert_eq!(fs::read_to_string(&local).unwrap(), other_dest);
     assert_eq!(fs::read_to_string(&global).unwrap(), global_config);
 
+    // A distinct user-configured symlink is not the receipt-owned entry, even
+    // when it resolves to the same executable.
     fs::write(
-        &local,
-        "self_install_dest='../state/program/shine'\n# project\n",
+        &global,
+        "schema_version=2\nself_install_dest='../project/program/shine'\n",
     )
     .unwrap();
+    let preview = run(&["self", "uninstall", "--dry-run"]);
+    assert!(!preview.contains("Clear the recorded self_install_dest"));
+    fs::write(&global, global_config).unwrap();
+
+    let matching = "self_install_dest='../state/program/shine'\n# project\n";
+    fs::write(&local, matching).unwrap();
     let applied = run(&["self", "uninstall", "--yes"]);
     assert!(applied.contains("Clear the recorded self_install_dest"));
     assert_eq!(
         fs::read_to_string(&global).unwrap(),
         "# global\nschema_version=2\n"
     );
-    assert_eq!(fs::read_to_string(&local).unwrap(), "# project\n");
+    assert_eq!(fs::read_to_string(&local).unwrap(), matching);
     assert_eq!(fs::read_link(&alias).unwrap(), copy);
     assert!(!copy.exists() && !state.join("self-installed.json").exists());
 }
@@ -14979,6 +18468,14 @@ fn self_uninstall_keeps_restored_cache_files_through_both_inventory_checks() {
                 .command()
                 .env("PATH", &paths)
                 .env("SHINE_CONFIG_DIR", config_dir)
+                .env(
+                    "SHINE_PRESETS",
+                    if args.starts_with(&["app", "install"]) {
+                        "source"
+                    } else {
+                        ""
+                    },
+                )
                 .args(args)
                 .output()
                 .unwrap()
@@ -15006,7 +18503,7 @@ fn self_uninstall_keeps_restored_cache_files_through_both_inventory_checks() {
         let result = run(&["self", "uninstall", "--yes"]);
         assert_eq!(fs::read(&restored).unwrap(), b"original");
         assert!(!root.join("demo/config.shine.bak").exists());
-        assert!(!root.join("other").exists());
+        assert_eq!(fs::read(root.join("other/extra")).unwrap(), b"cache");
         assert!(!receipt.exists());
         assert!(
             result.status.success(),
@@ -15157,9 +18654,14 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
         "export INIT_VERSION=one\ntouch \"$HOME/should-not-run\"\n",
     )
     .unwrap();
+    let project = fixture.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("shine.config.toml"), "presets_dir='missing'\n").unwrap();
+    let cwd = std::cell::Cell::new(&fixture.0);
     let run = |args: &[&str]| {
         fixture
             .command()
+            .current_dir(cwd.get())
             .env("SHELL", "/bin/zsh")
             .env("SHINE_PRESETS", &presets)
             .env("NO_COLOR", "1")
@@ -15188,6 +18690,7 @@ fn sys_init_cli_reviews_trust_and_refreshes_without_executing_or_recording_items
     assert!(String::from_utf8_lossy(&applied.stdout).contains("current terminal was not reloaded"));
     assert_eq!(fs::read(&active).unwrap(), fs::read(&base).unwrap());
     let before = upgrade_tree_state(&fixture.0.join("home"));
+    cwd.set(&project);
     let again = run(&["sys", "init", "--yes"]);
     assert!(again.status.success(), "{again:?}");
     assert!(String::from_utf8_lossy(&again.stdout).contains("already up to date"));
@@ -15454,5 +18957,1954 @@ fn self_uninstall_distinguishes_symlinks_from_surviving_programs() {
             assert!(!fs::read_to_string(&zsh).unwrap().contains("# >>> shine"));
             assert_eq!(fs::read_to_string(&rc).unwrap(), "before\r\nafter\r\n");
         }
+    }
+}
+
+#[test]
+fn f13_init_only_creates_the_project_env_table_and_keeps_an_existing_sidecar() {
+    let f = Fixture::new();
+    let sidecar = f.0.join("shine.env.toml");
+    let original = "# keep\nMARK='local'\n";
+    fs::write(&sidecar, original).unwrap();
+    let out = f.run_expect_code(&["init", "--yes"], 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("shine.env.toml") && !text.contains("presets_dir"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(f.0.join("shine.config.toml")).unwrap(),
+        "[env]\n"
+    );
+    assert!(f.0.join("state/config-write.lock").is_file());
+    assert_eq!(fs::read_dir(f.0.join("state")).unwrap().count(), 1);
+    assert!(!f.0.join(".shine.config.toml.shine.lock").exists());
+    assert_eq!(
+        f.run_expect_code(&["env", "get", "MARK"], 0).stdout,
+        b"local\n"
+    );
+}
+
+#[test]
+fn f13_project_install_and_upgrade_use_user_app_root_and_shell_mode() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let state = f.0.join("state");
+    let project = f.0.join("shine.config.toml");
+    let legacy = "presets_dir='missing'\nexternal_shell_mode='live'\napp_default_dest_root='wrong'\nself_install_dest='wrong/shine'\n";
+    fs::write(&project, legacy).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=2\napp_default_dest_root='apps'\nexternal_shell_mode='snapshot'\n",
+    )
+    .unwrap();
+    let source = state.join("presets");
+    let app = source.join("app/demo");
+    let shell = source.join("shell/tools");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&shell).unwrap();
+    let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+    fs::write(
+        shell.join("shine.toml"),
+        format!("metadata_schema_version=2\n[[files]]\nsource='{script}'\ntarget='tool'\n"),
+    )
+    .unwrap();
+    for (op, version) in [("install", "v1"), ("upgrade", "v2")] {
+        fs::write(app.join("settings"), version).unwrap();
+        fs::write(shell.join(script), format!("# {version}\n")).unwrap();
+        f.run_expect_code(&["trust", "grant", "shell/tools/tool", "--yes"], 0);
+        f.run_expect_code(&[op, "app/demo", "--yes"], 0);
+        f.run_expect_code(&[op, "shell/tools/tool", "--yes"], 0);
+        assert_eq!(
+            fs::read_to_string(state.join("apps/demo/settings")).unwrap(),
+            version
+        );
+        assert_eq!(
+            fs::read_to_string(state.join("installed/shell/tools").join(script)).unwrap(),
+            format!("# {version}\n")
+        );
+        assert!(!f.0.join("wrong").exists());
+        assert_eq!(fs::read_to_string(&project).unwrap(), legacy);
+    }
+}
+
+#[test]
+fn f14_unattended_identity_review_precedes_decryption_and_broker_start() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let file = f.0.join("state/config.toml");
+    let project = f.0.join("shine.config.toml");
+    for (user, old) in [
+        ("age_identity='id'", ""),
+        ("age_identities=['id']", ""),
+        ("", "age_identities=[]"),
+        ("", "age_identity='OLD_CANARY'"),
+        ("", "age_identities=42"),
+    ] {
+        let settings =
+            format!("schema_version=2\n{user}\n[env]\nCIPHER='age:YQ=='\nHYBRID='hybrid:bad'\n");
+        fs::write(&file, &settings).unwrap();
+        fs::write(&project, old).unwrap();
+        for args in [
+            &["env", "secret", "decrypt", "CIPHER"][..],
+            &["env", "secret", "decrypt", "HYBRID"],
+            &["ssh", "--secret-broker", "fixture.invalid"],
+        ] {
+            let out = f
+                .command()
+                .env("PATH", f.0.join("tmp"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            let diagnostic = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                diagnostic.contains("absolute user path") && !diagnostic.contains("OLD_CANARY"),
+                "{args:?} {out:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), settings);
+        assert_eq!(fs::read_to_string(&project).unwrap(), old);
+        assert!(!f.0.join("state/run/ssh").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f08_age_reads_the_same_runtime_identities_from_two_projects() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let state = f.0.join("state");
+    let tools = f.0.join("tmp");
+    let log = f.0.join("calls");
+    let age = tools.join("age");
+    fs::write(
+        &age,
+        r#"#!/bin/sh
+echo "$1" >> "$LOG"
+if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+[ "$1" = -d ] || exit 10
+shift
+for name in $EXPECTED; do
+    [ "$1" = -i ] && [ "$2" = "$SHINE_CONFIG_DIR/$name" ] || exit 11
+    IFS= read -r marker < "$2" && [ "$marker" = "runtime-$name" ] || exit 12
+    shift 2
+done
+[ "$#" = 1 ] && [ -f "$1" ] || exit 13
+printf decrypted
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(age, fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in ["state", "project-a", "project-b"] {
+        let root = f.0.join(dir);
+        fs::create_dir_all(root.join("age")).unwrap();
+        for name in ["first", "second", "age/identity.txt"] {
+            let marker = if dir == "state" { "runtime" } else { dir };
+            fs::write(root.join(name), format!("{marker}-{name}\n")).unwrap();
+        }
+    }
+    for dir in ["project-a", "project-b"] {
+        let cwd = f.0.join(dir);
+        fs::write(cwd.join("shine.config.toml"), "[env]\n").unwrap();
+        fs::write(cwd.join("missing"), "decoy").unwrap();
+        for (settings, expected, review) in [
+            ("age_identity='first'", "first", true),
+            ("age_identities=['second','first']", "second first", true),
+            (
+                "age_identity=' first '\nage_identities=['','second','first']",
+                "first second",
+                true,
+            ),
+            (
+                "age_identity=' '\nage_identities=['']",
+                "age/identity.txt",
+                false,
+            ),
+            ("age_identities=['first','missing']", "", true),
+        ] {
+            let user = format!("schema_version=2\n{settings}\n[env]\nK='age:YQ=='\n");
+            fs::write(state.join("config.toml"), &user).unwrap();
+            let mut cmd = f.command();
+            cmd.current_dir(&cwd)
+                .env("PATH", &tools)
+                .env("LOG", &log)
+                .env("EXPECTED", expected)
+                .args(["env", "secret", "decrypt", "K"]);
+            let mut answered = false;
+            let (status, text, _) = run_terminal_review(cmd, false, |text| {
+                if !answered && text.contains("Use these identities") {
+                    assert!(!log.exists());
+                    answered = true;
+                    return Some(b"yes\n");
+                }
+                None
+            });
+            assert_eq!(answered, review, "{text}");
+            assert_eq!(status.success(), !expected.is_empty(), "{text}");
+            if expected.is_empty() {
+                assert!(
+                    text.contains("identity file not found") && !log.exists(),
+                    "{text}"
+                );
+            } else {
+                assert!(text.ends_with("decrypted"), "{text}");
+                assert_eq!(fs::read_to_string(&log).unwrap(), "--version\n-d\n");
+                fs::remove_file(&log).unwrap();
+            }
+            assert_eq!(fs::read_to_string(state.join("config.toml")).unwrap(), user);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f08_review_rechecks_appearance_and_removal_of_the_runtime_default() {
+    use std::os::unix::fs::PermissionsExt;
+    for existed in [false, true] {
+        let f = Fixture::new();
+        f.cache_stable_version("state");
+        let state = f.0.join("state");
+        fs::create_dir(state.join("age")).unwrap();
+        let default = state.join("age/identity.txt");
+        if existed {
+            fs::write(&default, "before").unwrap();
+        }
+        fs::write(
+            state.join("config.toml"),
+            "schema_version=2\n[env]\nONE_SECRET='YQ=='\nTWO_SECRET='age:YQ=='\n",
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("shine.config.toml"),
+            "age_identity='old-project-key'\n",
+        )
+        .unwrap();
+        let calls = f.0.join("calls");
+        for name in ["gpg", "age", "target"] {
+            let path = f.0.join("tmp").join(name);
+            fs::write(&path, "#!/bin/sh\n: > \"$CALLS\"\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut cmd = f.command();
+        cmd.env("PATH", f.0.join("tmp")).env("CALLS", &calls).args([
+            "env",
+            "run",
+            "--no-workspace",
+            "--with",
+            "ONE",
+            "--with",
+            "TWO",
+            "--",
+            "target",
+        ]);
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(cmd, false, |text| {
+            if !answered && text.contains("Use these identities") {
+                assert_eq!(text.contains(default.to_str().unwrap()), existed);
+                if existed {
+                    fs::remove_file(&default).unwrap();
+                } else {
+                    fs::write(&default, "after").unwrap();
+                }
+                answered = true;
+                return Some(b"yes\n");
+            }
+            None
+        });
+        assert!(
+            answered
+                && !status.success()
+                && text.contains("identities changed during confirmation")
+                && !calls.exists(),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f14_review_binds_runtime_paths_once_before_tools_and_never_prompts_a_proxy() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    let project = f.0.join("shine.config.toml");
+    let tools = f.0.join("tmp");
+    let calls = f.0.join("calls");
+    let file = state.join("config.toml");
+    fs::create_dir_all(&state).unwrap();
+    for name in ["first", "second"] {
+        fs::write(state.join(name), "synthetic user\n").unwrap();
+        fs::write(f.0.join(name), "cwd decoy\n").unwrap();
+    }
+    for (name, body) in [
+        (
+            "age",
+            r#"if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+[ "$1" = -d ] && [ "$2" = -i ] && [ "$3" = "$SHINE_CONFIG_DIR/first" ] &&
+[ "$4" = -i ] && [ "$5" = "$SHINE_CONFIG_DIR/second" ] && [ "$#" = 6 ] || exit 4
+printf synthetic"#,
+        ),
+        ("gpg", "printf synthetic"),
+        ("target", "exit 0"),
+    ] {
+        let path = tools.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {name} >> \"$LOG\"\n{body}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let command = |args: &[&str]| {
+        let mut cmd = f.command();
+        cmd.env("PATH", &tools).env("LOG", &calls).args(args);
+        cmd
+    };
+    let base = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['ONE','TWO']\n[env]\nONE_SECRET='YQ=='\nTWO_SECRET='age:YQ=='\nTHREE_SECRET='age:Yg=='\n";
+    let relative = format!("age_identity='first'\nage_identities=['second','first']\n{base}");
+    let absolute = format!(
+        "age_identities={}\n",
+        toml::Value::try_from([state.join("first"), state.join("second")]).unwrap()
+    );
+    let explicit = format!("{absolute}{base}");
+    let run = [
+        "env",
+        "run",
+        "--no-workspace",
+        "--with",
+        "ONE",
+        "--with",
+        "TWO",
+        "--with",
+        "THREE",
+        "--",
+        "target",
+    ];
+    let target = tools.join("target");
+    let proxy = [
+        "env",
+        "proxy",
+        "exec",
+        "--target",
+        target.to_str().unwrap(),
+        "demo",
+    ];
+    let prompt = "Use these identities for this invocation?";
+    for (user, legacy) in [
+        (&relative, ""),
+        (&explicit, "age_identities=[]"),
+        (&explicit, "age_identity='OLD_CANARY'"),
+    ] {
+        fs::write(&file, user).unwrap();
+        fs::write(&project, legacy).unwrap();
+        for args in [
+            &run[..],
+            &[
+                "ssh",
+                "--secret-broker",
+                "--with-secret",
+                "ONE",
+                "fixture.invalid",
+            ],
+            &[
+                "ssh",
+                "--with-secret",
+                "ONE",
+                "--with-secret",
+                "TWO",
+                "fixture.invalid",
+            ],
+        ] {
+            let out = command(args).output().unwrap();
+            assert!(!out.status.success() && !calls.exists(), "{out:?}");
+        }
+        let (status, text, _) = run_terminal_review(command(&proxy), false, |_| None);
+        assert!(
+            !status.success() && !text.contains(prompt) && !calls.exists(),
+            "{text}"
+        );
+        for approve in [false, true] {
+            let mut seen = false;
+            let (status, text, _) = run_terminal_review(command(&run), false, |text| {
+                if !seen && text.contains(prompt) {
+                    seen = true;
+                    assert!(!calls.exists());
+                    return Some(if approve { b"yes\n" } else { b"\n" });
+                }
+                None
+            });
+            assert!(seen && status.success() == approve, "{text}");
+            assert_eq!(text.matches(prompt).count(), 1, "{text}");
+            for name in ["first", "second"] {
+                assert!(text.contains(state.join(name).to_str().unwrap()), "{text}");
+            }
+            assert!(
+                !text.contains("OLD_CANARY") && !text.contains("synthetic"),
+                "{text}"
+            );
+            if approve {
+                assert_eq!(
+                    fs::read_to_string(&calls).unwrap(),
+                    "gpg\nage\nage\nage\nage\ntarget\n"
+                );
+                fs::remove_file(&calls).unwrap();
+            }
+            assert!(!calls.exists());
+        }
+        assert!(!command(&run).output().unwrap().status.success());
+        assert!(!calls.exists());
+        assert_eq!(fs::read_to_string(&file).unwrap(), *user);
+        assert_eq!(fs::read_to_string(&project).unwrap(), legacy);
+    }
+    // A review cannot survive a configuration edit during the prompt.
+    fs::write(&file, &relative).unwrap();
+    fs::write(&project, "").unwrap();
+    let mut changed = false;
+    let (status, text, _) = run_terminal_review(command(&run), false, |text| {
+        if !changed && text.contains(prompt) {
+            fs::write(&file, &explicit).unwrap();
+            changed = true;
+            return Some(b"yes\n");
+        }
+        None
+    });
+    assert!(
+        changed && !status.success() && !calls.exists() && text.contains("configuration changed"),
+        "{text}"
+    );
+    for old in ["", &absolute] {
+        fs::write(&project, old).unwrap();
+        let out = command(&run).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+
+    // A complete bound launcher must reject a pending review even on a PTY.
+    // The mixed batch would otherwise release the GPG value first.
+    fs::remove_file(&calls).unwrap();
+    fs::write(&file, &relative).unwrap();
+    fs::write(&project, "").unwrap();
+    let install = command(&[
+        "env", "proxy", "install", "target", "--with", "ONE", "--with", "TWO",
+    ])
+    .output()
+    .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let bound = [
+        "--config-dir",
+        state.to_str().unwrap(),
+        "env",
+        "proxy",
+        "__launch",
+        "--",
+        "target",
+    ];
+    let installed = fs::read_to_string(&file).unwrap();
+    let reviewed = installed.replace(
+        "age_identity='first'\nage_identities=['second','first']\n",
+        &absolute,
+    );
+    for (user, local) in [(&installed, ""), (&reviewed, "age_identities=[]")] {
+        fs::write(&file, user).unwrap();
+        fs::write(&project, local).unwrap();
+        let (status, text, _) = run_terminal_review(command(&bound), false, |_| None);
+        assert!(
+            !status.success()
+                && text.contains("cannot confirm age identities")
+                && !text.contains(prompt)
+                && !calls.exists(),
+            "{text}"
+        );
+    }
+    fs::write(&project, "").unwrap();
+    let out = command(&bound).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "age\ngpg\nage\nage\ntarget\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn f14_identity_list_shows_only_user_paths_and_rejects_piped_approval() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let name = "identity\nFORGED=path";
+    fs::write(
+        state.join(name),
+        "# recipient: age1user\nAGE-PLUGIN-PHONE-1EXAMPLE\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join(name),
+        "# recipient: age1decoy\nAGE-PLUGIN-PHONE-1EXAMPLE\n",
+    )
+    .unwrap();
+    let original = format!(
+        "schema_version=2\nage_identity={}\n",
+        toml::Value::String(name.into())
+    );
+    fs::write(state.join("config.toml"), &original).unwrap();
+    fs::write(f.0.join("shine.config.toml"), "age_identity='OLD_CANARY'").unwrap();
+    let mut cmd = f.command();
+    cmd.env("PATH", f.0.join("tmp"))
+        .args(["env", "secret", "identity", "list"]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let mut seen = false;
+    let (status, text, _) = run_terminal_review(cmd, false, |text| {
+        if !seen && text.contains("Use these identities") {
+            seen = true;
+            return Some(b"y\n");
+        }
+        None
+    });
+    assert!(
+        status.success() && seen && text.contains("age1user"),
+        "{text}"
+    );
+    assert!(
+        text.contains("identity\\nFORGED=path")
+            && !text.contains("\nFORGED")
+            && !text.contains("OLD_CANARY")
+            && !text.contains("decoy"),
+        "{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("config.toml")).unwrap(),
+        original
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3_execution_rechecks_initially_absent_project_after_identity_review() {
+    for listing in [true, false] {
+        let f = Fixture::new();
+        f.cache_stable_version("state");
+        fs::write(
+            f.0.join("state/config.toml"),
+            "schema_version=2\nage_identity='id'\n[env]\nK='age:YQ=='\n",
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("state/id"),
+            "# recipient: age1user\nAGE-PLUGIN-PHONE-1EXAMPLE\n",
+        )
+        .unwrap();
+        let mut cmd = f.command();
+        cmd.env("PATH", f.0.join("tmp")).args(["env", "secret"]);
+        cmd.args(if listing {
+            ["identity", "list"]
+        } else {
+            ["decrypt", "K"]
+        });
+        let mut answered = false;
+        let (status, text, _) = run_terminal_review(cmd, false, |output| {
+            if !answered && output.contains("Use these identities") {
+                fs::write(f.0.join("shine.config.toml"), "age_identities=[]").unwrap();
+                answered = true;
+                return Some(b"yes\n");
+            }
+            None
+        });
+        assert!(answered && status.success() == listing, "{text}");
+        assert!(
+            if listing {
+                text.contains("age1user")
+            } else {
+                text.contains("project changed")
+            },
+            "{text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3_workspace_cache_cannot_skip_or_retry_cancelled_identity_review() {
+    use std::os::unix::fs::PermissionsExt;
+    for age_source in [true, false] {
+        let f = Fixture::new();
+        f.cache_stable_version("state");
+        let tools = f.0.join("tmp");
+        let log = f.0.join("calls");
+        for name in ["age", "gpg", "target"] {
+            let path = tools.join(name);
+            fs::write(
+                &path,
+                format!(
+                    r#"#!/bin/sh
+echo {name} >> "$LOG"
+if [ "$1" = --version ]; then echo v1.3.0; exit; fi
+if [ "$1" = --encrypt ]; then /bin/cat >/dev/null || exit 1; fi
+printf "version=1\n[values]\nTOKEN='synthetic'\n"
+"#
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(f.0.join("shine.workspace.toml"),"version=2\n[env]\nfiles=['values.toml']\n[env.encryption]\nbackend='gpg'\ngpg_recipients=['test']\n").unwrap();
+        let source = if age_source { "age:YQ==" } else { "YQ==" };
+        fs::write(
+            f.0.join("values.toml"),
+            format!("version=1\n[secret]\nTOKEN=true\n[payload]\ndata='{source}'\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(f.0.join("state/age")).unwrap();
+        fs::write(f.0.join("state/age/identity.txt"), "synthetic").unwrap();
+        let user = f.0.join("state/config.toml");
+        fs::write(&user, "schema_version=2\n").unwrap();
+        let run = || {
+            let mut cmd = f.command();
+            cmd.env("PATH", &tools)
+                .env("LOG", &log)
+                .env_remove("SUDO_USER")
+                .env("XDG_CACHE_HOME", f.0.join("cache"))
+                .args(["env", "run", "--mode", "test", "--", "target"]);
+            cmd
+        };
+        let warm = run().output().unwrap();
+        assert!(warm.status.success() && warm.stderr.is_empty(), "{warm:?}");
+        let root = f.0.canonicalize().unwrap();
+        let id = shine_core::digest::sha256_hex(root.as_os_str().as_encoded_bytes());
+        let base = if cfg!(target_os = "macos") {
+            "home/Library/Caches"
+        } else {
+            "cache"
+        };
+        let cache =
+            f.0.join(base)
+                .join("shine/projects")
+                .join(id)
+                .join("env-test.toml");
+        if !age_source {
+            // Retain the actual cache key, but make the cache itself require age.
+            let mut doc: toml::Value =
+                toml::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+            doc["modes"]["test"]["data"] = "age:YQ==".into();
+            fs::write(&cache, toml::to_string(&doc).unwrap()).unwrap();
+        }
+        let before = fs::read(&cache).unwrap();
+        fs::remove_file(&log).unwrap();
+        fs::write(user, "schema_version=2\nage_identity='relative'\n").unwrap();
+        let mut replied = false;
+        let (status, text, _) = run_terminal_review(run(), false, |output| {
+            if !replied && output.contains("Use these identities") {
+                replied = true;
+                return Some(b"n\n");
+            }
+            None
+        });
+        assert!(
+            replied
+                && !status.success()
+                && text.contains("confirmation cancelled")
+                && !log.exists(),
+            "{text}"
+        );
+        assert_eq!(text.matches("Use these identities").count(), 1);
+        assert_eq!(fs::read(cache).unwrap(), before);
+    }
+}
+
+#[test]
+fn stage37_shared_helper_cannot_use_yes_as_code_consent() {
+    for action in ["install", "upgrade"] {
+        let f = Fixture::new();
+        f.cache_stable_version("state");
+        let state = f.0.join("state");
+        let category = state.join("presets/shell/tools");
+        fs::create_dir_all(&category).unwrap();
+        let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+        fs::write(
+            category.join("shine.toml"),
+            format!("metadata_schema_version=2\n[[files]]\nsource='{script}'\ntarget='tool'\n"),
+        )
+        .unwrap();
+        fs::write(category.join(script), "# fixture\n").unwrap();
+        fs::write(category.join("helper.data"), "old").unwrap();
+        let grant = ["trust", "grant", "shell/tools/tool", "--yes"];
+        f.run_expect_code(&grant, 0);
+        f.run_expect_code(&["install", "shell/tools/tool", "--yes"], 0);
+        let receipt = state.join("shell-manifest.toml");
+        let before = fs::read(&receipt).unwrap();
+        let installed = state.join("installed/shell/tools/helper.data");
+        fs::write(category.join("helper.data"), "changed").unwrap();
+        let args = [action, "shell/tools/tool", "--yes"];
+        let blocked = f.run_no_color(&args);
+        assert!(!blocked.status.success(), "{action}: {blocked:?}");
+        assert!(
+            String::from_utf8_lossy(&blocked.stderr).contains("shell/tools/tool"),
+            "{blocked:?}"
+        );
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert_eq!(fs::read(&installed).unwrap(), b"old");
+        f.run_expect_code(&grant, 0);
+        f.run_expect_code(&args, 0);
+        assert_eq!(fs::read(&installed).unwrap(), b"changed");
+        let noop = f.run_expect_code(&["upgrade", "shell/tools/tool", "--yes"], 0);
+        assert!(
+            String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."),
+            "{noop:?}"
+        );
+    }
+}
+
+fn grant_shell_pair(f: &Fixture) {
+    for name in ["a", "b"] {
+        f.run_expect_code(
+            &["trust", "grant", &format!("shell/tools/{name}"), "--yes"],
+            0,
+        );
+    }
+}
+
+fn shell_pair_fixture() -> Fixture {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    let state = f.0.join("state");
+    let category = state.join("presets/shell/tools");
+    fs::create_dir_all(&category).unwrap();
+    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    let mut metadata = String::from("metadata_schema_version=2\n");
+    for name in ["a", "b"] {
+        fs::write(
+            category.join(format!("{name}.{ext}")),
+            format!("# {name}\n"),
+        )
+        .unwrap();
+        metadata.push_str(&format!(
+            "[[files]]\nsource='{name}.{ext}'\ntarget='{name}'\n"
+        ));
+    }
+    fs::write(category.join("shine.toml"), metadata).unwrap();
+    f
+}
+
+fn installed_shell_pair() -> Fixture {
+    let f = shell_pair_fixture();
+    grant_shell_pair(&f);
+    f.run_expect_code(&["install", "shell/tools", "--yes"], 0);
+    f
+}
+
+#[test]
+fn stage37_cli_retries_partial_snapshot_receipts_before_declaring_convergence() {
+    use shine_core::runtime::ShellManifest;
+    let f = installed_shell_pair();
+    let state = f.0.join("state");
+    let category = state.join("presets/shell/tools");
+    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    let path = state.join("shell-manifest.toml");
+    let read = || toml::from_str::<ShellManifest>(&fs::read_to_string(&path).unwrap()).unwrap();
+    let original = read();
+    fs::write(category.join(format!("b.{ext}")), "# changed\n").unwrap();
+    fs::write(category.join("helper.data"), "changed").unwrap();
+    grant_shell_pair(&f);
+    let args = ["upgrade", "shell/tools", "--yes"];
+    f.run_expect_code(&args, 0);
+    let complete = read();
+    let mut partial = complete.clone();
+    *partial
+        .entries
+        .iter_mut()
+        .find(|e| e.command == "b")
+        .unwrap() = original
+        .entries
+        .into_iter()
+        .find(|e| e.command == "b")
+        .unwrap();
+    assert_ne!(complete, partial);
+    fs::write(&path, toml::to_string(&partial).unwrap()).unwrap();
+    let retry = f.run_expect_code(&args, 0);
+    assert!(
+        !String::from_utf8_lossy(&retry.stdout).contains("Nothing to upgrade."),
+        "{retry:?}"
+    );
+    assert_eq!(read(), complete);
+    let noop = f.run_expect_code(&args, 0);
+    assert!(
+        String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."),
+        "{noop:?}"
+    );
+}
+
+#[test]
+fn stage38_cli_snapshot_sibling_without_receipt_requires_review_and_keeps_its_files() {
+    use shine_core::runtime::ShellManifest;
+    let f = installed_shell_pair();
+    let state = f.0.join("state");
+    let path = state.join("shell-manifest.toml");
+    let read = || toml::from_str::<ShellManifest>(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut mixed = read();
+    mixed.entries.retain(|e| e.command == "a");
+    fs::write(&path, toml::to_string(&mixed).unwrap()).unwrap();
+    let installed = state.join("installed/shell/tools");
+    #[cfg(unix)]
+    let launcher = || fs::read_link(state.join("bin/b")).unwrap();
+    #[cfg(windows)]
+    let launcher =
+        || ["b.ps1", "b.cmd"].map(|name| fs::read(state.join("bin").join(name)).unwrap());
+    let before = launcher();
+    fs::write(state.join("presets/shell/tools/helper.data"), "shared").unwrap();
+    f.run_expect_code(&["trust", "grant", "shell/tools/a", "--yes"], 0);
+    for action in ["install", "upgrade"] {
+        let blocked = f.run_no_color(&[action, "shell/tools/a", "--yes"]);
+        assert!(
+            !blocked.status.success()
+                && String::from_utf8_lossy(&blocked.stderr).contains("shell/tools/b"),
+            "{blocked:?}"
+        );
+        assert_eq!(read(), mixed);
+        assert!(!installed.join("helper.data").exists());
+    }
+    f.run_expect_code(&["trust", "grant", "shell/tools/b", "--yes"], 0);
+    // Upgrade normalizes the suffix to its category (ADR 0022). Install
+    // keeps the command selection and must leave the sibling unreceipted.
+    f.run_expect_code(&["install", "shell/tools/a", "--yes"], 0);
+    assert_eq!(read().entries.len(), 1);
+    assert_eq!(launcher(), before);
+    f.run_expect_code(&["uninstall", "shell/tools/a", "--yes"], 0);
+    assert_eq!(launcher(), before);
+    assert_eq!(fs::read(installed.join("helper.data")).unwrap(), b"shared");
+    assert_eq!(
+        fs::read(installed.join(if cfg!(windows) { "b.ps1" } else { "b.sh" })).unwrap(),
+        b"# b\n"
+    );
+}
+
+#[cfg(unix)]
+mod stage38_parent_components {
+    use super::*;
+    use shine_core::runtime::ShellManifest;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    fn run(f: &Fixture, args: &[&str], success: bool) {
+        let result = f
+            .command()
+            .current_dir(f.0.join("project/sub"))
+            .env("SHINE_CONFIG_DIR", "../../state")
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
+        if !success {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("shell/tools/b"),
+                "{result:?}"
+            );
+        }
+    }
+
+    fn mixed() -> Fixture {
+        let f = shell_pair_fixture();
+        fs::create_dir_all(f.0.join("project/sub")).unwrap();
+        for name in ["a", "b"] {
+            run(
+                &f,
+                &["trust", "grant", &format!("shell/tools/{name}"), "--yes"],
+                true,
+            );
+        }
+        run(&f, &["install", "shell/tools", "--yes"], true);
+        let path = f.0.join("state/shell-manifest.toml");
+        let mut manifest: ShellManifest =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(manifest.entries.len(), 2);
+        manifest.entries.retain(|entry| entry.command == "a");
+        assert!(manifest.entries[0].snapshot_digest.is_some());
+        fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+        f
+    }
+
+    fn check_update(f: &Fixture, dependent: bool) {
+        let state = f.0.join("state");
+        let b = state.join("bin/b");
+        let identity = || {
+            (
+                fs::read_link(&b).unwrap(),
+                fs::symlink_metadata(&b).unwrap().ino(),
+            )
+        };
+        let before = identity();
+        let manifest = state.join("shell-manifest.toml");
+        let original = fs::read(&manifest).unwrap();
+        let tree = state.join("installed/shell/tools");
+        fs::write(state.join("presets/shell/tools/helper.data"), "new").unwrap();
+        run(f, &["trust", "grant", "shell/tools/a", "--yes"], true);
+        let install = ["install", "shell/tools/a", "--yes"];
+        if dependent {
+            run(f, &install, false);
+            assert_eq!(original, fs::read(&manifest).unwrap());
+            assert!(!tree.join("helper.data").exists());
+            run(f, &["trust", "grant", "shell/tools/b", "--yes"], true);
+        }
+        run(f, &install, true);
+        assert_eq!(fs::read(tree.join("helper.data")).unwrap(), b"new");
+        assert_eq!(identity(), before);
+        let after: ShellManifest = toml::from_str(&fs::read_to_string(manifest).unwrap()).unwrap();
+        assert_eq!(after.entries.len(), 1);
+        assert_eq!(after.entries[0].command, "a");
+        run(f, &["uninstall", "shell/tools/a", "--yes"], true);
+        assert_eq!(identity(), before);
+        assert_eq!(tree.exists(), dependent);
+        assert_eq!(
+            fs::read(b).unwrap(),
+            if dependent {
+                b"# b\n".as_slice()
+            } else {
+                b"outside".as_slice()
+            }
+        );
+    }
+
+    #[test]
+    fn original_absolute_target() {
+        let f = mixed();
+        let link = fs::read_link(f.0.join("state/bin/b")).unwrap();
+        assert!(
+            link.is_absolute()
+                && link
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir),
+            "{link:?}"
+        );
+        check_update(&f, true);
+    }
+
+    #[test]
+    fn relative_target() {
+        let f = mixed();
+        let b = f.0.join("state/bin/b");
+        fs::remove_file(&b).unwrap();
+        symlink("../installed/shell/tools/b.sh", b).unwrap();
+        check_update(&f, true);
+    }
+
+    fn alias_fixture() -> Fixture {
+        let f = mixed();
+        let bin = f.0.join("state/bin");
+        fs::remove_file(bin.join("b")).unwrap();
+        symlink(f.0.join("state/installed/shell"), bin.join("via")).unwrap();
+        symlink("via/../shell/tools/b.sh", bin.join("b")).unwrap();
+        f
+    }
+
+    #[test]
+    fn alias_before_parent() {
+        check_update(&alias_fixture(), true);
+    }
+
+    #[test]
+    fn category_removal_cannot_claim_a_link_through_an_alias() {
+        let f = alias_fixture();
+        let bin = f.0.join("state/bin");
+        run(&f, &["uninstall", "shell/tools", "--yes"], true);
+        assert_eq!(fs::read(bin.join("b")).unwrap(), b"# b\n");
+        assert_eq!(
+            fs::read_link(bin.join("b")).unwrap(),
+            PathBuf::from("via/../shell/tools/b.sh")
+        );
+    }
+
+    #[test]
+    fn outside_alias_does_not_claim_snapshot() {
+        let f = mixed();
+        let bin = f.0.join("state/bin");
+        let outside = f.0.join("other");
+        fs::create_dir_all(outside.join("sub/child")).unwrap();
+        fs::create_dir_all(outside.join("installed/shell/tools")).unwrap();
+        fs::write(outside.join("installed/shell/tools/b.sh"), "outside").unwrap();
+        fs::remove_file(bin.join("b")).unwrap();
+        symlink(outside.join("sub/child"), bin.join("via")).unwrap();
+        symlink("via/../../installed/shell/tools/b.sh", bin.join("b")).unwrap();
+        check_update(&f, false);
+    }
+
+    #[test]
+    fn uninstall_keeps_script_without_any_upgrade() {
+        let f = mixed();
+        run(&f, &["uninstall", "shell/tools/a", "--yes"], true);
+        assert_eq!(fs::read(f.0.join("state/bin/b")).unwrap(), b"# b\n");
+    }
+}
+
+#[cfg(unix)]
+#[path = "support/runtime_swap.rs"]
+mod runtime_swap;
+
+mod stage42 {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct Projects {
+        f: Fixture,
+        state: PathBuf,
+        sources: PathBuf,
+        app: PathBuf,
+        rendered: PathBuf,
+        sys: PathBuf,
+    }
+
+    impl Projects {
+        fn new(mode: &str) -> Self {
+            let f = sys_output_fixture();
+            let state = f.0.join("state");
+            let sources = state.join("presets");
+            let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+            let shell = sources.join("shell/tools");
+            fs::create_dir_all(&shell).unwrap();
+            fs::write(shell.join("shine.toml"),format!("metadata_schema_version=2\n[[files]]\nsource='{script}'\ntarget='tool'\ntransforms=['template']\n[files.permissions]\nschema_version=1\nenvironment=[{{name='TEAM',sensitivity='plain'}}]\n")).unwrap();
+            fs::write(shell.join(script), "# shell @@TEAM@@\n").unwrap();
+            let meta = write_app_fixture(&f, "demo", "demo", &["data"]);
+            fs::write(meta,"metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nenvironment=[{name='TEAM',sensitivity='plain'}]\n[[files]]\nsource='data'\ntransforms=['template']\n").unwrap();
+            fs::write(sources.join("app/demo/data"), "app @@TEAM@@").unwrap();
+            for os in ["macos", "ubuntu", "arch", "windows"] {
+                let dir = sources.join("sys").join(os);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("shine.toml"),"version=2\n[[items]]\nid='plain'\nlabel='Plain'\nmode='managed'\ndriver='managed-file'\npermissions={schema_version=1,environment=[{name='TEAM',sensitivity='plain'}]}\n[items.config]\nsource='managed.txt'\ntarget='~/.config/plain.txt'\ntransforms=['template']\n").unwrap();
+                fs::write(dir.join("managed.txt"), "sys @@TEAM@@").unwrap();
+            }
+            fs::write(
+                state.join("config.toml"),
+                format!("schema_version=2\nexternal_shell_mode='{mode}'\n"),
+            )
+            .unwrap();
+            for project in ["alpha", "beta"] {
+                let dir = f.0.join(project);
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("shine.config.toml"),format!("presets_dir='missing'\napp_default_dest_root='private'\n[env]\nTEAM='PROJECT_{project}'\n")).unwrap();
+                fs::write(
+                    dir.join("shine.env.toml"),
+                    format!("TEAM='SIDECAR_{project}'\n"),
+                )
+                .unwrap();
+            }
+            let this = Self {
+                app: f.0.join("home/demo/data"),
+                rendered: state.join("rendered/shell/tools").join(script),
+                sys: f.0.join("home/.config/plain.txt"),
+                f,
+                state,
+                sources,
+            };
+            this.user("one");
+            this
+        }
+
+        fn user(&self, value: &str) {
+            fs::write(
+                self.state.join("shine.env.toml"),
+                format!("TEAM='{value}'\n"),
+            )
+            .unwrap();
+        }
+
+        fn command(&self, project: &str, args: &[&str]) -> Command {
+            let mut c = self.f.command();
+            c.env("SHINE_PRESETS", &self.sources)
+                .env("NO_COLOR", "1")
+                .current_dir(self.f.0.join(project))
+                .args(args);
+            c
+        }
+
+        #[track_caller]
+        fn run(&self, project: &str, args: &[&str]) -> String {
+            let out = self.command(project, args).output().unwrap();
+            assert!(out.status.success(), "{project} {args:?}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                !text.contains("PROJECT_") && !text.contains("SIDECAR_"),
+                "{text}"
+            );
+            text
+        }
+
+        fn install(&self, development: bool) {
+            let mut grant = vec!["trust", "grant", "shell/tools/tool", "--yes"];
+            if development {
+                grant.push("--development");
+            }
+            self.run("alpha", &grant);
+            self.run("alpha", &["install", "shell/tools/tool", "--yes"]);
+            self.run("beta", &["install", "app/demo", "--yes"]);
+            self.run("alpha", &["sys", "apply", "plain", "--yes"]);
+            self.assert_outputs("one");
+        }
+
+        fn assert_outputs(&self, value: &str) {
+            assert_eq!(
+                fs::read_to_string(&self.app).unwrap(),
+                format!("app {value}")
+            );
+            assert_eq!(
+                fs::read_to_string(&self.rendered).unwrap(),
+                format!("# shell {value}\n")
+            );
+            assert_eq!(
+                fs::read_to_string(&self.sys).unwrap(),
+                format!("sys {value}")
+            );
+        }
+
+        fn blocked_upgrade(&self, domain: &str, change: impl FnOnce()) -> Output {
+            self.waiting_upgrade(
+                domain,
+                if domain == "admin" { "shell" } else { "app" },
+                &["upgrade", "--yes"],
+                change,
+            )
+        }
+
+        fn waiting_upgrade(
+            &self,
+            domain: &str,
+            held: &str,
+            args: &[&str],
+            change: impl FnOnce(),
+        ) -> Output {
+            let blocked = if domain == "admin" {
+                self.f.0.join("tmp/shine-admin.lockfile")
+            } else {
+                self.state.join(format!("{domain}-lifecycle.lock"))
+            };
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(blocked)
+                .unwrap();
+            lock.try_lock().unwrap();
+            let probe = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(self.state.join(format!("{held}-lifecycle.lock")))
+                .unwrap();
+            let mut child = self
+                .command("beta", args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                if domain != "sys" || fs::read(&self.app).unwrap_or_default() == b"app two" {
+                    match probe.try_lock() {
+                        Err(fs::TryLockError::WouldBlock) => break,
+                        Ok(()) => probe.unlock().unwrap(),
+                        Err(err) => panic!("{err}"),
+                    }
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "missing {domain} wait"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if domain == "admin" {
+                // Allow the initial observation under the lifecycle lock to finish.
+                std::thread::sleep(Duration::from_millis(350));
+                assert!(child.try_wait().unwrap().is_none());
+                assert!(matches!(
+                    probe.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            change();
+            drop(lock);
+            child.wait_with_output().unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    fn swapped_runtime(domain: &str, args: &[&str], alias: bool, equivalent: bool) {
+        use runtime_swap::{duplicate, files};
+        use std::os::unix::fs::symlink;
+
+        let mut p = Projects::new("snapshot");
+        let independent = p.f.0.join("external");
+        fs::rename(&p.sources, &independent).unwrap();
+        p.sources = independent;
+        let a = p.f.0.join("a");
+        let b = p.f.0.join("b");
+        if alias {
+            fs::rename(&p.state, &a).unwrap();
+            symlink(&a, &p.state).unwrap();
+        }
+        if domain == "shell" {
+            p.run("alpha", &["trust", "grant", "shell/tools/tool", "--yes"]);
+        }
+        if args[0] == "upgrade" {
+            p.run("alpha", &["install", "app/demo", "--yes"]);
+            fs::write(p.sources.join("app/demo/data"), "new @@TEAM@@").unwrap();
+        }
+        fs::File::create(p.f.0.join("tmp/shine-admin.lockfile")).unwrap();
+        fs::File::create(p.state.join(format!("{domain}-lifecycle.lock"))).unwrap();
+        let held = duplicate(&p.state, &b, domain);
+        let before = files(&p.state);
+        let home = p.f.0.join("home");
+        let targets = files(&home);
+        let out = p.waiting_upgrade("admin", domain, args, || {
+            if alias {
+                fs::remove_file(&p.state).unwrap();
+                symlink(if equivalent { &a } else { &b }, &p.state).unwrap();
+            } else {
+                fs::rename(&p.state, &a).unwrap();
+                fs::rename(&b, &p.state).unwrap();
+            }
+        });
+        assert_eq!(out.status.success(), equivalent, "{args:?}: {out:?}");
+        if equivalent {
+            assert_eq!(fs::read(&p.app).unwrap(), b"app one");
+            assert!(a.join("app-manifest.toml").is_file());
+            assert_eq!(files(&b), before);
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("retry"),
+                "{out:?}"
+            );
+            assert_eq!(files(&home), targets);
+            assert_eq!(files(&a), before);
+            assert_eq!(files(&p.state), before);
+            drop(held);
+            // The duplicate intentionally omits the release cache. Keep the retry local.
+            p.f.cache_stable_version("state");
+            p.run("beta", args);
+            assert!(p.state.join(format!("{domain}-manifest.toml")).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_redirected_runtime_stops_before_any_domain_write() {
+        for (domain, args) in [
+            ("app", &["install", "app/demo", "--yes"][..]),
+            ("app", &["upgrade", "app/demo", "--yes"]),
+            ("app", &["upgrade", "--yes"]),
+            ("shell", &["install", "shell/tools/tool", "--yes"]),
+            ("sys", &["sys", "apply", "plain", "--yes"]),
+        ] {
+            swapped_runtime(domain, args, true, false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_replacing_runtime_at_the_same_path_stops_install() {
+        swapped_runtime("app", &["install", "app/demo", "--yes"], false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_relinking_to_the_same_runtime_allows_install() {
+        swapped_runtime("app", &["install", "app/demo", "--yes"], true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage46_shell_checks_both_held_locks_after_admin_wait() {
+        for domain in ["app", "shell"] {
+            let p = Projects::new("snapshot");
+            let args = ["install", "shell/tools/tool", "--yes"];
+            p.run("alpha", &["trust", "grant", "shell/tools/tool", "--yes"]);
+            fs::File::create(p.f.0.join("tmp/shine-admin.lockfile")).unwrap();
+            fs::File::create(p.state.join("shell-lifecycle.lock")).unwrap();
+            let lock = p.state.join(format!("{domain}-lifecycle.lock"));
+            let other = p.f.0.join("replacement");
+            let held = fs::File::create(&other).unwrap();
+            held.try_lock().unwrap();
+            let before = runtime_swap::files(&p.state);
+            let out = p.waiting_upgrade("admin", "shell", &args, || {
+                fs::rename(&other, &lock).unwrap();
+            });
+            assert!(!out.status.success(), "{domain}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("retry"),
+                "{out:?}"
+            );
+            assert_eq!(runtime_swap::files(&p.state), before);
+            drop(held);
+            p.run("beta", &args);
+            assert!(p.rendered.exists());
+        }
+    }
+
+    #[test]
+    fn batch_rechecks_later_domains_after_first_lock_wait() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let before = fs::read(p.state.join("shell-manifest.toml")).unwrap();
+        let out = p.blocked_upgrade("shell", || fs::write(&p.app, "user edit").unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read_to_string(&p.rendered).unwrap(),
+            "# shell one\n",
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read(p.state.join("shell-manifest.toml")).unwrap(),
+            before
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("revalidate the App upgrade"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&p.app).unwrap(), b"user edit");
+        assert_eq!(fs::read(&p.sys).unwrap(), b"sys one");
+    }
+
+    #[test]
+    fn batch_waiting_on_admin_lock_observes_the_other_domains_but_ignores_projects() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let before = upgrade_tree_state(&p.state);
+        let out = p.blocked_upgrade("admin", || fs::write(&p.sys, "personal").unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read(&p.app).unwrap(), b"app one");
+        assert_eq!(fs::read(&p.sys).unwrap(), b"personal");
+        assert_eq!(before, upgrade_tree_state(&p.state));
+        fs::write(&p.sys, "sys one").unwrap();
+        let out = p.blocked_upgrade("admin", || {
+            fs::write(p.f.0.join("beta/shine.config.toml"), "bad=[").unwrap()
+        });
+        assert!(out.status.success(), "{out:?}");
+        p.assert_outputs("two");
+    }
+
+    #[test]
+    fn late_sys_failure_reports_completed_domains() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let out = p.blocked_upgrade("sys", || fs::write(&p.sys, "personal").unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read(&p.app).unwrap(), b"app two");
+        assert_eq!(fs::read(&p.rendered).unwrap(), b"# shell two\n");
+        assert_eq!(fs::read(&p.sys).unwrap(), b"personal");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Sys") && err.contains("Shell") && err.contains("App"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn projects_share_outputs_approvals_and_read_only_convergence() {
+        for mode in ["snapshot", "live"] {
+            let p = Projects::new(mode);
+            p.f.cache_stable_version("state");
+            p.install(mode == "live");
+            let home = p.f.0.join("home");
+            let snapshot = || [upgrade_tree_state(&home), upgrade_tree_state(&p.state)];
+            let before = snapshot();
+            let args = ["upgrade", "--verbose", "--full-plan"];
+            let first = p.run("alpha", &args);
+            assert_eq!(first.matches("Fingerprint").count(), 3, "{first}");
+            assert!(first.contains("environment plain TEAM"), "{first}");
+            assert_eq!(first, p.run("beta", &args));
+            assert_eq!(
+                p.run("alpha", &["app", "info", "demo"]),
+                p.run("beta", &["app", "info", "demo"])
+            );
+            for target in ["app/demo/data", "sys/plain", "shell/tools/tool"] {
+                if target == "sys/plain" {
+                    p.run("beta", &["sys", "status"]);
+                } else {
+                    p.run("beta", &["update", target]);
+                }
+                p.run("beta", &["upgrade", target, "--yes"]);
+            }
+            assert_eq!(before, snapshot(), "{mode}");
+            fs::write(p.f.0.join("beta/shine.env.toml"), "invalid=[").unwrap();
+            assert_eq!(first, p.run("beta", &args));
+            assert_eq!(before, snapshot());
+            p.user("two");
+            p.run("alpha", &["upgrade", "app/demo", "--yes"]);
+            assert_eq!(fs::read(&p.app).unwrap(), b"app two");
+            assert_eq!(fs::read(&p.sys).unwrap(), b"sys one");
+            p.run("beta", &["upgrade", "sys/plain", "--yes"]);
+            p.run("beta", &["upgrade", "shell/tools/tool", "--yes"]);
+            p.assert_outputs("two");
+            p.user("three");
+            p.run("beta", &["upgrade", "--yes"]);
+            p.assert_outputs("three");
+            let after = snapshot();
+            assert_ne!(first, p.run("alpha", &args));
+            assert_eq!(after, snapshot());
+            // An Env permission still requires ordinary review even at equal
+            // bytes. Exercise actual convergence with a static source as well.
+            write_app_fixture(&p.f, "demo", "demo", &["data"]);
+            p.run("alpha", &["upgrade", "app/demo", "--yes"]);
+            assert_eq!(fs::read(&p.app).unwrap(), b"managed");
+            for domain in ["app", "sys", "shell"] {
+                fs::remove_file(p.state.join(format!("{domain}-lifecycle.lock"))).unwrap();
+            }
+            let converged = snapshot();
+            for project in ["alpha", "beta"] {
+                assert!(p.run(project, &args).contains("Nothing to upgrade."));
+                assert_eq!(converged, snapshot());
+            }
+            for target in ["app/demo", "shell/tools", "sys/plain"] {
+                if target == "sys/plain" {
+                    p.run("beta", &["sys", "uninstall", "plain", "--yes"]);
+                } else {
+                    p.run("beta", &["uninstall", target, "--yes"]);
+                }
+            }
+            for path in [&p.app, &p.rendered, &p.sys] {
+                assert!(!path.exists(), "{path:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_generator_runs_only_on_install_and_explicit_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Projects::new("snapshot");
+        p.f.cache_stable_version("state");
+        let app = p.sources.join("app/demo");
+        let script = app.join("generate.sh");
+        fs::write(app.join("shine.toml"),"metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nfilesystem=[{access=['execute'],base='preset',path='generate.sh'}]\nenvironment=[{name='TEAM',sensitivity='plain'}]\n[[files]]\nsource='data'\ngenerator={script='generate.sh',env=[{source='TEAM',sensitivity='plain'}],when_env='TEAM',auto=false}\n").unwrap();
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$TEAM\" >> \"$HOME/calls\"\nprintf '%s' \"$TEAM\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        p.run("alpha", &["trust", "grant", "app/demo", "--yes"]);
+        p.run("alpha", &["install", "app/demo", "--yes"]);
+        let calls = p.f.0.join("home/calls");
+        assert_eq!(fs::read(&calls).unwrap(), b"one\n");
+        p.user("two");
+        let before = upgrade_tree_state(&p.state);
+        for args in [
+            &["app", "info", "demo"][..],
+            &["update", "app/demo"],
+            &["upgrade", "app/demo", "--yes"],
+            &["upgrade", "--yes"],
+        ] {
+            p.run("beta", args);
+            assert_eq!(fs::read(&calls).unwrap(), b"one\n");
+            assert_eq!(fs::read(&p.app).unwrap(), b"one");
+        }
+        assert_eq!(before, upgrade_tree_state(&p.state));
+        p.run("beta", &["app", "refresh", "demo", "data", "--yes"]);
+        assert_eq!(fs::read(&calls).unwrap(), b"one\ntwo\n");
+        assert_eq!(fs::read(&p.app).unwrap(), b"two");
+    }
+
+    #[test]
+    fn shell_command_suffix_updates_the_installed_category_across_projects() {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        let script = if cfg!(windows) {
+            "second.ps1"
+        } else {
+            "second.sh"
+        };
+        let meta = dir.join("shine.toml");
+        let text = fs::read_to_string(&meta).unwrap();
+        fs::write(
+            &meta,
+            format!("{text}\n[[files]]\nsource='{script}'\ntarget='second'\n"),
+        )
+        .unwrap();
+        fs::write(dir.join(script), "# before\n").unwrap();
+        for command in ["tool", "second"] {
+            p.run(
+                "alpha",
+                &["trust", "grant", &format!("shell/tools/{command}"), "--yes"],
+            );
+        }
+        p.run("alpha", &["install", "shell/tools", "--yes"]);
+        let other = p.state.join("installed/shell/tools").join(script);
+        assert_eq!(fs::read(&other).unwrap(), b"# before\n");
+        fs::write(dir.join(script), "# after\n").unwrap();
+        let args = ["upgrade", "shell/tools/tool", "--yes"];
+        p.run("beta", &["trust", "grant", "shell/tools/tool", "--yes"]);
+        let denied = p.command("beta", &args).output().unwrap();
+        assert!(!denied.status.success(), "{denied:?}");
+        assert_eq!(fs::read(&other).unwrap(), b"# before\n");
+        p.run("beta", &["trust", "grant", "shell/tools/second", "--yes"]);
+        p.run("beta", &args);
+        assert_eq!(fs::read(&other).unwrap(), b"# after\n");
+        assert!(
+            p.run("alpha", &["upgrade", "shell/tools"])
+                .contains("Nothing to upgrade.")
+        );
+    }
+
+    #[test]
+    fn first_wait_rechecks_both_app_files() {
+        let p = Projects::new("snapshot");
+        write_app_fixture(&p.f, "demo", "demo", &["data", "second"]);
+        p.run("alpha", &["install", "app/demo", "--yes"]);
+        let other = p.app.with_file_name("second");
+        for file in ["data", "second"] {
+            fs::write(p.sources.join("app/demo").join(file), "new").unwrap();
+        }
+        p.assert_pair("app", &p.app, &other, b"managed", b"new");
+    }
+
+    #[test]
+    fn first_wait_rechecks_both_sys_files() {
+        let p = Projects::new("snapshot");
+        for os in ["macos", "arch", "ubuntu", "windows"] {
+            let dir = p.sources.join("sys").join(os);
+            let path = dir.join("shine.toml");
+            let first = fs::read_to_string(&path).unwrap();
+            let second = first
+                .trim_start_matches("version=2\n")
+                .replace("id='plain'", "id='second'")
+                .replace("plain.txt", "second.txt");
+            fs::write(path, format!("{first}{second}")).unwrap();
+        }
+        for item in ["plain", "second"] {
+            p.run("alpha", &["sys", "apply", item, "--yes"]);
+        }
+        p.user("two");
+        p.assert_pair(
+            "sys",
+            &p.sys,
+            &p.sys.with_file_name("second.txt"),
+            b"sys one",
+            b"sys two",
+        );
+    }
+
+    #[test]
+    fn first_wait_rechecks_both_shell_outputs() {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        let name = if cfg!(windows) { "z.ps1" } else { "z.sh" };
+        let path = dir.join("shine.toml");
+        let first = fs::read_to_string(&path).unwrap();
+        let second = first
+            .trim_start_matches("metadata_schema_version=2\n")
+            .replace("tool", "z");
+        fs::write(path, format!("{first}{second}")).unwrap();
+        fs::write(dir.join(name), "# shell @@TEAM@@\n").unwrap();
+        for command in ["tool", "z"] {
+            p.run(
+                "alpha",
+                &["trust", "grant", &format!("shell/tools/{command}"), "--yes"],
+            );
+        }
+        p.run("alpha", &["install", "shell/tools", "--yes"]);
+        p.user("two");
+        p.assert_pair(
+            "shell",
+            &p.rendered,
+            &p.rendered.with_file_name(name),
+            b"# shell one\n",
+            b"# shell two\n",
+        );
+    }
+
+    impl Projects {
+        fn assert_pair(
+            &self,
+            domain: &str,
+            first: &std::path::Path,
+            second: &std::path::Path,
+            before: &[u8],
+            after: &[u8],
+        ) {
+            let manifest = self.state.join(format!("{domain}-manifest.toml"));
+            let receipt = fs::read(&manifest).unwrap();
+            let args = ["upgrade", "--yes"];
+            let out = self.waiting_upgrade("admin", domain, &args, || {
+                assert_eq!(fs::read(first).unwrap(), before);
+                assert_eq!(fs::read(second).unwrap(), before);
+                fs::write(second, "local edit").unwrap();
+            });
+            assert_eq!(fs::read(first).unwrap(), before, "{out:?}");
+            assert_eq!(fs::read(second).unwrap(), b"local edit", "{out:?}");
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+            assert!(
+                !self
+                    .state
+                    .join(format!("{domain}-operation-journal.toml"))
+                    .exists()
+            );
+            fs::write(second, before).unwrap();
+            let ok = self.waiting_upgrade("admin", domain, &args, || {
+                fs::write(self.f.0.join("beta/shine.env.toml"), "broken=[").unwrap()
+            });
+            assert!(ok.status.success(), "{ok:?}");
+            assert_eq!(fs::read(first).unwrap(), after);
+            assert_eq!(fs::read(second).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn first_wait_targeted_shell_keeps_a_concurrent_render_edit() {
+        let p = Projects::new("snapshot");
+        p.install(false);
+        p.user("two");
+        let args = ["upgrade", "shell/tools", "--yes"];
+        let receipt = fs::read(p.state.join("shell-manifest.toml")).unwrap();
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(&p.rendered).unwrap();
+            }
+            let out = p.waiting_upgrade("admin", "shell", &args, || {
+                fs::write(&p.rendered, "local edit").unwrap()
+            });
+            assert_eq!(fs::read(&p.rendered).unwrap(), b"local edit", "{out:?}");
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(
+                fs::read(p.state.join("shell-manifest.toml")).unwrap(),
+                receipt
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p.rendered, fs::Permissions::from_mode(0o644)).unwrap();
+            let out = p.waiting_upgrade("admin", "shell", &args, || {
+                fs::set_permissions(&p.rendered, fs::Permissions::from_mode(0o600)).unwrap()
+            });
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(
+                fs::metadata(&p.rendered).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stage43_legacy_link_waits_for_snapshot_and_fresh_approval() {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        fs::write(
+            dir.join("shine.toml"),
+            "metadata_schema_version=2\n[[files]]\nsource='tool.sh'\ntarget='tool'\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tool.sh"), "# never invoked\n").unwrap();
+        p.run("alpha", &["trust", "grant", "shell/tools/tool", "--yes"]);
+        let link = p.state.join("bin/tool");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("tool.sh"), &link).unwrap();
+        for file in [
+            p.f.0.join("tmp/shine-admin.lockfile"),
+            p.state.join("shell-lifecycle.lock"),
+        ] {
+            fs::File::options()
+                .append(true)
+                .create(true)
+                .open(file)
+                .unwrap();
+        }
+        let expected = p.state.join("installed/shell/tools/tool.sh");
+        let original = dir.join("tool.sh");
+        for input in [p.state.join("shine.env.toml"), original.clone()] {
+            let before = fs::read(&input).unwrap();
+            let result = p.blocked_upgrade("admin", || {
+                fs::write(&input, "# changed during wait\n").unwrap();
+            });
+            assert!(!result.status.success(), "{result:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), original);
+            assert!(!expected.exists());
+            assert!(!p.state.join("shell-manifest.toml").exists());
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            assert!(!p.state.join("bin/tool.shine.rollback").exists());
+            assert_eq!(fs::read(&link).unwrap(), fs::read(&original).unwrap());
+            fs::write(input, before).unwrap();
+        }
+        let mut during = None;
+        let result = p.blocked_upgrade("admin", || {
+            during = Some(fs::read_link(&link).unwrap());
+            fs::write(p.f.0.join("beta/shine.config.toml"), "[").unwrap();
+        });
+        assert_eq!(during.unwrap(), original);
+        assert_eq!(fs::read_link(&link).unwrap(), expected);
+        assert_eq!(fs::read(&original).unwrap(), b"# never invoked\n");
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::read(&link).unwrap(), b"# never invoked\n");
+        assert!(p.state.join("shell-manifest.toml").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_ordinary_install_blocks_legacy_switch_before_shared_writes() {
+        for selection in ["shell/tools", "shell/tools/a"] {
+            let p = Projects::new("snapshot");
+            let dir = p.sources.join("shell/tools");
+            fs::write(dir.join("shine.toml"),"metadata_schema_version=2\n[[files]]\nsource='a.sh'\ntarget='a'\n[[files]]\nsource='b.sh'\ntarget='b'\n").unwrap();
+            for tool in ["a", "b"] {
+                fs::write(dir.join(format!("{tool}.sh")), format!("# inert {tool}\n")).unwrap();
+            }
+            for tool in ["a", "b"] {
+                p.run(
+                    "alpha",
+                    &["trust", "grant", &format!("shell/tools/{tool}"), "--yes"],
+                );
+            }
+            let original = dir.join("a.sh");
+            let link = p.state.join("bin/a");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            let out = p
+                .command("alpha", &["install", selection, "--yes"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), original);
+            for missing in [
+                "shell-operation-journal.toml",
+                "shell-manifest.toml",
+                "bin/b",
+                "bin/a.shine.rollback",
+                "installed/shell/tools",
+                "shell/profile.sh",
+            ] {
+                assert!(
+                    p.state.join(missing).symlink_metadata().is_err(),
+                    "{missing}: {out:?}"
+                );
+            }
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("--replace-managed"),
+                "{out:?}"
+            );
+            p.run(
+                "beta",
+                &["install", "shell/tools", "--replace-managed", "--yes"],
+            );
+            let manifest = fs::read_to_string(p.state.join("shell-manifest.toml")).unwrap();
+            for tool in ["a", "b"] {
+                assert_eq!(
+                    fs::read_link(p.state.join("bin").join(tool)).unwrap(),
+                    p.state.join(format!("installed/shell/tools/{tool}.sh"))
+                );
+                assert!(manifest.contains(&format!("command = \"{tool}\"")));
+            }
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            p.run("alpha", &["upgrade", "shell/tools", "--yes"]);
+            p.run("alpha", &["uninstall", "shell/tools", "--yes"]);
+            assert!(original.is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    fn legacy_switch(mode: &str) -> Projects {
+        let p = Projects::new(mode);
+        let dir = p.sources.join("shell/tools");
+        let mut meta =
+            String::from("metadata_schema_version=2\n[[files]]\nsource='a.sh'\ntarget='a'\n");
+        if mode == "live" {
+            meta.push_str("transforms=['template']\n");
+        }
+        meta.push_str("[[files]]\nsource='b.sh'\ntarget='b'\n");
+        fs::write(dir.join("shine.toml"), meta).unwrap();
+        fs::write(dir.join("a.sh"), "# original\n").unwrap();
+        fs::write(dir.join("b.sh"), "# b\n").unwrap();
+        for name in ["a", "b"] {
+            let target = format!("shell/tools/{name}");
+            let mut args = vec!["trust", "grant", &target, "--yes"];
+            if mode == "live" {
+                args.push("--development");
+            }
+            p.run("alpha", &args);
+        }
+        let link = p.state.join("bin/a");
+        if mode == "snapshot" {
+            p.run("alpha", &["install", "shell/tools/a", "--yes"]);
+            fs::remove_file(&link).unwrap();
+        }
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.sh"), &link).unwrap();
+        for file in [
+            p.f.0.join("tmp/shine-admin.lockfile"),
+            p.state.join("shell-lifecycle.lock"),
+        ] {
+            fs::File::options()
+                .append(true)
+                .create(true)
+                .open(file)
+                .unwrap();
+        }
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_install_blocks_live_switch_and_snapshot_receipt_drift() {
+        for mode in ["snapshot", "live"] {
+            let p = legacy_switch(mode);
+            let manifest = p.state.join("shell-manifest.toml");
+            let before = fs::read(&manifest).ok();
+            let out = p
+                .command("alpha", &["install", "shell/tools", "--yes"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert!(
+                p.state.join("bin/b").symlink_metadata().is_err(),
+                "{mode}: {out:?}"
+            );
+            assert_eq!(fs::read(&manifest).ok(), before);
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            assert!(!p.state.join("rendered/shell/tools/a.sh").exists());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--replace-managed"));
+            p.run(
+                "beta",
+                &["install", "shell/tools", "--replace-managed", "--yes"],
+            );
+            assert!(p.state.join("bin/b").exists());
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_live_switch_and_snapshot_repair_wait_for_approval() {
+        for mode in ["snapshot", "live"] {
+            let p = legacy_switch(mode);
+            let original = p.sources.join("shell/tools/a.sh");
+            let link = p.state.join("bin/a");
+            let manifest = p.state.join("shell-manifest.toml");
+            let before = fs::read(&manifest).ok();
+            let mut during = None;
+            let out = p.blocked_upgrade("admin", || {
+                during = fs::read_link(&link).ok();
+                p.user("edited");
+            });
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(during.as_ref(), Some(&original), "{mode}: {out:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), original);
+            assert_eq!(fs::read(&link).unwrap(), b"# original\n");
+            assert_eq!(fs::read(&manifest).ok(), before);
+            assert!(!p.state.join("rendered/shell/tools/a.sh").exists());
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+            p.run("alpha", &["upgrade", "shell/tools", "--yes"]);
+            if mode == "live" {
+                assert!(
+                    fs::read_to_string(&link)
+                        .unwrap()
+                        .contains("__shell-render")
+                );
+                p.run("alpha", &["__shell-render", "shell/tools/a"]);
+            } else {
+                assert_eq!(
+                    fs::read_link(&link).unwrap(),
+                    p.state.join("installed/shell/tools/a.sh")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn sibling_upgrade(changed: &str, repair: bool) -> Projects {
+        let p = Projects::new("snapshot");
+        let dir = p.sources.join("shell/tools");
+        let metadata = |selected: &str| {
+            let mut value = String::from("metadata_schema_version=2\n");
+            for tool in ["a", "b"] {
+                value.push_str(&format!("[[files]]\nsource='{tool}.sh'\ntarget='{tool}'\n"));
+                if tool == selected {
+                    value.push_str("transforms=['template']\n");
+                }
+            }
+            fs::write(dir.join("shine.toml"), value).unwrap();
+        };
+        let grant = || {
+            for tool in ["a", "b"] {
+                p.run(
+                    "alpha",
+                    &["trust", "grant", &format!("shell/tools/{tool}"), "--yes"],
+                );
+            }
+        };
+        for file in ["a.sh", "b.sh", "helper"] {
+            fs::write(dir.join(file), "# original\n").unwrap();
+        }
+        metadata("");
+        grant();
+        p.run("alpha", &["install", "shell/tools", "--yes"]);
+        if repair {
+            let link = p.state.join("bin").join(changed);
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir.join(format!("{changed}.sh")), &link).unwrap();
+            fs::write(dir.join("helper"), "# changed\n").unwrap();
+        } else {
+            metadata(changed);
+        }
+        grant();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_shared_snapshot_passes_only_committed_sibling_receipts() {
+        for (changed, target, repair) in [
+            ("b", None, false),
+            ("b", Some("shell/tools"), false),
+            ("b", Some("shell/tools/b"), false),
+            ("a", Some("shell/tools"), false),
+            ("b", Some("shell/tools"), true),
+        ] {
+            let p = sibling_upgrade(changed, repair);
+            let mut args = vec!["upgrade", "--yes"];
+            args.extend(target);
+            p.run("beta", &args);
+            let tree = p.state.join("installed/shell/tools");
+            let expected = if repair {
+                assert_eq!(fs::read(tree.join("helper")).unwrap(), b"# changed\n");
+                tree
+            } else {
+                p.state.join("rendered/shell/tools")
+            };
+            assert_eq!(
+                fs::read_link(p.state.join("bin").join(changed)).unwrap(),
+                expected.join(format!("{changed}.sh"))
+            );
+            let manifest = p.state.join("shell-manifest.toml");
+            let before = fs::read(&manifest).unwrap();
+            p.run("beta", &args);
+            assert_eq!(fs::read(&manifest).unwrap(), before);
+            assert!(!p.state.join("shell-operation-journal.toml").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage43_shared_snapshot_refuses_external_receipt_changes() {
+        let p = sibling_upgrade("b", false);
+        let path = p.state.join("shell-manifest.toml");
+        let mut m: shine_core::runtime::ShellManifest =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        m.entries
+            .iter_mut()
+            .find(|e| e.command == "b")
+            .unwrap()
+            .needs_source = true;
+        let modified = toml::to_string(&m).unwrap();
+        let out = p.blocked_upgrade("admin", || fs::write(&path, &modified).unwrap());
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), modified);
+        assert!(!p.state.join("rendered/shell/tools/b.sh").exists());
+        assert!(!p.state.join("shell-operation-journal.toml").exists());
     }
 }

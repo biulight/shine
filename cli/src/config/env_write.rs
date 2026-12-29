@@ -1,10 +1,9 @@
 //! Explicit, snapshot-checked single-key writes. Encryption happens outside locks.
-use super::{Config, ConfigInput, EnvLayerKind};
+use super::{Config, ConfigInput, ConfigTarget, EnvLayerKind};
 use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use shine_core::runtime::{FileSystemHost, RealHost};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct EnvWriteOptions {
@@ -26,18 +25,48 @@ pub struct EnvWriteOptions {
 }
 
 impl EnvWriteOptions {
+    pub(crate) async fn load_config(&self) -> Result<Config> {
+        // Retired --force diagnoses the former write target across all layers.
+        if (self.global || self.overlay) && !self.force {
+            Config::load_user_read_only().await
+        } else {
+            Config::load_read_only().await
+        }
+    }
+
     fn explicit(&self) -> bool {
         self.global || self.project || self.overlay || self.env_file
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+enum WriteScope {
+    User,
+    Current {
+        cwd: PathBuf,
+        project: Option<PathBuf>,
+    },
+}
+
+impl WriteScope {
+    fn verify(&self) -> Result<()> {
+        if let Self::Current { cwd, project } = self
+            && (std::env::current_dir()? != *cwd
+                || super::find_project_config(cwd)?.map(|p| p.path) != *project)
+        {
+            bail!("configuration context changed; retry the command");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EnvWritePlan {
     pub kind: EnvLayerKind,
     pub target: ConfigInput,
+    output: ConfigTarget,
     inputs: Vec<ConfigInput>,
-    cwd: PathBuf,
-    project: Option<PathBuf>,
+    scope: WriteScope,
     context: Vec<Option<std::ffi::OsString>>,
     overlay_exists: bool,
     key: String,
@@ -59,22 +88,6 @@ fn context() -> Vec<Option<std::ffi::OsString>> {
     .iter()
     .map(std::env::var_os)
     .collect()
-}
-
-pub(crate) async fn lock_target(
-    path: &Path,
-) -> Result<shine_core::runtime::PrivilegedOperationGuard> {
-    let parent = path.parent().context("write target has no parent")?;
-    tokio::fs::create_dir_all(parent).await?;
-    // Canonical parent makes directory aliases share the same persistent OS lock.
-    let parent = tokio::fs::canonicalize(parent).await?;
-    let name = path
-        .file_name()
-        .context("write target has no filename")?
-        .to_string_lossy();
-    RealHost
-        .acquire_operation_lock(&parent.join(format!(".{name}.shine.lock")))
-        .await
 }
 
 impl EnvWritePlan {
@@ -130,17 +143,6 @@ impl EnvWritePlan {
                 let overlay = config
                     .active_presets_overlay_dir()
                     .context("no active overlay")?;
-                if let Some((_, _, managed)) = config.overlay_git_source()
-                    && let (Ok(overlay), Ok(managed)) = (
-                        tokio::fs::canonicalize(overlay).await,
-                        tokio::fs::canonicalize(managed).await,
-                    )
-                    && overlay == managed
-                {
-                    bail!(
-                        "managed mirrors are read-only even when linked as a manual overlay; edit upstream or use --global --env-file"
-                    );
-                }
                 overlay.join(super::PROJECT_ENV_FILE)
             }
             EnvLayerKind::Builtin => unreachable!(),
@@ -241,6 +243,15 @@ impl EnvWritePlan {
                 example(winner_flags)
             );
         }
+        let output = config.config_target(&path)?;
+        let overlay_exists = config
+            .env_layers
+            .iter()
+            .any(|layer| layer.kind == EnvLayerKind::Overlay);
+        anyhow::ensure!(
+            config.checked_presets_overlay_dir()?.is_some() == overlay_exists,
+            "configuration context changed; retry the command"
+        );
         for input in &config.config_inputs {
             input.verify().await?;
         }
@@ -289,32 +300,77 @@ impl EnvWritePlan {
                 escape_controls(&path.display().to_string())
             );
         }
-        let cwd = std::env::current_dir()?;
+        let scope = if options.global || options.overlay {
+            anyhow::ensure!(
+                !config.is_project_config(),
+                "user writes require user configuration"
+            );
+            WriteScope::User
+        } else {
+            WriteScope::Current {
+                cwd: std::env::current_dir()?,
+                project: config
+                    .is_project_config()
+                    .then(|| config.config_path().to_owned()),
+            }
+        };
+        scope.verify()?;
         Ok(Self {
             kind,
             target,
+            output,
             inputs: config.config_inputs.clone(),
-            project: super::find_project_config(&cwd).map(|p| p.path),
-            cwd,
+            scope,
             context: context(),
-            overlay_exists: config.active_presets_overlay_dir().is_some(),
+            overlay_exists,
             key: key.to_string(),
             delete,
         })
+    }
+
+    pub(crate) fn user_only(&self) -> bool {
+        matches!(self.scope, WriteScope::User)
+    }
+
+    pub(crate) async fn reload(&self) -> Result<Config> {
+        self.scope.verify()?;
+        let current = if self.user_only() {
+            Config::load_user_read_only().await?
+        } else {
+            Config::load_read_only().await?
+        };
+        anyhow::ensure!(
+            current
+                .env_layers
+                .iter()
+                .any(|layer| layer.kind == self.kind
+                    && layer.path.as_ref() == Some(&self.target.path))
+                && current
+                    .config_inputs
+                    .iter()
+                    .any(|input| input.path == self.target.path && input.contents.is_some()),
+            "saved environment target changed or disappeared"
+        );
+        Ok(current)
+    }
+
+    fn verify_context(&self, config: &Config) -> Result<()> {
+        self.scope.verify()?;
+        if context() != self.context
+            || config.checked_presets_overlay_dir()?.is_some() != self.overlay_exists
+        {
+            bail!("configuration context changed; retry the command");
+        }
+        Ok(())
     }
 
     pub async fn commit(&self, config: &Config, key: &str, value: Option<&str>) -> Result<()> {
         if key != self.key || value.is_none() != self.delete {
             bail!("env write request differs from preflight; retry the command");
         }
-        let _guard = lock_target(&self.target.path).await?;
-        if std::env::current_dir()? != self.cwd
-            || context() != self.context
-            || super::find_project_config(&self.cwd).map(|p| p.path) != self.project
-            || config.active_presets_overlay_dir().is_some() != self.overlay_exists
-        {
-            bail!("configuration context changed; retry the command");
-        }
+        let guard = self.output.lock().await?;
+        guard.verify_for(config, &self.target.path)?;
+        self.verify_context(config)?;
         for input in &self.inputs {
             input.verify().await?;
         }
@@ -353,6 +409,20 @@ impl EnvWritePlan {
                 }
             }
         }
-        crate::persist::atomic_write_private(&self.target.path, doc.to_string().as_bytes()).await
+        let plan = self.clone();
+        let config = config.clone();
+        guard
+            .publish(
+                doc.to_string().into_bytes(),
+                self.target.contents.is_some(),
+                move || {
+                    plan.verify_context(&config)?;
+                    for input in &plan.inputs {
+                        input.verify_sync()?;
+                    }
+                    plan.target.verify_sync()
+                },
+            )
+            .await
     }
 }

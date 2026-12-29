@@ -24,6 +24,27 @@ pub struct Cli {
     pub command: Commands,
 }
 
+impl Cli {
+    /// Resolve the launcher's alternate spelling before anchoring path overrides.
+    pub fn startup_config_dir(&self) -> anyhow::Result<Option<&str>> {
+        if let Commands::Env {
+            command: EnvCommands::Proxy(proxy),
+        } = &self.command
+            && let super::EnvProxySubcommand::Launch {
+                decoded_root: Some(root),
+                ..
+            } = &proxy.command
+        {
+            anyhow::ensure!(
+                self.config_dir.is_none(),
+                "proxy launch requires exactly one runtime path"
+            );
+            return Ok(Some(root));
+        }
+        Ok(self.config_dir.as_deref())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     #[command(name = "__maintenance-worker", hide = true)]
@@ -42,10 +63,12 @@ pub enum Commands {
     },
     #[command(name = "__shell-render", hide = true)]
     ShellRender {
+        #[arg(long)]
+        source_command: bool,
         #[arg(value_name = "TARGET")]
         target: String,
     },
-    /// Initialize the current directory as a shine presets directory
+    /// Create shine.config.toml with an empty [env] table in the current directory
     Init(InitCommand),
     /// Manage shell command presets
     Shell {
@@ -77,7 +100,7 @@ pub enum Commands {
     },
     /// Uninstall one shell or app preset
     #[command(
-        after_help = "Internal cleanup is included: App targets remove the entire selected category cache, including extra files, while retaining the App manifest. Shell targets remove empty managed directories while preserving extra cache files and shared files needed by installed siblings. External preset sources and config.toml are preserved."
+        after_help = "Internal cleanup is included: App targets preserve preset files without verified cache ownership. Shell targets remove empty managed directories while preserving extra cache files and shared files needed by installed siblings. External preset sources and config.toml are preserved."
     )]
     Uninstall {
         /// Show all security Plan paths, identities, and diagnostics
@@ -371,6 +394,52 @@ pub struct UpgradeCommand {
 }
 
 impl Commands {
+    /// Read-only queries and previews must not start workers or populate caches.
+    pub(crate) fn is_inspection(&self) -> bool {
+        match self {
+            Self::App { command } => matches!(
+                command,
+                AppCommands::List
+                    | AppCommands::Info { .. }
+                    | AppCommands::Install { dry_run: true, .. }
+                    | AppCommands::Uninstall { dry_run: true, .. }
+            ),
+            Self::Shell { command } => matches!(
+                command,
+                ShellCommands::List
+                    | ShellCommands::Info { .. }
+                    | ShellCommands::Install { dry_run: true, .. }
+                    | ShellCommands::Uninstall { dry_run: true, .. }
+            ),
+            Self::Sys { command } => matches!(
+                command,
+                SysCommands::List { .. }
+                    | SysCommands::Info { .. }
+                    | SysCommands::Status
+                    | SysCommands::Init { dry_run: true, .. }
+                    | SysCommands::Bootstrap { dry_run: true, .. }
+                    | SysCommands::Apply { dry_run: true, .. }
+                    | SysCommands::Uninstall { dry_run: true, .. }
+                    | SysCommands::Profile {
+                        command: super::SysProfileCommands::Enable { dry_run: true, .. }
+                            | super::SysProfileCommands::Disable { dry_run: true, .. }
+                    }
+            ),
+            Self::Update(cmd) => cmd.target.is_some() && !cmd.pull,
+            Self::List { .. }
+            | Self::Info { .. }
+            | Self::Install { dry_run: true, .. }
+            | Self::Uninstall { dry_run: true, .. }
+            | Self::Trust {
+                command: TrustCommands::Inspect { .. },
+            }
+            | Self::Task {
+                command: TaskCommands::List | TaskCommands::Info { .. },
+            } => true,
+            _ => false,
+        }
+    }
+
     pub fn full_upgrade_plan(&self) -> bool {
         matches!(self, Self::Upgrade(command) if command.full_plan)
     }

@@ -28,13 +28,22 @@ fn clear_serve_survives_upgrade_with_invalid_config() {
     let registration = fixture.0.join("fake-root-home").join(relative);
     fs::create_dir_all(registration.parent().unwrap()).unwrap();
     fs::write(&registration, "legacy registration").unwrap();
+    let loaded = fixture.0.join("loaded");
+    fs::write(&loaded, "").unwrap();
     let stub = fixture.0.join("tools").join(program);
     fs::write(
         &stub,
         r#"#!/bin/sh
-if [ "${SHINE_SERVICE_FAIL:-}" = 1 ]; then exit 47; fi
-if [ "$1" = list ] && [ -f "$SHINE_SERVICE_REGISTRATION" ]; then
+if [ "$SHINE_SERVICE_MODE" = fail ]; then exit 47; fi
+if [ "$1" = list ] && [ -f "$SHINE_SERVICE_LOADED" ]; then
     printf '%s\n' '- 0 top.biulight.shine.http'
+fi
+if [ "$1" = unload ]; then
+    if [ "$SHINE_SERVICE_MODE" = stuck ]; then
+        echo 'Unload failed: 5: Input/output error' >&2
+        exit 0
+    fi
+    /bin/rm "$SHINE_SERVICE_LOADED" || exit 1
 fi
 if [ "$2" = show ]; then
     printf '%s\n' 'LoadState=not-found' 'ActiveState=inactive'
@@ -43,25 +52,34 @@ fi
     )
     .unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    let run = |fail: bool| {
+    let run = |mode: &str| {
         fixture
             .shine()
-            .env("SHINE_SERVICE_REGISTRATION", &registration)
-            .env("SHINE_SERVICE_FAIL", if fail { "1" } else { "0" })
+            .env("SHINE_SERVICE_LOADED", &loaded)
+            .env("SHINE_SERVICE_MODE", mode)
             .args(["clear", "serve"])
             .output()
             .unwrap()
     };
-    let failed = run(true);
+    let failed = run("fail");
     assert!(!failed.status.success());
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("legacy service cleanup"),
         "{failed:?}"
     );
     assert!(registration.exists());
-    Fixture::assert_ok(run(false));
+    if cfg!(target_os = "macos") {
+        let stuck = run("stuck");
+        assert!(!stuck.status.success(), "{stuck:?}");
+        let stderr = String::from_utf8_lossy(&stuck.stderr);
+        assert!(stderr.contains("still loaded") && stderr.contains("Unload failed: 5"));
+        assert!(!String::from_utf8_lossy(&stuck.stdout).contains("Uninstalled"));
+        assert_eq!(fs::read(&registration).unwrap(), b"legacy registration");
+        assert!(loaded.exists());
+    }
+    Fixture::assert_ok(run("ok"));
     assert!(!registration.exists());
-    Fixture::assert_ok(run(false));
+    Fixture::assert_ok(run("ok"));
     assert_eq!(fs::read_to_string(&config).unwrap(), "invalid = [");
     assert_eq!(fs::read_to_string(&legacy).unwrap(), "user resource");
     assert!(!fixture.state().join("presets").exists());
@@ -122,7 +140,10 @@ fi
         command
     }
     fn interactive(&self, block: bool) -> (Output, String) {
-        self.interactive_command(self.command(&["task", "list"], block))
+        self.interactive_command(self.command(
+            &["task", "save", "notice", "--force", "--", "fixture"],
+            block,
+        ))
     }
     fn interactive_command(&self, mut command: Command) -> (Output, String) {
         use std::io::Read;
@@ -192,6 +213,42 @@ fi
     }
     fn cache(&self) -> serde_json::Value {
         serde_json::from_slice(&fs::read(self.cache_root().join("checks.json")).unwrap()).unwrap()
+    }
+    fn check_recovery(&self, code: i32) -> String {
+        use std::os::unix::fs::MetadataExt;
+        // Only the maintenance cache and its locks may change.
+        let evidence = || {
+            fs::read_dir(self.0.state())
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| entry.file_name() != "maintenance")
+                .map(|entry| {
+                    let meta = entry.metadata().unwrap();
+                    (
+                        entry.file_name(),
+                        (meta.ino(), meta.mode(), fs::read(entry.path()).unwrap()),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = evidence();
+        let output = self
+            .command(&["state", "check"], false)
+            .env("SHINE_PRESETS", self.0.0.join("missing-presets"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert_eq!(evidence(), before);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for text in [&stdout, &stderr] {
+            assert!(!text.contains("PRIVATE_CANARY"), "{text}");
+        }
+        assert!(stderr.contains("shine clear serve"), "{stderr}");
+        assert!(stdout.contains("1 action(s) required"), "{stdout}");
+        assert!(self.cache_root().join("state.lock").is_file());
+        assert!(!self.cache().to_string().contains("PRIVATE_CANARY"));
+        stdout
     }
     fn worker_finished(&self) -> bool {
         let path = self.cache_root().join("worker.lock");
@@ -394,12 +451,349 @@ fn self_uninstall_scopes_registered_service_by_account_directory() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "support/app_journal.rs"]
+mod app_journal;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use app_journal::write_applied_app_journal;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_migration_separates_runtime_edits_from_pending_project_work() {
+    let mut f = Fixture::new();
+    f.0 = f.0.canonicalize().unwrap();
+    let parent = f.0.join("shine.workspace.toml");
+    fs::write(&parent, "version=1\n").unwrap();
+    fs::write(f.0.join("project/shine.workspace.toml"), "version=2\n").unwrap();
+    let root = f.state();
+    let user = root.join("config.toml");
+    let project = f.0.join("project/shine.config.toml");
+    let cache = root.join("update-check.json");
+    let journal = root.join("app-operation-journal.toml");
+    let dest = f.0.join("fake-root-home/managed");
+    write_applied_app_journal(&root, &dest);
+    let evidence = fs::read(&journal).unwrap();
+    fs::write(&user, "schema_version=0\n").unwrap();
+    fs::write(&cache, "old").unwrap();
+    fs::write(&project, "gpg_key_id='project'\n").unwrap();
+    for preview in [true, false] {
+        let mut cmd = f.shine();
+        cmd.args(["state", "migrate"]);
+        if preview {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("shine app recover"),
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&project).unwrap(),
+            "gpg_key_id='project'\n"
+        );
+        assert_eq!(fs::read_to_string(&user).unwrap(), "schema_version=0\n");
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "old");
+        assert!(!root.join("config-write.lock").exists());
+        assert!(!root.join("app-lifecycle.lock").exists());
+    }
+    // Neither App transaction depends on the schema or stale update cache.
+    fs::write(&project, "").unwrap();
+    let (private, key, target) = write_pending_private_journal(&f);
+    let pending = fs::read(&private).unwrap();
+    f.run_ok(&["state", "migrate", "--dry-run"]);
+    assert!(!root.join("config-write.lock").exists());
+    f.run_ok(&["state", "migrate"]);
+    assert!(!root.join("app-lifecycle.lock").exists());
+    assert!(!cache.exists());
+    assert_eq!(fs::read(journal).unwrap(), evidence);
+    assert_eq!(fs::read(private).unwrap(), pending);
+    assert_eq!(fs::read(key).unwrap(), [42; 32]);
+    assert!(!target.exists());
+    assert_eq!(fs::read(dest).unwrap(), b"owned");
+    assert_eq!(fs::read_to_string(parent).unwrap(), "version=1\n");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_migration_keeps_a_cache_named_in_an_old_receipt_transaction() {
+    let f = Fixture::new();
+    let parent = f.0.join("shine.workspace.toml");
+    fs::write(&parent, "version=1\n").unwrap();
+    fs::write(f.0.join("project/shine.workspace.toml"), "version=2\n").unwrap();
+    let root = f.state();
+    let user = root.join("config.toml");
+    let cache = root.join("update-check.json");
+    let journal = root.join("app-operation-journal.toml");
+    fs::write(&user, "schema_version=0\n").unwrap();
+    write_applied_app_journal(&root, &cache);
+    let evidence = fs::read(&journal).unwrap();
+    for args in [
+        vec!["state", "migrate", "--dry-run"],
+        vec!["state", "migrate"],
+    ] {
+        let out = f.shine().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("shine app recover") && !error.contains("PRIVATE_CANARY"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), evidence);
+        assert_eq!(fs::read(&cache).unwrap(), b"owned");
+        assert_eq!(fs::read_to_string(&parent).unwrap(), "version=1\n");
+        assert_eq!(fs::read_to_string(&user).unwrap(), "schema_version=0\n");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_pending_private_journal(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+    let root = f.state();
+    let private = root.join("app-secret-operation.json");
+    let key = root.join("app-secret-fingerprint.key");
+    let target = f.0.join("fake-root-home/private");
+    let journal = serde_json::json!({
+        "version": 2, "target": target, "rollback": target.with_extension("shine.secret.rollback"),
+        "desired": {
+            "target": target, "source": "file", "source_version": "v", "category": "demo",
+            "fingerprint": "PRIVATE_CANARY", "permissions": {"mode": 0o600}
+        }
+    });
+    fs::write(&private, journal.to_string()).unwrap();
+    fs::write(&key, [42; 32]).unwrap();
+    for path in [&key, &private] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (private, key, target)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_app_recover_reviews_only_one_transaction_even_with_yes() {
+    let mut f = Fixture::new();
+    f.0 = f.0.canonicalize().unwrap();
+    let root = f.state();
+    let dest = f.0.join("fake-root-home/managed");
+    write_applied_app_journal(&root, &dest);
+    let ordinary = root.join("app-operation-journal.toml");
+    let bytes = fs::read(&ordinary).unwrap();
+    let (private, key, target) = write_pending_private_journal(&f);
+    let evidence = fs::read(&private).unwrap();
+    let run = |yes: bool, expected| {
+        let mut cmd = f.shine();
+        cmd.env("TMPDIR", &f.0).args(["app", "recover"]);
+        if yes {
+            cmd.arg("--yes");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!text.contains("PRIVATE_CANARY"), "{text}");
+        text
+    };
+
+    fs::write(&private, r#"{"PRIVATE_CANARY":123}"#).unwrap();
+    let blocked = run(true, 1);
+    assert!(blocked.contains("private files first"), "{blocked}");
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+    fs::write(&private, &evidence).unwrap();
+    let manifest = root.join("app-secret-manifest.json");
+    fs::write(&manifest, r#"{"version":"PRIVATE_CANARY"}"#).unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(run(true, 1).contains("invalid private App secret manifest"));
+    fs::remove_file(&manifest).unwrap();
+    let denied = run(false, 1);
+    assert!(
+        denied.contains("private files first") && denied.contains("approval requires"),
+        "{denied}"
+    );
+    assert_eq!(fs::read(&private).unwrap(), evidence);
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+
+    // Private recovery must not parse or silently consume the ordinary journal.
+    fs::write(&ordinary, "PRIVATE_CANARY = [").unwrap();
+    let first = run(true, 0);
+    assert!(
+        first.contains("only the operation journal")
+            && first.contains("separate approval")
+            && first.contains("shine app recover")
+            && first.contains("--config-dir"),
+        "{first}"
+    );
+    assert!(!private.exists() && !target.exists());
+    assert_eq!(fs::read(&key).unwrap(), [42; 32]);
+    assert_eq!(fs::read_to_string(&ordinary).unwrap(), "PRIVATE_CANARY = [");
+    fs::write(&ordinary, &bytes).unwrap();
+    // With both journals valid, --yes still covers only the private transaction.
+    write_pending_private_journal(&f);
+    assert!(run(true, 0).contains("ordinary App journal remains"));
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+    assert_eq!(fs::read(&dest).unwrap(), b"owned");
+    fs::write(&dest, "user edit").unwrap();
+    run(true, 1);
+    assert_eq!(fs::read(&dest).unwrap(), b"user edit");
+    fs::write(&dest, "owned").unwrap();
+    assert!(run(false, 1).contains("approval requires"));
+    assert_eq!(fs::read(&ordinary).unwrap(), bytes);
+    let second = run(true, 0);
+    assert!(
+        second.contains("rolled back 1") && !second.contains("private files first"),
+        "{second}"
+    );
+    assert!(!ordinary.exists() && !dest.exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_state_check_reserves_profile_owners_under_the_effective_home() {
+    let f = MaintenanceFixture::new();
+    let dest =
+        f.0.0
+            .join("fake-root-home/.shine/profile/ubuntu-sys.owner.json");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    write_applied_app_journal(&f.0.state(), &dest);
+    let report = f.check_recovery(0);
+    assert!(
+        report.contains("App files: journal found, recovery blocked"),
+        "{report}"
+    );
+
+    // Same runtime and journal. The target is no longer this account's Sys owner record.
+    let output = Fixture::assert_ok(
+        f.command(&["state", "check"], false)
+            .env("HOME", f.0.state())
+            .output()
+            .unwrap(),
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("App files: journal found, ready for review"),
+        "{report}"
+    );
+    assert_eq!(fs::read(dest).unwrap(), b"owned");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_state_check_reports_both_app_journals_without_touching_evidence() {
+    let mut f = MaintenanceFixture::new();
+    // The native private reader rejects linked parents, including macOS /var.
+    f.0.0 = f.0.0.canonicalize().unwrap();
+    let root = f.0.state();
+    fs::write(root.join("config.toml"), "[PRIVATE_CANARY").unwrap();
+    fs::write(f.0.0.join("project/shine.config.toml"), "[PRIVATE_CANARY").unwrap();
+    fs::write(f.0.0.join("other/sys-operation-journal.toml"), "[broken").unwrap();
+    let dest = f.0.0.join("fake-root-home/PRIVATE_CANARY");
+    let ordinary = root.join("app-operation-journal.toml");
+    write_applied_app_journal(&root, &dest);
+    let report = f.check_recovery(0);
+    assert!(
+        report.contains("App files: journal found, ready for review"),
+        "{report}"
+    );
+    let reminder = "same `--config-dir`";
+    let (before_command, _) = report.split_once("shine app recover").unwrap();
+    assert!(before_command.contains(reminder), "{report}");
+    assert!(!report.contains(root.file_name().unwrap().to_str().unwrap()));
+    fs::write(&dest, "personal edit").unwrap();
+    let report = f.check_recovery(0);
+    assert!(
+        report.contains("App files: journal found, recovery blocked"),
+        "{report}"
+    );
+    let (_, key, target) = write_pending_private_journal(&f.0);
+    let report = f.check_recovery(0);
+    assert!(
+        report.contains("App private files: journal found, ready for review"),
+        "{report}"
+    );
+    assert!(report.contains("App files: journal found, recheck after private recovery"));
+    assert_eq!(report.matches(reminder).count(), 1);
+    assert!(report.contains("separate approval"));
+    assert!(report.contains("Shell: no journal") && report.contains("Sys: no journal"));
+    let saved = fs::read(&ordinary).unwrap();
+    fs::write(&ordinary, "PRIVATE_CANARY = [").unwrap();
+    let report = f.check_recovery(1);
+    assert!(report.contains("App private files: journal found, ready for review"));
+    assert!(report.contains("App files: journal found, check incomplete"));
+    assert!(report.contains("separate approval"));
+    fs::write(&ordinary, saved).unwrap();
+    fs::remove_file(key).unwrap();
+    let report = f.check_recovery(1);
+    assert!(
+        report.contains("could not verify the App fingerprint key"),
+        "{report}"
+    );
+    assert!(report.contains("recheck after private recovery"));
+    assert_eq!(fs::read(&dest).unwrap(), b"personal edit");
+    assert!(!target.exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_state_check_reports_each_incomplete_domain_and_keeps_maintenance() {
+    let f = MaintenanceFixture::new();
+    for domain in ["app", "shell"] {
+        fs::write(
+            f.0.state().join(format!("{domain}-operation-journal.toml")),
+            "PRIVATE_CANARY = [",
+        )
+        .unwrap();
+    }
+    let report = f.check_recovery(1);
+    for line in [
+        "App private files: no journal",
+        "App files: journal found, check incomplete",
+        "Shell: journal found, check incomplete",
+        "Sys: no journal",
+    ] {
+        assert!(report.contains(line), "{report}");
+    }
+    assert!(!report.contains("running"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f18_state_check_reports_missing_key_even_when_maintenance_cache_fails() {
+    let mut f = MaintenanceFixture::new();
+    f.0.0 = f.0.0.canonicalize().unwrap();
+    let root = f.0.state();
+    let manifest = root.join("app-secret-manifest.json");
+    fs::write(&manifest, r#"{"version":2,"entries":[]}"#).unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(root.join("maintenance"), "occupied").unwrap();
+    let output = f.command(&["state", "check"], false).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(!report.contains("Maintenance checks complete"));
+    assert!(
+        report.contains(
+            "App private files: check incomplete, could not verify the App fingerprint key"
+        ),
+        "{report}"
+    );
+    assert!(!report.contains("journal found"));
+    assert!(report.contains("Sys: no journal"));
+    assert!(!root.join("app-secret-fingerprint.key").exists());
+    assert_eq!(fs::read(root.join("maintenance")).unwrap(), b"occupied");
+    fs::remove_file(root.join("maintenance")).unwrap();
+    assert!(
+        f.check_recovery(1)
+            .contains("could not verify the App fingerprint key")
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn explicit_maintenance_check_excludes_a_stale_native_finding() {
     let f = MaintenanceFixture::new();
     let args = ["state", "check"];
     let first = Fixture::assert_ok(f.command(&args, false).output().unwrap());
     assert!(String::from_utf8_lossy(&first.stderr).contains("shine clear serve"));
+    assert!(!String::from_utf8_lossy(&first.stdout).contains("--config-dir"));
 
     let failed = Fixture::assert_ok(
         f.command(&args, false)
@@ -519,6 +913,7 @@ fn maintenance_noninteractive_is_quiet_and_explicit_check_bypasses_invalid_confi
         .as_secs();
     let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     version.patch += 1;
+    version.pre = semver::Prerelease::EMPTY;
     fs::write(
         f.0.state().join("update-check.json"),
         serde_json::json!({ "latest_version": version.to_string(), "checked_at_unix_secs": now })
@@ -636,10 +1031,7 @@ impl Fixture {
             .as_secs();
         fs::write(
             self.state().join("update-check.json"),
-            format!(
-                r#"{{"latest_version":"{}","checked_at_unix_secs":{now}}}"#,
-                env!("CARGO_PKG_VERSION")
-            ),
+            format!(r#"{{"latest_version":"2.14.2","checked_at_unix_secs":{now}}}"#),
         )
         .unwrap();
     }
@@ -717,6 +1109,13 @@ fn proxy_uses_install_state_and_still_honors_project_rules() {
     let launcher = fixture.state().join("bin/probe");
     let output = Fixture::assert_ok(fixture.command(&launcher).output().unwrap());
     assert_eq!(output.stdout, b"installed-value");
+    fs::write(
+        fixture.0.join("project/shine.config.toml"),
+        "[env]\nREVIEW_TOKEN='project-value'\n",
+    )
+    .unwrap();
+    let output = Fixture::assert_ok(fixture.command(&launcher).output().unwrap());
+    assert_eq!(output.stdout, b"project-value");
     fs::write(
         fixture.0.join("project/shine.config.toml"),
         "[[env_proxy]]\ncommand = 'probe'\nwith = ['REVIEW_TOKEN']\nenabled = false\n",
@@ -1022,6 +1421,12 @@ fn identity_force_stages_replacement_and_preserves_old_key_on_failure() {
 case "${SHINE_TEST_KEYGEN_MODE:-success}" in
 fail) printf 'partial' > "$2"; exit 13 ;;
 invalid) printf 'no recipient' > "$2" ;;
+swap)
+  stage="${2%/*}"
+  /bin/mv "$stage" "$stage.original" || exit 14
+  /bin/mkdir "$stage" || exit 15
+  printf 'keep' > "$stage/personal"
+  printf '# public key: age1review\n' > "$2" ;;
 *) printf '# public key: age1review\nAGE-SECRET-KEY-REVIEW\n' > "$2" ;;
 esac
 "#,
@@ -1071,4 +1476,69 @@ esac
         0o600
     );
     assert_no_staging();
+    let before = fs::read(&output).unwrap();
+    let swapped = run(true, "swap");
+    assert!(!swapped.status.success(), "{swapped:?}");
+    assert!(
+        String::from_utf8_lossy(&swapped.stderr).contains("staging directory changed"),
+        "{swapped:?}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), before);
+    assert!(
+        fs::read_dir(output.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|entry| fs::read(entry.path().join("personal")).is_ok_and(|data| data == b"keep"))
+    );
+}
+
+#[test]
+fn stage3_identity_publication_rechecks_parent_and_preserves_a_concurrent_creator() {
+    for mode in ["switch", "force", "race"] {
+        let f = Fixture::new();
+        let real = f.0.join("real");
+        let alias = f.0.join("alias");
+        let mirror = f.state().join("overlay");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(&mirror).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let keygen = f.0.join("tools/age-keygen");
+        fs::write(
+            &keygen,
+            r#"#!/bin/sh
+if [ "$MODE" = race ]; then
+    printf winner > "$REAL/id"
+else
+    /bin/rm "$ALIAS" && /bin/ln -s "$MIRROR" "$ALIAS" || exit 9
+fi
+printf '# public key: age1placeholder\n' > "$2"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(keygen, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cmd = f.shine();
+        cmd.env("REAL", &real)
+            .env("ALIAS", &alias)
+            .env("MIRROR", &mirror)
+            .env("MODE", mode)
+            .args(["env", "secret", "identity", "init", "--output"])
+            .arg(alias.join("id"));
+        if mode == "force" {
+            fs::write(real.join("id"), "original").unwrap();
+            cmd.arg("--force");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            usize::from(mode != "switch")
+        );
+        if mode != "switch" {
+            assert_eq!(
+                fs::read_to_string(real.join("id")).unwrap(),
+                if mode == "race" { "winner" } else { "original" }
+            );
+        }
+    }
 }

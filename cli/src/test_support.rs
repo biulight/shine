@@ -11,6 +11,33 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+#[cfg(test)]
+pub(crate) fn link_directory(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn redirect_directory(link: &Path, target: &Path) {
+    // A Windows junction can move independently of open files below its target.
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+    link_directory(target, link);
+    assert_eq!(link.canonicalize().unwrap(), target.canonicalize().unwrap());
+}
+
 /// Creates and returns a uniquely-named temp directory under the OS temp dir.
 ///
 /// `prefix` should identify the calling module (e.g. `"shine-fileops"`) so
@@ -20,6 +47,29 @@ pub async fn make_temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&dir).await.unwrap();
     dir
+}
+
+#[cfg(test)]
+pub(crate) fn ordinary_creation_journal(destination: &Path) -> String {
+    use shine_core::action::{ActionIrV1, DeclarativeActionV1};
+    let ir = ActionIrV1::new(
+        "ordinary",
+        vec![DeclarativeActionV1::create_managed_file(
+            "copy",
+            "app/other",
+            "file",
+            destination.to_owned(),
+            shine_core::install::hash_content(b"owned"),
+            false,
+        )],
+    );
+    toml::to_string(&serde_json::json!({
+        "schema_version": 2, "action_ir": ir,
+        "actions": [{"action_id":"copy", "state":"applied"}],
+        "approval": { "schema_version": shine_core::plan::PLAN_APPROVAL_SCHEMA_VERSION,
+            "plan_fingerprint": "0".repeat(64), "approved_permissions": [] },
+    }))
+    .unwrap()
 }
 
 /// A real approved Core installation over a virtual filesystem, shared by CLI consumer regressions.

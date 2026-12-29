@@ -255,6 +255,7 @@ async fn shell_inspection_keeps_change_order_and_receipt_only_rows_without_effec
     missing.command = "orphan".into();
     manifest.entries[0].source_path = old_source.clone();
     manifest.entries[0].mode = ExternalShellMode::Live;
+    manifest.entries[0].launcher_format = Some("live-bun-v2".into());
     manifest.entries[0].transforms = vec!["template".into()];
     manifest.entries[0].env = vec!["OLD".into()];
     manifest.entries.push(missing);
@@ -301,6 +302,11 @@ async fn shell_inspection_keeps_change_order_and_receipt_only_rows_without_effec
         run.changes,
         vec![
             InspectionChange::ContentChanged,
+            InspectionChange::DeploymentChanged {
+                field: "launcher format",
+                from: "live-bun-v2".into(),
+                to: "runtime-bound-v1".into(),
+            },
             InspectionChange::SourceRelocated {
                 from: old_source,
                 to: source
@@ -683,8 +689,7 @@ async fn shell_inspection_snapshot_observation_failure_stays_a_pending_update() 
         original.host(),
         &context.bin_dir,
         &[LinkSpec {
-            native_cmd_literal_path: false,
-            live_launch_config: None,
+            format: crate::runtime::LauncherFormat::Legacy,
             source: root.join("run.ts"),
             link_name: "run".into(),
             runtime: LinkRuntime::Bun,

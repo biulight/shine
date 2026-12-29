@@ -231,7 +231,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             });
         }
         outcomes.extend(profile);
-        super::sys::save_manifest_with_host(self.host(), &self.context().shine_dir, &run_manifest)
+        super::sys::save_manifest_with_host(&self.io(), &self.context().shine_dir, &run_manifest)
             .await?;
         Ok(SysBootstrapBatchReport {
             loaded,
@@ -307,6 +307,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 )],
             });
         }
+        self.verify_action_inputs().await?;
         let execution = match install {
             SysInstall::Package {
                 provider, package, ..
@@ -336,7 +337,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                         observer,
                     )
                     .await;
-                let cleanup = self.host().remove_dir_all(&execution_root).await;
+                let cleanup = self.io().remove_dir_all(&execution_root).await;
                 match (result, cleanup) {
                     (Err(error), _) => return Err(error),
                     (Ok(_), Err(error)) => {

@@ -29,6 +29,7 @@ impl ActionKindV1 {
             | Self::RemoveManagedJson { .. } => ResourceContract::ManagedJson,
             Self::CreateShellLauncher { .. }
             | Self::UpdateShellLauncher { .. }
+            | Self::MigrateLegacyShellLauncher { .. }
             | Self::RemoveShellLauncher { .. }
             | Self::RemoveLegacyShellLauncher { .. }
             | Self::ReplaceShellSnapshot { .. }

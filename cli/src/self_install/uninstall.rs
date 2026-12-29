@@ -1,5 +1,6 @@
 //! Coordinate existing lifecycle owners; never treat the configuration directory as disposable.
 use super::receipt;
+use crate::persist::OutputPath;
 use crate::{
     apps, config::Config, core_runtime, env, legacy_serve, output::escape_controls, shells, sys,
 };
@@ -7,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use shine_core::{
     lifecycle::{LifecycleOperation, LifecycleStatus},
     plan::{PlanActionV1, PlanV1},
-    runtime::{CoreRuntime, FileSystemHost, RealHost, ShellPlanRequest, SysRunManifest},
+    runtime::{CoreRuntime, RealHost, ShellPlanRequest, SysRunManifest},
 };
 use std::{
     collections::BTreeSet,
@@ -135,6 +136,7 @@ async fn inventory(
 
 async fn run_domains(
     config: &Config,
+    installation: &crate::lifecycle_plan::RuntimeDirectory,
     runtime: &CoreRuntime<RealHost>,
     work: &Work,
     dry_run: bool,
@@ -162,7 +164,7 @@ async fn run_domains(
         sys::handle_uninstall_approved(config, item, dry_run, yes).await?;
     }
     for proxy in &work.proxies {
-        env::proxy::review_self_removal(config, proxy, dry_run, yes).await?;
+        env::proxy::review_self_removal(config, installation, proxy, dry_run, yes).await?;
     }
     Ok(skipped)
 }
@@ -199,7 +201,7 @@ struct Cleanup {
     keep_shell: bool,
     protected_copies: Vec<PathBuf>,
     copies: Vec<receipt::CopyReceipt>,
-    config_edits: Vec<(PathBuf, String, String)>,
+    config_edit: Option<(PathBuf, String, String)>,
 }
 
 fn regular_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -235,6 +237,18 @@ fn has_linked_component(path: &Path, root: &Path) -> bool {
         std::fs::symlink_metadata(p)
             .is_ok_and(|m| crate::env::workspace::file_groups::platform::is_link(&m))
     })
+}
+
+fn check_config_edit(config: &Config, path: &Path, windows: bool) -> Result<()> {
+    config.config_target(path)?;
+    // ReplaceFileW recovery must identify the original at its backup name.
+    // Check this before domain cleanup and again under the final locks.
+    if windows {
+        crate::env::workspace::file_groups::platform::path_identity(path).with_context(|| {
+            format!("checking configuration before replacement: {}", show(path))
+        })?;
+    }
+    Ok(())
 }
 
 impl Cleanup {
@@ -360,31 +374,28 @@ impl Cleanup {
         {
             env::broker::load_store(config).await?;
         }
-        let mut config_edits = Vec::new();
-        let mut paths = vec![config.config_path().to_owned(), config.global_config_path()];
-        paths.sort();
-        paths.dedup();
-        for path in paths.into_iter().filter(|_| !copies.is_empty()) {
-            if let Some(bytes) = regular_bytes(&path)? {
-                let mut doc: toml_edit::DocumentMut = std::str::from_utf8(&bytes)?
-                    .parse()
-                    .map_err(crate::config::config_parse_error)?;
-                if let Some(dest) = doc
-                    .get("self_install_dest")
-                    .and_then(toml_edit::Item::as_str)
-                    && let Some(dir) = path.parent()
-                    && receipt::contains_destination(
-                        &copies,
-                        &crate::config::resolve_config_path(Path::new(dest), dir),
-                    )
-                {
-                    doc.remove("self_install_dest");
-                    config_edits.push((
-                        path,
-                        shine_core::digest::sha256_hex(&bytes),
-                        doc.to_string(),
-                    ));
-                }
+        let path = config.global_config_path();
+        let mut config_edit = None;
+        if !copies.is_empty()
+            && let Some(bytes) = regular_bytes(&path)?
+        {
+            let mut doc: toml_edit::DocumentMut = std::str::from_utf8(&bytes)?
+                .parse()
+                .map_err(crate::config::config_parse_error)?;
+            if let Some(dest) = doc
+                .get("self_install_dest")
+                .and_then(toml_edit::Item::as_str)
+                && receipt::contains_destination(
+                    &copies,
+                    &crate::config::resolve_config_path(Path::new(dest), config.shine_dir()),
+                )
+            {
+                doc.remove("self_install_dest");
+                config_edit = Some((
+                    path,
+                    shine_core::digest::sha256_hex(&bytes),
+                    doc.to_string(),
+                ));
             }
         }
         Ok(Self {
@@ -396,9 +407,50 @@ impl Cleanup {
             keep_shell,
             protected_copies,
             copies,
-            config_edits,
+            config_edit,
         })
     }
+    fn check_outputs(&self, config: &Config) -> Result<()> {
+        if self.any() {
+            config.write_runtime()?.config_lock_path()?;
+        }
+        let state = config.shine_dir();
+        for path in self
+            .files
+            .iter()
+            .map(|v| &v.0)
+            .chain(self.loaders.iter().map(|v| &v.0))
+            .chain(
+                self.shell_scripts
+                    .iter()
+                    .filter(|_| !self.keep_shell)
+                    .map(|v| &v.0),
+            )
+        {
+            OutputPath::new(state, path)?;
+        }
+        if !self.copies.is_empty() {
+            receipt::check_paths(config)?;
+            for copy in &self.copies {
+                receipt::removal_target(config, copy)?;
+            }
+        }
+        if let Some((path, _, _)) = &self.config_edit {
+            check_config_edit(config, path, cfg!(windows))?;
+        }
+        if self.any() {
+            for path in LOCKS
+                .iter()
+                .map(|name| state.join(name))
+                .chain([config.home_dir.join(".shine/sys-profile.lock")])
+            {
+                let lock = OutputPath::new(state, &path)?;
+                crate::persist::check_lock_file(&lock.resolved, "lifecycle")?;
+            }
+        }
+        Ok(())
+    }
+
     fn display(&self) {
         for (path, (_, remove)) in &self.programs.paths {
             println!(
@@ -435,7 +487,7 @@ impl Cleanup {
                 show(p)
             );
         }
-        for (p, _, _) in &self.config_edits {
+        if let Some((p, _, _)) = &self.config_edit {
             println!("Clear the recorded self_install_dest in {}", show(p));
         }
         for c in &self.copies {
@@ -460,7 +512,8 @@ impl shine_core::runtime::SelfUninstallCheck<RealHost> for Cleanup {
         runtime: &'a CoreRuntime<RealHost>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let config = Config::load_read_only().await?;
+            let config = Config::load_user_read_only().await?;
+            self.check_outputs(&config)?;
             let os = sys::detect_os_id().await?;
             ensure!(
                 !self.keep_shell
@@ -473,10 +526,20 @@ impl shine_core::runtime::SelfUninstallCheck<RealHost> for Cleanup {
     }
 }
 
+async fn registration_present(config: &Config) -> Result<bool> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    legacy_serve::has_registration(
+        &RealHost,
+        std::env::consts::OS,
+        &config.home_dir,
+        xdg.as_deref(),
+    )
+    .await
+}
+
 async fn legacy_present(config: &Config) -> Result<bool> {
     let os = std::env::consts::OS;
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    if legacy_serve::has_registration(&RealHost, os, &config.home_dir, xdg.as_deref()).await? {
+    if registration_present(config).await? {
         return Ok(true);
     }
     legacy_serve::has_native_service(&RealHost, os).await.context(
@@ -531,17 +594,56 @@ fn program_handoff(current: &Path) {
     }
 }
 
+// A service-manager result cannot be reconstructed from files. If an OS lock
+// was contended, release the entire set before querying it again.
+async fn final_locks(
+    config: &Config,
+    runtime: &CoreRuntime<RealHost>,
+    installation: &crate::lifecycle_plan::RuntimeDirectory,
+) -> Result<(
+    Vec<shine_core::runtime::PrivilegedOperationGuard>,
+    crate::config::RuntimeWriteGuard,
+)> {
+    let locks = runtime.held_locks();
+    for _ in 0..2 {
+        installation.verify()?;
+        ensure!(
+            !legacy_present(config).await?,
+            "legacy HTTP service changed; retry"
+        );
+        installation.verify()?;
+        let mut guards = Vec::new();
+        for name in LOCKS {
+            let path = OutputPath::new(config.shine_dir(), &config.shine_dir().join(name))?;
+            guards.push(locks.acquire(&RealHost, &path.resolved).await?);
+            installation.verify()?;
+            path.verify()?;
+        }
+        guards.push(runtime.lock_account_sys_profile().await?);
+        let config_guard = installation.lock_config(locks).await?;
+        installation.verify()?;
+        locks.verify()?;
+        if !locks.waited() {
+            return Ok((guards, config_guard));
+        }
+    }
+    bail!("installation busy during final cleanup; retry self uninstall")
+}
+
 pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     #[cfg(unix)]
     ensure!(
         std::env::var("SUDO_USER").map_or(true, |u| u == "root" || u.is_empty()),
         "run self uninstall as the installation user; domain operations request elevation separately"
     );
-    let mut config = Config::load_read_only().await?;
+    // Point to the owning recovery command even if ordinary loading would fail.
+    check_recovery(&Config::for_user_registry())?;
+    let mut config = Config::load_user_read_only().await?;
     config.defer_shell_loaders = true;
-    check_recovery(&config)?;
     let runtime = core_runtime::from_config_for_cleanup(&config).await?;
     let os = sys::detect_os_id().await?;
+    let installation =
+        crate::lifecycle_plan::RuntimeDirectory::capture(config.shine_dir(), Default::default())?;
     let preview = Cleanup::capture(&config, &runtime, &os).await?;
     println!(
         "Shine uninstall · configuration {}",
@@ -573,7 +675,7 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             bail!("protected program requires manual removal before cleanup");
         }
     }
-    run_domains(&config, &runtime, &work, true, false).await?;
+    run_domains(&config, &installation, &runtime, &work, true, false).await?;
     #[cfg(windows)]
     if current_tracked {
         println!(
@@ -589,9 +691,24 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         println!("{hint}");
     }
     if dry_run {
+        if let Err(error) = preview.check_outputs(&config) {
+            println!(
+                "Cleanup blocked: {}",
+                escape_controls(&format!("{error:#}"))
+            );
+        }
         return Ok(());
     }
-    let skipped = run_domains(&config, &runtime, &work, false, yes).await?;
+    preview.check_outputs(&config)?;
+    if legacy {
+        legacy_serve::check_registration_output(config.shine_dir(), &config.home_dir)?;
+    }
+    installation.verify()?;
+    let skipped = run_domains(&config, &installation, &runtime, &work, false, yes).await?;
+    if !work.proxies.is_empty() {
+        config = env::proxy::reload_after_removal(config, &work.proxies).await?;
+        config.defer_shell_loaders = true;
+    }
     if legacy {
         confirm_removal("Remove the displayed legacy service?", yes)?;
         legacy_serve::handle_uninstall().await?;
@@ -630,6 +747,8 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             );
         }
         confirm_removal("Apply the displayed final cleanup?", yes)?;
+        installation.verify()?;
+        cleanup.check_outputs(&config)?;
         if work.shell {
             // Never tear down shared dependencies while the final decision is still pending.
             let reviewed = Cleanup::capture(&config, &runtime, &os).await?;
@@ -641,32 +760,49 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             // Only the reviewed script removals and an empty manifest are expected.
             cleanup.shell_scripts.clear();
             let path = config.shine_dir().join("shell-manifest.toml");
-            let empty = toml::to_string_pretty(&shine_core::runtime::ShellManifest::default())?;
+            let empty = shine_core::runtime::ShellManifest::default().encode()?;
             cleanup.files.retain(|(p, _)| *p != path);
             cleanup
                 .files
                 .push((path, shine_core::digest::sha256_hex(empty.as_bytes())));
         }
-        let mut guards = Vec::new();
-        for name in LOCKS {
-            guards.push(
-                RealHost
-                    .acquire_operation_lock(&config.shine_dir().join(name))
-                    .await?,
-            );
-        }
-        let _account_guard = runtime.lock_account_sys_profile().await?;
-        let mut config_guards = Vec::new();
-        for (path, _, _) in &cleanup.config_edits {
-            config_guards.push(crate::config::env_write::lock_target(path).await?);
-        }
-        let mut current_config = Config::load_read_only().await?;
+        // Prepare Env and the preset snapshot while Git can run. Retain the
+        // exact inputs so the final locked inventory only performs local reads.
+        installation.verify()?;
+        let managed = match runtime.context().overlay_source {
+            shine_core::runtime::OverlaySource::Managed(_) => {
+                config.checked_presets_overlay_dir()?
+            }
+            _ => None,
+        };
+        let evidence = managed
+            .map(crate::git_pull::local_source_evidence)
+            .transpose()?;
+        let (inputs, _) = crate::lifecycle_plan::local_config_check(&config).await?;
+        let mut current_config = Config::load_user_read_only().await?;
         current_config.defer_shell_loaders = true;
         ensure!(
-            current_config.shine_dir() == config.shine_dir(),
-            "configuration root changed; retry"
+            current_config.shine_dir() == config.shine_dir()
+                && current_config.config_inputs == config.config_inputs,
+            "configuration changed during cleanup; retry"
         );
-        let runtime = core_runtime::from_config_for_cleanup(&current_config).await?;
+        let prepared = core_runtime::from_config_for_cleanup(&current_config).await?;
+        ensure!(
+            prepared.context().overlay_source == runtime.context().overlay_source,
+            "overlay selection changed during cleanup; retry"
+        );
+        let runtime = prepared;
+        let sources = core_runtime::LifecycleSources::prepared(&current_config, &runtime, true)?;
+        let (_guards, config_guard) = final_locks(&current_config, &runtime, &installation).await?;
+        let verify_installation = || -> Result<()> {
+            installation.verify()?;
+            // A switch from a manual overlay can create a journal while we wait.
+            crate::git_pull::recovery::check_pending(current_config.shine_dir())?;
+            config_guard.verify()
+        };
+        verify_installation()?;
+        inputs.verify().await?;
+        sources.verify_files().await?;
         ensure!(
             !inventory(&current_config, &runtime, &os, &skipped, cleanup.keep_shell)
                 .await?
@@ -675,25 +811,48 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
             "installation changed during review; retry"
         );
         ensure!(
-            !legacy_present(&current_config).await?,
+            !registration_present(&current_config).await?,
             "legacy HTTP service changed; retry"
         );
         ensure!(
             runtime.secret_store()?.entries.is_empty(),
             "secret receipts remain; keep the fingerprint key"
         );
+        inputs.verify().await?;
+        ensure!(
+            managed
+                .map(crate::git_pull::local_source_evidence)
+                .transpose()?
+                == evidence,
+            "managed checkout changed during cleanup; retry"
+        );
+        cleanup.check_outputs(&current_config)?;
+        let state = current_config.shine_dir();
         for (path, hash, text) in &cleanup.loaders {
+            verify_installation()?;
+            let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
-            rewrite_existing(path, text.as_bytes(), false).await?;
+            rewrite_existing(output, text.as_bytes(), &config_guard, hash).await?;
         }
         for (path, hash) in &cleanup.files {
+            verify_installation()?;
+            let output = OutputPath::new(state, path)?;
             verify_file(path, hash)?;
-            std::fs::remove_file(path).with_context(|| format!("removing {}", show(path)))?;
+            output.verify()?;
+            std::fs::remove_file(&output.resolved)
+                .with_context(|| format!("removing {}", show(path)))?;
         }
-        for (path, hash, text) in &cleanup.config_edits {
-            verify_file(path, hash)?;
-            rewrite_existing(path, text.as_bytes(), true).await?;
+        if let Some((path, hash, text)) = &cleanup.config_edit {
+            verify_installation()?;
+            let guard = config_guard.bind(&current_config.config_target(path)?)?;
+            let hash = hash.clone();
+            guard
+                .rewrite_existing(text.as_bytes().to_vec(), move |original| {
+                    verify_file(original, &hash)
+                })
+                .await?;
         }
+        verify_installation()?;
         receipt::remove(&config, &cleanup.copies)?;
     }
     if !current_tracked && cleanup.copies.is_empty() {
@@ -712,18 +871,20 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-async fn rewrite_existing(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
-    if private {
-        crate::persist::atomic_write_private(path, bytes).await
-    } else {
-        crate::persist::atomic_write(path, bytes).await
-    }
-}
-
-#[cfg(windows)]
-async fn rewrite_existing(path: &Path, bytes: &[u8], _private: bool) -> Result<()> {
-    crate::persist::write_profile_like(path, bytes, path).await
+async fn rewrite_existing(
+    output: OutputPath,
+    bytes: &[u8],
+    guard: &crate::config::RuntimeWriteGuard,
+    hash: &str,
+) -> Result<()> {
+    let guard = guard.clone();
+    let hash = hash.to_owned();
+    crate::persist::rewrite_profile_checked(output, bytes.to_vec(), move |output| {
+        guard.verify()?;
+        crate::git_pull::recovery::check_pending(output.state())?;
+        verify_file(&output.resolved, &hash)
+    })
+    .await
 }
 
 fn verify_file(path: &Path, hash: &str) -> Result<()> {
@@ -737,6 +898,135 @@ fn verify_file(path: &Path, hash: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone, Copy)]
+    enum DuringRewrite {
+        Edit,
+        ReplaceLock,
+        Cancel,
+    }
+
+    fn queued_startup_rewrite(change: DuringRewrite) {
+        use shine_core::runtime::{HeldLocks, RealHost};
+        use std::fs;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = crate::test_support::make_temp_dir("shine-startup").await;
+                let config = super::Config::new_for_test(&root);
+                let path = root.join(".profile");
+                fs::write(&path, b"original").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+                }
+                let account = root.join("sys-profile.lock");
+                let held = HeldLocks::default();
+                let outer = held.acquire(&RealHost, &account).await.unwrap();
+                let guard = config
+                    .write_runtime()
+                    .unwrap()
+                    .lock_config(&held)
+                    .await
+                    .unwrap();
+                let output = super::OutputPath::new(&root, &path).unwrap();
+                let hash = shine_core::digest::sha256_hex(b"original");
+                guard.verify().unwrap();
+                super::verify_file(&path, &hash).unwrap();
+                let (release, wait) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = wait.recv();
+                });
+                let mut pending =
+                    Box::pin(super::rewrite_existing(output, b"clean", &guard, &hash));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                match change {
+                    DuringRewrite::Edit => fs::write(&path, b"edited").unwrap(),
+                    DuringRewrite::ReplaceLock => {
+                        fs::rename(&account, root.join("old.lock")).unwrap();
+                        fs::write(&account, "").unwrap();
+                    }
+                    DuringRewrite::Cancel => {
+                        drop(pending);
+                        drop((guard, outer));
+                        let probes = [account, root.join("config-write.lock")]
+                            .map(|p| fs::File::options().write(true).open(p).unwrap());
+                        let queued = probes.each_ref().map(fs::File::try_lock);
+                        release.send(()).unwrap();
+                        blocker.await.unwrap();
+                        tokio::task::spawn_blocking(|| ()).await.unwrap();
+                        for (probe, result) in probes.into_iter().zip(queued) {
+                            assert!(matches!(result, Err(fs::TryLockError::WouldBlock)));
+                            probe.try_lock().unwrap();
+                        }
+                        assert_eq!(fs::read(&path).unwrap(), b"clean");
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            assert_eq!(
+                                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                                0o640
+                            );
+                        }
+                        fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
+                }
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                let result = pending.await;
+                let (expected, message) = match change {
+                    DuringRewrite::Edit => ("edited", "changed during cleanup"),
+                    DuringRewrite::ReplaceLock => ("original", "lock changed"),
+                    DuringRewrite::Cancel => unreachable!(),
+                };
+                assert_eq!(fs::read_to_string(path).unwrap(), expected, "{result:?}");
+                assert!(format!("{:#}", result.unwrap_err()).contains(message));
+                drop((outer, guard));
+                fs::remove_dir_all(root).unwrap();
+            });
+    }
+
+    #[test]
+    fn f16_startup_rewrite_rechecks_original() {
+        queued_startup_rewrite(DuringRewrite::Edit);
+    }
+
+    #[test]
+    fn f16_startup_rewrite_rechecks_account_lock() {
+        queued_startup_rewrite(DuringRewrite::ReplaceLock);
+    }
+
+    #[test]
+    fn f16_startup_rewrite_keeps_locks_after_cancel() {
+        queued_startup_rewrite(DuringRewrite::Cancel);
+    }
+
+    #[tokio::test]
+    async fn f16_windows_config_cleanup_rejects_extra_links_during_preflight() {
+        let dir = crate::test_support::make_temp_dir("shine-config-links").await;
+        let config = super::Config::new_for_test(&dir);
+        let path = config.global_config_path();
+        let alias = dir.join("alias");
+        let original = "self_install_dest='program/shine.exe'\n";
+        std::fs::write(&path, original).unwrap();
+        super::check_config_edit(&config, &path, true).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        super::check_config_edit(&config, &path, false).unwrap();
+        let error = super::check_config_edit(&config, &path, true).unwrap_err();
+        assert!(format!("{error:#}").contains("hard link"));
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), original);
+        assert!(!dir.join("config-write.lock").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn rewriting_profile_preserves_owner_group_and_dacl() {
@@ -760,9 +1050,16 @@ mod tests {
         let before = security(query);
         let stream = dir.join("profile.ps1:personal");
         std::fs::write(&stream, b"stream").unwrap();
-        super::rewrite_existing(&path, b"# retained", false)
-            .await
-            .unwrap();
+        let guard = crate::config::lock_runtime(&dir).await.unwrap();
+        super::rewrite_existing(
+            super::OutputPath::new(&dir, &path).unwrap(),
+            b"# retained",
+            &guard,
+            &shine_core::digest::sha256_hex(b"# profile"),
+        )
+        .await
+        .unwrap();
+        drop(guard);
         assert_eq!(std::fs::read(&path).unwrap(), b"# retained");
         assert_eq!(security(query), before);
         assert_eq!(std::fs::read(&stream).unwrap(), b"stream");

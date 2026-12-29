@@ -5,21 +5,25 @@ sidebar_position: 9
 
 # 私有域名解析
 
-`split-dns` 为私有域名后缀配置专用 DNS，支持 macOS、Ubuntu 和 Windows。
+`split-dns` 为私有域名后缀配置专用 DNS，支持 **macOS、Ubuntu 和 Windows**（不含 Arch Linux）。
 设置后缀与服务器地址后，可通过 Shine 预览、应用或移除配置。
 
 ## 准备与应用
 
-此功能需要管理员权限，且不会随默认系统组合自动安装。DNS 服务器必须已能访问，ZeroTier 是实现连通的一种方式。
+此功能需要管理员权限，且不会随默认系统组合自动安装。按操作系统不同，Shine 会管理
+`/etc/resolver/<domain>`（macOS）、`systemd-resolved` drop-in 配置（Ubuntu）或 NRPT 规则（Windows）。
+DNS 服务器必须已能访问，ZeroTier 是实现连通的一种方式。
 
-在 [Shine 环境设置](../guides/environment.md#查看和设置变量)中配置后缀和服务器地址，替换以下示例值：
+在 [Shine 环境设置](../guides/environment.md#查看和设置变量)中配置后缀和一个或多个 IPv4/IPv6
+服务器地址（用逗号或空格分隔），替换以下示例值。系统设置使用用户配置，项目值不会参与应用。
 
 ```bash
-shine env set PRIVATE_DNS_DOMAIN home.example.internal
-shine env set PRIVATE_DNS_SERVERS 10.0.0.53
+shine env set PRIVATE_DNS_DOMAIN home.example.internal --global
+shine env set PRIVATE_DNS_SERVERS "10.0.0.53,10.0.0.54" --global
 ```
 
-先预览再应用：
+在项目之外用 `shine env explain PRIVATE_DNS_DOMAIN` 和 `shine env explain PRIVATE_DNS_SERVERS`
+核对来源，再预览要应用的规则。
 
 ```bash
 shine sys info split-dns
