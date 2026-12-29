@@ -2,6 +2,28 @@ use super::*;
 
 mod semantic_matrix;
 
+#[test]
+fn report_identifies_the_pinned_parser_and_grammars() {
+    let manifest: toml::Value = toml::from_str(include_str!("../../Cargo.toml")).unwrap();
+    let pin = |name: &str| {
+        // Cargo normalizes string dependencies into tables in the published crate.
+        let dep = &manifest["dependencies"][name];
+        dep.as_str()
+            .or_else(|| dep.get("version")?.as_str())
+            .unwrap()
+            .strip_prefix('=')
+            .unwrap()
+    };
+    let expected = format!(
+        "tree-sitter-{}/js-{}/ts-{}/language-{}",
+        pin("tree-sitter"),
+        pin("tree-sitter-javascript"),
+        pin("tree-sitter-typescript"),
+        pin("tree-sitter-language"),
+    );
+    assert_eq!(report("const value = 1;", None).analyzer_version, expected);
+}
+
 fn sources(code: &str) -> BTreeMap<String, Vec<u8>> {
     BTreeMap::from([("main.ts".into(), code.as_bytes().to_vec())])
 }

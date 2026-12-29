@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## Keep the analyzer identity in sync with the parser
+
+A dependency update can leave the previous parser version in the analysis report
+and the Plan binding. Check the reported identity against all four exact pins in
+the [Core manifest](../../core/Cargo.toml). The [regression](../../core/src/analysis/tests.rs)
+also runs from the packaged crate, where Cargo writes dependencies as tables.
+
 ## Count protected App changes after review
 
 An administrator flag on a static Copy file survives even when installation
