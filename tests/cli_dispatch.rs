@@ -8,6 +8,9 @@ use std::{
 #[path = "support/state_upgrade.rs"]
 mod state_upgrade;
 
+// A prerelease build cannot use its own version in the stable update cache.
+const CACHED_STABLE_VERSION: &str = "2.14.2";
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -37,11 +40,11 @@ impl Fixture {
             .env_remove("SHINE_CONFIG_DIR");
         command
     }
-    fn cache_current_version(&self, registry: &str) {
+    fn cache_stable_version(&self, registry: &str) {
         let state = self.0.join(registry);
         fs::create_dir_all(&state).unwrap();
         let cache = serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": CACHED_STABLE_VERSION,
             "checked_at_unix_secs": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         });
@@ -168,7 +171,7 @@ fn upgrade_tree_state(root: &std::path::Path) -> UpgradeTreeState {
 #[test]
 fn project_discovery_never_skips_a_broken_nearest_config() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let cwd = f.0.join("nested/child");
     fs::create_dir_all(&cwd).unwrap();
     let nearest = f.0.join("nested/shine.config.toml");
@@ -271,7 +274,7 @@ fn f16_read_only_env_accepts_search_only_runtime() {
 #[test]
 fn user_lifecycle_ignores_project_sources_and_values_but_execution_still_requires_them() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let state = f.0.join("state");
     fs::write(
         state.join("config.toml"),
@@ -576,7 +579,7 @@ fn concurrent_first_shell_lists_leave_the_runtime_untouched() {
     let state = fixture.0.join("state");
     fs::create_dir(&state).unwrap();
     let cache = serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
     });
     fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
@@ -705,6 +708,7 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     }
     let mut next_patch = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     next_patch.patch += 1;
+    next_patch.pre = semver::Prerelease::EMPTY;
     fs::write(state.join("update-check.json"),serde_json::to_vec(&serde_json::json!({"latest_version":next_patch.to_string(),"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()})).unwrap()).unwrap();
     let before = upgrade_tree_state(&fixture.0);
     for target in [
@@ -822,7 +826,7 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     fs::write(preset.join(script), "# Never executed\n").unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     for args in [
@@ -1075,7 +1079,7 @@ fn stage2_catalog_redaction_and_description_use_the_user_base_inside_projects() 
 #[test]
 fn stage2_uninstall_preserves_historical_user_sources_without_receipts() {
     let f = Fixture::new();
-    f.cache_current_version("home/.shine");
+    f.cache_stable_version("home/.shine");
     let root = f.0.join("home/.shine/presets");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("shine.config.toml"), "presets_dir='.'\n").unwrap();
@@ -1106,7 +1110,7 @@ fn stage2_uninstall_preserves_historical_user_sources_without_receipts() {
 #[test]
 fn stage2_broker_checks_legacy_identity_without_direct_mappings() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     fs::write(f.0.join("state/shine.env.toml"), "BROKEN_CANARY=[").unwrap();
     let user = toml::Value::try_from(f.0.join("identity-not-created")).unwrap();
     fs::write(
@@ -1738,7 +1742,7 @@ fn structured_env_tables_allow_global_upgrade_of_another_category() {
     let f = Fixture::new();
     let installed = write_app_fixture(&f, "demo", "demo", &["prefs"]);
     let cache = serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
     });
     fs::write(f.0.join("state/update-check.json"), cache.to_string()).unwrap();
@@ -2355,7 +2359,7 @@ fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() 
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let bad = f.0.join("missing\nFORGED\r\t\u{1b}");
@@ -2417,7 +2421,7 @@ fn verbose_pull_non_repository_notice_encodes_selected_path() {
     fs::create_dir_all(state.join("presets")).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let out = f.run_no_color(&["update", "--pull", "--verbose"]);
@@ -2629,7 +2633,7 @@ fn app_lifecycle_display_preserves_raw_destinations_backups_and_exit_policy() {
     fs::create_dir_all(&destination).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let metadata = format!(
@@ -2717,7 +2721,7 @@ fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() 
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"),serde_json::to_vec(&serde_json::json!({
-        "latest_version":env!("CARGO_PKG_VERSION"),"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        "latest_version":CACHED_STABLE_VERSION,"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let names = ["ascii", "任务", "e\u{301}", "old\nFORGED=name\r\t\u{1b}"];
     let mut manifest = cli::task::manifest::TaskManifest::default();
@@ -2820,7 +2824,7 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version":env!("CARGO_PKG_VERSION"),
+        "latest_version":CACHED_STABLE_VERSION,
         "checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
@@ -3315,7 +3319,7 @@ fn personal_tasks_ignore_unrelated_project_environment() {
     let state = f.0.join("state");
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     fs::write(f.0.join("shine.config.toml"), "").unwrap();
@@ -3358,7 +3362,7 @@ fn config_dir_preserves_trailing_space_for_reads_and_writes() {
         )
         .unwrap();
         fs::write(path.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": CACHED_STABLE_VERSION,
             "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         })).unwrap()).unwrap();
     }
@@ -3398,7 +3402,7 @@ fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     for contents in [
@@ -3460,7 +3464,7 @@ fn bash_completion_install_registers_and_completes_in_a_fresh_shell() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let install = f
         .command()
         .env_remove("COMPLETE")
@@ -4189,7 +4193,7 @@ fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change(
     fs::create_dir(&work).unwrap();
 
     for (state, marker) in [("state", "outer"), ("work/state", "work")] {
-        fixture.cache_current_version(state);
+        fixture.cache_stable_version(state);
         #[cfg(windows)]
         let probe = ["cmd.exe", "/d", "/c", &format!("echo {marker}& cd")];
         #[cfg(not(windows))]
@@ -4249,7 +4253,7 @@ fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change(
 #[test]
 fn nested_task_keeps_preset_override_but_discovers_project_in_task_cwd() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     for (dir, name) in [("", "outer"), ("work", "inner")] {
         let root = f.0.join(dir);
         let category = root.join("source/app").join(name);
@@ -4301,7 +4305,7 @@ fn nested_task_keeps_preset_override_but_discovers_project_in_task_cwd() {
 #[test]
 fn dot_preset_override_preserves_whitespace_in_the_calling_directory() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let cwd = f.0.join("project ");
     for (dir, name) in [("project ", "selected"), ("project", "neighbor")] {
         let category = f.0.join(dir).join("app").join(name);
@@ -4355,7 +4359,7 @@ fn tilde_overrides_reject_lossy_home_only_when_expanded() {
     let f = Fixture::new();
     let home = f.0.join(std::ffi::OsStr::from_bytes(b"home-\xff"));
     for registry in ["state", "home-\u{fffd}/selected"] {
-        f.cache_current_version(registry);
+        f.cache_stable_version(registry);
         fs::write(
             f.0.join(registry).join("tasks.toml"),
             "[tasks.demo]\ncommand=['echo']\n",
@@ -4427,7 +4431,7 @@ fn invalid_path_overrides_never_fall_back_to_another_registry_or_source() {
 fn default_registry_aliases_preserve_task_identity_without_initializing_presets() {
     let f = Fixture::new();
     let state = f.0.join("home/.shine");
-    f.cache_current_version("home/.shine");
+    f.cache_stable_version("home/.shine");
     std::os::unix::fs::symlink(&state, f.0.join("alias")).unwrap();
     fs::write(state.join("tasks.toml"), "[tasks.demo]\ncommand=['echo']\n").unwrap();
     for (env, args) in [
@@ -6697,7 +6701,7 @@ fn preset_pull_preserves_selected_path_and_exit_contract() {
         // The implicit base aliases the selected manual overlay.
         std::os::unix::fs::symlink(&selected, state.join("presets")).unwrap();
         fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
         let pull = || fixture.run_no_color(&["preset", "pull"]);
@@ -6752,7 +6756,7 @@ fn shell_query_fixture() -> Fixture {
     fs::write(category.join("hello.sh"), "# Hello from good\n").unwrap();
     fs::write(state.join("config.toml"), "schema_version=2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     fixture
@@ -6899,7 +6903,7 @@ fn invalid_nearest_workspace_never_selects_parent_for_completion_or_migration() 
 #[test]
 fn registry_only_commands_do_not_consult_runtime_schema() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     fs::write(f.0.join("state/config.toml"), "schema_version=0").unwrap();
     let before = upgrade_tree_state(&f.0);
     let warning = "Runtime config schema is behind";
@@ -7620,7 +7624,7 @@ fn external_overlay_completion_matches_catalog_without_loading_trust_or_writing_
     // Keep the catalog comparison offline; completion itself must not recreate this cache.
     let cache = state.join("update-check.json");
     fs::write(&cache, serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     let catalog = fixture.run_no_color(&["shell", "list"]);
@@ -7986,7 +7990,7 @@ fn preset_lint_summarizes_only_advisory_analysis_without_changing_json_or_exits(
 
 fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     for os in ["macos", "windows", "ubuntu"] {
         let dir = f.0.join("state/presets/sys").join(os);
         fs::create_dir_all(&dir).unwrap();
@@ -8270,7 +8274,7 @@ target = "~/.config/plain.txt"
     }
     fs::write(state.join("config.toml"), "schema_version = 2\n").unwrap();
     fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
     })).unwrap()).unwrap();
     fixture
@@ -10440,7 +10444,7 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
 }
 
 fn stage41_sources(f: &Fixture) -> PathBuf {
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     write_app_fixture(f, "demo", "demo", &["demo.conf"]);
     let sources = f.0.join("sources");
     fs::rename(f.0.join("state/presets"), &sources).unwrap();
@@ -12543,7 +12547,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
 fn top_level_uninstall_uses_receipts_after_app_source_removal() {
     for target in ["app/retired", "retired"] {
         let fixture = Fixture::new();
-        fixture.cache_current_version("state");
+        fixture.cache_stable_version("state");
         let state = fixture.0.join("state");
         let preset = state.join("presets/app/retired");
         let destination = fixture.0.join("destination");
@@ -12613,7 +12617,7 @@ fn top_level_uninstall_uses_receipts_after_app_source_removal() {
 fn f17_proxy_terminal_rebind_distinguishes_newline_from_literal_escape() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let state = f.0.join("state");
     let receipt = state.join("proxy-manifest.toml");
     fs::write(
@@ -12898,7 +12902,7 @@ fn app_install_preview_and_apply_reject_the_same_blocked_files() {
         fs::create_dir_all(&preset).unwrap();
         fs::create_dir_all(state.join("bin")).unwrap();
         fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": CACHED_STABLE_VERSION,
             "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         })).unwrap()).unwrap();
         fs::create_dir_all(state.join("personal")).unwrap();
@@ -13244,7 +13248,7 @@ fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_stat
     // Save/list/info run version checks; keep this regression independent of GitHub releases.
     let update_cache = state.join("update-check.json");
     let cached_version = serde_json::to_vec(&serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": CACHED_STABLE_VERSION,
         "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
     }))
     .unwrap();
@@ -14557,7 +14561,7 @@ fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
     use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
     use std::time::{Duration, Instant};
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let caller = f.0.join("caller");
     let owner = f.0.join("owner");
     fs::create_dir(&caller).unwrap();
@@ -14650,7 +14654,7 @@ fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
 fn f14_workspace_without_with_rechecks_caller_after_one_prompt() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let caller = f.0.join("sub");
     fs::create_dir(&caller).unwrap();
     let project = caller.join("shine.config.toml");
@@ -14759,7 +14763,7 @@ printf 'version=1\n[values]\nKEY="synthetic"\n'
 #[test]
 fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     fs::write(
         f.0.join("state/config.toml"),
         "schema_version=2\n[env]\nTOKEN_SECRET='age:YQ=='\n",
@@ -14834,7 +14838,7 @@ fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption
 #[test]
 fn mirror_registries_reject_before_any_lock_and_allow_readers() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let state = f.0.join("state");
     let mirror = state.join("overlay");
     let tasks = "[tasks.keep]\ncommand = ['echo', 'kept']\n";
@@ -16843,7 +16847,7 @@ fn app_uninstall_defaults_to_reviewed_internal_cleanup() {
     ] {
         for external in [false, true] {
             let fixture = Fixture::new();
-            fixture.cache_current_version("home/.shine");
+            fixture.cache_stable_version("home/.shine");
             fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
             let state = fixture.0.join("home/.shine");
             let cache = state.join("presets/app/git");
@@ -17010,7 +17014,7 @@ fn app_uninstall_review_uses_the_installed_strategy_after_a_preset_edit() {
 #[test]
 fn app_uninstall_category_retry_reviews_only_the_empty_manifest() {
     let fixture = Fixture::new();
-    fixture.cache_current_version("home/.shine");
+    fixture.cache_stable_version("home/.shine");
     let state = fixture.0.join("home/.shine");
     fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
     let sibling = state.join("presets/app/sibling/extra");
@@ -17108,7 +17112,7 @@ fn whole_app_cleanup_keeps_protected_receipts_for_forced_retry() {
     use shine_core::install::{AppEntry, AppInstallStrategy, AppManifest, hash_content};
     for mixed in [false, true] {
         let fixture = Fixture::new();
-        fixture.cache_current_version("home/.shine");
+        fixture.cache_stable_version("home/.shine");
         let state = fixture.0.join("home/.shine");
         let cache = state.join("presets/app/git");
         fs::create_dir_all(&cache).unwrap();
@@ -17223,7 +17227,7 @@ fn shell_category_then_whole_uninstall_cleans_remaining_profile_with_approval() 
         vec!["uninstall", "shell/proxy"],
     ] {
         let fixture = Fixture::new();
-        fixture.cache_current_version("home/.shine");
+        fixture.cache_stable_version("home/.shine");
         fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
         let installed = fixture
             .implicit_home()
@@ -17316,7 +17320,7 @@ fn shell_uninstall_defaults_to_cleanup_without_widening_target_scope() {
         vec!["shell", "uninstall"],
     ] {
         let fixture = Fixture::new();
-        fixture.cache_current_version("home/.shine");
+        fixture.cache_stable_version("home/.shine");
         fs::write(fixture.0.join("shine.config.toml"), "schema_version = 2\n").unwrap();
         for target in ["utils/shine-env-export", "utils/shine-theme-sync"] {
             let installed = fixture
@@ -17718,7 +17722,7 @@ mod self_uninstall_profiles {
 
         fn with_source_command() -> Self {
             let install = Self::new();
-            install.fixture.cache_current_version("state");
+            install.fixture.cache_stable_version("state");
             let preset = install.state.join("presets/shell/demo");
             fs::create_dir_all(&preset).unwrap();
             fs::write(preset.join("demo.sh"), "# fixture; never executed\n").unwrap();
@@ -17802,7 +17806,7 @@ mod self_uninstall_profiles {
     fn old_fish_source_profile_is_owned_only_while_exact() {
         for edited in [false, true] {
             let install = Installation::new();
-            install.fixture.cache_current_version("state");
+            install.fixture.cache_stable_version("state");
             let config = install.state.join("config.toml");
             let mut settings: toml::Table =
                 toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
@@ -18868,7 +18872,7 @@ fn f13_init_only_creates_the_project_env_table_and_keeps_an_existing_sidecar() {
 #[test]
 fn f13_project_install_and_upgrade_use_user_app_root_and_shell_mode() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let state = f.0.join("state");
     let project = f.0.join("shine.config.toml");
     let legacy = "presets_dir='missing'\nexternal_shell_mode='live'\napp_default_dest_root='wrong'\nself_install_dest='wrong/shine'\n";
@@ -18911,7 +18915,7 @@ fn f13_project_install_and_upgrade_use_user_app_root_and_shell_mode() {
 #[test]
 fn f14_unattended_identity_review_precedes_decryption_and_broker_start() {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let file = f.0.join("state/config.toml");
     let project = f.0.join("shine.config.toml");
     for (user, old) in [
@@ -18954,7 +18958,7 @@ fn f14_unattended_identity_review_precedes_decryption_and_broker_start() {
 fn f08_age_reads_the_same_runtime_identities_from_two_projects() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let state = f.0.join("state");
     let tools = f.0.join("tmp");
     let log = f.0.join("calls");
@@ -19044,7 +19048,7 @@ fn f08_review_rechecks_appearance_and_removal_of_the_runtime_default() {
     use std::os::unix::fs::PermissionsExt;
     for existed in [false, true] {
         let f = Fixture::new();
-        f.cache_current_version("state");
+        f.cache_stable_version("state");
         let state = f.0.join("state");
         fs::create_dir(state.join("age")).unwrap();
         let default = state.join("age/identity.txt");
@@ -19372,7 +19376,7 @@ fn f14_identity_list_shows_only_user_paths_and_rejects_piped_approval() {
 fn stage3_execution_rechecks_initially_absent_project_after_identity_review() {
     for listing in [true, false] {
         let f = Fixture::new();
-        f.cache_current_version("state");
+        f.cache_stable_version("state");
         fs::write(
             f.0.join("state/config.toml"),
             "schema_version=2\nage_identity='id'\n[env]\nK='age:YQ=='\n",
@@ -19417,7 +19421,7 @@ fn stage3_workspace_cache_cannot_skip_or_retry_cancelled_identity_review() {
     use std::os::unix::fs::PermissionsExt;
     for age_source in [true, false] {
         let f = Fixture::new();
-        f.cache_current_version("state");
+        f.cache_stable_version("state");
         let tools = f.0.join("tmp");
         let log = f.0.join("calls");
         for name in ["age", "gpg", "target"] {
@@ -19504,7 +19508,7 @@ printf "version=1\n[values]\nTOKEN='synthetic'\n"
 fn stage37_shared_helper_cannot_use_yes_as_code_consent() {
     for action in ["install", "upgrade"] {
         let f = Fixture::new();
-        f.cache_current_version("state");
+        f.cache_stable_version("state");
         let state = f.0.join("state");
         let category = state.join("presets/shell/tools");
         fs::create_dir_all(&category).unwrap();
@@ -19554,7 +19558,7 @@ fn grant_shell_pair(f: &Fixture) {
 
 fn shell_pair_fixture() -> Fixture {
     let f = Fixture::new();
-    f.cache_current_version("state");
+    f.cache_stable_version("state");
     let state = f.0.join("state");
     let category = state.join("presets/shell/tools");
     fs::create_dir_all(&category).unwrap();
@@ -20062,7 +20066,7 @@ mod stage42 {
             assert_eq!(files(&p.state), before);
             drop(held);
             // The duplicate intentionally omits the release cache. Keep the retry local.
-            p.f.cache_current_version("state");
+            p.f.cache_stable_version("state");
             p.run("beta", args);
             assert!(p.state.join(format!("{domain}-manifest.toml")).exists());
         }
@@ -20188,7 +20192,7 @@ mod stage42 {
     fn projects_share_outputs_approvals_and_read_only_convergence() {
         for mode in ["snapshot", "live"] {
             let p = Projects::new(mode);
-            p.f.cache_current_version("state");
+            p.f.cache_stable_version("state");
             p.install(mode == "live");
             let home = p.f.0.join("home");
             let snapshot = || [upgrade_tree_state(&home), upgrade_tree_state(&p.state)];
@@ -20258,7 +20262,7 @@ mod stage42 {
     fn manual_generator_runs_only_on_install_and_explicit_refresh() {
         use std::os::unix::fs::PermissionsExt;
         let p = Projects::new("snapshot");
-        p.f.cache_current_version("state");
+        p.f.cache_stable_version("state");
         let app = p.sources.join("app/demo");
         let script = app.join("generate.sh");
         fs::write(app.join("shine.toml"),"metadata_schema_version=2\ndest='~/demo'\n[permissions]\nschema_version=1\nfilesystem=[{access=['execute'],base='preset',path='generate.sh'}]\nenvironment=[{name='TEAM',sensitivity='plain'}]\n[[files]]\nsource='data'\ngenerator={script='generate.sh',env=[{source='TEAM',sensitivity='plain'}],when_env='TEAM',auto=false}\n").unwrap();

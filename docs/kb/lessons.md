@@ -150,7 +150,7 @@ source and verify that the last successful output does not run.
 A [trust grant](../../tests/preset_overlay.rs) can check for releases even when
 its Git source is local. An [installation](../../tests/cli_dispatch.rs) can do
 the same before reaching the lifecycle lock that a test is waiting for.
-Seed a fresh `update-check.json` with the current package version in the selected
+Seed a fresh `update-check.json` with a known older stable version in the selected
 test runtime when release policy is unrelated to the assertion. Keep the original
 lock deadline. Leave missing-state and version-gate tests in control of their own cache.
 
@@ -5746,3 +5746,7 @@ version decision and hand-written changelog. Generated GitHub RC notes are incre
 - A Preview built from an RC prints `X.Y.Z-rc.N.preview`. Identify the final prerelease
   component when displaying the previous channel. Require the exact expected version at
   packaging time, since the RC and Preview can share a commit and date.
+- At the 3.0 RC bump, a test expecting a mandatory patch update ran the command instead.
+  The stable update cache ignores prerelease versions. Seed offline fixtures with a known
+  older stable version. For the patch gate, increment the patch and clear the prerelease
+  suffix so the cache still triggers the gate during RC builds.

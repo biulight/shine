@@ -11,6 +11,17 @@ import TabItem from '@theme/TabItem';
 官方脚本从 GitHub Releases 下载适用于 macOS、Linux 或 Windows 的 Shine，支持 x86_64 和 ARM64。
 已经在用 Shine？替换程序前请先[确认升级方式](#升级-shine)。
 
+## 选择版本 {#choose-release}
+
+未设置 `SHINE_VERSION` 时，下方的默认安装脚本会安装最新稳定版。
+如需试用固定版本的候选发布版（RC），请先在 [GitHub Releases](https://github.com/biulight/shine/releases)
+确认已有 `v3.0.0-rc.1` 和对应的安装脚本。若尚未提供，请等发布后再安装。
+[滚动预览版](#安装-preview)可能每天更新。
+
+如果正在使用 2.x，安装 RC 前请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
+打开新终端，只执行对应平台**指定版本**选项卡中的命令。迁移前运行 `shine --version`，
+确认版本号恰好是 `3.0.0-rc.1`。若不一致，请检查当前终端通过 `PATH` 找到的是哪个程序。
+
 ## macOS 与 Linux
 
 官方 Linux 二进制文件支持 Ubuntu 22.04 及更新版本，最低支持 glibc 2.35。
@@ -42,8 +53,8 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 <TabItem value="version" label="指定版本">
 
 ```bash
-curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.2 sh install.sh
+curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.sh &&
+  SHINE_VERSION=3.0.0-rc.1 sh install.sh
 ```
 
 </TabItem>
@@ -74,9 +85,11 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 <TabItem value="version" label="指定版本">
 
 ```powershell
-Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.2"
-.\install.ps1
+& {
+    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+    $env:SHINE_VERSION = "3.0.0-rc.1"
+    .\install.ps1
+}
 ```
 
 </TabItem>

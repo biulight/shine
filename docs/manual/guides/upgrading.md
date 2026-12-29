@@ -36,6 +36,10 @@ the wrapper for the user. `--source project` only controls where values come fro
 Any project that supplies the full set can qualify. Keep the script paused until
 you choose how to run the command in step 5.
 
+For a 3.0 release candidate, [install the exact version](../installation.md#choose-release)
+after these checks. The stable updater skips release candidates. Confirm the version
+with `shine --version` before continuing.
+
 1. With 3.0, run `shine state check`. For a custom runtime, use the same
    `--config-dir` or `SHINE_CONFIG_DIR` throughout. Read each result even on exit code 0.
    If a check is incomplete or recovery is blocked, keep the files and resolve the issue

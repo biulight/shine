@@ -7,6 +7,13 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+## [3.0.0-rc.1] — 2026-12-29
+
+This first 3.0 release candidate is a prerelease. The stable updater stays on
+2.x. To try the RC once it appears on GitHub Releases, select **Specific version**
+in the [installation guide](docs/manual/installation.md) and verify that
+`shine --version` reports `3.0.0-rc.1`. The rolling preview can change daily.
+
 ### Breaking Changes
 
 **Before upgrading from 2.x**, pause automation and follow the

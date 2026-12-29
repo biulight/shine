@@ -244,7 +244,7 @@ fn sigint_during_osc_restores_termios_and_stops_the_command() {
         fs::write(
             state.join("update-check.json"),
             serde_json::json!({
-                "latest_version": env!("CARGO_PKG_VERSION"), "checked_at_unix_secs": now.as_secs()
+                "latest_version": "2.14.2", "checked_at_unix_secs": now.as_secs()
             })
             .to_string(),
         )
@@ -525,7 +525,7 @@ exec /bin/sh -c "$1"
     let state = fixture.0.join("s");
     fs::create_dir(&state).unwrap();
     let cache = serde_json::json!({
-        "latest_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": "2.14.2",
         "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
     });
     fs::write(state.join("update-check.json"), cache.to_string()).unwrap();

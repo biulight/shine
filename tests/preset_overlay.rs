@@ -8,11 +8,11 @@ use std::{
 struct Fixture(PathBuf);
 
 // Keep source and trust checks independent of the live release service.
-fn cache_current_version(state: &Path) {
+fn cache_stable_version(state: &Path) {
     fs::write(
         state.join("update-check.json"),
         serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": "2.14.2",
             "checked_at_unix_secs": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
         })
@@ -37,7 +37,7 @@ impl Fixture {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("state/config.toml"), "schema_version = 2\n").unwrap();
-        cache_current_version(&root.join("state"));
+        cache_stable_version(&root.join("state"));
         fs::write(root.join("gitconfig"), "").unwrap();
         fs::write(
             root.join("project/shine.config.toml"),
@@ -178,7 +178,7 @@ fn preset_pull_with_state_base_updates_only_the_selected_overlay_across_projects
     let project = f.0.join("checkout");
     let state = project.join("state");
     fs::create_dir(&state).unwrap();
-    cache_current_version(&state);
+    cache_stable_version(&state);
     let run = |cwd: &Path, args: &[&str]| {
         let out = f
             .command(true)

@@ -12,6 +12,18 @@ The official scripts download Shine from GitHub Releases for macOS, Linux or Win
 on x86_64 and ARM64. Already using Shine? [Check your upgrade path](#upgrade-shine)
 before replacing the program.
 
+## Choose a release {#choose-release}
+
+With `SHINE_VERSION` unset, the default installers below select the latest stable
+release. For a fixed release candidate (RC), check [GitHub Releases](https://github.com/biulight/shine/releases)
+for `v3.0.0-rc.1` and its installers first. If they're missing, wait. The
+[rolling preview](#install-preview) can change daily.
+
+If you use 2.x, [back up the complete installation](./guides/upgrading.md#upgrade-to-shine-3)
+before installing the RC. Open a fresh terminal and use only the **Specific version**
+tab for your platform. Run `shine --version` and check for exactly `3.0.0-rc.1`
+before migrating. If it differs, check which executable your shell finds on `PATH`.
+
 ## macOS and Linux
 
 Official Linux binaries support Ubuntu 22.04 and newer, with glibc 2.35 as the minimum
@@ -43,8 +55,8 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 <TabItem value="version" label="Specific version">
 
 ```bash
-curl -fsSLo install.sh https://github.com/biulight/shine/releases/latest/download/install.sh
-SHINE_VERSION=2.14.2 sh install.sh
+curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.sh &&
+  SHINE_VERSION=3.0.0-rc.1 sh install.sh
 ```
 
 </TabItem>
@@ -75,9 +87,11 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 <TabItem value="version" label="Specific version">
 
 ```powershell
-Invoke-WebRequest https://github.com/biulight/shine/releases/latest/download/install.ps1 -OutFile install.ps1
-$env:SHINE_VERSION = "2.14.2"
-.\install.ps1
+& {
+    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+    $env:SHINE_VERSION = "3.0.0-rc.1"
+    .\install.ps1
+}
 ```
 
 </TabItem>

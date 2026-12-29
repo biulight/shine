@@ -913,6 +913,7 @@ fn maintenance_noninteractive_is_quiet_and_explicit_check_bypasses_invalid_confi
         .as_secs();
     let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     version.patch += 1;
+    version.pre = semver::Prerelease::EMPTY;
     fs::write(
         f.0.state().join("update-check.json"),
         serde_json::json!({ "latest_version": version.to_string(), "checked_at_unix_secs": now })
@@ -1030,10 +1031,7 @@ impl Fixture {
             .as_secs();
         fs::write(
             self.state().join("update-check.json"),
-            format!(
-                r#"{{"latest_version":"{}","checked_at_unix_secs":{now}}}"#,
-                env!("CARGO_PKG_VERSION")
-            ),
+            format!(r#"{{"latest_version":"2.14.2","checked_at_unix_secs":{now}}}"#),
         )
         .unwrap();
     }

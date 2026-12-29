@@ -161,7 +161,7 @@ impl Fixture {
         fs::write(state.join("config.toml"), config).unwrap();
         // Trust and installation must not wait for a release lookup before the launch probe.
         let cache = serde_json::json!({
-            "latest_version": env!("CARGO_PKG_VERSION"),
+            "latest_version": "2.14.2",
             "checked_at_unix_secs": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         });

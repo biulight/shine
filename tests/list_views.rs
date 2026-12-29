@@ -29,10 +29,7 @@ impl Fixture {
             .as_secs();
         fs::write(
             root.join("state/update-check.json"),
-            format!(
-                "{{\"latest_version\":\"{}\",\"checked_at_unix_secs\":{now}}}",
-                env!("CARGO_PKG_VERSION")
-            ),
+            format!("{{\"latest_version\":\"2.14.2\",\"checked_at_unix_secs\":{now}}}"),
         )
         .unwrap();
         Self(root)

@@ -30,6 +30,9 @@ slug: /upgrading
 直接删掉 `--project` 会改为用户级授权。`--source project` 只限制取值来源，任何能提供
 全部映射值的项目都可能符合条件。请暂停这类脚本，到第 5 步再选择执行方式。
 
+如需试用 3.0 候选发布版（RC），请在完成上述检查后[安装指定版本](../installation.md#choose-release)。
+稳定版更新不会提供 RC。继续前请用 `shine --version` 确认版本。
+
 1. 用 3.0 运行 `shine state check`。如果使用自定义运行时，全程用同一个 `--config-dir`
    或 `SHINE_CONFIG_DIR`。即使退出码为 0，也要逐项查看结果。检查不完整或恢复受阻时，
    请保留文件，解决问题后再继续。按照[恢复说明](../reference/commands.md#维护提醒)处理，
