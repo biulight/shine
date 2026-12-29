@@ -86,6 +86,13 @@ and runtime can re-enable credential injection in a project.
 - On Unix, App secret file updates no longer fail when the installing user can traverse
   but cannot read an unchanged ancestor directory. The account still needs read access
   to directories where Shine changes entries.
+- On Unix, `shine self install` and copy updates after `shine self upgrade` now stop
+  before replacing a protected copy if the source lacks read or execute permission
+  for either the group or other users. To keep a private executable, choose a
+  [user-writable destination](docs/manual/installation.md#install-an-additional-copy-of-shine).
+- On Windows, [rsync transfers](docs/manual/guides/ssh-transfer.md) no longer mistake
+  drive letters for remote hosts. Use `rsync` and `ssh` from the same MSYS2 installation.
+  Downloads stop if Windows path normalization changes the destination.
 - On Windows, `shine ssh` no longer starts a private control connection that could
   break forwarding. Transfers may ask you to authenticate again. If rsync cannot
   accept an SSH option containing spaces, use an SSH host alias. Switching to SCP
