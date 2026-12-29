@@ -18177,6 +18177,34 @@ mod self_uninstall_profiles {
 #[test]
 fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_security() {
     let f = Fixture::new();
+    // Only the uninstall subprocesses need a predictable account-wide task query.
+    let tools = f.0.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let build = Command::new("rustc")
+        .args([
+            "--edition",
+            "2024",
+            "tests/support/windows_service_query.rs",
+            "-o",
+        ])
+        .arg(tools.join("powershell.exe"))
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let observed = f.0.join("queried");
+    let uninstall = |flag: &str, query_error: bool, code| {
+        let mut cmd = f.command();
+        cmd.env("PATH", &tools)
+            .env("SHINE_TEST_SERVICE_QUERY", &observed)
+            .env_remove("SHINE_TEST_SERVICE_ERROR");
+        if query_error {
+            cmd.env("SHINE_TEST_SERVICE_ERROR", "1");
+        }
+        let output = cmd.args(["self", "uninstall", flag]).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        fs::remove_file(&observed).expect("uninstall must query the fixture service manager");
+        output
+    };
     let state = f.0.join("state");
     let copy = f.0.join("program/shine.exe");
     f.run_expect_code(&["self", "install", "--dest", copy.to_str().unwrap()], 0);
@@ -18188,9 +18216,9 @@ fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_s
     assert!(original.contains("self_install_dest"));
     fs::write(&config, &original).unwrap();
     fs::hard_link(&config, &alias).unwrap();
-    let preview = f.run_expect_code(&["self", "uninstall", "--dry-run"], 0);
+    let preview = uninstall("--dry-run", false, 0);
     assert!(String::from_utf8_lossy(&preview.stdout).contains("Cleanup blocked"));
-    let failed = f.run_expect_code(&["self", "uninstall", "--yes"], 1);
+    let failed = uninstall("--yes", false, 1);
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("hard link"),
         "{failed:?}"
@@ -18200,8 +18228,20 @@ fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_s
     assert!(copy.exists() && state.join("self-installed.json").exists());
 
     fs::remove_file(alias).unwrap();
+    let unavailable = uninstall("--yes", true, 1);
+    assert!(
+        String::from_utf8_lossy(&unavailable.stderr)
+            .contains("could not verify the legacy HTTP service"),
+        "{unavailable:?}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(fs::read(&marker).unwrap(), [7; 32]);
+    assert!(copy.exists() && state.join("self-installed.json").exists());
+
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let security = |script: &str| {
-        let output = Command::new("powershell.exe")
+        let output = Command::new(&powershell)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env_remove("PSModulePath")
             .env("SHINE_TEST_CONFIG", &config)
@@ -18218,7 +18258,7 @@ fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_s
     assert!(!before.is_empty());
     let stream = state.join("config.toml:personal");
     fs::write(&stream, b"stream").unwrap();
-    f.run_expect_code(&["self", "uninstall", "--yes"], 0);
+    uninstall("--yes", false, 0);
     let edited = fs::read_to_string(&config).unwrap();
     assert!(!edited.contains("self_install_dest") && edited.contains("# personal"));
     assert_eq!(security(query), before);
