@@ -30,14 +30,26 @@ enum Shell {
     Pwsh,
 }
 
+const STAGES: [&str; 8] = [
+    "entry", "invoke", "shim", "resolved", "start", "started", "exited", "return",
+];
+
+fn checkpoint(trace: &str, stage: &str) -> Option<u64> {
+    trace.lines().find_map(|line| {
+        let (name, time) = line.split_once(' ')?;
+        if name != stage {
+            return None;
+        }
+        time.parse().ok()
+    })
+}
+
 // Never echo arbitrary child output, arguments or event text on a timeout.
 fn timeout_summary(case: &Case) -> String {
     let trace = fs::read_to_string(case.0.join("entry.ps1.trace")).unwrap_or_default();
-    let checkpoint = |prefix: &str| {
-        trace
-            .lines()
-            .find_map(|line| line.strip_prefix(prefix)?.parse::<u64>().ok())
-    };
+    let times = STAGES
+        .map(|stage| format!("{stage}={:?}", checkpoint(&trace, stage)))
+        .join(", ");
     let events = fs::read_to_string(case.0.join("events"));
     let count = |name: &str| {
         events.as_ref().ok().map(|s| {
@@ -47,11 +59,23 @@ fn timeout_summary(case: &Case) -> String {
         })
     };
     let size = |name: &str| fs::metadata(case.0.join(name)).ok().map(|m| m.len());
+    // A remaining ciphertext file can locate a stall before the GPG probe logs
+    // its first event. Absence after cleanup does not rule out prior staging.
+    let gpg_temp = fs::read_dir(case.0.join("tmp")).ok().and_then(|files| {
+        for file in files {
+            if file
+                .ok()?
+                .file_name()
+                .to_string_lossy()
+                .starts_with("shine-gpg-secret-")
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    });
     format!(
-        "utc_ms(entry={:?}, invoke={:?}, return={:?}) gpg={:?} target_a={:?} target_b={:?} stdout_bytes={:?} stderr_bytes={:?}",
-        checkpoint("entry "),
-        checkpoint("invoke "),
-        checkpoint("return "),
+        "utc_ms({times}) gpg_temp_present={gpg_temp:?} gpg={:?} target_a={:?} target_b={:?} stdout_bytes={:?} stderr_bytes={:?}",
         count("gpg"),
         count("A"),
         count("B"),
@@ -65,14 +89,17 @@ fn timeout_summary_reports_only_known_checkpoints_counts_and_lengths() {
     let case = Case::new();
     case.write(
         "entry.ps1.trace",
-        "entry 123\ninvoke 456\nreturn PRIVATE_CANARY\n",
+        "entry 123\ninvoke 456\nshim 457\nresolved 460\nstart 462\nstarted PRIVATE_CANARY\n",
     );
     case.write("events", "gpg\nA user\ngpg\nPRIVATE_CANARY\n");
+    case.write("tmp/shine-gpg-secret-PRIVATE_CANARY", "PRIVATE_CANARY");
     case.write("stdout", "PRIVATE_CANARY");
     case.write("stderr", "");
     assert_eq!(
         timeout_summary(&case),
-        "utc_ms(entry=Some(123), invoke=Some(456), return=None) gpg=Some(2) target_a=Some(1) target_b=Some(0) stdout_bytes=Some(14) stderr_bytes=Some(0)"
+        "utc_ms(entry=Some(123), invoke=Some(456), shim=Some(457), resolved=Some(460), \
+         start=Some(462), started=None, exited=None, return=None) gpg_temp_present=Some(true) \
+         gpg=Some(2) target_a=Some(1) target_b=Some(0) stdout_bytes=Some(14) stderr_bytes=Some(0)"
     );
 }
 
@@ -110,14 +137,34 @@ impl Shell {
                     ),
                 };
                 case.write("entry.ps1", r#"$ErrorActionPreference = 'Stop'
+$traceFile = "$PSCommandPath.trace"
 function Write-ShineTestStage($stage) {
     if ($env:PROXY_TEST_PS -eq '5') {
-        [IO.File]::AppendAllText("$PSCommandPath.trace", "$stage $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`n")
+        [IO.File]::AppendAllText($traceFile, "$stage $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`n")
     }
 }
 Write-ShineTestStage entry
 if ($PSVersionTable.PSVersion.Major -ne [int]$env:PROXY_TEST_PS) { exit 52 }
 if ($env:PROXY_TEST_PS -eq '5' -and $PSVersionTable.PSVersion.Minor -ne 1) { exit 53 }
+if ($env:PROXY_TEST_TRACE_SHIM) {
+    # Observe the installed script in place. Its bytes are part of the grant.
+    $points = @{
+        '$shine = Get-Command shine.exe ' = { Write-ShineTestStage shim }
+        '$argv = @(' = { Write-ShineTestStage resolved }
+        '[void]$process.Start()' = { Write-ShineTestStage start }
+        '$process.WaitForExit()' = { if ($process.Id -gt 0) { Write-ShineTestStage started } }
+        '$code = $process.ExitCode' = { Write-ShineTestStage exited }
+    }
+    $lines = [IO.File]::ReadAllLines($env:PROXY_SHIM)
+    foreach ($prefix in $points.Keys) {
+        $line = for ($i = 0; $i -lt $lines.Length; $i++) {
+            if ($lines[$i].TrimStart().StartsWith($prefix)) { $i + 1 }
+        }
+        if ($line -isnot [int]) { throw 'Missing or ambiguous proxy checkpoint' }
+        $point = Set-PSBreakpoint -Script $env:PROXY_SHIM -Line $line -Action $points[$prefix]
+        if (-not $point.Enabled) { throw 'Inactive proxy checkpoint' }
+    }
+}
 Write-ShineTestStage invoke
 if ($env:PROXY_TEST_LEGACY) {
     & $env:PROXY_SHIM 'first' '--target' '--config-dir' 'other' 'a b'
@@ -158,7 +205,22 @@ exit $LASTEXITCODE
     }
 
     fn execute(self, case: &Case, project: bool, outcome: Expected) {
-        self.run_script(case, self.command(case, project), outcome);
+        let mut cmd = self.command(case, project);
+        // Only the first, outside-project call of the current 5.1 exercise.
+        let trace_shim = matches!(self, Self::PowerShell51) && !project;
+        if trace_shim {
+            cmd.env("PROXY_TEST_TRACE_SHIM", "1");
+        }
+        self.run_script(case, cmd, outcome);
+        if trace_shim {
+            let trace = fs::read_to_string(case.0.join("entry.ps1.trace")).unwrap();
+            for stage in STAGES {
+                assert!(
+                    checkpoint(&trace, stage).is_some(),
+                    "missing {stage} checkpoint"
+                );
+            }
+        }
     }
 
     fn run_script(self, case: &Case, mut cmd: Command, outcome: Expected) {
