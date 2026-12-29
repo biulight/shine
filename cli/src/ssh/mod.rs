@@ -769,6 +769,8 @@ mod tests {
     #[cfg(unix)]
     #[track_caller]
     fn wrapped_stdout(wrapped: &str) -> String {
+        // Broker tests temporarily replace PATH with their own probes.
+        let _env = crate::test_support::env_lock();
         let output = std::process::Command::new("sh")
             .args(["-c", wrapped])
             .output()
@@ -957,6 +959,7 @@ mod tests {
         use std::fs;
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
+        let _env = crate::test_support::env_lock();
         let root = PathBuf::from("/tmp").join(format!("ssh-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let socket = root.join("remote.sock");

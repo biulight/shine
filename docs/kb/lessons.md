@@ -5232,6 +5232,10 @@ local rule files beside the profile rather than into the old publishing director
 - **Fix**: `3f7ac41` — unified shared `crate::test_support::env_lock()` across all modules.
 - **Rule**: one shared lock for one shared resource; per-module locks over the same global
   resource are a race waiting to happen.
+- SSH tests that launch `sh` or rely on `sleep` also need this guard during startup.
+  A concurrent Broker test gives the process a probe-only `PATH`. A missing `sleep`
+  can let the descendant write immediately and mimic a failed cancellation. Check
+  normal completion with the same script and retain the parallel failure log.
 
 ## Release practice — count from the latest stable tag
 

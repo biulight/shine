@@ -5,32 +5,64 @@ use std::time::Duration;
 use super::*;
 
 #[cfg(unix)]
+fn silent_transfer(dir: &Path) -> TransferCommand {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("transfer.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cd "$1" || exit 1
+printf '%s' $$ > pid
+(
+    sleep 1
+    status=$?
+    printf continued > continued
+    exit "$status"
+) &
+printf ready > ready
+wait "$!"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    TransferCommand {
+        program: script.display().to_string(),
+        args: vec![dir.display().to_string()],
+        tool: Tool::Scp,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninterrupted_transfer_waits_for_the_silent_descendant() {
+    let _env = crate::test_support::env_lock();
+    let dir = crate::test_support::make_temp_dir("shine-transfer-finish").await;
+    let (mut server, _client) = tokio::io::duplex(1024);
+    let code = tokio::time::timeout(
+        Duration::from_secs(5),
+        spawn_and_relay(&mut server, silent_transfer(&dir)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(dir.join("continued")).unwrap(), b"continued");
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn transfer_disconnect_and_cancellation_stop_silent_child_and_descendants() {
-    use std::os::unix::fs::PermissionsExt;
     for cancel in [false, true] {
+        // Keep PATH and the temporary directory stable until the script has started.
+        let env = crate::test_support::env_lock();
         let dir = crate::test_support::make_temp_dir("shine-transfer-stop").await;
         let pid_file = dir.join("pid");
         let ready = dir.join("ready");
         let marker = dir.join("continued");
-        let script = dir.join("transfer.sh");
-        std::fs::write(&script, format!(
-                "#!/bin/sh\nprintf '%s' $$ > '{}'\n(sleep 1; printf continued > '{}') &\nprintf ready > '{}'\nwait\n",
-                pid_file.display(), marker.display(), ready.display()
-            )).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = silent_transfer(&dir);
         let (mut server, client) = tokio::io::duplex(1024);
-        let task = tokio::spawn(async move {
-            spawn_and_relay(
-                &mut server,
-                TransferCommand {
-                    program: script.display().to_string(),
-                    args: vec![],
-                    tool: Tool::Scp,
-                },
-            )
-            .await
-        });
+        let task = tokio::spawn(async move { spawn_and_relay(&mut server, command).await });
         tokio::time::timeout(Duration::from_secs(5), async {
             while !ready.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -38,6 +70,7 @@ async fn transfer_disconnect_and_cancellation_stop_silent_child_and_descendants(
         })
         .await
         .unwrap();
+        drop(env);
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
         if cancel {
             task.abort();
