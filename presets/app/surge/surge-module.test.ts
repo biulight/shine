@@ -195,7 +195,9 @@ describe("Surge native General module", () => {
     const custom = "#!name=shine-general\n[General]\nskip-proxy = %APPEND% *.internal\n";
     await writeFile(f.installedModule, custom);
     await validateGeneralModule(f.installedModule, custom);
-    await expect(validateGeneralModule(f.installedModule, custom + "# changed\n")).rejects.toThrow("differs");
+    await expect(validateGeneralModule(f.installedModule, custom + "# changed\n")).rejects.toThrow(
+      /differs.*overlay.*local changes.*shine app install surge\n  shine app artifact apply surge/s,
+    );
     const renamed = custom.replace("shine-general", "renamed");
     await writeFile(f.installedModule, renamed);
     await expect(validateGeneralModule(f.installedModule, renamed)).rejects.toThrow("#!name=shine-general");

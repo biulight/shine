@@ -74,7 +74,13 @@ export async function validateGeneralModule(path: string, reviewed: string | Uin
   if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error(`${moduleFile} must be a regular file, not a symbolic link`);
   const installed = await readFile(path);
   if (!installed.equals(Buffer.from(reviewed))) {
-    throw new Error(`Installed ${moduleFile} differs from the reviewed preset; review local edits and install or upgrade surge before applying`);
+    throw new Error(
+      `Installed ${moduleFile} differs from the reviewed preset.\n` +
+      "This can happen after linking or updating an overlay, updating presets, or editing the installed file.\n" +
+      "Review any local changes, then run:\n" +
+      "  shine app install surge\n" +
+      "  shine app artifact apply surge",
+    );
   }
   const text = new TextDecoder("utf-8", { fatal: true }).decode(installed);
   const names = [...text.matchAll(/^#!name=(.*)$/gm)];
