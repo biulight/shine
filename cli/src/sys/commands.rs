@@ -430,6 +430,7 @@ async fn handle_init_for_os(
             sys_shell,
             &proxy_env,
             &report.previews,
+            plan.as_ref(),
         )
         .await?;
         if let Some(plan) = plan {

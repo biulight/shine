@@ -7,6 +7,19 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
+### Added
+
+- macOS Zsh Sys presets can declare `phase = "login"` to load an integration from
+  `~/.zprofile`. Homebrew now runs `brew shellenv zsh` when `HOMEBREW_PREFIX` is missing or
+  empty, including in standalone interactive shells. If Homebrew integration is already
+  enabled, preview with `shine sys init --dry-run` and apply with `shine sys init`.
+
+### Breaking Changes
+
+- `shine-core` callers matching `SysProfilePhase` exhaustively must handle `Login`.
+  `SYS_PROFILE_PHASES` now contains three entries. Older binaries cannot read Sys presets
+  that declare the new phase.
+
 ## [3.0.0-rc.1] — 2026-12-29
 
 This first 3.0 release candidate is a prerelease. The stable updater stays on

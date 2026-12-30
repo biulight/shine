@@ -358,6 +358,9 @@ items = ["neovim"]
   do not implement package upgrades. Complex installation uses one item-local script with normal
   exit status.
 - Put OS-wide shell setup in `profile/base.pre.*` and `profile/base.post.*`.
+- Only macOS items with `shells = ["zsh"]` can declare `phase = "login"`. Keep login code
+  safe for non-interactive shells and guard any shared `pre` fallback against repeated execution.
+  There is no login base template. See [ADR 0233](decisions/0233-macos-zsh-login-integrations.md).
 - Each item integration declares exactly one of `path`, `env`, `eval`, `source`, `aliases`, or
   `fragment`; complex fragments live in `profile/<item>.*`.
 - Named `[profiles.*]` tables select items only. Successful items are activation-additive; explicit

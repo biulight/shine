@@ -70,11 +70,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn recorded_profile_sections(
         &self,
         os: &str,
+        phases: impl IntoIterator<Item = SysProfilePhase>,
     ) -> Result<std::collections::BTreeSet<String>> {
         let dir = self.context().home_dir.join(".shine/profile");
         let ext = if os == "windows" { "ps1" } else { "sh" };
         let mut section_ids = std::collections::BTreeSet::new();
-        for phase in SYS_PROFILE_PHASES {
+        for phase in phases {
             let [active, base, ..] = profile_phase_paths(&dir, os, phase.as_str(), ext);
             for path in [active, base] {
                 if let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await? {
@@ -91,6 +92,35 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         Ok(section_ids)
     }
 
+    // An inactive script can outlive its loader. During a takeover the incoming
+    // configuration's receipts say nothing about the shared script still on disk.
+    pub(super) async fn login_sections_may_be_active(&self) -> Result<bool> {
+        let sections = self
+            .recorded_profile_sections("macos", [SysProfilePhase::Login])
+            .await?;
+        if sections.is_empty() {
+            return Ok(false);
+        }
+        let manifest = if let Some(owner) = self.recorded_profile_owner("macos").await?
+            && owner != self.account_config_identity().await?
+        {
+            let path = owner.join(crate::runtime::SYS_MANIFEST_FILE);
+            let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await? else {
+                // The prior configuration may have disappeared with its receipts.
+                return Ok(true);
+            };
+            crate::runtime::SysRunManifest::parse(&bytes)?
+        } else {
+            self.inspect_sys_run_manifest().await?
+        };
+        Ok(manifest.entries.iter().any(|entry| {
+            entry.os_id == "macos"
+                && !entry.managed
+                && entry.profile_enabled
+                && sections.contains(&entry.item_id)
+        }))
+    }
+
     async fn legacy_profile_available(&self, os: &str) -> Result<bool> {
         let owner = self.sys_profile_owner_path(os);
         // Legacy profiles do not record which configuration wrote them. For
@@ -98,7 +128,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let dir = owner.parent().expect("profile directory");
         let ext = if os == "windows" { "ps1" } else { "sh" };
         if self.uses_default_profile_config().await? {
-            let section_ids = self.recorded_profile_sections(os).await?;
+            let section_ids = self
+                .recorded_profile_sections(os, SysProfilePhase::for_os(os))
+                .await?;
             if !section_ids.is_empty() {
                 let manifest = self.inspect_sys_run_manifest().await?;
                 return Ok(section_ids.iter().all(|id| {
@@ -109,7 +141,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }));
             }
         } else {
-            for phase in SYS_PROFILE_PHASES {
+            for phase in SysProfilePhase::for_os(os) {
                 for path in profile_phase_paths(dir, os, phase.as_str(), ext) {
                     match self.host().metadata(&path).await {
                         Ok(_) => return Ok(false),
@@ -120,7 +152,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     }
                 }
             }
-            for &(relative, _, _) in super::startup_files(self.context().shell, os) {
+            if os == "macos" && self.has_login_loader().await? {
+                return Ok(false);
+            }
+            for &(relative, _, _) in super::interactive_startup_files(self.context().shell, os) {
                 let path = self.context().home_dir.join(relative);
                 if let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await?
                     && sys_owned_blocks_hash(std::str::from_utf8(&bytes)?, os, true)?.is_some()

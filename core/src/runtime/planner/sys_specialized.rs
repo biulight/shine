@@ -148,6 +148,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             self,
             &request.os_id,
             sys_shell,
+            self.login_profile(&request.os_id, &loaded, &enabled)
+                .await?,
             &mut state,
             &mut permissions,
         )
@@ -510,10 +512,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 FilesystemPurposeV1::Maintenance,
                 "installation state",
             );
+            let login = self
+                .login_profile(&request.os_id, &loaded, &enabled)
+                .await?;
             capture_sys_profile_state(
                 self,
                 &request.os_id,
                 &request.sys_shell,
+                login,
                 &mut state,
                 &mut profile_permissions,
             )
@@ -522,6 +528,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             add_sys_profile_refresh_permissions(
                 self.context(),
                 &request.os_id,
+                login,
                 request.force_profile,
                 &mut profile_permissions,
             );
@@ -648,12 +655,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 "sys_profile_permission_declaration_missing",
             );
         }
-        capture_sys_profile_state(self, &request.os_id, shell, &mut state, &mut permissions)
+        let login = self
+            .login_profile(&request.os_id, &loaded, &enabled)
             .await?;
+        capture_sys_profile_state(
+            self,
+            &request.os_id,
+            shell,
+            login,
+            &mut state,
+            &mut permissions,
+        )
+        .await?;
 
         add_sys_profile_refresh_permissions(
             self.context(),
             &request.os_id,
+            login,
             request.force_profile,
             &mut permissions,
         );

@@ -1112,6 +1112,17 @@ bugs. Check this list before changing the modules named in each entry.
   Windows/PowerShell. The requested composition shell must match the captured startup shell.
   Keep inventory, selection, empty batches and unrecorded disable outside this check.
 
+- **Login integrations are opt-in for macOS Zsh only.** Validate the OS and Zsh-only
+  declaration before selection. Bind the optional `~/.zprofile` loader and applicable login
+  phase files to review. Never attach a conflicted script. Last disable removes the exact
+  loader while preserving the dormant merge inputs and personal commands. A linked
+  `~/.zprofile` cannot establish that an active login integration has been detached. During
+  takeover, check the recorded owner's receipts. Missing prior state with retained login
+  sections blocks takeover. Final startup writes must stay within approved paths even
+  when an installer changes the available loaders.
+  Login recovery must preserve surrounding blank lines exactly
+  ([ADR 0233](../decisions/0233-macos-zsh-login-integrations.md)).
+
 - **Independent Sys initialization never manufactures software state.** `sys-init` observes the
   complete run manifest, preserves the enabled set and reuses profile composition without
   detection or receipt writes. External base needs `sys/profile/<os>` authorization even when
@@ -1162,7 +1173,7 @@ bugs. Check this list before changing the modules named in each entry.
   `Documents/WindowsPowerShell/` profile files so pwsh and Windows PowerShell stay in sync.
 - **Sys profile composition is activation-additive, not selection-replacing.** A targeted item or
   named selection profile enables successful item integrations but never disables previously
-  enabled ones. Only `shine sys profile disable <ITEM>` removes that item's generated content.
+  enabled ones. Use `shine sys profile disable <ITEM>` to deactivate an item.
   Shell-based list/selection filtering never replaces the complete manifest: composition and Plan
   binding retain unselected enabled integrations, rendering only those matching the target shell.
   Composition order is phase, explicit priority, manifest order, then integration order; failures

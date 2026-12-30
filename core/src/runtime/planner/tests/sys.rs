@@ -5329,3 +5329,559 @@ async fn managed_sys_cannot_install_or_relocate_into_reserved_alias() {
         }
     }
 }
+
+fn login_fixture() -> (CoreRuntime<InMemoryHost>, SysProfilePlanRequest) {
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "sys/macos/shine.toml",
+            br#"version = 2
+[[items]]
+id = "tool"
+label = "Tool"
+permissions = { schema_version = 1 }
+detect = { kind = "path", path = "$HOME/.tool-present" }
+install = { kind = "package", provider = "homebrew", package = "tool" }
+[[items.shell]]
+shells = ["zsh"]
+phase = "login"
+env = { LOGIN_TOOL = "yes" }
+[[items.shell]]
+shells = ["zsh"]
+phase = "post"
+env = { INTERACTIVE_TOOL = "yes" }
+[[items]]
+id = "plain"
+label = "Plain"
+detect = { kind = "path", path = "$HOME/.plain-present" }
+install = { kind = "package", provider = "homebrew", package = "plain" }
+"#
+            .to_vec(),
+        )
+        .build();
+    let mut rt = runtime(snapshot);
+    rt.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
+    rt.context_mut_for_test().platform = RuntimePlatform::Macos;
+    rt.host()
+        .put_file(rt.context().home_dir.join(".tool-present"), vec![]);
+    (
+        rt,
+        SysProfilePlanRequest {
+            os_id: "macos".into(),
+            item_id: "tool".into(),
+            enabled: true,
+        },
+    )
+}
+
+#[tokio::test]
+async fn sys_login_rejects_other_shells_and_platforms_before_composition() {
+    let (rt, _) = login_fixture();
+    let text = std::str::from_utf8(rt.presets().get("sys/macos/shine.toml").unwrap()).unwrap();
+    for shells in [r#"["bash"]"#, r#"["zsh", "bash"]"#, r#"["powershell"]"#] {
+        assert!(crate::runtime::parse_sys_manifest(&text.replace(r#"["zsh"]"#, shells)).is_err());
+    }
+    for os in ["ubuntu", "arch", "windows", "custom"] {
+        let rt = runtime(
+            PresetSnapshot::builder(PresetSourceKind::Embedded)
+                .file(format!("sys/{os}/shine.toml"), text.as_bytes().to_vec())
+                .build(),
+        );
+        let error = rt.load_sys_preset(os).await.unwrap_err();
+        assert!(format!("{error:#}").contains("macOS Zsh"));
+    }
+}
+
+#[tokio::test]
+async fn sys_login_is_optional_and_disable_recovers_only_the_owned_loader() {
+    let (rt, mut req) = login_fixture();
+    let home = &rt.context().home_dir;
+    let host = rt.host();
+    let path = home.join(".zprofile");
+    let script = home.join(".shine/profile/macos-sys.login.sh");
+    let init = SysInitPlanRequest {
+        os_id: "macos".into(),
+        force_profile: false,
+    };
+    let plan = rt.plan_sys_init(init.clone()).await.unwrap();
+    assert!(
+        !plan
+            .permissions
+            .required
+            .contains(&PermissionV1::Filesystem {
+                access: FilesystemAccessV1::Write,
+                path: review_path(rt.context(), &path),
+            })
+    );
+    rt.init_sys_profile_approved(
+        init.clone(),
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(host.metadata(&path).await.is_err() && host.metadata(&script).await.is_err());
+    let personal = "\u{feff}export PERSONAL=1\r\n";
+    host.put_file_with_mode(&path, personal.as_bytes().to_vec(), 0o100600);
+    let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
+    assert_file_permissions(
+        &rt,
+        &plan,
+        &[
+            (FilesystemAccessV1::Write, &path),
+            (FilesystemAccessV1::Write, &script),
+        ],
+    );
+    rt.set_sys_profile_approved(
+        req.clone(),
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    let installed = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
+    assert!(
+        installed.starts_with(personal) && installed.ends_with("# <<< shine macos sys login <<<\n")
+    );
+    assert!(!installed.contains("sys pre") && !installed.contains("sys post"));
+    assert!(
+        !String::from_utf8(host.read(&home.join(".zshrc")).await.unwrap())
+            .unwrap()
+            .contains("sys login")
+    );
+    let code = String::from_utf8(host.read(&script).await.unwrap()).unwrap();
+    assert!(code.contains("LOGIN_TOOL") && !code.contains("INTERACTIVE_TOOL"));
+    let plan = rt.plan_sys_init(init.clone()).await.unwrap();
+    let outcome = rt
+        .init_sys_profile_approved(init, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, crate::runtime::SysItemStatus::Skipped);
+
+    req.enabled = false;
+    let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
+    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
+    assert!(
+        rt.set_sys_profile_approved(
+            req.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(host.read(&path).await.unwrap(), personal.as_bytes());
+    let edited = format!("{personal}# later edit\n");
+    host.put_file_with_mode(&path, edited.as_bytes().to_vec(), 0o100600);
+    recover_pending_sys_operation(&rt).await;
+    let restored = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
+    assert_eq!(restored, installed.replacen(personal, &edited, 1));
+    let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
+    rt.set_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    let disabled = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
+    assert_eq!(disabled, edited);
+    assert_eq!(
+        host.metadata(&path).await.unwrap().unix_mode,
+        Some(0o100600)
+    );
+}
+
+#[tokio::test]
+async fn sys_login_binds_profile_inputs_and_does_not_attach_conflicting_code() {
+    for name in [
+        ".zprofile",
+        ".shine/profile/macos-sys.login.sh",
+        ".shine/profile/macos-sys.login.base.sh",
+        ".shine/profile/macos-sys.login.new.sh",
+        ".shine/profile/macos-sys.login.merge.sh",
+    ] {
+        let (rt, req) = login_fixture();
+        let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
+        rt.host()
+            .put_file(rt.context().home_dir.join(name), b"edited".to_vec());
+        let err = rt
+            .set_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Plan changed")
+                || err.to_string().contains("permission set changed"),
+            "{name}: {err:#}"
+        );
+        assert!(
+            !rt.host()
+                .operations()
+                .iter()
+                .any(|op| matches!(op, HostOperation::Write(_)))
+        );
+    }
+    let (rt, req) = login_fixture();
+    let home = &rt.context().home_dir;
+    rt.host().put_file(
+        home.join(".shine/profile/macos-sys.login.sh"),
+        b"unrelated\n".to_vec(),
+    );
+    let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
+    assert_plan_diagnostic(&plan, "sys_profile_merge_needs_action");
+    rt.set_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    assert!(rt.host().metadata(&home.join(".zprofile")).await.is_err());
+    assert!(
+        rt.host()
+            .metadata(&home.join(".shine/profile/macos-sys.login.new.sh"))
+            .await
+            .is_ok()
+    );
+}
+
+async fn enabled_login_fixture() -> (CoreRuntime<InMemoryHost>, SysProfilePlanRequest) {
+    let (rt, request) = login_fixture();
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&rt.plan_sys_profile(request.clone()).await.unwrap())
+            .unwrap();
+    rt.set_sys_profile_approved(request.clone(), &approval)
+        .await
+        .unwrap();
+    (rt, request)
+}
+
+fn second_login_config(rt: &CoreRuntime<InMemoryHost>) -> CoreRuntime<InMemoryHost> {
+    let mut context = rt.context().clone();
+    context.shine_dir = context.home_dir.join("second-config");
+    CoreRuntime::new(rt.host().clone(), context, rt.presets().clone())
+}
+
+fn assert_link_not_accessed(operations: &[HostOperation], path: &Path, target: &Path) {
+    for op in operations {
+        match op {
+            HostOperation::AcquireOperationLock(_) => {}
+            HostOperation::Read(p) if p != path && p != target => {}
+            _ => panic!("unexpected operation while refusing linked profile: {op:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn sys_login_disable_rejects_linked_loader_without_recording_success() {
+    let (rt, mut request) = enabled_login_fixture().await;
+    let host = rt.host();
+    let home = &rt.context().home_dir;
+    let path = home.join(".zprofile");
+    let target = home.join("dotfiles/zprofile");
+    let receipt = rt.context().shine_dir.join("sys-manifest.toml");
+    let original = host.read(&path).await.unwrap();
+    let enabled = host.read(&receipt).await.unwrap();
+    request.enabled = false;
+    let approval =
+        PlanApprovalV1::for_reviewed_plan(&rt.plan_sys_profile(request.clone()).await.unwrap())
+            .unwrap();
+    host.rename(&path, &target).await.unwrap();
+    host.symlink(&target, &path).await.unwrap();
+    let since = host.operations().len();
+    assert!(
+        rt.set_sys_profile_approved(request.clone(), &approval)
+            .await
+            .is_err()
+    );
+    let error = rt.plan_sys_profile(request).await.unwrap_err();
+    assert!(format!("{error:#}").contains(".zprofile"), "{error:#}");
+    assert_link_not_accessed(&host.operations()[since..], &path, &target);
+    assert_eq!(host.read_link(&path).await.unwrap(), target);
+    assert_eq!(host.read(&target).await.unwrap(), original);
+    assert_eq!(host.read(&receipt).await.unwrap(), enabled);
+}
+
+#[tokio::test]
+async fn sys_login_init_checks_previous_owner_before_taking_over_a_linked_profile() {
+    let (first, _) = enabled_login_fixture().await;
+    let host = first.host();
+    let home = &first.context().home_dir;
+    let second = second_login_config(&first);
+    let request = SysInitPlanRequest {
+        os_id: "macos".into(),
+        force_profile: false,
+    };
+    let plan = second.plan_sys_init(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let path = home.join(".zprofile");
+    let target = home.join("dotfiles/zprofile");
+    let original = host.read(&path).await.unwrap();
+    let zshrc = host.read(&home.join(".zshrc")).await.unwrap();
+    let owner = first.sys_profile_owner_path("macos");
+    let previous = host.read(&owner).await.unwrap();
+    host.rename(&path, &target).await.unwrap();
+    host.symlink(&target, &path).await.unwrap();
+    let since = host.operations().len();
+    assert!(
+        second
+            .init_sys_profile_approved(request.clone(), &approval)
+            .await
+            .is_err()
+    );
+    let error = second.plan_sys_init(request.clone()).await.unwrap_err();
+    assert!(format!("{error:#}").contains(".zprofile"), "{error:#}");
+    assert_link_not_accessed(&host.operations()[since..], &path, &target);
+    assert_eq!(host.read(&owner).await.unwrap(), previous);
+    assert_eq!(host.read(&home.join(".zshrc")).await.unwrap(), zshrc);
+    assert_eq!(host.read_link(&path).await.unwrap(), target);
+    assert_eq!(host.read(&target).await.unwrap(), original);
+
+    // If the previous configuration disappears, its script can still run.
+    host.remove_file(&first.context().shine_dir.join("sys-manifest.toml"))
+        .await
+        .unwrap();
+    assert!(second.plan_sys_init(request.clone()).await.is_err());
+
+    // A regular file allows the new configuration to detach the old loader.
+    host.remove_file(&path).await.unwrap();
+    host.rename(&target, &path).await.unwrap();
+    let plan = second.plan_sys_init(request.clone()).await.unwrap();
+    second
+        .init_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    assert!(host.read(&path).await.unwrap().is_empty());
+    assert_eq!(
+        second
+            .recorded_profile_owner_matches("macos")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn sys_login_unrelated_link_is_untouched_without_active_login_items() {
+    let (rt, mut toggle) = enabled_login_fixture().await;
+    // A retained login script by itself does not prove that a loader is still active.
+    toggle.enabled = false;
+    let plan = rt.plan_sys_profile(toggle.clone()).await.unwrap();
+    rt.set_sys_profile_approved(toggle, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .await
+        .unwrap();
+    let home = &rt.context().home_dir;
+    assert!(
+        rt.host()
+            .metadata(&home.join(".shine/profile/macos-sys.login.sh"))
+            .await
+            .is_ok()
+    );
+    let path = home.join(".zprofile");
+    let target = home.join("dotfiles/zprofile");
+    rt.host().put_file(&target, b"personal\n".to_vec());
+    rt.host().remove_file(&path).await.unwrap();
+    rt.host().symlink(&target, &path).await.unwrap();
+    let request = SysInitPlanRequest {
+        os_id: "macos".into(),
+        force_profile: false,
+    };
+    let other = second_login_config(&rt);
+    // The new owner can refresh again even though init creates no item receipts.
+    for config in [&rt, &other, &other] {
+        let plan = config.plan_sys_init(request.clone()).await.unwrap();
+        config
+            .init_sys_profile_approved(
+                request.clone(),
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            config
+                .recorded_profile_owner_matches("macos")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+    }
+    assert_eq!(rt.host().read_link(&path).await.unwrap(), target);
+    assert_eq!(rt.host().read(&target).await.unwrap(), b"personal\n");
+    assert!(rt.host().metadata(&home.join(".zshrc")).await.is_ok());
+}
+
+#[tokio::test]
+async fn sys_login_enable_recovery_preserves_edited_personal_trailing_blank_lines() {
+    let (rt, request) = login_fixture();
+    let host = rt.host();
+    let path = rt.context().home_dir.join(".zprofile");
+    let personal = "export ORIGINAL=1\n\n";
+    host.put_file(&path, personal.as_bytes().to_vec());
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
+    assert!(
+        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .await
+            .is_err()
+    );
+    let interrupted = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
+    assert!(interrupted.contains("sys login >>>"));
+    host.put_file(
+        &path,
+        interrupted.replace("ORIGINAL", "EDITED").into_bytes(),
+    );
+    recover_pending_sys_operation(&rt).await;
+    assert_eq!(host.read(&path).await.unwrap(), b"export EDITED=1\n\n");
+}
+
+struct PlainInstaller<'a> {
+    runtime: &'a CoreRuntime<InMemoryHost>,
+    restored_profile: Option<Vec<u8>>,
+}
+
+impl RuntimeObserver for PlainInstaller<'_> {
+    fn emit(&mut self, event: crate::runtime::RuntimeEvent) {
+        if let crate::runtime::RuntimeEvent::SysBootstrapItemStart { item_id, .. } = event
+            && item_id == "plain"
+        {
+            let home = &self.runtime.context().home_dir;
+            let host = self.runtime.host();
+            host.put_file(home.join(".plain-present"), vec![]);
+            if let Some(bytes) = self.restored_profile.take() {
+                host.put_file(home.join(".zprofile"), bytes);
+            }
+        }
+    }
+}
+
+fn login_bootstrap_fixture() -> (CoreRuntime<InMemoryHost>, SysBootstrapPlanRequest) {
+    let (rt, _) = login_fixture();
+    rt.host()
+        .put_file_with_mode("/opt/homebrew/bin/brew", vec![], 0o100755);
+    rt.host()
+        .queue_process_output(Ok(crate::runtime::ProcessOutput {
+            exit_code: Some(0),
+            ..Default::default()
+        }));
+    (
+        rt,
+        SysBootstrapPlanRequest {
+            os_id: "macos".into(),
+            sys_shell: "zsh".into(),
+            item_ids: vec!["plain".into()],
+            ..bootstrap_request()
+        },
+    )
+}
+
+#[tokio::test]
+async fn sys_login_bootstrap_cannot_detach_a_loader_restored_during_installation() {
+    let (rt, request) = login_bootstrap_fixture();
+    let home = &rt.context().home_dir;
+    let path = home.join(".zprofile");
+    let (source, _) = enabled_login_fixture().await;
+    let restored = source.host().read(&path).await.unwrap();
+    let plan = rt.plan_sys_bootstrap(request.clone()).await.unwrap();
+    assert!(
+        !plan
+            .permissions
+            .required
+            .contains(&PermissionV1::Filesystem {
+                access: FilesystemAccessV1::Write,
+                path: review_path(rt.context(), &path),
+            })
+    );
+    let mut observer = PlainInstaller {
+        runtime: &rt,
+        restored_profile: Some(restored.clone()),
+    };
+    let result = rt
+        .run_sys_bootstrap_approved(
+            request.clone(),
+            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &mut Interaction,
+            &mut observer,
+        )
+        .await;
+    assert!(observer.restored_profile.is_none());
+    assert_eq!(rt.host().read(&path).await.unwrap(), restored);
+    assert!(
+        !rt.host()
+            .operations()
+            .contains(&HostOperation::Write(path.clone()))
+    );
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains(".zprofile"), "{error:#}");
+    assert!(rt.host().metadata(&home.join(".zshrc")).await.is_err());
+    assert!(
+        rt.inspect_sys_run_manifest()
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    // Replanning now includes the restored loader. A reviewed detach can proceed.
+    let plan = rt.plan_sys_bootstrap(request.clone()).await.unwrap();
+    assert_file_permissions(&rt, &plan, &[(FilesystemAccessV1::Write, &path)]);
+    rt.run_sys_bootstrap_approved(
+        request,
+        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+        &mut Interaction,
+        &mut crate::runtime::NullObserver,
+    )
+    .await
+    .unwrap();
+    assert!(rt.host().read(&path).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sys_login_bootstrap_composes_only_successful_integrations() {
+    use crate::runtime::SysItemStatus;
+    for fail_login in [false, true] {
+        let (rt, mut request) = login_bootstrap_fixture();
+        request.item_ids.push("tool".into());
+        let home = &rt.context().home_dir;
+        if fail_login {
+            rt.host()
+                .remove_file(&home.join(".tool-present"))
+                .await
+                .unwrap();
+            rt.host()
+                .queue_process_output(Ok(crate::runtime::ProcessOutput {
+                    exit_code: Some(1),
+                    ..Default::default()
+                }));
+        }
+        let plan = rt.plan_sys_bootstrap(request.clone()).await.unwrap();
+        let path = home.join(".zprofile");
+        assert_file_permissions(&rt, &plan, &[(FilesystemAccessV1::Write, &path)]);
+        let report = rt
+            .run_sys_bootstrap_approved(
+                request,
+                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &mut Interaction,
+                &mut PlainInstaller {
+                    runtime: &rt,
+                    restored_profile: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.outcomes[0].status, SysItemStatus::Installed);
+        assert_eq!(
+            report.outcomes[1].status,
+            if fail_login {
+                SysItemStatus::Failed
+            } else {
+                SysItemStatus::AlreadyInstalled
+            }
+        );
+        assert!(rt.host().metadata(&home.join(".zshrc")).await.is_ok());
+        assert_eq!(rt.host().metadata(&path).await.is_ok(), !fail_login);
+        assert_eq!(
+            rt.host()
+                .metadata(&home.join(".shine/profile/macos-sys.login.sh"))
+                .await
+                .is_ok(),
+            !fail_login
+        );
+        let manifest = rt.inspect_sys_run_manifest().await.unwrap();
+        assert!(manifest.entries.iter().any(|e| e.item_id == "plain"));
+        assert_eq!(
+            manifest
+                .entries
+                .iter()
+                .any(|e| e.item_id == "tool" && e.profile_enabled),
+            !fail_login
+        );
+    }
+}

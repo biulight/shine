@@ -258,14 +258,36 @@ pub struct SysInstalledRow {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 pub enum SysProfilePhase {
+    Login,
     Pre,
     Post,
 }
 
-pub const SYS_PROFILE_PHASES: [SysProfilePhase; 2] = [SysProfilePhase::Pre, SysProfilePhase::Post];
+pub const SYS_PROFILE_PHASES: [SysProfilePhase; 3] = [
+    SysProfilePhase::Login,
+    SysProfilePhase::Pre,
+    SysProfilePhase::Post,
+];
+
+impl SysManifest {
+    pub(super) fn login_enabled(&self, enabled: &std::collections::BTreeSet<String>) -> bool {
+        self.items.iter().any(|item| {
+            enabled.contains(&item.id)
+                && item.shell.iter().any(|s| s.phase == SysProfilePhase::Login)
+        })
+    }
+}
+
 impl SysProfilePhase {
+    pub(super) fn for_os(os: &str) -> impl Iterator<Item = Self> {
+        SYS_PROFILE_PHASES
+            .into_iter()
+            .filter(move |phase| *phase != Self::Login || os == "macos")
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Login => "login",
             Self::Pre => "pre",
             Self::Post => "post",
         }

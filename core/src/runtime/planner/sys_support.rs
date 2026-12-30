@@ -1,6 +1,7 @@
 //! Sys support.
 
 use super::*;
+use crate::runtime::{SysProfilePhase, sys_profile::LoginProfile};
 
 pub(super) fn validate_sys_bootstrap_request(request: &SysBootstrapPlanRequest) -> Result<()> {
     if request.os_id.is_empty()
@@ -265,6 +266,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     runtime: &CoreRuntime<H>,
     os_id: &str,
     sys_shell: &str,
+    login: LoginProfile,
     state: &mut StateCapture,
     permissions: &mut PermissionAccumulator,
 ) -> Result<bool> {
@@ -285,7 +287,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
         );
     }
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
-    for phase in ["pre", "post"] {
+    for phase in profile_refresh_phases(os_id, login) {
         let paths = crate::runtime::sys_profile::profile_phase_paths(
             &runtime.context().home_dir.join(".shine/profile"),
             os_id,
@@ -307,7 +309,7 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
             }
         }
     }
-    for (index, path) in sys_profile_block_paths(runtime.context(), os_id)
+    for (index, path) in profile_refresh_paths(runtime.context(), os_id, login)
         .iter()
         .enumerate()
     {
@@ -334,14 +336,21 @@ pub(super) async fn capture_sys_profile_state<H: FileSystemObservationHost>(
     Ok(claim_owner)
 }
 
+fn profile_refresh_phases(os: &str, login: LoginProfile) -> impl Iterator<Item = &'static str> {
+    SysProfilePhase::for_os(os)
+        .filter(move |p| *p != SysProfilePhase::Login || login == LoginProfile::Install)
+        .map(SysProfilePhase::as_str)
+}
+
 pub(super) fn add_sys_profile_refresh_permissions(
     context: &crate::runtime::RuntimeContext,
     os_id: &str,
+    login: LoginProfile,
     force_profile: bool,
     permissions: &mut PermissionAccumulator,
 ) {
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
-    for phase in ["pre", "post"] {
+    for phase in profile_refresh_phases(os_id, login) {
         let paths = crate::runtime::sys_profile::profile_phase_paths(
             &context.home_dir.join(".shine/profile"),
             os_id,
@@ -368,7 +377,7 @@ pub(super) fn add_sys_profile_refresh_permissions(
             }
         }
     }
-    for path in &sys_profile_block_paths(context, os_id) {
+    for path in &profile_refresh_paths(context, os_id, login) {
         add_shine_write_permission(
             context,
             permissions,
@@ -393,8 +402,20 @@ pub fn sys_profile_block_paths(
     context: &crate::runtime::RuntimeContext,
     os_id: &str,
 ) -> Vec<PathBuf> {
+    profile_refresh_paths(context, os_id, LoginProfile::Install)
+}
+
+fn profile_refresh_paths(
+    context: &crate::runtime::RuntimeContext,
+    os_id: &str,
+    login: LoginProfile,
+) -> Vec<PathBuf> {
     match os_id {
-        "macos" => vec![context.home_dir.join(".zshrc")],
+        "macos" if login == LoginProfile::Inactive => vec![context.home_dir.join(".zshrc")],
+        "macos" => vec![
+            context.home_dir.join(".zshrc"),
+            context.home_dir.join(".zprofile"),
+        ],
         "ubuntu" | "arch" => vec![
             context.home_dir.join(".bashrc"),
             context.home_dir.join(".zshrc"),

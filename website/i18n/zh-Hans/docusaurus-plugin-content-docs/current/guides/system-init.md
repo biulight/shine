@@ -9,7 +9,7 @@ sidebar_position: 1
 集成。Shine 也能单独管理私有 DNS 等系统设置，第三方软件的日常更新仍由包管理器或上游工具负责。
 
 :::info 会修改哪些内容与如何撤销
-- **改动范围：** `sys init` 更新你的 Shell 启动文件（`~/.zshrc`、`~/.bashrc` 或 PowerShell profile）；`sys bootstrap` 通过系统包管理器安装所选开发工具并启用 Shell 集成；`sys apply` 写入可撤销的系统设置（如 `split-dns`，需要时会请求管理员权限）。
+- **改动范围：** `sys init` 刷新当前 Shell 的启动文件；`sys bootstrap` 通过系统包管理器安装所选开发工具并启用 Shell 集成；`sys apply` 写入可撤销的系统设置（如 `split-dns`，需要时会请求管理员权限）。
 - **如何撤销：** 用 `shine sys profile disable <ITEM>` 关闭工具的 Shell 集成（软件本体由系统包管理器卸载）；受管系统设置用 `shine sys uninstall <ITEM> --dry-run` 预览并移除。
 :::
 
@@ -17,7 +17,7 @@ sidebar_position: 1
 
 | 命令 | 作用 | 是否安装或卸载软件 |
 | --- | --- | --- |
-| `shine sys init` | 在 Shell 启动文件（`~/.zshrc`、`~/.bashrc` 或 PowerShell profile）中安装或刷新 Shine 的启动入口 | 否 |
+| `shine sys init` | 为已启用的集成设置或刷新 Shine 的启动入口 | 否 |
 | `shine sys bootstrap` | 通过系统包管理器安装选定的开发工具，并启用对应的 Shell 集成 | 仅安装 |
 | `shine sys profile enable/disable` | 开启或关闭某个工具的 Shine 受管 Shell 集成 | 否 |
 | `shine sys apply` / `uninstall` | 应用或移除受管系统设置（如 `split-dns` 私有域名解析） | 否（仅系统配置） |
@@ -32,14 +32,21 @@ shine sys init --dry-run
 shine sys init
 ```
 
-检查预览中的目标 Shell 和改动，确认后打开新的 Shell；此后每次启动 Shell 都会加载这些配置。
-再次修改预设后，需重新运行 `shine sys init`。
+检查预览中的目标 Shell 和启动文件（`~/.zshrc`、`~/.bashrc` 或 PowerShell profile）。
+在 macOS 上，启用 Homebrew 等登录集成后，Shine 还会使用 `~/.zprofile`。打开新的登录 Shell
+即可加载两个文件。停用最后一个登录集成时，Shine 会移除自己的登录入口，保留你的个人命令。
+修改预设后，重新运行 `shine sys init`。
 
 如需撤销 Shell 集成，可用 `shine sys profile disable <ITEM>` 关闭单个工具的集成；
 若要卸载 Shine 程序本体，`shine self uninstall` 会一并移除 Shine 的受管启动项（先运行 `shine self uninstall --dry-run` 预览，确认后去掉 `--dry-run`）。
 
 在 Linux 上切换 Bash/Zsh 时，此命令会将 Shine 的 Sys 配置加载入口切换到当前 Shell。
 如果你管理多套 Shine 配置目录，请为 `shine sys init` 及后续 `shine sys profile` 保持相同的 `SHINE_CONFIG_DIR`（仅在旧配置中启用的集成会从启动配置中移除）。
+
+在 macOS 上，如果 `~/.zprofile` 是符号链接，导致无法切换配置，请保留 dotfiles 中的原文件，
+将链接替换为该文件的普通副本。用 `shine sys init --dry-run` 预览，确认后执行 `shine sys init`。
+恢复链接前，请把核对过的改动同步回 dotfiles，让新的登录 Shell 使用更新后的配置。
+
 使用外部预设时，按[外部代码授权说明](./custom-presets.md#授权外部代码)审阅代码后再应用。
 
 ## 先查看，再预览 {#先查看再执行}

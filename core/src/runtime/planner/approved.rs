@@ -677,7 +677,7 @@ where
         let sys_shell = request.sys_shell.clone();
         let force_profile = request.force_profile;
         let report = self
-            .run_sys_bootstrap_batch(request, interaction, observer)
+            .run_sys_bootstrap_batch(request, &Default::default(), interaction, observer)
             .await?;
         if report.selection.item_ids.is_empty() {
             return Ok((report, None));
@@ -734,6 +734,7 @@ where
                 dry_run: false,
                 force_profile: request.force_profile,
             },
+            &approval.approved_permissions,
             interaction,
             observer,
         )

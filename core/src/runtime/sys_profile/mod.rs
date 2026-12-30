@@ -9,8 +9,8 @@ use crate::action::{
 };
 use crate::install::{eol_eq, normalize_eol};
 use crate::runtime::{
-    CoreRuntime, FileSystemHost, LoadedSysPreset, PresetSnapshot, ProcessHost, SYS_PROFILE_PHASES,
-    ShellType, SysItemMode, SysItemOutcome, SysItemStatus, SysProfilePhase, SysRunEntry,
+    CoreRuntime, FileSystemHost, LoadedSysPreset, PresetSnapshot, ProcessHost, ShellType,
+    SysItemMode, SysItemOutcome, SysItemStatus, SysProfilePhase, SysRunEntry,
 };
 use crate::trust::TrustCapabilityV1;
 
@@ -31,6 +31,15 @@ impl ProfileWrite {
             Self::Init { force: true } | Self::Bootstrap { force: true }
         )
     }
+}
+
+/// The optional login file has no OS-wide base. Keep inactive snapshots detached
+/// so disabling the last item can roll back the loader without losing its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum LoginProfile {
+    Inactive,
+    Install,
+    Detach,
 }
 
 mod owner;
@@ -158,6 +167,48 @@ pub(in crate::runtime) struct ProfileWriteReview {
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn login_profile(
+        &self,
+        os: &str,
+        loaded: &LoadedSysPreset,
+        enabled: &std::collections::BTreeSet<String>,
+    ) -> Result<LoginProfile> {
+        if os != "macos" {
+            return Ok(LoginProfile::Inactive);
+        }
+        if loaded.manifest.login_enabled(enabled) {
+            return Ok(LoginProfile::Install);
+        }
+        if self.has_login_loader().await? {
+            Ok(LoginProfile::Detach)
+        } else {
+            Ok(LoginProfile::Inactive)
+        }
+    }
+
+    async fn has_login_loader(&self) -> Result<bool> {
+        let path = self.context().home_dir.join(".zprofile");
+        match self.host().metadata(&path).await {
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(e.into_anyhow("observing login profile")),
+            Ok(meta) if meta.kind != crate::runtime::FileKind::File => {
+                anyhow::ensure!(
+                    !self.login_sections_may_be_active().await?,
+                    "Cannot verify the Sys login loader in {}. Restore .zprofile as a regular file before disabling login integration or switching configurations.",
+                    path.display()
+                );
+                return Ok(false);
+            }
+            Ok(_) => {}
+        }
+        let bytes = self
+            .host()
+            .read(&path)
+            .await
+            .map_err(|e| e.into_anyhow("reading login profile"))?;
+        Ok(blocks::has_login_marker(&bytes))
+    }
+
     fn sys_profile_config(&self, external_code_trusted: bool) -> SysProfileRuntimeConfig {
         SysProfileRuntimeConfig {
             home_dir: self.context().home_dir.clone(),
@@ -196,13 +247,48 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         enabled: &std::collections::BTreeSet<String>,
         shell: &str,
         force: bool,
-    ) -> Result<(SysProfileRuntimeConfig, Vec<PreparedPhase>)> {
+    ) -> Result<Vec<PreparedPhase>> {
         let config =
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled)?);
         let templates =
             compose::compose_sys_profiles(&config, os_id, loaded, enabled, shell).await?;
-        let phases = prepare_composed_files(self.host(), &config, os_id, force, &templates).await?;
-        Ok((config, phases))
+        prepare_composed_files(self.host(), &config, os_id, force, &templates).await
+    }
+
+    async fn prepare_profile_update(
+        &self,
+        os_id: &str,
+        loaded: &LoadedSysPreset,
+        enabled: &std::collections::BTreeSet<String>,
+        shell: &str,
+        force: bool,
+    ) -> Result<(
+        Vec<PreparedPhase>,
+        Vec<PlannedSysProfileBlockChange>,
+        LoginProfile,
+    )> {
+        let phases = self
+            .prepare_profile_phases(os_id, loaded, enabled, shell, force)
+            .await?;
+        // A conflict leaves the active script unchanged. Never attach a dormant or
+        // unrelated script in place of the reviewed login integration.
+        let login = if phases
+            .iter()
+            .any(|p| p.phase == SysProfilePhase::Login && p.needs_action)
+        {
+            LoginProfile::Inactive
+        } else {
+            self.login_profile(os_id, loaded, enabled).await?
+        };
+        let changes = planned_sys_profile_block_changes(
+            self.host(),
+            &self.context().home_dir,
+            self.context().shell,
+            os_id,
+            login,
+        )
+        .await?;
+        Ok((phases, changes, login))
     }
 
     pub(in crate::runtime) async fn refresh_sys_profile_conflict(
@@ -221,15 +307,14 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         {
             let dir = self.context().home_dir.join(".shine/profile");
             let ext = if os_id == "windows" { "ps1" } else { "sh" };
-            let candidates: Vec<_> = SYS_PROFILE_PHASES
-                .into_iter()
+            let candidates: Vec<_> = SysProfilePhase::for_os(os_id)
+                .filter(|p| *p != SysProfilePhase::Login || loaded.manifest.login_enabled(enabled))
                 .flat_map(|phase| profile_phase_paths(&dir, os_id, phase.as_str(), ext))
                 .collect();
             if owners.conflict(self.host(), &candidates).await?.is_some() {
-                let (_, prepared) = self
+                phases = self
                     .prepare_profile_phases(os_id, loaded, enabled, shell, write.force())
                     .await?;
-                phases = prepared;
             }
         }
         let changes = planned_sys_profile_block_changes(
@@ -237,6 +322,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             &self.context().home_dir,
             self.context().shell,
             os_id,
+            self.login_profile(os_id, loaded, enabled).await?,
         )
         .await?;
         self.profile_file_conflict(os_id, &owners, &phases, &changes, write)
@@ -252,16 +338,9 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         manifest: &crate::runtime::SysRunManifest,
     ) -> Result<ProfileWriteReview> {
         let owners = ProfileClaims::recorded(self, manifest).await?;
-        let (_, phases) = self
-            .prepare_profile_phases(os_id, loaded, enabled, shell, false)
+        let (phases, changes, _) = self
+            .prepare_profile_update(os_id, loaded, enabled, shell, false)
             .await?;
-        let changes = planned_sys_profile_block_changes(
-            self.host(),
-            &self.context().home_dir,
-            self.context().shell,
-            os_id,
-        )
-        .await?;
         let conflict = self
             .profile_file_conflict(os_id, &owners, &phases, &changes, ProfileWrite::Toggle)
             .await?;
@@ -289,18 +368,25 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         enabled_items: &std::collections::BTreeSet<String>,
         sys_shell: &str,
         write: ProfileWrite,
+        approved_permissions: &crate::plan::PermissionSetV1,
     ) -> Result<SysItemOutcome> {
         let force_profile = write.force();
-        let (config, phases) = self
-            .prepare_profile_phases(os_id, loaded, enabled_items, sys_shell, force_profile)
+        let (phases, changes, login) = self
+            .prepare_profile_update(os_id, loaded, enabled_items, sys_shell, force_profile)
             .await?;
-        let changes = planned_sys_profile_block_changes(
-            self.host(),
-            &config.home_dir,
-            config.shell_type,
-            os_id,
-        )
-        .await?;
+        // Recomposition after installers may narrow the reviewed set on partial
+        // success. A newly discovered loader must never add a startup file to it.
+        for change in &changes {
+            let path = &change.file.destination;
+            anyhow::ensure!(
+                approved_permissions.contains(&crate::plan::PermissionV1::Filesystem {
+                    access: crate::plan::FilesystemAccessV1::Write,
+                    path: super::review_path::review_path(self.context(), path),
+                }),
+                "Writing {} was not approved. Review the updated plan and retry.",
+                path.display()
+            );
+        }
         if let Some(reason) = self
             .profile_file_conflict(
                 os_id,
@@ -317,7 +403,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             &self.io(),
             phases,
             changes,
-            startup_detail(os_id, config.shell_type, sys_shell),
+            startup_detail(os_id, self.context().shell, sys_shell, login),
             force_profile,
         )
         .await?;
@@ -356,13 +442,14 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             .enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id, None)
             .await?;
         let shell: &'static str = self.context().shell.into();
-        // The shared installer authorizes integrations and composes both phases before writing.
+        // The shared installer authorizes integrations and composes all phases before writing.
         self.install_composed_sys_profile(
             &request.os_id,
             &loaded,
             &enabled,
             shell,
             ProfileWrite::Init { force: request.force_profile },
+            &approval.approved_permissions,
         )
         .await
         .context("Sys initialization refresh failed; some profile files may already have changed. Review and rerun sys init to reconcile")
@@ -378,8 +465,14 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         let config =
             self.sys_profile_config(self.sys_profile_code_trusted(os_id, loaded, enabled_items)?);
         compose::compose_sys_profiles(&config, os_id, loaded, enabled_items, sys_shell).await?;
-        planned_sys_profile_block_changes(self.host(), &config.home_dir, config.shell_type, os_id)
-            .await?;
+        planned_sys_profile_block_changes(
+            self.host(),
+            &config.home_dir,
+            config.shell_type,
+            os_id,
+            self.login_profile(os_id, loaded, enabled_items).await?,
+        )
+        .await?;
         Ok(())
     }
 }
@@ -491,16 +584,9 @@ where
         plan: &crate::plan::PlanV1,
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysItemOutcome> {
-        let (config, phases) = self
-            .prepare_profile_phases(os_id, loaded, enabled, sys_shell, false)
+        let (phases, changes, _) = self
+            .prepare_profile_update(os_id, loaded, enabled, sys_shell, false)
             .await?;
-        let changes = planned_sys_profile_block_changes(
-            self.host(),
-            &config.home_dir,
-            config.shell_type,
-            os_id,
-        )
-        .await?;
         if let Some(reason) = self
             .profile_file_conflict(
                 os_id,
@@ -613,7 +699,7 @@ struct PlannedSysProfileBlockChange {
     desired: Vec<u8>,
 }
 
-fn startup_files(
+fn interactive_startup_files(
     shell: ShellType,
     os: &str,
 ) -> &'static [(&'static str, Option<&'static str>, bool)] {
@@ -641,10 +727,15 @@ fn startup_files(
     }
 }
 
-fn startup_detail(os: &str, shell: ShellType, sys_shell: &str) -> String {
-    match startup_files(shell, os).first() {
+fn startup_detail(os: &str, shell: ShellType, sys_shell: &str, login: LoginProfile) -> String {
+    match interactive_startup_files(shell, os).first() {
         None => format!("unsupported shell for sys profile: {sys_shell}"),
         Some(_) if os == "windows" => "PowerShell profiles".into(),
+        Some(_) if login == LoginProfile::Install => concat!(
+            "~/.zprofile -> ~/.shine/profile/macos-sys.login.sh, ",
+            "~/.zshrc -> ~/.shine/profile/macos-sys.{pre,post}.sh"
+        )
+        .into(),
         Some((rc, _, _)) => format!("~/{rc} -> ~/.shine/profile/{os}-sys.{{pre,post}}.sh"),
     }
 }
@@ -654,9 +745,19 @@ async fn planned_sys_profile_block_changes(
     home_dir: &Path,
     shell_type: ShellType,
     os_id: &str,
+    login: LoginProfile,
 ) -> Result<Vec<PlannedSysProfileBlockChange>> {
     let mut changes = Vec::new();
-    for &(relative, shell_name, install) in startup_files(shell_type, os_id) {
+    let login_file = (login != LoginProfile::Inactive).then_some((
+        ".zprofile",
+        None,
+        login == LoginProfile::Install,
+    ));
+    for (relative, shell_name, install) in interactive_startup_files(shell_type, os_id)
+        .iter()
+        .copied()
+        .chain(login_file)
+    {
         let destination = home_dir.join(relative);
         if let Some(change) =
             sys_profile_block_change(host, destination, shell_name, install, os_id).await?
@@ -682,8 +783,11 @@ async fn sys_profile_block_change(
         .transpose()
         .context("Sys profile is not UTF-8")?
         .unwrap_or_default();
-    let desired_content =
-        blocks::desired_sys_profile_content(previous_content, os_id, shell_name, install)?;
+    let desired_content = if destination.ends_with(".zprofile") {
+        blocks::desired_login_content(previous_content, install)?
+    } else {
+        blocks::desired_sys_profile_content(previous_content, os_id, shell_name, install)?
+    };
     if previous_content == desired_content {
         return Ok(None);
     }
@@ -855,9 +959,15 @@ mod tests {
             if let Some(bytes) = initial {
                 host.put_file_with_mode(&rc, bytes.to_vec(), 0o100644);
             }
-            let changes = planned_sys_profile_block_changes(&host, &home, ShellType::Zsh, "macos")
-                .await
-                .unwrap();
+            let changes = planned_sys_profile_block_changes(
+                &host,
+                &home,
+                ShellType::Zsh,
+                "macos",
+                LoginProfile::Inactive,
+            )
+            .await
+            .unwrap();
             host.put_file_with_mode(&rc, later_bytes.to_vec(), later_mode);
             let error = publish_startup_changes(&host, changes).await.unwrap_err();
             assert!(
@@ -901,6 +1011,13 @@ mod tests {
             .build();
         let runtime = CoreRuntime::new(host.clone(), context, snapshot);
         let loaded = runtime.load_sys_preset("ubuntu").await.unwrap();
+        let plan = runtime
+            .plan_sys_init(crate::runtime::SysInitPlanRequest {
+                os_id: "ubuntu".into(),
+                force_profile: false,
+            })
+            .await
+            .unwrap();
 
         let install_profile = async || {
             runtime
@@ -910,6 +1027,7 @@ mod tests {
                     &BTreeSet::new(),
                     "zsh",
                     ProfileWrite::Init { force: false },
+                    &plan.permissions.required,
                 )
                 .await
                 .unwrap()

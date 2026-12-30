@@ -23,7 +23,7 @@ async fn composed_profiles_migrate_without_legacy_source_templates() {
             "$env:USER_SETTING = '1'\n",
         ),
     ] {
-        for phase in SYS_PROFILE_PHASES {
+        for phase in SysProfilePhase::for_os(os_id) {
             let base = format!("{setting}# user settings\n").into_bytes();
             let template = format!("# shine sys/tool\n{setting}# user settings\n").into_bytes();
             for with_base in [true, false] {

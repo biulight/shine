@@ -1,5 +1,5 @@
 use crate::install::eol_eq;
-use crate::runtime::{SYS_PROFILE_PHASES, ShellProfileBlockPosition, SysProfilePhase};
+use crate::runtime::{ShellProfileBlockPosition, SysProfilePhase};
 use anyhow::Result;
 
 pub(crate) fn desired_sys_profile_content(
@@ -12,6 +12,14 @@ pub(crate) fn desired_sys_profile_content(
         .strip_prefix('\u{feff}')
         .map_or(("", content), |text| ("\u{feff}", text));
     let owned = sys_block_ranges(text, os_id)?;
+    if os_id == "macos" {
+        anyhow::ensure!(
+            !owned
+                .iter()
+                .any(|r| text[r.clone()].starts_with(LOGIN_SENTINEL.0)),
+            "unexpected macOS login block in interactive profile"
+        );
+    }
     if !install {
         return Ok(format!("{bom}{}", without_sys_blocks(text, owned, false)));
     }
@@ -59,6 +67,55 @@ pub(crate) fn desired_sys_profile_content(
     Ok(updated)
 }
 
+const LOGIN_SENTINEL: (&str, &str) = (
+    "# >>> shine macos sys login >>>",
+    "# <<< shine macos sys login <<<",
+);
+
+pub(super) fn has_login_marker(bytes: &[u8]) -> bool {
+    bytes.split(|b| *b == b'\n').any(|line| {
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line == LOGIN_SENTINEL.0.as_bytes() || line == LOGIN_SENTINEL.1.as_bytes()
+    })
+}
+
+/// Login runs after personal setup so an existing environment takes precedence.
+pub(super) fn desired_login_content(content: &str, install: bool) -> Result<String> {
+    let (bom, text) = content
+        .strip_prefix('\u{feff}')
+        .map_or(("", content), |s| ("\u{feff}", s));
+    let ranges = sys_block_ranges(text, "macos")?;
+    let block = sys_shell_profile_block("macos", SysProfilePhase::Login, None);
+    if let Some(range) = ranges.first() {
+        anyhow::ensure!(
+            ranges.len() == 1
+                && eol_eq(
+                    text[range.clone()]
+                        .trim_end_matches(['\r', '\n'])
+                        .as_bytes(),
+                    block.trim_end().as_bytes()
+                ),
+            "unexpected or modified Sys loader in .zprofile"
+        );
+        if install && text[range.end..].trim().is_empty() {
+            return Ok(content.to_owned());
+        }
+    }
+    let mut updated = without_sys_blocks(text, ranges, false);
+    if install {
+        append_login_block(&mut updated, &block);
+    }
+    Ok(format!("{bom}{updated}"))
+}
+
+fn append_login_block(text: &mut String, block: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(block);
+}
+
 /// Keep a new Shell loader ahead of an existing trailing Sys post phase.
 pub(in crate::runtime) fn trailing_sys_post_start(content: &str) -> Result<Option<usize>> {
     let last = content
@@ -81,13 +138,11 @@ pub(crate) fn validate_sys_markers(content: &str, os_id: &str) -> Result<()> {
 }
 
 fn sys_block_ranges(content: &str, os_id: &str) -> Result<Vec<std::ops::Range<usize>>> {
-    let markers = [
-        legacy_sys_sentinel(os_id),
-        sys_sentinel(os_id, SysProfilePhase::Pre),
-        sys_sentinel(os_id, SysProfilePhase::Post),
-    ];
+    let markers = std::iter::once(legacy_sys_sentinel(os_id))
+        .chain(SysProfilePhase::for_os(os_id).map(|phase| sys_sentinel(os_id, phase)))
+        .collect::<Vec<_>>();
     let mut open = None;
-    let mut seen = [false; 3];
+    let mut seen = vec![false; markers.len()];
     let mut blocks = Vec::new();
     let mut offset = 0;
     for raw in content.split_inclusive('\n') {
@@ -153,7 +208,7 @@ pub(crate) fn sys_owned_blocks_hash(
         // Journals written before ordered identities used substring extraction in phase order.
         std::iter::once(legacy_sys_sentinel(os_id))
             .chain(
-                SYS_PROFILE_PHASES
+                [SysProfilePhase::Pre, SysProfilePhase::Post]
                     .into_iter()
                     .map(|phase| sys_sentinel(os_id, phase)),
             )
@@ -187,10 +242,18 @@ pub(crate) fn restore_sys_owned_blocks(
     let (bom, text) = current
         .strip_prefix('\u{feff}')
         .map_or(("", current), |text| ("\u{feff}", text));
-    let mut restored = without_sys_blocks(text, sys_block_ranges(text, os_id)?, true);
+    let current_blocks = sys_block_ranges(text, os_id)?;
     let blocks = sys_block_ranges(previous, os_id)?;
+    // Login loaders have no blank separator. Every surrounding LF belongs to the user.
+    let login = os_id == "macos"
+        && (has_login_marker(text.as_bytes()) || has_login_marker(previous.as_bytes()));
+    let mut restored = without_sys_blocks(text, current_blocks, !login);
     for (index, range) in blocks.iter().enumerate() {
         let block = &previous[range.clone()];
+        if login {
+            append_login_block(&mut restored, block);
+            continue;
+        }
         let first = index == 0
             && (blocks.len() > 1
                 || block
@@ -234,6 +297,7 @@ fn legacy_sys_sentinel(os_id: &str) -> (&'static str, &'static str) {
 
 fn sys_sentinel(os_id: &str, phase: SysProfilePhase) -> (&'static str, &'static str) {
     match (os_id, phase) {
+        (_, SysProfilePhase::Login) => LOGIN_SENTINEL,
         ("macos", SysProfilePhase::Pre) => (
             "# >>> shine macos sys pre >>>",
             "# <<< shine macos sys pre <<<",
@@ -279,8 +343,9 @@ pub fn detach_sys_loader(
     if ranges.is_empty() {
         return Ok(None);
     }
-    let expected =
-        SYS_PROFILE_PHASES.map(|phase| sys_shell_profile_block(os_id, phase, shell_name));
+    let expected = SysProfilePhase::for_os(os_id)
+        .map(|phase| sys_shell_profile_block(os_id, phase, shell_name))
+        .collect::<Vec<_>>();
     for range in &ranges {
         let block = content[range.clone()].trim_end_matches(['\r', '\n']);
         anyhow::ensure!(
@@ -484,7 +549,14 @@ mod tests {
     }
 
     async fn apply_startup_changes(home: &Path, shell: ShellType, os: &str) -> Result<bool> {
-        let changes = planned_sys_profile_block_changes(&RealHost, home, shell, os).await?;
+        let changes = planned_sys_profile_block_changes(
+            &RealHost,
+            home,
+            shell,
+            os,
+            super::super::LoginProfile::Inactive,
+        )
+        .await?;
         publish_startup_changes(&RealHost, changes).await
     }
 
@@ -500,6 +572,36 @@ mod tests {
             quote.repeat(2)
         );
         assert!(detach_sys_loader(&format!("{block}{block}"), "macos", None).is_err());
+    }
+
+    #[test]
+    fn login_loader_only_reconciles_exact_blocks_and_preserves_personal_bytes() {
+        let personal = "echo '# >>> shine macos sys login >>>'\r\n";
+        let login = desired_login_content("", true)
+            .unwrap()
+            .replace('\n', "\r\n");
+        let installed = format!("{personal}{login}");
+        assert_eq!(desired_login_content(&installed, true).unwrap(), installed);
+        assert_eq!(desired_login_content(&installed, false).unwrap(), personal);
+        assert_eq!(
+            detach_account_sys_loaders(&installed, "macos", "zsh").unwrap(),
+            (personal.into(), false)
+        );
+        let edited = installed.replace("source ", "echo ");
+        assert_eq!(
+            detach_account_sys_loaders(&edited, "macos", "zsh").unwrap(),
+            (edited.clone(), true)
+        );
+        for invalid in [
+            edited,
+            login.repeat(2),
+            LOGIN_SENTINEL.0.to_string(),
+            sys_shell_profile_block("macos", SysProfilePhase::Pre, None),
+        ] {
+            assert!(desired_login_content(&invalid, true).is_err());
+            assert!(desired_login_content(&invalid, false).is_err());
+        }
+        assert!(desired_sys_profile_content(&installed, "macos", None, true).is_err());
     }
 
     #[test]
@@ -554,10 +656,15 @@ mod tests {
             if let Some(text) = previous {
                 tokio::fs::write(&bashrc, text).await.unwrap();
             }
-            let changes =
-                planned_sys_profile_block_changes(&RealHost, &dir, ShellType::Zsh, "ubuntu")
-                    .await
-                    .unwrap();
+            let changes = planned_sys_profile_block_changes(
+                &RealHost,
+                &dir,
+                ShellType::Zsh,
+                "ubuntu",
+                super::super::LoginProfile::Inactive,
+            )
+            .await
+            .unwrap();
             assert!(
                 changes
                     .iter()

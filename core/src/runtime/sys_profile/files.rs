@@ -1,4 +1,4 @@
-//! Prepare both profile phases before publishing their ordered file changes.
+//! Prepare all applicable profile phases before publishing their ordered file changes.
 use super::reconcile::{
     profile_backup_path, read_optional_profile, remove_if_exists, write_if_changed,
     write_profile_artifact,
@@ -81,10 +81,13 @@ pub(super) async fn prepare_composed_files(
     let dir = config.home_dir.join(".shine/profile");
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     let mut phases = Vec::new();
-    for (phase, template) in SYS_PROFILE_PHASES
-        .into_iter()
-        .zip([&templates.pre, &templates.post])
-    {
+    for phase in SysProfilePhase::for_os(os_id) {
+        let template = match phase {
+            SysProfilePhase::Login if templates.login.is_empty() => continue,
+            SysProfilePhase::Login => &templates.login,
+            SysProfilePhase::Pre => &templates.pre,
+            SysProfilePhase::Post => &templates.post,
+        };
         phases.push(
             prepare_phase(
                 host,
@@ -110,7 +113,8 @@ pub(super) async fn publish_profile_files(
     let mut updated = false;
     let mut needs_action = false;
     let mut details = Vec::new();
-    for (phase, prepared) in SYS_PROFILE_PHASES.into_iter().zip(phases) {
+    for prepared in phases {
+        let phase = prepared.phase;
         let report = prepared.publish(host).await?;
         updated |= report.updated;
         needs_action |= report.needs_action;
@@ -142,6 +146,7 @@ pub(super) async fn install_sys_profile_phase_with_template(
 }
 
 pub(super) struct PreparedPhase {
+    pub(super) phase: SysProfilePhase,
     active: PathBuf,
     effects: Vec<ProfileEffect>,
     pub(super) needs_action: bool,
@@ -327,6 +332,7 @@ async fn prepare_phase(
         }
     }
     Ok(PreparedPhase {
+        phase,
         active,
         effects,
         needs_action: new_template,

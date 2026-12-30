@@ -8,7 +8,7 @@ Use [candidate evidence](../operations/shine-3.0-acceptance.md#证据与放行) 
 
 | Platform and manifest | Default selection and installation method | Managed profile shells | Built-in split DNS |
 | --- | --- | --- | --- |
-| [macOS](../../../presets/sys/macos/shine.toml) | `recommended` includes Rust. Tools use Homebrew, Homebrew Cask, or item-owned installers. | Zsh | Per-domain files under `/etc/resolver` |
+| [macOS](../../../presets/sys/macos/shine.toml) | `recommended` includes Rust. Tools use Homebrew, Homebrew Cask, or item-owned installers. | Zsh, including optional [login integrations](../decisions/0233-macos-zsh-login-integrations.md) | Per-domain files under `/etc/resolver` |
 | [Ubuntu](../../../presets/sys/ubuntu/shine.toml) | `recommended` includes Rust via rustup and Docker Engine. Items use APT or item-owned installers. `minimal` is the smaller server selection. | Bash, Zsh | systemd-resolved with the local stub enabled |
 | [Arch Linux](../../../presets/sys/arch/shine.toml) | Official x86_64 Arch Linux. The only profile is `minimal`, using pacman. The user completes a full system update before installation. | Bash, Zsh | No built-in item |
 | [Windows](../../../presets/sys/windows/shine.toml) | `recommended` includes Rust and Neovim. Software items use WinGet. | PowerShell 7 and Windows PowerShell 5.1 | Name Resolution Policy Table (NRPT) |

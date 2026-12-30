@@ -14,6 +14,7 @@ use crate::runtime::{
 pub(super) const SECTION_PREFIX: &str = "# shine sys/";
 
 pub(crate) struct ComposedSysProfiles {
+    pub(crate) login: Vec<u8>,
     pub(crate) pre: Vec<u8>,
     pub(crate) post: Vec<u8>,
 }
@@ -26,6 +27,7 @@ pub(super) async fn compose_sys_profiles(
     sys_shell: &str,
 ) -> Result<ComposedSysProfiles> {
     let shell = SysShellKind::for_profile(sys_shell)?;
+    let mut login = Vec::new();
     let mut pre = read_base_profile(config, os_id, SysProfilePhase::Pre).await?;
     let mut post = read_base_profile(config, os_id, SysProfilePhase::Post).await?;
 
@@ -53,15 +55,15 @@ pub(super) async fn compose_sys_profiles(
 
     for (phase, _, _, _, item_id, integration) in integrations {
         let rendered = render_integration(config, os_id, item_id, integration, shell).await?;
-        let target = if phase == SysProfilePhase::Pre {
-            &mut pre
-        } else {
-            &mut post
+        let target = match phase {
+            SysProfilePhase::Login => &mut login,
+            SysProfilePhase::Pre => &mut pre,
+            SysProfilePhase::Post => &mut post,
         };
         append_section(target, item_id, &rendered);
     }
 
-    Ok(ComposedSysProfiles { pre, post })
+    Ok(ComposedSysProfiles { login, pre, post })
 }
 
 impl<H: crate::runtime::FileSystemObservationHost> crate::runtime::CoreRuntime<H> {
@@ -98,7 +100,9 @@ impl<H: crate::runtime::FileSystemObservationHost> crate::runtime::CoreRuntime<H
         }
         // Legacy receipts default to enabled even for installers that never had an integration.
         if !plain.is_empty() {
-            let sections = self.recorded_profile_sections(os_id).await?;
+            let sections = self
+                .recorded_profile_sections(os_id, SysProfilePhase::for_os(os_id))
+                .await?;
             missing.extend(plain.intersection(&sections).cloned());
         }
         if !missing.is_empty() {

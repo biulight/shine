@@ -5,7 +5,7 @@ sidebar_position: 8
 
 # 系统安装方案
 
-这些预设安装选定的开发工具并配置 Shell 集成，跳过已检测到的软件。
+这些预设安装选定的开发工具并配置 Shell 集成，对已检测到的软件跳过安装，仍会启用其 Shell 集成。
 按机器用途从[组合清单](./index.md#系统预设)中选择项目或组合。
 
 预览、批准及 Shell 集成管理方法见[初始化与管理系统](../guides/system-init.md)。
@@ -33,6 +33,10 @@ shine sys bootstrap --preset recommended
 
 ## 安装后说明与停用方式 {#post-install-notes}
 
+- **macOS 上的 Homebrew** — 如果已经安装，可运行 `shine sys bootstrap homebrew` 启用集成。
+  打开新的 Zsh 登录 Shell，运行 `brew --prefix` 检查安装路径。可保留 `~/.zprofile` 中已有的
+  `brew shellenv` 命令。若 `HOMEBREW_PREFIX` 已有值，Shine 会跳过初始化。
+  单独启动的非登录交互式 Zsh 也会通过 `~/.zshrc` 在需要时初始化 Homebrew。
 - **Atuin（macOS、Ubuntu、Windows）：** 安装后打开新终端，运行 `atuin import auto` 导入已有历史记录；需要跨设备同步历史时，再运行 `atuin register` 或 `atuin login`。
 - **ZeroTier（macOS、Windows）：** 安装后请手动打开 ZeroTier 并加入网络。
 - **停用或卸载：** `shine sys uninstall` 仅适用于受管系统设置（如 `split-dns`），不能卸载 bootstrap 安装的软件。如需关闭某个工具由 Shine 管理的 Shell 集成，请运行 `shine sys profile disable <item>`；卸载软件本体请使用系统包管理器（`brew`、`apt`、`pacman` 或 `winget`）。

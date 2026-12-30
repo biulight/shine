@@ -109,6 +109,7 @@ pub(in crate::sys) async fn print_dry_run(
     sys_shell: &str,
     proxy_env: &[(&'static str, String)],
     previews: &[String],
+    plan: Option<&shine_core::plan::PlanV1>,
 ) -> Result<()> {
     println!("{}", colors::dim("[dry-run] System init preview"));
     println!("  OS: {os_id}");
@@ -183,8 +184,16 @@ pub(in crate::sys) async fn print_dry_run(
             );
         }
     }
-    if !selection.item_ids.is_empty() {
-        println!("    shine internal sys profile pre/post update");
+    // Include loaders for integrations retained from earlier selections.
+    if let Some(plan) = plan {
+        for group in &plan.filesystem_review {
+            if group.purpose == shine_core::plan::FilesystemPurposeV1::UserTarget {
+                println!(
+                    "  Startup file: {}",
+                    escape_controls(&crate::path_display::permission_path(&group.target))
+                );
+            }
+        }
     }
     println!();
     Ok(())

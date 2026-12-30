@@ -1254,3 +1254,165 @@ ln -s pnpm "$PNPM_HOME/bin/{alias}"
         std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn macos_homebrew_bootstrap_initializes_login_and_standalone_zsh_once() {
+    use shine_core::runtime::{
+        CoreRuntime, FileSystemObservationHost, InMemoryHost, ProcessOutput, RuntimeEvent,
+        RuntimeObserver, ShellType, SysItemStatus,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let embedded = super::support::runtime(RuntimePlatform::Macos);
+    let context = bootstrap_context(embedded.context(), ShellType::Zsh, "");
+    let home = context.home_dir.clone();
+    let host = InMemoryHost::new();
+    struct BrewInstaller(Option<InMemoryHost>);
+    impl RuntimeObserver for BrewInstaller {
+        fn emit(&mut self, event: RuntimeEvent) {
+            if matches!(event, RuntimeEvent::SysBootstrapItemStart { .. })
+                && let Some(host) = &self.0
+            {
+                host.put_file_with_mode("/opt/homebrew/bin/brew", b"brew".to_vec(), 0o100755);
+            }
+        }
+    }
+    host.put_file(home.join(".zprofile"), b"export PERSONAL=kept\n".to_vec());
+    let rt = CoreRuntime::new(host, context, embedded.presets().clone());
+    let request = item_request("macos", "homebrew", "zsh");
+    for expected in [
+        SysItemStatus::Failed,
+        SysItemStatus::Installed,
+        SysItemStatus::AlreadyInstalled,
+    ] {
+        let plan = rt.plan_sys_bootstrap(request.clone()).await.unwrap();
+        let approval = shine_core::plan::PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        if expected != SysItemStatus::AlreadyInstalled {
+            rt.host().queue_process_output(Ok(ProcessOutput {
+                exit_code: Some(i32::from(expected == SysItemStatus::Failed)),
+                ..Default::default()
+            }));
+        }
+        if expected != SysItemStatus::Failed {
+            rt.host().queue_process_output(Ok(ProcessOutput {
+                exit_code: Some(0),
+                stdout: b"Homebrew fixture\n".to_vec(),
+                ..Default::default()
+            }));
+        }
+        let mut installer =
+            BrewInstaller((expected == SysItemStatus::Installed).then(|| rt.host().clone()));
+        let report = rt
+            .run_sys_bootstrap_approved(
+                request.clone(),
+                &approval,
+                &mut NoBootstrapInteraction,
+                &mut installer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.outcomes[0].status, expected);
+        if expected == SysItemStatus::Failed {
+            assert_eq!(
+                rt.host().read(&home.join(".zprofile")).await.unwrap(),
+                b"export PERSONAL=kept\n"
+            );
+            assert!(
+                rt.host()
+                    .metadata(&home.join(".shine/profile/macos-sys.login.sh"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    let startup =
+        String::from_utf8(rt.host().read(&home.join(".zprofile")).await.unwrap()).unwrap();
+    assert_eq!(startup.matches("macos-sys.login.sh").count(), 1);
+    assert!(startup.starts_with("export PERSONAL=kept\n"));
+    if !std::path::Path::new("/bin/zsh").is_file() {
+        return;
+    }
+
+    // Exercise the composed scripts and real startup order with only fixture executables.
+    std::fs::create_dir_all(home.join(".shine/profile")).unwrap();
+    for name in [
+        ".zprofile",
+        ".zshrc",
+        ".shine/profile/macos-sys.login.sh",
+        ".shine/profile/macos-sys.pre.sh",
+        ".shine/profile/macos-sys.post.sh",
+    ] {
+        let text = String::from_utf8(rt.host().read(&home.join(name)).await.unwrap()).unwrap();
+        let isolated = text
+            .replace("/opt/homebrew", "$HOME/arm")
+            .replace("/usr/local", "$HOME/intel");
+        std::fs::write(home.join(name), isolated).unwrap();
+    }
+    for prefix in ["arm", "intel"] {
+        let dir = home.join(prefix);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("share/zsh/site-functions")).unwrap();
+        let brew = dir.join("bin/brew");
+        std::fs::write(
+            &brew,
+            r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+prefix=${0%/bin/brew}
+case "$PATH:" in "$prefix/bin:$prefix/sbin:"*) exit 0 ;; esac
+echo "export HOMEBREW_PREFIX='$prefix'"
+echo 'export PATH="$HOMEBREW_PREFIX/bin:$HOMEBREW_PREFIX/sbin:$PATH"'
+echo 'fpath[1,0]="$HOMEBREW_PREFIX/share/zsh/site-functions"'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |flags: &str, expected: &str, personal: &str, calls: usize| {
+        std::fs::write(home.join("calls"), "").unwrap();
+        let output = std::process::Command::new("/bin/zsh")
+            .env_clear()
+            .env("HOME", &home)
+            .env("ZDOTDIR", &home)
+            .env("SHINE_SYNC_TERMINAL_THEME", "0")
+            .env(
+                "PATH",
+                format!("{0}/arm/bin:{0}/arm/sbin:/usr/bin:/bin", home.display()),
+            )
+            .args([
+                "-d",
+                flags,
+                r#"print -r -- "$HOMEBREW_PREFIX|${PERSONAL:-}|$(command -v brew)|$fpath[1]""#,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let prefix = home.join(expected);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            format!(
+                "{0}|{personal}|{0}/bin/brew|{0}/share/zsh/site-functions",
+                prefix.display()
+            ),
+            "{flags}: {:?}",
+            output.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("calls")).unwrap(),
+            "shellenv zsh\n".repeat(calls)
+        );
+    };
+    run("-lic", "arm", "kept", 1);
+    run("-lc", "arm", "kept", 1);
+    run("-ic", "arm", "", 1);
+    std::fs::write(
+        home.join(".zprofile"),
+        format!("eval \"$(\"$HOME/intel/bin/brew\" shellenv zsh)\"\n{startup}"),
+    )
+    .unwrap();
+    run("-lic", "intel", "kept", 1);
+    std::fs::write(home.join(".zprofile"), startup).unwrap();
+    std::fs::remove_file(home.join("arm/bin/brew")).unwrap();
+    run("-lic", "intel", "kept", 1);
+    std::fs::remove_dir_all(home).unwrap();
+}

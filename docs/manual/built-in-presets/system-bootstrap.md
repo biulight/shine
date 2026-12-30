@@ -5,9 +5,9 @@ sidebar_position: 8
 
 # System setup selections
 
-These presets install selected development tools and configure their shell integration. Detected
-software is skipped. Choose items or a group from the [profile contents](./index.md#system-presets)
-to suit your machine.
+Shine installs the development tools you select and enables their shell integrations.
+For tools it detects, Shine skips installation and still enables the integrations.
+Choose items or a group from the [profile contents](./index.md#system-presets) to suit your machine.
 
 For preview, approval, and shell integration controls, see
 [Initialize and manage a system](../guides/system-init.md).
@@ -35,6 +35,11 @@ shine sys bootstrap --preset recommended
 
 ## Post-install notes & disabling items {#post-install-notes}
 
+- **Homebrew on macOS** — To enable integration for an existing installation, run
+  `shine sys bootstrap homebrew`. Open a new Zsh login shell and check `brew --prefix`.
+  You can keep your existing `brew shellenv` line in `~/.zprofile`. Shine only initializes
+  Homebrew when `HOMEBREW_PREFIX` is empty or unset. Standalone interactive Zsh sessions
+  get the same fallback through `~/.zshrc`.
 - **Atuin (macOS, Ubuntu, Windows):** open a new shell after installation and run `atuin import auto` to import existing shell history. Run `atuin register` or `atuin login` if you want cross-device history synchronization.
 - **ZeroTier (macOS, Windows):** open ZeroTier after installation and join your network.
 - **Undo or disable:** `shine sys uninstall` applies only to managed OS settings (such as `split-dns`), not bootstrap tools. To turn off a tool's Shine-managed shell integration, run `shine sys profile disable <item>`; remove the software itself with your OS package manager (`brew`, `apt`, `pacman`, or `winget`).

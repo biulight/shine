@@ -6,9 +6,7 @@ use super::{
     destinations::{is_portable_absolute_destination, is_portable_relative_path},
 };
 use crate::runtime::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
-use crate::runtime::{
-    CoreRuntime, InMemoryHost, PresetSnapshot, SysDriverKind, SysInstall, parse_sys_manifest,
-};
+use crate::runtime::{CoreRuntime, InMemoryHost, PresetSnapshot, SysDriverKind, SysInstall};
 use std::path::Path;
 
 pub(super) async fn validate_sys_category(
@@ -23,7 +21,7 @@ pub(super) async fn validate_sys_category(
         )
     })?;
     let text = std::str::from_utf8(bytes)?;
-    let manifest = parse_sys_manifest(text)?;
+    let manifest = super::super::sys_manifest::parse_sys_manifest_for_os(text, &category.name)?;
     for item in &manifest.items {
         if let Some(SysInstall::Script { path, .. }) = &item.install {
             validate_snapshot_reference(runtime.presets(), &category.name, path, "install script")?;

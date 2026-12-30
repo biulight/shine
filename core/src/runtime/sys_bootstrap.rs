@@ -59,6 +59,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(crate) async fn run_sys_bootstrap_batch(
         &self,
         request: SysBootstrapBatchRequest,
+        approved_permissions: &crate::plan::PermissionSetV1,
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapBatchReport> {
@@ -196,6 +197,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     crate::runtime::sys_profile::ProfileWrite::Bootstrap {
                         force: request.force_profile,
                     },
+                    approved_permissions,
                 )
                 .await?;
             observer.emit(RuntimeEvent::SysBootstrapProfileOutcome(profile.clone()));

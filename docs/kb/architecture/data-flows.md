@@ -1438,10 +1438,10 @@ Approved managed operations, bootstrap, independent initialization, profile chan
 before fresh approval validation, retaining it through shared manifest persistence and cleanup.
 Managed execution, profile switches, initialization, bootstrap and Sys recovery take the App lifecycle lock before the Sys lock. Each domain checks the other's
 file receipts and outstanding transaction paths before acting on the same directory entry.
-Sys prepares both phases' writes and removals before publishing either. Ownership checks include
+Sys prepares all applicable phase writes and removals before publishing any. Ownership checks include
 active files, merge bases and conflict artifacts that the operation will change, against both App
 claims and file-backed Sys receipts. Planning and preparation require regular active and base files when present and reject
-directories at conflict-artifact paths before either phase writes. Removing an obsolete artifact counts as a change. An explicit
+directories at conflict-artifact paths before any phase writes. Removing an obsolete artifact counts as a change. An explicit
 profile switch also requires every rollback path it will use to be absent at preview and apply.
 Profile synchronization uses the Sys lock. Managed-file roundtrip tests enter through
 `plan_managed_sys` and `run_managed_sys_approved`; the former test-only standalone mutation path
@@ -1629,8 +1629,11 @@ normal Arch full-system maintenance before installing missing packages (ADR 0167
 
 Successful bootstrap items set `profile_enabled` in `sys-manifest.toml`.
 `core/src/runtime/sys_profile/compose.rs` combines base pre/post content with all enabled item
-integrations in stable manifest order. Core reconciles the two generated files before its profile
-block module updates the existing pre/post sentinels. Composition
+integrations in phase, priority and declaration order. On macOS Zsh, enabled login integrations
+also produce `macos-sys.login.sh` without a base template. Core reconciles the generated files
+before updating the interactive pre/post loaders and the optional login loader at the end of
+`~/.zprofile`. Detaching the last login integration leaves its script dormant for rollback and
+future merges ([ADR 0233](../decisions/0233-macos-zsh-login-integrations.md)). Composition
 happens once after item execution, and render failure leaves the last installed profile intact.
 `sys_profile/files.rs` reads phase inputs and normalizes comparisons; `reconcile.rs` retains the
 ordered active/base writes and pending-artifact cleanup. The planner and executor both use
@@ -1639,7 +1642,12 @@ section in the active file requires manual reconciliation. The preview reports t
 Conflicts write only `.new` and `.merge`, preserving active/base bytes. A later write failure can
 leave an earlier phase/file write applied; this remains ordered reconciliation, not a transaction
 (ADR 0124).
-Init and bootstrap publish the startup-file changes that passed the file ownership check.
+Init and bootstrap check each prepared startup destination against the approved write
+permissions before publishing any phase. A loader restored during installation can require
+a fresh review. Partial success can still reduce the set of startup files to update.
+For a linked macOS login file, a configuration switch checks retained login sections
+against the previous owner's receipts without opening the link target.
+Only changes that pass the file ownership check proceed.
 Each write first rechecks the original file's presence, bytes and Unix mode where available.
 A mismatch stops publication and requires a fresh review. Files that needed no change at
 preparation stay outside the write set. Sentinel regressions exercise preparation and publication

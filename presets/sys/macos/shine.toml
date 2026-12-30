@@ -5,11 +5,16 @@ default_profile = "recommended"
 [[items]]
 id = "homebrew"
 label = "Homebrew"
-description = "Install or verify the Homebrew package manager."
+description = "Install or verify Homebrew and initialize it for login and interactive Zsh sessions."
 permissions = { schema_version = 1, filesystem = [{ access = ["execute"], base = "preset", path = "install/homebrew.sh" }], network = [{ scope = "any" }], commands = ["/bin/bash", "curl"] }
 
 detect = { kind = "command", command = "brew", version_args = ["--version"] }
 install = { kind = "script", path = "install/homebrew.sh" }
+
+[[items.shell]]
+shells = ["zsh"]
+phase = "login"
+fragment = "profile/homebrew.sh"
 
 [[items.shell]]
 shells = ["zsh"]

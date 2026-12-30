@@ -290,13 +290,18 @@ impl Cleanup {
             let sys_paths = shine_core::runtime::sys_profile_block_paths(runtime.context(), os);
             use shine_core::runtime::ShellType;
             for shell in ShellType::ALL {
-                for path in shells::shell_config_paths_for_core(&shell, &config.home_dir)? {
+                let mut paths = shells::shell_config_paths_for_core(&shell, &config.home_dir)?;
+                if os == "macos" && shell == ShellType::Zsh {
+                    paths.push(config.home_dir.join(".zprofile"));
+                }
+                for path in paths {
+                    let sys_only = path.ends_with(".zprofile");
                     if has_linked_component(&path, &config.home_dir) {
                         notices.push(format!(
                             "Retain linked startup file: {}. Review loading blocks manually.",
                             show(&path)
                         ));
-                        keep_shell = true;
+                        keep_shell |= !sys_only;
                         continue;
                     }
                     let Some(bytes) = regular_bytes(&path)? else {
@@ -307,24 +312,26 @@ impl Cleanup {
                             "Retain non-UTF-8 startup file: {}. Review manually.",
                             show(&path)
                         ));
-                        keep_shell = true;
+                        keep_shell |= !sys_only;
                         continue;
                     };
                     let mut desired = text.to_string();
-                    match shine_core::runtime::detach_account_shell_loader(
-                        text,
-                        shell,
-                        &config.home_dir,
-                        config.bin_dir(),
-                    ) {
-                        Ok(Some(clean)) => desired = clean,
-                        Ok(None) => (),
-                        Err(e) => {
-                            keep_shell = true;
-                            notices.push(format!(
-                                "Retain Shell loader in {}: {e}. Review manually.",
-                                show(&path)
-                            ));
+                    if !sys_only {
+                        match shine_core::runtime::detach_account_shell_loader(
+                            text,
+                            shell,
+                            &config.home_dir,
+                            config.bin_dir(),
+                        ) {
+                            Ok(Some(clean)) => desired = clean,
+                            Ok(None) => (),
+                            Err(e) => {
+                                keep_shell = true;
+                                notices.push(format!(
+                                    "Retain Shell loader in {}: {e}. Review manually.",
+                                    show(&path)
+                                ));
+                            }
                         }
                     }
                     if sys_paths.contains(&path) {

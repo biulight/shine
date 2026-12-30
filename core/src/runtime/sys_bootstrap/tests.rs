@@ -68,7 +68,12 @@ async fn batch_preflights_later_items_before_any_probe_install_or_admin_prompt()
         admin_calls: 0,
     };
     let error = runtime
-        .run_sys_bootstrap_batch(request(), &mut interaction, &mut NullObserver)
+        .run_sys_bootstrap_batch(
+            request(),
+            &Default::default(),
+            &mut interaction,
+            &mut NullObserver,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -100,7 +105,12 @@ async fn batch_stops_after_first_timeout_and_denied_authorization_never_runs_ins
             admin_calls: 0,
         };
         let report = runtime
-            .run_sys_bootstrap_batch(request(), &mut interaction, &mut NullObserver)
+            .run_sys_bootstrap_batch(
+                request(),
+                &Default::default(),
+                &mut interaction,
+                &mut NullObserver,
+            )
             .await
             .unwrap();
         assert_eq!(report.outcomes.len(), 1);

@@ -1,5 +1,24 @@
 # Lessons Learned
 
+## 2026-12-30 — Check the previous login owner and the approved startup paths
+
+An incoming configuration with no enabled items could claim a shared profile while the
+previous owner's linked login loader still ran. Consult the owner recorded beside the
+script before accepting the switch. Separately, restoring a loader during bootstrap caused
+recomposition to remove it outside the reviewed write set. A fresh file snapshot guards
+against later edits only. Check the actual destinations against the original approval
+before publication. The [regressions](../../core/src/runtime/planner/tests/sys.rs) share
+a home across configurations and restore a login loader during installer execution.
+
+## 2026-12-30 — Verify login detachment and exact recovery bytes
+
+Moving a loaded `.zprofile` into a dotfiles directory and linking it back let a disable
+record success while the old script still ran. Check enabled receipts against saved
+login sections before skipping a non-regular startup path. A dormant script alone is
+insufficient. The [login regressions](../../core/src/runtime/planner/tests/sys.rs) also
+compare the full personal file after interrupted enable and disable. Interactive loader
+spacing previously consumed or added a blank line when recovery preserved later edits.
+
 ## Keep the analyzer identity in sync with the parser
 
 A dependency update can leave the previous parser version in the analysis report

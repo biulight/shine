@@ -10,7 +10,7 @@ and enable their shell integration. Shine can also manage system settings such a
 Ongoing software updates remain the responsibility of the package manager or upstream tool.
 
 :::info What this changes & how to undo
-- **What Shine changes:** `sys init` updates your shell startup file (`~/.zshrc`, `~/.bashrc`, or PowerShell profile); `sys bootstrap` installs tools via your OS package manager and enables their shell integration; `sys apply` writes reversible OS settings (such as `split-dns`, requesting admin access when needed).
+- **What Shine changes:** `sys init` refreshes the startup files for your shell; `sys bootstrap` installs tools via your OS package manager and enables their shell integration; `sys apply` writes reversible OS settings (such as `split-dns`, requesting admin access when needed).
 - **How to undo:** disable tool integration with `shine sys profile disable <ITEM>` (remove software with its OS package manager), or revert managed OS settings with `shine sys uninstall <ITEM> --dry-run`.
 :::
 
@@ -18,7 +18,7 @@ Ongoing software updates remain the responsibility of the package manager or ups
 
 | Command | What it does | Installs / removes software? |
 | --- | --- | --- |
-| `shine sys init` | Sets up or refreshes Shine's shell startup hook in your shell profile (`~/.zshrc`, `~/.bashrc`, or PowerShell profile) | No |
+| `shine sys init` | Sets up or refreshes Shine's startup entries for enabled integrations | No |
 | `shine sys bootstrap` | Installs selected development tools via your OS package manager and enables their shell integration | Installs only |
 | `shine sys profile enable/disable` | Turns a tool's Shine-managed shell integration on or off | No |
 | `shine sys apply` / `uninstall` | Applies or removes managed OS settings (such as `split-dns`) | No (OS config only) |
@@ -34,8 +34,10 @@ shine sys init --dry-run
 shine sys init
 ```
 
-Review the target shell and changes, then open a new shell after applying. Each new shell loads
-the configuration; rerun `shine sys init` whenever you change the preset.
+Review the target shell and startup files (`~/.zshrc`, `~/.bashrc`, or PowerShell profile).
+On macOS, enabled login integrations such as Homebrew also use `~/.zprofile`. Open a new
+login shell to pick up both files. Disabling the last login integration removes Shine's
+login entry and preserves your own commands. Rerun `shine sys init` after changing the preset.
 
 To undo shell startup integration later, disable individual tool integrations with
 `shine sys profile disable <ITEM>`. When uninstalling Shine itself, `shine self uninstall` removes
@@ -44,7 +46,14 @@ Shine's managed startup entries along with the program (preview first with `shin
 On Linux, switching between Bash and Zsh moves Shine's Sys configuration loading to the current
 shell. If you manage multiple Shine configurations, set `SHINE_CONFIG_DIR` consistently for
 `shine sys init` and subsequent `shine sys profile` commands (integrations enabled only in a
-previous configuration drop out of shell startup). For external presets, review the code using the
+previous configuration drop out of shell startup).
+
+If a symlinked `~/.zprofile` prevents a switch on macOS, keep the original in your dotfiles
+and replace the link with a regular copy. Preview the switch with `shine sys init --dry-run`,
+then apply it with `shine sys init`. Before restoring the link, sync the reviewed changes
+back to your dotfiles so new login shells use the updated configuration.
+
+For external presets, review the code using the
 [authorization instructions](./custom-presets.md#authorize-external-code) before applying.
 
 ## Inspect before installing {#inspect-before-applying}

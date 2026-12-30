@@ -22,6 +22,20 @@ pub fn parse_sys_manifest(content: &str) -> Result<SysManifest> {
     Ok(manifest)
 }
 
+pub(super) fn parse_sys_manifest_for_os(content: &str, os: &str) -> Result<SysManifest> {
+    let manifest = parse_sys_manifest(content)?;
+    if os != "macos"
+        && manifest
+            .items
+            .iter()
+            .flat_map(|item| &item.shell)
+            .any(|s| s.phase == super::SysProfilePhase::Login)
+    {
+        bail!("Sys login integrations require macOS Zsh, found sys/{os}");
+    }
+    Ok(manifest)
+}
+
 fn validate_sys_manifest(manifest: &SysManifest) -> Result<()> {
     match manifest.version {
         Some(2) => {}
@@ -103,7 +117,8 @@ impl<H: FileSystemHost> CoreRuntime<H> {
                     .get(&logical)
                     .expect("discovered Sys manifest");
                 let content = std::str::from_utf8(bytes).context("sys manifest must be UTF-8")?;
-                Ok((os_id, parse_sys_manifest(content)?))
+                let manifest = parse_sys_manifest_for_os(content, &os_id)?;
+                Ok((os_id, manifest))
             })
             .collect()
     }
@@ -133,8 +148,8 @@ impl<H> CoreRuntime<H> {
         };
         let content =
             std::str::from_utf8(bytes).with_context(|| format!("{manifest_path} must be UTF-8"))?;
-        let manifest =
-            parse_sys_manifest(content).with_context(|| format!("parsing {manifest_path}"))?;
+        let manifest = parse_sys_manifest_for_os(content, os_id)
+            .with_context(|| format!("parsing {manifest_path}"))?;
         // This path is presentation-only until an executing path explicitly
         // materializes the immutable snapshot. Domain reads continue to use
         // snapshot bytes and never reopen this ambient directory.
@@ -386,6 +401,14 @@ fn validate_detection(id: &str, detection: &SysDetection) -> Result<()> {
 
 fn validate_integrations(item: &SysItem) -> Result<()> {
     for (index, integration) in item.shell.iter().enumerate() {
+        if integration.phase == super::SysProfilePhase::Login
+            && integration.shells != [super::SysShellKind::Zsh]
+        {
+            bail!(
+                "sys item `{}` login integration requires only macOS Zsh",
+                item.id
+            );
+        }
         if integration.shells.is_empty() {
             bail!(
                 "sys item `{}` shell integration {} requires at least one shell",

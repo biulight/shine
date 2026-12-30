@@ -18908,6 +18908,40 @@ fn self_uninstall_distinguishes_symlinks_from_surviving_programs() {
             fs::write(preset.join("shine.toml"), "version = 2\n").unwrap();
         }
         run(&exe, &["sys", "init", "--yes"]);
+        let login = home.join(".zprofile");
+        let personal = "export USER_SETTING=1\n";
+        if cfg!(target_os = "macos") {
+            assert!(!login.exists());
+            fs::write(&login, personal).unwrap();
+            fs::write(
+                state.join("presets/sys/macos/shine.toml"),
+                r#"version = 2
+[[items]]
+id = "tool"
+label = "Tool"
+permissions = { schema_version = 1 }
+detect = { kind = "path", path = "$HOME/.zprofile" }
+install = { kind = "package", provider = "homebrew", package = "tool" }
+[[items.shell]]
+shells = ["zsh"]
+phase = "login"
+env = { LOGIN_TOOL = "1" }
+"#,
+            )
+            .unwrap();
+            let preview = run(&exe, &["sys", "bootstrap", "tool", "--dry-run"]);
+            assert!(
+                preview.contains("~/.zprofile") && preview.contains("~/.zshrc"),
+                "{preview}"
+            );
+            assert_eq!(fs::read_to_string(&login).unwrap(), personal);
+            run(&exe, &["sys", "bootstrap", "tool", "--yes"]);
+            assert!(
+                fs::read_to_string(&login)
+                    .unwrap()
+                    .contains("sys login >>>")
+            );
+        }
         run(&exe, &["completions", "install"]);
         let managed = state.join("shell/profile.sh");
         let original_script = fs::read(&managed).unwrap();
@@ -18947,6 +18981,11 @@ fn self_uninstall_distinguishes_symlinks_from_surviving_programs() {
         assert_eq!(fs::read_to_string(&rc).unwrap(), original);
         run(&exe, &["self", "uninstall", "--yes"]);
         assert!(!exe.exists());
+        if cfg!(target_os = "macos") {
+            let content = fs::read_to_string(&login).unwrap();
+            assert_eq!(content.contains("sys login >>>"), survivor);
+            assert!(content.starts_with(personal));
+        }
         if survivor {
             assert!(alias.is_file() && !home.join("executed").exists());
             assert_eq!(fs::read(&managed).unwrap(), original_script);

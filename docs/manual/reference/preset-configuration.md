@@ -354,7 +354,7 @@ affect selection. These declarations do not extend the platform's [supported she
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `shells` | Required nonempty array | `bash`, `zsh`, or `powershell`. |
-| `phase` | Required | `pre` or `post`, before or after the user's main profile content. |
+| `phase` | Required | `pre` and `post` run before and after the user's interactive configuration. `login` runs at the end of `~/.zprofile` on macOS Zsh only. |
 | `priority` | `0` | Lower numbers load first within the phase; ties use declaration order. |
 | `when_command` | None | Apply this integration only when that command is available. |
 | `path` | None | Add a directory to the command search path. |
@@ -366,6 +366,11 @@ affect selection. These declarations do not extend the platform's [supported she
 
 Each integration must choose exactly one of `path`, `env`, `eval`, `source`, `aliases`, or `fragment`.
 Executable integration still needs code authorization.
+
+Use `phase = "login"` with `shells = ["zsh"]` in `sys/macos` for environment setup that
+also applies to non-interactive login shells. Keep prompts and key bindings in `post`.
+A non-login shell skips `~/.zprofile`. If you also declare a `pre` fallback, guard it so
+a login shell that reads both files initializes the tool only once.
 
 ### Managed drivers: `[items.config]` {#sys-managed}
 

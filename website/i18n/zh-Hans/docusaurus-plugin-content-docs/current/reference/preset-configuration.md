@@ -344,7 +344,7 @@ eval = ["fzf", "--{shell}"]
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `shells` | 必填非空数组 | `bash`、`zsh` 或 `powershell`。 |
-| `phase` | 必填 | `pre` 或 `post`，在用户主要 profile 内容之前或之后加载。 |
+| `phase` | 必填 | `pre` 和 `post` 分别在个人交互式配置之前和之后加载。`login` 仅适用于 macOS Zsh，在 `~/.zprofile` 末尾加载。 |
 | `priority` | `0` | 同一阶段内数字越小越先加载，相同时按声明顺序。 |
 | `when_command` | 无 | 仅在该命令可用时应用此集成。 |
 | `path` | 无 | 向命令搜索路径添加目录。 |
@@ -356,6 +356,11 @@ eval = ["fzf", "--{shell}"]
 
 每项集成必须且只能选择 `path`、`env`、`eval`、`source`、`aliases`、`fragment` 之一。
 可执行集成仍需代码授权。
+
+在 `sys/macos` 中，用 `phase = "login"` 搭配 `shells = ["zsh"]` 配置登录环境。
+非交互式登录 Shell 也会加载这些设置，提示符和快捷键请放在 `post` 阶段。
+非登录 Shell 会跳过 `~/.zprofile`。如果还声明了 `pre` 作为后备，请加上条件判断，
+避免登录 Shell 读取两个文件时重复初始化工具。
 
 ### 受管驱动：`[items.config]` {#sys-managed}
 
